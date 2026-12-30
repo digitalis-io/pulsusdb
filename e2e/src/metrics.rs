@@ -1903,7 +1903,7 @@ fn explain_stages(body: &serde_json::Value) -> Result<&Vec<serde_json::Value>> {
 /// resolution` stage whose `note` carries the reason and whose `sql` is
 /// the historical sub-query) and that the resulting `sample_fetch` stage
 /// nests it as `fingerprint IN ( <subquery> )`
-/// (`crates/pulsus-read/src/metrics/sample_sql.rs::sample_fetch_subquery`).
+/// (`crates/pulsus-read/src/metrics/render/sample.rs::sample_fetch_subquery`).
 fn assert_explain_fallback(body: &serde_json::Value) -> Result<()> {
     let stages = explain_stages(body)?;
     let series_resolution_ok = stages.iter().any(|s| {

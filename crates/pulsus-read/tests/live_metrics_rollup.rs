@@ -22,6 +22,8 @@
 mod pushed_rate_corpus;
 #[path = "query_log_wait/mod.rs"]
 mod query_log_wait;
+#[path = "side_by_side/mod.rs"]
+mod side_by_side;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -39,6 +41,7 @@ use pushed_rate_corpus::{
     cache_config, canonical, drop_database, engine_config, now_ms, test_config,
 };
 use query_log_wait::settle_query_log;
+use side_by_side::side_by_side;
 
 const MIN: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
@@ -63,6 +66,9 @@ static DB_Q13: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_Q14: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q14");
 static DB_Q15: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q15");
 static DB_Q18: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q18");
+static DB_P8B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b");
+static DB_P6B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p6b");
+static DB_P8B2: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b2");
 static DB_W904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_w904");
 static DB_O904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_o904");
 
@@ -130,7 +136,8 @@ async fn exec(client: &ChClient, sql: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct IntRow {
-    v: i64,
+    #[serde(rename = "v")]
+    value: i64,
 }
 
 async fn ints(client: &ChClient, sql: &str) -> Vec<i64> {
@@ -140,7 +147,7 @@ async fn ints(client: &ChClient, sql: &str) -> Vec<i64> {
         .unwrap_or_else(|e| panic!("query failed: {e}\nSQL:\n{sql}"));
     let mut out = Vec::new();
     while let Some(row) = stream.next().await {
-        out.push(row.expect("decode").v);
+        out.push(row.expect("decode").value);
     }
     out
 }
@@ -188,22 +195,22 @@ fn first_level_insert(ctx: &RenderCtx, lo: i64, hi: i64) -> String {
 async fn fresh(bootstrap: &ChClient, ctx: &RenderCtx) {
     drop_database(bootstrap, &ctx.db).await;
     run_init(bootstrap, ctx).await.expect("run_init");
-    for r in &ctx.rollup_levels {
-        let view = format!("{}.metric_samples_{r}s_mv", ctx.db);
+    for level in &ctx.rollup_levels {
+        let view = format!("{}.metric_samples_{level}s_mv", ctx.db);
         exec(bootstrap, &format!("SYSTEM WAIT VIEW {view}")).await;
         exec(bootstrap, &format!("SYSTEM STOP VIEW {view}")).await;
     }
-    for r in &ctx.rollup_levels {
+    for level in &ctx.rollup_levels {
         exec(
             bootstrap,
-            &format!("TRUNCATE TABLE {}.metric_samples_{r}s", ctx.db),
+            &format!("TRUNCATE TABLE {}.metric_samples_{level}s", ctx.db),
         )
         .await;
         // Issue #800: the level's stage holds the creation run's run row.
         exec(
             bootstrap,
             &format!(
-                "TRUNCATE TABLE IF EXISTS {}.metric_samples_{r}s_stage",
+                "TRUNCATE TABLE IF EXISTS {}.metric_samples_{level}s_stage",
                 ctx.db
             ),
         )
@@ -213,67 +220,70 @@ async fn fresh(bootstrap: &ChClient, ctx: &RenderCtx) {
 
 /// The first level over `(lo, hi]`, one statement per `piece` ms.
 async fn build_first(client: &ChClient, ctx: &RenderCtx, lo: i64, hi: i64, piece: i64) {
-    let mut a = lo;
-    while a < hi {
-        let b = (a + piece).min(hi);
-        exec(client, &first_level_insert(ctx, a, b)).await;
-        a = b;
+    let mut from = lo;
+    while from < hi {
+        let until = (from + piece).min(hi);
+        exec(client, &first_level_insert(ctx, from, until)).await;
+        from = until;
     }
 }
 
-/// Level `r`'s run rows.
-async fn run_count(client: &ChClient, db: &str, r: u32) -> i64 {
+/// Level `level`'s run rows.
+async fn run_count(client: &ChClient, db: &str, level: u32) -> i64 {
     ints(
         client,
-        &format!("SELECT toInt64(count()) AS v FROM {db}.metric_samples_{r}s WHERE kind = 1"),
+        &format!("SELECT toInt64(count()) AS v FROM {db}.metric_samples_{level}s WHERE kind = 1"),
     )
     .await[0]
 }
 
-/// Runs level `r`'s view until a run writes no run row. A level after the
+/// Runs level `level`'s view until a run writes no run row. A level after the
 /// first catches up 10 of its buckets a run, so the 60 s level built from
 /// the 5 s level takes 144 runs a day: 15 days is 2,160.
-async fn until_idle(client: &ChClient, db: &str, r: u32) {
-    let view = format!("{db}.metric_samples_{r}s_mv");
-    let mut before = run_count(client, db, r).await;
+async fn until_idle(client: &ChClient, db: &str, level: u32) {
+    let view = format!("{db}.metric_samples_{level}s_mv");
+    let mut before = run_count(client, db, level).await;
     for _ in 0..4000 {
         for verb in ["START", "REFRESH", "WAIT", "STOP"] {
             exec(client, &format!("SYSTEM {verb} VIEW {view}")).await;
         }
-        let now = run_count(client, db, r).await;
+        let now = run_count(client, db, level).await;
         if now == before {
             return;
         }
         before = now;
     }
-    panic!("level {r}s still writes run rows after 4000 runs");
+    panic!("level {level}s still writes run rows after 4000 runs");
 }
 
 /// Every level after the first, in order, each by its view until idle.
 async fn build_later_by_view(client: &ChClient, ctx: &RenderCtx) {
-    for r in &ctx.rollup_levels[1..] {
-        until_idle(client, &ctx.db, *r).await;
+    for level in &ctx.rollup_levels[1..] {
+        until_idle(client, &ctx.db, *level).await;
     }
 }
 
-/// Level `r`'s view statement (a level after the first) as an insert: the
+/// Level `level`'s view statement (a level after the first) as an insert: the
 /// view's own plan, watermark and hole rule, a run capped at the end of the
 /// UTC day its first bucket ends in instead of 10 buckets on.
-fn later_level_insert(ctx: &RenderCtx, r: u32) -> String {
-    let head = format!("CREATE MATERIALIZED VIEW {}.metric_samples_{r}s_mv", ctx.db);
+fn later_level_insert(ctx: &RenderCtx, level: u32) -> String {
+    let head = format!(
+        "CREATE MATERIALIZED VIEW {}.metric_samples_{level}s_mv",
+        ctx.db
+    );
     let view = pulsus_schema::rendered_statements(ctx)
         .into_iter()
         .find(|s| s.starts_with(&head))
         .expect("the level's view");
     let body = &view[view.find("AS WITH ").expect("AS WITH") + 3..];
-    let cap = format!(", b + 9 * {r}000)");
+    let cap = format!(", b + 9 * {level}000)");
     assert_eq!(
         body.matches(&cap).count(),
         1,
         "the 10-bucket cap, once:\n{body}"
     );
     format!(
-        "INSERT INTO {}.metric_samples_{r}s\n{}",
+        "INSERT INTO {}.metric_samples_{level}s\n{}",
         ctx.db,
         body.replacen(&cap, ", (intDiv(b - 1, 86400000) + 1) * 86400000)", 1)
     )
@@ -281,13 +291,13 @@ fn later_level_insert(ctx: &RenderCtx, r: u32) -> String {
 
 /// Every level after the first, in order: its statement until one writes no run row.
 async fn build_later_by_statement(client: &ChClient, ctx: &RenderCtx) {
-    for &r in &ctx.rollup_levels[1..] {
-        let sql = later_level_insert(ctx, r);
-        let mut before = run_count(client, &ctx.db, r).await;
+    for &level in &ctx.rollup_levels[1..] {
+        let sql = later_level_insert(ctx, level);
+        let mut before = run_count(client, &ctx.db, level).await;
         let mut idle = false;
         for _ in 0..1000 {
             exec(client, &sql).await;
-            let now = run_count(client, &ctx.db, r).await;
+            let now = run_count(client, &ctx.db, level).await;
             if now == before {
                 idle = true;
                 break;
@@ -296,25 +306,26 @@ async fn build_later_by_statement(client: &ChClient, ctx: &RenderCtx) {
         }
         assert!(
             idle,
-            "level {r}s still writes run rows after 1000 statements"
+            "level {level}s still writes run rows after 1000 statements"
         );
     }
 }
 
-/// Removes level `r`'s coverage of `(a, b]`: the run rows overlapping it
+/// Removes level `level`'s coverage of `(from, until]`: the run rows overlapping it
 /// are deleted and their parts outside it written back. Data rows stay.
-async fn cut_runs(client: &ChClient, db: &str, r: u32, a: i64, b: i64) {
+async fn cut_runs(client: &ChClient, db: &str, level: u32, from: i64, until: i64) {
     // The builder writes run rows only on bucket ends, so a cut anywhere
     // else leaves coverage that no level row stands for.
     assert!(
-        a.rem_euclid(i64::from(r) * 1000) == 0 && b.rem_euclid(i64::from(r) * 1000) == 0,
-        "a cut ends on bucket ends of the {r} s level: ({a}, {b}]"
+        from.rem_euclid(i64::from(level) * 1000) == 0
+            && until.rem_euclid(i64::from(level) * 1000) == 0,
+        "a cut ends on bucket ends of the {level} s level: ({from}, {until}]"
     );
-    let table = format!("{db}.metric_samples_{r}s");
+    let table = format!("{db}.metric_samples_{level}s");
     let mut stream = client
         .query_stream::<RunPair>(
             &format!(
-                "SELECT t_last, t_end FROM {table} WHERE kind = 1 AND t_end > {a} AND t_last < {b}"
+                "SELECT t_last, t_end FROM {table} WHERE kind = 1 AND t_end > {from} AND t_last < {until}"
             ),
             &QuerySettings::new(),
         )
@@ -327,15 +338,15 @@ async fn cut_runs(client: &ChClient, db: &str, r: u32, a: i64, b: i64) {
     exec(
         client,
         &format!(
-            "ALTER TABLE {table} DELETE WHERE kind = 1 AND t_end > {a} AND t_last < {b} \
+            "ALTER TABLE {table} DELETE WHERE kind = 1 AND t_end > {from} AND t_last < {until} \
              SETTINGS mutations_sync = 2"
         ),
     )
     .await;
     for run in overlapping {
         for (lo, hi) in [
-            (run.t_last, a.min(run.t_end)),
-            (b.max(run.t_last), run.t_end),
+            (run.t_last, from.min(run.t_end)),
+            (until.max(run.t_last), run.t_end),
         ] {
             if lo < hi {
                 exec(
@@ -447,32 +458,33 @@ impl Built {
 
     /// The engine with the levels (`routed`) or without.
     async fn engine(&self, routed: bool, comment: Option<&str>) -> MetricsEngine {
-        let mut e = MetricsEngine::new(
+        let mut built_engine = MetricsEngine::new(
             self.client().await,
             Arc::clone(&self.cache),
-            engine_config(self.db(), false),
-        );
+            engine_config(self.db()),
+        )
+        .without_push();
         if routed {
-            e = e.with_rollup_levels(Arc::clone(&self.slot));
+            built_engine = built_engine.with_rollup_levels(Arc::clone(&self.slot));
         }
         if let Some(c) = comment {
-            e = e.with_query_log_comment(c);
+            built_engine = built_engine.with_query_log_comment(c);
         }
-        e
+        built_engine
     }
 
     /// Issue #579 part 4: the engine with the levels and the pushed nodes.
     async fn pushed_engine(&self, comment: Option<&str>) -> MetricsEngine {
-        let mut e = MetricsEngine::new(
+        let mut built_engine = MetricsEngine::new(
             self.client().await,
             Arc::clone(&self.cache),
-            engine_config(self.db(), true),
+            engine_config(self.db()),
         )
         .with_rollup_levels(Arc::clone(&self.slot));
         if let Some(c) = comment {
-            e = e.with_query_log_comment(c);
+            built_engine = built_engine.with_query_log_comment(c);
         }
-        e
+        built_engine
     }
 
     async fn finish(self) {
@@ -549,8 +561,11 @@ async fn warm(bootstrap: ChClient, admin: ChClient, ctx: RenderCtx, tenants: &[T
         cfg,
     ));
     cache.refresh().await.expect("refresh");
-    for t in tenants {
-        cache.refresh_tenant(t).await.expect("refresh the tenant");
+    for tenant in tenants {
+        cache
+            .refresh_tenant(tenant)
+            .await
+            .expect("refresh the tenant");
     }
     assert!(cache.is_warm());
     let slot = Arc::new(LevelSlot::new());
@@ -575,8 +590,8 @@ fn corpus_d_land(db: &str, day0: i64, days: std::ops::Range<i64>) -> Vec<String>
         day0 + days.start * DAY,
         (days.end - days.start) * 24,
     ));
-    for d in days {
-        land.push(corpus_d_day(db, day0, d));
+    for day in days {
+        land.push(corpus_d_day(db, day0, day));
     }
     land
 }
@@ -629,24 +644,24 @@ impl SharedState {
 
 enum Corpus {
     /// `corpus_d` at these levels over these days, `day0 = today() − 8 d`.
-    D((&'static [u32], &'static [u32]), std::ops::Range<i64>),
+    LevelBuilt((&'static [u32], &'static [u32]), std::ops::Range<i64>),
     /// `corpus_p(db, p_end())`.
-    P,
+    Panel,
     /// `corpus_p2(db, p_end())`.
     P2,
     /// `corpus_h(db, p_end())` (issue #810).
-    H,
+    Histograms,
 }
 
 impl Corpus {
     /// The corpus built into `db`, and its anchor.
     async fn build(&self, db: &str) -> (Built, i64) {
         match self {
-            Corpus::D(levels, days) => {
+            Corpus::LevelBuilt(levels, days) => {
                 let day0 = today() - 8 * DAY;
                 (corpus_d(db, *levels, day0, days.clone()).await, day0)
             }
-            Corpus::P => {
+            Corpus::Panel => {
                 let end = p_end();
                 (corpus_p(db, end).await, end)
             }
@@ -654,7 +669,7 @@ impl Corpus {
                 let end = p_end();
                 (corpus_p2(db, end).await, end)
             }
-            Corpus::H => {
+            Corpus::Histograms => {
                 let end = p_end();
                 (corpus_h(db, end).await, end)
             }
@@ -680,13 +695,13 @@ impl Shared {
     /// its anchor. Under the process-per-test harness each member builds a
     /// private database instead.
     async fn lease(&'static self, test: &str) -> (Built, i64) {
-        let k = self
+        let position = self
             .members
             .iter()
             .position(|m| *m == test)
             .unwrap_or_else(|| panic!("{test} is not a member of {}", self.db.name()));
         if std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test") {
-            let db = format!("{}_{k}", self.db.name());
+            let db = format!("{}_{position}", self.db.name());
             println!("{test}: private database {db}");
             return self.corpus.build(&db).await;
         }
@@ -712,7 +727,7 @@ impl Shared {
 
 static D5_8: Shared = Shared::new(
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_d5_8"),
-    Corpus::D(FIVE, 0..8),
+    Corpus::LevelBuilt(FIVE, 0..8),
     &[
         "each_served_function_is_within_its_distance_at_60s",
         "each_served_function_is_within_its_distance_at_720s",
@@ -726,7 +741,7 @@ static D5_8: Shared = Shared::new(
 );
 static D60_8: Shared = Shared::new(
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_d60_8"),
-    Corpus::D(DEFAULTS, 0..8),
+    Corpus::LevelBuilt(DEFAULTS, 0..8),
     &[
         "a_week_and_three_hours_fill_from_their_levels",
         "a_rounded_range_is_within_its_distance",
@@ -734,7 +749,7 @@ static D60_8: Shared = Shared::new(
 );
 static D60_2: Shared = Shared::new(
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_d60_2"),
-    Corpus::D(DEFAULTS, 6..8),
+    Corpus::LevelBuilt(DEFAULTS, 6..8),
     &[
         "a_range_below_the_first_level_reads_raw",
         "queries_off_the_lattice_keep_the_request_grid",
@@ -742,14 +757,16 @@ static D60_2: Shared = Shared::new(
         "explain_only_lists_the_level_read_and_its_routing",
     ],
 );
-static P: Shared = Shared::new(
+static PANEL_DATA: Shared = Shared::new(
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p"),
-    Corpus::P,
+    Corpus::Panel,
     &[
         "pushdown_on_the_request_grid_and_when_filled",
         "a_level_rate_aggregate_answers_as_in_process",
+        "a_shifted_selector_answers_as_in_process",
         "the_panel_sends_groups_not_level_rows",
         "a_vector_match_under_an_aggregate_answers_as_in_process",
+        "t_p7a_l4_a_level_answers_each_function_as_in_process",
         "unpushed_shapes_take_todays_route",
         "a_filled_request_pushes_both_reads",
         "a_panel_at_a_level_is_one_statement",
@@ -758,13 +775,14 @@ static P: Shared = Shared::new(
         "a_listed_and_an_unlisted_side_are_one_statement",
     ],
 );
-static H: Shared = Shared::new(
+static HISTOGRAM_DATA: Shared = Shared::new(
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_h810"),
-    Corpus::H,
+    Corpus::Histograms,
     &[
         "a_query_over_native_histograms_reads_raw",
         "the_histogram_count_spans_the_query",
         "a_pushed_node_over_histograms_reads_raw",
+        "a_shifted_window_counts_its_own_histograms",
         "a_raw_tail_answers_its_tail",
         "a_count_past_the_text_cap_drops_other_lists",
         "a_kept_node_is_read_again_raw",
@@ -772,6 +790,7 @@ static H: Shared = Shared::new(
         "a_kept_node_is_refused_as_before",
         "an_unrouted_join_over_histograms_falls_back",
         "a_mixed_join_falls_back_on_its_raw_side",
+        "t8_j_a_mixed_node_at_fixed_caps",
         "a_level_node_is_read_again_on_another_selectors_histograms",
         "a_mixed_node_is_read_again_one_statement_a_side",
         "a_raw_only_node_stays_pushed_in_a_raw_query",
@@ -785,9 +804,9 @@ static P2: Shared = Shared::new(
         "a_week_reads_the_two_hour_level_pushed",
         "a_pushed_node_reads_no_more_than_in_process",
         "a_side_the_cache_cannot_answer_keeps_its_series_statement",
-        "an_empty_cold_side_is_refused_as_before",
+        "an_empty_cold_side_is_charged_nothing",
         "the_lag_guard_reaches_every_statement",
-        "a_statement_at_the_cap_declines_and_one_below_pushes",
+        "a_statement_with_its_series_beside_is_pushed_at_any_cap",
     ],
 );
 
@@ -797,9 +816,9 @@ fn groups() -> [(&'static str, &'static Shared); 6] {
         ("D5_8", &D5_8),
         ("D60_8", &D60_8),
         ("D60_2", &D60_2),
-        ("P", &P),
+        ("PANEL_DATA", &PANEL_DATA),
         ("P2", &P2),
-        ("H", &H),
+        ("HISTOGRAM_DATA", &HISTOGRAM_DATA),
     ]
 }
 
@@ -872,6 +891,8 @@ impl Answer {
             .stages
             .iter()
             .filter(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined:"))
+            // Issue #989 step P9: a node pushed again raw is not a first push.
+            .filter(|s| !s.note.as_ref().is_some_and(|note| note.ends_with(P9_NOTE)))
             .map(|s| s.sql.as_str())
             .collect()
     }
@@ -890,21 +911,21 @@ impl Answer {
     fn points(&self) -> BTreeMap<(String, i64), f64> {
         let mut out = BTreeMap::new();
         match &self.result {
-            QueryResult::Matrix(m) => {
-                for s in m {
-                    let mut l = s.labels.clone();
-                    l.sort();
-                    let key = format!("{l:?}");
-                    for (t, v) in &s.points {
-                        out.insert((key.clone(), *t), *v);
+            QueryResult::Matrix(series_list) => {
+                for series in series_list {
+                    let mut labels = series.labels.clone();
+                    labels.sort();
+                    let key = format!("{labels:?}");
+                    for (time, value) in &series.points {
+                        out.insert((key.clone(), *time), *value);
                     }
                 }
             }
-            QueryResult::Vector(v) => {
-                for s in v {
-                    let mut l = s.labels.clone();
-                    l.sort();
-                    out.insert((format!("{l:?}"), 0), s.value);
+            QueryResult::Vector(samples) => {
+                for series in samples {
+                    let mut labels = series.labels.clone();
+                    labels.sort();
+                    out.insert((format!("{labels:?}"), 0), series.value);
                 }
             }
             other => panic!("unexpected result shape: {other:?}"),
@@ -915,28 +936,31 @@ impl Answer {
     /// Every series' points, floats as their bits and histograms by their
     /// `Debug` text, by labels then time.
     fn cells(&self) -> BTreeMap<(String, i64), String> {
-        fn key(l: &[(String, String)]) -> String {
-            let mut l = l.to_vec();
-            l.sort();
-            format!("{l:?}")
+        fn key(labels: &[(String, String)]) -> String {
+            let mut sorted_labels = labels.to_vec();
+            sorted_labels.sort();
+            format!("{sorted_labels:?}")
         }
         let mut out = BTreeMap::new();
         match &self.result {
-            QueryResult::Matrix(m) => {
-                for s in m {
-                    for (t, v) in &s.points {
-                        out.insert((key(&s.labels), *t), format!("{:016x}", v.to_bits()));
+            QueryResult::Matrix(series_list) => {
+                for series in series_list {
+                    for (time, value) in &series.points {
+                        out.insert(
+                            (key(&series.labels), *time),
+                            format!("{:016x}", value.to_bits()),
+                        );
                     }
                 }
             }
-            QueryResult::MatrixHist(m) => {
-                for s in m {
-                    for (t, v) in &s.points {
-                        let text = match v {
+            QueryResult::MatrixHist(series_list) => {
+                for series in series_list {
+                    for (time, value) in &series.points {
+                        let text = match value {
                             HistOrFloat::Float(f) => format!("{:016x}", f.to_bits()),
                             HistOrFloat::Hist(h) => format!("{h:?}"),
                         };
-                        out.insert((key(&s.labels), *t), text);
+                        out.insert((key(&series.labels), *time), text);
                     }
                 }
             }
@@ -946,10 +970,15 @@ impl Answer {
     }
 }
 
-async fn ask(engine: &MetricsEngine, t: &Tenant, query: &str, p: &MetricQueryParams) -> Answer {
+async fn ask(
+    engine: &MetricsEngine,
+    tenant: &Tenant,
+    query: &str,
+    params: &MetricQueryParams,
+) -> Answer {
     let expr = parse(query).expect("parse");
     let (result, annotations, explain) = engine
-        .query_explained(t, &expr, p)
+        .query_explained(tenant, &expr, params)
         .await
         .unwrap_or_else(|e| panic!("{query}: {e:?}"));
     Answer {
@@ -968,19 +997,23 @@ fn range(start: i64, end: i64, step: i64) -> MetricQueryParams {
     }
 }
 
-/// The distance of plan section 9 between a routed answer `a` and the
-/// routing-off answer `b`, one per series and step present on either.
-fn distances(a: &BTreeMap<(String, i64), f64>, b: &BTreeMap<(String, i64), f64>) -> Vec<f64> {
-    let keys: std::collections::BTreeSet<&(String, i64)> = a.keys().chain(b.keys()).collect();
+/// The distance of plan section 9 between a routed answer `answered` and the
+/// routing-off answer `expected`, one per series and step present on either.
+fn distances(
+    answered: &BTreeMap<(String, i64), f64>,
+    expected: &BTreeMap<(String, i64), f64>,
+) -> Vec<f64> {
+    let keys: std::collections::BTreeSet<&(String, i64)> =
+        answered.keys().chain(expected.keys()).collect();
     keys.into_iter()
-        .filter_map(|key| d_of(a.get(key), b.get(key)))
+        .filter_map(|key| d_of(answered.get(key), expected.get(key)))
         .collect()
 }
 
 /// Plan section 9's `d` of one series and step: 0 when both are NaN, 1
 /// when only one is (plan r9 section 5).
-fn d_of(a: Option<&f64>, b: Option<&f64>) -> Option<f64> {
-    match (a, b) {
+fn d_of(answered: Option<&f64>, expected: Option<&f64>) -> Option<f64> {
+    match (answered, expected) {
         (Some(x), Some(y)) if x.is_nan() && y.is_nan() => Some(0.0),
         (Some(x), Some(y)) if x.is_nan() || y.is_nan() => Some(1.0),
         (Some(x), Some(y)) if *y == 0.0 => Some(x.abs()),
@@ -991,19 +1024,23 @@ fn d_of(a: Option<&f64>, b: Option<&f64>) -> Option<f64> {
 }
 
 /// Nearest-rank p99 and the maximum.
-fn p99_max(d: &[f64]) -> (f64, f64) {
-    let mut d = d.to_vec();
-    d.sort_by(f64::total_cmp);
-    let n = d.len();
-    let rank = ((0.99 * n as f64).ceil() as usize).max(1) - 1;
-    (d[rank], d[n - 1])
+fn p99_max(distances: &[f64]) -> (f64, f64) {
+    let mut sorted = distances.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let count = sorted.len();
+    let rank = ((0.99 * count as f64).ceil() as usize).max(1) - 1;
+    (sorted[rank], sorted[count - 1])
 }
 
 /// `true` when both answers are equal as bits, presence included.
-fn bit_equal(a: &BTreeMap<(String, i64), f64>, b: &BTreeMap<(String, i64), f64>) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
+fn bit_equal(
+    answered: &BTreeMap<(String, i64), f64>,
+    expected: &BTreeMap<(String, i64), f64>,
+) -> bool {
+    answered.len() == expected.len()
+        && answered
+            .iter()
+            .zip(expected)
             .all(|((ka, va), (kb, vb))| ka == kb && va.to_bits() == vb.to_bits())
 }
 
@@ -1072,13 +1109,16 @@ fn bound(function: &str, kind: &str, secs: i64) -> Option<f64> {
 async fn both(
     built: &Built,
     query: &str,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     comments: Option<(&str, &str)>,
 ) -> (Answer, Answer) {
     let routed = built.engine(true, comments.map(|c| c.0)).await;
     let raw = built.engine(false, comments.map(|c| c.1)).await;
-    let t = no_tenant();
-    futures::join!(ask(&routed, &t, query, p), ask(&raw, &t, query, p))
+    let tenant = no_tenant();
+    futures::join!(
+        ask(&routed, &tenant, query, params),
+        ask(&raw, &tenant, query, params)
+    )
 }
 
 /// One level's column of B2: per function and range, the query over
@@ -1105,22 +1145,26 @@ static B2_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(B2_P
 /// Runs one B2 column, pushing its failures, its report lines and its
 /// query-log comments.
 async fn b2_column(
-    c: Column<'_>,
+    column: Column<'_>,
     failures: &mut Vec<String>,
     report: &mut Vec<String>,
     comments: &mut Vec<(String, i64, String, String)>,
 ) {
-    let secs = c.secs;
-    let p = range(c.start, c.end, secs * 1000);
+    let secs = column.secs;
+    let params = range(column.start, column.end, secs * 1000);
     // (function, kind, query)
     let mut queries: Vec<(&str, &str, String)> = Vec::new();
     for (metric, kind) in CORPUS_D_METRICS {
         if kind != "gauge" {
-            for f in ["rate", "increase"] {
-                queries.push((f, kind, format!("{f}({metric}[{}s])", 5 * secs)));
+            for function in ["rate", "increase"] {
+                queries.push((
+                    function,
+                    kind,
+                    format!("{function}({metric}[{}s])", 5 * secs),
+                ));
             }
         }
-        for f in [
+        for function in [
             "max_over_time",
             "min_over_time",
             "sum_over_time",
@@ -1128,63 +1172,71 @@ async fn b2_column(
             "present_over_time",
             "absent_over_time",
         ] {
-            for r in [secs, 5 * secs] {
-                queries.push((f, kind, format!("{f}({metric}[{r}s])")));
+            for range_secs in [secs, 5 * secs] {
+                queries.push((
+                    function,
+                    kind,
+                    format!("{function}({metric}[{range_secs}s])"),
+                ));
             }
         }
         if kind == "gauge" {
-            for r in [secs, 5 * secs] {
+            for range_secs in [secs, 5 * secs] {
                 queries.push((
                     "avg_over_time",
                     kind,
-                    format!("avg_over_time({metric}[{r}s])"),
+                    format!("avg_over_time({metric}[{range_secs}s])"),
                 ));
             }
         }
     }
     let kept = |x: BTreeMap<(String, i64), f64>| -> BTreeMap<(String, i64), f64> {
-        x.into_iter().filter(|((_, t), _)| *t >= c.from).collect()
+        x.into_iter()
+            .filter(|((_, t), _)| *t >= column.from)
+            .collect()
     };
-    let mut answers = futures::stream::iter(queries.iter().enumerate())
-        .map(|(qi, (_, _, query))| {
-            let on_c = format!("{}_{secs}_{qi}_on", c.run);
-            let off_c = format!("{}_{secs}_{qi}_off", c.run);
-            let p = &p;
-            async move {
-                let _slot = B2_SLOTS
-                    .acquire()
-                    .await
-                    .expect("the semaphore is never closed");
-                let ab = both(c.built, query, p, Some((&on_c, &off_c))).await;
-                (on_c, off_c, ab)
-            }
-        })
-        .buffered(B2_PAIRS);
-    let mut each = queries.iter();
-    while let Some((on_c, off_c, (a, b))) = answers.next().await {
-        let (function, kind, query) = each.next().expect("one answer a query");
+    let numbered: Vec<(usize, &String)> = queries
+        .iter()
+        .map(|(.., query)| query)
+        .enumerate()
+        .collect();
+    let answers = side_by_side(&numbered, B2_PAIRS, async |(number, query)| {
+        let on_c = format!("{}_{secs}_{number}_on", column.run);
+        let off_c = format!("{}_{secs}_{number}_off", column.run);
+        let _slot = B2_SLOTS
+            .acquire()
+            .await
+            .expect("the semaphore is never closed");
+        let ab = both(column.built, query, &params, Some((&on_c, &off_c))).await;
+        (on_c, off_c, ab)
+    })
+    .await;
+    assert_eq!(answers.len(), queries.len(), "one answer pair a query");
+    for ((function, kind, query), (on_c, off_c, (routed_answer, raw_answer))) in
+        queries.iter().zip(answers)
+    {
         comments.push((query.clone(), secs, on_c, off_c));
-        let route = a.stages("rollup_route");
+        let route = routed_answer.stages("rollup_route");
         let table = format!("metric_samples_{secs}s,");
-        if !route.iter().any(|n| n.starts_with(&table)) || !a.explain.rollup {
+        if !route.iter().any(|n| n.starts_with(&table)) || !routed_answer.explain.rollup {
             failures.push(format!(
                 "{query} at {secs}s: not served from {table} (route {route:?}, rollup {})",
-                a.explain.rollup
+                routed_answer.explain.rollup
             ));
             continue;
         }
-        let (pa, pb) = (kept(a.points()), kept(b.points()));
-        let d = distances(&pa, &pb);
-        if d.is_empty() {
+        let (pa, pb) = (kept(routed_answer.points()), kept(raw_answer.points()));
+        let apart = distances(&pa, &pb);
+        if apart.is_empty() {
             report.push(format!(
                 "{function:<18} {query:<40} {secs:>6}s (no points on either route)"
             ));
             continue;
         }
-        let (p99, max) = p99_max(&d);
+        let (p99, max) = p99_max(&apart);
         report.push(format!(
             "{function:<18} {query:<40} {secs:>6}s {kind:<7} n {:>7} p99 {p99:.6e} max {max:.6e}",
-            d.len()
+            apart.len()
         ));
         match bound(function, kind, secs) {
             Some(limit) if p99 > limit => failures.push(format!(
@@ -1432,7 +1484,7 @@ async fn the_unrouted_classes_read_raw() {
         }
     }
     let built = build(db, FIVE, &land, lo, end, &[]).await;
-    let p = range(end - 6 * HOUR, end, 12 * MIN);
+    let params = range(end - 6 * HOUR, end, 12 * MIN);
     let routed = built.engine(true, None).await;
     let raw = built.engine(false, None).await;
 
@@ -1444,67 +1496,85 @@ async fn the_unrouted_classes_read_raw() {
         r#"rate({__name__="rollup_f",__name__="rollup_f"}[1h])"#,
         "histogram_count(rate(rollup_mixed[1h]))",
     ] {
-        let a = ask(&routed, &no_tenant(), query, &p).await;
-        let b = ask(&raw, &no_tenant(), query, &p).await;
-        assert!(a.stages("rollup_route").is_empty(), "{query}: routed");
-        assert_eq!(canonical(&a.result), canonical(&b.result), "{query}");
+        let routed_answer = ask(&routed, &no_tenant(), query, &params).await;
+        let raw_answer = ask(&raw, &no_tenant(), query, &params).await;
         assert!(
-            !canonical(&b.result).is_empty(),
+            routed_answer.stages("rollup_route").is_empty(),
+            "{query}: routed"
+        );
+        assert_eq!(
+            canonical(&routed_answer.result),
+            canonical(&raw_answer.result),
+            "{query}"
+        );
+        assert!(
+            !canonical(&raw_answer.result).is_empty(),
             "{query}: an empty answer proves nothing"
         );
     }
 
     // The cache cannot answer: a cold cache resolves by SQL.
     let cold = Arc::new(LabelCache::new(built.client().await, cache_config(db)));
-    let cold_routed = MetricsEngine::new(
-        built.client().await,
-        Arc::clone(&cold),
-        engine_config(db, false),
-    )
-    .with_rollup_levels(Arc::clone(&built.slot));
-    let cold_raw = MetricsEngine::new(built.client().await, cold, engine_config(db, false));
-    let a = ask(&cold_routed, &no_tenant(), "rate(rollup_f[1h])", &p).await;
-    let warm = ask(&routed, &no_tenant(), "rate(rollup_f[1h])", &p).await;
-    let b = ask(&cold_raw, &no_tenant(), "rate(rollup_f[1h])", &p).await;
-    assert!(!a.stages("rollup_route").is_empty(), "SqlFallback: routed");
-    assert!(!canonical(&b.result).is_empty(), "SqlFallback: an answer");
+    let cold_routed =
+        MetricsEngine::new(built.client().await, Arc::clone(&cold), engine_config(db))
+            .without_push()
+            .with_rollup_levels(Arc::clone(&built.slot));
+    let cold_raw = MetricsEngine::new(built.client().await, cold, engine_config(db)).without_push();
+    let routed_answer = ask(&cold_routed, &no_tenant(), "rate(rollup_f[1h])", &params).await;
+    let warm = ask(&routed, &no_tenant(), "rate(rollup_f[1h])", &params).await;
+    let raw_answer = ask(&cold_raw, &no_tenant(), "rate(rollup_f[1h])", &params).await;
+    assert!(
+        !routed_answer.stages("rollup_route").is_empty(),
+        "SqlFallback: routed"
+    );
+    assert!(
+        !canonical(&raw_answer.result).is_empty(),
+        "SqlFallback: an answer"
+    );
     assert_eq!(
-        canonical(&a.result),
+        canonical(&routed_answer.result),
         canonical(&warm.result),
         "SqlFallback: the warm cache's route"
     );
 
     // The mixed metric (issue #810, D9): a routed selector meets a
     // native-histogram sample, so the whole query is read raw.
-    let a = ask(&routed, &no_tenant(), "rate(rollup_mixed[1h])", &p).await;
-    let b = ask(&raw, &no_tenant(), "rate(rollup_mixed[1h])", &p).await;
-    assert!(!a.explain.rollup, "the mixed metric is read raw");
+    let routed_answer = ask(&routed, &no_tenant(), "rate(rollup_mixed[1h])", &params).await;
+    let raw_answer = ask(&raw, &no_tenant(), "rate(rollup_mixed[1h])", &params).await;
     assert!(
-        a.stages("rollup_piece")
+        !routed_answer.explain.rollup,
+        "the mixed metric is read raw"
+    );
+    assert!(
+        routed_answer
+            .stages("rollup_piece")
             .iter()
             .any(|n| n.starts_with("native histograms: read raw")),
         "{:?}",
-        a.stages("rollup_piece")
+        routed_answer.stages("rollup_piece")
     );
-    assert!(!canonical(&b.result).is_empty());
+    assert!(!canonical(&raw_answer.result).is_empty());
     assert_eq!(
-        canonical(&a.result),
-        canonical(&b.result),
+        canonical(&routed_answer.result),
+        canonical(&raw_answer.result),
         "the whole answer"
     );
 
     // The histogram-only metric: routed, served by nothing.
-    let a = ask(&routed, &no_tenant(), "rate(rollup_hist[1h])", &p).await;
-    let b = ask(&raw, &no_tenant(), "rate(rollup_hist[1h])", &p).await;
+    let routed_answer = ask(&routed, &no_tenant(), "rate(rollup_hist[1h])", &params).await;
+    let raw_answer = ask(&raw, &no_tenant(), "rate(rollup_hist[1h])", &params).await;
     assert!(
-        !a.stages("rollup_route").is_empty(),
+        !routed_answer.stages("rollup_route").is_empty(),
         "the histogram-only metric is routed"
     );
     assert!(
-        !a.explain.rollup,
+        !routed_answer.explain.rollup,
         "nothing was served from a level: raw-exact"
     );
-    assert_eq!(canonical(&a.result), canonical(&b.result));
+    assert_eq!(
+        canonical(&routed_answer.result),
+        canonical(&raw_answer.result)
+    );
 
     // T11 (issue #810, D9): a pushed node over the mixed metric is its own
     // statement, which reads no level, then one statement read raw.
@@ -1512,13 +1582,13 @@ async fn the_unrouted_classes_read_raw() {
     let pushed = MetricsEngine::new(
         built.client().await,
         Arc::clone(&built.cache),
-        engine_config(db, true),
+        engine_config(db),
     )
     .with_rollup_levels(Arc::clone(&built.slot))
     .with_query_log_comment(&comment);
-    let q = "sum by (s) (rate(rollup_mixed[1h]))";
-    let a = ask(&pushed, &no_tenant(), q, &p).await;
-    let b = ask(&raw, &no_tenant(), q, &p).await;
+    let query = "sum by (s) (rate(rollup_mixed[1h]))";
+    let answer = ask(&pushed, &no_tenant(), query, &params).await;
+    let raw_answer = ask(&raw, &no_tenant(), query, &params).await;
     let sent = logged(&built.admin, &comment).await;
     let tables: Vec<&Vec<String>> = sent.iter().map(|r| &r.tables).collect();
     assert_eq!(sent.len(), 2, "T11: statements {tables:?}");
@@ -1529,8 +1599,12 @@ async fn the_unrouted_classes_read_raw() {
                 .contains(&format!("{db}.metric_hist_samples")),
         "T11: the second reads raw: {tables:?}"
     );
-    assert!(!vector_or_matrix(&b).is_empty(), "T11: an answer");
-    assert_eq!(vector_or_matrix(&a), vector_or_matrix(&b), "T11: as raw");
+    assert!(!vector_or_matrix(&raw_answer).is_empty(), "T11: an answer");
+    assert_eq!(
+        vector_or_matrix(&answer),
+        vector_or_matrix(&raw_answer),
+        "T11: as raw"
+    );
     built.finish().await;
 }
 
@@ -1550,19 +1624,32 @@ async fn a_level_added_later_is_used() {
         7..8,
     )
     .await;
-    let p = range(end - 6 * HOUR, end, 5 * MIN);
+    let params = range(end - 6 * HOUR, end, 5 * MIN);
     let query = "max_over_time(c_normal[5m])";
-    let a = ask(&built.engine(true, None).await, &no_tenant(), query, &p).await;
-    let b = ask(&built.engine(false, None).await, &no_tenant(), query, &p).await;
+    let routed_answer = ask(
+        &built.engine(true, None).await,
+        &no_tenant(),
+        query,
+        &params,
+    )
+    .await;
+    let raw_answer = ask(
+        &built.engine(false, None).await,
+        &no_tenant(),
+        query,
+        &params,
+    )
+    .await;
     assert!(
-        a.stages("rollup_route")
+        routed_answer
+            .stages("rollup_route")
             .iter()
             .any(|n| n.starts_with("metric_samples_300s,")),
         "{:?}",
-        a.stages("rollup_route")
+        routed_answer.stages("rollup_route")
     );
     assert!(
-        bit_equal(&a.points(), &b.points()),
+        bit_equal(&routed_answer.points(), &raw_answer.points()),
         "max_over_time is bit-equal"
     );
     built.finish().await;
@@ -1582,7 +1669,7 @@ fn b10_land(db: &str, t0: i64) -> Vec<String> {
         ),
         ("b", 15_000, "1"),
     ] {
-        let n = 3 * HOUR / scrape;
+        let scrapes = 3 * HOUR / scrape;
         out.push(format!(
             "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
              SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'rollup_b10', {fp}, \
@@ -1595,7 +1682,7 @@ fn b10_land(db: &str, t0: i64) -> Vec<String> {
                SELECT toUInt32(a.number) AS s, toInt64(b.number) AS i, \
                       toInt64({t0}) + i * {scrape} + toInt64(cityHash64(s, i) % 1000) + 1 AS t, \
                       toFloat64(i % 37) * 3 + toFloat64(cityHash64(s, i, 1) % 3) AS v \
-               FROM numbers(200) AS a, numbers({n}) AS b) \
+               FROM numbers(200) AS a, numbers({scrapes}) AS b) \
              WHERE {keep}"
         ));
     }
@@ -1627,27 +1714,33 @@ async fn a_sparse_counter_keeps_its_steps() {
     build_first(&admin, &ctx, t0, t0 + 3 * HOUR, MIN).await;
     let built = warm(bootstrap, admin, ctx, &[tenant("a"), tenant("b")]).await;
 
-    let p = range(t0 + 10 * MIN, t0 + 3 * HOUR, MIN);
+    let params = range(t0 + 10 * MIN, t0 + 3 * HOUR, MIN);
     for org in ["a", "b"] {
-        let a = ask(
+        let routed_answer = ask(
             &built.engine(true, None).await,
             &tenant(org),
             "increase(rollup_b10[5m])",
-            &p,
+            &params,
         )
         .await;
-        let b = ask(
+        let raw_answer = ask(
             &built.engine(false, None).await,
             &tenant(org),
             "increase(rollup_b10[5m])",
-            &p,
+            &params,
         )
         .await;
-        assert!(a.explain.rollup, "tenant {org}: served from the level");
-        let d = distances(&a.points(), &b.points());
-        assert!(!d.is_empty());
-        let (p99, max) = p99_max(&d);
-        println!("B10 tenant {org}: n {} p99 {p99:e} max {max:e}", d.len());
+        assert!(
+            routed_answer.explain.rollup,
+            "tenant {org}: served from the level"
+        );
+        let apart = distances(&routed_answer.points(), &raw_answer.points());
+        assert!(!apart.is_empty());
+        let (p99, max) = p99_max(&apart);
+        println!(
+            "B10 tenant {org}: n {} p99 {p99:e} max {max:e}",
+            apart.len()
+        );
         assert!(
             p99 <= 0.42,
             "tenant {org}: p99 {p99:e} above the sparse 60 s bound"
@@ -1668,10 +1761,10 @@ const NAN_B: u64 = 9_221_120_237_041_090_562;
 /// every gauge resumes two buckets later. `s2_c` is a counter rising by
 /// 10 a scrape from `b − 11 res`, with a stale marker in `B` and its next
 /// sample 15 s after it, 30 higher: S1's `c1` shape.
-fn s2_series(e: i64, res: i64) -> Vec<(&'static str, i64, u64)> {
-    let b = e - 3 * res;
-    let st = b - (res / 3).min(150_000);
-    let resume = b + 2 * res - res / 2;
+fn s2_series(end_s: i64, res: i64) -> Vec<(&'static str, i64, u64)> {
+    let start_s = end_s - 3 * res;
+    let st = start_s - (res / 3).min(150_000);
+    let resume = start_s + 2 * res - res / 2;
     let mut out = vec![
         ("s2_g1", st - 15_000, 5f64.to_bits()),
         ("s2_g1", st, STALE_BITS),
@@ -1682,23 +1775,23 @@ fn s2_series(e: i64, res: i64) -> Vec<(&'static str, i64, u64)> {
         ("s2_g4", st - 15_000, f64::NAN.to_bits()),
         ("s2_g4", st, 7f64.to_bits()),
     ];
-    for g in ["s2_g1", "s2_g2", "s2_g3", "s2_g4"] {
-        out.push((g, resume, 9f64.to_bits()));
+    for metric in ["s2_g1", "s2_g2", "s2_g3", "s2_g4"] {
+        out.push((metric, resume, 9f64.to_bits()));
     }
-    let mut t = b - 11 * res + 7_000;
-    let mut v = 0.0f64;
-    while t < st {
-        out.push(("s2_c", t, v.to_bits()));
-        v += 10.0;
-        t += SCRAPE;
+    let mut time = start_s - 11 * res + 7_000;
+    let mut value = 0.0f64;
+    while time < st {
+        out.push(("s2_c", time, value.to_bits()));
+        value += 10.0;
+        time += SCRAPE;
     }
     out.push(("s2_c", st, STALE_BITS));
-    let mut v = v - 10.0 + 30.0;
-    let mut t = st + SCRAPE;
-    while t <= e {
-        out.push(("s2_c", t, v.to_bits()));
-        v += 10.0;
-        t += SCRAPE;
+    let mut value = value - 10.0 + 30.0;
+    let mut time = st + SCRAPE;
+    while time <= end_s {
+        out.push(("s2_c", time, value.to_bits()));
+        value += 10.0;
+        time += SCRAPE;
     }
     out
 }
@@ -1716,8 +1809,8 @@ fn s2_series(e: i64, res: i64) -> Vec<(&'static str, i64, u64)> {
 async fn stale_and_nan_read_as_raw() {
     skip_unless_live!();
     let db = DB_S2.name();
-    let e = today();
-    let d = e - DAY;
+    let end_s = today();
+    let day = end_s - DAY;
     let levels = [60i64, 720, 7200, 86400];
     let mut land = vec![format!(
         "CREATE TABLE {db}.rd_s2 ENGINE = Memory AS \
@@ -1736,22 +1829,22 @@ async fn stale_and_nan_read_as_raw() {
          SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, metric, fp, \
                 toInt64({}) + toInt64(n.number) * {HOUR} + 1000, labels, 0 \
          FROM {db}.rd_s2, numbers({}) AS n",
-        e - 15 * DAY,
+        end_s - 15 * DAY,
         15 * 24
     ));
     let mut samples: Vec<(String, String, i64, u64)> = Vec::new();
     for res in levels {
-        for (m, t, v) in s2_series(e, res * 1000) {
-            samples.push((m.to_string(), (res).to_string(), t, v));
+        for (metric, time, value) in s2_series(end_s, res * 1000) {
+            samples.push((metric.to_string(), (res).to_string(), time, value));
         }
     }
     // `c4`: 100 at `D − 86,430,000`, a stale marker at `D − 15 s`, 130 at `D`.
-    for (t, v) in [
-        (d - 86_430_000, 100f64.to_bits()),
-        (d - 15_000, STALE_BITS),
-        (d, 130f64.to_bits()),
+    for (time, value) in [
+        (day - 86_430_000, 100f64.to_bits()),
+        (day - 15_000, STALE_BITS),
+        (day, 130f64.to_bits()),
     ] {
-        samples.push(("s2_c".to_string(), "c4".to_string(), t, v));
+        samples.push(("s2_c".to_string(), "c4".to_string(), time, value));
     }
     for chunk in samples.chunks(2_000) {
         let values: Vec<String> = chunk
@@ -1781,101 +1874,107 @@ async fn stale_and_nan_read_as_raw() {
         exec(&admin, sql).await;
     }
     // The first level by one run over the whole corpus.
-    build_first(&admin, &ctx, e - 15 * DAY, e, 15 * DAY).await;
+    build_first(&admin, &ctx, end_s - 15 * DAY, end_s, 15 * DAY).await;
     build_later_by_statement(&admin, &ctx).await;
     let built = warm(bootstrap, admin, ctx, &[]).await;
 
     let mut failures = Vec::new();
     for secs in levels {
         let res = secs * 1000;
-        let b = e - 3 * res;
-        let p = range(e - band(secs), e, res);
+        let band_start = end_s - 3 * res;
+        let params = range(end_s - band(secs), end_s, res);
         let sel = |m: &str| format!("{m}{{lvl=\"{secs}\"}}");
-        for g in ["s2_g1", "s2_g2", "s2_g3", "s2_g4"] {
-            let mut bit_equal_queries = vec![sel(g), format!("timestamp({})", sel(g))];
-            for f in [
+        for metric in ["s2_g1", "s2_g2", "s2_g3", "s2_g4"] {
+            let mut bit_equal_queries = vec![sel(metric), format!("timestamp({})", sel(metric))];
+            for function in [
                 "last_over_time",
                 "present_over_time",
                 "absent_over_time",
                 "max_over_time",
                 "min_over_time",
             ] {
-                for r in [secs, 5 * secs] {
-                    bit_equal_queries.push(format!("{f}({}[{r}s])", sel(g)));
+                for range_secs in [secs, 5 * secs] {
+                    bit_equal_queries.push(format!("{function}({}[{range_secs}s])", sel(metric)));
                 }
             }
-            for q in &bit_equal_queries {
-                let (a, raw) = both(&built, q, &p, None).await;
-                if a.stages("rollup_route").is_empty() {
-                    failures.push(format!("{q} at {secs}s: not routed"));
+            for query in &bit_equal_queries {
+                let (routed_answer, raw) = both(&built, query, &params, None).await;
+                if routed_answer.stages("rollup_route").is_empty() {
+                    failures.push(format!("{query} at {secs}s: not routed"));
                 }
-                let (ca, cb) = (vector_or_matrix(&a), vector_or_matrix(&raw));
+                let (ca, cb) = (vector_or_matrix(&routed_answer), vector_or_matrix(&raw));
                 if ca != cb {
-                    failures.push(format!("{q} at {secs}s: routed {ca:?}, raw {cb:?}"));
+                    failures.push(format!("{query} at {secs}s: routed {ca:?}, raw {cb:?}"));
                 }
             }
-            for f in ["sum_over_time", "avg_over_time"] {
-                for r in [secs, 5 * secs] {
-                    let q = format!("{f}({}[{r}s])", sel(g));
-                    let (a, raw) = both(&built, &q, &p, None).await;
-                    let (pa, pb) = (a.points(), raw.points());
-                    let limit = if f == "sum_over_time" {
+            for function in ["sum_over_time", "avg_over_time"] {
+                for range_secs in [secs, 5 * secs] {
+                    let query = format!("{function}({}[{range_secs}s])", sel(metric));
+                    let (routed_answer, raw) = both(&built, &query, &params, None).await;
+                    let (pa, pb) = (routed_answer.points(), raw.points());
+                    let limit = if function == "sum_over_time" {
                         1e-12
                     } else {
                         bound("avg_over_time", "gauge", secs).expect("avg bound")
                     };
                     let keys: std::collections::BTreeSet<_> = pa.keys().chain(pb.keys()).collect();
-                    for k in keys {
-                        let dk = d_of(pa.get(k), pb.get(k)).unwrap_or(0.0);
+                    for key in keys {
+                        let dk = d_of(pa.get(key), pb.get(key)).unwrap_or(0.0);
                         if dk > limit {
                             failures.push(format!(
-                                "{q} at {secs}s {k:?}: routed {:?}, raw {:?}",
-                                pa.get(k),
-                                pb.get(k)
+                                "{query} at {secs}s {key:?}: routed {:?}, raw {:?}",
+                                pa.get(key),
+                                pb.get(key)
                             ));
                         }
                     }
                 }
             }
         }
-        let q = format!("increase({}[{}s])", sel("s2_c"), 5 * secs);
-        let (a, raw) = both(&built, &q, &p, None).await;
+        let query = format!("increase({}[{}s])", sel("s2_c"), 5 * secs);
+        let (routed_answer, raw) = both(&built, &query, &params, None).await;
         // The steps from `b − 5 res`, part B's range: an earlier window
         // holds the counter's first sample, which part B never compared.
-        let from = b - 5 * res;
+        let from = band_start - 5 * res;
         let kept = |x: BTreeMap<(String, i64), f64>| -> BTreeMap<(String, i64), f64> {
             x.into_iter().filter(|((_, t), _)| *t >= from).collect()
         };
-        let (pa, pb) = (kept(a.points()), kept(raw.points()));
+        let (pa, pb) = (kept(routed_answer.points()), kept(raw.points()));
         let dist = distances(&pa, &pb);
-        assert!(!dist.is_empty(), "{q}: no points on either route");
+        assert!(!dist.is_empty(), "{query}: no points on either route");
         let (p99, max) = p99_max(&dist);
         let limit = bound("increase", "normal", secs).expect("a counter bound");
         println!(
-            "S2 {q}: n {} p99 {p99:e} max {max:e} bound {limit:e}",
+            "S2 {query}: n {} p99 {p99:e} max {max:e} bound {limit:e}",
             dist.len()
         );
         let keys: std::collections::BTreeSet<_> = pa.keys().chain(pb.keys()).collect();
-        for k in keys {
-            if d_of(pa.get(k), pb.get(k)).is_some_and(|x| x > limit) {
+        for key in keys {
+            if d_of(pa.get(key), pb.get(key)).is_some_and(|x| x > limit) {
                 println!(
-                    "S2 {q} step b{:+}s: routed {:?}, raw {:?}",
-                    (k.1 - b) / 1000,
-                    pa.get(k),
-                    pb.get(k)
+                    "S2 {query} step b{:+}s: routed {:?}, raw {:?}",
+                    (key.1 - band_start) / 1000,
+                    pa.get(key),
+                    pb.get(key)
                 );
             }
         }
         if p99 > limit {
-            failures.push(format!("{q}: p99 {p99:e} above {limit:e}"));
+            failures.push(format!("{query}: p99 {p99:e} above {limit:e}"));
         }
         if secs == 60 {
             // The step whose window holds the first sample after the
             // marker counts the 30 step, as raw does.
-            let st = b - (res / 3).min(150_000);
-            let t = ((st + SCRAPE - 1).div_euclid(res) + 1) * res;
-            let at = pa.iter().find(|((_, s), _)| *s == t).map(|(_, v)| *v);
-            let raw_at = pb.iter().find(|((_, s), _)| *s == t).map(|(_, v)| *v);
+            let st = band_start - (res / 3).min(150_000);
+            let step_time = ((st + SCRAPE - 1).div_euclid(res) + 1) * res;
+            let at = pa
+                .iter()
+                .find(|((_, s), _)| *s == step_time)
+                .map(|(_, v)| *v);
+            let raw_at = pb
+                .iter()
+                .find(|((_, s), _)| *s == step_time)
+                .map(|(_, v)| *v);
             println!("S2 60 s step holding the resumed sample: routed {at:?}, raw {raw_at:?}");
             let close = match (at, raw_at) {
                 (Some(x), Some(y)) => (x - y).abs() / y.abs() <= limit && x >= 30.0,
@@ -1883,17 +1982,19 @@ async fn stale_and_nan_read_as_raw() {
             };
             if !close {
                 failures.push(format!(
-                    "{q}: at the resumed step routed {at:?}, raw {raw_at:?}"
+                    "{query}: at the resumed step routed {at:?}, raw {raw_at:?}"
                 ));
             }
         }
         // `c4`, at `D`, the last time of a range in the level's band.
-        let q = format!("increase(s2_c{{lvl=\"c4\"}}[{}s])", 5 * secs);
-        let (a, raw) = both(&built, &q, &range(d - band(secs), d, res), None).await;
-        let value = |x: &Answer| {
-            x.points()
+        let query = format!("increase(s2_c{{lvl=\"c4\"}}[{}s])", 5 * secs);
+        let (routed_answer, raw) =
+            both(&built, &query, &range(day - band(secs), day, res), None).await;
+        let value = |answer: &Answer| {
+            answer
+                .points()
                 .into_iter()
-                .find(|((_, t), _)| *t == d)
+                .find(|((_, t), _)| *t == day)
                 .map(|(_, v)| v.to_bits())
         };
         let want: (Option<u64>, Option<u64>) = match secs {
@@ -1901,7 +2002,7 @@ async fn stale_and_nan_read_as_raw() {
             720 | 7200 => (Some(0f64.to_bits()), None),
             _ => (Some(0f64.to_bits()), Some(45f64.to_bits())),
         };
-        let got = (value(&a), value(&raw));
+        let got = (value(&routed_answer), value(&raw));
         println!(
             "S2 c4 at {secs}s: routed {:?}, raw {:?}",
             got.0.map(f64::from_bits),
@@ -1909,11 +2010,30 @@ async fn stale_and_nan_read_as_raw() {
         );
         if got != want {
             failures.push(format!(
-                "{q}: routed {:?}, raw {:?}, want {:?}",
+                "{query}: routed {:?}, raw {:?}, want {:?}",
                 got.0.map(f64::from_bits),
                 got.1.map(f64::from_bits),
                 (want.0.map(f64::from_bits), want.1.map(f64::from_bits))
             ));
+        }
+    }
+    // **T-P7a-L5** (issue #989 step P7a): the same shapes under an aggregate,
+    // computed from the level's rows, are the evaluator's over those rows.
+    let pushed = built.pushed_engine(None).await;
+    let routed = built.engine(true, None).await;
+    for secs in levels {
+        let params = range(end_s - band(secs), end_s, secs * 1000);
+        for metric in ["s2_g1", "s2_g2", "s2_g3", "s2_g4", "s2_c"] {
+            for (function, exact) in LEVEL_FUNCTIONS {
+                for range_secs in [secs, 5 * secs] {
+                    let query = format!(
+                        "max by (lvl) ({function}({metric}{{lvl=\"{secs}\"}}[{range_secs}s]))"
+                    );
+                    failures.extend(
+                        level_against_in_process(&pushed, &routed, &query, &params, exact).await,
+                    );
+                }
+            }
         }
     }
     // The size of the flags column, plan r9 section 6.
@@ -1924,13 +2044,13 @@ async fn stale_and_nan_read_as_raw() {
         compressed: u64,
         uncompressed: u64,
     }
-    for r in [60, 720, 7200, 86400] {
+    for range_secs in [60, 720, 7200, 86400] {
         exec(
             &built.admin,
             &format!(
-                "CREATE TABLE {db}.size_{r} ENGINE = MergeTree ORDER BY (org_id, fingerprint, t_end) \
+                "CREATE TABLE {db}.size_{range_secs} ENGINE = MergeTree ORDER BY (org_id, fingerprint, t_end) \
                  SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0 \
-                 AS SELECT * FROM {db}.metric_samples_{r}s"
+                 AS SELECT * FROM {db}.metric_samples_{range_secs}s"
             ),
         )
         .await;
@@ -1962,17 +2082,20 @@ async fn stale_and_nan_read_as_raw() {
 }
 
 /// An answer's cells, a vector's samples at time 0, floats as their bits.
-fn vector_or_matrix(x: &Answer) -> BTreeMap<(String, i64), String> {
-    match &x.result {
-        QueryResult::Vector(v) => v
+fn vector_or_matrix(answer: &Answer) -> BTreeMap<(String, i64), String> {
+    match &answer.result {
+        QueryResult::Vector(samples) => samples
             .iter()
-            .map(|s| {
-                let mut l = s.labels.clone();
-                l.sort();
-                ((format!("{l:?}"), 0), format!("{:016x}", s.value.to_bits()))
+            .map(|sample| {
+                let mut labels = sample.labels.clone();
+                labels.sort();
+                (
+                    (format!("{labels:?}"), 0),
+                    format!("{:016x}", sample.value.to_bits()),
+                )
             })
             .collect(),
-        _ => x.cells(),
+        _ => answer.cells(),
     }
 }
 
@@ -2005,16 +2128,17 @@ async fn a_week_reads_two_hour_rows() {
         let slot = Arc::clone(&built.slot);
         let db = db.clone();
         async move {
-            let mut e = MetricsEngine::new(
+            let mut engine = MetricsEngine::new(
                 ChClient::new(test_config(&db)).await.expect("connect"),
                 cache,
-                engine_config(&db, false),
+                engine_config(&db),
             )
+            .without_push()
             .with_query_log_comment(&comment);
             if routed {
-                e = e.with_rollup_levels(slot);
+                engine = engine.with_rollup_levels(slot);
             }
-            e
+            engine
         }
     };
 
@@ -2027,7 +2151,7 @@ async fn a_week_reads_two_hour_rows() {
     ] {
         let end = day0 + 8 * DAY - 2 * HOUR + shift;
         let start = end - 7 * DAY;
-        let p = range(start, end, res);
+        let params = range(start, end, res);
         let times: Vec<i64> = (0..85).map(|k| start + k * res).collect();
         for (qi, (query, kind)) in [
             ("max_over_time(g[2h])", None),
@@ -2036,14 +2160,14 @@ async fn a_week_reads_two_hour_rows() {
         .into_iter()
         .enumerate()
         {
-            let a = ask(
+            let answer = ask(
                 &engine(true, format!("{run}_{shift}_{qi}_on")).await,
                 &no_tenant(),
                 query,
-                &p,
+                &params,
             )
             .await;
-            let series = per_series(&a);
+            let series = per_series(&answer);
             assert!(!series.is_empty(), "{query} +{shift}: no series");
             // Issue #810 (§3): shifted, the 85th point is in the 2 h bucket
             // after `end`, which nothing after the last step reads:
@@ -2054,10 +2178,10 @@ async fn a_week_reads_two_hour_rows() {
             } else {
                 &times[..84]
             };
-            for (l, ts) in &series {
-                assert_eq!(ts, want_times, "{query} +{shift} {l}: start + k × 2 h");
+            for (labels, ts) in &series {
+                assert_eq!(ts, want_times, "{query} +{shift} {labels}: start + k × 2 h");
             }
-            let stages = &a.explain.stages;
+            let stages = &answer.explain.stages;
             let resolved = stages
                 .iter()
                 .find(|s| s.name == "series_resolution")
@@ -2078,7 +2202,7 @@ async fn a_week_reads_two_hour_rows() {
                 "{query}: the rollup_piece statement names the looked-up series: {}",
                 hydrated.sql
             );
-            let route = a.stages("rollup_route");
+            let route = answer.stages("rollup_route");
             assert!(
                 route
                     .iter()
@@ -2090,7 +2214,7 @@ async fn a_week_reads_two_hour_rows() {
             // Shifted, the 85th point is the newest step answered: no step
             // after the newest built bucket is
             // (`a_panel_at_a_level_ends_at_the_newest_built_bucket`).
-            let pa = only(&a.points(), |x| shift == 0 || x <= times[83]);
+            let pa = only(&answer.points(), |x| shift == 0 || x <= times[83]);
             let pb = if shift == 0 {
                 ask(&off, &no_tenant(), query, &range(start, end, res))
                     .await
@@ -2108,10 +2232,13 @@ async fn a_week_reads_two_hour_rows() {
             match kind {
                 None => assert!(bit_equal(&pa, &pb), "{query} +{shift}: bit-equal"),
                 Some(kind) => {
-                    let d = distances(&pa, &pb);
-                    let (p99, max) = p99_max(&d);
+                    let apart = distances(&pa, &pb);
+                    let (p99, max) = p99_max(&apart);
                     let limit = bound("rate", kind, level).expect("a counter kind");
-                    println!("T4 {query} +{shift}: n {} p99 {p99:e} max {max:e}", d.len());
+                    println!(
+                        "T4 {query} +{shift}: n {} p99 {p99:e} max {max:e}",
+                        apart.len()
+                    );
                     assert!(
                         p99 <= limit,
                         "{query} +{shift}: p99 {p99:e} above {limit:e}"
@@ -2127,10 +2254,10 @@ async fn a_week_reads_two_hour_rows() {
 }
 
 /// The answer's points per series label set.
-fn per_series(x: &Answer) -> BTreeMap<String, Vec<i64>> {
+fn per_series(answer: &Answer) -> BTreeMap<String, Vec<i64>> {
     let mut out: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-    for (l, t) in x.points().keys() {
-        out.entry(l.clone()).or_default().push(*t);
+    for (labels, time) in answer.points().keys() {
+        out.entry(labels.clone()).or_default().push(*time);
     }
     out
 }
@@ -2146,18 +2273,37 @@ async fn a_raw_only_query_keeps_its_grid() {
     let (built, day0) = D5_8.lease("a_raw_only_query_keeps_its_grid").await;
     assert!(built.slot.get().is_some_and(|l| l.levels.len() == 5));
     let start = day0 + 10 * MIN + 7_123;
-    let p = range(start, start + 7 * DAY, 5 * MIN);
+    let params = range(start, start + 7 * DAY, 5 * MIN);
     for query in ["irate(c_normal[5m])", "deriv(g[10m])"] {
-        let a = ask(&built.engine(true, None).await, &no_tenant(), query, &p).await;
-        let b = ask(&built.engine(false, None).await, &no_tenant(), query, &p).await;
-        assert!(a.stages("rollup_route").is_empty(), "{query}: no route");
-        let series = per_series(&a);
+        let routed_answer = ask(
+            &built.engine(true, None).await,
+            &no_tenant(),
+            query,
+            &params,
+        )
+        .await;
+        let raw_answer = ask(
+            &built.engine(false, None).await,
+            &no_tenant(),
+            query,
+            &params,
+        )
+        .await;
+        assert!(
+            routed_answer.stages("rollup_route").is_empty(),
+            "{query}: no route"
+        );
+        let series = per_series(&routed_answer);
         assert_eq!(series.len(), 100, "{query}: the series");
-        for (l, ts) in &series {
-            assert_eq!(ts.len(), 2_017, "{query} {l}: the points");
-            assert_eq!(ts[0], start, "{query} {l}: the request's first time");
+        for (labels, ts) in &series {
+            assert_eq!(ts.len(), 2_017, "{query} {labels}: the points");
+            assert_eq!(ts[0], start, "{query} {labels}: the request's first time");
         }
-        assert_eq!(a.cells(), b.cells(), "{query}: bit-equal to no levels");
+        assert_eq!(
+            routed_answer.cells(),
+            raw_answer.cells(),
+            "{query}: bit-equal to no levels"
+        );
     }
     built.finish().await;
 }
@@ -2176,80 +2322,91 @@ async fn a_grid_from_start_routes_where_the_times_fit() {
     skip_unless_live!();
     let day0 = today() - 8 * DAY;
     let built = corpus_d(DB_T10.name(), FIVE, day0, 6..8).await;
-    let t = day0 + 7 * DAY;
+    let range_start = day0 + 7 * DAY;
     let routed = built.engine(true, None).await;
     let raw = built.engine(false, None).await;
     // Every value within `limit` of the engine without levels, by the
     // 99th percentile, with every value over it printed.
-    let close = |what: &str, a: &Answer, b: &Answer, limit: f64| {
-        let (pa, pb) = (a.points(), b.points());
-        let d = distances(&pa, &pb);
-        let (p99, max) = p99_max(&d);
+    let close = |what: &str, answer: &Answer, expected: &Answer, limit: f64| {
+        let (pa, pb) = (answer.points(), expected.points());
+        let apart = distances(&pa, &pb);
+        let (p99, max) = p99_max(&apart);
         let over: Vec<String> = pa
             .iter()
-            .filter_map(|(k, x)| {
-                let y = pb.get(k)?;
-                (d_of(Some(x), Some(y))? > limit).then(|| format!("{} {}: {x} vs {y}", k.0, k.1))
+            .filter_map(|(key, routed_value)| {
+                let expected_value = pb.get(key)?;
+                (d_of(Some(routed_value), Some(expected_value))? > limit)
+                    .then(|| format!("{} {}: {routed_value} vs {expected_value}", key.0, key.1))
             })
             .collect();
         println!(
             "T10 {what}: n {} p99 {p99:e} max {max:e}; over {limit:e}: {over:?}",
-            d.len()
+            apart.len()
         );
         assert!(p99 <= limit, "{what}: p99 {p99:e} above {limit:e}");
     };
 
     let query = "rate(c_normal[5m] offset 1s)";
-    let p = range(t + 1_000, t + 1_000 + HOUR, 5 * MIN);
-    let a = ask(&routed, &no_tenant(), query, &p).await;
-    let b = ask(&raw, &no_tenant(), query, &p).await;
+    let params = range(range_start + 1_000, range_start + 1_000 + HOUR, 5 * MIN);
+    let answer = ask(&routed, &no_tenant(), query, &params).await;
+    let expected = ask(&raw, &no_tenant(), query, &params).await;
     assert!(
-        a.stages("rollup_route")
+        answer
+            .stages("rollup_route")
             .iter()
             .any(|n| n.starts_with("metric_samples_60s,")),
         "range: {:?}",
-        a.stages("rollup_route")
+        answer.stages("rollup_route")
     );
-    let series = per_series(&a);
+    let series = per_series(&answer);
     assert_eq!(series.len(), 100, "range: the series");
-    let want: Vec<i64> = (0..13).map(|k| p.start_ms + k * 300_000).collect();
-    for (l, ts) in &series {
-        assert_eq!(ts, &want, "range {l}: the request's times");
+    let want: Vec<i64> = (0..13).map(|k| params.start_ms + k * 300_000).collect();
+    for (labels, ts) in &series {
+        assert_eq!(ts, &want, "range {labels}: the request's times");
     }
     close(
         "range",
-        &a,
-        &b,
+        &answer,
+        &expected,
         bound("rate", "normal", 60).expect("a counter bound"),
     );
 
-    let instant = range(t, t, 0);
-    let a = ask(&routed, &no_tenant(), "rate(c_normal[5m])", &instant).await;
-    let b = ask(&raw, &no_tenant(), "rate(c_normal[5m])", &instant).await;
+    let instant = range(range_start, range_start, 0);
+    let answer = ask(&routed, &no_tenant(), "rate(c_normal[5m])", &instant).await;
+    let expected = ask(&raw, &no_tenant(), "rate(c_normal[5m])", &instant).await;
     assert!(
-        a.stages("rollup_route")
+        answer
+            .stages("rollup_route")
             .iter()
             .any(|n| n.starts_with("metric_samples_5s,")),
         "instant: {:?}",
-        a.stages("rollup_route")
+        answer.stages("rollup_route")
     );
-    assert_eq!(a.points().len(), 100, "instant: the series");
-    close("instant", &a, &b, 1e-12);
+    assert_eq!(answer.points().len(), 100, "instant: the series");
+    close("instant", &answer, &expected, 1e-12);
 
-    let equal = range(t + 1_000, t + 1_000, 5 * MIN);
-    let a = ask(&routed, &no_tenant(), query, &equal).await;
-    let b = ask(&raw, &no_tenant(), query, &equal).await;
+    let equal = range(range_start + 1_000, range_start + 1_000, 5 * MIN);
+    let answer = ask(&routed, &no_tenant(), query, &equal).await;
+    let expected = ask(&raw, &no_tenant(), query, &equal).await;
     assert!(
-        a.stages("rollup_route").is_empty(),
+        answer.stages("rollup_route").is_empty(),
         "equal bounds: raw {:?}",
-        a.stages("rollup_route")
+        answer.stages("rollup_route")
     );
-    let series = per_series(&a);
+    let series = per_series(&answer);
     assert_eq!(series.len(), 100, "equal bounds: the series");
-    for (l, ts) in &series {
-        assert_eq!(ts, &vec![t + 1_000], "equal bounds {l}: one point at start");
+    for (labels, ts) in &series {
+        assert_eq!(
+            ts,
+            &vec![range_start + 1_000],
+            "equal bounds {labels}: one point at start"
+        );
     }
-    assert_eq!(a.cells(), b.cells(), "equal bounds: bit-equal to no levels");
+    assert_eq!(
+        answer.cells(),
+        expected.cells(),
+        "equal bounds: bit-equal to no levels"
+    );
     built.finish().await;
 }
 
@@ -2271,30 +2428,39 @@ async fn a_range_below_the_first_level_reads_raw() {
         (60_000, 10_800_000, 4),
         "the first default level and its switch point: {found:?}"
     );
-    let t = day0 + 7 * DAY;
+    let range_start = day0 + 7 * DAY;
     let routed = built.engine(true, None).await;
     let raw = built.engine(false, None).await;
     let query = "rate(c_normal[5m])";
     for span in [15 * MIN, 3 * HOUR - 1] {
-        let p = range(t, t + span, MIN);
-        let a = ask(&routed, &no_tenant(), query, &p).await;
-        let b = ask(&raw, &no_tenant(), query, &p).await;
+        let params = range(range_start, range_start + span, MIN);
+        let routed_answer = ask(&routed, &no_tenant(), query, &params).await;
+        let raw_answer = ask(&raw, &no_tenant(), query, &params).await;
         assert!(
-            a.stages("rollup_route").is_empty(),
+            routed_answer.stages("rollup_route").is_empty(),
             "{span} ms: raw {:?}",
-            a.stages("rollup_route")
+            routed_answer.stages("rollup_route")
         );
-        assert_eq!(per_series(&a).len(), 100, "{span} ms: the series");
-        assert_eq!(a.cells(), b.cells(), "{span} ms: bit-equal to no levels");
+        assert_eq!(
+            per_series(&routed_answer).len(),
+            100,
+            "{span} ms: the series"
+        );
+        assert_eq!(
+            routed_answer.cells(),
+            raw_answer.cells(),
+            "{span} ms: bit-equal to no levels"
+        );
     }
-    let p = range(t, t + 3 * HOUR, MIN);
-    let a = ask(&routed, &no_tenant(), query, &p).await;
+    let params = range(range_start, range_start + 3 * HOUR, MIN);
+    let routed_answer = ask(&routed, &no_tenant(), query, &params).await;
     assert!(
-        a.stages("rollup_route")
+        routed_answer
+            .stages("rollup_route")
             .iter()
             .any(|n| n.starts_with("metric_samples_60s,")),
         "3 h: reads the first level {:?}",
-        a.stages("rollup_route")
+        routed_answer.stages("rollup_route")
     );
     built.finish().await;
 }
@@ -2318,38 +2484,39 @@ async fn a_pushed_aggregate_beside_a_routed_selector() {
     let end = day0 + 8 * DAY;
     let start = end - 7 * DAY + 1;
     let query = r#"count(g) + scalar(max_over_time(g{s="160"}[1h] @ end()))"#;
-    let mut e = MetricsEngine::new(
+    let mut engine = MetricsEngine::new(
         built.client().await,
         Arc::clone(&built.cache),
-        engine_config(built.db(), true),
+        engine_config(built.db()),
     );
-    e = e.with_rollup_levels(Arc::clone(&built.slot));
+    engine = engine.with_rollup_levels(Arc::clone(&built.slot));
     let raw = MetricsEngine::new(
         built.client().await,
         Arc::clone(&built.cache),
-        engine_config(built.db(), true),
+        engine_config(built.db()),
     );
-    let a = ask(&e, &no_tenant(), query, &range(start, end, 5 * MIN)).await;
-    let series = per_series(&a);
+    let answer = ask(&engine, &no_tenant(), query, &range(start, end, 5 * MIN)).await;
+    let series = per_series(&answer);
     assert_eq!(series.len(), 1, "one series: {series:?}");
     let times: Vec<i64> = (0..2016).map(|k| start + k * 300_000).collect();
-    for (l, ts) in &series {
-        assert_eq!(ts, &times, "{l}: start + k × 5 m");
+    for (labels, ts) in &series {
+        assert_eq!(ts, &times, "{labels}: start + k × 5 m");
     }
     assert!(
-        a.stages("rollup_route")
+        answer
+            .stages("rollup_route")
             .iter()
             .any(|n| n.starts_with("metric_samples_720s,")),
         "the @ end() selector routes: {:?}",
-        a.stages("rollup_route")
+        answer.stages("rollup_route")
     );
     // The pushed aggregate's statement, on the request's grid.
-    let pushed: Vec<&pulsus_read::logql::ExplainStage> = a
+    let pushed: Vec<&pulsus_read::logql::ExplainStage> = answer
         .explain
         .stages
         .iter()
         .filter(|s| {
-            s.name == "grouped_fetch"
+            s.name == "pushed_aggregate"
                 && s.sql
                     .contains(&format!("{start} AS grid_start, 300000 AS grid_step"))
         })
@@ -2357,14 +2524,14 @@ async fn a_pushed_aggregate_beside_a_routed_selector() {
     assert!(
         !pushed.is_empty(),
         "count(g) is pushed: {:?}",
-        a.explain.stages
+        answer.explain.stages
     );
-    let b = ask(&raw, &no_tenant(), query, &range(start, end, 5 * MIN)).await;
+    let raw_answer = ask(&raw, &no_tenant(), query, &range(start, end, 5 * MIN)).await;
     assert!(
-        b.stages("rollup_route").is_empty(),
+        raw_answer.stages("rollup_route").is_empty(),
         "the engine without levels routes nothing"
     );
-    assert_eq!(a.cells(), b.cells(), "bit-equal to no levels");
+    assert_eq!(answer.cells(), raw_answer.cells(), "bit-equal to no levels");
     built.finish().await;
 }
 
@@ -2380,13 +2547,13 @@ async fn a_cold_cache_routed_read_answers_as_the_warm_one() {
         .await;
     let db = built.db();
     let end = day0 + 8 * DAY;
-    let p = range(end - 7 * DAY + 1, end, 5 * MIN);
+    let params = range(end - 7 * DAY + 1, end, 5 * MIN);
     let warm = built.pushed_engine(None).await;
     let comment = format!("{db}_r1_{}", now_ms());
     let cold = MetricsEngine::new(
         built.client().await,
         Arc::new(LabelCache::new(built.client().await, cache_config(db))),
-        engine_config(db, true),
+        engine_config(db),
     )
     .with_rollup_levels(Arc::clone(&built.slot))
     .with_query_log_comment(comment.as_str());
@@ -2394,20 +2561,24 @@ async fn a_cold_cache_routed_read_answers_as_the_warm_one() {
         r#"sum(rate(c_normal{s=~"1.*"}[1h]))"#,
         r#"rate(c_normal{s=~"1.*"}[1h])"#,
     ] {
-        let a = ask(&warm, &no_tenant(), query, &p).await;
-        let b = ask(&cold, &no_tenant(), query, &p).await;
-        let (a, b) = (a.points(), b.points());
-        assert!(!a.is_empty(), "{query}: an empty answer proves nothing");
+        let warm_answer = ask(&warm, &no_tenant(), query, &params).await;
+        let cold_answer = ask(&cold, &no_tenant(), query, &params).await;
+        let (warm_points, cold_points) = (warm_answer.points(), cold_answer.points());
+        assert!(
+            !warm_points.is_empty(),
+            "{query}: an empty answer proves nothing"
+        );
         assert_eq!(
-            a.keys().collect::<Vec<_>>(),
-            b.keys().collect::<Vec<_>>(),
+            warm_points.keys().collect::<Vec<_>>(),
+            cold_points.keys().collect::<Vec<_>>(),
             "{query}: the cells"
         );
-        for (k, x) in &a {
-            let y = b[k];
+        for (cell, warm_value) in &warm_points {
+            let cold_value = cold_points[cell];
             assert!(
-                x == &y || (x - y).abs() <= 1e-12 * x.abs(),
-                "{query} {k:?}: warm {x}, cold {y}"
+                warm_value == &cold_value
+                    || (warm_value - cold_value).abs() <= 1e-12 * warm_value.abs(),
+                "{query} {cell:?}: warm {warm_value}, cold {cold_value}"
             );
         }
     }
@@ -2418,10 +2589,19 @@ async fn a_cold_cache_routed_read_answers_as_the_warm_one() {
         .filter(|q| q.contains("FROM metric_series"))
         .collect();
     assert!(!reads.is_empty(), "the cold route read by SQL: {sent:#?}");
-    for q in reads {
+    // Issue #989 step P8a: the aggregate's lookup is a statement of its own.
+    let (own, reads): (Vec<&String>, Vec<&String>) = reads
+        .into_iter()
+        .partition(|text| text.contains(" AS key FROM (\n"));
+    assert_eq!(
+        own.len(),
+        1,
+        "the aggregate's lookup is sent once: {own:#?}"
+    );
+    for read_text in reads {
         assert!(
-            q.contains("groupUniqArray(fingerprint) FROM ("),
-            "the lookup is one scalar set:\n{q}"
+            read_text.contains("groupUniqArray(fingerprint) FROM ("),
+            "the lookup is one scalar set:\n{read_text}"
         );
     }
     built.finish().await;
@@ -2456,47 +2636,48 @@ async fn statements(admin: &ChClient, comment: &str) -> Vec<(String, u64)> {
     out
 }
 
-/// `t` rounded up to a whole number of `w`.
-fn ceil_to(t: i64, w: i64) -> i64 {
-    let down = t.div_euclid(w) * w;
-    if down == t { t } else { down + w }
+/// `time` rounded up to a whole number of `width`.
+fn ceil_to(time: i64, width: i64) -> i64 {
+    let down = time.div_euclid(width) * width;
+    if down == time { time } else { down + width }
 }
 
 /// The request's times, `start + k × step` up to `end`.
-fn times_of(p: &MetricQueryParams) -> Vec<i64> {
+fn times_of(params: &MetricQueryParams) -> Vec<i64> {
     (0..)
-        .map(|k| p.start_ms + k * p.step_ms)
-        .take_while(|&t| t <= p.end_ms)
+        .map(|k| params.start_ms + k * params.step_ms)
+        .take_while(|&t| t <= params.end_ms)
         .collect()
 }
 
-/// The points of `x` whose time `keep` accepts.
+/// The points of `points` whose time `keep` accepts.
 fn only(
-    x: &BTreeMap<(String, i64), f64>,
+    points: &BTreeMap<(String, i64), f64>,
     keep: impl Fn(i64) -> bool,
 ) -> BTreeMap<(String, i64), f64> {
-    x.iter()
+    points
+        .iter()
         .filter(|((_, t), _)| keep(*t))
         .map(|(k, v)| (k.clone(), *v))
         .collect()
 }
 
-/// `b`, an answer at the bucket ends of width `w`, drawn at every time of
-/// `times` the bucket holds, each value times `scale`.
+/// `expected`, an answer at the bucket ends of `width`, drawn at every time
+/// of `times` the bucket holds, each value times `scale`.
 fn spread(
-    b: &BTreeMap<(String, i64), f64>,
+    expected: &BTreeMap<(String, i64), f64>,
     times: &[i64],
-    w: i64,
+    width: i64,
     scale: f64,
 ) -> BTreeMap<(String, i64), f64> {
     let mut held: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    for &t in times {
-        held.entry(ceil_to(t, w)).or_default().push(t);
+    for &time in times {
+        held.entry(ceil_to(time, width)).or_default().push(time);
     }
     let mut out = BTreeMap::new();
-    for ((l, tau), v) in b {
-        for &t in held.get(tau).map(Vec::as_slice).unwrap_or(&[]) {
-            out.insert((l.clone(), t), v * scale);
+    for ((labels, tau), value) in expected {
+        for &time in held.get(tau).map(Vec::as_slice).unwrap_or(&[]) {
+            out.insert((labels.clone(), time), value * scale);
         }
     }
     out
@@ -2511,32 +2692,32 @@ enum Cmp {
     P99(f64),
 }
 
-/// `a` against `b` by `cmp`, a failure line under `what` if not.
+/// `answered` against `expected` by `cmp`, a failure line under `what` if not.
 fn compare(
     what: &str,
-    a: &BTreeMap<(String, i64), f64>,
-    b: &BTreeMap<(String, i64), f64>,
+    answered: &BTreeMap<(String, i64), f64>,
+    expected: &BTreeMap<(String, i64), f64>,
     cmp: Cmp,
 ) -> Option<String> {
-    if b.is_empty() {
+    if expected.is_empty() {
         return Some(format!("{what}: nothing to compare against"));
     }
     match cmp {
-        Cmp::Bits => (!bit_equal(a, b)).then(|| {
-            let first = b
+        Cmp::Bits => (!bit_equal(answered, expected)).then(|| {
+            let first = expected
                 .iter()
-                .find(|(k, v)| a.get(*k).map(|x| x.to_bits()) != Some(v.to_bits()))
-                .map(|(k, v)| format!("{k:?}: want {v}, got {:?}", a.get(k)));
+                .find(|(k, v)| answered.get(*k).map(|x| x.to_bits()) != Some(v.to_bits()))
+                .map(|(k, v)| format!("{k:?}: want {v}, got {:?}", answered.get(k)));
             format!(
                 "{what}: not bit-equal ({} against {} points); first {first:?}",
-                a.len(),
-                b.len()
+                answered.len(),
+                expected.len()
             )
         }),
         Cmp::Max(limit) | Cmp::P99(limit) => {
-            let d = distances(a, b);
-            let (p99, max) = p99_max(&d);
-            println!("{what}: n {} p99 {p99:e} max {max:e}", d.len());
+            let apart = distances(answered, expected);
+            let (p99, max) = p99_max(&apart);
+            println!("{what}: n {} p99 {p99:e} max {max:e}", apart.len());
             let got = if matches!(cmp, Cmp::Max(_)) { max } else { p99 };
             (got > limit).then(|| format!("{what}: {got:e} above {limit:e} ({cmp:?})"))
         }
@@ -2561,16 +2742,16 @@ async fn a_panel_reads_the_level_its_range_selects() {
     let db = built.db().to_string();
     cut_runs(&built.admin, &db, 720, end - 12 * MIN, end + DAY).await;
     cut_runs(&built.admin, &db, 60, end - 6 * MIN, end + DAY).await;
-    let s = end - 2 * DAY + 6 * MIN;
-    let p = range(s, end - 6 * MIN, 2 * MIN);
+    let start = end - 2 * DAY + 6 * MIN;
+    let params = range(start, end - 6 * MIN, 2 * MIN);
     let width = 720_000;
     let gl = end - 12 * MIN;
-    let times = times_of(&p);
+    let times = times_of(&params);
     assert_eq!(times.len(), 1_435, "the request's times");
     let routed = built.engine(true, None).await;
     let raw = built.engine(false, None).await;
-    let t = no_tenant();
-    let lattice = range(s + 6 * MIN, gl, 12 * MIN);
+    let tenant = no_tenant();
+    let lattice = range(start + 6 * MIN, gl, 12 * MIN);
     let counter = 0.0211;
     // (query, the query at the bucket ends, (iii), scale of (iii)).
     let cases: [(&str, &str, Cmp, f64); 10] = [
@@ -2632,9 +2813,9 @@ async fn a_panel_reads_the_level_its_range_selects() {
     ];
     let mut failures = Vec::new();
     for (query, at_ends, early, scale) in cases {
-        let a = ask(&routed, &t, query, &p).await;
+        let routed_answer = ask(&routed, &tenant, query, &params).await;
         // (i) every time of the request.
-        let series = per_series(&a);
+        let series = per_series(&routed_answer);
         let want_series = match query {
             "absent_over_time(c_stop[2m])" | "sum(rate(c_normal[2m15s]))" => 1,
             _ => 100,
@@ -2645,7 +2826,7 @@ async fn a_panel_reads_the_level_its_range_selects() {
         // Issue #836: no step after the newest built bucket `gl` is
         // answered, `absent_over_time` included.
         let built_times: Vec<i64> = times.iter().copied().filter(|x| *x <= gl).collect();
-        for (l, ts) in &series {
+        for (labels, ts) in &series {
             let ok = if query.starts_with("absent_over_time") {
                 !ts.is_empty() && ts[..] == built_times[built_times.len() - ts.len()..]
             } else {
@@ -2653,15 +2834,19 @@ async fn a_panel_reads_the_level_its_range_selects() {
             };
             if !ok {
                 failures.push(format!(
-                    "{query} (i) {l}: {} of {} times",
+                    "{query} (i) {labels}: {} of {} times",
                     ts.len(),
                     times.len()
                 ));
             }
         }
         // (ii) the bucket ends' stage and route.
-        let lattice_stage = a.explain.stages.iter().any(|s| s.name == "rollup_lattice");
-        let route = a.stages("rollup_route");
+        let lattice_stage = routed_answer
+            .explain
+            .stages
+            .iter()
+            .any(|s| s.name == "rollup_lattice");
+        let route = routed_answer.stages("rollup_route");
         let head = if query == "g" {
             "metric_samples_720s, use Last, step 12m, range none".to_string()
         } else if query.contains("2m15s") {
@@ -2669,17 +2854,17 @@ async fn a_panel_reads_the_level_its_range_selects() {
         } else {
             "metric_samples_720s, use".to_string()
         };
-        let routed_ok = route
-            .iter()
-            .any(|n| n.starts_with(&head) && (query == "g" || n.contains("step 12m, range 12m")));
+        let routed_ok = route.iter().any(|note| {
+            note.starts_with(&head) && (query == "g" || note.contains("step 12m, range 12m"))
+        });
         if !lattice_stage || !routed_ok {
             failures.push(format!(
                 "{query} (ii): rollup_lattice {lattice_stage}, routes {route:?}"
             ));
         }
         // (iii) each step to `gl` from the bucket that holds it.
-        let ends = ask(&raw, &t, at_ends, &lattice).await;
-        let points = a.points();
+        let ends = ask(&raw, &tenant, at_ends, &lattice).await;
+        let points = routed_answer.points();
         let want = spread(&ends.points(), &times, width, scale);
         failures.extend(compare(
             &format!("L1 (iii) {query}"),
@@ -2694,7 +2879,7 @@ async fn a_panel_reads_the_level_its_range_selects() {
             failures.push(format!("{query} (iv): after {gl}: {late_points:?}"));
         }
         // (v) the answer is a rollup's.
-        if !a.explain.rollup {
+        if !routed_answer.explain.rollup {
             failures.push(format!("{query} (v): exactness is not rollup"));
         }
     }
@@ -2715,57 +2900,74 @@ async fn a_week_and_three_hours_fill_from_their_levels() {
     let end = day0 + 8 * DAY;
     let routed = built.engine(true, None).await;
     let raw = built.engine(false, None).await;
-    let t = no_tenant();
+    let tenant = no_tenant();
     let mut failures = Vec::new();
 
     let query = "rate(c_normal[10m15s])";
-    let p = range(end - 7 * DAY - 10 * MIN, end - 10 * MIN, 10 * MIN);
-    let (a, b) = futures::join!(ask(&routed, &t, query, &p), ask(&raw, &t, query, &p));
+    let params = range(end - 7 * DAY - 10 * MIN, end - 10 * MIN, 10 * MIN);
+    let (routed_answer, raw_answer) = futures::join!(
+        ask(&routed, &tenant, query, &params),
+        ask(&raw, &tenant, query, &params)
+    );
     // Issue #810 (§3): nothing after the last step is read, so the steps
     // after the last 2 h bucket ending by it, `gl`, have one point or none
     // in their window and no value.
     let gl = end - 2 * HOUR;
-    let to_gl = times_of(&p).into_iter().filter(|x| *x <= gl).count();
-    for (l, ts) in &per_series(&a) {
+    let to_gl = times_of(&params).into_iter().filter(|x| *x <= gl).count();
+    for (labels, ts) in &per_series(&routed_answer) {
         if ts.len() != to_gl || ts.iter().any(|x| *x > gl) {
-            failures.push(format!("7 d {l}: {} times, want {to_gl}", ts.len()));
+            failures.push(format!("7 d {labels}: {} times, want {to_gl}", ts.len()));
         }
     }
     let note = "metric_samples_7200s, use Counter, step 2h, range 2h (asked 10m15s)";
-    if !a.stages("rollup_route").iter().any(|n| n == note) {
-        failures.push(format!("7 d: routes {:?}", a.stages("rollup_route")));
+    if !routed_answer
+        .stages("rollup_route")
+        .iter()
+        .any(|n| n == note)
+    {
+        failures.push(format!(
+            "7 d: routes {:?}",
+            routed_answer.stages("rollup_route")
+        ));
     }
     failures.extend(compare(
         "L3 7 d",
-        &only(&a.points(), |x| x <= gl),
-        &only(&b.points(), |x| x <= gl),
+        &only(&routed_answer.points(), |x| x <= gl),
+        &only(&raw_answer.points(), |x| x <= gl),
         Cmp::P99(0.0254),
     ));
 
     let query = "max_over_time(g[1m])";
-    let p = range(end - 3 * HOUR - 45_000, end - 15_000, 15_000);
-    let a = ask(&routed, &t, query, &p).await;
-    let times = times_of(&p);
+    let params = range(end - 3 * HOUR - 45_000, end - 15_000, 15_000);
+    let routed_answer = ask(&routed, &tenant, query, &params).await;
+    let times = times_of(&params);
     // Issue #810 (§3): the last three steps are in the minute bucket after
     // the last step, which is not read; their windows hold no built bucket.
     let to_gl: Vec<i64> = times.iter().copied().filter(|x| *x <= end - MIN).collect();
-    for (l, ts) in &per_series(&a) {
+    for (labels, ts) in &per_series(&routed_answer) {
         if ts != &to_gl {
-            failures.push(format!("3 h {l}: {} times, want {}", ts.len(), to_gl.len()));
+            failures.push(format!(
+                "3 h {labels}: {} times, want {}",
+                ts.len(),
+                to_gl.len()
+            ));
         }
     }
-    if !a
+    if !routed_answer
         .stages("rollup_route")
         .iter()
         .any(|n| n.starts_with("metric_samples_60s,"))
     {
-        failures.push(format!("3 h: routes {:?}", a.stages("rollup_route")));
+        failures.push(format!(
+            "3 h: routes {:?}",
+            routed_answer.stages("rollup_route")
+        ));
     }
     let gl = end - MIN;
-    let ends = ask(&raw, &t, query, &range(end - 3 * HOUR, gl, MIN)).await;
+    let ends = ask(&raw, &tenant, query, &range(end - 3 * HOUR, gl, MIN)).await;
     failures.extend(compare(
         "L3 3 h",
-        &only(&a.points(), |x| x <= gl),
+        &only(&routed_answer.points(), |x| x <= gl),
         &only(&spread(&ends.points(), &times, MIN, 1.0), |x| x <= gl),
         Cmp::Bits,
     ));
@@ -2788,10 +2990,10 @@ async fn a_day_level_fills_a_week() {
     let built = corpus_d(DB_L7.name(), levels, day0, 0..8).await;
     let routed = built.engine(true, None).await;
     let raw = built.engine(false, None).await;
-    let t = no_tenant();
+    let tenant = no_tenant();
     let start = end - 7 * DAY + HOUR;
-    let p = range(start, end, HOUR);
-    let times = times_of(&p);
+    let params = range(start, end, HOUR);
+    let times = times_of(&params);
     let mut failures = Vec::new();
     for (query, at_ends, cmp) in [
         ("rate(c_normal[1h0m15s])", None, Cmp::P99(0.00308)),
@@ -2802,35 +3004,43 @@ async fn a_day_level_fills_a_week() {
             Cmp::Bits,
         ),
     ] {
-        let a = ask(&routed, &t, query, &p).await;
-        let series = per_series(&a);
+        let routed_answer = ask(&routed, &tenant, query, &params).await;
+        let series = per_series(&routed_answer);
         if series.is_empty() {
             failures.push(format!("{query}: no series"));
         }
-        for (l, ts) in &series {
+        for (labels, ts) in &series {
             if ts != &times {
                 failures.push(format!(
-                    "{query} {l}: {} of {} times",
+                    "{query} {labels}: {} of {} times",
                     ts.len(),
                     times.len()
                 ));
             }
         }
-        if !a
+        if !routed_answer
             .stages("rollup_route")
             .iter()
             .any(|n| n.starts_with("metric_samples_86400s,"))
         {
-            failures.push(format!("{query}: routes {:?}", a.stages("rollup_route")));
+            failures.push(format!(
+                "{query}: routes {:?}",
+                routed_answer.stages("rollup_route")
+            ));
         }
         let want = match at_ends {
             Some(q) => {
-                let ends = ask(&raw, &t, q, &range(end - 6 * DAY, end, DAY)).await;
+                let ends = ask(&raw, &tenant, q, &range(end - 6 * DAY, end, DAY)).await;
                 spread(&ends.points(), &times, DAY, 1.0)
             }
-            None => ask(&raw, &t, query, &p).await.points(),
+            None => ask(&raw, &tenant, query, &params).await.points(),
         };
-        failures.extend(compare(&format!("L7 {query}"), &a.points(), &want, cmp));
+        failures.extend(compare(
+            &format!("L7 {query}"),
+            &routed_answer.points(),
+            &want,
+            cmp,
+        ));
     }
     built.finish().await;
     assert!(failures.is_empty(), "L7:\n{}", failures.join("\n"));
@@ -2847,85 +3057,110 @@ async fn a_day_level_fills_a_week() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pushdown_on_the_request_grid_and_when_filled() {
     skip_unless_live!();
-    let (built, end) = P
+    let (built, end) = PANEL_DATA
         .lease("pushdown_on_the_request_grid_and_when_filled")
         .await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let q = "sum by (instance) (rate(p_rx_total[1m]))";
+    let tenant = no_tenant();
+    let query = "sum by (instance) (rate(p_rx_total[1m]))";
     let mut failures = Vec::new();
 
     // (a)
-    let p = range(end - 6 * HOUR, end, MIN);
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let params = range(end - 6 * HOUR, end, MIN);
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let grid = format!("{} AS grid_start, 60000 AS grid_step", end - 6 * HOUR);
-    if !a.pushed().iter().any(|s| s.contains(&grid)) {
+    if !on_answer.pushed().iter().any(|s| s.contains(&grid)) {
         failures.push(format!(
             "(a): no pushed statement on {grid}; declines {:?}",
-            a.declines()
+            on_answer.declines()
         ));
     }
-    failures.extend(compare("L5 (a)", &a.points(), &b.points(), Cmp::P99(1e-12)));
+    failures.extend(compare(
+        "L5 (a)",
+        &on_answer.points(),
+        &off_answer.points(),
+        Cmp::P99(1e-12),
+    ));
 
     // (b)
-    let p = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
-    if !a.declines().is_empty() || !a.pushed().iter().any(|s| s.contains("60000 AS grid_step")) {
+    let params = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
+    if !on_answer.declines().is_empty()
+        || !on_answer
+            .pushed()
+            .iter()
+            .any(|s| s.contains("60000 AS grid_step"))
+    {
         failures.push(format!(
             "(b): declines {:?}, pushed {:?}",
-            a.declines(),
-            a.pushed()
+            on_answer.declines(),
+            on_answer.pushed()
         ));
     }
     // Issue #810 (§3): corpus P's 60 s level is built to `end − 10 min`;
     // every step up to it has a value, and no later step
     // (`a_panel_at_a_level_ends_at_the_newest_built_bucket`).
     let built_to = end - 10 * MIN;
-    let times: Vec<i64> = times_of(&p)
+    let times: Vec<i64> = times_of(&params)
         .into_iter()
         .filter(|x| *x <= built_to)
         .collect();
-    for (l, ts) in &per_series(&a) {
+    for (labels, ts) in &per_series(&on_answer) {
         if !times.iter().all(|x| ts.contains(x)) {
             failures.push(format!(
-                "(b) {l}: {} times, not every one of the {} to {built_to}",
+                "(b) {labels}: {} times, not every one of the {} to {built_to}",
                 ts.len(),
                 times.len()
             ));
         }
     }
-    failures.extend(compare("L5 (b)", &a.points(), &b.points(), Cmp::P99(1e-12)));
+    failures.extend(compare(
+        "L5 (b)",
+        &on_answer.points(),
+        &off_answer.points(),
+        Cmp::P99(1e-12),
+    ));
 
     // (c)
-    let q = "sum by (instance) (rate(p_rx_total[2m15s]))";
-    let a = ask(&on, &t, q, &range(end - DAY, end, 2 * MIN)).await;
-    let names: Vec<(&str, &str)> = a
+    let query = "sum by (instance) (rate(p_rx_total[2m15s]))";
+    let on_answer = ask(&on, &tenant, query, &range(end - DAY, end, 2 * MIN)).await;
+    let names: Vec<(&str, &str)> = on_answer
         .explain
         .stages
         .iter()
         .map(|s| (s.name, s.sql.as_str()))
         .collect();
     let in_order = names.first().map(|s| s.0) == Some("rollup_lattice")
-        && a.declines().is_empty()
-        && a.pushed().iter().any(|s| s.contains("720000 AS grid_step"));
+        && on_answer.declines().is_empty()
+        && on_answer
+            .pushed()
+            .iter()
+            .any(|s| s.contains("720000 AS grid_step"));
     if !in_order {
         failures.push(format!("(c): stages {names:?}"));
     }
 
     // (d) A week at 1 h, filled at 7200 s: the bucket ends' read pushes at
     // 7200 s.
-    let q = "sum by (instance) (rate(p_rx_total[5m]))";
-    let a = ask(&on, &t, q, &range(end - 7 * DAY, end, HOUR)).await;
-    let names: Vec<(&str, &str)> = a
+    let query = "sum by (instance) (rate(p_rx_total[5m]))";
+    let on_answer = ask(&on, &tenant, query, &range(end - 7 * DAY, end, HOUR)).await;
+    let names: Vec<(&str, &str)> = on_answer
         .explain
         .stages
         .iter()
         .map(|s| (s.name, s.sql.as_str()))
         .collect();
     let in_order = names.first().map(|s| s.0) == Some("rollup_lattice")
-        && a.declines().is_empty()
-        && a.pushed()
+        && on_answer.declines().is_empty()
+        && on_answer
+            .pushed()
             .iter()
             .any(|s| s.contains("7200000 AS grid_step"));
     if !in_order {
@@ -2947,8 +3182,8 @@ async fn queries_off_the_lattice_keep_the_request_grid() {
         .lease("queries_off_the_lattice_keep_the_request_grid")
         .await;
     let end = day0 + 8 * DAY;
-    let p = range(end - 2 * DAY + 6 * MIN, end, 2 * MIN);
-    let times = times_of(&p);
+    let params = range(end - 2 * DAY + 6 * MIN, end, 2 * MIN);
+    let times = times_of(&params);
     let routed = built.engine(true, None).await;
     let at = format!("rate(c_normal[5m] @ {})", (end - HOUR) / 1000);
     let mut failures = Vec::new();
@@ -2957,30 +3192,38 @@ async fn queries_off_the_lattice_keep_the_request_grid() {
         at.as_str(),
         "rate(c_normal[5m] offset 90s)",
     ] {
-        let a = ask(&routed, &no_tenant(), query, &p).await;
-        if a.explain.stages.iter().any(|s| s.name == "rollup_lattice") {
+        let routed_answer = ask(&routed, &no_tenant(), query, &params).await;
+        if routed_answer
+            .explain
+            .stages
+            .iter()
+            .any(|s| s.name == "rollup_lattice")
+        {
             failures.push(format!("{query}: read at the bucket ends"));
         }
-        let series = per_series(&a);
+        let series = per_series(&routed_answer);
         if series.len() != 100 {
             failures.push(format!("{query}: {} series", series.len()));
         }
-        for (l, ts) in &series {
+        for (labels, ts) in &series {
             if ts != &times {
                 failures.push(format!(
-                    "{query} {l}: {} of {} times",
+                    "{query} {labels}: {} of {} times",
                     ts.len(),
                     times.len()
                 ));
             }
         }
         if query.contains("irate")
-            && !a
+            && !routed_answer
                 .stages("rollup_route")
                 .iter()
                 .any(|n| n.starts_with("metric_samples_60s, use Counter, step 2m, range 5m"))
         {
-            failures.push(format!("{query}: routes {:?}", a.stages("rollup_route")));
+            failures.push(format!(
+                "{query}: routes {:?}",
+                routed_answer.stages("rollup_route")
+            ));
         }
     }
     built.finish().await;
@@ -2998,27 +3241,35 @@ async fn a_query_that_reads_the_step_time_keeps_its_steps() {
         .lease("a_query_that_reads_the_step_time_keeps_its_steps")
         .await;
     let end = day0 + 8 * DAY;
-    let p = range(end - 2 * DAY + 6 * MIN, end, 2 * MIN);
+    let params = range(end - 2 * DAY + 6 * MIN, end, 2 * MIN);
     let routed = built.engine(true, None).await;
     let lattice = |a: &Answer| a.explain.stages.iter().any(|s| s.name == "rollup_lattice");
-    let a = ask(&routed, &no_tenant(), "g * 0 + time()", &p).await;
-    let b = ask(&routed, &no_tenant(), "hour(g)", &p).await;
+    let time_answer = ask(&routed, &no_tenant(), "g * 0 + time()", &params).await;
+    let hour_answer = ask(&routed, &no_tenant(), "hour(g)", &params).await;
     built.finish().await;
-    assert!(!lattice(&a), "g * 0 + time(): {:?}", a.explain.stages);
-    let points = a.points();
+    assert!(
+        !lattice(&time_answer),
+        "g * 0 + time(): {:?}",
+        time_answer.explain.stages
+    );
+    let points = time_answer.points();
     assert_eq!(
         points.len(),
-        100 * times_of(&p).len(),
+        100 * times_of(&params).len(),
         "every time of every series"
     );
-    for ((l, t), v) in &points {
+    for ((labels, time), value) in &points {
         assert_eq!(
-            v.to_bits(),
-            (*t as f64 / 1000.0).to_bits(),
-            "{l} at {t}: its time in seconds"
+            value.to_bits(),
+            (*time as f64 / 1000.0).to_bits(),
+            "{labels} at {time}: its time in seconds"
         );
     }
-    assert!(lattice(&b), "hour(g): {:?}", b.explain.stages);
+    assert!(
+        lattice(&hour_answer),
+        "hour(g): {:?}",
+        hour_answer.explain.stages
+    );
 }
 
 /// One row of RR: the case, its request, the range asked, the level and
@@ -3072,25 +3323,25 @@ async fn a_rounded_range_is_within_its_distance() {
     let kinds = ["c_normal", "c_fast", "c_stop", "c_sparse"];
     let mut table = Vec::new();
     let mut over = Vec::new();
-    for (case, p, asked, level, gl, limits) in rows {
+    for (case, params, asked, level, gl, limits) in rows {
         for (metric, limit) in kinds.into_iter().zip(limits) {
-            for f in ["rate", "increase"] {
-                let query = format!("{f}({metric}[{asked}])");
-                let (a, b) = both(&built, &query, &p, None).await;
-                let route = a.stages("rollup_route");
+            for function in ["rate", "increase"] {
+                let query = format!("{function}({metric}[{asked}])");
+                let (routed_answer, raw_answer) = both(&built, &query, &params, None).await;
+                let route = routed_answer.stages("rollup_route");
                 let head = format!("metric_samples_{level}s, use Counter, ");
                 assert!(
                     route.iter().any(|n| n.starts_with(&head)),
                     "{case} {query}: {route:?}"
                 );
-                let d = distances(
-                    &only(&a.points(), |x| x <= gl),
-                    &only(&b.points(), |x| x <= gl),
+                let apart = distances(
+                    &only(&routed_answer.points(), |x| x <= gl),
+                    &only(&raw_answer.points(), |x| x <= gl),
                 );
-                let (p99, max) = p99_max(&d);
+                let (p99, max) = p99_max(&apart);
                 table.push(format!(
                     "{case} {query}: n {} p99 {p99:e} max {max:e} (at most {limit:e})",
-                    d.len()
+                    apart.len()
                 ));
                 if p99 > limit {
                     over.push(format!("{case} {query}: p99 {p99:e} above {limit:e}"));
@@ -3170,10 +3421,11 @@ async fn a_level_older_than_raw_answers() {
     let engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         cache,
-        engine_config(db, false),
+        engine_config(db),
     )
+    .without_push()
     .with_rollup_levels(slot);
-    let a = ask(
+    let answer = ask(
         &engine,
         &no_tenant(),
         "avg_over_time(g[12m])",
@@ -3182,28 +3434,28 @@ async fn a_level_older_than_raw_answers() {
     .await;
 
     let mut want = BTreeMap::new();
-    for s in 160..260i64 {
+    for second in 160..260i64 {
         for j in 1..=120i64 {
-            let labels = vec![("s".to_string(), s.to_string())];
-            let v = (s * 1000 + j) as f64 / (1 + (s + j) % 4) as f64;
+            let labels = vec![("s".to_string(), second.to_string())];
+            let value = (second * 1000 + j) as f64 / (1 + (second + j) % 4) as f64;
             want.insert(
                 (format!("{labels:?}"), d0 + j * 720_000),
-                format!("{:016x}", v.to_bits()),
+                format!("{:016x}", value.to_bits()),
             );
         }
     }
     assert_eq!(want.len(), 12_000);
     assert_eq!(
-        a.cells(),
+        answer.cells(),
         want,
         "each 720 s row's sum ÷ count, no point at d0"
     );
-    let routes = a.stages("rollup_route");
+    let routes = answer.stages("rollup_route");
     assert!(
         routes.iter().any(|n| n.starts_with("metric_samples_720s,")),
         "the 720 s level answers: {routes:?}"
     );
-    let resolved = a
+    let resolved = answer
         .explain
         .stages
         .iter()
@@ -3254,24 +3506,24 @@ async fn a_rate_over_the_720s_level_does_not_read_rounding_as_a_reset() {
     )
     .await;
     let built = warm(bootstrap, admin, ctx, &[]).await;
-    let q = "sum(rate(c863[24m]))";
-    let p = range(d0, d0 + DAY, 12 * MIN);
-    let t = no_tenant();
+    let query = "sum(rate(c863[24m]))";
+    let params = range(d0, d0 + DAY, 12 * MIN);
+    let tenant = no_tenant();
     let mut failures = Vec::new();
     for (name, pushed) in [("pushed", true), ("in process", false)] {
-        let e = if pushed {
+        let engine = if pushed {
             built.pushed_engine(None).await
         } else {
             built.engine(true, None).await
         };
-        let a = ask(&e, &t, q, &p).await;
-        if pushed && a.pushed().is_empty() {
-            failures.push(format!("{name}: not pushed: {:?}", a.declines()));
+        let answer = ask(&engine, &tenant, query, &params).await;
+        if pushed && answer.pushed().is_empty() {
+            failures.push(format!("{name}: not pushed: {:?}", answer.declines()));
         }
-        let points = a.points();
-        for ((_, at), v) in &points {
-            if !(*v > 0.0 && *v < 0.25) {
-                failures.push(format!("{name} at {at}: {v}"));
+        let points = answer.points();
+        for ((_, at), value) in &points {
+            if !(*value > 0.0 && *value < 0.25) {
+                failures.push(format!("{name} at {at}: {value}"));
             }
         }
         match points
@@ -3366,7 +3618,7 @@ fn corpus_p_land(db: &str, end: i64, p2: bool) -> Vec<String> {
            FROM ( \
              SELECT s.metric AS metric, s.fp AS fp, s.key AS key, s.seed AS seed, toInt64(n.number) AS i, \
                     toInt64({lo}) + 15000 * i + (100 + (7919 * seed) % 14800) + (toInt64((7 * seed + 13 * i) % 201) - 100) AS t \
-             FROM {db}.rp_series AS s, numbers({n}) AS n) \
+             FROM {db}.rp_series AS s, numbers({sample_count}) AS n) \
            WHERE t <= {end} \
              AND NOT (key = 'rxi0d0' AND t < {e1}) \
              AND NOT (key = 'rxi0d2' AND t > {e3} - 60000 AND t <= {e3}) \
@@ -3385,7 +3637,7 @@ fn corpus_p_land(db: &str, end: i64, p2: bool) -> Vec<String> {
         e8 = end - 3 * HOUR,
         e12 = end - 15 * HOUR + 351 * MIN + 30_000,
         e13 = end - DAY - 8 * MIN,
-        n = 50 * HOUR / SCRAPE,
+        sample_count = 50 * HOUR / SCRAPE,
         reset = if p2 {
             format!(
                 "key = 'rxi3d1', toUInt8(t >= {}) + toUInt8(t >= {}), ",
@@ -3451,14 +3703,19 @@ async fn pushed_against_in_process(
     on: &MetricsEngine,
     off: &MetricsEngine,
     query: &str,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
 ) -> (Answer, Answer, Vec<String>) {
-    let t = no_tenant();
-    let (a, b) = futures::join!(ask(on, &t, query, p), ask(off, &t, query, p));
+    let tenant = no_tenant();
+    let (on_answer, off_answer) = futures::join!(
+        ask(on, &tenant, query, params),
+        ask(off, &tenant, query, params)
+    );
     let mut failures = Vec::new();
-    let (ca, cb) = (vector_or_matrix(&a), vector_or_matrix(&b));
+    let (ca, cb) = (vector_or_matrix(&on_answer), vector_or_matrix(&off_answer));
     if cb.is_empty() {
-        failures.push(format!("{query} at {p:?}: the in-process answer is empty"));
+        failures.push(format!(
+            "{query} at {params:?}: the in-process answer is empty"
+        ));
     }
     if ca != cb {
         let first = cb
@@ -3466,16 +3723,16 @@ async fn pushed_against_in_process(
             .find(|(k, v)| ca.get(*k) != Some(*v))
             .map(|(k, v)| format!("{k:?}: in process {v}, pushed {:?}", ca.get(k)));
         failures.push(format!(
-            "{query} at {p:?}: {} cells pushed, {} in process; first difference {first:?}",
+            "{query} at {params:?}: {} cells pushed, {} in process; first difference {first:?}",
             ca.len(),
             cb.len()
         ));
     }
-    let pushed = a.pushed();
+    let pushed = on_answer.pushed();
     if pushed.is_empty() {
         failures.push(format!(
-            "{query} at {p:?}: no pushed_aggregate statement; declines {:?}",
-            a.declines()
+            "{query} at {params:?}: no pushed_aggregate statement; declines {:?}",
+            on_answer.declines()
         ));
     }
     // Issue #967: a statement that reads a level table works on its rows.
@@ -3485,16 +3742,19 @@ async fn pushed_against_in_process(
                 || sql.contains("arraySort(x -> (x.1, x.2, reinterpretAsUInt64(x.4)"))
         {
             failures.push(format!(
-                "{query} at {p:?}: a level statement not in the rows form:\n{sql}"
+                "{query} at {params:?}: a level statement not in the rows form:\n{sql}"
             ));
         }
     }
     // Issue #967: the two answers as returned, series and labels in order.
-    let (ra, rb) = (as_returned(&a.result), as_returned(&b.result));
+    let (ra, rb) = (
+        as_returned(&on_answer.result),
+        as_returned(&off_answer.result),
+    );
     if ra != rb {
         let first = ra.iter().zip(&rb).position(|(x, y)| x != y);
         failures.push(format!(
-            "{query} at {p:?}: not equal as returned ({} series pushed, {} in process); \
+            "{query} at {params:?}: not equal as returned ({} series pushed, {} in process); \
              first difference at series {first:?}",
             ra.len(),
             rb.len()
@@ -3502,16 +3762,21 @@ async fn pushed_against_in_process(
     }
     // Issue #967: no annotation on either route; a float `rate` or
     // `increase` emits none.
-    let (na, nb) = (a.annotations.base_messages(), b.annotations.base_messages());
+    let (na, nb) = (
+        on_answer.annotations.base_messages(),
+        off_answer.annotations.base_messages(),
+    );
     if na != (vec![], vec![]) || nb != (vec![], vec![]) {
         failures.push(format!(
-            "{query} at {p:?}: annotations, pushed {na:?}, in process {nb:?}"
+            "{query} at {params:?}: annotations, pushed {na:?}, in process {nb:?}"
         ));
     }
-    if !b.stages("rollup_route").is_empty() {
-        let tables = served_tables(&b);
+    if !off_answer.stages("rollup_route").is_empty() {
+        let tables = served_tables(&off_answer);
         if tables.is_empty() {
-            failures.push(format!("{query} at {p:?}: in process, no level served"));
+            failures.push(format!(
+                "{query} at {params:?}: in process, no level served"
+            ));
         }
         for table in tables {
             if !pushed
@@ -3519,79 +3784,101 @@ async fn pushed_against_in_process(
                 .any(|s| s.contains(&format!("FROM {table}\n")))
             {
                 failures.push(format!(
-                    "{query} at {p:?}: the pushed statement does not read {table}"
+                    "{query} at {params:?}: the pushed statement does not read {table}"
                 ));
             }
         }
-        if !a.stages("rollup_piece").is_empty() {
-            failures.push(format!("{query} at {p:?}: rollup pieces beside the push"));
+        if !on_answer.stages("rollup_piece").is_empty() {
+            failures.push(format!(
+                "{query} at {params:?}: rollup pieces beside the push"
+            ));
         }
     }
-    (a, b, failures)
+    (on_answer, off_answer, failures)
 }
 
 /// Issue #967: whether `sql` reads a level table, `FROM metric_samples_<n>s`.
 fn reads_a_level(sql: &str) -> bool {
-    sql.match_indices("FROM metric_samples_").any(|(i, m)| {
-        let rest = &sql[i + m.len()..];
+    sql.match_indices("FROM metric_samples_").any(|(i, found)| {
+        let rest = &sql[i + found.len()..];
         let digits = rest.chars().take_while(char::is_ascii_digit).count();
         digits > 0 && rest[digits..].starts_with('s')
     })
 }
 
 /// Issue #967: an answer as returned: its series in order, each with its
-/// labels in order and every value by its bits.
-fn as_returned(r: &QueryResult) -> Vec<String> {
-    fn hof(v: &HistOrFloat) -> String {
-        match v {
-            HistOrFloat::Float(f) => format!("{:016x}", f.to_bits()),
+/// labels in order and every value by its bits. One that is not a number is
+/// told as that alone: the sign of `0 / 0` is the processor's, and no client
+/// is sent it.
+fn as_returned(result: &QueryResult) -> Vec<String> {
+    fn bits(value: f64) -> String {
+        match value.is_nan() {
+            true => "NaN".to_string(),
+            false => format!("{:016x}", value.to_bits()),
+        }
+    }
+    fn hof(value: &HistOrFloat) -> String {
+        match value {
+            HistOrFloat::Float(float) => bits(*float),
             HistOrFloat::Hist(h) => format!("{h:?}"),
         }
     }
-    match r {
+    match result {
         QueryResult::Vector(v) => v
             .iter()
-            .map(|s| format!("{:?} {:016x}", s.labels, s.value.to_bits()))
+            .map(|sample| format!("{:?} {}", sample.labels, bits(sample.value)))
             .collect(),
-        QueryResult::Matrix(m) => m
+        QueryResult::Matrix(series_list) => series_list
             .iter()
-            .map(|s| {
-                let pts: Vec<String> = s
+            .map(|series| {
+                let pts: Vec<String> = series
                     .points
                     .iter()
-                    .map(|(t, v)| format!("{t}:{:016x}", v.to_bits()))
+                    .map(|(time, value)| format!("{time}:{}", bits(*value)))
                     .collect();
-                format!("{:?} {}", s.labels, pts.join(","))
+                format!("{:?} {}", series.labels, pts.join(","))
             })
             .collect(),
         QueryResult::VectorHist(v) => v
             .iter()
             .map(|s| format!("{:?} {}", s.labels, hof(&s.value)))
             .collect(),
-        QueryResult::MatrixHist(m) => m
+        QueryResult::MatrixHist(series_list) => series_list
             .iter()
-            .map(|s| {
-                let pts: Vec<String> = s
+            .map(|series| {
+                let pts: Vec<String> = series
                     .points
                     .iter()
                     .map(|(t, v)| format!("{t}:{}", hof(v)))
                     .collect();
-                format!("{:?} {}", s.labels, pts.join(","))
+                format!("{:?} {}", series.labels, pts.join(","))
             })
             .collect(),
-        QueryResult::Scalar(f) => vec![format!("scalar {:016x}", f.to_bits())],
+        QueryResult::Scalar(value) => vec![format!("scalar {}", bits(*value))],
         other => panic!("unexpected result shape: {other:?}"),
     }
 }
 
 /// Issue #18 part 2a: the level tables an answer's `rollup_piece` notes
 /// say served something (`metric_samples_720s.inc served (a, b]`).
-fn served_tables(x: &Answer) -> std::collections::BTreeSet<String> {
-    x.stages("rollup_piece")
+fn served_tables(answer: &Answer) -> std::collections::BTreeSet<String> {
+    answer
+        .stages("rollup_piece")
         .iter()
         .filter_map(|n| n.split_once(" served (").map(|(head, _)| head))
         .filter_map(|head| head.split_once('.').map(|(t, _)| t.to_string()))
         .collect()
+}
+
+/// The aggregations the database computes over a range function.
+const AGGREGATIONS: [&str; 9] = [
+    "sum", "avg", "count", "min", "max", "group", "stddev", "stdvar", "quantile",
+];
+
+/// `agg`, its grouping and what it is over, `quantile` with 0.9.
+fn aggregated(agg: &str, grouping: &str, over: &str) -> String {
+    let param = if agg == "quantile" { "0.9, " } else { "" };
+    format!("{agg} {grouping}({param}{over})")
 }
 
 /// **T1 (issue #579 part 4): shape A over the 60 s level answers as in
@@ -3600,7 +3887,7 @@ fn served_tables(x: &Answer) -> std::collections::BTreeSet<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_level_rate_aggregate_answers_as_in_process() {
     skip_unless_live!();
-    let (built, end) = P
+    let (built, end) = PANEL_DATA
         .lease("a_level_rate_aggregate_answers_as_in_process")
         .await;
     let on = built.pushed_engine(None).await;
@@ -3611,13 +3898,18 @@ async fn a_level_rate_aggregate_answers_as_in_process() {
         range(end - HOUR, end - HOUR, 0),
     ];
     let mut failures = Vec::new();
-    for agg in ["sum", "avg", "count", "min", "max"] {
-        for f in ["rate", "increase"] {
-            for g in ["by (instance) ", "without (device) ", ""] {
-                for r in ["2m15s", "5m"] {
-                    let q = format!("{agg} {g}({f}(p_rx_total[{r}]))");
-                    for p in &windows {
-                        failures.extend(pushed_against_in_process(&on, &off, &q, p).await.2);
+    for agg in AGGREGATIONS {
+        for function in ["rate", "increase"] {
+            for grouping in ["by (instance) ", "without (device) ", ""] {
+                for range_text in ["2m15s", "5m"] {
+                    let query = aggregated(
+                        agg,
+                        grouping,
+                        &format!("{function}(p_rx_total[{range_text}])"),
+                    );
+                    for window in &windows {
+                        failures
+                            .extend(pushed_against_in_process(&on, &off, &query, window).await.2);
                     }
                 }
             }
@@ -3627,25 +3919,425 @@ async fn a_level_rate_aggregate_answers_as_in_process() {
     assert!(failures.is_empty(), "T1:\n{}", failures.join("\n"));
 }
 
+/// How the pushed answer to `query` differs from the in-process one: their
+/// series in order, labels, every value's bits, annotations. Then the
+/// evaluator's number of series, and the reads of a selector's own rows
+/// beside the pushed nodes.
+async fn shift_failures(
+    on: &MetricsEngine,
+    off: &MetricsEngine,
+    query: &str,
+    params: &MetricQueryParams,
+) -> (Vec<String>, usize, Vec<String>) {
+    let tenant = no_tenant();
+    let expr = parse(query).expect("parse");
+    let answers = futures::join!(
+        on.query_explained(&tenant, &expr, params),
+        off.query_explained(&tenant, &expr, params)
+    );
+    let ((result, annotations, explain), (evaluated, base_annotations, _)) = match answers {
+        (Ok(pushed), Ok(evaluated)) => (pushed, evaluated),
+        // A selector the cache refuses is refused by both.
+        (Err(pushed), Err(evaluated)) if format!("{pushed:?}") == format!("{evaluated:?}") => {
+            return (Vec::new(), 0, Vec::new());
+        }
+        (pushed, evaluated) => {
+            return (
+                vec![format!(
+                    "{query}: pushed {:?}, in process {:?}",
+                    pushed.err(),
+                    evaluated.err()
+                )],
+                0,
+                Vec::new(),
+            );
+        }
+    };
+    let window = (params.start_ms, params.end_ms, params.step_ms);
+    let mut failures = Vec::new();
+    let (pushed, evaluated) = (as_returned(&result), as_returned(&evaluated));
+    if pushed != evaluated {
+        let first = pushed.iter().zip(&evaluated).find(|(x, y)| x != y);
+        let text = format!("{first:?}").chars().take(600).collect::<String>();
+        failures.push(format!(
+            "{query} at {window:?}: {} series pushed, {} in process, first {text}",
+            pushed.len(),
+            evaluated.len()
+        ));
+    }
+    if annotations.base_messages() != base_annotations.base_messages() {
+        failures.push(format!("{query} at {window:?}: the annotations differ"));
+    }
+    let read_in: Vec<String> = explain
+        .stages
+        .iter()
+        .filter(|stage| {
+            ["sample_fetch", "combined_read", "rollup_piece"].contains(&stage.name)
+                || stage.sql.starts_with("declined")
+        })
+        .map(|stage| {
+            format!(
+                "{} {}",
+                stage.name,
+                stage.sql.chars().take(60).collect::<String>()
+            )
+        })
+        .collect();
+    (failures, evaluated.len(), read_in)
+}
+
+/// [`shift_failures`] of every case, the number of them with series, and the
+/// read-ins of those.
+async fn shifted_answers(
+    on: &MetricsEngine,
+    off: &MetricsEngine,
+    cases: &[(String, &MetricQueryParams)],
+) -> (Vec<String>, usize, Vec<String>) {
+    let asked: Vec<_> = futures::StreamExt::collect(futures::StreamExt::buffer_unordered(
+        futures::stream::iter(cases.iter().map(|(query, window)| async move {
+            (query, shift_failures(on, off, query, window).await)
+        })),
+        4,
+    ))
+    .await;
+    let (mut failures, mut answered, mut read_in) = (Vec::new(), 0, Vec::new());
+    for (query, (differs, series, reads)) in asked {
+        failures.extend(differs);
+        // A list of no series at a level asks its read for the built point.
+        if series > 0 {
+            answered += 1;
+            if !reads.is_empty() {
+                read_in.push(format!("{query}: read in: {reads:?}"));
+            }
+        }
+    }
+    (failures, answered, read_in)
+}
+
+/// **T-P7b-L4** (issue #989 step P7b): the histograms counted are the shifted
+/// window's. `c{s="m"}` holds histograms for its first two hours and floats
+/// after: a window without them now has them two hours back, and the other
+/// way. Raw and at the first level, alone, joined and beside another node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shifted_window_counts_its_own_histograms() {
+    skip_unless_live!();
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_shifted_window_counts_its_own_histograms")
+        .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let forms = [
+        "sum(rate(c{s=\"m\"}[5m]{s}))",
+        "sum by (s) (c{s=\"m\"}{s})",
+        "max(c{s=~\"m|f\"}{s})",
+        "count by (s) (increase(c[5m]{s}))",
+        "sum(rate(d{s=\"f\"}[5m]) / on () rate(c{s=\"m\"}[5m]{s}))",
+        "sum(rate(c{s=\"m\"}[5m])) / sum(rate(c{s=\"m\"}[5m]{s}))",
+        // Numbers inside too: a histogram gives the samples, whatever the op.
+        "count(c{s=\"m\"}{s} * 8)",
+        "max(c{s=~\"m|f\"}{s} / 1024 > 0)",
+        "sum by (s) (rate(c[5m]{s}) * 8)",
+        "stddev(c{s=~\"m|f\"}{s})",
+        "stdvar(rate(c[5m]{s}))",
+        "quantile(0.9, rate(c{s=~\"m|f\"}[5m]{s}))",
+    ];
+    let shifts = ["", " offset 2h", " offset -2h", " @ end()", " @ start()"];
+    let windows = [
+        range(end - HOUR, end - 10 * MIN, MIN),
+        range(end - 3 * HOUR, end - 130 * MIN, MIN),
+        range(end - 210 * MIN, end - 20 * MIN, MIN),
+        range(end - 10 * MIN, end - 10 * MIN, 0),
+    ];
+    let mut cases = Vec::new();
+    for window in &windows {
+        for form in forms {
+            for shift in shifts {
+                cases.push((form.replace("{s}", shift), window));
+            }
+        }
+    }
+    let (failures, answered, read_in) = shifted_answers(&on, &off, &cases).await;
+    let pushed = answered - read_in.len();
+    println!(
+        "T-P7b-L4: {} requests, {answered} with series, {pushed} with none read in",
+        cases.len()
+    );
+    built.finish().await;
+    assert!(failures.is_empty(), "T-P7b-L4:\n{}", failures.join("\n"));
+    assert!(read_in.len() >= 60 && pushed >= 60, "{read_in:?}");
+}
+
+/// **T-P7b-L1** (issue #989 step P7b): every form over a selector with
+/// `offset`, `@` or both answers as in process, and reads no selector in:
+/// the instant and range forms, listed, by a name regex and by no name;
+/// joins of two shifts, one shift and none, one pinned and one not; an
+/// aggregate read at every step as a parameter; raw, at a level, filled from
+/// its buckets, one step, and an instant. The shifts move the window's edges
+/// by milliseconds, past the newest sample, before the first, and off the
+/// level's buckets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shifted_selector_answers_as_in_process() {
+    skip_unless_live!();
+    let (built, end) = PANEL_DATA
+        .lease("a_shifted_selector_answers_as_in_process")
+        .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let at = |ms: i64| format!(" @ {}.{:03}", ms.div_euclid(1_000), ms.rem_euclid(1_000));
+    let shifts = [
+        " offset 1h".to_string(),
+        " offset 3600007ms".to_string(),
+        " offset -7ms".to_string(),
+        " offset 90s".to_string(),
+        " offset -5m".to_string(),
+        " offset 49h".to_string(),
+        " offset 100y".to_string(),
+        at(end - 5 * HOUR),
+        at(end - 5 * HOUR + 7),
+        format!("{} offset 1h", at(end - 5 * HOUR)),
+        format!("{} offset -1h", at(end + 30 * MIN)),
+        " @ start()".to_string(),
+        " @ end()".to_string(),
+    ];
+    let forms = [
+        "sum by (instance) (p_rx_total{s})",
+        "avg without (device) (p_rx_total{s})",
+        "count(p_rx_total{s})",
+        "max by (device) (p_rx_total{s})",
+        "sum({__name__=~\"p_.x_total\"}{s})",
+        "min by (instance) ({device=\"d1\"}{s})",
+        "sum by (instance) (rate(p_rx_total[5m]{s}))",
+        "avg(increase(p_rx_total[2m15s]{s}))",
+        "group without (device) (irate(p_rx_total[5m]{s}))",
+        "sum(rate({__name__=~\"p_.x_total\"}[5m]{s}))",
+        "max by (instance) (rate({device=\"d1\"}[5m]{s}))",
+        "sum by (instance) (rate(p_rx_total[5m]) / rate(p_rx_total[5m]{s}))",
+        "sum by (instance) (rate(p_rx_total[5m]{s}) - rate(p_tx_total[5m]))",
+        "sum(rate(p_rx_total[5m]{s}) + rate(p_tx_total[5m]{s}))",
+        "avg by (device) (rate(p_rx_total[5m]{s}) > rate(p_tx_total[5m] @ end()))",
+        "sum(rate(p_rx_total[5m] @ start()) / on(instance, device) irate(p_tx_total[5m]{s}))",
+        "sum by (instance) (rate(p_rx_total[5m])) / sum by (instance) (rate(p_rx_total[5m]{s}))",
+        "topk(scalar(count(count by (device) (p_rx_total{s}))) - 4, sum by (device) (p_tx_total))",
+        "sum by (instance) (p_rx_total{s} * 8)",
+        "count(p_rx_total{s} / 1024 > 5)",
+        "sum(rate(p_rx_total[5m]{s}) * 8)",
+        "avg by (instance) (8 / rate(p_rx_total[5m]{s}) != 3)",
+        "stddev by (instance) (p_rx_total{s})",
+        "stdvar by (device) (rate(p_rx_total[5m]{s}))",
+        "quantile without (device) (0.9, p_rx_total{s} * 8)",
+        "quantile(0.5, rate(p_rx_total[5m]) / rate(p_rx_total[5m]{s}))",
+    ];
+    let windows = [
+        range(end - HOUR, end, MIN),
+        range(end - 30 * MIN - 7, end - 7, 15_000),
+        range(end - 6 * HOUR, end, MIN),
+        range(end - 6 * HOUR + 30_000, end - 30_000, 30_000),
+        range(end - HOUR, end - HOUR, MIN),
+        range(end - HOUR, end - HOUR, 0),
+    ];
+    let cases: Vec<(String, &MetricQueryParams)> = windows
+        .iter()
+        .flat_map(|window| {
+            let shifts = &shifts;
+            forms.iter().flat_map(move |form| {
+                shifts
+                    .iter()
+                    .map(move |shift| (form.replace("{s}", shift), window))
+            })
+        })
+        .collect();
+    // `topk`, and its parameter's `count` over another aggregate, are worked
+    // out here and say so; every other aggregate is a node.
+    let (outer, nodes): (Vec<_>, Vec<_>) = cases
+        .iter()
+        .cloned()
+        .partition(|(query, _)| query.starts_with("topk("));
+    let (mut failures, mut answered, read_in) = shifted_answers(&on, &off, &nodes).await;
+    failures.extend(read_in);
+    let (differ, outer_answered, read_in) = shifted_answers(&on, &off, &outer).await;
+    failures.extend(differ);
+    answered += outer_answered;
+    let said = format!(
+        "read in: {:?}",
+        ["pushed_aggregate declined: Aggregation"; 2]
+    );
+    if outer_answered == 0 || read_in.len() != outer_answered {
+        failures.push(format!(
+            "topk: {} of {outer_answered} say why they are read in",
+            read_in.len()
+        ));
+    }
+    failures.extend(read_in.into_iter().filter(|line| !line.ends_with(&said)));
+    println!("T-P7b-L1: {} requests, {answered} with series", cases.len());
+    built.finish().await;
+    assert!(answered * 10 > cases.len() * 7, "{answered} answered");
+    assert!(
+        failures.is_empty(),
+        "T-P7b-L1: {} failures\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
+
+/// Issue #989 step P7a: the range functions a level holds the values of, and
+/// whether the pushed answer is the evaluator's to the bit: `avg_over_time`
+/// may differ in its last digits.
+const LEVEL_FUNCTIONS: [(&str, bool); 6] = [
+    ("max_over_time", true),
+    ("min_over_time", true),
+    ("sum_over_time", true),
+    ("last_over_time", true),
+    ("present_over_time", true),
+    ("avg_over_time", false),
+];
+
+/// Where `query`, pushed over a level, is not the in-process answer from that
+/// level: series, labels and times in order, and each value to the bit or,
+/// unless `exact`, within 1e-14 of its own size. Beside `irate` an instant is
+/// read raw, by both.
+async fn level_against_in_process(
+    on: &MetricsEngine,
+    off: &MetricsEngine,
+    query: &str,
+    params: &MetricQueryParams,
+    exact: bool,
+) -> Option<String> {
+    let tenant = no_tenant();
+    let (pushed, evaluated) = futures::join!(
+        ask(on, &tenant, query, params),
+        ask(off, &tenant, query, params)
+    );
+    let level = pushed.pushed().iter().any(|sql| reads_a_level(sql));
+    let routed = !evaluated.stages("rollup_route").is_empty();
+    let notes = |answer: &Answer| answer.annotations.base_messages();
+    let at_level = level == routed && (level || query.contains("irate"));
+    let node = !pushed.pushed().is_empty();
+    if !node || !at_level || notes(&pushed) != notes(&evaluated) {
+        return Some(format!(
+            "{query} at {params:?}: pushed {node}, to a level {level}, routed {routed}; {:?}",
+            pushed.declines()
+        ));
+    }
+    let (got, want) = (as_returned(&pushed.result), as_returned(&evaluated.result));
+    let differ = got.iter().zip(&want).find(|(got, want)| got != want);
+    let mut alike = got.len() == want.len() && differ.is_none();
+    if !exact {
+        // The series in the order they are returned, then each point.
+        let labels = |lines: &[String]| -> Vec<String> {
+            let of = |line: &String| line.rsplit_once(' ').map(|(labels, _)| labels.to_string());
+            lines.iter().filter_map(of).collect()
+        };
+        let in_order = labels(&got) == labels(&want);
+        let (got, want) = (pushed.points(), evaluated.points());
+        alike = in_order
+            && got.len() == want.len()
+            && got.iter().zip(&want).all(|((at, got), (want_at, want))| {
+                at == want_at
+                    && (got == want
+                        || got.is_nan() && want.is_nan()
+                        || want.is_finite() && (got - want).abs() <= 1e-14 * want.abs())
+            });
+    }
+    (!alike || want.is_empty()).then(|| {
+        format!(
+            "{query} at {params:?}: {} and {} series; {differ:?}",
+            got.len(),
+            want.len()
+        )
+    })
+}
+
+/// **T-P7a-L4** (issue #989 step P7a): each function a level holds the values
+/// of answers from the level as in process: every aggregation and grouping, a
+/// rounded range, whose `sum_over_time` is scaled, a join of two and one
+/// beside `rate`, over 15 h, 6 h and an instant. A function no level holds
+/// reads raw beside one.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p7a_l4_a_level_answers_each_function_as_in_process() {
+    skip_unless_live!();
+    let (built, end) = PANEL_DATA
+        .lease("t_p7a_l4_a_level_answers_each_function_as_in_process")
+        .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let over = [
+        range(end - 15 * HOUR, end, 2 * MIN),
+        range(end - 6 * HOUR, end, MIN),
+    ];
+    let instant = [range(end - HOUR, end - HOUR, 0)];
+    let mut queries = Vec::new();
+    for (function, exact) in LEVEL_FUNCTIONS {
+        for range_text in ["2m15s", "5m", "4h"] {
+            let one = format!("{function}(p_rx_total[{range_text}])");
+            for of in [
+                format!("sum by (instance) ({one})"),
+                format!("avg without (device) ({one})"),
+                format!("max ({one})"),
+                format!("min by (device) ({one})"),
+                format!("sum by (instance, device) ({one} - rate(p_tx_total[{range_text}]))"),
+                format!("sum by (instance) ({one} / 1024)"),
+                format!("sum(irate(p_tx_total[5m]) + {one})"),
+            ] {
+                queries.push((of, exact));
+            }
+            for aggregation in ["count", "group"] {
+                queries.push((format!("{aggregation} by (instance) ({one})"), true));
+            }
+        }
+    }
+    queries.push((
+        "sum(max_over_time(p_rx_total[5m]) - min_over_time(p_tx_total[5m]))".into(),
+        true,
+    ));
+    queries.push((
+        "sum(max_over_time(p_rx_total[5m]) - changes(p_tx_total[5m]))".into(),
+        true,
+    ));
+    let mut failures = Vec::new();
+    let mut requests = 0;
+    for (query, exact) in &queries {
+        let windows = if query.contains("[4h]") {
+            &instant[..]
+        } else {
+            &over[..]
+        };
+        for window in windows {
+            requests += 1;
+            failures.extend(level_against_in_process(&on, &off, query, window, *exact).await);
+        }
+    }
+    built.finish().await;
+    println!("T-P7a-L4: {requests} requests");
+    assert!(failures.is_empty(), "T-P7a-L4:\n{}", failures.join("\n"));
+}
+
 /// **T2 (issue #579 part 4): the panel sends groups, not level rows.** No
 /// level fetch; no coverage statement (issue #810); one data statement,
 /// returning at most a row per instance per step and the two counts.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_panel_sends_groups_not_level_rows() {
     skip_unless_live!();
-    let (built, end) = P.lease("the_panel_sends_groups_not_level_rows").await;
+    let (built, end) = PANEL_DATA
+        .lease("the_panel_sends_groups_not_level_rows")
+        .await;
     let db = &built.db().to_string();
     // Unique to this run: the log keeps every earlier run's statements
     // under the same database name.
     let comment = format!("{db}_panel_{}", now_ms());
-    let e = built.pushed_engine(Some(&comment)).await;
-    e.query(
-        &no_tenant(),
-        &parse(PANEL).expect("parse"),
-        &range(end - 15 * HOUR, end, 2 * MIN),
-    )
-    .await
-    .expect("the panel");
+    let engine = built.pushed_engine(Some(&comment)).await;
+    engine
+        .query(
+            &no_tenant(),
+            &parse(PANEL).expect("parse"),
+            &range(end - 15 * HOUR, end, 2 * MIN),
+        )
+        .await
+        .expect("the panel");
     let sent = statements(&built.admin, &comment).await;
     let brief: Vec<String> = sent
         .iter()
@@ -3687,64 +4379,73 @@ async fn the_panel_sends_groups_not_level_rows() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vector_match_under_an_aggregate_answers_as_in_process() {
     skip_unless_live!();
-    let (built, end) = P
+    let (built, end) = PANEL_DATA
         .lease("a_vector_match_under_an_aggregate_answers_as_in_process")
         .await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let p = range(end - 15 * HOUR, end, 2 * MIN);
+    let params = range(end - 15 * HOUR, end, 2 * MIN);
     let mut failures = Vec::new();
     let mut ops: Vec<String> = ["+", "-", "*", "/", "==", "!=", ">", "<", ">=", "<="]
         .iter()
         .map(|o| (*o).to_string())
         .collect();
-    for o in ["==", "!=", ">", "<", ">=", "<="] {
-        ops.push(format!("{o} bool"));
+    for comparison in ["==", "!=", ">", "<", ">=", "<="] {
+        ops.push(format!("{comparison} bool"));
     }
-    for agg in ["sum", "avg", "count", "min", "max"] {
-        for g in ["by (instance) ", "without (device) "] {
+    for agg in AGGREGATIONS {
+        for grouping in ["by (instance) ", "without (device) "] {
             for op in &ops {
-                let q = format!("{agg} {g}(rate(p_rx_total[5m]) {op} rate(p_tx_total[5m]))");
-                let (a, b, f) = pushed_against_in_process(&on, &off, &q, &p).await;
-                failures.extend(f);
-                if b.stages("rollup_route").len() != 2 {
-                    failures.push(format!("{q}: in process, both sides do not read the level"));
+                let query = aggregated(
+                    agg,
+                    grouping,
+                    &format!("rate(p_rx_total[5m]) {op} rate(p_tx_total[5m])"),
+                );
+                let (on_answer, off_answer, found) =
+                    pushed_against_in_process(&on, &off, &query, &params).await;
+                failures.extend(found);
+                if off_answer.stages("rollup_route").len() != 2 {
+                    failures.push(format!(
+                        "{query}: in process, both sides do not read the level"
+                    ));
                 }
-                if a.pushed()
+                if on_answer
+                    .pushed()
                     .iter()
-                    .any(|s| s.matches("FROM metric_samples_60s\n").count() != 2)
+                    .any(|s| s.matches("FROM metric_samples_60s\n").count() != 1)
                 {
                     failures.push(format!(
-                        "{q}: the pushed statement does not read the level twice"
+                        "{query}: the pushed statement does not read the level once"
                     ));
                 }
             }
         }
     }
-    for q in [
+    for query in [
         "sum(irate(p_rx_total[5m]) + rate(p_tx_total[5m]))",
         "sum(rate(p_rx_total[5m]) + irate(p_tx_total[5m]))",
     ] {
-        failures.extend(pushed_against_in_process(&on, &off, q, &p).await.2);
+        failures.extend(pushed_against_in_process(&on, &off, query, &params).await.2);
     }
-    let unit = |a: &Answer| {
-        a.cells()
+    let unit = |answer: &Answer| {
+        answer
+            .cells()
             .keys()
             .any(|(l, _)| l.contains("(\"__unit__\", \"bytes\")"))
     };
-    let t = no_tenant();
+    let tenant = no_tenant();
     let gt = ask(
         &off,
-        &t,
+        &tenant,
         "sum without (device) (rate(p_rx_total[5m]) > rate(p_tx_total[5m]))",
-        &p,
+        &params,
     )
     .await;
     let plus = ask(
         &off,
-        &t,
+        &tenant,
         "sum without (device) (rate(p_rx_total[5m]) + rate(p_tx_total[5m]))",
-        &p,
+        &params,
     )
     .await;
     built.finish().await;
@@ -3761,24 +4462,21 @@ async fn a_vector_match_under_an_aggregate_answers_as_in_process() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unpushed_shapes_take_todays_route() {
     skip_unless_live!();
-    let (built, end) = P.lease("unpushed_shapes_take_todays_route").await;
+    let (built, end) = PANEL_DATA.lease("unpushed_shapes_take_todays_route").await;
     let db = &built.db().to_string();
     // `fill` is an experimental modifier.
-    let engine = |push: bool| {
-        let mut cfg = engine_config(db, push);
+    let engine = || {
+        let mut cfg = engine_config(db);
         cfg.experimental_functions = true;
         cfg
     };
-    let on = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), engine(true))
+    let on = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), engine())
         .with_rollup_levels(Arc::clone(&built.slot));
-    let off = MetricsEngine::new(
-        built.client().await,
-        Arc::clone(&built.cache),
-        engine(false),
-    )
-    .with_rollup_levels(Arc::clone(&built.slot));
+    let off = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), engine())
+        .without_push()
+        .with_rollup_levels(Arc::clone(&built.slot));
     let day = range(end - 15 * HOUR, end, 2 * MIN);
-    let cases: [(&str, &MetricQueryParams, Option<&str>); 7] = [
+    let cases: [(&str, &MetricQueryParams, Option<&str>); 6] = [
         (
             "sum(rate(p_rx_total[5m]) % rate(p_tx_total[5m]))",
             &day,
@@ -3805,29 +4503,32 @@ async fn unpushed_shapes_take_todays_route() {
             &day,
             Some("Selector"),
         ),
-        (
-            "sum(rate(p_rx_total[5m] offset 1m) + rate(p_tx_total[5m]))",
-            &day,
-            Some("Selector"),
-        ),
     ];
     let mut failures = Vec::new();
-    let t = no_tenant();
-    for (q, p, reason) in cases {
-        let (a, b) = futures::join!(ask(&on, &t, q, p), ask(&off, &t, q, p));
-        if !a.pushed().is_empty() {
-            failures.push(format!("{q}: pushed {:?}", a.pushed()));
+    let tenant = no_tenant();
+    for (query, params, reason) in cases {
+        let (on_answer, off_answer) = futures::join!(
+            ask(&on, &tenant, query, params),
+            ask(&off, &tenant, query, params)
+        );
+        if !on_answer.pushed().is_empty() {
+            failures.push(format!("{query}: pushed {:?}", on_answer.pushed()));
         }
-        if let Some(r) = reason
-            && !a.declines().contains(&format!("declined: {r}").as_str())
+        if let Some(wanted) = reason
+            && !on_answer
+                .declines()
+                .contains(&format!("declined: {wanted}").as_str())
         {
-            failures.push(format!("{q}: declines {:?}, want {r}", a.declines()));
+            failures.push(format!(
+                "{query}: declines {:?}, want {wanted}",
+                on_answer.declines()
+            ));
         }
-        if vector_or_matrix(&a) != vector_or_matrix(&b) {
-            failures.push(format!("{q}: answers differ"));
+        if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer) {
+            failures.push(format!("{query}: answers differ"));
         }
-        if vector_or_matrix(&b).is_empty() {
-            failures.push(format!("{q}: empty"));
+        if vector_or_matrix(&off_answer).is_empty() {
+            failures.push(format!("{query}: empty"));
         }
     }
     built.finish().await;
@@ -3855,17 +4556,24 @@ async fn a_histogram_side_falls_back() {
     .await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let p = range(end - 15 * HOUR, end, 2 * MIN);
-    let t = no_tenant();
-    let (a, b) = futures::join!(ask(&on, &t, PANEL, &p), ask(&off, &t, PANEL, &p));
+    let params = range(end - 15 * HOUR, end, 2 * MIN);
+    let tenant = no_tenant();
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, PANEL, &params),
+        ask(&off, &tenant, PANEL, &params)
+    );
     built.finish().await;
     assert!(
-        a.declines().contains(&"declined: HistogramSamples"),
+        on_answer.declines().contains(&"declined: HistogramSamples"),
         "declines {:?}",
-        a.declines()
+        on_answer.declines()
     );
-    assert!(!b.cells().is_empty());
-    assert_eq!(a.cells(), b.cells(), "the fallback answers as in process");
+    assert!(!off_answer.cells().is_empty());
+    assert_eq!(
+        on_answer.cells(),
+        off_answer.cells(),
+        "the fallback answers as in process"
+    );
 }
 
 // ------------------------------------------ issue #18 part 2a, corpus P2
@@ -3887,8 +4595,15 @@ async fn corpus_p2_with(db: &str, end: i64, more: Vec<String>) -> Built {
     let admin = &built.admin;
     cut_runs(admin, db, 60, end - 6 * HOUR, end - 5 * HOUR - 30 * MIN).await;
     cut_runs(admin, db, 720, end - 20 * HOUR, end - 19 * HOUR).await;
-    for r in [720, 60] {
-        cut_runs(admin, db, r, end - 14 * HOUR, end - 13 * HOUR - 36 * MIN).await;
+    for level in [720, 60] {
+        cut_runs(
+            admin,
+            db,
+            level,
+            end - 14 * HOUR,
+            end - 13 * HOUR - 36 * MIN,
+        )
+        .await;
     }
     built
 }
@@ -3917,35 +4632,45 @@ async fn a_coarse_level_aggregate_answers_as_in_process() {
     ];
     let mut failures = Vec::new();
     // Issue #810 (D1): the 24 h window reads the 720 s level alone.
-    let check = |q: &str, b: &Answer, w24: bool, failures: &mut Vec<String>| {
-        let notes = b.stages("rollup_piece");
+    let check = |asked_query: &str, expected: &Answer, w24: bool, failures: &mut Vec<String>| {
+        let notes = expected.stages("rollup_piece");
         let alone =
             !notes.is_empty() && notes.iter().all(|n| n.starts_with("metric_samples_720s."));
         if w24 && !alone {
             failures.push(format!(
-                "{q}: in process, the 24 h window does not read the 720 s level alone: {notes:?}"
+                "{asked_query}: in process, the 24 h window does not read the 720 s level alone: {notes:?}"
             ));
         }
     };
-    for agg in ["sum", "avg", "count", "min", "max"] {
-        for f in ["rate", "increase"] {
-            for g in ["by (instance) ", "without (device) ", ""] {
-                for (r, p, is24) in &cases {
-                    let q = format!("{agg} {g}({f}(p_rx_total[{r}]))");
-                    let (_, b, f) = pushed_against_in_process(&on, &off, &q, p).await;
-                    failures.extend(f);
-                    check(&q, &b, *is24, &mut failures);
+    for agg in AGGREGATIONS {
+        for function in ["rate", "increase"] {
+            for grouping in ["by (instance) ", "without (device) ", ""] {
+                for (range_text, params, is24) in &cases {
+                    let query = aggregated(
+                        agg,
+                        grouping,
+                        &format!("{function}(p_rx_total[{range_text}])"),
+                    );
+                    let (_, off_answer, found) =
+                        pushed_against_in_process(&on, &off, &query, params).await;
+                    failures.extend(found);
+                    check(&query, &off_answer, *is24, &mut failures);
                 }
             }
         }
     }
     for agg in ["sum", "max"] {
-        for g in ["by (instance) ", "without (device) "] {
+        for grouping in ["by (instance) ", "without (device) "] {
             for op in ["+", "/", ">", "> bool"] {
-                let q = format!("{agg} {g}(rate(p_rx_total[12m]) {op} rate(p_tx_total[12m]))");
-                let (_, b, f) = pushed_against_in_process(&on, &off, &q, &w24).await;
-                failures.extend(f);
-                check(&q, &b, true, &mut failures);
+                let query = aggregated(
+                    agg,
+                    grouping,
+                    &format!("rate(p_rx_total[12m]) {op} rate(p_tx_total[12m])"),
+                );
+                let (_, off_answer, found) =
+                    pushed_against_in_process(&on, &off, &query, &w24).await;
+                failures.extend(found);
+                check(&query, &off_answer, true, &mut failures);
             }
         }
     }
@@ -3963,20 +4688,20 @@ async fn a_week_reads_the_two_hour_level_pushed() {
     let e2h = end.div_euclid(2 * HOUR) * 2 * HOUR;
     let wk = range(e2h - 7 * DAY, e2h, 2 * HOUR);
     let mut failures = Vec::new();
-    for q in [
+    for query in [
         "sum by (instance) (rate(p_rx_total[2h]))",
         "sum by (instance) (increase(p_rx_total[2h]))",
         "sum by (instance) (rate(p_rx_total[2h]) / rate(p_tx_total[2h]))",
     ] {
-        let (a, _, f) = pushed_against_in_process(&on, &off, q, &wk).await;
-        failures.extend(f);
-        if !a
+        let (on_answer, _, found) = pushed_against_in_process(&on, &off, query, &wk).await;
+        failures.extend(found);
+        if !on_answer
             .pushed()
             .iter()
             .any(|s| s.contains("FROM metric_samples_7200s\n"))
         {
             failures.push(format!(
-                "{q}: the pushed statement does not read the 7200 s level"
+                "{query}: the pushed statement does not read the 7200 s level"
             ));
         }
     }
@@ -4020,24 +4745,25 @@ async fn a_level_over_a_finer_level_answers_as_in_process() {
     ];
     let mut failures = Vec::new();
     let six = range(end - 6 * HOUR, end, MIN);
-    for q in queries {
-        let (a, _, f) = pushed_against_in_process(&on, &off, q, &six).await;
-        failures.extend(f);
+    for query in queries {
+        let (on_answer, _, found) = pushed_against_in_process(&on, &off, query, &six).await;
+        failures.extend(found);
         // Issue #810 (D1): the route's level alone, no finer level.
         let reads = |table: &str| {
-            a.pushed()
+            on_answer
+                .pushed()
                 .iter()
                 .any(|s| s.contains(&format!("FROM {table}\n")))
         };
         if !reads("metric_samples_60s") || reads("metric_samples_5s") {
             failures.push(format!(
-                "{q} over 6 h: the pushed statement does not read the 60 s level alone"
+                "{query} over 6 h: the pushed statement does not read the 60 s level alone"
             ));
         }
     }
     let half = range(end - 30 * MIN, end, 15_000);
-    for q in queries {
-        failures.extend(pushed_against_in_process(&on, &off, q, &half).await.2);
+    for query in queries {
+        failures.extend(pushed_against_in_process(&on, &off, query, &half).await.2);
     }
     built.finish().await;
     assert!(failures.is_empty(), "T22:\n{}", failures.join("\n"));
@@ -4045,21 +4771,22 @@ async fn a_level_over_a_finer_level_answers_as_in_process() {
 
 // ------------------------------------------ issue #18 part 2b, filled
 
-/// Every pushed statement of `a` on the grid `start AS grid_start, step AS
+/// Every pushed statement of `answer` on the grid `start AS grid_start, step AS
 /// grid_step`.
-fn on_grid(a: &Answer, start: Option<i64>, step: i64) -> Vec<&str> {
+fn on_grid(answer: &Answer, start: Option<i64>, step: i64) -> Vec<&str> {
     let grid = match start {
         Some(s) => format!("{s} AS grid_start, {step} AS grid_step"),
         None => format!(" AS grid_start, {step} AS grid_step"),
     };
-    a.pushed()
+    answer
+        .pushed()
         .into_iter()
         .filter(|s| s.contains(&grid))
         .collect()
 }
 
-/// A native-histogram sample on rx `{i0,d0}` at `t`.
-async fn one_histogram(built: &Built, t: i64) {
+/// A native-histogram sample on rx `{i0,d0}` at `time`.
+async fn one_histogram(built: &Built, time: i64) {
     let db = built.db();
     exec(
         &built.admin,
@@ -4067,7 +4794,7 @@ async fn one_histogram(built: &Built, t: i64) {
             "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
                                                    count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
                                                    neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
-             SELECT '', fp, {t}, 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
+             SELECT '', fp, {time}, 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
              FROM {db}.rp_series WHERE key = 'rxi0d0'"
         ),
     )
@@ -4081,10 +4808,10 @@ async fn one_histogram(built: &Built, t: i64) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_filled_request_pushes_both_reads() {
     skip_unless_live!();
-    let (built, end) = P.lease("a_filled_request_pushes_both_reads").await;
+    let (built, end) = PANEL_DATA.lease("a_filled_request_pushes_both_reads").await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
+    let tenant = no_tenant();
     let mut failures = Vec::new();
     let cases: [(&str, &str, MetricQueryParams); 4] = [
         (
@@ -4108,22 +4835,28 @@ async fn a_filled_request_pushes_both_reads() {
             range(end - DAY, end, 2 * MIN),
         ),
     ];
-    for (case, q, p) in &cases {
-        let (a, b) = futures::join!(ask(&on, &t, q, p), ask(&off, &t, q, p));
-        if !a.declines().is_empty() {
-            failures.push(format!("{case} {q}: declines {:?}", a.declines()));
+    for (case, query, params) in &cases {
+        let (on_answer, off_answer) = futures::join!(
+            ask(&on, &tenant, query, params),
+            ask(&off, &tenant, query, params)
+        );
+        if !on_answer.declines().is_empty() {
+            failures.push(format!(
+                "{case} {query}: declines {:?}",
+                on_answer.declines()
+            ));
         }
-        if vector_or_matrix(&b).is_empty() {
-            failures.push(format!("{case} {q}: in process, empty"));
+        if vector_or_matrix(&off_answer).is_empty() {
+            failures.push(format!("{case} {query}: in process, empty"));
         }
-        if vector_or_matrix(&a) != vector_or_matrix(&b) {
-            failures.push(format!("{case} {q}: cells differ from push off"));
+        if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer) {
+            failures.push(format!("{case} {query}: cells differ from push off"));
         }
-        let pushed = a.pushed();
+        let pushed = on_answer.pushed();
         match *case {
             "(a)" => {
-                let first = -(-p.start_ms).div_euclid(MIN) * MIN;
-                if pushed.len() != 1 || on_grid(&a, Some(first), 60_000).len() != 1 {
+                let first = -(-params.start_ms).div_euclid(MIN) * MIN;
+                if pushed.len() != 1 || on_grid(&on_answer, Some(first), 60_000).len() != 1 {
                     failures.push(format!(
                         "(a): pushed statements {}, want one on ({first}, 60000)",
                         pushed.len(),
@@ -4133,7 +4866,7 @@ async fn a_filled_request_pushes_both_reads() {
             "(b)" => {
                 if pushed.len() != 1
                     || !pushed[0].contains("FROM metric_samples_720s\n")
-                    || on_grid(&a, None, 720_000).len() != 1
+                    || on_grid(&on_answer, None, 720_000).len() != 1
                 {
                     failures.push(format!(
                         "(b): {} pushed statements, want one at 720 s",
@@ -4143,7 +4876,7 @@ async fn a_filled_request_pushes_both_reads() {
             }
             "(c)" => {
                 // The bucket ends' read at 7200 s, and no other.
-                let level = on_grid(&a, None, 7_200_000);
+                let level = on_grid(&on_answer, None, 7_200_000);
                 if level.len() != 1
                     || !level[0].contains("FROM metric_samples_7200s\n")
                     || pushed.len() != 1
@@ -4176,25 +4909,28 @@ async fn a_filled_request_mixes_a_pushed_and_an_evaluated_read() {
     one_histogram(&built, end - 40_000).await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let q = "sum by (instance) (rate(p_rx_total[1m]))";
-    let p = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let tenant = no_tenant();
+    let query = "sum by (instance) (rate(p_rx_total[1m]))";
+    let params = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let mut failures = Vec::new();
-    let first = -(-p.start_ms).div_euclid(MIN) * MIN;
-    if on_grid(&a, Some(first), 60_000).len() != 1 {
+    let first = -(-params.start_ms).div_euclid(MIN) * MIN;
+    if on_grid(&on_answer, Some(first), 60_000).len() != 1 {
         failures.push(format!(
             "the bucket ends' read is not pushed: {:?}",
-            a.pushed().len()
+            on_answer.pushed().len()
         ));
     }
-    if a.declines() != ["declined: HistogramSamples"] {
-        failures.push(format!("declines {:?}", a.declines()));
+    if on_answer.declines() != ["declined: HistogramSamples"] {
+        failures.push(format!("declines {:?}", on_answer.declines()));
     }
-    if vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&off_answer).is_empty() {
         failures.push("in process, empty".to_string());
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer) {
         failures.push("cells differ from push off".to_string());
     }
     built.finish().await;
@@ -4212,27 +4948,30 @@ async fn a_filled_request_pushes_only_its_second_read() {
     one_histogram(&built, end - 21 * MIN).await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let q = "sum by (instance) (rate(p_rx_total[1m]))";
-    let p = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let tenant = no_tenant();
+    let query = "sum by (instance) (rate(p_rx_total[1m]))";
+    let params = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let mut failures = Vec::new();
-    if a.declines() != ["declined: HistogramSamples"] {
-        failures.push(format!("declines {:?}", a.declines()));
+    if on_answer.declines() != ["declined: HistogramSamples"] {
+        failures.push(format!("declines {:?}", on_answer.declines()));
     }
-    if a.stages("rollup_piece").is_empty() {
+    if on_answer.stages("rollup_piece").is_empty() {
         failures.push("the bucket ends' read fetched no level".to_string());
     }
-    if a.pushed().len() != 1 {
+    if on_answer.pushed().len() != 1 {
         failures.push(format!(
             "one pushed statement, declined: {} pushed",
-            a.pushed().len()
+            on_answer.pushed().len()
         ));
     }
-    if vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&off_answer).is_empty() {
         failures.push("in process, empty".to_string());
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer) {
         failures.push("cells differ from push off".to_string());
     }
     built.finish().await;
@@ -4282,11 +5021,11 @@ async fn logged(admin: &ChClient, comment: &str) -> Vec<LoggedRead> {
 async fn quiet_cells(
     engine: &MetricsEngine,
     query: &str,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     explain_of: &Answer,
 ) -> BTreeMap<(String, i64), String> {
     let (result, _) = engine
-        .query(&no_tenant(), &parse(query).expect("parse"), p)
+        .query(&no_tenant(), &parse(query).expect("parse"), params)
         .await
         .unwrap_or_else(|e| panic!("{query}: {e:?}"));
     // Only the result is read; the explain is any answer's.
@@ -4345,7 +5084,7 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
     )
     .await;
     let mut failures = Vec::new();
-    for (name, q, p) in t60_queries(end) {
+    for (name, query, params) in t60_queries(end) {
         let stamp = now_ms();
         let (c_on, c_off) = (
             format!("{db}_t60{name}_on_{stamp}"),
@@ -4353,15 +5092,15 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
         );
         let on = built.pushed_engine(Some(&c_on)).await;
         let off = built.engine(true, Some(&c_off)).await;
-        let (a, b) = (
-            quiet_cells(&on, q, &p, &probe).await,
-            quiet_cells(&off, q, &p, &probe).await,
+        let (on_cells, off_cells) = (
+            quiet_cells(&on, query, &params, &probe).await,
+            quiet_cells(&off, query, &params, &probe).await,
         );
-        if a != b || b.is_empty() {
+        if on_cells != off_cells || off_cells.is_empty() {
             failures.push(format!(
-                "{name} {q}: (c) {} cells pushed, {} in process",
-                a.len(),
-                b.len()
+                "{name} {query}: (c) {} cells pushed, {} in process",
+                on_cells.len(),
+                off_cells.len()
             ));
         }
         let (son, soff) = (
@@ -4370,31 +5109,41 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
         );
         // (a) Issue #810: the series and labels are read by `hist_n`'s
         // condition alone; the groups name the cache's own series.
-        for r in &son {
-            let after = r
+        for one_read in &son {
+            let after = one_read
                 .query
                 .split_once(") AS hist_n")
-                .map_or(r.query.as_str(), |(_, rest)| rest);
+                .map_or(one_read.query.as_str(), |(_, rest)| rest);
             if after.contains("FROM metric_series") || after.contains("FROM metric_labels") {
                 failures.push(format!(
                     "{name}: (a) a pushed statement reads the series beside hist_n: {}",
-                    r.query.lines().next().unwrap_or("")
+                    one_read.query.lines().next().unwrap_or("")
                 ));
             }
         }
         // (b1), plan r12: the data statements read no more than the
         // in-process level and raw fetches, plus three a statement.
-        let data: Vec<&LoggedRead> = son
+        let mut data: Vec<LoggedRead> = son
             .iter()
             .filter(|r| r.query.starts_with("WITH "))
+            .cloned()
             .collect();
+        for read in &mut data {
+            let metrics = ["p_rx_total", "p_tx_total"];
+            let metrics = metrics.into_iter().filter(|metric| query.contains(metric));
+            let metrics: Vec<&str> = metrics.collect();
+            read.query = with_its_table(&built.admin, db, &read.query, &metrics).await;
+        }
+        let data: Vec<&LoggedRead> = data.iter().collect();
         let with = data.len() as u64;
         let fetches: Vec<&LoggedRead> = soff
             .iter()
-            .filter(|r| {
-                r.query
+            .filter(|one_read| {
+                one_read
+                    .query
                     .starts_with("SELECT toUInt32(1) AS shard, kind, fingerprint")
-                    || r.tables
+                    || one_read
+                        .tables
                         .iter()
                         .any(|t| t == &format!("{db}.metric_samples"))
             })
@@ -4405,9 +5154,9 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
         );
         // Test 7a: every figure (b1) sums comes from a run with the query
         // condition cache off, so neither side reuses the other's entries.
-        for f in data_figures.iter().chain(&fetch_figures) {
+        for figure in data_figures.iter().chain(&fetch_figures) {
             assert_eq!(
-                f.condition_cache, "0",
+                figure.condition_cache, "0",
                 "{name}: (b1) sums a run with the query condition cache on"
             );
         }
@@ -4456,15 +5205,18 @@ async fn a_side_the_cache_cannot_answer_keeps_its_series_statement() {
         ChClient::new(test_config(db)).await.expect("connect"),
         cache_config(db),
     ));
-    let on = MetricsEngine::new(built.client().await, cold, engine_config(db, true))
+    let on = MetricsEngine::new(built.client().await, cold, engine_config(db))
         .with_rollup_levels(Arc::clone(&built.slot));
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let q = "sum by (instance) (rate(p_rx_total[12m]))";
-    let p = range(end - DAY, end, 12 * MIN);
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let tenant = no_tenant();
+    let query = "sum by (instance) (rate(p_rx_total[12m]))";
+    let params = range(end - DAY, end, 12 * MIN);
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let mut failures = Vec::new();
-    let resolution: Vec<&str> = a
+    let resolution: Vec<&str> = on_answer
         .explain
         .stages
         .iter()
@@ -4474,14 +5226,16 @@ async fn a_side_the_cache_cannot_answer_keeps_its_series_statement() {
     if resolution.is_empty() || !resolution.iter().all(|s| is_lookup(s)) {
         failures.push(format!("not the lookup: {resolution:?}"));
     }
-    let pushed = a.pushed();
+    let pushed = on_answer.pushed();
     if pushed.is_empty() || pushed.iter().any(|s| s.contains("FROM metric_series")) {
         failures.push(format!(
             "a pushed statement reads metric_series, or none: {} pushed",
             pushed.len()
         ));
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("cells differ from push off".to_string());
     }
     built.finish().await;
@@ -4505,10 +5259,15 @@ async fn the_lag_guard_reaches_every_statement() {
     .await;
     let mut runs: Vec<(String, String, MetricQueryParams, bool)> = t60_queries(end)
         .into_iter()
-        .flat_map(|(n, q, p)| {
+        .flat_map(|(query_name, query, params)| {
             [
-                (n.to_string(), q.to_string(), p.clone(), true),
-                (n.to_string(), q.to_string(), p, false),
+                (
+                    query_name.to_string(),
+                    query.to_string(),
+                    params.clone(),
+                    true,
+                ),
+                (query_name.to_string(), query.to_string(), params, false),
             ]
         })
         .collect();
@@ -4519,26 +5278,26 @@ async fn the_lag_guard_reaches_every_statement() {
         false,
     ));
     let mut failures = Vec::new();
-    for (name, q, p, push) in runs {
+    for (name, query, params, push) in runs {
         let comment = format!("{db}_t62{name}_{push}_{}", now_ms());
         let engine = if push {
             built.pushed_engine(Some(&comment)).await
         } else {
             built.engine(true, Some(&comment)).await
         };
-        quiet_cells(&engine, &q, &p, &probe).await;
+        quiet_cells(&engine, &query, &params, &probe).await;
         let sent = logged(&built.admin, &comment).await;
         if sent.is_empty() {
             failures.push(format!("{name} push {push}: no statement logged"));
         }
-        for r in &sent {
+        for read in &sent {
             // The two pins equal to the server's default (1) are not in
             // `Settings`; U2 checks them in the builders (plan r8).
-            if r.delay != "5" {
+            if read.delay != "5" {
                 failures.push(format!(
                     "{name} push {push}: delay {:?}: {}",
-                    r.delay,
-                    r.query.lines().next().unwrap_or("")
+                    read.delay,
+                    read.query.lines().next().unwrap_or("")
                 ));
             }
         }
@@ -4615,7 +5374,7 @@ async fn a_series_registered_after_the_sweep_is_left_out_by_both_routes() {
     let built = corpus_p2_with(db, end, q_wide_land(db, end)).await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let p = range(end - 6 * HOUR, end, MIN);
+    let params = range(end - 6 * HOUR, end, MIN);
     let queries = [
         "sum(rate(q_wide_total{k!=\"k0\"}[5m]))",
         "sum(rate(q_wide_total[5m]))",
@@ -4625,39 +5384,40 @@ async fn a_series_registered_after_the_sweep_is_left_out_by_both_routes() {
     }
     let mut failures = Vec::new();
     let mut first = Vec::new();
-    for q in queries {
-        let (a, _, f) = pushed_against_in_process(&on, &off, q, &p).await;
-        failures.extend(f);
-        first.push(vector_or_matrix(&a));
+    for query in queries {
+        let (on_answer, _, found) = pushed_against_in_process(&on, &off, query, &params).await;
+        failures.extend(found);
+        first.push(vector_or_matrix(&on_answer));
     }
     // The late series' samples change: twice as many, twice as steep.
     for sql in q_wide_late(db, end, 2.0, 7_000).into_iter().skip(1) {
         exec(&built.admin, &sql).await;
     }
-    for (q, before) in queries.iter().zip(&first) {
-        let (a, _, f) = pushed_against_in_process(&on, &off, q, &p).await;
-        failures.extend(f);
-        if &vector_or_matrix(&a) != before {
-            failures.push(format!("{q}: the answer moved with the late series"));
+    for (query, before) in queries.iter().zip(&first) {
+        let (on_answer, _, found) = pushed_against_in_process(&on, &off, query, &params).await;
+        failures.extend(found);
+        if &vector_or_matrix(&on_answer) != before {
+            failures.push(format!("{query}: the answer moved with the late series"));
         }
     }
     built.finish().await;
     assert!(failures.is_empty(), "T64:\n{}", failures.join("\n"));
 }
 
-/// **T65 (issue #18 part 2c): a statement at the cap declines, and one
-/// byte below it pushes.**
+/// **T65 (issue #18 part 2c, issue #989 step P8a): the cap does not judge a
+/// statement whose series are sent beside it.** At its own length, one byte
+/// over it and at 1 the node is pushed by the same text, with no decline.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_statement_at_the_cap_declines_and_one_below_pushes() {
+async fn a_statement_with_its_series_beside_is_pushed_at_any_cap() {
     skip_unless_live!();
     let (built, end) = P2
-        .lease("a_statement_at_the_cap_declines_and_one_below_pushes")
+        .lease("a_statement_with_its_series_beside_is_pushed_at_any_cap")
         .await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let q = "sum by (instance) (rate(p_rx_total[12m]))";
-    let p = range(end - DAY, end, 12 * MIN);
-    let free = ask(&built.pushed_engine(None).await, &t, q, &p).await;
+    let tenant = no_tenant();
+    let query = "sum by (instance) (rate(p_rx_total[12m]))";
+    let params = range(end - DAY, end, 12 * MIN);
+    let free = ask(&built.pushed_engine(None).await, &tenant, query, &params).await;
     let text = free
         .pushed()
         .first()
@@ -4665,42 +5425,22 @@ async fn a_statement_at_the_cap_declines_and_one_below_pushes() {
         .expect("a pushed statement");
     // The dispatcher's own measure: its text with each `?` doubled.
     let escaped = |s: &str| s.replace('?', "??").len() as u64;
-    let n = escaped(&text);
-    let b = ask(&off, &t, q, &p).await;
+    let statement_bytes = escaped(&text);
+    let off_answer = ask(&off, &tenant, query, &params).await;
     let mut failures = Vec::new();
-    let at = ask(
-        &built.pushed_engine(None).await.with_statement_cap(n),
-        &t,
-        q,
-        &p,
-    )
-    .await;
-    if at.declines() != ["declined: StatementTooLarge"] || !at.pushed().is_empty() {
-        failures.push(format!(
-            "at the cap: declines {:?}, {} pushed",
-            at.declines(),
-            at.pushed().len()
-        ));
-    }
-    if vector_or_matrix(&at) != vector_or_matrix(&b) {
-        failures.push("at the cap: cells differ from push off".to_string());
-    }
-    let below = ask(
-        &built.pushed_engine(None).await.with_statement_cap(n + 1),
-        &t,
-        q,
-        &p,
-    )
-    .await;
-    if !below.declines().is_empty() || below.pushed().first().map(|s| escaped(s)) != Some(n) {
-        failures.push(format!(
-            "one byte below: declines {:?}, {} pushed",
-            below.declines(),
-            below.pushed().len()
-        ));
-    }
-    if vector_or_matrix(&below) != vector_or_matrix(&b) {
-        failures.push("one byte below: cells differ from push off".to_string());
+    for cap in [1, statement_bytes, statement_bytes + 1] {
+        let capped = built.pushed_engine(None).await.with_statement_cap(cap);
+        let answer = ask(&capped, &tenant, query, &params).await;
+        if !answer.declines().is_empty() || answer.pushed() != [text.as_str()] {
+            failures.push(format!(
+                "at {cap}: declines {:?}, {} pushed",
+                answer.declines(),
+                answer.pushed().len()
+            ));
+        }
+        if vector_or_matrix(&answer) != vector_or_matrix(&off_answer) {
+            failures.push(format!("at {cap}: cells differ from push off"));
+        }
     }
     built.finish().await;
     assert!(failures.is_empty(), "T65:\n{}", failures.join("\n"));
@@ -4742,13 +5482,13 @@ struct RunRow {
     built_at: i64,
 }
 
-/// Level `r`'s data rows in key order and its run rows.
-async fn level_rows(client: &ChClient, db: &str, r: u32) -> (Vec<LevelRow>, Vec<RunRow>) {
+/// Level `level`'s data rows in key order and its run rows.
+async fn level_rows(client: &ChClient, db: &str, level: u32) -> (Vec<LevelRow>, Vec<RunRow>) {
     let sql = format!(
         "SELECT org_id, fingerprint, t_end, t_last, \
                 reinterpretAsUInt64(last) AS last_bits, reinterpretAsUInt64(min) AS min_bits, \
                 reinterpretAsUInt64(max) AS max_bits, sum, count, inc, flags, built_at \
-         FROM {db}.metric_samples_{r}s WHERE kind = 0 ORDER BY org_id, fingerprint, t_end"
+         FROM {db}.metric_samples_{level}s WHERE kind = 0 ORDER BY org_id, fingerprint, t_end"
     );
     let mut stream = client
         .query_stream::<LevelRow>(&sql, &QuerySettings::new())
@@ -4759,7 +5499,7 @@ async fn level_rows(client: &ChClient, db: &str, r: u32) -> (Vec<LevelRow>, Vec<
         data.push(row.expect("decode"));
     }
     let sql =
-        format!("SELECT t_last, t_end, built_at FROM {db}.metric_samples_{r}s WHERE kind = 1");
+        format!("SELECT t_last, t_end, built_at FROM {db}.metric_samples_{level}s WHERE kind = 1");
     let mut stream = client
         .query_stream::<RunRow>(&sql, &QuerySettings::new())
         .await
@@ -4773,10 +5513,10 @@ async fn level_rows(client: &ChClient, db: &str, r: u32) -> (Vec<LevelRow>, Vec<
 
 /// The union of run rows' `(t_last, t_end]`, adjacent intervals merged.
 fn union_of(runs: &[RunRow]) -> Vec<(i64, i64)> {
-    let mut v: Vec<(i64, i64)> = runs.iter().map(|r| (r.t_last, r.t_end)).collect();
-    v.sort_unstable();
+    let mut times: Vec<(i64, i64)> = runs.iter().map(|r| (r.t_last, r.t_end)).collect();
+    times.sort_unstable();
     let mut out: Vec<(i64, i64)> = Vec::new();
-    for (lo, hi) in v {
+    for (lo, hi) in times {
         match out.last_mut() {
             Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
             _ => out.push((lo, hi)),
@@ -4785,25 +5525,25 @@ fn union_of(runs: &[RunRow]) -> Vec<(i64, i64)> {
     out
 }
 
-/// `a` and `b` as bits, or within a relative 1e-9.
-fn close(a: f64, b: f64) -> bool {
-    a.to_bits() == b.to_bits() || (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
+/// `left` and `right` as bits, or within a relative 1e-9.
+fn close(left: f64, right: f64) -> bool {
+    left.to_bits() == right.to_bits() || (left - right).abs() <= 1e-9 * left.abs().max(right.abs())
 }
 
 /// Two data rows equal on every column the level fetch reads and `org_id`,
 /// `sum` and `inc` within [`close`]; `built_at` not compared.
-fn same_row(a: &LevelRow, b: &LevelRow) -> bool {
-    a.org_id == b.org_id
-        && a.fingerprint == b.fingerprint
-        && a.t_end == b.t_end
-        && a.t_last == b.t_last
-        && a.last_bits == b.last_bits
-        && a.min_bits == b.min_bits
-        && a.max_bits == b.max_bits
-        && close(a.sum, b.sum)
-        && a.count == b.count
-        && close(a.inc, b.inc)
-        && a.flags == b.flags
+fn same_row(left: &LevelRow, right: &LevelRow) -> bool {
+    left.org_id == right.org_id
+        && left.fingerprint == right.fingerprint
+        && left.t_end == right.t_end
+        && left.t_last == right.t_last
+        && left.last_bits == right.last_bits
+        && left.min_bits == right.min_bits
+        && left.max_bits == right.max_bits
+        && close(left.sum, right.sum)
+        && left.count == right.count
+        && close(left.inc, right.inc)
+        && left.flags == right.flags
 }
 
 /// One case of N1 and N2: two databases built alike to their first level,
@@ -4836,25 +5576,33 @@ async fn same_build(case: SameCase) {
             build_later_by_statement(&admin, &ctx).await;
         }
         let mut levels = BTreeMap::new();
-        for (r, _) in &case.unions {
-            levels.insert(*r, level_rows(&admin, db, *r).await);
+        for (level, _) in &case.unions {
+            levels.insert(*level, level_rows(&admin, db, *level).await);
         }
         read.push((db, levels));
         drop_database(&bootstrap, db).await;
     }
     let (view, set) = (&read[0].1, &read[1].1);
-    for (r, want) in &case.unions {
-        let res = i64::from(*r) * 1000;
-        let (vd, vr) = &view[r];
-        let (sd, sr) = &set[r];
+    for (level, want) in &case.unions {
+        let res = i64::from(*level) * 1000;
+        let (vd, vr) = &view[level];
+        let (sd, sr) = &set[level];
         // (a) each database's run-row union.
-        assert_eq!(&union_of(vr), want, "(a) level {r}s, the view's database");
-        assert_eq!(&union_of(sr), want, "(a) level {r}s, the setup's database");
+        assert_eq!(
+            &union_of(vr),
+            want,
+            "(a) level {level}s, the view's database"
+        );
+        assert_eq!(
+            &union_of(sr),
+            want,
+            "(a) level {level}s, the setup's database"
+        );
         // (b) the data rows of the two, pairwise.
         let first_diff = vd.iter().zip(sd).position(|(a, b)| !same_row(a, b));
         assert!(
             vd.len() == sd.len() && first_diff.is_none(),
-            "(b) level {r}s: {} rows by the view, {} by the setup; first difference at {:?}:\n\
+            "(b) level {level}s: {} rows by the view, {} by the setup; first difference at {:?}:\n\
              view  {:?}\nsetup {:?}",
             vd.len(),
             sd.len(),
@@ -4868,19 +5616,19 @@ async fn same_build(case: SameCase) {
                 assert!(
                     want.iter()
                         .any(|&(lo, hi)| lo <= row.t_end - res && row.t_end <= hi),
-                    "(c) level {r}s, the {name}'s database: a row outside the union {want:?}: {row:?}"
+                    "(c) level {level}s, the {name}'s database: a row outside the union {want:?}: {row:?}"
                 );
             }
             // (d) at least one data row, or no row at all.
-            if case.with_rows.contains(r) {
+            if case.with_rows.contains(level) {
                 assert!(
                     !data.is_empty(),
-                    "(d) level {r}s, the {name}'s database: no data row"
+                    "(d) level {level}s, the {name}'s database: no data row"
                 );
             } else {
                 assert!(
                     data.is_empty() && runs.is_empty(),
-                    "(d) level {r}s, the {name}'s database: {} data rows, {} run rows",
+                    "(d) level {level}s, the {name}'s database: {} data rows, {} run rows",
                     data.len(),
                     runs.len()
                 );
@@ -4889,26 +5637,26 @@ async fn same_build(case: SameCase) {
             for row in data {
                 assert_eq!(
                     row.built_at, 0,
-                    "(e) level {r}s, the {name}'s database: a data row with a clock: {row:?}"
+                    "(e) level {level}s, the {name}'s database: a data row with a clock: {row:?}"
                 );
             }
-            for u in runs {
+            for run_row in runs {
                 assert!(
-                    u.built_at > 0,
-                    "(e) level {r}s, the {name}'s database: a run row without the run's clock: {u:?}"
+                    run_row.built_at > 0,
+                    "(e) level {level}s, the {name}'s database: a run row without the run's clock: {run_row:?}"
                 );
             }
-            for u in runs {
+            for run_row in runs {
                 if name == "view" {
                     assert!(
-                        u.t_end - u.t_last <= 10 * res,
-                        "(e) level {r}s, the view's database: a run row over more than 10 buckets: {u:?}"
+                        run_row.t_end - run_row.t_last <= 10 * res,
+                        "(e) level {level}s, the view's database: a run row over more than 10 buckets: {run_row:?}"
                     );
                 } else {
                     assert_eq!(
-                        u.t_last.div_euclid(DAY),
-                        (u.t_end - 1).div_euclid(DAY),
-                        "(e) level {r}s, the setup's database: a run row across midnight: {u:?}"
+                        run_row.t_last.div_euclid(DAY),
+                        (run_row.t_end - 1).div_euclid(DAY),
+                        "(e) level {level}s, the setup's database: a run row across midnight: {run_row:?}"
                     );
                 }
             }
@@ -4929,22 +5677,35 @@ async fn same_build(case: SameCase) {
 async fn the_setup_build_equals_the_view_build_at_the_default_levels() {
     skip_unless_live!();
     let day0 = today() - 8 * DAY;
-    let d = |n: i64| day0 + n * DAY;
+    let day_start = |n: i64| day0 + n * DAY;
     same_build(SameCase {
         view_db: DB_SAME_D60_VIEW.name(),
         set_db: DB_SAME_D60_SET.name(),
         levels: DEFAULTS,
         days: 6..8,
         day0,
-        first: (d(6), d(8)),
-        cut: (60, d(7) + 5 * HOUR + 3 * MIN, d(7) + 6 * HOUR + 7 * MIN),
+        first: (day_start(6), day_start(8)),
+        cut: (
+            60,
+            day_start(7) + 5 * HOUR + 3 * MIN,
+            day_start(7) + 6 * HOUR + 7 * MIN,
+        ),
         unions: vec![
             (
                 720,
-                vec![(d(6), d(7) + 5 * HOUR), (d(7) + 6 * HOUR + 12 * MIN, d(8))],
+                vec![
+                    (day_start(6), day_start(7) + 5 * HOUR),
+                    (day_start(7) + 6 * HOUR + 12 * MIN, day_start(8)),
+                ],
             ),
-            (7200, vec![(d(6), d(7) + 4 * HOUR), (d(7) + 8 * HOUR, d(8))]),
-            (86400, vec![(d(6), d(7))]),
+            (
+                7200,
+                vec![
+                    (day_start(6), day_start(7) + 4 * HOUR),
+                    (day_start(7) + 8 * HOUR, day_start(8)),
+                ],
+            ),
+            (86400, vec![(day_start(6), day_start(7))]),
         ],
         with_rows: &[720, 7200, 86400],
     })
@@ -5268,14 +6029,14 @@ fn corpus_q_land(db: &str, end: i64) -> Vec<String> {
            FROM ( \
              SELECT s.metric AS metric, s.fp AS fp, s.key AS key, s.seed AS seed, toInt64(n.number) AS i, \
                     toInt64({lo}) + 15000 * i + (100 + (7919 * seed) % 14800) + (toInt64((7 * seed + 13 * i) % 201) - 100) AS t \
-             FROM {db}.rq_series AS s, numbers({n}) AS n) \
+             FROM {db}.rq_series AS s, numbers({sample_count}) AS n) \
            WHERE t <= {end} \
              AND NOT (metric = 'q_many_total' AND t > {gap_lo} AND t <= {gap_hi}) \
              AND NOT (key = 'oi0a' AND t >= {a_end}) \
              AND NOT (key = 'oi0a2' AND t < {a2_from}) \
              AND NOT (key = 'oi1b' AND t >= {b_end}) \
              AND NOT (key = 'oi1b2' AND t < {b2_from}))",
-        n = 50 * HOUR / SCRAPE,
+        sample_count = 50 * HOUR / SCRAPE,
         gap_lo = end - 12 * HOUR - 20 * MIN,
         gap_hi = end - 11 * HOUR - 40 * MIN,
         a_end = end - 12 * HOUR + 2 * MIN,
@@ -5312,8 +6073,11 @@ async fn corpus_pq(db: &str, end: i64) -> Built {
 }
 
 /// The group label sets of an answer, each sorted.
-fn groups_of(x: &Answer) -> std::collections::BTreeSet<String> {
-    vector_or_matrix(x).keys().map(|(l, _)| l.clone()).collect()
+fn groups_of(answer: &Answer) -> std::collections::BTreeSet<String> {
+    vector_or_matrix(answer)
+        .keys()
+        .map(|(l, _)| l.clone())
+        .collect()
 }
 
 /// **T12 (issue #579 part 5): a matched binary under an aggregate answers
@@ -5326,18 +6090,18 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     let built = corpus_pq(DB_Q12.name(), end).await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let v = range(end - 6 * HOUR, end, MIN);
-    let d = range(end - 15 * HOUR, end, 2 * MIN);
-    let i = range(end - HOUR, end - HOUR, 0);
-    let five = ["sum", "avg", "count", "min", "max"];
+    let tenant = no_tenant();
+    let six_hours = range(end - 6 * HOUR, end, MIN);
+    let fifteen_hours = range(end - 15 * HOUR, end, 2 * MIN);
+    let instant = range(end - HOUR, end - HOUR, 0);
+    let every = AGGREGATIONS;
     let mut cases: Vec<(String, MetricQueryParams)> = Vec::new();
     let mut add =
         |aggs: &[&str], groupings: &[&str], binary: &str, windows: &[&MetricQueryParams]| {
             for agg in aggs {
-                for g in groupings {
-                    for w in windows {
-                        cases.push((format!("{agg} {g}({binary})"), (*w).clone()));
+                for grouping in groupings {
+                    for window in windows {
+                        cases.push((aggregated(agg, grouping, binary), (*window).clone()));
                     }
                 }
             }
@@ -5345,118 +6109,128 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     let three = ["by (instance) ", "without (device) ", ""];
     // b1, b1c
     for op in ["+", "/", ">", "> bool"] {
-        let b = format!("rate(p_rx_total[5m]) {op} on (instance, device) rate(p_tx_total[5m])");
-        add(&five, &three, &b, &[&d, &i]);
+        let inner = format!("rate(p_rx_total[5m]) {op} on (instance, device) rate(p_tx_total[5m])");
+        add(&every, &three, &inner, &[&fifteen_hours, &instant]);
     }
     for op in [
         "==", "!=", "<", ">=", "<=", "== bool", "!= bool", "> bool", "< bool", ">= bool", "<= bool",
     ] {
-        let b = format!("rate(p_rx_total[5m]) {op} on (instance, device) rate(p_tx_total[5m])");
-        add(&["sum"], &three, &b, &[&d]);
+        let inner = format!("rate(p_rx_total[5m]) {op} on (instance, device) rate(p_tx_total[5m])");
+        add(&["sum"], &three, &inner, &[&fifteen_hours]);
     }
     // b2, b3
     let two = ["by (instance) ", "without (device) "];
     for op in ["-", "<="] {
-        let b =
+        let inner =
             format!("rate(p_rx_total[5m]) {op} ignoring (__name__, __unit__) rate(p_tx_total[5m])");
-        add(&["sum"], &two, &b, &[&d]);
+        add(&["sum"], &two, &inner, &[&fifteen_hours]);
     }
-    for b in [
+    for inner in [
         "rate(p_rx_total[5m]) * on (instance, device) group_left rate(p_tx_total[5m])",
         "rate(p_rx_total[5m]) > on (instance, device) group_right rate(p_tx_total[5m])",
     ] {
-        add(&["sum"], &two, b, &[&d]);
+        add(&["sum"], &two, inner, &[&fifteen_hours]);
     }
     // b4, b5, b6
     for op in ["*", "/", "<", "== bool"] {
-        let b = format!(
+        let inner = format!(
             "rate(q_many_total[5m]) {op} on (instance) group_left (role) rate(q_one_total[5m])"
         );
         add(
-            &five,
+            &every,
             &["by (instance) ", "without (device) ", "by (role) ", ""],
-            &b,
-            &[&v, &i],
+            &inner,
+            &[&six_hours, &instant],
         );
     }
     add(
         &["sum"],
         &["without (device) ", "by (role) "],
         "rate(q_many_total[5m]) - on (instance) group_left rate(q_one_total[5m])",
-        &[&v],
+        &[&six_hours],
     );
     for op in ["/", ">"] {
-        let b =
+        let inner =
             format!("rate(q_one_total[5m]) {op} on (instance) group_right rate(q_many_total[5m])");
-        add(&five, &three, &b, &[&v, &i]);
+        add(&every, &three, &inner, &[&six_hours, &instant]);
     }
     // b7, b8, b10
-    for b in [
+    for inner in [
         "rate(q_one_total[5m]) - on (instance) rate(q_peer_total[5m])",
         "rate(q_one_total[5m]) > ignoring (role, zone) rate(q_peer_total[5m])",
     ] {
-        add(&["sum"], &["by (instance) ", "without (role) "], b, &[&v]);
+        add(
+            &["sum"],
+            &["by (instance) ", "without (role) "],
+            inner,
+            &[&six_hours],
+        );
     }
     add(
         &["sum"],
         &two,
         "rate(q_many_total[5m]) * on () group_left rate(q_glob_total[5m])",
-        &[&v],
+        &[&six_hours],
     );
     add(
         &["sum"],
         &["by (instance) ", "without (role) "],
         "rate(q_one_total[5m]) + on (__name__, instance) rate(q_one_total[5m])",
-        &[&v],
+        &[&six_hours],
     );
     // b12, b13, b11, b9
     add(
         &["sum"],
         &["by (role) ", "without (instance) "],
         "rate(q_empty_total{instance=\"i1\"}[5m]) * on (instance) group_left rate(q_one_total[5m])",
-        &[&v],
+        &[&six_hours],
     );
     add(
         &["sum"],
         &["by (role) "],
         "rate(q_empty_total{instance=\"i1\"}[5m]) > rate(q_emptyb_total[5m])",
-        &[&v],
+        &[&six_hours],
     );
     add(
         &["sum"],
         &["without (device) ", "by (role) "],
         "rate(q_many_total[5m]) < on (instance) group_left (__name__, role) rate(q_one_total[5m])",
-        &[&v],
+        &[&six_hours],
     );
-    for b in [
+    for inner in [
         "irate(q_many_total[5m]) + on (instance) group_left (role) rate(q_one_total[5m])",
         "rate(q_one_total[5m]) + on (instance) group_right (role) irate(q_many_total[5m])",
     ] {
-        add(&["sum"], &["by (role) "], b, &[&v]);
+        add(&["sum"], &["by (role) "], inner, &[&six_hours]);
     }
     let mut failures = Vec::new();
-    for (q, p) in &cases {
-        failures.extend(pushed_against_in_process(&on, &off, q, p).await.2);
+    for (query, params) in &cases {
+        failures.extend(pushed_against_in_process(&on, &off, query, params).await.2);
     }
     // Two names under `on (__name__, …)`: nothing matches.
-    let q =
+    let query =
         "sum(rate(q_many_total[5m]) * on (__name__, instance) group_left rate(q_one_total[5m]))";
-    let (a, b) = futures::join!(ask(&on, &t, q, &v), ask(&off, &t, q, &v));
-    if !vector_or_matrix(&a).is_empty() || !vector_or_matrix(&b).is_empty() || a.pushed().is_empty()
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &six_hours),
+        ask(&off, &tenant, query, &six_hours)
+    );
+    if !vector_or_matrix(&on_answer).is_empty()
+        || !vector_or_matrix(&off_answer).is_empty()
+        || on_answer.pushed().is_empty()
     {
         failures.push(format!(
-            "{q}: pushed {} cells, in process {}, pushed statements {}",
-            vector_or_matrix(&a).len(),
-            vector_or_matrix(&b).len(),
-            a.pushed().len()
+            "{query}: pushed {} cells, in process {}, pushed statements {}",
+            vector_or_matrix(&on_answer).len(),
+            vector_or_matrix(&off_answer).len(),
+            on_answer.pushed().len()
         ));
     }
     // In process only: what the rows pin.
     let s1 = ask(
         &off,
-        &t,
+        &tenant,
         "sum without (device) (rate(p_rx_total[5m]) > on (instance, device) rate(p_tx_total[5m]))",
-        &d,
+        &fifteen_hours,
     )
     .await;
     if groups_of(&s1).iter().any(|g| g.contains("__unit__")) {
@@ -5464,9 +6238,9 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     }
     let s2 = ask(
         &off,
-        &t,
+        &tenant,
         "sum by (role) (rate(q_many_total[5m]) * on (instance) group_left (role) rate(q_one_total[5m]))",
-        &v,
+        &six_hours,
     )
     .await;
     let want: std::collections::BTreeSet<String> = [
@@ -5483,9 +6257,9 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     }
     let s3 = ask(
         &off,
-        &t,
+        &tenant,
         "sum without (device) (rate(q_many_total[5m]) * on (instance) group_left rate(q_one_total[5m]))",
-        &v,
+        &six_hours,
     )
     .await;
     let g3 = groups_of(&s3);
@@ -5500,9 +6274,9 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     }
     let b12 = ask(
         &off,
-        &t,
+        &tenant,
         "sum by (role) (rate(q_empty_total{instance=\"i1\"}[5m]) * on (instance) group_left rate(q_one_total[5m]))",
-        &v,
+        &six_hours,
     )
     .await;
     if groups_of(&b12) != ["[]".to_string()].into_iter().collect() {
@@ -5510,9 +6284,9 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
     }
     let b13 = ask(
         &off,
-        &t,
+        &tenant,
         "sum by (role) (rate(q_empty_total{instance=\"i1\"}[5m]) > rate(q_emptyb_total[5m]))",
-        &v,
+        &six_hours,
     )
     .await;
     if groups_of(&b13) != ["[]".to_string()].into_iter().collect() {
@@ -5528,9 +6302,9 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
 }
 
 /// The text of `query`'s error on `engine`, or a line saying it answered.
-async fn error_of(engine: &MetricsEngine, query: &str, p: &MetricQueryParams) -> String {
+async fn error_of(engine: &MetricsEngine, query: &str, params: &MetricQueryParams) -> String {
     match engine
-        .query(&no_tenant(), &parse(query).expect("parse"), p)
+        .query(&no_tenant(), &parse(query).expect("parse"), params)
         .await
     {
         Ok(_) => "answered".to_string(),
@@ -5558,8 +6332,8 @@ fn then_two_level_fetches(
 }
 
 /// **T13 (issue #579 part 5): a matching error takes today's route**: both
-/// engines fail with the same text, and the pushed engine sent S3c, then
-/// today's level fetches.
+/// engines fail with the same text, and the pushed engine sent the pair, then
+/// its sides' level fetches.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_matching_error_takes_todays_route() {
     skip_unless_live!();
@@ -5567,13 +6341,13 @@ async fn a_matching_error_takes_todays_route() {
     let db = DB_Q13.name();
     let built = corpus_pq(db, end).await;
     let off = built.engine(true, None).await;
-    let v = range(end - 6 * HOUR, end, MIN);
-    let d = range(end - 15 * HOUR, end, 2 * MIN);
+    let six_hours = range(end - 6 * HOUR, end, MIN);
+    let fifteen_hours = range(end - 15 * HOUR, end, 2 * MIN);
     let rows: [(&str, &str, &MetricQueryParams, &[&str]); 9] = [
         (
             "a",
             "sum(rate(q_one_total[5m]) + on (instance) rate(q_many_total[5m]))",
-            &v,
+            &six_hours,
             &[
                 "found duplicate series for the match group",
                 "right hand-side",
@@ -5582,73 +6356,78 @@ async fn a_matching_error_takes_todays_route() {
         (
             "b",
             "sum(rate(q_many_total[5m]) + on (instance) rate(q_one_total[5m]))",
-            &v,
+            &six_hours,
             &["many-to-one matching must be explicit"],
         ),
         (
             "c",
             "sum(rate(q_many_total[5m]) * on (instance) group_left rate(q_one_total[5m]))",
-            &d,
+            &fifteen_hours,
             &["{instance=\"i1\"} on the right hand-side"],
         ),
         (
             "d",
             "sum(rate(q_one_total[5m]) / on (instance) group_right rate(q_many_total[5m]))",
-            &d,
+            &fifteen_hours,
             &["{instance=\"i1\"} on the left hand-side"],
         ),
         (
             "e",
             "sum(rate(q_many_total[5m]) * on (instance) group_left rate(q_dup_total[5m]))",
-            &v,
+            &six_hours,
             &["{instance=\"i9\"} on the right hand-side"],
         ),
         (
             "f",
             "sum(rate(q_many_total[5m]) * on (instance) group_left (device) rate(q_one_total[5m]))",
-            &v,
+            &six_hours,
             &["grouping labels must ensure unique matches"],
         ),
         (
             "g",
             "sum(rate(q_many_total[5m]) > on (instance) group_left (device) rate(q_one_total[5m]))",
-            &v,
+            &six_hours,
             &["grouping labels must ensure unique matches"],
         ),
         (
             "h",
             "sum(rate(q_many_total[5m]) > on (instance) rate(q_one_total[5m]))",
-            &v,
+            &six_hours,
             &["many-to-one matching must be explicit"],
         ),
         (
             "i",
             "sum by (role) (rate(q_empty_total{instance=\"i2\"}[5m]) * on (instance) group_left rate(q_one_total[5m]))",
-            &v,
+            &six_hours,
             &["grouping labels must ensure unique matches"],
         ),
     ];
     let mut failures = Vec::new();
-    for (row, q, p, fragments) in rows {
+    for (row, query, params, fragments) in rows {
         let comment = format!("{db}_t13{row}_{}", now_ms());
         let on = built.pushed_engine(Some(&comment)).await;
-        let (a, b) = (error_of(&on, q, p).await, error_of(&off, q, p).await);
-        if a != b {
-            failures.push(format!("({row}): push on {a:?}, push off {b:?}"));
+        let (on_error, off_error) = (
+            error_of(&on, query, params).await,
+            error_of(&off, query, params).await,
+        );
+        if on_error != off_error {
+            failures.push(format!(
+                "({row}): push on {on_error:?}, push off {off_error:?}"
+            ));
         }
-        for f in fragments {
-            if !b.contains(f) {
-                failures.push(format!("({row}): {b:?} lacks {f:?}"));
+        for fragment in fragments {
+            if !off_error.contains(fragment) {
+                failures.push(format!("({row}): {off_error:?} lacks {fragment:?}"));
             }
         }
         let sent = statements_in_order(&built.admin, &comment).await;
-        if !then_two_level_fetches(&sent, |(q, _)| q.contains("CAST([('', 'match')]")) {
+        if !then_two_level_fetches(&sent, |(q, _)| q.contains("AS matched")) {
             let brief: Vec<String> = sent
                 .iter()
                 .map(|(q, failed)| format!("{failed}: {}", q.lines().next().unwrap_or("")))
                 .collect();
             failures.push(format!(
-                "({row}): no S3c then two level fetches: {brief:#?}"
+                "({row}): no pair then two level fetches: {brief:#?}"
             ));
         }
     }
@@ -5669,13 +6448,20 @@ async fn a_duplicate_beside_an_empty_side_is_pushed() {
     let built = corpus_pq(DB_Q14.name(), end).await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let b = range(end - 14 * HOUR + MIN, end - 10 * HOUR, MIN);
-    let (a, x, mut failures) = pushed_against_in_process(&on, &off, T14_QUERY, &b).await;
-    if !a.declines().is_empty() {
-        failures.push(format!("declines {:?}", a.declines()));
+    let tenant = no_tenant();
+    let params = range(end - 14 * HOUR + MIN, end - 10 * HOUR, MIN);
+    let (on_answer, off_answer, mut failures) =
+        pushed_against_in_process(&on, &off, T14_QUERY, &params).await;
+    if !on_answer.declines().is_empty() {
+        failures.push(format!("declines {:?}", on_answer.declines()));
     }
-    let count = ask(&off, &t, "count by (instance) (rate(q_one_total[5m]))", &b).await;
+    let count = ask(
+        &off,
+        &tenant,
+        "count by (instance) (rate(q_one_total[5m]))",
+        &params,
+    )
+    .await;
     let two = count
         .points()
         .iter()
@@ -5683,7 +6469,7 @@ async fn a_duplicate_beside_an_empty_side_is_pushed() {
     if !two {
         failures.push("in process, i0 never has two one-side series".to_string());
     }
-    let near = x
+    let near = off_answer
         .points()
         .keys()
         .any(|(_, ts)| (ts - (end - 12 * HOUR)).abs() <= 10 * MIN);
@@ -5703,27 +6489,30 @@ async fn a_filled_request_pushes_its_match_node() {
     let built = corpus_pq(DB_Q15.name(), end).await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let t = no_tenant();
-    let p = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
-    let (a, b) = futures::join!(ask(&on, &t, T14_QUERY, &p), ask(&off, &t, T14_QUERY, &p));
+    let tenant = no_tenant();
+    let params = range(end - 6 * HOUR + 30_000, end - 30_000, 30_000);
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, T14_QUERY, &params),
+        ask(&off, &tenant, T14_QUERY, &params)
+    );
     let mut failures = Vec::new();
-    if !a.declines().is_empty() {
-        failures.push(format!("declines {:?}", a.declines()));
+    if !on_answer.declines().is_empty() {
+        failures.push(format!("declines {:?}", on_answer.declines()));
     }
-    if !a
+    if !on_answer
         .pushed()
         .iter()
-        .any(|s| s.contains("60000 AS grid_step") && s.contains("CAST([('', 'match')]"))
+        .any(|s| s.contains("60000 AS grid_step") && s.contains("AS matched"))
     {
         failures.push(format!(
-            "no S3c on the bucket ends: {} pushed",
-            a.pushed().len()
+            "no pair on the bucket ends: {} pushed",
+            on_answer.pushed().len()
         ));
     }
-    if vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&off_answer).is_empty() {
         failures.push("in process, empty".to_string());
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer) {
         failures.push("cells differ from push off".to_string());
     }
     built.finish().await;
@@ -5740,17 +6529,21 @@ async fn a_name_only_include_answers_as_in_process() {
     let built = corpus_pq(DB_Q18.name(), end).await;
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let v = range(end - 6 * HOUR, end, MIN);
+    let six_hours = range(end - 6 * HOUR, end, MIN);
     let mut failures = Vec::new();
-    for b in [
+    for inner in [
         "rate(q_many_total[5m]) * on (instance) group_left (__name__) rate(q_one_total[5m])",
         "rate(q_one_total[5m]) * on (instance) group_right (__name__) rate(q_many_total[5m])",
         "rate(q_many_total[5m]) < on (instance) group_left (__name__) rate(q_one_total[5m])",
         "rate(q_one_total[5m]) > on (instance) group_right (__name__) rate(q_many_total[5m])",
     ] {
-        for g in ["", "by (instance) ", "without (device) "] {
-            let q = format!("sum {g}({b})");
-            failures.extend(pushed_against_in_process(&on, &off, &q, &v).await.2);
+        for grouping in ["", "by (instance) ", "without (device) "] {
+            let query = format!("sum {grouping}({inner})");
+            failures.extend(
+                pushed_against_in_process(&on, &off, &query, &six_hours)
+                    .await
+                    .2,
+            );
         }
     }
     built.finish().await;
@@ -5773,26 +6566,28 @@ fn comment_for(db: &str, what: &str) -> String {
 }
 
 /// Whether a logged statement read `table`.
-fn reads_table(r: &LoggedRead, table: &str) -> bool {
-    r.tables.iter().any(|t| t == table)
+fn reads_table(read: &LoggedRead, table: &str) -> bool {
+    read.tables.iter().any(|t| t == table)
 }
 
 /// The tables of every logged statement, one line each.
-/// Issue #980 part 2: statement 1, the lookup a selector the label cache
-/// cannot list sends before its read.
+/// The lookup a selector the label cache cannot list sends before its read:
+/// statement 1 (issue #980 part 2), or a pushed aggregate's, which names no
+/// limit (issue #989 step P8a).
 fn is_lookup(query: &str) -> bool {
-    query.starts_with("SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels")
-        && query.contains("\nLIMIT 257")
+    query.starts_with("SELECT fingerprint, ")
+        && query.contains("SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels")
+        && (query.contains("\nLIMIT 257") || query.contains(" AS key FROM (\n"))
 }
 
 fn brief(sent: &[LoggedRead]) -> Vec<String> {
     sent.iter()
-        .map(|r| {
+        .map(|read| {
             format!(
                 "{} rows, {:?}: {}",
-                r.read_rows,
-                r.tables,
-                r.query.lines().next().unwrap_or("")
+                read.read_rows,
+                read.tables,
+                read.query.lines().next().unwrap_or("")
             )
         })
         .collect()
@@ -5802,6 +6597,37 @@ fn brief(sent: &[LoggedRead]) -> Vec<String> {
 /// `1`: the level reads' `hist_n = 0` and the raw arms' `hist_n > 0`.
 fn ungated(sql: &str) -> String {
     sql.replace("hist_n = 0", "1").replace("hist_n > 0", "1")
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize)]
+struct ListText {
+    text: String,
+}
+
+/// `sql`, a range node's, able to run on its own: the table sent beside it
+/// written in its place. The series of its one metric are numbered by ID, in
+/// one group; those of a pair's two are matched by their places.
+async fn with_its_table(admin: &ChClient, db: &str, sql: &str, metrics: &[&str]) -> String {
+    let mut rows = Vec::new();
+    for (metric, side) in metrics.iter().zip([1, 2]) {
+        let ids = format!(
+            "SELECT toString(arraySort(groupUniqArray(toString(fingerprint)))) AS text \
+             FROM {db}.metric_labels WHERE metric_name = '{metric}'"
+        );
+        let mut found = admin
+            .query_stream::<ListText>(&ids, &QuerySettings::new())
+            .await
+            .expect("the series");
+        let list = found.next().await.expect("a row").expect("decode").text;
+        rows.push(format!(
+            "SELECT row.1 AS fp, row.2 * 2 + {side} AS rank, '1' AS labels, \
+             toUInt32(row.2) AS matched, toUInt8({side}) AS side, toUInt32(1) AS grouped \
+             FROM (SELECT arrayJoin(arrayZip(\
+             CAST({list}, 'Array(UInt128)'), arrayEnumerate({list}))) AS row)"
+        ));
+    }
+    let table = format!("({})", rows.join(" UNION ALL "));
+    sql.replace("FROM ids_lhs", &format!("FROM {table}"))
 }
 
 /// The rows `sql` reads, sent on its own under the settings a routed
@@ -5851,8 +6677,8 @@ async fn logged_run(admin: &ChClient, sql: &str, what: &str) -> LoggedRead {
 /// pushed run's entries, so their logged rows are not comparable.
 async fn b1_figures(admin: &ChClient, counted: &[&LoggedRead], what: &str) -> Vec<LoggedRead> {
     let mut out = Vec::new();
-    for (i, r) in counted.iter().enumerate() {
-        out.push(logged_run(admin, &r.query, &format!("{what}-{i}")).await);
+    for (i, read) in counted.iter().enumerate() {
+        out.push(logged_run(admin, &read.query, &format!("{what}-{i}")).await);
     }
     out
 }
@@ -5898,7 +6724,7 @@ async fn rows_from(admin: &ChClient, db: &str, sql: &str, table: &str, what: &st
 
 /// The gate check (issue #810, plan section 6, as built): the rows `sql` as
 /// sent reads from `{db}.{table}`, none, and the rows the same text with
-/// every gate replaced by `1` reads from it, at least `x`, the rows the
+/// every gate replaced by `1` reads from it, at least `expected_rows`, the rows the
 /// gates hold back. Each statement is sent on its own, and again with the
 /// table replaced by an empty copy, so the figures are that table's. The
 /// two figures, and the failures.
@@ -5907,7 +6733,7 @@ async fn gate_check(
     db: &str,
     sql: &str,
     table: &str,
-    x: u64,
+    expected_rows: u64,
 ) -> (u64, u64, Vec<String>) {
     let gated = rows_from(admin, db, sql, table, "gated").await;
     let open = rows_from(admin, db, &ungated(sql), table, "ungated").await;
@@ -5915,21 +6741,21 @@ async fn gate_check(
     if gated != 0 {
         failures.push(format!("{table}: {gated} rows read under the gate"));
     }
-    if open < x {
+    if open < expected_rows {
         failures.push(format!(
-            "{table}: {open} rows read without the gate, under the {x} it holds back"
+            "{table}: {open} rows read without the gate, under the {expected_rows} it holds back"
         ));
     }
     println!(
-        "gate check {db}.{table}: gated {gated} rows, ungated {open} rows, rows held back {x}"
+        "gate check {db}.{table}: gated {gated} rows, ungated {open} rows, rows held back {expected_rows}"
     );
     (gated, open, failures)
 }
 
 /// One count from `sql`.
 async fn count_of(admin: &ChClient, sql: &str) -> u64 {
-    let v = ints(admin, &format!("SELECT toInt64(ifNull(({sql}), 0)) AS v")).await;
-    u64::try_from(v[0]).expect("a count")
+    let values = ints(admin, &format!("SELECT toInt64(ifNull(({sql}), 0)) AS v")).await;
+    u64::try_from(values[0]).expect("a count")
 }
 
 /// The data rows of `table` of the series of `metric` matching `extra`
@@ -5971,10 +6797,12 @@ async fn raw_rows_of(admin: &ChClient, db: &str, metric: &str, (lo, hi): (i64, i
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panel_at_a_level_is_one_statement() {
     skip_unless_live!();
-    let (built, end) = P.lease("a_panel_at_a_level_is_one_statement").await;
+    let (built, end) = PANEL_DATA
+        .lease("a_panel_at_a_level_is_one_statement")
+        .await;
     let db = built.db().to_string();
     let mut failures = Vec::new();
-    for (what, q, p, level, not) in [
+    for (what, query, params, level, not) in [
         (
             "a",
             "sum by (instance) (rate(p_rx_total[1m]))",
@@ -5991,8 +6819,9 @@ async fn a_panel_at_a_level_is_one_statement() {
         ),
     ] {
         let comment = comment_for(&db, &format!("t1{what}"));
-        let e = built.pushed_engine(Some(&comment)).await;
-        e.query(&no_tenant(), &parse(q).expect("parse"), &p)
+        let engine = built.pushed_engine(Some(&comment)).await;
+        engine
+            .query(&no_tenant(), &parse(query).expect("parse"), &params)
             .await
             .expect("the panel");
         let sent = logged(&built.admin, &comment).await;
@@ -6007,9 +6836,9 @@ async fn a_panel_at_a_level_is_one_statement() {
         if !reads_table(&sent[0], &format!("{db}.{level}")) {
             failures.push(format!("({what}) {level} not read: {:#?}", brief(&sent)));
         }
-        for t in not {
-            if reads_table(&sent[0], &format!("{db}.{t}")) {
-                failures.push(format!("({what}) {t} read: {:#?}", brief(&sent)));
+        for table in not {
+            if reads_table(&sent[0], &format!("{db}.{table}")) {
+                failures.push(format!("({what}) {table} read: {:#?}", brief(&sent)));
             }
         }
     }
@@ -6056,29 +6885,29 @@ fn minute_end() -> i64 {
 async fn a_panel_at_a_level_ends_at_the_newest_built_bucket() {
     skip_unless_live!();
     let end = minute_end();
-    let w = end - 10 * MIN;
-    let built = one_counter(DB_T2.name(), end, w).await;
+    let watermark = end - 10 * MIN;
+    let built = one_counter(DB_T2.name(), end, watermark).await;
     let db = built.db().to_string();
-    let q = "sum(rate(c[1m]))";
-    let p = range(end - 8 * HOUR, end, SCRAPE);
+    let query = "sum(rate(c[1m]))";
+    let params = range(end - 8 * HOUR, end, SCRAPE);
     // The data starts 4 h before `end`; a window wholly inside it.
     let first = end - 4 * HOUR + 10 * MIN;
-    let t = no_tenant();
+    let tenant = no_tenant();
     let mut failures = Vec::new();
     for (name, pushed) in [("pushed", true), ("in process", false)] {
         let comment = comment_for(&db, &format!("e1{}", u8::from(pushed)));
-        let e = if pushed {
+        let engine = if pushed {
             built.pushed_engine(Some(&comment)).await
         } else {
             built.engine(true, Some(&comment)).await
         };
-        let points = ask(&e, &t, q, &p).await.points();
-        for step in times_of(&p) {
+        let points = ask(&engine, &tenant, query, &params).await.points();
+        for step in times_of(&params) {
             let got = points
                 .iter()
                 .find(|((_, at), _)| *at == step)
                 .map(|(_, v)| *v);
-            let ok = if step > w {
+            let ok = if step > watermark {
                 got.is_none()
             } else if step >= first {
                 got.is_some_and(|v| (v - 1.0).abs() <= 1e-12)
@@ -6086,7 +6915,7 @@ async fn a_panel_at_a_level_ends_at_the_newest_built_bucket() {
                 true
             };
             if !ok {
-                failures.push(format!("{name} at {step} (W {w}): got {got:?}"));
+                failures.push(format!("{name} at {step} (W {watermark}): got {got:?}"));
             }
         }
         let sent = logged(&built.admin, &comment).await;
@@ -6108,6 +6937,609 @@ async fn a_panel_at_a_level_ends_at_the_newest_built_bucket() {
     );
 }
 
+static DB_ZERO: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p7a_l9");
+
+/// **T-P7a-L9** (issue #989 step P7a): two series are equal by their
+/// numbers. 0 equals -0, an infinity equals itself, and nothing equals a
+/// value that is not a number, in each form of the match, read from the
+/// samples and at a level, over a range and at an instant: which series, at
+/// which times, and from which tables the two sides were read.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p7a_l9_a_join_compares_numbers() {
+    skip_unless_live!();
+    let end = minute_end();
+    let lo = end - 12 * HOUR;
+    let db = DB_ZERO.name();
+    // `signs` turns to -0, or back, with the last reading of each minute.
+    let signs = "if(intDiv(n, 4) % 2 = 1, -0., 0.)";
+    let cases = [
+        ("above", "inf", "inf"),
+        ("apart", "toFloat64(n)", "toFloat64(2 * n)"),
+        ("below", "-inf", "-inf"),
+        ("crossed", "inf", "-inf"),
+        ("half", "nan", "1."),
+        ("minus", signs, "0."),
+        ("nan", "nan", "nan"),
+        ("same", "toFloat64(n)", "toFloat64(n)"),
+        ("zero", "0.", signs),
+    ];
+    let head = format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, "
+    );
+    let now = "'', toInt64(toUnixTimestamp64Milli(now64(3)))";
+    let mut land = Vec::new();
+    for (number, (case, left, right)) in cases.iter().enumerate() {
+        for (metric, digit, value) in [("a", 1, left), ("b", 2, right)] {
+            let id = format!("toUInt128('2400000000000000000000000000000098{digit}00{number}')");
+            land.push(format!(
+                "{head}labels, value_type) SELECT {now}, 2, '{metric}', {id}, \
+                 {lo} + toInt64(number) * {HOUR} + 1000, '{{\"s\":\"{case}\"}}', 0 FROM numbers(13)"
+            ));
+            land.push(format!(
+                "{head}value) SELECT {now}, 0, '{metric}', {id}, {lo} + n * {SCRAPE}, {value} \
+                 FROM (SELECT toInt64(number) AS n FROM numbers(1, {}))",
+                12 * HOUR / SCRAPE
+            ));
+        }
+    }
+    let (bootstrap, admin, ctx) = first_only(db, DEFAULTS, &land, lo, end).await;
+    let built = warm(bootstrap, admin, ctx, &[]).await;
+    let (on, off) = (
+        built.pushed_engine(None).await,
+        built.engine(true, None).await,
+    );
+    let tenant = no_tenant();
+    // Off the minute, so read from the samples; and at whole minutes.
+    let raw = range(end - 30 * MIN - SCRAPE, end - SCRAPE, 45_000);
+    let level = range(end - 6 * HOUR, end, MIN);
+    let instant = |at: i64| range(at, at, 0);
+    let (readings, rates) = (
+        "above below minus same zero",
+        // An infinity less itself is not a number.
+        "minus same zero",
+    );
+    let both = |function: &str, span: &str| {
+        (
+            format!("{function}(a[{span}])"),
+            format!("{function}(b[{span}])"),
+        )
+    };
+    // Whether `a` and `b` are each read from a level.
+    const SAMPLES: [bool; 2] = [false, false];
+    const LEVEL: [bool; 2] = [true, true];
+    let mut asked = Vec::new();
+    for (function, equal) in [("last_over_time", readings), ("rate", rates)] {
+        let (left, right) = both(function, "3m");
+        for on_labels in ["", "ignoring () ", "on (s) ", "on (s) group_left () "] {
+            let pair = format!("count by (s) ({left} == {on_labels}{right})");
+            for window in [&raw, &instant(end - SCRAPE), &instant(end - 5 * SCRAPE)] {
+                asked.push((pair.clone(), window.clone(), SAMPLES, equal));
+            }
+        }
+    }
+    let (left, right) = both("last_over_time", "3m");
+    for (operator, kept) in [
+        ("!=", "apart crossed half nan"),
+        ("<=", "above apart below minus same zero"),
+        (">=", "above below crossed minus same zero"),
+    ] {
+        let pair = format!("count by (s) ({left} {operator} {right})");
+        asked.push((pair, raw.clone(), SAMPLES, kept));
+    }
+    // A level on both sides, and on one.
+    let (last_left, last_right) = both("last_over_time", "5h");
+    let (rate_left, rate_right) = both("rate", "301m");
+    for (pair, read, equal) in [
+        (format!("{last_left} == {last_right}"), LEVEL, readings),
+        (format!("{rate_left} == {rate_right}"), LEVEL, rates),
+        (
+            format!("{rate_left} == irate(b[301m])"),
+            [true, false],
+            rates,
+        ),
+        (
+            format!("irate(a[301m]) == {rate_right}"),
+            [false, true],
+            rates,
+        ),
+    ] {
+        let pair = format!("count by (s) ({pair})");
+        for window in [&level, &instant(end), &instant(end - MIN)] {
+            asked.push((pair.clone(), window.clone(), read, equal));
+        }
+    }
+    let mut failures = Vec::new();
+    for (query, window, read, equal) in &asked {
+        let (pushed, evaluated) = futures::join!(
+            ask(&on, &tenant, query, window),
+            ask(&off, &tenant, query, window)
+        );
+        let sent = pushed.pushed().join("\n");
+        let lines: Vec<&str> = sent.lines().collect();
+        // Each read's table of series, named in the line after its source;
+        // the read of how far a level is built names none.
+        let mut reads: Vec<(&str, bool)> = lines
+            .windows(2)
+            .filter(|pair| pair[0].contains("FROM metric_samples"))
+            .filter(|pair| !pair[1].contains("fingerprint = 0"))
+            .map(|pair| {
+                let table = ["ids_lhs", "ids_rhs"]
+                    .into_iter()
+                    .find(|table| pair[1].contains(table));
+                (table.unwrap_or(pair[1]), reads_a_level(pair[0]))
+            })
+            .collect();
+        reads.sort_unstable();
+        // Two sides of one function and source are one read.
+        let mut wanted = vec![("ids_lhs", read[0])];
+        if read[0] != read[1] {
+            wanted.push(("ids_rhs", read[1]));
+        }
+        if reads != wanted {
+            failures.push(format!("{query} at {window:?}: read {reads:?}"));
+        }
+        let times = if window.step_ms == 0 {
+            // An instant's answer holds no time of its own.
+            vec![0]
+        } else {
+            times_of(window)
+        };
+        let want: Vec<(String, i64, f64)> = equal
+            .split(' ')
+            .flat_map(|case| {
+                let labels = format!("[(\"s\", \"{case}\")]");
+                times.iter().map(move |at| (labels.clone(), *at, 1.0))
+            })
+            .collect();
+        for (name, answer) in [("pushed", &pushed), ("in process", &evaluated)] {
+            let points = answer.points().into_iter();
+            let got: Vec<(String, i64, f64)> = points
+                .map(|((labels, at), value)| (labels, at, value))
+                .collect();
+            if got != want || answer.annotations.base_messages() != (vec![], vec![]) {
+                let differ = got.iter().zip(&want).find(|(got, want)| got != want);
+                failures.push(format!(
+                    "{name}, {query} at {window:?}: {} points, not {}; {differ:?}",
+                    got.len(),
+                    want.len()
+                ));
+            }
+        }
+    }
+    built.finish().await;
+    println!("T-P7a-L9: {} requests", asked.len());
+    assert!(
+        failures.is_empty(),
+        "T-P7a-L9: {} of {}\n{}",
+        failures.len(),
+        asked.len(),
+        failures.join("\n")
+    );
+}
+
+static DB_P8D: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8d_1");
+
+/// What T-P8d-1 expects of a query: the seconds after the first reading that
+/// the value of `clock` tells, a number, or no answer.
+#[derive(Debug, Clone, Copy)]
+enum Told {
+    Clock(i64),
+    Number(f64),
+    Nothing,
+}
+/// A request, and its answer by step.
+type Ask = (String, MetricQueryParams, Vec<(i64, Told)>);
+
+/// **T-P8d-1** (issue #989 step P8d): an answer read at a level for one
+/// window is that of the window ending where the level is built, if that is
+/// earlier than asked: in the database and read in, for each function, with
+/// `offset` and `@`, alone, in a pair and beside another selector. `clock`
+/// reads its own time, so its last value in a window tells where the window
+/// ends and its first where it starts; `c` rises 100 a second, `d` 7, `one`
+/// is 1. Every number expected is written here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p8d_1_one_window_at_a_level_ends_where_the_level_does() {
+    skip_unless_live!();
+    let now = minute_end();
+    let lo = now - 18 * HOUR;
+    let db = DB_P8D.name();
+    // Within five minutes and the longest a healthy level is behind.
+    let lag = 8 * MIN;
+    let mut land = Vec::new();
+    for (number, (metric, value)) in [
+        ("clock", "n * 15"),
+        ("c", "n * 1500"),
+        ("d", "n * 105"),
+        ("one", "1"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let id = format!("toUInt128('2400000000000000000000000000000098900{number}')");
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{metric}', {id}, \
+                    {lo} + toInt64(number) * {HOUR} + 1000, '{{\"job\":\"p\"}}', 0 FROM numbers(19)"
+        ));
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{metric}', {id}, {lo} + n * {SCRAPE}, toFloat64({value}) \
+             FROM (SELECT toInt64(number) AS n FROM numbers(1, {}))",
+            18 * HOUR / SCRAPE
+        ));
+    }
+    // One reading, 7, eleven minutes ago: within five minutes of where the
+    // level is built to, and within ten of nothing asked.
+    let once = "toUInt128('24000000000000000000000000000000989009')";
+    land.push(format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+         SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'once', {once}, \
+                {lo} + toInt64(number) * {HOUR} + 1000, '{{\"job\":\"p\"}}', 0 FROM numbers(19)"
+    ));
+    land.push(format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+         SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'once', {once}, {}, 7.",
+        now - 11 * MIN
+    ));
+    let (bootstrap, admin, ctx) = first_only(db, DEFAULTS, &land, lo, now - lag).await;
+    let built = warm(bootstrap, admin, ctx, &[]).await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let tenant = no_tenant();
+    // Seconds after `lo`: the time asked, and the level's end.
+    let asked = 18 * 3_600;
+    let end = asked - lag / 1_000;
+    let hour = 3_600;
+    let (clock, number) = (Told::Clock, Told::Number);
+    let instant = [
+        ("sum(rate(c[3h]))", number(100.0)),
+        ("sum(increase(c[3h]))", number(1_080_000.0)),
+        ("sum(sum_over_time(one[3h]))", number(720.0)),
+        ("sum(avg_over_time(one[3h]))", number(1.0)),
+        ("max(last_over_time(clock[3h]))", clock(end)),
+        ("max(max_over_time(clock[3h]))", clock(end)),
+        ("min(min_over_time(clock[3h]))", clock(end - 3 * hour + 15)),
+        ("count(present_over_time(clock[3h]))", number(1.0)),
+        // A number inside, and beside.
+        ("sum(increase(c[3h]) + 3)", number(1_080_003.0)),
+        ("sum(increase(c[3h])) + 3", number(1_080_003.0)),
+        // A window that ends after the built time by less than the lag, and
+        // one that ends before it.
+        ("max(last_over_time(clock[3h] offset 1m))", clock(end)),
+        (
+            "max(last_over_time(clock[3h] offset 1h))",
+            clock(asked - hour),
+        ),
+        ("sum(rate(c[3h] offset 1h))", number(100.0)),
+        ("max(last_over_time(clock[3h] @ NOW))", clock(end)),
+        ("sum(increase(c[3h] @ NOW))", number(1_080_000.0)),
+        ("max(last_over_time(clock[3h] @ PAST))", clock(asked - hour)),
+        // Pairs: of one range, of two, of two times.
+        ("sum(rate(c[3h]) - rate(d[3h]))", number(93.0)),
+        ("sum(increase(c[4h]) - increase(c[3h]))", number(360_000.0)),
+        (
+            "sum(rate(c[3h]) / rate(d[3h] offset 1h))",
+            number(100.0 / 7.0),
+        ),
+        // Both sides of this one end past the built time.
+        (
+            "sum(increase(c[3h]) / increase(c[3h] offset 1m))",
+            number(1.0),
+        ),
+        (
+            "sum(last_over_time(clock[3h]) - rate(c[3h]))",
+            clock(end - 100),
+        ),
+        // Each side of a pair ends its own window.
+        (
+            "sum(last_over_time(clock[3h]) - last_over_time(clock[3h] offset 1h))",
+            clock(end - (asked - hour)),
+        ),
+        (
+            "last_over_time(clock[3h]) - last_over_time(clock[3h] offset 1h)",
+            clock(end - (asked - hour)),
+        ),
+        // The time asked, whatever reads it.
+        ("max_over_time(one[3h]) + scalar(minute())", number(1.0)),
+        // Beside a selector that is read in, and the time asked itself.
+        (
+            "sum(rate(c[3h])) + scalar(max_over_time(clock[3h]))",
+            clock(end + 100),
+        ),
+        ("sum(rate(c[3h])) * 0 + time() - EPOCH", clock(asked)),
+        ("max_over_time(one[3h]) * time() - EPOCH", clock(asked)),
+        // Beside a function that reads samples.
+        (
+            "sum(rate(c[3h])) + sum(stddev_over_time(one[3h]))",
+            number(100.0),
+        ),
+        // Read in alone.
+        ("rate(c[3h])", number(100.0)),
+        ("last_over_time(clock[3h] offset 1h)", clock(asked - hour)),
+        // The 12-minute level, of which nothing is built.
+        ("sum(rate(c[17h]))", Told::Nothing),
+        ("rate(c[17h])", Told::Nothing),
+        ("absent_over_time(c[17h])", number(1.0)),
+    ];
+    let at = |time: i64| MetricQueryParams {
+        start_ms: time,
+        end_ms: time,
+        step_ms: 0,
+        peer_view: None,
+    };
+    let steps = |start: i64, end: i64, step: i64| MetricQueryParams {
+        start_ms: start,
+        end_ms: end,
+        step_ms: step,
+        peer_view: None,
+    };
+    let mut asks: Vec<Ask> = Vec::new();
+    for (query, told) in instant {
+        asks.push((query.to_string(), at(now), vec![(now, told)]));
+    }
+    // Step P6b: a plain metric's instant is read from its samples.
+    asks.push((
+        "topk(1, clock)".to_string(),
+        at(now),
+        vec![(now, clock(asked))],
+    ));
+    // A time long built, inside a build of an hour, so that its run row ends
+    // after it: nothing moves.
+    let long_built = now - HOUR - HOUR / 2;
+    let past = |query: &str, told| (query.to_string(), at(long_built), vec![(long_built, told)]);
+    asks.push(past(
+        "max(last_over_time(clock[3h]))",
+        clock(asked - hour - hour / 2),
+    ));
+    asks.push(past("sum(rate(c[3h]))", number(100.0)));
+    // At a time that is no bucket end of the 12-minute level its range allows,
+    // the one-minute level is read.
+    asks.push((
+        "last_over_time(clock[17h])".to_string(),
+        at(now - MIN),
+        vec![(now - MIN, clock(end))],
+    ));
+    // Over a range: `@` fixes one window for every step, the pair's other
+    // side moves with them.
+    let six = steps(now - 6 * HOUR, now - HOUR, HOUR);
+    let every = |told: fn(i64) -> Told| -> Vec<(i64, Told)> {
+        (1..=6)
+            .rev()
+            .map(|ago| (now - ago * HOUR, told(18 - ago)))
+            .collect()
+    };
+    asks.push((
+        "max(last_over_time(clock[3h] @ NOW))".to_string(),
+        six.clone(),
+        every(|_| Told::Clock(18 * 3_600 - 480)),
+    ));
+    asks.push((
+        "last_over_time(clock[3h] @ NOW)".to_string(),
+        six.clone(),
+        every(|_| Told::Clock(18 * 3_600 - 480)),
+    ));
+    // A plain metric: the last value of the window of five minutes.
+    for query in [
+        "sum(clock @ NOW)",
+        "min by (job) (clock @ NOW)",
+        "avg(clock @ NOW > 5)",
+        "topk(1, clock @ NOW)",
+        "clock @ NOW",
+    ] {
+        asks.push((
+            query.to_string(),
+            six.clone(),
+            every(|_| Told::Clock(18 * 3_600 - 480)),
+        ));
+    }
+    for query in ["sum(once @ NOW)", "once @ NOW"] {
+        asks.push((query.to_string(), six.clone(), every(|_| Told::Number(7.0))));
+    }
+    // Data time ends at a minute, the time asked half a one after it.
+    asks.push((
+        "last_over_time(clock[3h] offset 30s)".to_string(),
+        at(now + 30_000),
+        vec![(now + 30_000, clock(end))],
+    ));
+    for query in [
+        "sum(sum_over_time(one[3h] @ NOW))",
+        "sum_over_time(one[3h] @ NOW)",
+        "sum by (job) (sum_over_time(one[3h] @ NOW))",
+    ] {
+        asks.push((
+            query.to_string(),
+            six.clone(),
+            every(|_| Told::Number(720.0)),
+        ));
+    }
+    asks.push((
+        "sum(last_over_time(clock[3h] @ NOW) - last_over_time(clock[3h]))".to_string(),
+        six.clone(),
+        every(|hours| Told::Clock((18 - hours) * 3_600 - 480)),
+    ));
+    // Step P8b2: a plain metric in a pair ends its own window too, and beside
+    // one that moves with the steps those past the built time have no value.
+    let ends = |back: i64| (18 * 3_600 - back) as f64;
+    for (query, told) in [
+        (
+            "sum(clock @ NOW / clock @ NOW offset 10m)",
+            ends(480) / ends(600),
+        ),
+        ("sum(rate(c[10m] @ NOW) / (one @ NOW))", 100.0),
+    ] {
+        let steps = every(|_| Told::Nothing).into_iter();
+        let steps = steps.map(|(time, _)| (time, number(told)));
+        asks.push((query.to_string(), six.clone(), steps.collect()));
+    }
+    let to_now = (0..=4).rev().map(|ago| match ago {
+        0 => (now, Told::Nothing),
+        _ => (now - ago * HOUR, number(ends(ago * 3_600) / ends(480))),
+    });
+    asks.push((
+        "sum(clock / clock @ NOW)".to_string(),
+        steps(now - 4 * HOUR, now, HOUR),
+        to_now.collect(),
+    ));
+    // One step, in the bucket after the last one built, and an hour before.
+    for (time, told) in [(now - lag + MIN, Told::Nothing), (now - HOUR, number(1.0))] {
+        asks.push((
+            "sum(clock / clock)".to_string(),
+            steps(time, time + 4 * HOUR, 5 * HOUR),
+            vec![(time, told)],
+        ));
+    }
+    // One step alone: a request of no length reads raw, one of four hours
+    // reads the level, as the newest step of a panel refreshed from the read
+    // cache does. A step past the built time has no value.
+    for query in [
+        "sum(rate(c[3h]))",
+        "sum(sum_over_time(one[3h]))",
+        "rate(c[3h])",
+    ] {
+        let told = number(if query.contains("one") { 720.0 } else { 100.0 });
+        for (time, length, told) in [
+            (now, 0, told),
+            (now, 4 * HOUR, Told::Nothing),
+            (now - HOUR, 4 * HOUR, told),
+        ] {
+            let one = steps(time, time + length, 5 * HOUR);
+            asks.push((query.to_string(), one, vec![(time, told)]));
+        }
+    }
+    // A plain metric at one step: its last value within five minutes.
+    let plain = [
+        ("sum(clock)", clock(asked - hour)),
+        ("max by (job) (clock)", clock(asked - hour)),
+        ("sum(clock * 2)", clock(2 * (asked - hour))),
+        ("avg(clock > 5)", clock(asked - hour)),
+        ("count(clock)", number(1.0)),
+        ("topk(1, clock)", clock(asked - hour)),
+        ("clock", clock(asked - hour)),
+    ];
+    for (query, told) in plain {
+        for (time, told) in [(now, Told::Nothing), (now - HOUR, told)] {
+            let one = steps(time, time + 4 * HOUR, 5 * HOUR);
+            asks.push((query.to_string(), one, vec![(time, told)]));
+        }
+    }
+    let wide = steps(now - 4 * HOUR, now, 4 * HOUR);
+    asks.push((
+        "sum(rate(c[3h]))".to_string(),
+        wide,
+        vec![(now - 4 * HOUR, number(100.0)), (now, Told::Nothing)],
+    ));
+    // The labels an answer has: none under an aggregate or an absence, the
+    // metric's name where the reading itself is the answer.
+    let labels = |query: &str| -> Vec<(String, String)> {
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let whole = [
+            "sum(",
+            "max(",
+            "min(",
+            "avg(",
+            "count(",
+            "absent_over_time(",
+        ];
+        let name = |metric: &str| vec![pair("__name__", metric), pair("job", "p")];
+        match query {
+            _ if whole.iter().any(|start| query.starts_with(start)) => vec![],
+            _ if query.contains(" - ") => vec![pair("job", "p")],
+            // A kept series is itself, as its reading is.
+            _ if ["clock", "last_over_time(clock", "topk(1, clock"]
+                .iter()
+                .any(|start| query.starts_with(start)) =>
+            {
+                name("clock")
+            }
+            _ if query.starts_with("once") => name("once"),
+            _ => vec![pair("job", "p")],
+        }
+    };
+    let mut failures = Vec::new();
+    for (query, params, told) in &asks {
+        let seconds = |ms: i64| format!("{}.000", ms / 1_000);
+        let query = query
+            .replace("NOW", &seconds(now))
+            .replace("PAST", &seconds(now - HOUR))
+            .replace("EPOCH", &format!("{}", lo / 1_000));
+        let (pushed, read_in) = futures::join!(
+            ask(&on, &tenant, &query, params),
+            ask(&off, &tenant, &query, params)
+        );
+        let aggregate = ["sum(", "sum by ", "topk("]
+            .iter()
+            .any(|start| query.starts_with(start));
+        if aggregate && pushed.pushed().is_empty() {
+            failures.push(format!("{query}: not pushed"));
+        }
+        for (route, answer) in [("pushed", &pushed), ("read in", &read_in)] {
+            let want_labels = format!("{:?}", labels(&query));
+            if let Some(((got, _), _)) = answer
+                .points()
+                .iter()
+                .find(|((got, _), _)| *got != want_labels)
+            {
+                failures.push(format!(
+                    "{route}, {query}: labels {got}, want {want_labels}"
+                ));
+            }
+            let points: Vec<(i64, f64)> = answer
+                .points()
+                .into_iter()
+                .map(|((_, time), value)| {
+                    (
+                        // An instant's answer has no time of its own.
+                        if params.step_ms == 0 {
+                            params.end_ms
+                        } else {
+                            time
+                        },
+                        value,
+                    )
+                })
+                .collect();
+            let want: Vec<(i64, f64)> = told
+                .iter()
+                .filter_map(|(time, told)| match told {
+                    Told::Clock(value) => Some((*time, *value as f64)),
+                    Told::Number(value) => Some((*time, *value)),
+                    Told::Nothing => None,
+                })
+                .collect();
+            let alike = points.len() == want.len()
+                && points.iter().zip(&want).all(|((at, got), (step, value))| {
+                    at == step && (got - value).abs() <= 1e-9 * value.abs()
+                });
+            if !alike || answer.annotations.base_messages() != (vec![], vec![]) {
+                failures.push(format!(
+                    "{route}, {query} at {params:?}: {points:?}, want {want:?}"
+                ));
+            }
+        }
+    }
+    // Charged a bucket a minute, and read from 17 hours, the lookback and the
+    // minute level's own delay before the time asked, to where it is built.
+    let query = "last_over_time(clock[17h])";
+    let expr = parse(query).expect("parse");
+    let params = at(now - MIN);
+    let compiled = off.compile_whole(&expr, &params);
+    let got = off.query_whole(&tenant, &expr, &compiled, &params).await;
+    let charged = got.as_ref().map(|(.., facts)| facts.charged_samples);
+    if !matches!(charged, Ok(1_023)) {
+        failures.push(format!("charge of {query}: {charged:?}, want 1023"));
+    }
+    built.finish().await;
+    println!("T-P8d-1: {} requests", asks.len());
+    assert!(
+        failures.is_empty(),
+        "T-P8d-1: {} failures of {}\n{}",
+        failures.len(),
+        asks.len(),
+        failures.join("\n")
+    );
+}
+
 static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_t836_e3");
 
 /// **E3 (issue #836): an instant query reads the level as of its newest
@@ -6115,12 +7547,14 @@ static DB_E3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_
 /// `T - 8 h - 2 min`, the first level built to `W = T - 4 min`; instant
 /// `max_over_time(g[8h])` at `T`. The spike is inside the window ending at
 /// `W` and outside the one ending at `T`: the answer is the routing-off
-/// value at `W`, 100, with the request's time; one statement.
+/// value at `W`, 100, with the request's time; one statement. So is an
+/// aggregate the database works out (issue #989 step P8d), alone, with a
+/// number inside, or beside another selector.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     skip_unless_live!();
     let at = minute_end();
-    let w = at - 4 * MIN;
+    let watermark = at - 4 * MIN;
     let lo = at - 9 * HOUR;
     let spike = at - 8 * HOUR - 2 * MIN;
     let fp = "toUInt128('24000000000000000000000000000000836003')";
@@ -6140,11 +7574,11 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
             db = DB_E3.name()
         ),
     ];
-    let (bootstrap, admin, ctx) = first_only(DB_E3.name(), DEFAULTS, &land, lo, w).await;
+    let (bootstrap, admin, ctx) = first_only(DB_E3.name(), DEFAULTS, &land, lo, watermark).await;
     let built = warm(bootstrap, admin, ctx, &[]).await;
     let db = built.db().to_string();
-    let q = "max_over_time(g[8h])";
-    let t = no_tenant();
+    let query = "max_over_time(g[8h])";
+    let tenant = no_tenant();
     let instant = |at: i64| MetricQueryParams {
         start_ms: at,
         end_ms: at,
@@ -6153,20 +7587,223 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
     };
     let comment = comment_for(&db, "e3");
     let on = built.engine(true, Some(&comment)).await;
-    let a = ask(&on, &t, q, &instant(at)).await;
+    let on_answer = ask(&on, &tenant, query, &instant(at)).await;
     let sent = logged(&built.admin, &comment).await;
     let off = built.engine(false, None).await;
-    let at_w = ask(&off, &t, q, &instant(w)).await.points();
-    let at_t = ask(&off, &t, q, &instant(at)).await.points();
-    built.finish().await;
+    let at_w = ask(&off, &tenant, query, &instant(watermark))
+        .await
+        .points();
+    let at_t = ask(&off, &tenant, query, &instant(at)).await.points();
     let mut failures = Vec::new();
-    if !matches!(a.result, QueryResult::Vector(_)) {
+    let pushed = built.pushed_engine(None).await;
+    let read_in = built.pushed_engine(None).await.without_push();
+    // Every query answers what the evaluator does over the samples at `W`,
+    // whoever works it out (issue #989 step P8d).
+    let pinned = format!(
+        "sum(rate(g[8h] @ {}.000)) + scalar(max_over_time(g[8h]))",
+        at / 1_000
+    );
+    for query in [
+        "sum(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "sum(rate(g[8h] offset 1m)) + scalar(max_over_time(g[8h]))",
+        pinned.as_str(),
+        "max(increase(g[8h])) + scalar(max_over_time(g[8h]))",
+        "count(rate(g[8h])) / scalar(avg_over_time(g[8h]))",
+        "group(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "stddev(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "stdvar(rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "quantile(0.9, rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "count(rate(g[3h])) / scalar(avg_over_time(g[3h]))",
+        "count(rate(g[8h]) == rate(g[8h])) + scalar(max_over_time(g[8h]))",
+        "sum(max_over_time(g[8h]))",
+        "avg(avg_over_time(g[8h])) + scalar(max_over_time(g[8h]))",
+        "sum(increase(g[8h])) + 3",
+        "sum(increase(g[8h]) + 3)",
+        "count(increase(g[8h]) < 1)",
+        "count(rate(g[8h]) * 8) / count(rate(g[8h]))",
+        "sum(rate(g[8h]) * 8 + 1) + scalar(max_over_time(g[8h]))",
+    ] {
+        let at_built = query
+            .replace(" offset 1m", "")
+            .replace(&format!("@ {}.000", at / 1_000), "");
+        let want = ask(&off, &tenant, &at_built, &instant(watermark))
+            .await
+            .points()
+            .into_values()
+            .next();
+        let asked = instant(at);
+        let (got, here) = futures::join!(
+            ask(&pushed, &tenant, query, &asked),
+            ask(&read_in, &tenant, query, &asked)
+        );
+        let (value, here) = (got.points().into_values().next(), here.points());
+        // A level's edges are whole buckets, so a counter's value differs
+        // from the samples' by a part of one bucket's; both routes' alike.
+        let near = match (value, want) {
+            (Some(value), Some(want)) => (value - want).abs() <= 2e-3 * want.abs(),
+            (value, want) => value == want,
+        };
+        let alike = value.map(f64::to_bits) == here.into_values().next().map(f64::to_bits);
+        if !near || !alike || got.annotations.base_messages() != (vec![], vec![]) {
+            failures.push(format!("{query}: {:?}, want {want:?}", got.points()));
+        }
+    }
+    let time = ask(
+        &pushed,
+        &tenant,
+        "count(rate(g[8h] offset 1m)) * time()",
+        &instant(at),
+    )
+    .await
+    .points();
+    if time.values().copied().collect::<Vec<f64>>() != [(at / 1_000) as f64] {
+        failures.push(format!("the time of the request: {time:?}"));
+    }
+    // A range request whose one step is after the built bucket has no point,
+    // whoever works it out.
+    let one_step = MetricQueryParams {
+        start_ms: at,
+        end_ms: at + 9 * HOUR,
+        step_ms: 12 * HOUR,
+        peer_view: None,
+    };
+    for query in [
+        "group(rate(g[8h]))",
+        "count(rate(g[8h]))",
+        "stddev(rate(g[8h]))",
+        "stdvar(rate(g[8h]))",
+        "quantile(0.9, rate(g[8h]))",
+        "count(rate(g[8h] offset 1m))",
+        "stddev(rate(g[8h] offset 1m))",
+        "stdvar(rate(g[8h] offset 1m))",
+        "quantile(0.9, rate(g[8h] offset 1m))",
+        "min(max_over_time(g[8h]))",
+    ] {
+        let got = pushed
+            .query(&tenant, &parse(query).expect("parse"), &one_step)
+            .await;
+        let answered = matches!(&got, Ok((QueryResult::Matrix(series), notes))
+            if notes.is_empty() && series.is_empty());
+        if !answered {
+            failures.push(format!("one step, {query}: {got:?}, want no point"));
+        }
+    }
+    // The newest steps alone of a range read at a level, in one bucket of it,
+    // as the read cache can ask for them: past the built bucket, no point.
+    let newest = |start_ms: i64, end_ms: i64, step_ms: i64| MetricQueryParams {
+        start_ms,
+        end_ms,
+        step_ms,
+        peer_view: None,
+    };
+    let within = newest(watermark + 15_000, watermark + 60_000, 15_000);
+    let last = newest(at, at, 300_000);
+    for (query, tail) in [
+        ("sum(increase(g[8h])) + 3", &last),
+        ("sum(increase(g[8h]) + 3)", &last),
+        ("sum(max_over_time(g[8h]))", &last),
+        ("count(increase(g[8h]))", &within),
+        ("count(increase(g[8h]) * 2)", &within),
+    ] {
+        let expr = parse(query).expect("parse");
+        let whole = MetricQueryParams {
+            start_ms: tail.end_ms - 10 * HOUR,
+            ..tail.clone()
+        };
+        for engine in [&pushed, &read_in] {
+            let got = engine
+                .query_whole(&tenant, &expr, &engine.compile_whole(&expr, &whole), tail)
+                .await;
+            let points = got.as_ref().map(|(result, ..)| match result {
+                QueryResult::Matrix(series) => series
+                    .iter()
+                    .flat_map(|one| one.points.clone())
+                    .collect::<Vec<_>>(),
+                other => panic!("{query}: {other:?}"),
+            });
+            if !matches!(&points, Ok(points) if points.is_empty()) {
+                failures.push(format!(
+                    "{query} at the newest step: {got:?}, want no point"
+                ));
+            }
+        }
+    }
+    // Issue #989 step P7b: so have the four steps of one bucket past the built
+    // one, the newest of a longer request, as the read cache asks for them.
+    let tail = MetricQueryParams {
+        start_ms: watermark + 75_000,
+        end_ms: watermark + 120_000,
+        step_ms: 15_000,
+        peer_view: None,
+    };
+    let whole = MetricQueryParams {
+        start_ms: tail.end_ms - 10 * HOUR,
+        ..tail.clone()
+    };
+    // A node is charged its groups' runs (step P8a): over one series whose
+    // rate does not move, one, whatever the step. With no histogram to count,
+    // nothing else is charged.
+    let hour = MetricQueryParams {
+        start_ms: watermark - HOUR,
+        end_ms: watermark,
+        step_ms: MIN,
+        peer_view: None,
+    };
+    // Over four hours the level is read: read in, a selector with `@` is
+    // charged a bucket for each of its five minutes, of the lookback and of
+    // the build delay before them, four and a half (issue #989 step P8d).
+    let four_hours = MetricQueryParams {
+        start_ms: watermark - 4 * HOUR,
+        ..hour.clone()
+    };
+    for (query, charge) in [
+        ("rate(g[5m] @ end())", 5 + 5 + 5),
+        ("sum(rate(g[5m]))", 1),
+        ("sum(rate(g[5m] offset 1m))", 1),
+        ("sum(rate(g[5m] @ end()))", 1),
+        ("sum(rate(g[5m]) / rate(g[5m] @ end()))", 1),
+    ] {
+        let expr = parse(query).expect("parse");
+        let asked = if query.starts_with("rate") {
+            &four_hours
+        } else {
+            &hour
+        };
+        let compiled = pushed.compile_whole(&expr, asked);
+        let got = pushed.query_whole(&tenant, &expr, &compiled, asked).await;
+        let charged = got.as_ref().map(|(.., facts)| facts.charged_samples);
+        if !matches!(charged, Ok(charged) if charged == charge) {
+            failures.push(format!("charge of {query}: {charged:?}, want {charge}"));
+        }
+    }
+    for query in [
+        "count(rate(g[8h] offset 1m))",
+        "count(rate(g[8h] offset 1m)) + 0 * scalar(max_over_time(g[8h]))",
+    ] {
+        let expr = parse(query).expect("parse");
+        let compiled = pushed.compile_whole(&expr, &whole);
+        let got = pushed.query_whole(&tenant, &expr, &compiled, &tail).await;
+        // Cut inside the statement, the one run is not charged either.
+        let charged = got.as_ref().map(|(.., facts)| facts.charged_samples);
+        if !query.contains("scalar") && !matches!(charged, Ok(0)) {
+            failures.push(format!(
+                "four steps of one bucket, {query}: charged {charged:?}"
+            ));
+        }
+        if !matches!(&got, Ok((QueryResult::Matrix(series), ..)) if series.is_empty()) {
+            failures.push(format!(
+                "four steps of one bucket, {query}: {got:?}, want no point"
+            ));
+        }
+    }
+    built.finish().await;
+    if !matches!(on_answer.result, QueryResult::Vector(_)) {
         failures.push(format!(
             "not an instant vector, answered at the request's time: {:?}",
-            a.result
+            on_answer.result
         ));
     }
-    let got: Vec<f64> = a.points().values().copied().collect();
+    let got: Vec<f64> = on_answer.points().values().copied().collect();
     let want: Vec<f64> = at_w.values().copied().collect();
     if want != vec![100.0] || got != want {
         failures.push(format!("got {got:?}, routing off at W {want:?}"));
@@ -6186,22 +7823,22 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_in_process_routed_selector_is_one_statement() {
     skip_unless_live!();
-    let (built, end) = P
+    let (built, end) = PANEL_DATA
         .lease("an_in_process_routed_selector_is_one_statement")
         .await;
     let db = built.db().to_string();
-    let t = no_tenant();
+    let tenant = no_tenant();
     let mut failures = Vec::new();
-    let q = "max_over_time(p_rx_total[1m])";
-    let p = range(end - 6 * HOUR, end, MIN);
+    let query = "max_over_time(p_rx_total[1m])";
+    let params = range(end - 6 * HOUR, end, MIN);
     let cold = Arc::new(LabelCache::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         cache_config(&db),
     ));
     let mut answers = Vec::new();
-    for (what, q, p, warm_cache) in [
-        ("a", q, p.clone(), true),
-        ("b", q, p, false),
+    for (what, query, params, warm_cache) in [
+        ("a", query, params.clone(), true),
+        ("b", query, params, false),
         (
             "c",
             "max_over_time(p_rx_total[3h])",
@@ -6210,19 +7847,16 @@ async fn an_in_process_routed_selector_is_one_statement() {
         ),
     ] {
         let comment = comment_for(&db, &format!("t3{what}"));
-        let e = if warm_cache {
+        let engine = if warm_cache {
             built.engine(true, Some(&comment)).await
         } else {
-            MetricsEngine::new(
-                built.client().await,
-                Arc::clone(&cold),
-                engine_config(&db, false),
-            )
-            .with_rollup_levels(Arc::clone(&built.slot))
-            .with_query_log_comment(&comment)
+            MetricsEngine::new(built.client().await, Arc::clone(&cold), engine_config(&db))
+                .without_push()
+                .with_rollup_levels(Arc::clone(&built.slot))
+                .with_query_log_comment(&comment)
         };
-        let (result, _) = e
-            .query(&t, &parse(q).expect("parse"), &p)
+        let (result, _) = engine
+            .query(&tenant, &parse(query).expect("parse"), &params)
             .await
             .unwrap_or_else(|e| panic!("({what}): {e:?}"));
         answers.push(Answer {
@@ -6242,8 +7876,8 @@ async fn an_in_process_routed_selector_is_one_statement() {
             ));
             continue;
         }
-        let s = &sent[want - 1];
-        if !reads_table(s, &format!("{db}.metric_samples_60s")) {
+        let statement = &sent[want - 1];
+        if !reads_table(statement, &format!("{db}.metric_samples_60s")) {
             failures.push(format!(
                 "({what}) the 60 s level not read: {:#?}",
                 brief(&sent)
@@ -6251,7 +7885,7 @@ async fn an_in_process_routed_selector_is_one_statement() {
         }
         // Issue #836: the run rows read are those overlapping the window,
         // in the level arm's own scan.
-        if !s
+        if !statement
             .query
             .contains("OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > ")
         {
@@ -6263,7 +7897,7 @@ async fn an_in_process_routed_selector_is_one_statement() {
             // Issue #980 part 2: the lookup reads the labels; the read
             // names them.
             if !reads_table(&sent[0], &format!("{db}.metric_labels"))
-                || reads_table(s, &format!("{db}.metric_labels"))
+                || reads_table(statement, &format!("{db}.metric_labels"))
             {
                 failures.push(format!(
                     "(b) the labels not read by the lookup alone: {:#?}",
@@ -6273,14 +7907,21 @@ async fn an_in_process_routed_selector_is_one_statement() {
         } else {
             // The fetch window: the range and the lookback before the
             // first step.
-            let lo = if p.step_ms == 0 {
-                p.start_ms - 3 * HOUR - LOOKBACK
+            let lo = if params.step_ms == 0 {
+                params.start_ms - 3 * HOUR - LOOKBACK
             } else {
-                p.start_ms - MIN - LOOKBACK
+                params.start_ms - MIN - LOOKBACK
             };
-            let x = raw_rows_of(&built.admin, &db, "p_rx_total", (lo, p.end_ms)).await;
-            let (_, _, f) = gate_check(&built.admin, &db, &s.query, "metric_samples", x).await;
-            failures.extend(f.into_iter().map(|f| format!("({what}) {f}")));
+            let raw_rows = raw_rows_of(&built.admin, &db, "p_rx_total", (lo, params.end_ms)).await;
+            let (_, _, found) = gate_check(
+                &built.admin,
+                &db,
+                &statement.query,
+                "metric_samples",
+                raw_rows,
+            )
+            .await;
+            failures.extend(found.into_iter().map(|f| format!("({what}) {f}")));
         }
     }
     if answers[0].cells() != answers[1].cells() || answers[0].cells().is_empty() {
@@ -6297,20 +7938,20 @@ async fn a_level_with_no_rows_reads_as_rollup() {
     skip_unless_live!();
     let end = minute_end();
     let built = one_counter(DB_T8.name(), end, end - 10 * MIN).await;
-    let p = range(end - 16 * HOUR, end, 2 * MIN);
-    let t = no_tenant();
+    let params = range(end - 16 * HOUR, end, 2 * MIN);
+    let tenant = no_tenant();
     let mut failures = Vec::new();
-    for (name, e) in [
+    for (name, engine) in [
         ("pushed", built.pushed_engine(None).await),
         ("in process", built.engine(true, None).await),
     ] {
-        for q in ["sum(rate(c[2m15s]))", "max_over_time(c[2m])"] {
-            let a = ask(&e, &t, q, &p).await;
-            if !a.points().is_empty() {
-                failures.push(format!("{name} {q}: {} points", a.points().len()));
+        for query in ["sum(rate(c[2m15s]))", "max_over_time(c[2m])"] {
+            let answer = ask(&engine, &tenant, query, &params).await;
+            if !answer.points().is_empty() {
+                failures.push(format!("{name} {query}: {} points", answer.points().len()));
             }
-            if !a.explain.rollup {
-                failures.push(format!("{name} {q}: not marked rollup"));
+            if !answer.explain.rollup {
+                failures.push(format!("{name} {query}: not marked rollup"));
             }
         }
     }
@@ -6323,14 +7964,15 @@ async fn a_level_with_no_rows_reads_as_rollup() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_the_cache_cannot_list_is_one_statement() {
     skip_unless_live!();
-    let (built, end) = P
+    let (built, end) = PANEL_DATA
         .lease("a_node_the_cache_cannot_list_is_one_statement")
         .await;
     let db = built.db().to_string();
-    let t = no_tenant();
-    let q = "sum(rate(p_rx_total[2m15s]))";
-    let p = range(end - 15 * HOUR, end, 2 * MIN);
-    let warm = vector_or_matrix(&ask(&built.pushed_engine(None).await, &t, q, &p).await);
+    let tenant = no_tenant();
+    let query = "sum(rate(p_rx_total[2m15s]))";
+    let params = range(end - 15 * HOUR, end, 2 * MIN);
+    let warm =
+        vector_or_matrix(&ask(&built.pushed_engine(None).await, &tenant, query, &params).await);
     let cold = Arc::new(LabelCache::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         cache_config(&db),
@@ -6338,15 +7980,12 @@ async fn a_node_the_cache_cannot_list_is_one_statement() {
     let mut failures = Vec::new();
     for (what, want) in [("a", 2usize)] {
         let comment = comment_for(&db, &format!("t10{what}"));
-        let e = MetricsEngine::new(
-            built.client().await,
-            Arc::clone(&cold),
-            engine_config(&db, true),
-        )
-        .with_rollup_levels(Arc::clone(&built.slot))
-        .with_query_log_comment(&comment);
-        let a = ask(&e, &t, q, &p).await;
-        if vector_or_matrix(&a) != warm || warm.is_empty() {
+        let engine =
+            MetricsEngine::new(built.client().await, Arc::clone(&cold), engine_config(&db))
+                .with_rollup_levels(Arc::clone(&built.slot))
+                .with_query_log_comment(&comment);
+        let answer = ask(&engine, &tenant, query, &params).await;
+        if vector_or_matrix(&answer) != warm || warm.is_empty() {
             failures.push(format!("({what}) differs from the warm pushed engine"));
         }
         let sent = logged(&built.admin, &comment).await;
@@ -6362,9 +8001,9 @@ async fn a_node_the_cache_cannot_list_is_one_statement() {
     assert!(failures.is_empty(), "T10:\n{}", failures.join("\n"));
 }
 
-/// The fingerprint literal of issue #810's fixture `H`, series `n`.
-fn h_fp(n: u32) -> String {
-    format!("toUInt128('24000000000000000000000000000000810{n:03}')")
+/// The fingerprint literal of issue #810's fixture `H`, series `number`.
+fn h_fp(number: u32) -> String {
+    format!("toUInt128('24000000000000000000000000000000810{number:03}')")
 }
 
 /// Corpus H (issue #810) ending at `end`, every 15 s over `(end − 4 h,
@@ -6374,7 +8013,7 @@ fn h_fp(n: u32) -> String {
 /// counters each, `{s="f"}` and `{s="h"}`.
 fn corpus_h_land(db: &str, end: i64) -> Vec<String> {
     let lo = end - 4 * HOUR;
-    let n = 4 * HOUR / SCRAPE;
+    let scrapes = 4 * HOUR / SCRAPE;
     let mut land = Vec::new();
     let float = |fp: &str, name: &str, rate: f64, from: i64| {
         format!(
@@ -6382,7 +8021,7 @@ fn corpus_h_land(db: &str, end: i64) -> Vec<String> {
              SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {fp}, \
                     toInt64({lo}) + toInt64(number) * {SCRAPE}, 1e6 + toFloat64(number) * {rate} \
              FROM numbers({from}, {})",
-            n + 1 - from
+            scrapes + 1 - from
         )
     };
     let hist = |fp: &str, upto: i64| {
@@ -6395,7 +8034,7 @@ fn corpus_h_land(db: &str, end: i64) -> Vec<String> {
              FROM numbers(1, {upto})"
         )
     };
-    for (k, (name, s)) in [
+    for (series_number, (name, series)) in [
         ("c", "f"),
         ("c", "h"),
         ("c", "m"),
@@ -6407,18 +8046,18 @@ fn corpus_h_land(db: &str, end: i64) -> Vec<String> {
     .into_iter()
     .enumerate()
     {
-        let fp = h_fp(k as u32 + 1);
+        let fp = h_fp(series_number as u32 + 1);
         land.push(format!(
             "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
              SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{name}', {fp}, \
-                    toInt64({lo}) + toInt64(number) * {HOUR} + 1000, '{{\"s\":\"{s}\"}}', 0 FROM numbers(5)"
+                    toInt64({lo}) + toInt64(number) * {HOUR} + 1000, '{{\"s\":\"{series}\"}}', 0 FROM numbers(5)"
         ));
-        let rate = 15.0 * (k as f64 + 1.0);
-        match (name, s) {
-            ("c", "h") => land.push(hist(&fp, n)),
+        let rate = 15.0 * (series_number as f64 + 1.0);
+        match (name, series) {
+            ("c", "h") => land.push(hist(&fp, scrapes)),
             ("c", "m") => {
-                land.push(hist(&fp, n / 2));
-                land.push(float(&fp, name, rate, n / 2 + 1));
+                land.push(hist(&fp, scrapes / 2));
+                land.push(float(&fp, name, rate, scrapes / 2 + 1));
             }
             _ => land.push(float(&fp, name, rate, 1)),
         }
@@ -6446,13 +8085,15 @@ fn h_range(end: i64) -> MetricQueryParams {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_over_native_histograms_reads_raw() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_query_over_native_histograms_reads_raw").await;
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_query_over_native_histograms_reads_raw")
+        .await;
     let db = built.db().to_string();
-    let p = h_range(end);
-    let t = no_tenant();
+    let params = h_range(end);
+    let tenant = no_tenant();
     let off = built.engine(false, None).await;
     let mut failures = Vec::new();
-    for (k, q) in [
+    for (case_index, query) in [
         "rate(c[1m])",
         "c",
         "last_over_time(c[1m])",
@@ -6464,39 +8105,45 @@ async fn a_query_over_native_histograms_reads_raw() {
     .into_iter()
     .enumerate()
     {
-        let comment = comment_for(&db, &format!("t16_{k}"));
+        let comment = comment_for(&db, &format!("t16_{case_index}"));
         let on = built.engine(true, Some(&comment)).await;
-        let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+        let (on_answer, off_answer) = futures::join!(
+            ask(&on, &tenant, query, &params),
+            ask(&off, &tenant, query, &params)
+        );
         let sent = logged(&built.admin, &comment).await;
         if sent.len() != 1 {
             failures.push(format!(
-                "{q}: {} statements: {:#?}",
+                "{query}: {} statements: {:#?}",
                 sent.len(),
                 brief(&sent)
             ));
         }
-        if q.starts_with("rate(d") {
-            if !a.explain.rollup {
-                failures.push(format!("{q}: not marked rollup"));
+        if query.starts_with("rate(d") {
+            if !on_answer.explain.rollup {
+                failures.push(format!("{query}: not marked rollup"));
             }
-            if !a
+            if !on_answer
                 .stages("rollup_piece")
                 .iter()
                 .any(|n| n.contains("metric_samples_60s"))
             {
-                failures.push(format!("{q}: rollup_piece {:?}", a.stages("rollup_piece")));
+                failures.push(format!(
+                    "{query}: rollup_piece {:?}",
+                    on_answer.stages("rollup_piece")
+                ));
             }
             continue;
         }
-        if a.explain.rollup {
-            failures.push(format!("{q}: marked rollup"));
+        if on_answer.explain.rollup {
+            failures.push(format!("{query}: marked rollup"));
         }
         // `absent` and `absent_over_time` of a present series answer
         // nothing on either route.
-        if vector_or_matrix(&a) != vector_or_matrix(&b)
-            || (!q.starts_with("absent") && vector_or_matrix(&b).is_empty())
+        if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+            || (!query.starts_with("absent") && vector_or_matrix(&off_answer).is_empty())
         {
-            failures.push(format!("{q}: differs from routing off"));
+            failures.push(format!("{query}: differs from routing off"));
         }
     }
     built.finish().await;
@@ -6507,26 +8154,33 @@ async fn a_query_over_native_histograms_reads_raw() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_histogram_count_spans_the_query() {
     skip_unless_live!();
-    let (built, end) = H.lease("the_histogram_count_spans_the_query").await;
+    let (built, end) = HISTOGRAM_DATA
+        .lease("the_histogram_count_spans_the_query")
+        .await;
     let db = built.db().to_string();
-    let p = h_range(end);
-    let t = no_tenant();
-    let q = "last_over_time(c[1m]) or last_over_time(d[1m])";
+    let params = h_range(end);
+    let tenant = no_tenant();
+    let query = "last_over_time(c[1m]) or last_over_time(d[1m])";
     let comment = comment_for(&db, "t17");
     let on = built.engine(true, Some(&comment)).await;
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
     if sent.len() != 2 {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
-    let pieces = a.stages("rollup_piece");
+    let pieces = on_answer.stages("rollup_piece");
     if pieces.len() != 2 || !pieces.iter().all(|n| n.contains("read raw")) {
         failures.push(format!("rollup_piece {pieces:?}"));
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("differs from routing off".to_string());
     }
     assert!(failures.is_empty(), "T17:\n{}", failures.join("\n"));
@@ -6536,15 +8190,20 @@ async fn the_histogram_count_spans_the_query() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pushed_node_over_histograms_reads_raw() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_pushed_node_over_histograms_reads_raw").await;
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_pushed_node_over_histograms_reads_raw")
+        .await;
     let db = built.db().to_string();
-    let p = h_range(end);
-    let t = no_tenant();
-    let q = "sum by (s) (rate(c[1m]))";
+    let params = h_range(end);
+    let tenant = no_tenant();
+    let query = "sum by (s) (rate(c[1m]))";
     let comment = comment_for(&db, "t18");
     let on = built.pushed_engine(Some(&comment)).await;
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let sent = logged(&built.admin, &comment).await;
     let mut failures = Vec::new();
     if sent.len() != 2 {
@@ -6552,21 +8211,29 @@ async fn a_pushed_node_over_histograms_reads_raw() {
     } else {
         // The lattice's fetch window: 5 m (the counter's five buckets) and
         // the lookback before the first bucket end, to the last step.
-        let lo = ceil_to(p.start_ms, MIN) - 5 * MIN - LOOKBACK;
-        let k = level_rows_of(
+        let lo = ceil_to(params.start_ms, MIN) - 5 * MIN - LOOKBACK;
+        let level_reads = level_rows_of(
             &built.admin,
             &db,
             "metric_samples_60s",
             "c",
             "",
-            (lo, p.end_ms),
+            (lo, params.end_ms),
         )
         .await;
-        let (_, _, f) =
-            gate_check(&built.admin, &db, &sent[0].query, "metric_samples_60s", k).await;
-        failures.extend(f);
+        let (_, _, found) = gate_check(
+            &built.admin,
+            &db,
+            &with_its_table(&built.admin, &db, &sent[0].query, &["c"]).await,
+            "metric_samples_60s",
+            level_reads,
+        )
+        .await;
+        failures.extend(found);
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("differs from routing off".to_string());
     }
     built.finish().await;
@@ -6578,20 +8245,20 @@ async fn a_pushed_node_over_histograms_reads_raw() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_raw_tail_answers_its_tail() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_raw_tail_answers_its_tail").await;
+    let (built, end) = HISTOGRAM_DATA.lease("a_raw_tail_answers_its_tail").await;
     let db = built.db().to_string();
     let whole = h_range(end);
     let tail = range(whole.end_ms - 10 * MIN, whole.end_ms, SCRAPE);
-    let t = no_tenant();
-    let q = "rate(c[1m])";
+    let tenant = no_tenant();
+    let query = "rate(c[1m])";
     let comment = comment_for(&db, "t21");
-    let on = built.engine(true, Some(&comment)).await.with_request(whole);
-    let expr = parse(q).expect("parse");
+    let on = built.engine(true, Some(&comment)).await;
+    let expr = parse(query).expect("parse");
     let (result, _, facts) = on
-        .query_with_facts(&t, &expr, &tail)
+        .query_whole(&tenant, &expr, &on.compile_whole(&expr, &whole), &tail)
         .await
         .expect("the tail");
-    let off = ask(&built.engine(false, None).await, &t, q, &tail).await;
+    let off = ask(&built.engine(false, None).await, &tenant, query, &tail).await;
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
@@ -6601,12 +8268,12 @@ async fn a_raw_tail_answers_its_tail() {
     if !facts.raw {
         failures.push("not read raw".to_string());
     }
-    let a = Answer {
+    let answer = Answer {
         result,
         explain: PlanExplain::new("metrics"),
         annotations: Default::default(),
     };
-    if a.cells() != off.cells() || off.cells().is_empty() {
+    if answer.cells() != off.cells() || off.cells().is_empty() {
         failures.push("differs from routing off over the tail".to_string());
     }
     assert!(failures.is_empty(), "T21:\n{}", failures.join("\n"));
@@ -6621,48 +8288,75 @@ fn h_four_hours(end: i64) -> MetricQueryParams {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unrouted_join_over_histograms_falls_back() {
     skip_unless_live!();
-    let (built, end) = H.lease("an_unrouted_join_over_histograms_falls_back").await;
-    let p = range(end - HOUR, end, SCRAPE);
-    let t = no_tenant();
-    let q = "sum(rate(c[5m]) + rate(d[5m]))";
+    let (built, end) = HISTOGRAM_DATA
+        .lease("an_unrouted_join_over_histograms_falls_back")
+        .await;
+    let params = range(end - HOUR, end, SCRAPE);
+    let tenant = no_tenant();
+    let query = "sum(rate(c[5m]) + rate(d[5m]))";
     let on = built.pushed_engine(None).await;
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     built.finish().await;
     assert!(
-        a.declines().contains(&"declined: HistogramSamples"),
+        on_answer.declines().contains(&"declined: HistogramSamples"),
         "T24: declines {:?}",
-        a.declines()
+        on_answer.declines()
     );
-    assert!(!vector_or_matrix(&b).is_empty(), "T24: an answer");
-    assert_eq!(vector_or_matrix(&a), vector_or_matrix(&b), "T24");
+    assert!(!vector_or_matrix(&off_answer).is_empty(), "T24: an answer");
+    assert_eq!(
+        vector_or_matrix(&on_answer),
+        vector_or_matrix(&off_answer),
+        "T24"
+    );
 }
 
 /// **T25 (issue #810): a mixed join falls back on its raw side.**
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mixed_join_falls_back_on_its_raw_side() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_mixed_join_falls_back_on_its_raw_side").await;
-    let p = h_four_hours(end);
-    let t = no_tenant();
-    let q = "sum(rate(d[5m]) + irate(c[5m]))";
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_mixed_join_falls_back_on_its_raw_side")
+        .await;
+    let params = h_four_hours(end);
+    let tenant = no_tenant();
+    let query = "sum(rate(d[5m]) + irate(c[5m]))";
     let on = built.pushed_engine(None).await;
     let off = built.engine(true, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     built.finish().await;
     assert!(
-        a.declines().contains(&"declined: HistogramSamples"),
+        on_answer.declines().contains(&"declined: HistogramSamples"),
         "T25: declines {:?}",
-        a.declines()
+        on_answer.declines()
     );
-    assert!(a.explain.rollup, "T25: d is read at its level");
-    assert!(!vector_or_matrix(&b).is_empty(), "T25: an answer");
-    assert_eq!(vector_or_matrix(&a), vector_or_matrix(&b), "T25");
+    assert!(on_answer.explain.rollup, "T25: d is read at its level");
+    assert!(!vector_or_matrix(&off_answer).is_empty(), "T25: an answer");
+    assert_eq!(
+        vector_or_matrix(&on_answer),
+        vector_or_matrix(&off_answer),
+        "T25"
+    );
 }
+
+/// Issue #989 step P9: the note on a node pushed again raw.
+const P9_NOTE: &str = "native histograms in the query: pushed again raw";
 
 /// A routed selector read again raw: the raw arms alone, no count.
 fn is_raw_again(sql: &str) -> bool {
     sql.starts_with("SELECT arm, fingerprint, t, t_last") && !sql.contains("AS hist_n")
+}
+
+/// Issue #989 step P9: a node pushed again raw: a range push over the raw
+/// samples, no level table.
+fn is_raw_push(sql: &str) -> bool {
+    sql.starts_with("WITH ") && sql.contains(" AS grid_start") && !sql.contains("metric_samples_")
 }
 
 /// **T26 (issue #810, D9; code review r1): a level node is read again on
@@ -6673,33 +8367,43 @@ fn is_raw_again(sql: &str) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_level_node_is_read_again_on_another_selectors_histograms() {
     skip_unless_live!();
-    let (built, end) = H
+    let (built, end) = HISTOGRAM_DATA
         .lease("a_level_node_is_read_again_on_another_selectors_histograms")
         .await;
     let db = built.db().to_string();
-    let p = h_range(end);
-    let t = no_tenant();
-    let q = "sum(rate(d[1m])) + count(last_over_time(c[1m]))";
+    let params = h_range(end);
+    let tenant = no_tenant();
+    let query = "sum(rate(d[1m])) + count(last_over_time(c[1m]) unless vector(0))";
     let comment = comment_for(&db, "t26");
     let on = built.pushed_engine(Some(&comment)).await;
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
     if sent.len() != 3 {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
-    if sent.iter().filter(|r| is_raw_again(&r.query)).count() != 1 {
-        failures.push(format!("not one raw re-read: {:#?}", brief(&sent)));
+    if sent.iter().any(|r| is_raw_again(&r.query))
+        || sent.iter().filter(|r| is_raw_push(&r.query)).count() != 1
+    {
+        failures.push(format!(
+            "not one raw push and no re-read: {:#?}",
+            brief(&sent)
+        ));
     }
-    if a.declines().contains(&"declined: HistogramSamples") {
+    if on_answer.declines().contains(&"declined: HistogramSamples") {
         failures.push("the node fell back".to_string());
     }
-    if a.explain.rollup {
+    if on_answer.explain.rollup {
         failures.push("marked rollup".to_string());
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("differs from routing off".to_string());
     }
     assert!(failures.is_empty(), "T26:\n{}", failures.join("\n"));
@@ -6714,63 +8418,168 @@ async fn a_level_node_is_read_again_on_another_selectors_histograms() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_mixed_node_is_read_again_one_statement_a_side() {
     skip_unless_live!();
-    let (built, end) = H
+    let (built, end) = HISTOGRAM_DATA
         .lease("a_mixed_node_is_read_again_one_statement_a_side")
         .await;
     let db = built.db().to_string();
-    let p = h_four_hours(end);
-    let t = no_tenant();
-    let q = "sum(rate(d[5m]) + irate(e[5m])) + count(last_over_time(c[1m]))";
+    let params = h_four_hours(end);
+    let tenant = no_tenant();
+    let query = "sum(rate(d[5m]) + irate(e[5m])) + count(last_over_time(c[1m]) unless vector(0))";
     let comment = comment_for(&db, "t42");
     let on = built.pushed_engine(Some(&comment)).await;
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
-    if sent.len() != 4 {
+    if sent.len() != 3 {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
-    let again: Vec<&LoggedRead> = sent.iter().filter(|r| is_raw_again(&r.query)).collect();
-    if again.len() != 2 {
-        failures.push(format!("{} raw re-reads: {:#?}", again.len(), brief(&sent)));
-    }
-    // `e`'s re-read names its series by its ID statement, with the labels arm.
-    if !again
-        .iter()
-        .any(|r| r.query.contains("toUInt8(2) AS arm") && r.query.contains("'e'"))
+    // Issue #989 step P9: the node pushed again raw, `d` by its recorded
+    // list (its IDs written in, their labels looked up by them) and `e` by
+    // its ID statement over `metric_series`; nothing read again.
+    let pushes: Vec<&LoggedRead> = sent.iter().filter(|r| is_raw_push(&r.query)).collect();
+    let forms = |sql: &str| sql.contains("FROM ids_lhs)") && sql.contains("FROM ids_rhs)");
+    if sent.iter().any(|r| is_raw_again(&r.query)) || pushes.len() != 1 || !forms(&pushes[0].query)
     {
-        failures.push(format!(
-            "no re-read of e by its ID statement: {:#?}",
-            again.iter().map(|r| &r.query).collect::<Vec<_>>()
-        ));
+        failures.push(format!("not one raw push of d and e: {:#?}", brief(&sent)));
     }
-    if a.declines().contains(&"declined: HistogramSamples") {
+    if on_answer.declines().contains(&"declined: HistogramSamples") {
         failures.push("the node fell back".to_string());
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("differs from routing off".to_string());
     }
     assert!(failures.is_empty(), "T42:\n{}", failures.join("\n"));
+}
+
+/// T8-J (issue #989 step 8, changed by step P8b): T42's mixed node at a
+/// statement cap, and at sample budgets one under and at its charge. No list
+/// is in its text, so a cap that chose between four forms chooses none.
+/// `(cap, max_samples, outcome)`.
+const T8J: [(u64, Option<u64>, T8jOutcome); 4] = [
+    (MAX_TEXT, None, T8jOutcome::Answered(3, 0, 2_885)),
+    (MAX_TEXT, Some(2_885), T8jOutcome::Answered(3, 0, 2_885)),
+    (MAX_TEXT, Some(2_884), T8jOutcome::Refused),
+    (10_000, None, T8jOutcome::Answered(3, 0, 2_885)),
+];
+const MAX_TEXT: u64 = pulsus_read::querytext::MAX_QUERY_TEXT_BYTES;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t8_j_a_mixed_node_at_fixed_caps() {
+    skip_unless_live!();
+    let (built, end) = HISTOGRAM_DATA
+        .lease("t8_j_a_mixed_node_at_fixed_caps")
+        .await;
+    let db = built.db().to_string();
+    let params = h_four_hours(end);
+    let tenant = no_tenant();
+    let query = "sum(rate(d[5m]) + irate(e[5m])) + count(last_over_time(c[1m]) unless vector(0))";
+    let expr = parse(query).expect("parse");
+    let off = built.engine(false, None).await;
+    let want_answer = ask(&off, &tenant, query, &params).await;
+    let mut failures = Vec::new();
+    for (case_index, (cap, budget, want)) in T8J.iter().enumerate() {
+        let comment = comment_for(&db, &format!("t8j{case_index}"));
+        let got = match t8j_engine(&built, *cap, *budget, None)
+            .await
+            .query_with_facts(&tenant, &expr, &params)
+            .await
+        {
+            Err(e) if format!("{e:?}").contains("MetricSamples") => T8jOutcome::Refused,
+            Err(e) => panic!("cap {cap}: {e:?}"),
+            Ok((result, _, facts)) => {
+                if vector_or_matrix(&Answer {
+                    result,
+                    explain: PlanExplain::new("metrics"),
+                    annotations: Default::default(),
+                }) != vector_or_matrix(&want_answer)
+                {
+                    failures.push(format!("cap {cap} {budget:?}: differs from routing off"));
+                }
+                let engine = t8j_engine(&built, *cap, *budget, Some(&comment)).await;
+                ask(&engine, &tenant, query, &params).await;
+                let sent = logged(&built.admin, &comment).await;
+                let sends = sent.len();
+                let again = sent.iter().filter(|r| is_raw_again(&r.query)).count();
+                T8jOutcome::Answered(sends, again, facts.charged_samples)
+            }
+        };
+        if got != *want {
+            failures.push(format!(
+                "cap {cap}, max_samples {budget:?}: {got:?}, want {want:?}"
+            ));
+        }
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T8-J:\n{}", failures.join("\n"));
+}
+
+/// T8-J's engine: the pushed engine at statement cap `cap`, with the sample
+/// budget `budget` when given, logging under `comment` when given.
+async fn t8j_engine(
+    built: &Built,
+    cap: u64,
+    budget: Option<u64>,
+    comment: Option<&str>,
+) -> MetricsEngine {
+    let mut cfg = engine_config(built.db());
+    if let Some(b) = budget {
+        cfg.max_samples = b;
+    }
+    let built_engine = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
+        .with_rollup_levels(Arc::clone(&built.slot))
+        .with_statement_cap(cap);
+    match comment {
+        Some(c) => built_engine.with_query_log_comment(c),
+        None => built_engine,
+    }
+}
+
+/// T8-J's outcome of one request.
+#[derive(Debug, PartialEq, Eq)]
+enum T8jOutcome {
+    /// `(statements, raw re-reads, charge)`.
+    Answered(usize, usize, u64),
+    /// Refused at its sample budget.
+    Refused,
 }
 
 /// **T27 (issue #810, D9): a raw-only node stays pushed in a raw query.**
 #[tokio::test(flavor = "multi_thread")]
 async fn a_raw_only_node_stays_pushed_in_a_raw_query() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_raw_only_node_stays_pushed_in_a_raw_query").await;
-    let p = h_four_hours(end);
-    let t = no_tenant();
-    let q = "last_over_time(c[5m]) or sum(irate(d[5m]) + irate(e[5m]))";
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_raw_only_node_stays_pushed_in_a_raw_query")
+        .await;
+    let params = h_four_hours(end);
+    let tenant = no_tenant();
+    let query = "last_over_time(c[5m]) or sum(irate(d[5m]) + irate(e[5m]))";
     let on = built.pushed_engine(None).await;
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     built.finish().await;
-    assert!(a.declines().is_empty(), "T27: declines {:?}", a.declines());
-    assert!(!a.pushed().is_empty(), "T27: the join is pushed");
-    assert!(!a.explain.rollup, "T27: read raw");
-    assert!(!vector_or_matrix(&b).is_empty(), "T27: an answer");
-    assert_eq!(vector_or_matrix(&a), vector_or_matrix(&b), "T27");
+    assert!(
+        on_answer.declines().is_empty(),
+        "T27: declines {:?}",
+        on_answer.declines()
+    );
+    assert!(!on_answer.pushed().is_empty(), "T27: the join is pushed");
+    assert!(!on_answer.explain.rollup, "T27: read raw");
+    assert!(!vector_or_matrix(&off_answer).is_empty(), "T27: an answer");
+    assert_eq!(
+        vector_or_matrix(&on_answer),
+        vector_or_matrix(&off_answer),
+        "T27"
+    );
 }
 
 /// **T14 (issue #810, D3): nothing after the last step is read.**
@@ -6781,12 +8590,12 @@ async fn nothing_after_the_last_step_is_read() {
     let built = one_counter(DB_T14.name(), end, end).await;
     let db = built.db().to_string();
     let e_last = end - 30 * MIN + SCRAPE;
-    let p = range(e_last - 3 * HOUR, e_last, SCRAPE);
-    let q = "rate(c[1m])";
+    let params = range(e_last - 3 * HOUR, e_last, SCRAPE);
+    let query = "rate(c[1m])";
     let comment = comment_for(&db, "t14");
     let on = built.engine(true, Some(&comment)).await;
-    let t = no_tenant();
-    let a = ask(&on, &t, q, &p).await;
+    let tenant = no_tenant();
+    let on_answer = ask(&on, &tenant, query, &params).await;
     let sent = logged(&built.admin, &comment).await;
     exec(
         &built.admin,
@@ -6797,7 +8606,7 @@ async fn nothing_after_the_last_step_is_read() {
         ),
     )
     .await;
-    let b = ask(&built.engine(true, None).await, &t, q, &p).await;
+    let plain_answer = ask(&built.engine(true, None).await, &tenant, query, &params).await;
     built.finish().await;
     let mut failures = Vec::new();
     if sent.len() != 1 {
@@ -6808,10 +8617,10 @@ async fn nothing_after_the_last_step_is_read() {
             sent[0].query
         ));
     }
-    if a.cells() != b.cells() {
+    if on_answer.cells() != plain_answer.cells() {
         failures.push("A and B differ".to_string());
     }
-    if !a.points().keys().any(|(_, at)| *at == e_last) {
+    if !on_answer.points().keys().any(|(_, at)| *at == e_last) {
         failures.push(format!("no point at {e_last}"));
     }
     assert!(failures.is_empty(), "T14:\n{}", failures.join("\n"));
@@ -6823,7 +8632,7 @@ async fn nothing_after_the_last_step_is_read() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listed_and_an_unlisted_side_are_one_statement() {
     skip_unless_live!();
-    let (built, end) = P
+    let (built, end) = PANEL_DATA
         .lease("a_listed_and_an_unlisted_side_are_one_statement")
         .await;
     let db = built.db().to_string();
@@ -6836,14 +8645,17 @@ async fn a_listed_and_an_unlisted_side_are_one_statement() {
     ));
     cache.refresh().await.expect("refresh");
     let comment = comment_for(&db, "t15");
-    let on = MetricsEngine::new(built.client().await, cache, engine_config(&db, true))
+    let on = MetricsEngine::new(built.client().await, cache, engine_config(&db))
         .with_rollup_levels(Arc::clone(&built.slot))
         .with_query_log_comment(&comment);
-    let q = "sum by (instance) (rate(p_rx_total[2m15s]) + rate(p_tx_total{instance=~\"i0|i1\"}[2m15s]))";
-    let p = range(end - 15 * HOUR, end, 2 * MIN);
-    let t = no_tenant();
+    let query = "sum by (instance) (rate(p_rx_total[2m15s]) + rate(p_tx_total{instance=~\"i0|i1\"}[2m15s]))";
+    let params = range(end - 15 * HOUR, end, 2 * MIN);
+    let tenant = no_tenant();
     let off = built.engine(true, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let sent = logged(&built.admin, &comment).await;
     let mut failures = Vec::new();
     if sent.len() != 2 || !is_lookup(&sent[0].query) || sent[1].query.contains("series_n") {
@@ -6853,7 +8665,9 @@ async fn a_listed_and_an_unlisted_side_are_one_statement() {
             brief(&sent)
         ));
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("differs from the in-process engine".to_string());
     }
     built.finish().await;
@@ -6884,14 +8698,22 @@ fn hist_n_clause(sql: &str) -> &str {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_count_past_the_text_cap_drops_other_lists() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_count_past_the_text_cap_drops_other_lists").await;
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_count_past_the_text_cap_drops_other_lists")
+        .await;
     let db = built.db().to_string();
-    let p = h_range(end);
-    let t = no_tenant();
-    let q = "last_over_time(d[1m]) or last_over_time(c[1m])";
+    let params = h_range(end);
+    let tenant = no_tenant();
+    let query = "last_over_time(d[1m]) or last_over_time(c[1m])";
     // `d`'s statement as an engine with the default cap renders it.
     let measure = comment_for(&db, "t31m");
-    ask(&built.engine(true, Some(&measure)).await, &t, q, &p).await;
+    ask(
+        &built.engine(true, Some(&measure)).await,
+        &tenant,
+        query,
+        &params,
+    )
+    .await;
     let first = logged(&built.admin, &measure).await;
     let d_len = first
         .iter()
@@ -6904,7 +8726,10 @@ async fn a_count_past_the_text_cap_drops_other_lists() {
         .await
         .with_statement_cap(d_len);
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, query, &params),
+        ask(&off, &tenant, query, &params)
+    );
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
@@ -6932,7 +8757,9 @@ async fn a_count_past_the_text_cap_drops_other_lists() {
     {
         failures.push(format!("no one raw re-read: {:#?}", brief(&sent)));
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("differs from routing off".to_string());
     }
     assert!(failures.is_empty(), "T31:\n{}", failures.join("\n"));
@@ -6969,9 +8796,9 @@ async fn one_resolution_serves_count_and_read() {
     let hook: pulsus_read::metrics::exec::AfterResolution = Arc::new(move || {
         let (cache, config, land) = (Arc::clone(&cache), config.clone(), land.clone());
         Box::pin(async move {
-            let c = ChClient::new(config).await.expect("connect");
+            let client = ChClient::new(config).await.expect("connect");
             for sql in &land {
-                exec(&c, sql).await;
+                exec(&client, sql).await;
             }
             cache.refresh().await.expect("refresh");
         })
@@ -6981,15 +8808,15 @@ async fn one_resolution_serves_count_and_read() {
         .engine(true, Some(&comment))
         .await
         .with_after_resolution(hook);
-    let p = h_range(end);
-    ask(&on, &no_tenant(), "last_over_time(c[1m])", &p).await;
+    let params = h_range(end);
+    ask(&on, &no_tenant(), "last_over_time(c[1m])", &params).await;
     let sent = logged(&built.admin, &comment).await;
     let later = comment_for(&db, "t32later");
     ask(
         &built.engine(true, Some(&later)).await,
         &no_tenant(),
         "last_over_time(c[1m])",
-        &p,
+        &params,
     )
     .await;
     let after = logged(&built.admin, &later).await;
@@ -7034,12 +8861,12 @@ async fn two_series_engine(built: &Built, comment: &str) -> MetricsEngine {
         cfg,
     ));
     cache.refresh().await.expect("refresh");
-    MetricsEngine::new(built.client().await, cache, engine_config(&db, true))
+    MetricsEngine::new(built.client().await, cache, engine_config(&db))
         .with_rollup_levels(Arc::clone(&built.slot))
         .with_query_log_comment(comment)
 }
 
-const T37_QUERY: &str = "sum(rate(d[1m])) + count(last_over_time(c[1m]))";
+const T37_QUERY: &str = "sum(rate(d[1m])) + count(last_over_time(c[1m]) unless vector(0))";
 
 /// **T37 (issue #810, addendum r6): a kept node is read again raw.** `d`'s
 /// node counts `d` alone and keeps its level answer; `c`'s statement counts
@@ -7047,14 +8874,17 @@ const T37_QUERY: &str = "sum(rate(d[1m])) + count(last_over_time(c[1m]))";
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_node_is_read_again_raw() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_kept_node_is_read_again_raw").await;
+    let (built, end) = HISTOGRAM_DATA.lease("a_kept_node_is_read_again_raw").await;
     let db = built.db().to_string();
-    let p = h_range(end);
-    let t = no_tenant();
+    let params = h_range(end);
+    let tenant = no_tenant();
     let comment = comment_for(&db, "t37");
     let on = two_series_engine(&built, &comment).await;
     let off = built.engine(false, None).await;
-    let (a, b) = futures::join!(ask(&on, &t, T37_QUERY, &p), ask(&off, &t, T37_QUERY, &p));
+    let (on_answer, off_answer) = futures::join!(
+        ask(&on, &tenant, T37_QUERY, &params),
+        ask(&off, &tenant, T37_QUERY, &params)
+    );
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
@@ -7062,10 +8892,12 @@ async fn a_kept_node_is_read_again_raw() {
     if sent.len() != 4 || !is_lookup(&sent[0].query) {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
-    if a.explain.rollup {
+    if on_answer.explain.rollup {
         failures.push("marked rollup".to_string());
     }
-    if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
+    if vector_or_matrix(&on_answer) != vector_or_matrix(&off_answer)
+        || vector_or_matrix(&off_answer).is_empty()
+    {
         failures.push("differs from routing off".to_string());
     }
     assert!(failures.is_empty(), "T37:\n{}", failures.join("\n"));
@@ -7076,21 +8908,21 @@ async fn a_kept_node_is_read_again_raw() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_node_is_read_again_over_its_tail() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_kept_node_is_read_again_over_its_tail").await;
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_kept_node_is_read_again_over_its_tail")
+        .await;
     let db = built.db().to_string();
     let whole = h_range(end);
     let tail = range(whole.end_ms - 10 * MIN, whole.end_ms, SCRAPE);
-    let t = no_tenant();
+    let tenant = no_tenant();
     let comment = comment_for(&db, "t38");
-    let on = two_series_engine(&built, &comment)
-        .await
-        .with_request(whole);
+    let on = two_series_engine(&built, &comment).await;
     let expr = parse(T37_QUERY).expect("parse");
     let (result, _, facts) = on
-        .query_with_facts(&t, &expr, &tail)
+        .query_whole(&tenant, &expr, &on.compile_whole(&expr, &whole), &tail)
         .await
         .expect("the tail");
-    let off = ask(&built.engine(false, None).await, &t, T37_QUERY, &tail).await;
+    let off = ask(&built.engine(false, None).await, &tenant, T37_QUERY, &tail).await;
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
@@ -7101,12 +8933,12 @@ async fn a_kept_node_is_read_again_over_its_tail() {
     if !facts.raw {
         failures.push("not read raw".to_string());
     }
-    let a = Answer {
+    let answer = Answer {
         result,
         explain: PlanExplain::new("metrics"),
         annotations: Default::default(),
     };
-    if vector_or_matrix(&a) != vector_or_matrix(&off) || vector_or_matrix(&off).is_empty() {
+    if vector_or_matrix(&answer) != vector_or_matrix(&off) || vector_or_matrix(&off).is_empty() {
         failures.push("differs from routing off over the tail".to_string());
     }
     assert!(failures.is_empty(), "T38:\n{}", failures.join("\n"));
@@ -7149,31 +8981,177 @@ fn w904_land(db: &str, end: i64) -> Vec<String> {
     ]
 }
 
+/// Issue #989 step 1, L1-d9: beside `w904_land`, one native-histogram
+/// series `c{s="h"}`, sampled every 15 s over `(end − 6 h, end]` and
+/// registered each hour, as issue #810's fixture lands it.
+fn d9_hist_land(db: &str, end: i64) -> Vec<String> {
+    let lo = end - 6 * HOUR;
+    let fp = "toUInt128('24000000000000000000000000000000989001')";
+    vec![
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'c', {fp}, \
+                    toInt64({lo}) + toInt64(number) * {HOUR} + 1000, '{{\"s\":\"h\"}}', 0 FROM numbers(7)"
+        ),
+        format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SELECT '', {fp}, toInt64({lo}) + toInt64(number) * {SCRAPE}, 0, 0., 0, 4 + number, \
+                    5. + toFloat64(number), [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM numbers(1, {})",
+            6 * HOUR / SCRAPE
+        ),
+    ]
+}
+
+/// The charges of L1's queries over `pl` on the pushed route: each group's
+/// runs of equal steps (issue #989 step P8a).
+const S1_SUM_CHARGE: u64 = 271;
+const S1_BY_K1_CHARGE: u64 = 874;
+const S1_WITHOUT_INSTANCE_CHARGE: u64 = 44_822;
+/// Issue #989 step P9: L1-d9's charge with the node pushed again raw: the
+/// level node's runs, `c`'s read and the raw push's runs.
+const D9_P9_TOTAL: u64 = 1_727;
+
+/// `query`'s charge on `engine` over `params`, or its error.
+async fn charged(
+    engine: &MetricsEngine,
+    query: &str,
+    params: &MetricQueryParams,
+) -> Result<u64, String> {
+    engine
+        .query_with_facts(&no_tenant(), &parse(query).expect("parse"), params)
+        .await
+        .map(|(_, _, f)| f.charged_samples)
+        .map_err(|err| format!("{err:?}"))
+}
+
+/// `built`'s engine with the levels and the pushed nodes at `cap` samples.
+async fn capped(built: &Built, db: &str, cap: u64, comment: Option<&str>) -> MetricsEngine {
+    let mut cfg = engine_config(db);
+    cfg.max_samples = cap;
+    let mut built_engine = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
+        .with_rollup_levels(Arc::clone(&built.slot));
+    if let Some(c) = comment {
+        built_engine = built_engine.with_query_log_comment(c);
+    }
+    built_engine
+}
+
+/// Issue #989 step 1: L1-by, L1-without, L1-or and L1-d9 over L1's
+/// fixture.
+async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64) -> Vec<String> {
+    let mut failures = Vec::new();
+    let tenant = no_tenant();
+    let off = built.engine(true, None).await;
+    // L1-by, L1-without: the in-process answer, the charge, and the cap
+    // boundary at it.
+    for (query, charge) in [
+        ("sum by (k1) (rate(w904_total[5m]))", S1_BY_K1_CHARGE),
+        (
+            "sum without (instance) (rate(w904_total[5m]))",
+            S1_WITHOUT_INSTANCE_CHARGE,
+        ),
+    ] {
+        let on = ask(&built.pushed_engine(None).await, &tenant, query, pl).await;
+        let inproc = ask(&off, &tenant, query, pl).await;
+        if as_returned(&on.result) != as_returned(&inproc.result)
+            || on.annotations.as_strings(query, 10, 10)
+                != inproc.annotations.as_strings(query, 10, 10)
+        {
+            failures.push(format!("{query}: not the in-process answer as returned"));
+        }
+        let got = charged(&built.pushed_engine(None).await, query, pl).await;
+        if got != Ok(charge) {
+            failures.push(format!("{query}: charged {got:?}, want {charge}"));
+        }
+        if let Err(e) = charged(&capped(built, db, charge, None).await, query, pl).await {
+            failures.push(format!("{query}: at {charge}: {e}"));
+        }
+        match charged(&capped(built, db, charge - 1, None).await, query, pl).await {
+            Err(e) if e.contains("MetricSamples") => {}
+            other => failures.push(format!(
+                "{query}: at {}: {other:?}, want MetricSamples",
+                charge - 1
+            )),
+        }
+    }
+    // L1-or: past the newest built bucket, the cold-cache engine's (main's
+    // pushed route) answer.
+    let por = range(end - 346 * MIN, end + 2 * MIN, MIN);
+    let q_or = "sum(rate(w904_total[5m])) or vector(0)";
+    let cold = Arc::new(LabelCache::new(
+        ChClient::new(test_config(db)).await.expect("connect"),
+        cache_config(db),
+    ));
+    let cold_engine = MetricsEngine::new(built.client().await, cold, engine_config(db))
+        .with_rollup_levels(Arc::clone(&built.slot));
+    let listed = ask(&built.pushed_engine(None).await, &tenant, q_or, &por).await;
+    let unlisted = ask(&cold_engine, &tenant, q_or, &por).await;
+    if listed.cells() != unlisted.cells()
+        || as_returned(&listed.result) != as_returned(&unlisted.result)
+    {
+        failures.push(format!("{q_or}: not the cold-cache engine's answer"));
+    }
+    // L1-d9: a histogram elsewhere in the query. Issue #989 step P9: the
+    // kept node is pushed again raw, and `w904_total` is never read in.
+    let q9 = "sum(rate(w904_total[5m])) + count(last_over_time(c{s=\"h\"}[1m]) unless vector(0))";
+    for cap in [D9_P9_TOTAL - 1] {
+        match charged(&capped(built, db, cap, None).await, q9, pl).await {
+            Err(e) if e.contains("MetricSamples") => {}
+            other => failures.push(format!("{q9}: at {cap}: {other:?}, want MetricSamples")),
+        }
+    }
+    let c9 = format!("{db}_d9_{}", now_ms());
+    let at = ask(
+        &capped(built, db, D9_P9_TOTAL, Some(&c9)).await,
+        &tenant,
+        q9,
+        pl,
+    )
+    .await;
+    let inproc = ask(&off, &tenant, q9, pl).await;
+    if at.cells() != inproc.cells() {
+        failures.push(format!("{q9}: at {D9_P9_TOTAL}: not the in-process answer"));
+    }
+    let sent = statements(&built.admin, &c9).await;
+    let pushes = sent.iter().filter(|(q, _)| is_raw_push(q)).count();
+    if sent.len() != 3 || pushes != 1 || sent.iter().any(|(q, _)| is_raw_again(q)) {
+        failures.push(format!(
+            "{q9}: {} statements, {pushes} raw pushes",
+            sent.len()
+        ));
+    }
+    failures
+}
+
 /// **L1 (issue #904, part 1): a known side past the syntax tree limit
 /// answers as in process.** 4,000 listed series of 10 labels over 4 h at
-/// 60 s, routed to the 60 s level, where a members list of tuples would
-/// pass the server's 50,000-node limit. (a) three aggregates answer
+/// 60 s, routed to the 60 s level, where a list in the text would pass the
+/// server's 50,000-node limit: the series are in the table beside it. (a) three aggregates answer
 /// bit-equal to the in-process route; (b) `count by (k3)` has its literal
-/// answer; (c) each is one statement and the two-aggregate query two, all
-/// naming their members by the JSON form; (d) over 1,048,576 series x
+/// answer; (c) each is one statement and the two-aggregate query two, none
+/// naming a series or a member; (d) over 1,048,576 series x
 /// steps a node this large takes today's route, one statement (part 1's
 /// rule, kept); (e) a node under the limit at that size is pushed in one
 /// statement, where two were sent before issue #904 part 3; (g) a node the
-/// label cache cannot list is one statement, uncounted; (f) at and just
-/// over the text cap, one statement each and no more rows read when
-/// pushed.
+/// label cache cannot list is its lookup and one statement; (f) at and just
+/// over the text's length as the cap, the same statement each.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     skip_unless_live!();
     let db = DB_W904.name();
     let end = p_end();
-    let built = build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await;
+    // Issue #989 step 1: with `c{s="h"}` beside it for L1-d9.
+    let mut land = w904_land(db, end);
+    land.extend(d9_hist_land(db, end));
+    let built = build(db, DEFAULTS, &land, end - 6 * HOUR, end, &[]).await;
     let comment = format!("{db}_w904_{}", now_ms());
     let on = built.pushed_engine(Some(&comment)).await;
     let off = built.engine(true, None).await;
-    let p = range(end - 4 * HOUR - MIN, end - MIN, MIN);
-    let t = no_tenant();
-    let json_members = "JSONExtractKeysAndValues(m.3, 'String')";
+    let params = range(end - 4 * HOUR - MIN, end - MIN, MIN);
+    let tenant = no_tenant();
     let mut failures = Vec::new();
 
     // (a) answers, (b) the literal count.
@@ -7181,26 +9159,25 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let count_q = "count by (k3) (increase(w904_total[5m]))";
     let mut sum_answers = None;
     let mut count_answer = None;
-    // The pushed statements' whole text: the query log keeps only the
-    // first 100,000 characters, before the members. Each with whether its
-    // node groups.
-    let mut full: Vec<(bool, String)> = Vec::new();
-    for q in [sum_q, "sum by (k1) (rate(w904_total[5m]))", count_q] {
-        let (a, b, f) = pushed_against_in_process(&on, &off, q, &p).await;
-        failures.extend(f);
-        full.extend(a.pushed().iter().map(|s| (q != sum_q, s.to_string())));
-        if q == sum_q {
-            sum_answers = Some((a, b));
-        } else if q == count_q {
-            count_answer = Some(a);
+    // Each pushed statement's text.
+    let mut full: Vec<String> = Vec::new();
+    for query in [sum_q, "sum by (k1) (rate(w904_total[5m]))", count_q] {
+        let (on_answer, off_answer, found) =
+            pushed_against_in_process(&on, &off, query, &params).await;
+        failures.extend(found);
+        full.extend(on_answer.pushed().into_iter().map(str::to_string));
+        if query == sum_q {
+            sum_answers = Some((on_answer, off_answer));
+        } else if query == count_q {
+            count_answer = Some(on_answer);
         }
     }
     let (sum_on, sum_off) = sum_answers.expect("the sum was asked");
     let mut want = BTreeMap::new();
-    for k in 0..7 {
-        let key = format!("{:?}", vec![("k3".to_string(), format!("c{k}"))]);
-        for at in times_of(&p) {
-            want.insert((key.clone(), at), if k < 3 { 572.0 } else { 571.0 });
+    for key_index in 0..7 {
+        let key = format!("{:?}", vec![("k3".to_string(), format!("c{key_index}"))]);
+        for at in times_of(&params) {
+            want.insert((key.clone(), at), if key_index < 3 { 572.0 } else { 571.0 });
         }
     }
     if count_answer.expect("the count was asked").points() != want {
@@ -7209,18 +9186,22 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         ));
     }
 
-    // (c) one statement per aggregate; the grouped ones with the JSON
-    // members, and (issue #983) the ungrouped ones with their IDs named
-    // once, as `level_ids`, and no members.
-    let (ratio, _, f) = pushed_against_in_process(
+    // (c) one statement per aggregate, its series and both its sets read from
+    // the table beside it, and neither they nor their members in the text.
+    let reads_its_table = |text: &str| {
+        text.matches("FROM ids_lhs").count() == 3
+            && text.matches("AS series_ids").count() == 1
+            && !text.contains("JSONExtract")
+    };
+    let (ratio, _, found) = pushed_against_in_process(
         &on,
         &off,
         "sum(rate(w904_total[5m])) / sum(rate(w904_total[5m]))",
-        &p,
+        &params,
     )
     .await;
-    failures.extend(f);
-    full.extend(ratio.pushed().iter().map(|s| (false, s.to_string())));
+    failures.extend(found);
+    full.extend(ratio.pushed().into_iter().map(str::to_string));
     let sent = statements(&built.admin, &comment).await;
     if sent.len() != 5 || full.len() != 5 {
         failures.push(format!(
@@ -7229,71 +9210,61 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
             full.len()
         ));
     }
-    if let Some((_, q)) = full.iter().find(|(g, q)| *g && !q.contains(json_members)) {
+    if let Some(query) = full.iter().find(|text| !reads_its_table(text)) {
         failures.push(format!(
-            "(c) a grouped statement without the JSON members: {}",
-            q.lines().next().unwrap_or("")
-        ));
-    }
-    if let Some((_, q)) = full
-        .iter()
-        .find(|(g, q)| !*g && (q.contains(json_members) || q.matches("AS level_ids").count() != 1))
-    {
-        failures.push(format!(
-            "(c) an ungrouped statement with members or without one `level_ids`: {}",
-            q.lines().next().unwrap_or("")
+            "(c) a statement does not read its series once from its table: {}",
+            query.lines().next().unwrap_or("")
         ));
     }
 
     // (d) to (g) over 346 steps: 4,000 series x 346 = 1,384,000 and
     // 3,200 x 346 = 1,107,200 series-steps, both over 1,048,576.
     let pl = range(end - 346 * MIN, end - MIN, MIN);
-    let off_pl = ask(&off, &t, sum_q, &pl).await;
+    let off_pl = ask(&off, &tenant, sum_q, &pl).await;
 
-    // (d) listed, large and past the series-steps limit: today's route,
-    // one statement.
+    // (d) listed, large and past the series-steps limit: (issue #989 step
+    // 1) pushed in one statement that reads its table once, as the same node
+    // unlisted is (g), charged its runs.
     let c_d = format!("{db}_w904d_{}", now_ms());
-    let d = ask(&built.pushed_engine(Some(&c_d)).await, &t, sum_q, &pl).await;
-    if !d.declines().contains(&"declined: SplitListedMembers") {
-        failures.push(format!("(d) declines {:?}", d.declines()));
+    let d_engine = built.pushed_engine(Some(&c_d)).await;
+    let d_answer = ask(&d_engine, &tenant, sum_q, &pl).await;
+    if !d_answer.declines().is_empty() {
+        failures.push(format!("(d) declines {:?}", d_answer.declines()));
     }
-    if vector_or_matrix(&d) != vector_or_matrix(&off_pl) || vector_or_matrix(&off_pl).is_empty() {
+    if vector_or_matrix(&d_answer) != vector_or_matrix(&off_pl)
+        || vector_or_matrix(&off_pl).is_empty()
+    {
         failures.push("(d) differs from the in-process answer".to_string());
     }
     let sent = statements(&built.admin, &c_d).await;
-    if sent.len() != 1
-        || !sent[0].0.starts_with("WITH ifNull(")
-        || sent[0].0.contains("JSONExtractKeysAndValues(m.3")
-        || !d.pushed().is_empty()
-    {
+    let d_pushed = d_answer.pushed();
+    if sent.len() != 1 || d_pushed.len() != 1 || !reads_its_table(d_pushed[0]) {
         let heads: Vec<&str> = sent
             .iter()
             .map(|(q, _)| q.lines().next().unwrap_or(""))
             .collect();
         failures.push(format!(
-            "(d) statements {heads:?}, want today's route's one"
+            "(d) statements {heads:?}, {} pushed, want one pushed over its table",
+            d_pushed.len()
         ));
+    }
+    let d_charge = charged(&built.pushed_engine(None).await, sum_q, &pl).await;
+    if d_charge != Ok(S1_SUM_CHARGE) {
+        failures.push(format!("(d) charged {d_charge:?}, want {S1_SUM_CHARGE}"));
     }
 
     // (e) listed, under the member limit, past the series-steps limit:
-    // pushed in one statement, ungrouped, so (issue #983) with its IDs
-    // named once and no members.
+    // pushed in one statement over its table, which the explain notes.
     let c_e = format!("{db}_w904e_{}", now_ms());
     let e_engine = built.pushed_engine(Some(&c_e)).await;
     let e_q = "sum(rate(w904_total{k2!=\"b0\"}[5m]))";
-    let (e_on, _, f) = pushed_against_in_process(&e_engine, &off, e_q, &pl).await;
-    failures.extend(f.into_iter().map(|f| format!("(e) {f}")));
-    // The members from the explain's whole text: the query log keeps only
-    // the first 100,000 characters, before them.
+    let (e_on, _, found) = pushed_against_in_process(&e_engine, &off, e_q, &pl).await;
+    failures.extend(found.into_iter().map(|f| format!("(e) {f}")));
     let sent = statements(&built.admin, &c_e).await;
     let e_pushed = e_on.pushed();
-    if sent.len() != 1
-        || e_pushed.len() != 1
-        || e_pushed[0].contains(json_members)
-        || e_pushed[0].matches("AS level_ids").count() != 1
-    {
+    if sent.len() != 1 || e_pushed.len() != 1 || !reads_its_table(e_pushed[0]) {
         failures.push(format!(
-            "(e) {} statements, {} pushed, want 1 with one `level_ids` and no members",
+            "(e) {} statements, {} pushed, want 1 over its table",
             sent.len(),
             e_pushed.len()
         ));
@@ -7305,37 +9276,39 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         .filter(|s| s.name == "pushed_aggregate")
         .filter_map(|s| s.note.as_ref())
         .collect();
-    if !notes.is_empty() {
+    let beside =
+        "the series are sent beside the statement as an external table: ids_lhs (3200 rows)";
+    if !matches!(&notes[..], [note] if note.contains(beside)) {
         failures.push(format!("(e) pushed_aggregate notes {notes:?}"));
     }
 
     // (g) the label cache never refreshed: the lookup (issue #980 part 2),
-    // then one statement, no series count.
+    // then one statement over what it listed.
     let c_g = format!("{db}_w904g_{}", now_ms());
     let cold = Arc::new(LabelCache::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         cache_config(db),
     ));
-    let g_engine = MetricsEngine::new(built.client().await, cold, engine_config(db, true))
+    let g_engine = MetricsEngine::new(built.client().await, cold, engine_config(db))
         .with_rollup_levels(Arc::clone(&built.slot))
         .with_query_log_comment(&c_g);
-    let g = ask(&g_engine, &t, sum_q, &pl).await;
-    if vector_or_matrix(&g) != vector_or_matrix(&off_pl) {
+    let g_answer = ask(&g_engine, &tenant, sum_q, &pl).await;
+    if vector_or_matrix(&g_answer) != vector_or_matrix(&off_pl) {
         failures.push("(g) differs from the in-process answer".to_string());
     }
     let sent = statements(&built.admin, &c_g).await;
-    if sent.len() != 2 || !is_lookup(&sent[0].0) || sent[1].0.contains("series_n") {
+    if sent.len() != 2 || !is_lookup(&sent[0].0) || !reads_its_table(&sent[1].0) {
         let heads: Vec<&str> = sent
             .iter()
             .map(|(q, _)| q.lines().next().unwrap_or(""))
             .collect();
         failures.push(format!(
-            "(g) {} statements, want the lookup and one without series_n: {heads:?}",
+            "(g) {} statements, want the lookup and one over its table: {heads:?}",
             sent.len()
         ));
     }
 
-    // (f) the text cap: declined at it, pushed just over it, no more rows.
+    // (f) the text cap at the text's length and just over it: both pushed.
     let len = sum_on.pushed().first().map_or(0, |s| s.len()) as u64;
     let c_at = format!("{db}_w904at_{}", now_ms());
     let c_over = format!("{db}_w904over_{}", now_ms());
@@ -7347,48 +9320,33 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         .pushed_engine(Some(&c_over))
         .await
         .with_statement_cap(len + 1);
-    let a_at = ask(&at, &t, sum_q, &p).await;
-    let a_over = ask(&over, &t, sum_q, &p).await;
-    if !a_at.pushed().is_empty() || a_at.declines().is_empty() {
-        failures.push(format!(
-            "(f) at the cap, not declined: {:?}",
-            a_at.declines()
-        ));
-    }
-    if a_over.pushed().is_empty() {
-        failures.push(format!(
-            "(f) over the cap, not pushed: {:?}",
-            a_over.declines()
-        ));
-    }
-    for (name, x) in [("at", &a_at), ("over", &a_over)] {
-        if vector_or_matrix(x) != vector_or_matrix(&sum_off) {
+    let a_at = ask(&at, &tenant, sum_q, &params).await;
+    let a_over = ask(&over, &tenant, sum_q, &params).await;
+    for (name, answered) in [("at", &a_at), ("over", &a_over)] {
+        if answered.pushed() != sum_on.pushed() || !answered.declines().is_empty() {
+            failures.push(format!(
+                "(f) {name} the cap: {} pushed, declines {:?}",
+                answered.pushed().len(),
+                answered.declines()
+            ));
+        }
+        if vector_or_matrix(answered) != vector_or_matrix(&sum_off) {
             failures.push(format!(
                 "(f) {name} the cap: differs from the in-process answer"
             ));
         }
     }
-    let mut rows = BTreeMap::new();
-    for c in [&c_at, &c_over] {
-        let sent = statements(&built.admin, c).await;
+    for case_comment in [&c_at, &c_over] {
+        let sent = statements(&built.admin, case_comment).await;
         if sent.len() != 1 {
-            failures.push(format!("(f) {c}: {} statements, want 1", sent.len()));
+            failures.push(format!(
+                "(f) {case_comment}: {} statements, want 1",
+                sent.len()
+            ));
         }
-        let read = ints(
-            &built.admin,
-            &format!(
-                "SELECT toInt64(sum(read_rows)) AS v FROM system.query_log \
-                 WHERE type = 'QueryFinish' AND log_comment = '{c}'"
-            ),
-        )
-        .await[0];
-        rows.insert(c.clone(), read);
-    }
-    let (r_at, r_over) = (rows[&c_at], rows[&c_over]);
-    if r_over > r_at + r_at / 1000 {
-        failures.push(format!("(f) pushed read {r_over} rows, declined {r_at}"));
     }
 
+    failures.extend(step1_checks(&built, db, &pl, end).await);
     built.finish().await;
     assert!(failures.is_empty(), "L1 (#904):\n{}", failures.join("\n"));
 }
@@ -7472,20 +9430,21 @@ fn o904_land(db: &str, end: i64) -> Vec<String> {
 }
 
 /// A vector answer's samples by their labels less `__name__`, sorted.
-fn by_labels(x: &Answer) -> BTreeMap<String, f64> {
-    let QueryResult::Vector(v) = &x.result else {
-        panic!("not a vector: {:?}", x.result);
+fn by_labels(answer: &Answer) -> BTreeMap<String, f64> {
+    let QueryResult::Vector(samples) = &answer.result else {
+        panic!("not a vector: {:?}", answer.result);
     };
-    v.iter()
-        .map(|s| {
-            let mut l: Vec<(String, String)> = s
+    samples
+        .iter()
+        .map(|sample| {
+            let mut labels: Vec<(String, String)> = sample
                 .labels
                 .iter()
                 .filter(|(k, _)| k != "__name__")
                 .cloned()
                 .collect();
-            l.sort();
-            (format!("{l:?}"), s.value)
+            labels.sort();
+            (format!("{labels:?}"), sample.value)
         })
         .collect()
 }
@@ -7508,30 +9467,33 @@ fn series_of(key: &str) -> f64 {
 fn wire_bytes(result: &QueryResult) -> Vec<u8> {
     let mut out = Vec::new();
     let mut series = |labels: &[(String, String)], points: &mut dyn Iterator<Item = (i64, u64)>| {
-        for (k, v) in labels {
-            out.extend_from_slice(k.as_bytes());
+        for (name, value) in labels {
+            out.extend_from_slice(name.as_bytes());
             out.push(0);
-            out.extend_from_slice(v.as_bytes());
+            out.extend_from_slice(value.as_bytes());
             out.push(0);
         }
         out.push(1);
-        for (t, v) in points {
-            out.extend_from_slice(&t.to_le_bytes());
-            out.extend_from_slice(&v.to_le_bytes());
+        for (time, value) in points {
+            out.extend_from_slice(&time.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
         }
         out.push(2);
     };
     match result {
-        QueryResult::Vector(v) => {
-            for s in v {
-                series(&s.labels, &mut std::iter::once((0, s.value.to_bits())));
+        QueryResult::Vector(samples) => {
+            for one_series in samples {
+                series(
+                    &one_series.labels,
+                    &mut std::iter::once((0, one_series.value.to_bits())),
+                );
             }
         }
-        QueryResult::Matrix(m) => {
-            for s in m {
+        QueryResult::Matrix(series_list) => {
+            for one_series in series_list {
                 series(
-                    &s.labels,
-                    &mut s.points.iter().map(|(t, v)| (*t, v.to_bits())),
+                    &one_series.labels,
+                    &mut one_series.points.iter().map(|(t, v)| (*t, v.to_bits())),
                 );
             }
         }
@@ -7583,43 +9545,43 @@ async fn listed_reads_of_one_request_are_one_statement() {
     let db = DB_O904.name();
     let end = p_end();
     let built = build(db, DEFAULTS, &o904_land(db, end), end - 6 * HOUR, end, &[]).await;
-    let t = no_tenant();
+    let tenant = no_tenant();
     let at = end - MIN;
     let instant = range(at, at, 0);
     let mut failures = Vec::new();
-    let mut n = 0;
+    let mut comment_count = 0;
     let mut comment = |what: &str| {
-        n += 1;
-        format!("{db}_o904{what}{n}_{}", now_ms())
+        comment_count += 1;
+        format!("{db}_o904{what}{comment_count}_{}", now_ms())
     };
 
     // The merged cases' one statement each, checked after the answers.
     let mut one: Vec<(&str, String)> = Vec::new();
 
-    // (a) no series shared.
+    // (a) no series shared. `abs`: a plain selector's sum is a pushed node.
     let c_a = comment("a");
-    let a = ask(
+    let a_answer = ask(
         &built.pushed_engine(Some(&c_a)).await,
-        &t,
-        "sum(o904_a) / sum(o904_b)",
+        &tenant,
+        "sum(abs(o904_a)) / sum(abs(o904_b))",
         &instant,
     )
     .await;
-    if by_labels(&a).values().copied().collect::<Vec<_>>() != vec![1.875] {
-        failures.push(format!("(a) {:?}", by_labels(&a)));
+    if by_labels(&a_answer).values().copied().collect::<Vec<_>>() != vec![1.875] {
+        failures.push(format!("(a) {:?}", by_labels(&a_answer)));
     }
     one.push(("a", c_a));
 
     // (b) every series of the left read is read by the right too.
     let c_b = comment("b");
-    let b = ask(
+    let b_answer = ask(
         &built.pushed_engine(Some(&c_b)).await,
-        &t,
+        &tenant,
         "o904_a{k1=\"a0\"} / o904_a",
         &instant,
     )
     .await;
-    let b_values = by_labels(&b);
+    let b_values = by_labels(&b_answer);
     if b_values.len() != 20 || b_values.values().any(|v| *v != 1.0) {
         failures.push(format!("(b) {} series: {b_values:?}", b_values.len()));
     }
@@ -7636,17 +9598,19 @@ async fn listed_reads_of_one_request_are_one_statement() {
         .pushed_engine(Some(&c_c))
         .await
         .with_split_probe(probe);
-    let c = by_labels(&ask(&c_engine, &t, &format!("{q5} / {q10}"), &instant).await);
+    let c_values = by_labels(&ask(&c_engine, &tenant, &format!("{q5} / {q10}"), &instant).await);
     let c_alone = comment("calone");
     let mut alone_rows = Vec::new();
     let mut alone = Vec::new();
-    for q in [q5, q10] {
+    for query in [q5, q10] {
         let (probe, rows) = split_probe();
-        let e = built
+        let case_engine = built
             .pushed_engine(Some(&c_alone))
             .await
             .with_split_probe(probe);
-        alone.push(by_labels(&ask(&e, &t, q, &instant).await));
+        alone.push(by_labels(
+            &ask(&case_engine, &tenant, query, &instant).await,
+        ));
         let rows = rows
             .lock()
             .expect("the probe's rows")
@@ -7658,13 +9622,14 @@ async fn listed_reads_of_one_request_are_one_statement() {
         .iter()
         .filter_map(|(k, x)| alone[1].get(k).map(|y| (k.clone(), x / y)))
         .collect();
-    if c.len() != 20
+    if c_values.len() != 20
         || want.len() != 20
-        || c.iter()
+        || c_values
+            .iter()
             .any(|(k, v)| want.get(k).map(|w| w.to_bits()) != Some(v.to_bits()))
-        || c.values().any(|v| *v <= 1.005)
+        || c_values.values().any(|v| *v <= 1.005)
     {
-        failures.push(format!("(c) {c:?}\nwant {want:?}"));
+        failures.push(format!("(c) {c_values:?}\nwant {want:?}"));
     }
     {
         let merged = merged_rows.lock().expect("the probe's rows");
@@ -7699,12 +9664,12 @@ async fn listed_reads_of_one_request_are_one_statement() {
             alone_sent.len(),
             c_sent
                 .iter()
-                .map(|(q, r)| (
-                    r,
-                    q.contains("ARRAY JOIN"),
+                .map(|(query, rows)| (
+                    rows,
+                    query.contains("ARRAY JOIN"),
                     bounds
                         .iter()
-                        .map(|b| q.contains(b.as_str()))
+                        .map(|b| query.contains(b.as_str()))
                         .collect::<Vec<_>>()
                 ))
                 .collect::<Vec<_>>()
@@ -7714,15 +9679,15 @@ async fn listed_reads_of_one_request_are_one_statement() {
 
     // (d) a histogram read beside a float read.
     let c_d = comment("d");
-    let d = ask(
+    let d_answer = ask(
         &built.pushed_engine(Some(&c_d)).await,
-        &t,
-        "sum(histogram_count(o904_h)) + sum(o904_a)",
+        &tenant,
+        "sum(histogram_count(o904_h)) + sum(abs(o904_a))",
         &instant,
     )
     .await;
-    if by_labels(&d).values().copied().collect::<Vec<_>>() != vec![183.0] {
-        failures.push(format!("(d) {:?}", by_labels(&d)));
+    if by_labels(&d_answer).values().copied().collect::<Vec<_>>() != vec![183.0] {
+        failures.push(format!("(d) {:?}", by_labels(&d_answer)));
     }
     one.push(("d", c_d));
 
@@ -7731,19 +9696,19 @@ async fn listed_reads_of_one_request_are_one_statement() {
     // with `i = (t − (end − 6 h)) / 15 s`; a sample out of order changes it.
     let c_e = comment("e");
     let hour = range(at - HOUR, at, MIN);
-    let e = ask(
+    let e_answer = ask(
         &built.pushed_engine(Some(&c_e)).await,
-        &t,
-        "sum(o904_c) / sum(o904_b)",
+        &tenant,
+        "sum(abs(o904_c)) / sum(abs(o904_b))",
         &hour,
     )
     .await;
-    let e_points = e.points();
+    let e_points = e_answer.points();
     let e_wrong: Vec<_> = e_points
         .iter()
         .filter(|((_, at), v)| {
-            let i = ((at - (end - 6 * HOUR)) / 15_000) as f64;
-            v.to_bits() != (150.0 * i / 80.0).to_bits()
+            let reading = ((at - (end - 6 * HOUR)) / 15_000) as f64;
+            v.to_bits() != (150.0 * reading / 80.0).to_bits()
         })
         .collect();
     if e_points.len() != 61 || !e_wrong.is_empty() {
@@ -7757,64 +9722,72 @@ async fn listed_reads_of_one_request_are_one_statement() {
 
     // (h) duplicate and stale rows, `offset` and `@`.
     let pinned = (at - 30 * MIN) / 1000;
-    for (right, i) in [
+    for (right, sample_number) in [
         ("o904_d".to_string(), 1436.0),
         ("o904_d offset 5m".to_string(), 1416.0),
         (format!("o904_d @ {pinned}"), 1316.0),
     ] {
-        let q = format!("1000 * o904_d{{k1=\"a0\"}} + {right}");
+        let query = format!("1000 * o904_d{{k1=\"a0\"}} + {right}");
         let c_h = comment("h");
-        let got = by_labels(&ask(&built.pushed_engine(Some(&c_h)).await, &t, &q, &instant).await);
+        let got = by_labels(
+            &ask(
+                &built.pushed_engine(Some(&c_h)).await,
+                &tenant,
+                &query,
+                &instant,
+            )
+            .await,
+        );
         let c_h_alone = comment("halone");
-        let e = built.pushed_engine(Some(&c_h_alone)).await;
-        let left = by_labels(&ask(&e, &t, "o904_d{k1=\"a0\"}", &instant).await);
-        let right_v = by_labels(&ask(&e, &t, &right, &instant).await);
-        let fixture = |key: &str, v: f64, i: f64| {
-            let s = series_of(key);
-            v == 1.0 + s + i || v == 1.5 + s + i
+        let case_engine = built.pushed_engine(Some(&c_h_alone)).await;
+        let left = by_labels(&ask(&case_engine, &tenant, "o904_d{k1=\"a0\"}", &instant).await);
+        let right_v = by_labels(&ask(&case_engine, &tenant, &right, &instant).await);
+        let fixture = |key: &str, value: f64, step: f64| {
+            let series_number = series_of(key);
+            value == 1.0 + series_number + step || value == 1.5 + series_number + step
         };
-        for (k, v) in &left {
-            if !fixture(k, *v, 1436.0) {
-                failures.push(format!("(h) {q}: the left read's {k} is {v}"));
+        for (key, value) in &left {
+            if !fixture(key, *value, 1436.0) {
+                failures.push(format!("(h) {query}: the left read's {key} is {value}"));
             }
         }
-        for (k, v) in &right_v {
-            if !fixture(k, *v, i) {
-                failures.push(format!("(h) {q}: the right read's {k} is {v}"));
+        for (key, value) in &right_v {
+            if !fixture(key, *value, sample_number) {
+                failures.push(format!("(h) {query}: the right read's {key} is {value}"));
             }
         }
         let want: BTreeMap<String, u64> = left
             .iter()
-            .filter_map(|(k, l)| {
+            .filter_map(|(key, left)| {
                 right_v
-                    .get(k)
-                    .map(|r| (k.clone(), (1000.0 * l + r).to_bits()))
+                    .get(key)
+                    .map(|right| (key.clone(), (1000.0 * left + right).to_bits()))
             })
             .collect();
         let got_bits: BTreeMap<String, u64> =
             got.iter().map(|(k, v)| (k.clone(), v.to_bits())).collect();
         if want.is_empty() || got_bits != want {
-            failures.push(format!("(h) {q}: {got:?}, want the bits of {want:?}"));
+            failures.push(format!("(h) {query}: {got:?}, want the bits of {want:?}"));
         }
         one.push(("h", c_h));
     }
 
     // (j) a read with listed series and no sample, beside one with rows.
     let c_j = comment("j");
-    let j = ask(
+    let j_answer = ask(
         &built.pushed_engine(Some(&c_j)).await,
-        &t,
-        "sum(o904_a) + sum(o904_e)",
+        &tenant,
+        "sum(abs(o904_a)) + sum(abs(o904_e))",
         &instant,
     )
     .await;
-    if !by_labels(&j).is_empty() {
-        failures.push(format!("(j) {:?}", by_labels(&j)));
+    if !by_labels(&j_answer).is_empty() {
+        failures.push(format!("(j) {:?}", by_labels(&j_answer)));
     }
     one.push(("j", c_j));
 
-    for (case, c) in &one {
-        let sent = statements(&built.admin, c).await;
+    for (case, log_comment) in &one {
+        let sent = statements(&built.admin, log_comment).await;
         if sent.len() != 1 || !merged(&sent[0].0) {
             let heads: Vec<&str> = sent
                 .iter()
@@ -7835,7 +9808,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     let c_f = comment("f");
     ask(
         &built.pushed_engine(Some(&c_f)).await,
-        &t,
+        &tenant,
         "sum(rate(o904_c[5m])) / count(o904_a)",
         &hour,
     )
@@ -7851,14 +9824,14 @@ async fn listed_reads_of_one_request_are_one_statement() {
     // (i) four reads, a large request: one statement.
     let c_i = comment("i");
     let long = range(at - 2 * HOUR - 55 * MIN, at, MIN);
-    let i = ask(
+    let i_answer = ask(
         &built.pushed_engine(Some(&c_i)).await,
-        &t,
-        "sum(o904_a) / sum(o904_b) + 0 * sum(o904_c) + 0 * sum(o904_q)",
+        &tenant,
+        "sum(abs(o904_a)) / sum(abs(o904_b)) + 0 * sum(abs(o904_c)) + 0 * sum(abs(o904_q))",
         &long,
     )
     .await;
-    let i_points = i.points();
+    let i_points = i_answer.points();
     if i_points.len() != 176 || i_points.values().any(|v| *v != 1.875) {
         failures.push(format!("(i) {} points", i_points.len()));
     }
@@ -7877,28 +9850,31 @@ async fn listed_reads_of_one_request_are_one_statement() {
             Arc::clone(&built.cache),
             pulsus_read::MetricsConfig {
                 max_samples: cap,
-                ..engine_config(db, true)
+                ..engine_config(db)
             },
         )
         .with_rollup_levels(Arc::clone(&built.slot));
         let expr = parse("o904_a{k1=\"a0\"} / o904_a").expect("parse");
-        match (engine.query_explained(&t, &expr, &instant).await, refused) {
+        match (
+            engine.query_explained(&tenant, &expr, &instant).await,
+            refused,
+        ) {
             (Ok((result, _, explain)), false) => {
-                let g = by_labels(&Answer {
+                let g_values = by_labels(&Answer {
                     result,
                     explain,
                     annotations: Default::default(),
                 });
-                if g != b_values {
-                    failures.push(format!("(g) at {cap}: {g:?}"));
+                if g_values != b_values {
+                    failures.push(format!("(g) at {cap}: {g_values:?}"));
                 }
             }
             (
                 Err(pulsus_read::ReadError::QueryTooBroad(
-                    pulsus_read::logql::TooBroadReason::MetricSamples { cap: c },
+                    pulsus_read::logql::TooBroadReason::MetricSamples { cap: refused_cap },
                 )),
                 true,
-            ) if c == cap => {}
+            ) if refused_cap == cap => {}
             (Ok(_), _) => failures.push(format!("(g) at {cap}: answered")),
             (Err(e), _) => failures.push(format!("(g) at {cap}: {e:?}")),
         }
@@ -7911,13 +9887,15 @@ async fn listed_reads_of_one_request_are_one_statement() {
     let mut k_alone_rows = Vec::new();
     let mut k_alone = Vec::new();
     let c_k_alone = comment("kalone");
-    for q in k_reads {
+    for query in k_reads {
         let (probe, rows) = split_probe();
-        let e = built
+        let case_engine = built
             .pushed_engine(Some(&c_k_alone))
             .await
             .with_split_probe(probe);
-        k_alone.push(by_labels(&ask(&e, &t, q, &instant).await));
+        k_alone.push(by_labels(
+            &ask(&case_engine, &tenant, query, &instant).await,
+        ));
         k_alone_rows.push(
             rows.lock()
                 .expect("the probe's rows")
@@ -7927,10 +9905,10 @@ async fn listed_reads_of_one_request_are_one_statement() {
     }
     let k_want: BTreeMap<String, u64> = k_alone[0]
         .iter()
-        .filter_map(|(key, x)| {
-            let y = k_alone[1].get(key)?;
-            let z = k_alone[2].get(key)?;
-            Some((key.clone(), (x + y + z).to_bits()))
+        .filter_map(|(key, first)| {
+            let second_value = k_alone[1].get(key)?;
+            let third_value = k_alone[2].get(key)?;
+            Some((key.clone(), (first + second_value + third_value).to_bits()))
         })
         .collect();
     let mut k_results: Vec<Vec<u8>> = Vec::new();
@@ -7938,39 +9916,12 @@ async fn listed_reads_of_one_request_are_one_statement() {
         let gate = Arc::new(pulsus_read::EvalGate::new(permits));
         let c_k = comment(&format!("k{permits}g"));
         let (probe, rows) = split_probe();
-        let e = built
+        let case_engine = built
             .pushed_engine(Some(&c_k))
             .await
             .with_eval_gate(Arc::clone(&gate))
             .with_split_probe(probe);
-        // With one permit, the test holds it until all three reads' groupings
-        // wait for it at once; grouped one after another on the request's
-        // task, no more than one ever would. Left to run, the first could
-        // give the permit back before the second asked.
-        let held = if permits == 1 {
-            Some(gate.acquire().await)
-        } else {
-            None
-        };
-        let release = async {
-            let mut most = 0;
-            if let Some(permit) = held {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while most < k_reads.len() as u64 && std::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    most = most.max(gate.snapshot().waiting);
-                }
-                drop(permit);
-            }
-            most
-        };
-        let (answer, waited) = tokio::join!(ask(&e, &t, &k_q, &instant), release);
-        if permits == 1 && waited != k_reads.len() as u64 {
-            failures.push(format!(
-                "(k) gate 1: {waited} groupings waited for the permit at once, want {}",
-                k_reads.len()
-            ));
-        }
+        let answer = ask(&case_engine, &tenant, &k_q, &instant).await;
         let got: BTreeMap<String, u64> = by_labels(&answer)
             .into_iter()
             .map(|(key, v)| (key, v.to_bits()))
@@ -7999,6 +9950,13 @@ async fn listed_reads_of_one_request_are_one_statement() {
                 sent.len()
             ));
         }
+        // With one permit, the three reads' groupings ask for it at once,
+        // so at least one waits; grouped one after another on the request's
+        // task, none would.
+        let contended = gate.snapshot().contended_total;
+        if permits == 1 && contended == 0 {
+            failures.push("(k) gate 1: no grouping waited for the permit".to_string());
+        }
         k_results.push(wire_bytes(&answer.result));
     }
     if k_results[0] != k_results[1] {
@@ -8008,9 +9966,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
     // (l) explain-only lists the merged pair as its one statement, with
     // the lag guard's settings, and sends nothing.
     let only = built.pushed_engine(None).await.explain_only();
-    let l = only
+    let listed = only
         .query_explain_only(
-            &t,
+            &tenant,
             &parse("o904_a{k1=\"a0\"} / o904_a").expect("parse"),
             &instant,
             None,
@@ -8018,21 +9976,21 @@ async fn listed_reads_of_one_request_are_one_statement() {
         )
         .await
         .expect("explain-only");
-    let combined: Vec<&str> = l
+    let combined: Vec<&str> = listed
         .explain
         .stages
         .iter()
         .filter(|s| s.name == "combined_read")
         .map(|s| s.sql.as_str())
         .collect();
-    let params: Vec<&str> = l
+    let params: Vec<&str> = listed
         .statements
         .iter()
         .flat_map(|st| st.params.iter().map(|(k, _)| k.as_str()))
         .collect();
-    if l.statements.len() != 1
-        || !merged(&l.statements[0].sql)
-        || combined != vec![l.statements[0].sql.as_str()]
+    if listed.statements.len() != 1
+        || !merged(&listed.statements[0].sql)
+        || combined != vec![listed.statements[0].sql.as_str()]
         || [
             "max_replica_delay_for_distributed_queries",
             "fallback_to_stale_replicas_for_distributed_queries",
@@ -8043,7 +10001,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     {
         failures.push(format!(
             "(l) {} statements, {} combined_read stages, params {params:?}",
-            l.statements.len(),
+            listed.statements.len(),
             combined.len()
         ));
     }
@@ -8067,53 +10025,67 @@ async fn explain_only_lists_the_level_read_and_its_routing() {
         .await;
     let end = day0 + 8 * DAY;
     let only = built.engine(true, None).await.explain_only();
-    let explained = |query: &'static str, p: MetricQueryParams| {
+    let explained = |query: &'static str, params: MetricQueryParams| {
         let only = &only;
         async move {
-            only.query_explain_only(&no_tenant(), &parse(query).expect("parse"), &p, None, false)
-                .await
-                .unwrap_or_else(|e| panic!("{query}: {e:?}"))
+            only.query_explain_only(
+                &no_tenant(),
+                &parse(query).expect("parse"),
+                &params,
+                None,
+                false,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"))
         }
     };
     let routing = |e: &PlanExplain| {
-        let r = e.routing.as_ref().expect("a routing decision");
-        (r.chosen, r.reason.clone())
+        let decision = e.routing.as_ref().expect("a routing decision");
+        (decision.chosen, decision.reason.clone())
     };
 
-    let a = explained("rate(c_normal[1h])", range(end - 2 * DAY, end, HOUR)).await;
+    let level_answer = explained("rate(c_normal[1h])", range(end - 2 * DAY, end, HOUR)).await;
     assert_eq!(
-        routing(&a.explain),
+        routing(&level_answer.explain),
         (
             pulsus_read::RouteChoice::Rollup,
             "level 720000 ms for every selector, read at its bucket ends".to_string()
         )
     );
-    assert_eq!(a.statements.len(), 1, "{:?}", a.statements);
-    let piece = a
+    assert_eq!(
+        level_answer.statements.len(),
+        1,
+        "{:?}",
+        level_answer.statements
+    );
+    let piece = level_answer
         .explain
         .stages
         .iter()
         .find(|s| s.name == "rollup_piece")
-        .unwrap_or_else(|| panic!("a rollup_piece stage: {:?}", a.explain.stages));
-    assert_eq!(piece.sql, a.statements[0].sql, "the stage is the statement");
+        .unwrap_or_else(|| panic!("a rollup_piece stage: {:?}", level_answer.explain.stages));
+    assert_eq!(
+        piece.sql, level_answer.statements[0].sql,
+        "the stage is the statement"
+    );
     assert_eq!(piece.note, None, "no rows were read");
 
-    let b = explained(r#"rate({s="1"}[1h])"#, range(end - 2 * DAY, end, HOUR)).await;
+    let nameless_answer = explained(r#"rate({s="1"}[1h])"#, range(end - 2 * DAY, end, HOUR)).await;
     assert_eq!(
-        routing(&b.explain),
+        routing(&nameless_answer.explain),
         (
             pulsus_read::RouteChoice::Raw,
             "no selector reads a level".to_string()
         )
     );
 
-    let c = explained(
+    let mixed_answer = explained(
         "rate(c_normal[2m15s]) / irate(c_normal[2m15s])",
         range(end - 2 * DAY, end, 2 * MIN),
     )
     .await;
     assert_eq!(
-        routing(&c.explain),
+        routing(&mixed_answer.explain),
         (
             pulsus_read::RouteChoice::Rollup,
             "level 60000 ms for 1 of 2 selectors; the rest raw".to_string()
@@ -8124,55 +10096,66 @@ async fn explain_only_lists_the_level_read_and_its_routing() {
 
 // ------------------------------------------------------- issue #980, part 2
 
-/// Whether `e` refuses `q` on `p` by the sample cap; any other error panics.
-async fn refused_by_the_cap(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> bool {
-    match e.query(&no_tenant(), &parse(q).expect("parse"), p).await {
+/// Whether `engine` refuses `query` on `params` by the sample cap; any other
+/// error panics.
+async fn refused_by_the_cap(
+    engine: &MetricsEngine,
+    query: &str,
+    params: &MetricQueryParams,
+) -> bool {
+    match engine
+        .query(&no_tenant(), &parse(query).expect("parse"), params)
+        .await
+    {
         Ok(_) => false,
         Err(pulsus_read::ReadError::QueryTooBroad(
             pulsus_read::logql::TooBroadReason::MetricSamples { .. },
         )) => true,
-        Err(other) => panic!("{q}: {other:?}"),
+        Err(other) => panic!("{query}: {other:?}"),
     }
 }
 
-/// **T80 (issue #980 part 2): an empty side the cache cannot list is
-/// refused as before.** A pushed level aggregate over a selector that
-/// matches nothing charges its statement's two histogram-count rows, so a
-/// cap of 1 refuses it and a cap of 2 answers empty, as before the lookup.
+/// **T80 (issue #980 part 2; #989 step P8a): an empty side the cache cannot
+/// list is charged nothing.** A pushed level aggregate over a selector that
+/// matches nothing returns no run and counts no histogram, so it answers
+/// empty at a cap of 1, where its two zero counts were charged before.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_empty_cold_side_is_refused_as_before() {
+async fn an_empty_cold_side_is_charged_nothing() {
     skip_unless_live!();
-    let (built, end) = P2.lease("an_empty_cold_side_is_refused_as_before").await;
+    let (built, end) = P2.lease("an_empty_cold_side_is_charged_nothing").await;
     let db = built.db().to_string();
-    let q = r#"sum(rate(p_rx_total{instance="absent"}[12m]))"#;
-    let p = range(end - DAY, end, 12 * MIN);
+    let query = r#"sum(rate(p_rx_total{instance="absent"}[12m]))"#;
+    let params = range(end - DAY, end, 12 * MIN);
     let mut got = Vec::new();
-    for cap in [1u64, 2] {
+    for cap in [0u64, 1] {
         let cold = Arc::new(LabelCache::new(
             ChClient::new(test_config(&db)).await.expect("connect"),
             cache_config(&db),
         ));
-        let mut cfg = engine_config(&db, true);
+        let mut cfg = engine_config(&db);
         cfg.max_samples = cap;
-        let e = MetricsEngine::new(built.client().await, cold, cfg)
+        let engine = MetricsEngine::new(built.client().await, cold, cfg)
             .with_rollup_levels(Arc::clone(&built.slot));
-        got.push((cap, refused_by_the_cap(&e, q, &p).await));
+        got.push((cap, refused_by_the_cap(&engine, query, &params).await));
     }
     built.finish().await;
-    assert_eq!(got, [(1, true), (2, false)], "T80");
+    assert_eq!(got, [(0, false), (1, false)], "T80");
 }
 
 /// **T81 (issue #980 part 2): a kept node is refused as before.** T37's
 /// query, with `c` unlisted: its histograms send `d`'s kept node back to
-/// raw after its level rows were charged, so the cap that answers it and
-/// the one below that refuses it are those before the lookup.
+/// raw after its level rows were charged: the cap that answers it is its
+/// charge, and the one below refuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_node_is_refused_as_before() {
     skip_unless_live!();
-    let (built, end) = H.lease("a_kept_node_is_refused_as_before").await;
+    let (built, end) = HISTOGRAM_DATA
+        .lease("a_kept_node_is_refused_as_before")
+        .await;
     let db = built.db().to_string();
-    let p = h_range(end);
+    let params = h_range(end);
     let mut got = Vec::new();
+    let mut charge = Err("not run".to_string());
     for cap in [T81_CHARGE - 1, T81_CHARGE] {
         let mut cfg = cache_config(&db);
         cfg.window_ms = 16 * DAY;
@@ -8182,19 +10165,21 @@ async fn a_kept_node_is_refused_as_before() {
             cfg,
         ));
         cache.refresh().await.expect("refresh");
-        let mut ecfg = engine_config(&db, true);
+        let mut ecfg = engine_config(&db);
         ecfg.max_samples = cap;
-        let e = MetricsEngine::new(built.client().await, cache, ecfg)
+        let engine = MetricsEngine::new(built.client().await, cache, ecfg)
             .with_rollup_levels(Arc::clone(&built.slot));
-        got.push((cap, refused_by_the_cap(&e, T37_QUERY, &p).await));
+        got.push((cap, refused_by_the_cap(&engine, T37_QUERY, &params).await));
+        charge = charged(&engine, T37_QUERY, &params).await;
     }
     built.finish().await;
+    assert_eq!(charge, Ok(T81_CHARGE), "T81");
     assert_eq!(got, [(T81_CHARGE - 1, true), (T81_CHARGE, false)], "T81");
 }
 
-/// T81's charge: what the query charged before the lookup (issue #980
-/// part 2), the cap at which it is answered.
-const T81_CHARGE: u64 = 3_903;
+/// T81's charge, the cap at which the query is answered: the kept node's runs
+/// (issue #989 step P8a) and the raw reads after it.
+const T81_CHARGE: u64 = 2_234;
 
 // ------------------------------------- issue #983, T1: the text cap judges
 // the statement sent
@@ -8213,11 +10198,11 @@ fn t1_land(db: &str, lo: i64, hi: i64, series: &[(&str, u64, &str)]) -> Vec<Stri
     let mut out = vec![format!(
         "CREATE TABLE {db}.t983_series (metric String, i UInt64, labels String, fp UInt128) ENGINE = Memory"
     )];
-    for (metric, n, labels) in series {
+    for (metric, series_count, labels) in series {
         out.push(format!(
             "INSERT INTO {db}.t983_series SELECT '{metric}', number, {labels}, \
              bitOr(bitShiftLeft(toUInt128(cityHash64('{metric}')), 64), toUInt128(cityHash64('{metric}', number))) \
-             FROM numbers({n})"
+             FROM numbers({series_count})"
         ));
     }
     let hours = (hi - lo) / HOUR;
@@ -8240,12 +10225,12 @@ fn t1_land(db: &str, lo: i64, hi: i64, series: &[(&str, u64, &str)]) -> Vec<Stri
 /// `metric`'s series as the label cache pairs them: by ID, with labels.
 async fn t1_pairs(admin: &ChClient, db: &str, metric: &str) -> Vec<(u128, pulsus_model::LabelSet)> {
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-    struct P {
+    struct ParsedStatement {
         fp: String,
         labels: String,
     }
     let mut stream = admin
-        .query_stream::<P>(
+        .query_stream::<ParsedStatement>(
             &format!(
                 "SELECT toString(fp) AS fp, labels FROM {db}.t983_series WHERE metric = '{metric}' ORDER BY fp"
             ),
@@ -8276,138 +10261,113 @@ fn t1_grid(sql: &str) -> ((i64, i64, u32), (i64, i64)) {
     };
     let start = num("WITH", "AS grid_start");
     let step = num(",", "AS grid_step");
-    let n = num(",", "AS grid_n") as u32;
+    let points = num(",", "AS grid_n") as u32;
     let lo_at = sql.find("unix_milli > ").expect("a histogram part") + "unix_milli > ".len();
     let rest = &sql[lo_at..];
     let lo: i64 = rest[..rest.find(' ').expect("lo")].parse().expect("lo");
     let hi_at = rest.find("unix_milli <= ").expect("hi") + "unix_milli <= ".len();
     let rest = &rest[hi_at..];
     let hi: i64 = rest[..rest.find(')').expect("hi")].parse().expect("hi");
-    ((start, step, n), (lo, hi))
+    ((start, step, points), (lo, hi))
 }
 
-/// The 720 s level statement for `sum(rate(<metric>[24m]))` over `own`,
-/// with the IDs once or as today, and `others`' histogram parts.
-#[allow(clippy::too_many_arguments)]
+/// The 720 s level statement for an aggregate of `rate` over 24 minutes, whose series
+/// are in the table sent beside it, with `others`' histogram parts.
 fn t1_render(
-    metric: &str,
-    own: &[(u128, pulsus_model::LabelSet)],
     others: &[&[(u128, pulsus_model::LabelSet)]],
     grid: (i64, i64, u32),
     window: (i64, i64),
-    ids_once: bool,
 ) -> String {
-    use pulsus_model::{Fingerprint, FpLiteral, LabelSet};
-    use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
-    use pulsus_read::metrics::grouped_sql::{
-        BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, SideSeries, SideSql, level_aggregate_fetch,
-        level_members, members_known,
+    use pulsus_model::{Fingerprint, FpLiteral};
+    use pulsus_read::metrics::grouped::{
+        BuiltLeaves, Grid, LeafValue, OnHistogram, OverGroup, PushedRangeFn, RangeAggOp,
     };
-    use pulsus_read::metrics::rollup::hist_part;
-    use pulsus_read::metrics::sample_sql::render_fingerprint_list;
-    let list_of = |s: &[(u128, LabelSet)]| {
-        let lits: Vec<FpLiteral> = s
+    use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql};
+    use pulsus_read::metrics::render::names::{Set, TableName};
+    use pulsus_read::metrics::render::routed::hist_part;
+    use pulsus_read::metrics::render::sample::render_fingerprint_list;
+    use pulsus_read::metrics::render::stages::{FoldSql, fold_statement};
+    let other_lists: Vec<String> = others
+        .iter()
+        .map(|pairs| {
+            let lits: Vec<FpLiteral> = pairs
+                .iter()
+                .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
+                .collect();
+            render_fingerprint_list(&lits)
+        })
+        .collect();
+    let mut parts = vec![hist_part(Set::Table(TableName::Lhs), window)];
+    parts.extend(
+        other_lists
             .iter()
-            .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
-            .collect();
-        render_fingerprint_list(&lits)
+            .map(|list| hist_part(Set::List(list), window)),
+    );
+    let (start, step, points) = grid;
+    let grid_end = start + (i64::from(points) - 1) * step;
+    let grid = Grid {
+        start_ms: start,
+        step_ms: step,
+        points,
+        later_ms: Some(0),
+        one_window: points == 1,
     };
-    let lits: Vec<FpLiteral> = own
-        .iter()
-        .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
-        .collect();
-    let pairs: Vec<(FpLiteral, &LabelSet)> = lits
-        .iter()
-        .cloned()
-        .zip(own.iter().map(|(_, l)| l))
-        .collect();
-    let members = if ids_once {
-        level_members(&pairs, None)
-    } else {
-        members_known(&pairs)
-    };
-    let list = list_of(own);
-    let own_names = if ids_once {
-        LEVEL_IDS_SET.to_string()
-    } else {
-        list.clone()
-    };
-    let mut parts = vec![hist_part(&own_names, window)];
-    parts.extend(others.iter().map(|o| hist_part(&list_of(o), window)));
-    let hist_where = format!("org_id = '' AND ({})", parts.join(" OR "));
-    let tenant = no_tenant();
-    let (start, step, n) = grid;
-    let grid_end = start + (i64::from(n) - 1) * step;
-    let side = SideSql {
-        tenant: &tenant,
-        samples_table: "metric_samples",
-        labels_table: "metric_labels",
-        series: SideSeries::Known {
-            list: &list,
-            members: &members,
-        },
-        metric_name: metric,
-        func: PushedRangeFn::Rate,
-        range_ms: 24 * MIN,
-        scale: None,
-        window,
-        level: Some(LevelRead {
-            table: "metric_samples_720s",
-            res_ms: 720_000,
-            served: (window.0, grid_end.min(window.1)),
-            built: Some(BuiltCut {
-                shard: "1",
-                shards: 1,
+    fold_statement(&FoldSql {
+        grid,
+        side: SideSql {
+            tenant: &no_tenant(),
+            samples_table: "metric_samples",
+            table: TableName::Lhs,
+            value: LeafValue::Window(PushedRangeFn::Rate),
+            range_ms: 24 * MIN,
+            scale: None,
+            grid,
+            window,
+            level: Some(LevelRead {
+                use_: pulsus_promql::RollupUse::Counter,
+                table: "metric_samples_720s",
+                res_ms: 720_000,
+                served: (window.0, grid_end.min(window.1)),
+                built: BuiltCut {
+                    shard: "1",
+                    shards: 1,
+                },
+                markers_hi: window.1,
             }),
-        }),
-    };
-    level_aggregate_fetch(
-        &side,
-        "metric_hist_samples",
-        None,
-        Grid {
-            start_ms: start,
-            step_ms: step,
-            points: n,
-            lookback_ms: 300_000,
         },
-        RangeAggOp::Sum,
-        &Counts {
-            hist_where: Some(&hist_where),
-        },
-        ids_once,
-    )
-}
-
-/// The length the cap is checked against: the text with each `?` doubled
-/// (`escape_query_placeholders`).
-fn t1_len(sql: &str) -> usize {
-    sql.len() + sql.matches('?').count()
+        pair: None,
+        op: OverGroup::Fold(RangeAggOp::Sum),
+        steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
+        on_histogram: OnHistogram::ReadIn,
+        hist_samples_table: "metric_hist_samples",
+        hist_parts: Some(&parts.join(" OR ")),
+        built: BuiltLeaves::of([window.0].into_iter()),
+    })
 }
 
 /// T1's anchor: the hour before this one, and the request over the 20 h
 /// before it at 1440 s, read from the 720 s level.
 fn t1_request() -> (i64, MetricQueryParams) {
-    let t = now_ms().div_euclid(HOUR) * HOUR - HOUR;
-    (t, range(t - 20 * HOUR, t, 1_440_000))
+    let end_ms = now_ms().div_euclid(HOUR) * HOUR - HOUR;
+    (end_ms, range(end_ms - 20 * HOUR, end_ms, 1_440_000))
 }
 
-/// **T1a (issue #983, plan section 6): the cap judges the statement sent.**
-/// `t983_total`, 300 series of ten 20-character labels: today's statement
-/// is over the 100,000-byte cap and declines; the one that names its IDs
-/// once is under it and is pushed. `v983_total`, 3,000 series, is over it
-/// from its IDs alone and declines, answering as in process.
+/// **T1a (issue #983, plan section 6; #989 step P8a): the cap does not judge
+/// the series sent beside the statement.** `t983_total`, 300 series of ten
+/// 20-character labels, and `v983_total`, 3,000 series whose IDs alone are
+/// over the 100,000-byte cap: each is pushed at the cap by the same text,
+/// which names no series, and answers as in process.
 #[tokio::test(flavor = "multi_thread")]
-async fn t1a_the_cap_judges_the_statement_sent() {
+async fn t1a_the_cap_does_not_judge_the_series_sent_beside() {
     skip_unless_live!();
     let db = DB_T1A.name();
-    let (t, p) = t1_request();
+    let (end_ms, params) = t1_request();
     let labels10 = "concat('{', arrayStringConcat(arrayMap(k -> concat('\"l', toString(k), '\":\"l', \
                     toString(k), '-', leftPad(toString(number), 4, '0'), '-', repeat('z', 12), '\"'), range(10)), ','), '}')";
     let land = t1_land(
         db,
-        t - 22 * HOUR,
-        t,
+        end_ms - 22 * HOUR,
+        end_ms,
         &[
             ("t983_total", 300, labels10),
             (
@@ -8417,96 +10377,71 @@ async fn t1a_the_cap_judges_the_statement_sent() {
             ),
         ],
     );
-    let built = build(db, DEFAULTS, &land, t - 22 * HOUR, t, &[]).await;
+    let built = build(db, DEFAULTS, &land, end_ms - 22 * HOUR, end_ms, &[]).await;
     let off = built.engine(true, None).await;
     let wide = built.pushed_engine(None).await;
     let capped = built
         .pushed_engine(None)
         .await
         .with_statement_cap(T1_CAP as u64);
-    let q = "sum(rate(t983_total[24m]))";
-    let mut failures = Vec::new();
-
-    // The renderer, held to the statement the engine sends without a cap.
-    let own = t1_pairs(&built.admin, db, "t983_total").await;
-    assert_eq!(own.len(), 300);
-    let sent = ask(&wide, &no_tenant(), q, &p).await;
-    let sent = sent
-        .pushed()
-        .first()
-        .expect("pushed with no cap")
-        .to_string();
-    let (grid, window) = t1_grid(&sent);
-    let today = t1_render("t983_total", &own, &[], grid, window, false);
-    let once = t1_render("t983_total", &own, &[], grid, window, true);
-    assert!(
-        sent == today || sent == once,
-        "the renderer is not the engine's:\nsent:\n{sent}\ntoday:\n{today}"
-    );
-    assert!(
-        t1_len(&today) >= T1_CAP,
-        "today's text is under the cap: {}",
-        t1_len(&today)
-    );
-
-    // Pushed at the cap, and the answer the in-process route gives.
-    let (a, _, f) = pushed_against_in_process(&capped, &off, q, &p).await;
-    failures.extend(f);
-    if !a.declines().is_empty() {
-        failures.push(format!("{q}: declines {:?}", a.declines()));
-    }
-    if t1_len(&once) >= T1_CAP {
-        failures.push(format!(
-            "the text with the IDs once is not under the cap: {}",
-            t1_len(&once)
-        ));
-    }
-
-    // Over the cap from its IDs alone: declined, answering as in process.
-    let v = "sum(rate(v983_total[24m]))";
     let v_pairs = t1_pairs(&built.admin, db, "v983_total").await;
-    let v_once = t1_render("v983_total", &v_pairs, &[], grid, window, true);
     let v_list = {
         let lits: Vec<pulsus_model::FpLiteral> = v_pairs
             .iter()
             .map(|(fp, _)| pulsus_model::Fingerprint::from_raw(*fp).sql_literal())
             .collect();
-        pulsus_read::metrics::sample_sql::render_fingerprint_list(&lits)
+        pulsus_read::metrics::render::sample::render_fingerprint_list(&lits)
     };
     assert!(v_list.len() >= T1_CAP, "v983's IDs: {}", v_list.len());
-    assert!(t1_len(&v_once) >= T1_CAP);
-    let (va, vb) = (
-        ask(&capped, &no_tenant(), v, &p).await,
-        ask(&off, &no_tenant(), v, &p).await,
-    );
-    if va.declines() != ["declined: StatementTooLarge"] || !va.pushed().is_empty() {
-        failures.push(format!(
-            "{v}: declines {:?}, {} pushed",
-            va.declines(),
-            va.pushed().len()
-        ));
-    }
-    if vector_or_matrix(&va) != vector_or_matrix(&vb) || vector_or_matrix(&vb).is_empty() {
-        failures.push(format!("{v}: differs from the in-process answer"));
+    let mut failures = Vec::new();
+    for (metric, series) in [("t983_total", 300), ("v983_total", 3_000)] {
+        let query = format!("sum(rate({metric}[24m]))");
+        // The renderer, held to the statement the engine sends without a cap.
+        let uncapped = ask(&wide, &no_tenant(), &query, &params).await;
+        let sent = uncapped
+            .pushed()
+            .first()
+            .expect("pushed with no cap")
+            .to_string();
+        let (grid, window) = t1_grid(&sent);
+        assert_eq!(sent, t1_render(&[], grid, window), "{query}");
+        // Pushed at the cap, and the answer the in-process route gives.
+        let (at_cap, _, found) = pushed_against_in_process(&capped, &off, &query, &params).await;
+        failures.extend(found);
+        let note = format!(
+            "the series are sent beside the statement as an external table: ids_lhs ({series} rows)"
+        );
+        let beside = at_cap
+            .explain
+            .stages
+            .iter()
+            .any(|stage| stage.note.as_ref().is_some_and(|said| said.contains(&note)));
+        if at_cap.pushed() != [sent.as_str()] || !beside || !at_cap.declines().is_empty() {
+            failures.push(format!(
+                "{query}: declines {:?}, stages {:#?}",
+                at_cap.declines(),
+                at_cap.explain.stages
+            ));
+        }
     }
     built.finish().await;
     assert!(failures.is_empty(), "T1a:\n{}", failures.join("\n"));
 }
 
 /// **T1b (issue #983, plan section 6): the drop check judges the statement
-/// sent.** `sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))`:
-/// today `t983s`'s statement with `u983`'s histogram part is over the cap
-/// and drops the part; with its IDs once it is under the cap and keeps it,
-/// so `u983`'s smallest ID is inside `hist_n`'s condition.
+/// sent.** `sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))` at the
+/// 100,000-byte cap: `t983s`'s statement, whose own series are beside it,
+/// keeps `u983`'s histogram part, so `u983`'s smallest ID is inside
+/// `hist_n`'s condition.
 #[tokio::test(flavor = "multi_thread")]
 async fn t1b_the_drop_check_judges_the_statement_sent() {
     skip_unless_live!();
     let db = DB_T1B.name();
-    let (t, p) = t1_request();
+    let (end_ms, params) = t1_request();
     let land = t1_land(
         db,
-        t - 22 * HOUR,
-        t,
+        end_ms - 22 * HOUR,
+        end_ms,
         &[
             (
                 "t983s_total",
@@ -8520,84 +10455,46 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
             ),
         ],
     );
-    let built = build(db, DEFAULTS, &land, t - 22 * HOUR, t, &[]).await;
+    let built = build(db, DEFAULTS, &land, end_ms - 22 * HOUR, end_ms, &[]).await;
     let wide = built.pushed_engine(None).await;
     let capped = built
         .pushed_engine(None)
         .await
         .with_statement_cap(T1_CAP as u64);
-    let q = "sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))";
-    let own = t1_pairs(&built.admin, db, "t983s_total").await;
+    let query = "sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))";
     let other = t1_pairs(&built.admin, db, "u983_total").await;
-    assert_eq!((own.len(), other.len()), (300, 930));
-    // As a list names an ID.
+    assert_eq!(other.len(), 930);
+    // As a list names an ID; `u983`'s own statement names none of its own.
     let smallest = format!("'{}'", other[0].0);
-    let is_own = |sql: &&str| {
-        let at = sql.find("AS hist_n").expect("hist_n");
-        let own_id = format!("'{}'", own[0].0);
-        sql.contains(&own_id) && !sql[at..].contains(&smallest)
-    };
+    let is_own = |sql: &&str| sql.contains(&smallest);
 
     // The renderer, held to the statement the engine sends without a cap.
-    let sent = ask(&wide, &no_tenant(), q, &p).await;
+    let sent = ask(&wide, &no_tenant(), query, &params).await;
     let sent = sent
         .pushed()
         .into_iter()
         .find(is_own)
-        .unwrap_or_else(|| {
-            panic!(
-                "t983s's statement, with no cap: declines {:?}, pushed heads {:?}",
-                sent.declines(),
-                sent.pushed()
-                    .iter()
-                    .map(|s| (s.len(), s.matches(&smallest).count()))
-                    .collect::<Vec<_>>()
-            )
-        })
+        .unwrap_or_else(|| panic!("t983s's statement, with no cap: {:?}", sent.declines()))
         .to_string();
     let (grid, window) = t1_grid(&sent);
-    let render = |others: &[&[(u128, pulsus_model::LabelSet)]], ids_once| {
-        t1_render("t983s_total", &own, others, grid, window, ids_once)
-    };
-    let (today_with, today_without) = (render(&[&other], false), render(&[], false));
-    let once_with = render(&[&other], true);
-    assert!(
-        sent == today_with || sent == once_with,
-        "the renderer is not the engine's:\nsent:\n{sent}\ntoday:\n{today_with}"
-    );
-    assert!(
-        t1_len(&today_with) >= T1_CAP,
-        "today's text with the part: {}",
-        t1_len(&today_with)
-    );
-    assert!(
-        t1_len(&today_without) < T1_CAP,
-        "today's text without the part: {}",
-        t1_len(&today_without)
-    );
+    assert_eq!(sent, t1_render(&[&other], grid, window));
 
     // At the cap: u983's smallest ID inside hist_n's condition.
-    let a = ask(&capped, &no_tenant(), q, &p).await;
+    let answer = ask(&capped, &no_tenant(), query, &params).await;
     let mut failures = Vec::new();
-    match a.pushed().into_iter().find(is_own) {
+    match answer.pushed().into_iter().find(is_own) {
         None => failures.push(format!(
             "no statement for t983s: declines {:?}",
-            a.declines()
+            answer.declines()
         )),
         Some(sql) => {
-            let cond = &sql[..sql.find("AS hist_n").expect("hist_n")];
-            if !cond.contains(&smallest) {
+            let condition = &sql[..sql.find("AS hist_n").expect("hist_n")];
+            if sql != sent || !condition.contains(&smallest) {
                 failures.push(format!(
                     "t983s's statement: u983's smallest ID {smallest} is not in hist_n's condition"
                 ));
             }
         }
-    }
-    if t1_len(&once_with) >= T1_CAP {
-        failures.push(format!(
-            "the text with the IDs once and the part is not under the cap: {}",
-            t1_len(&once_with)
-        ));
     }
     built.finish().await;
     assert!(failures.is_empty(), "T1b:\n{}", failures.join("\n"));
@@ -8634,39 +10531,38 @@ async fn l4_a_trailing_end_over_the_level_route_sends_no_spent_lookup() {
     let cache = Arc::new(LabelCache::new(built.client().await, cfg));
     cache.refresh().await.expect("refresh");
     let step = 24 * MIN;
-    let p = range(end - 75 * step, end, step);
+    let params = range(end - 75 * step, end, step);
     let mut got = Vec::new();
     let mut failures = Vec::new();
-    for (qn, q) in [
+    for (qn, query) in [
         ("sum", "sum(rate(w904_total[24m]))"),
         ("by", "sum by (k1) (rate(w904_total[24m]))"),
     ] {
         for pushed in [true, false] {
             let comment = format!("{db}_c2_{qn}_{pushed}_{}", now_ms());
-            let e = MetricsEngine::new(
-                built.client().await,
-                Arc::clone(&cache),
-                engine_config(db, pushed),
+            let engine = pushed_or_not(
+                MetricsEngine::new(built.client().await, Arc::clone(&cache), engine_config(db)),
+                pushed,
             )
             .with_rollup_levels(Arc::clone(&built.slot))
             .with_query_log_comment(&comment);
             let tag = format!("q={qn}\tpushed={pushed}");
-            let (res, ann, facts) = e
-                .query_with_facts(&no_tenant(), &parse(q).expect("parse"), &p)
+            let (res, ann, facts) = engine
+                .query_with_facts(&no_tenant(), &parse(query).expect("parse"), &params)
                 .await
                 .unwrap_or_else(|err| panic!("{tag}: {err:?}"));
             let mut pts = Vec::new();
-            if let QueryResult::Matrix(m) = &res {
-                for s in m {
-                    let mut l = s.labels.clone();
-                    l.sort();
-                    for (t, v) in &s.points {
-                        let at = if (t - p.start_ms) % step == 0 {
-                            ((t - p.start_ms) / step).to_string()
+            if let QueryResult::Matrix(series_list) = &res {
+                for series in series_list {
+                    let mut labels = series.labels.clone();
+                    labels.sort();
+                    for (time, value) in &series.points {
+                        let at = if (time - params.start_ms) % step == 0 {
+                            ((time - params.start_ms) / step).to_string()
                         } else {
-                            format!("off the grid {t}")
+                            format!("off the grid {time}")
                         };
-                        pts.push(format!("{l:?}@{at}:{:016x}", v.to_bits()));
+                        pts.push(format!("{labels:?}@{at}:{:016x}", value.to_bits()));
                     }
                 }
             }
@@ -8687,16 +10583,19 @@ async fn l4_a_trailing_end_over_the_level_route_sends_no_spent_lookup() {
                 facts.charged_samples,
                 facts.charged_samples.saturating_sub(1),
             ] {
-                let mut c = engine_config(db, pushed);
-                c.max_samples = cap;
-                let e2 = MetricsEngine::new(built.client().await, Arc::clone(&cache), c)
-                    .with_rollup_levels(Arc::clone(&built.slot));
-                let r = e2
-                    .query_with_facts(&no_tenant(), &parse(q).expect("parse"), &p)
+                let mut limited_config = engine_config(db);
+                limited_config.max_samples = cap;
+                let e2 = pushed_or_not(
+                    MetricsEngine::new(built.client().await, Arc::clone(&cache), limited_config),
+                    pushed,
+                )
+                .with_rollup_levels(Arc::clone(&built.slot));
+                let reply = e2
+                    .query_with_facts(&no_tenant(), &parse(query).expect("parse"), &params)
                     .await;
                 got.push(format!(
                     "{tag}\tcap {cap}\t{}",
-                    match r {
+                    match reply {
                         Ok(_) => "ok".to_string(),
                         Err(e) => format!("{e:?}"),
                     }
@@ -8726,6 +10625,8 @@ static DB_FUT_P: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_p");
 static DB_FUT_W904: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_w904");
+static DB_P8B_10: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8b_10");
 
 /// The golden file `name` of issue #980 part 3, its first line (the
 /// derivation's clock) dropped.
@@ -8769,16 +10670,20 @@ where
 }
 
 /// Each point as `<step index>:<bits>`.
-fn indexed_bits(res: &QueryResult, p: &MetricQueryParams) -> Vec<String> {
+fn indexed_bits(res: &QueryResult, params: &MetricQueryParams) -> Vec<String> {
     let mut out = Vec::new();
-    if let QueryResult::Matrix(m) = res {
-        for s in m {
-            for (t, v) in &s.points {
-                assert_eq!((t - p.start_ms) % p.step_ms, 0, "{t} is on a step");
+    if let QueryResult::Matrix(series_list) = res {
+        for series in series_list {
+            for (time, value) in &series.points {
+                assert_eq!(
+                    (time - params.start_ms) % params.step_ms,
+                    0,
+                    "{time} is on a step"
+                );
                 out.push(format!(
                     "{}:{:016x}",
-                    (t - p.start_ms) / p.step_ms,
-                    v.to_bits()
+                    (time - params.start_ms) / params.step_ms,
+                    value.to_bits()
                 ));
             }
         }
@@ -8808,29 +10713,32 @@ async fn a_future_end_with_a_histogram_side_answers_as_today() {
     )
     .await;
     let end_f = end + 5 * HOUR;
-    let p = range(end_f - 20 * HOUR, end_f, 2 * MIN);
-    let q = "sum(rate(p_rx_total[5m])) + sum(rate(p_tx_total[5m]))";
+    let params = range(end_f - 20 * HOUR, end_f, 2 * MIN);
+    let query = "sum(rate(p_rx_total[5m])) + sum(rate(p_tx_total[5m]))";
     let mut got = Vec::new();
     for pushed in [true, false] {
-        let e = MetricsEngine::new(
-            built.client().await,
-            Arc::clone(&built.cache),
-            engine_config(db, pushed),
+        let engine = pushed_or_not(
+            MetricsEngine::new(
+                built.client().await,
+                Arc::clone(&built.cache),
+                engine_config(db),
+            ),
+            pushed,
         )
         .with_rollup_levels(Arc::clone(&built.slot));
-        let (res, ann, facts) = e
-            .query_with_facts(&no_tenant(), &parse(q).expect("parses"), &p)
+        let (res, ann, facts) = engine
+            .query_with_facts(&no_tenant(), &parse(query).expect("parses"), &params)
             .await
             .expect("answers");
-        let pts = indexed_bits(&res, &p);
-        let a = ask(&e, &no_tenant(), q, &p).await;
+        let pts = indexed_bits(&res, &params);
+        let answer = ask(&engine, &no_tenant(), query, &params).await;
         got.push(format!(
             "pushed={pushed}\tcharged {}\treads {:?}\traw {}\tpoints {}\tdeclines {:?}\tannotations {:?}",
             facts.charged_samples,
             facts.reads,
             facts.raw,
             pts.len(),
-            a.declines(),
+            answer.declines(),
             ann.as_strings("", 10, 10)
         ));
         got.push(format!("pushed={pushed}\tpoints\t{}", pts.join(" ")));
@@ -8852,26 +10760,29 @@ async fn a_future_end_over_4000_series_is_charged_as_today() {
     })
     .await;
     let end_f = end + 5 * HOUR;
-    let p = range(end_f - 345 * MIN, end_f, MIN);
+    let params = range(end_f - 345 * MIN, end_f, MIN);
     let mut got = Vec::new();
     for (cap, label) in [(1_000_000_000u64, "uncapped"), (10_000u64, "cap10000")] {
         for pushed in [true, false] {
-            let mut cfg = engine_config(db, pushed);
+            let mut cfg = engine_config(db);
             cfg.max_samples = cap;
-            let e = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
-                .with_rollup_levels(Arc::clone(&built.slot));
+            let built_engine = pushed_or_not(
+                MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg),
+                pushed,
+            )
+            .with_rollup_levels(Arc::clone(&built.slot));
             let tag = format!("{label}\tpushed={pushed}");
-            match e
+            match built_engine
                 .query_with_facts(
                     &no_tenant(),
                     &parse("sum(rate(w904_total[5m]))").expect("parses"),
-                    &p,
+                    &params,
                 )
                 .await
             {
                 Err(err) => got.push(format!("{tag}\terr\t{err:?}")),
                 Ok((res, ann, facts)) => {
-                    let pts = indexed_bits(&res, &p);
+                    let pts = indexed_bits(&res, &params);
                     got.push(format!(
                         "{tag}\tok\tcharged {}\treads {:?}\tpoints {}\tannotations {:?}",
                         facts.charged_samples,
@@ -8886,4 +10797,1469 @@ async fn a_future_end_over_4000_series_is_charged_as_today() {
     }
     built.finish().await;
     assert_eq!(got, future_end_golden("p3_w904_fut.tsv"));
+}
+
+/// P4e: `engine`, or `engine` with no aggregate node pushed when `push` is false.
+fn pushed_or_not(engine: MetricsEngine, push: bool) -> MetricsEngine {
+    if push { engine } else { engine.without_push() }
+}
+
+// ------------------------------------------------- issue #989, step P8b
+
+/// **T-P8b-10 (issue #989 step P8b): two sides that differ by their
+/// function's number alone are two reads.** Of 2 and 8 the greatest over the
+/// least is 4; one read of both sides gives 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pair_told_apart_by_its_functions_number_is_two_reads() {
+    skip_unless_live!();
+    let end = p_end();
+    let db = DB_P8B_10.name();
+    let land = [
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'm', toUInt128(7), toInt64({end}) - {HOUR} + 1000, '{{\"i\":\"1\"}}', 0"
+        ),
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', toUInt128(7), toInt64({end}) - 60000 * (n.number + 1), 2. + 6. * n.number \
+             FROM numbers(2) AS n"
+        ),
+    ];
+    let built = build(db, DEFAULTS, &land, end - HOUR, end, &[]).await;
+    let on = built.pushed_engine(None).await;
+    for (query, want) in [
+        (
+            "sum(quantile_over_time(1, m[5m]) / quantile_over_time(0, m[5m]))",
+            ("two reads", 4.0),
+        ),
+        (
+            "sum(quantile_over_time(1, m[5m]) / quantile_over_time(1, m[5m]))",
+            ("one read", 1.0),
+        ),
+    ] {
+        let expr = parse(query).expect("parse");
+        let (answer, _, explain) = on
+            .query_explained(&no_tenant(), &expr, &range(end, end, 0))
+            .await
+            .expect("answers");
+        let forms: Vec<String> = explain
+            .stages
+            .iter()
+            .filter(|stage| stage.name == "pushed_aggregate" && stage.sql.contains(" AS matched"))
+            .map(|stage| p8b_form(&stage.sql))
+            .collect();
+        let QueryResult::Vector(points) = &answer else {
+            panic!("{query}: {answer:?}");
+        };
+        let values: Vec<f64> = points.iter().map(|point| point.value).collect();
+        assert_eq!(
+            (&*forms, &*values),
+            (&[want.0.to_string()][..], &[want.1][..]),
+            "{query}"
+        );
+    }
+    built.finish().await;
+}
+
+/// How a P8b series' value goes, sample by sample (`i`, from 0).
+const P8B_VALUES: &str = "multiIf(kind = 'five', 5., \
+     kind = 'zero', if(i % 2 = 1, -0., 0.), \
+     kind = 'nan', if(i % 4 = 0, nan, toFloat64(i)), \
+     kind = 'huge', 1e308 * (i % 2), \
+     kind = 'stale' AND i % 40 = 39, reinterpretAsFloat64(toUInt64(9218868437227405314)), \
+     sum(toFloat64(1 + cityHash64(seed, i) % 97) / 7.) OVER (PARTITION BY metric, labels, \
+        if(kind = 'reset', intDiv(i + seed, 37), 0) ORDER BY i, twin ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))";
+
+/// Corpus P8b (issue #989 step P8b): `(metric, labels, kind, from, to)`,
+/// scraped every 15 s over the five hours before `end`, `mid` two hours
+/// before it. Tenant `team-b` has the same series, each value 3 times and 1.
+fn p8b_series() -> Vec<(&'static str, String, &'static str, i64, i64)> {
+    let (every, mid) = (5 * 240, 3 * 240);
+    let labels = |pairs: &[(&str, &str)]| {
+        let pairs = pairs
+            .iter()
+            .map(|(key, value)| format!("\"{key}\":\"{value}\""));
+        format!("{{{}}}", pairs.collect::<Vec<_>>().join(","))
+    };
+    let mut series = Vec::new();
+    let mut add = |metric, pairs: &[(&str, &str)], kind, from, to| {
+        series.push((metric, labels(pairs), kind, from, to));
+    };
+    for pod in 0..6 {
+        let (name, ns) = (format!("p{pod}"), format!("n{}", pod % 3));
+        let pairs = [("ns", &*ns), ("pod", &*name)];
+        add(
+            "a_total",
+            &pairs,
+            if pod == 1 { "reset" } else { "plain" },
+            0,
+            every,
+        );
+        let (from, to) = (
+            if pod == 2 { mid + 9 } else { 0 },
+            if pod == 3 { mid + 9 } else { every },
+        );
+        let kind = ["plain", "stale", "plain", "plain", "reset", "twin"][pod];
+        add("b_total", &pairs, kind, from, to);
+    }
+    add(
+        "a_total",
+        &[("ns", "n0"), ("pod", "lone")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "b_total",
+        &[("ns", "n0"), ("pod", "alone")],
+        "plain",
+        0,
+        every,
+    );
+    for (pod, left, right) in [
+        ("z1", "five", "zero"),
+        ("z2", "nan", "nan"),
+        ("z3", "plain", "five"),
+        ("z4", "huge", "plain"),
+        ("z5", "zero", "five"),
+        ("z6", "zero", "zero"),
+    ] {
+        add("a_total", &[("ns", pod), ("pod", pod)], left, 0, every);
+        add("b_total", &[("ns", pod), ("pod", pod)], right, 0, every);
+    }
+    for typed in ["counter", "gauge"] {
+        let pairs = [("__type__", typed), ("__unit__", "bytes"), ("pod", "t")];
+        add("typed_total", &pairs, "plain", 0, every);
+        add("typed_too_total", &pairs, "plain", 0, every);
+    }
+    // `load`: many a pod; `seen`: one a pod, replaced at `mid` for r0 and r1.
+    for pod in 0..4 {
+        let (name, ns) = (format!("r{pod}"), format!("n{}", pod % 2));
+        for (cpu, node) in [("x", "own"), ("y", "mine")] {
+            let pairs = [("cpu", cpu), ("node", node), ("ns", &*ns), ("pod", &*name)];
+            add("load_total", &pairs, "plain", 0, every);
+        }
+    }
+    for (pod, node, uid, from, to) in [
+        ("r0", "k1", "1", 0, mid - 30),
+        ("r0", "k2", "2", mid, every),
+        ("r1", "k1", "3", 0, mid - 30),
+        ("r1", "k3", "4", mid, every),
+        ("r2", "k2", "5", 0, every),
+    ] {
+        add(
+            "seen_total",
+            &[("node", node), ("pod", pod), ("uid", uid)],
+            "plain",
+            from,
+            to,
+        );
+    }
+    add(
+        "seen_total",
+        &[("pod", "r3"), ("uid", "6")],
+        "plain",
+        0,
+        every,
+    );
+    // Replaced, the old one's last reading a stale marker.
+    for (node, kind, from, to) in [("k1", "stale", 0, mid), ("k2", "plain", mid, every)] {
+        add(
+            "swap_total",
+            &[("node", node), ("pod", "r0")],
+            kind,
+            from,
+            to,
+        );
+    }
+    // Replaced without one: both stand for five minutes.
+    for (node, from, to) in [("k1", 0, mid), ("k2", mid, every)] {
+        add(
+            "moved_total",
+            &[("node", node), ("pod", "r0")],
+            "plain",
+            from,
+            to,
+        );
+    }
+    // Two of a match at one step from `mid` on; two nobody asks for; a side
+    // that begins later; two told apart by `node` alone, in turn and together.
+    add(
+        "twice_total",
+        &[("node", "k1"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "twice_total",
+        &[("node", "k2"), ("pod", "r0")],
+        "plain",
+        mid,
+        every,
+    );
+    add(
+        "twice_total",
+        &[("node", "k1"), ("pod", "r1")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "off_total",
+        &[("node", "k1"), ("pod", "nobody")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "off_total",
+        &[("node", "k2"), ("pod", "nobody")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "off_total",
+        &[("node", "k9"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "late_total",
+        &[("cpu", "x"), ("pod", "r0")],
+        "plain",
+        mid + 20,
+        every,
+    );
+    add(
+        "turn_total",
+        &[("node", "x"), ("pod", "r0")],
+        "plain",
+        0,
+        mid - 30,
+    );
+    add(
+        "turn_total",
+        &[("node", "y"), ("pod", "r0")],
+        "plain",
+        mid,
+        every,
+    );
+    add(
+        "turn_total",
+        &[("node", "q"), ("pod", "r2")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "same_total",
+        &[("node", "x"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    add(
+        "same_total",
+        &[("node", "y"), ("pod", "r0")],
+        "plain",
+        0,
+        every,
+    );
+    // Native histograms: in a series that matches, and in one that does not.
+    add("h_total", &[("ns", "n0"), ("pod", "p0")], "plain", 0, every);
+    add(
+        "h_total",
+        &[("ns", "n1"), ("pod", "p1")],
+        "histogram",
+        0,
+        every,
+    );
+    add("g_total", &[("ns", "n0"), ("pod", "p0")], "plain", 0, every);
+    add(
+        "g_total",
+        &[("ns", "n9"), ("pod", "p9")],
+        "histogram",
+        0,
+        every,
+    );
+    // Both kinds of reading in one series, which matches nothing; and one
+    // histogram, seven minutes before the request's one point.
+    add("x_total", &[("ns", "n0"), ("pod", "p0")], "plain", 0, every);
+    add("x_total", &[("ns", "n9"), ("pod", "p9")], "both", 0, every);
+    add("y_total", &[("ns", "n0"), ("pod", "p0")], "once", 0, every);
+    // And one within its window, a number read after it.
+    add("w_total", &[("ns", "n0"), ("pod", "p0")], "then", 0, every);
+    series
+}
+
+fn p8b_land(db: &str, end: i64) -> Vec<String> {
+    let lo = end - 5 * HOUR;
+    let rows: Vec<String> = p8b_series()
+        .iter()
+        .enumerate()
+        .map(|(seed, (metric, labels, kind, from, to))| {
+            format!("('{metric}', '{labels}', '{kind}', {from}, {to}, {seed})")
+        })
+        .collect();
+    let columns =
+        "metric String, labels String, kind String, from_i Int64, to_i Int64, seed UInt32";
+    let series = format!(
+        "CREATE TABLE {db}.p8b_series ENGINE = Memory AS \
+         SELECT *, bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric), 32)), 96), \
+                         toUInt128(cityHash64(labels))) AS fp FROM values('{columns}', {})",
+        rows.join(", ")
+    );
+    let mut land = vec![series];
+    for (tenant, scaled) in [("", ""), ("team-b", " * 3 + 1")] {
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '{tenant}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, metric, fp, \
+                    toInt64({lo}) + toInt64(n.number) * {HOUR} + 1000, labels, 0 \
+             FROM {db}.p8b_series, numbers(6) AS n"
+        ));
+        // `twin`: two readings at one time, the later landed the greater.
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '{tenant}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, metric, fp, t, \
+                    if(isFinite(v) AND abs(v) < 1e300, v{scaled}, v) \
+             FROM (SELECT metric, fp, toInt64({lo}) + {SCRAPE} * (i + 1) AS t, {P8B_VALUES} AS v \
+                   FROM (SELECT metric, labels, kind, fp, seed, toInt64(n.number) AS i, twin \
+                         FROM {db}.p8b_series, numbers({every}) AS n ARRAY JOIN if(kind = 'twin' AND n.number % 9 = 4, [0, 1], [0]) AS twin \
+                         WHERE i >= from_i AND i < to_i AND kind != 'histogram' AND (kind != 'both' OR i % 2 = 0)))",
+            every = 5 * 240
+        ));
+        land.push(format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SELECT '{tenant}', fp, toInt64({lo}) + {SCRAPE} * toInt64(n.number + 1), 0, 0., 0, 4 + n.number, \
+                    5. + toFloat64(n.number), [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM {db}.p8b_series, numbers({}) AS n \
+             WHERE kind = 'histogram' OR kind = 'both' AND n.number % 2 = 1 OR kind = 'once' AND n.number = 3 * 240 - 13 OR kind = 'then' AND n.number = 3 * 240 + 7",
+            5 * 240
+        ));
+    }
+    land
+}
+
+/// What the request sent: the pairs' statements by form, and how many
+/// statements in all.
+fn p8b_form(sql: &str) -> String {
+    let mut form = Vec::new();
+    form.push(match sql.contains("AS second,") {
+        true => "two reads",
+        false => "one read",
+    });
+    if sql.contains("groupBitOr'") {
+        form.push("checked");
+    }
+    if sql.contains("copied[os]") {
+        form.push("added");
+    }
+    form.join(", ")
+}
+
+/// Asks each of `rows`, a query and the form its statement has, of a node
+/// pushed and of the evaluator, `asked_of` telling what the evaluator is asked
+/// and whether it warns where the node does not: raw, at one point, at a level
+/// and filled from it; listed, looked up, and of a second tenant. Every answer
+/// is the same bits in the same order, or the same error.
+async fn p8b_compared(
+    test: &str,
+    db: &str,
+    rows: &[(String, &str)],
+    asked_of: impl Fn(&str, &str, &str) -> (String, bool) + Sync,
+) -> (usize, usize, usize) {
+    let end = p_end();
+    let team = tenant("team-b");
+    let built = build(
+        db,
+        DEFAULTS,
+        &p8b_land(db, end),
+        end - 5 * HOUR,
+        end,
+        std::slice::from_ref(&team),
+    )
+    .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    // A cache that knows no series: each side is looked up.
+    let unread = Arc::new(LabelCache::new(built.client().await, cache_config(db)));
+    let looks_up = MetricsEngine::new(built.client().await, unread, engine_config(db))
+        .with_rollup_levels(Arc::clone(&built.slot));
+    let mid = end - 2 * HOUR;
+    let windows = [
+        ("raw", range(mid - 12 * MIN, mid + 12 * MIN, SCRAPE)),
+        (
+            "raw, no wrong match",
+            range(mid - HOUR, mid - 40 * MIN, SCRAPE),
+        ),
+        ("one point", range(mid + 4 * MIN, mid + 4 * MIN, 0)),
+        (
+            "level",
+            range(end - 3 * HOUR - 30 * MIN, end - 20 * MIN, MIN),
+        ),
+        // Two steps a bucket: read at its ends and filled.
+        (
+            "filled",
+            range(
+                end - 3 * HOUR - 30 * MIN + 30_000,
+                end - 20 * MIN - 30_000,
+                30_000,
+            ),
+        ),
+    ];
+    let last = rows.len() / 4;
+    let mut failures = Vec::new();
+    let (mut answers, mut errors, mut empty) = (0, 0, 0);
+    let routes = [
+        (no_tenant(), "listed", &on),
+        (no_tenant(), "looked up", &looks_up),
+        (team, "team-b", &on),
+    ];
+    for (org, name, engine) in routes {
+        for (window, params) in &windows {
+            let rows = match name {
+                "listed" => rows,
+                _ => &rows[rows.len() - last..],
+            };
+            let asked: Vec<_> = rows.iter().collect();
+            let done = side_by_side(&asked, 4, async |(query, form)| {
+                let expr = parse(query).expect("parse");
+                let (asked, warned) = asked_of(query, window, name);
+                let evaluated = parse(&asked).expect("parse");
+                let (pushed, evaluated) = futures::join!(
+                    engine.query_explained(&org, &expr, params),
+                    off.query_explained(&org, &evaluated, params)
+                );
+                let at = format!("{name} {window}: {query}");
+                // At one point, a side pinned at the end is read as the other,
+                // where both are of one function.
+                let form = &match *window {
+                    "one point"
+                        if query.contains("@ end()") && query.matches("rate(").count() != 1 =>
+                    {
+                        form.replace("two reads", "one read")
+                    }
+                    _ => form.to_string(),
+                };
+                let (pushed, evaluated) = match (pushed, evaluated) {
+                    (Err(pushed), Err(evaluated)) => {
+                        let same = pushed.to_string() == evaluated.to_string();
+                        let told = format!("{at}: {pushed}, in process {evaluated}");
+                        return (1, (!same).then_some(told));
+                    }
+                    (Ok(pushed), Ok(evaluated)) => (pushed, evaluated),
+                    (pushed, evaluated) => {
+                        let (pushed, evaluated) = (pushed.map(|_| ()), evaluated.map(|_| ()));
+                        return (
+                            0,
+                            Some(format!("{at}: {pushed:?}, in process {evaluated:?}")),
+                        );
+                    }
+                };
+                let points = as_returned(&evaluated.0);
+                let mut wrong = String::new();
+                let given = as_returned(&pushed.0);
+                if given != points {
+                    let apart = given.iter().zip(&points).find(|(one, other)| one != other);
+                    wrong += &format!("differs: {apart:?}; ");
+                }
+                let (told, want) = (pushed.1.base_messages(), evaluated.1.base_messages());
+                // The one the evaluator gives is not told.
+                let unwarned =
+                    told.0.is_empty() && told.1.is_empty() && want.0.len() + want.1.len() == 1;
+                if !(if warned { unwarned } else { told == want }) {
+                    wrong += &format!("annotations {told:?}, in process {want:?}; ");
+                }
+                let declined = pushed.2.stages.iter();
+                let declined = declined.filter(|stage| stage.sql.starts_with("declined"));
+                let passed = query.contains("y_total") || query.contains("w_total");
+                if passed && *window == "one point" && declined.count() > 0 {
+                    wrong += "read in; ";
+                }
+                let sent = pushed
+                    .2
+                    .stages
+                    .iter()
+                    .filter(|stage| stage.name == "pushed_aggregate");
+                let forms: Vec<String> = sent
+                    .filter(|stage| stage.sql.contains(" AS matched"))
+                    .map(|stage| p8b_form(&stage.sql))
+                    .collect();
+                // Beside a histogram met at a level: there, then raw.
+                let met = query.contains("topk(1")
+                    || query.contains("sum(rate(a_total") && name != "looked up";
+                let twice = met
+                    && query.contains("on () group_left ()")
+                    && matches!(*window, "level" | "filled");
+                if forms.len() != 1 + usize::from(twice) {
+                    wrong += &format!("{} pushed; ", forms.len());
+                }
+                if !forms.is_empty() && forms.iter().any(|sent| sent != form) || forms.is_empty() {
+                    wrong += &format!("sent {forms:?}, want {form}");
+                }
+                let kind = if points.is_empty() { 2 } else { 0 };
+                (kind, (!wrong.is_empty()).then(|| format!("{at}: {wrong}")))
+            })
+            .await;
+            for (kind, failure) in done {
+                match kind {
+                    0 => answers += 1,
+                    1 => errors += 1,
+                    _ => empty += 1,
+                }
+                failures.extend(failure);
+            }
+        }
+    }
+    built.finish().await;
+    eprintln!("{test}: {} queries", rows.len());
+    eprintln!("{test}: {answers} answers, {empty} empty, {errors} errors");
+    assert!(failures.is_empty(), "{test}:\n{}", failures.join("\n"));
+    (answers, empty, errors)
+}
+
+/// **T-P8b-1 (issue #989 step P8b): every way two results are combined
+/// answers as the evaluator does**, bit for bit and in its order, or fails
+/// with its error; and each query's statement has the form its labels call
+/// for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combination_of_two_results_answers_as_in_process() {
+    skip_unless_live!();
+    const COMPARISONS: [&str; 6] = ["==", "!=", ">", "<", ">=", "<="];
+    let (plain, checked, added) = ("one read", "one read, checked", "one read, checked, added");
+    let mut rows: Vec<(String, &str)> = Vec::new();
+    let mut add = |form, query: String| rows.push((query, form));
+    let (left, right) = ("rate(a_total[5m])", "rate(b_total[5m])");
+    let (load, seen) = ("rate(load_total[5m])", "rate(seen_total[5m])");
+    for op in ["+", "-", "*", "/"].into_iter().chain(COMPARISONS) {
+        add(plain, format!("sum by (ns) ({left} {op} {right})"));
+        add(
+            plain,
+            format!("sum by (pod) ({left} {op} on (pod) {right})"),
+        );
+        add(
+            added,
+            format!("sum by (node) ({load} {op} on (pod) group_left (node) {seen})"),
+        );
+        add(
+            added,
+            format!("sum by (node, ns) ({seen} {op} on (pod) group_right (node) {load})"),
+        );
+        if COMPARISONS.contains(&op) {
+            add(plain, format!("sum by (ns) ({left} {op} bool {right})"));
+            add(
+                plain,
+                format!("sum by (ns) ({left} {op} ignoring () {right})"),
+            );
+            add(
+                plain,
+                format!("sum by (__type__) (rate(typed_total[5m]) {op} rate(typed_too_total[5m]))"),
+            );
+            add(
+                added,
+                format!("sum by (node) ({load} {op} bool on (pod) group_left (node) {seen})"),
+            );
+        }
+    }
+    for agg in AGGREGATIONS {
+        add(
+            plain,
+            aggregated(agg, "by (ns) ", &format!("{left} / {right}")),
+        );
+        let copied = format!("{load} * on (pod) group_left (node) {seen}");
+        add(added, aggregated(agg, "by (node) ", &copied));
+    }
+    // The functions of step P7a whose answers are the evaluator's bits; its
+    // other six are held to a distance, by that step's own tests.
+    for func in [
+        "max_over_time(M[5m])",
+        "min_over_time(M[5m])",
+        "sum_over_time(M[5m])",
+        "count_over_time(M[5m])",
+        "last_over_time(M[5m])",
+        "present_over_time(M[5m])",
+        "quantile_over_time(0.9, M[5m])",
+        "changes(M[5m])",
+        "resets(M[5m])",
+        "idelta(M[5m])",
+    ] {
+        let of = |metric: &str| func.replace('M', metric);
+        // Without the two readings at one time and the 0 beside −0, which
+        // step P7a declares.
+        let other = r#"b_total{pod!~"p5|z1"}"#;
+        let (this, other) = (of("a_total"), of(other));
+        add(plain, format!("sum by (ns) ({this} / {other})"));
+        add("two reads", format!("sum by (ns) ({this} >= {right})"));
+        let (many, one) = (of("load_total"), of("seen_total"));
+        add(
+            added,
+            format!("max by (node) ({many} * on (pod) group_left (node) {one})"),
+        );
+    }
+    for agg in AGGREGATIONS {
+        add(
+            plain,
+            aggregated(agg, "by (ns) ", &format!("{left} / {right}")),
+        );
+        let copied = format!("{load} * on (pod) group_left (node) {seen}");
+        add(added, aggregated(agg, "by (node) ", &copied));
+    }
+    for (form, query) in [
+        // Q3 to Q5: matching and grouping.
+        (plain, "sum(rate(a_total[5m]) / rate(b_total[5m]))"),
+        (
+            plain,
+            "sum without (pod) (rate(a_total[5m]) / rate(b_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (__type__) (rate(typed_total[5m]) / rate(typed_too_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (__type__) (rate(typed_total[5m]) > bool rate(typed_too_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (pod) (rate(a_total[5m]) - ignoring (ns) rate(b_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (rate(a_total[5m]) - ignoring (ns) rate(b_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (ns) (rate(load_total[5m]) * on (pod) group_left rate(seen_total[5m]))",
+        ),
+        (
+            added,
+            "sum without (cpu) (rate(load_total[5m]) * on (pod) group_left (uid, node) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(load_total[5m]) * on (pod) group_left (gone) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(load_total[5m]) * on () rate(seen_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (rate(load_total[5m]) * on () group_left rate(seen_total{uid=\"5\"}[5m]))",
+        ),
+        (
+            plain,
+            "sum by (pod) (rate(a_total[5m]) + on (__name__, pod) rate(a_total[5m]))",
+        ),
+        // Q7: one selector twice, and a part of one metric over the whole.
+        (plain, "sum by (ns) (rate(a_total[5m]) / rate(a_total[5m]))"),
+        (
+            plain,
+            "sum by (ns) (rate(load_total{cpu=\"x\"}[5m]) / rate(load_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns, cpu) (rate(load_total{cpu=\"x\"}[5m]) / on (pod, cpu) rate(load_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (rate(load_total{cpu=\"x\"}[5m]) / ignoring (cpu, node) rate(load_total{cpu!=\"x\"}[5m]))",
+        ),
+        // Q1, Q6, Q8: two reads.
+        (
+            "two reads",
+            "sum by (ns) (rate(load_total[5m]) / rate(load_total[15m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(load_total[5m]) / rate(load_total[5m] offset 10m))",
+        ),
+        (
+            "two reads, checked, added",
+            "sum by (node) (rate(load_total[5m] offset 10m) * on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (irate(a_total[5m]) == rate(b_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (increase(a_total[5m]) / rate(b_total[5m]))",
+        ),
+        (
+            plain,
+            "sum by (ns) (irate(a_total[5m]) <= irate(b_total[5m]))",
+        ),
+        // Q6 with M4: each side's reading of the wrong step is its own.
+        (
+            "two reads, checked",
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m] @ end()))",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m] offset 5m))",
+        ),
+        // M2 to M9.
+        (
+            added,
+            "sum by (node) (rate(load_total[5m]) * on (pod) group_left (node) rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (ns) (rate(load_total[5m]) > on (pod) group_left rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) / on (pod) group_left rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (ns) (rate(load_total[5m]) * on (pod) group_left rate(off_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) - on (pod) rate(off_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(load_total[5m]) / on (pod) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(turn_total[5m]) / on (pod) rate(seen_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(same_total[5m]) > on (pod) rate(late_total[5m]))",
+        ),
+        (
+            added,
+            "sum by (node) (rate(turn_total[5m]) * on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        (
+            added,
+            "sum by (node) (rate(same_total[5m]) * on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        (
+            added,
+            "sum by (pod) (rate(turn_total[5m]) > on (pod) group_left (node) rate(seen_total[5m]))",
+        ),
+        // Two ranges a level rounds alike; and beside a histogram of another
+        // selector, for which the request is read raw.
+        (
+            "two reads",
+            "sum by (ns) (rate(a_total[4m30s]) / rate(b_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(a_total[4m30s]) / rate(b_total[5m])) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        // R14, R15: a histogram met, and one in a series that matches nothing.
+        (plain, "sum by (ns) (rate(h_total[5m]) + rate(b_total[5m]))"),
+        (plain, "sum by (ns) (rate(g_total[5m]) + rate(b_total[5m]))"),
+        (
+            "two reads",
+            "sum by (ns) (rate(h_total[5m]) + irate(b_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(b_total[5m]) + irate(g_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (rate(b_total[5m]) + irate(h_total[5m]))",
+        ),
+        // R15 beside another read at a level, which counts every selector's
+        // histograms; and a wrong match told only once the request is raw.
+        (
+            "two reads",
+            "sum by (ns) (increase(g_total[5m]) + rate(b_total[5m])) + on () group_left () sum(rate(a_total[5m]))",
+        ),
+        (
+            checked,
+            "sum by (pod) (rate(late_total[5m]) / on (pod) rate(twice_total[5m])) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        // R15, floats and histograms in the one that matches nothing, alone
+        // and where the request is raw for another selector's.
+        (plain, "sum by (ns) (rate(x_total[5m]) + rate(b_total[5m]))"),
+        (
+            plain,
+            "sum by (ns) (rate(x_total[5m]) + rate(b_total[5m])) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        (
+            "two reads",
+            "sum by (ns) (max_over_time(x_total[5m]) + rate(b_total[5m]))",
+        ),
+        // R14: a histogram the request's one point does not reach.
+        (plain, "sum by (ns) (rate(y_total[5m]) + rate(b_total[5m]))"),
+        // R15 where a match can be wrong: every series is read, so it is met.
+        (
+            "two reads, checked",
+            "sum by (pod) (increase(g_total[5m]) / on (pod) rate(seen_total[5m]))",
+        ),
+    ] {
+        add(form, query.to_string());
+    }
+    // R15: a histogram in a series that matches nothing is not met. The
+    // evaluator meets it, and then reads the query raw; its answer at a level
+    // is the one without that series.
+    // Beside another read at a level it is counted where the cache lists it.
+    let unmet = |query: &str, window: &str, name: &str| match window {
+        "level" | "filled" if name == "looked up" && query.contains("sum(rate(a_total") => {
+            query.replace("(g_total[5m])", "(g_total{ns=\"n0\"}[5m])")
+        }
+        "level" | "filled" => query.replace("rate(g_total[5m])", "rate(g_total{ns=\"n0\"}[5m])"),
+        _ => query.to_string(),
+    };
+    // Raw, or turned raw, the answer is the evaluator's and its warning or
+    // information about the series that holds both is not: no reading of it is read. At a level,
+    // the answer without it.
+    let mixed = |query: &str, window: &str| {
+        let raw = !matches!(window, "level" | "filled") || query.contains("topk(1");
+        (query.contains("x_total"), raw)
+    };
+    let asked_of = |query: &str, window: &str, name: &str| {
+        let asked = unmet(query, window, name);
+        match mixed(query, window) {
+            (true, false) => (asked.replace("x_total[", "x_total{ns=\"n0\"}["), false),
+            (mixed, _) => (asked, mixed),
+        }
+    };
+    let (answers, _, errors) = p8b_compared("T-P8b-1", DB_P8B.name(), &rows, asked_of).await;
+    assert!(
+        answers > 300 && errors > 30,
+        "{answers} answers, {errors} errors"
+    );
+}
+
+/// **T-P8b2-1 (issue #989 step P8b2): a plain metric on either side of a
+/// pair, and numbers on a side and on the result, answer as the evaluator
+/// does**, bit for bit and in its order, or fail with its error; and each
+/// query's statement has the form its labels and its reads call for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_combination_with_a_plain_metric_answers_as_in_process() {
+    skip_unless_live!();
+    const COMPARISONS: [&str; 6] = ["==", "!=", ">", "<", ">=", "<="];
+    let (plain, checked, added) = ("one read", "one read, checked", "one read, checked, added");
+    let two = "two reads";
+    let mut rows: Vec<(String, &str)> = Vec::new();
+    let mut add = |form, query: String| rows.push((query, form));
+    for op in ["+", "-", "*", "/"].into_iter().chain(COMPARISONS) {
+        for query in [
+            format!("sum by (ns) (a_total {op} b_total)"),
+            format!("sum by (pod) (a_total {op} on (pod) b_total)"),
+        ] {
+            add(plain, query);
+        }
+        for query in [
+            format!("sum by (ns) (rate(a_total[5m]) {op} b_total)"),
+            format!("sum by (ns) (a_total {op} rate(b_total[10m]))"),
+        ] {
+            add(two, query);
+        }
+        for query in [
+            format!("sum by (node) (load_total {op} on (pod) group_left (node) seen_total)"),
+            format!("sum by (node, ns) (seen_total {op} on (pod) group_right (node) load_total)"),
+        ] {
+            add(added, query);
+        }
+        if COMPARISONS.contains(&op) {
+            for query in [
+                format!("sum by (ns) (a_total {op} bool b_total)"),
+                format!("sum by (ns) (a_total {op} bool 2 * b_total)"),
+            ] {
+                add(plain, query);
+            }
+        }
+    }
+    for agg in AGGREGATIONS {
+        for (form, clause, over) in [
+            (plain, "by (ns) ", "a_total / b_total"),
+            (two, "by (ns) ", "irate(a_total[5m]) - b_total"),
+            (
+                added,
+                "by (node) ",
+                "load_total * on (pod) group_left (node) seen_total",
+            ),
+        ] {
+            add(form, aggregated(agg, clause, over));
+        }
+    }
+    for (form, query) in [
+        // A3: times apart, a side pinned in a range, and both.
+        (two, "sum by (ns) (a_total offset 7s / b_total)"),
+        (two, "sum by (ns) (a_total / b_total offset 10m)"),
+        (two, "sum by (ns) (a_total offset 10m / b_total offset 7s)"),
+        (two, "sum by (ns) (a_total @ end() / b_total)"),
+        (two, "sum by (ns) (a_total / b_total @ end())"),
+        (plain, "sum by (ns) (a_total @ end() / b_total @ end())"),
+        (
+            two,
+            "sum by (ns) (rate(a_total[5m] @ end()) / (b_total @ end()))",
+        ),
+        // A2: a function of the database's own, which reads its own column of
+        // a level.
+        (two, "sum by (ns) (max_over_time(a_total[5m]) / b_total)"),
+        // A4, A5: one metric.
+        (plain, "sum by (ns) (a_total / a_total)"),
+        (plain, r#"sum by (ns) (load_total{cpu="x"} / load_total)"#),
+        (
+            plain,
+            r#"sum by (ns) (load_total{cpu="x"} / ignoring (cpu, node) load_total{cpu!="x"})"#,
+        ),
+        (two, "sum by (ns) (rate(a_total[5m]) / a_total)"),
+        // A6: the name in a match; the type and the unit.
+        (plain, "sum by (pod) (a_total + on (__name__, pod) a_total)"),
+        (
+            plain,
+            "sum by (pod) (100 * a_total + on (__name__, pod) a_total)",
+        ),
+        (plain, "sum by (__type__) (typed_total / typed_too_total)"),
+        (plain, "sum by (__type__) (typed_total >= typed_too_total)"),
+        (
+            plain,
+            "sum by (__type__) (typed_total * 2 >= typed_too_total)",
+        ),
+        (
+            plain,
+            "sum by (__type__) ((typed_total >= typed_too_total) * 2)",
+        ),
+        (plain, "sum without (pod) (a_total / b_total)"),
+        (plain, "sum(a_total / b_total)"),
+        // Matching and grouping.
+        (
+            checked,
+            "sum by (ns) (load_total * on (pod) group_left seen_total)",
+        ),
+        (
+            added,
+            "sum without (cpu) (load_total * on (pod) group_left (uid, node) seen_total)",
+        ),
+        (checked, "sum by (pod) (load_total * on () seen_total)"),
+        (
+            plain,
+            r#"sum by (ns) (load_total * on () group_left seen_total{uid="5"})"#,
+        ),
+        // C5: replaced after a stale marker, never two at a step.
+        (
+            checked,
+            "sum by (pod) (load_total * on (pod) group_left swap_total)",
+        ),
+        (
+            checked,
+            "sum by (pod) (same_total{node=\"x\"} / on (pod) swap_total)",
+        ),
+        // C6: a wrong match, for as long as both readings stand: at the one
+        // point, but not a minute later, when the old one is five minutes old.
+        (
+            checked,
+            "sum by (pod) (load_total * on (pod) group_left moved_total)",
+        ),
+        (
+            checked,
+            "sum by (pod) (load_total offset -1m * on (pod) group_left moved_total offset -1m)",
+        ),
+        (checked, "sum by (pod) (late_total / on (pod) twice_total)"),
+        (
+            checked,
+            "sum by (ns) (load_total > on (pod) group_left twice_total)",
+        ),
+        (checked, "sum by (pod) (turn_total / on (pod) seen_total)"),
+        (checked, "sum by (pod) (same_total > on (pod) late_total)"),
+        (checked, "sum by (pod) (late_total - on (pod) off_total)"),
+        (
+            added,
+            "sum by (pod) (turn_total > on (pod) group_left (node) seen_total)",
+        ),
+        (
+            added,
+            "sum by (node) (same_total * on (pod) group_left (node) seen_total)",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (late_total / on (pod) rate(twice_total[5m]))",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (rate(late_total[5m]) / on (pod) twice_total)",
+        ),
+        (
+            "two reads, checked",
+            "sum by (pod) (late_total / on (pod) (twice_total @ end()))",
+        ),
+        // D1 to D8: a native histogram that matches, and one that does not.
+        (plain, "sum by (ns) (h_total + b_total)"),
+        (plain, "sum by (ns) (b_total - h_total)"),
+        (plain, "sum by (ns) (g_total + b_total)"),
+        (two, "sum by (ns) (b_total + h_total @ end())"),
+        (two, "sum by (ns) (rate(h_total[5m]) + b_total)"),
+        (two, "sum by (ns) (rate(b_total[5m]) + h_total)"),
+        (two, "sum by (ns) (rate(h_total[5m]) + h_total)"),
+        (two, "sum by (ns) (irate(h_total[5m]) + b_total)"),
+        (two, "sum by (ns) (rate(b_total[5m]) + h_total offset 7s)"),
+        (two, "sum by (ns) (rate(b_total[5m]) + g_total offset 7s)"),
+        (plain, "sum by (ns) (x_total + b_total)"),
+        (plain, "sum by (ns) ((g_total > 0) / b_total)"),
+        (plain, "sum by (ns) (y_total + b_total)"),
+        (plain, "sum by (ns) (w_total + b_total)"),
+        (checked, "sum by (pod) (h_total * on () b_total)"),
+        // D4: in a third selector alone.
+        (
+            plain,
+            "sum by (ns) (a_total / b_total) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        (
+            two,
+            "sum by (ns) (rate(a_total[4m]) / b_total) + on () group_left () topk(1, max_over_time(h_total[5m]))",
+        ),
+        // N1 to N7: numbers.
+        (plain, "sum by (ns) (100 * a_total / b_total)"),
+        (plain, "sum by (ns) (a_total / (b_total * 1024))"),
+        (plain, "sum by (ns) (-a_total / b_total)"),
+        // `z6`: 0 beside -0, and the other way round.
+        (plain, "count by (ns) (a_total == -1 * b_total)"),
+        (plain, "sum by (ns) (a_total / b_total * 100)"),
+        (plain, "sum by (ns) (1 - a_total / b_total)"),
+        (plain, "count by (ns) (a_total / b_total > 0.9)"),
+        (plain, "count by (ns) (0.9 < a_total / b_total)"),
+        (plain, "sum by (ns) (a_total / b_total > bool 0.9)"),
+        (plain, "sum by (ns) (a_total / (b_total > 0))"),
+        (plain, "sum by (ns) (a_total / (b_total != 0))"),
+        (plain, "sum by (ns) ((a_total > bool 1) * b_total)"),
+        (plain, "sum by (ns) ((a_total > 300) - (b_total < 900))"),
+        (plain, "avg by (ns) (100 * a_total / (b_total > 0) > 90)"),
+        (plain, "sum by (ns) ((a_total * 2) / a_total)"),
+        (plain, "sum by (ns) ((a_total > 300) / a_total)"),
+        (plain, "sum by (ns) ((a_total > b_total) / 3)"),
+        (plain, "sum by (ns) ((a_total > b_total) > 300)"),
+        (
+            plain,
+            "sum by (ns) (rate(a_total[5m]) / rate(b_total[5m]) * 100)",
+        ),
+        (
+            plain,
+            "sum by (ns) (100 * rate(a_total[5m]) / (rate(b_total[5m]) > 0))",
+        ),
+        (two, "sum by (ns) (rate(a_total[5m]) / b_total * 100 > 1)"),
+        (
+            two,
+            "sum by (ns) (8 * rate(a_total[5m]) - (b_total > 300) / 2)",
+        ),
+        (
+            added,
+            "sum by (node) (2 * load_total * on (pod) group_left (node) seen_total / 7)",
+        ),
+        (
+            added,
+            "sum by (node) (load_total * on (pod) group_left (node) (seen_total > 300) > 90)",
+        ),
+        (
+            added,
+            "sum by (node) ((seen_total > 300) * on (pod) group_right (node) load_total)",
+        ),
+        // An error, or a histogram, under a number.
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) twice_total * 100)",
+        ),
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) twice_total > 90)",
+        ),
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) twice_total > bool 1e300)",
+        ),
+        (
+            checked,
+            "sum by (pod) (late_total / on (pod) (twice_total > 1e300))",
+        ),
+        (
+            checked,
+            "sum by (pod) ((late_total > 1e300) / on (pod) twice_total)",
+        ),
+        (
+            checked,
+            "sum by (ns) (load_total * on (pod) group_left twice_total * 100 > 90)",
+        ),
+        (plain, "sum by (ns) (h_total * 2 + b_total)"),
+        (plain, "sum by (ns) (h_total + b_total > 1e300)"),
+        (plain, "stddev by (ns) (h_total + b_total)"),
+        (two, "stddev by (ns) (rate(b_total[5m]) + h_total)"),
+        // Unlike over `h_total` alone, none counts it or passes it over.
+        (plain, "count by (ns) (h_total * b_total)"),
+        (plain, "min by (ns) (h_total * 2 + b_total)"),
+        (plain, "max by (ns) (h_total != b_total)"),
+    ] {
+        add(form, query.to_string());
+    }
+    // A histogram in a series that matches nothing is not met, where the
+    // evaluator reads the metric raw for it: it is asked for the one that
+    // matches.
+    // Read raw it is asked all, and says of the histogram that `> 0` left it out.
+    let asked_of = |query: &str, window: &str, _: &str| {
+        if query.contains("(g_total > 0)") && !matches!(window, "level" | "filled") {
+            return (query.to_string(), true);
+        }
+        let matching = ["g_total", "x_total"]
+            .iter()
+            .fold(query.to_string(), |asked, name| {
+                asked.replace(name, &format!(r#"{name}{{ns="n0"}}"#))
+            });
+        (matching, false)
+    };
+    let (answers, _, errors) = p8b_compared("T-P8b2-1", DB_P8B2.name(), &rows, asked_of).await;
+    assert!(
+        answers > 500 && errors > 30,
+        "{answers} answers, {errors} errors"
+    );
+}
+
+// ------------------------------------------------- issue #989, step P6b
+
+/// **T-P6b-1 (issue #989 step P6b): the members `topk`, `bottomk` and
+/// `limitk` keep are the evaluator's**, their bits, their labels, their order
+/// at one point and their annotations, over a plain metric, a range function
+/// and a pair; ties, NaN, infinities, a pod replaced, a wrong match and native
+/// histograms among them, for two tenants, the series listed and looked up.
+/// Each query's statement keeps members itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p6b_1_the_members_kept_are_the_evaluators() {
+    skip_unless_live!();
+    let end = p_end();
+    let db = DB_P6B.name();
+    let team = tenant("team-b");
+    let built = build(
+        db,
+        DEFAULTS,
+        &p8b_land(db, end),
+        end - 5 * HOUR,
+        end,
+        std::slice::from_ref(&team),
+    )
+    .await;
+    // `limitk` is an experimental function.
+    let config = || {
+        let mut config = engine_config(db);
+        config.experimental_functions = true;
+        config
+    };
+    let engine = async |labels: Arc<LabelCache>| {
+        MetricsEngine::new(built.client().await, labels, config())
+            .with_rollup_levels(Arc::clone(&built.slot))
+    };
+    let unread = Arc::new(LabelCache::new(built.client().await, cache_config(db)));
+    let on = engine(Arc::clone(&built.cache)).await;
+    let off = engine(Arc::clone(&built.cache)).await.without_push();
+    let looks_up = engine(unread).await;
+    let mid = end - 2 * HOUR;
+    let level = (end - 3 * HOUR - 30 * MIN, end - 20 * MIN);
+    let windows = [
+        ("raw", range(mid - 12 * MIN, mid + 12 * MIN, SCRAPE)),
+        ("raw, before", range(mid - HOUR, mid - 40 * MIN, SCRAPE)),
+        ("one point", range(mid + 4 * MIN, mid + 4 * MIN, 0)),
+        ("level", range(level.0, level.1, MIN)),
+        ("filled", range(level.0 + 30_000, level.1 - 30_000, 30_000)),
+    ];
+    let (left, right) = ("rate(a_total[5m])", "rate(b_total[5m])");
+    let (load, seen) = ("rate(load_total[5m])", "rate(seen_total[5m])");
+    // What is kept from: how many of a step's members are ties, NaN or
+    // infinite is the corpus' (`P8B_VALUES`).
+    let over = [
+        left.to_string(),
+        format!("{left} * 0"),
+        format!("{left} > 0"),
+        format!("-{left}"),
+        "irate(b_total[5m])".to_string(),
+        "increase(b_total[5m])".to_string(),
+        "rate({__name__=~\"a_total|b_total\"}[5m])".to_string(),
+        "rate(a_total[5m] @ end())".to_string(),
+        "rate(a_total[5m] offset 10m)".to_string(),
+        format!("{left} / {right}"),
+        format!("{left} - {left}"),
+        format!("{left} > {right}"),
+        format!("{left} > bool {right}"),
+        format!("{left} / on (pod) {right}"),
+        format!("{left} - ignoring (ns) {right}"),
+        "rate(typed_total[5m]) + rate(typed_too_total[5m])".to_string(),
+        "rate(typed_total[5m]) >= rate(typed_too_total[5m])".to_string(),
+        format!("{load} * on (pod) group_left {seen}"),
+        format!("{load} * on (pod) group_left (node) {seen}"),
+        format!("{seen} < on (pod) group_right (node) {load}"),
+        // Every member a tie, its "one" side's series another by pod.
+        format!("{load} > bool on (pod) group_left (node) {seen}"),
+        format!("{load} * on (pod) group_left (uid, node) {seen}"),
+        format!("{load} / rate(load_total[5m] offset 10m)"),
+        // A wrong match, and one series after the other.
+        "rate(late_total[5m]) / on (pod) rate(twice_total[5m])".to_string(),
+        "rate(turn_total[5m]) / on (pod) rate(seen_total[5m])".to_string(),
+        "rate(turn_total[5m]) * on (pod) group_left (node) rate(seen_total[5m])".to_string(),
+        // Native histograms.
+        "rate(h_total[5m])".to_string(),
+        "rate(x_total[5m])".to_string(),
+        "rate(h_total[5m]) + rate(b_total[5m])".to_string(),
+        // A plain metric.
+        "b_total".to_string(),
+        "a_total * 0".to_string(),
+        "a_total / 7 > 3".to_string(),
+        "a_total > bool 0".to_string(),
+        "b_total offset 7s".to_string(),
+        "{__name__=~\"a_total|b_total\"}".to_string(),
+        // Two metrics, found by the label index.
+        "{cpu=\"x\"}".to_string(),
+        "rate({cpu=\"x\"}[5m])".to_string(),
+        "swap_total".to_string(),
+        "h_total".to_string(),
+        "x_total".to_string(),
+        "h_total * 2".to_string(),
+        "a_total / b_total".to_string(),
+        "a_total > b_total".to_string(),
+        "rate(a_total[5m]) / b_total".to_string(),
+        // Whose name a result has.
+        "a_total > on (pod) b_total".to_string(),
+        "a_total > on (pod, __name__) a_total / 2".to_string(),
+        "a_total >= ignoring (ns) b_total".to_string(),
+        "load_total > on (pod) group_left (node) seen_total".to_string(),
+        "load_total * on (pod) group_left (__name__) seen_total".to_string(),
+        "seen_total < on (pod) group_right (__name__, node) load_total".to_string(),
+        "load_total * on (pod) group_left (node) seen_total".to_string(),
+        "load_total * on (pod) group_left (node) twice_total".to_string(),
+        "last_over_time(b_total[5m])".to_string(),
+    ];
+    let mut queries = Vec::new();
+    for under in &over {
+        for pick in ["topk", "bottomk"] {
+            for (clause, keep) in [
+                ("", 1),
+                ("", 4),
+                ("by (ns) ", 2),
+                ("without (pod) ", 1),
+                ("", 1000),
+            ] {
+                queries.push(format!("{pick} {clause}({keep}, {under})"));
+            }
+        }
+        for (clause, keep) in [("", 3), ("by (ns) ", 2)] {
+            queries.push(format!("limitk {clause}({keep}, {under})"));
+        }
+    }
+    for query in [
+        // What is around it reads the kept members in the evaluator's order.
+        "stddev(topk(5, rate(b_total[5m]) / 7))",
+        "stddev(bottomk(5, rate(a_total[5m]) / rate(b_total[5m])))",
+        "sum(topk(5, rate(a_total[5m]) / rate(b_total[5m])))",
+        "sort(topk(3, rate(b_total[5m])))",
+        "topk(3, rate(b_total[5m])) / 8",
+        "topk(2, rate(a_total[5m])) or topk(2, rate(b_total[5m]))",
+        "a_total and topk(2, rate(a_total[5m] @ end()))",
+        "label_replace(topk(2, rate(a_total[5m])), \"was\", \"$1\", \"__name__\", \"(.*)\")",
+        "label_replace(topk(2, rate(a_total[5m]) > rate(b_total[5m])), \"was\", \"$1\", \"__name__\", \"(.*)\")",
+        "topk(2 * 1.5, rate(b_total[5m]))",
+        "sum(topk(5, b_total / 7))",
+        "stddev(limitk(5, b_total / 7))",
+        "topk by (__name__) (2, {__name__=~\"a_total|b_total\"})",
+        "limitk by (__name__, ns) (1, {__name__=~\"a_total|b_total\"})",
+        "label_replace(limitk(2, b_total), \"was\", \"$1\", \"__name__\", \"(.*)\")",
+    ] {
+        queries.push(query.to_string());
+    }
+    let mut failures = Vec::new();
+    let (mut answers, mut errors, mut empty) = (0, 0, 0);
+    for (org, name, engine) in [
+        (no_tenant(), "listed", &on),
+        (no_tenant(), "looked up", &looks_up),
+        (team, "team-b", &on),
+    ] {
+        for (window, params) in &windows {
+            let done = side_by_side(&queries, 4, async |query| {
+                // Only the label cache resolves a pattern of the name.
+                if name == "looked up" && query.contains("__name__=~") {
+                    return (3, None);
+                }
+                let expr = parse(query).expect("parse");
+                let (kept, evaluated) = futures::join!(
+                    engine.query_explained(&org, &expr, params),
+                    off.query_explained(&org, &expr, params)
+                );
+                let at = format!("{name} {window}: {query}");
+                match (kept, evaluated) {
+                    (Err(kept), Err(evaluated)) => {
+                        let same = kept.to_string() == evaluated.to_string();
+                        (
+                            1,
+                            (!same).then(|| format!("{at}: {kept}, in process {evaluated}")),
+                        )
+                    }
+                    (Ok(kept), Ok(evaluated)) => {
+                        let mut wrong = String::new();
+                        // No answer writes a NaN's sign.
+                        let told = |answer| -> Vec<String> {
+                            let lines = as_returned(answer).into_iter();
+                            lines
+                                .map(|line| line.replace("fff8000000000000", "7ff8000000000000"))
+                                .collect()
+                        };
+                        let (given, want) = (told(&kept.0), told(&evaluated.0));
+                        if given != want {
+                            let apart = given.iter().zip(&want).find(|(one, other)| one != other);
+                            wrong +=
+                                &format!("{} series for {}, {apart:?}; ", given.len(), want.len());
+                        }
+                        let (told, notes) = (kept.1.base_messages(), evaluated.1.base_messages());
+                        if told != notes {
+                            wrong += &format!("annotations {told:?}, in process {notes:?}; ");
+                        }
+                        let picks = kept.2.stages.iter();
+                        let picks = picks
+                            .filter(|stage| stage.sql.contains(" AS kept,"))
+                            .count();
+                        let asked = ["topk", "bottomk", "limitk"];
+                        if picks < asked.map(|word| query.matches(word).count()).iter().sum() {
+                            wrong += &format!("{picks} statements keep members; ");
+                        }
+                        let kind = if want.is_empty() { 2 } else { 0 };
+                        (kind, (!wrong.is_empty()).then(|| format!("{at}: {wrong}")))
+                    }
+                    (kept, evaluated) => {
+                        let (kept, evaluated) = (kept.map(|_| ()), evaluated.map(|_| ()));
+                        (0, Some(format!("{at}: {kept:?}, in process {evaluated:?}")))
+                    }
+                }
+            })
+            .await;
+            for (kind, failure) in done {
+                match kind {
+                    0 => answers += 1,
+                    1 => errors += 1,
+                    2 => empty += 1,
+                    _ => {}
+                }
+                failures.extend(failure);
+            }
+        }
+    }
+    // A function whose last digits differ in the database: the choice is among
+    // the values it has there, which `sum without ()` gives one by one. No two
+    // are equal: that one gives equal ones in another order.
+    let mut among = 0;
+    for call in [
+        "avg_over_time(a_total{ns!~\"z.*\"}[5m])",
+        "stddev_over_time(a_total{ns!~\"z.*\"}[5m])",
+        "stdvar_over_time(a_total{ns!~\"z.*\"}[5m])",
+        "delta(a_total{ns!~\"z.*\"}[5m])",
+        "deriv(a_total{ns!~\"z.*\"}[5m])",
+        "predict_linear(a_total{ns!~\"z.*\"}[5m], 60)",
+    ] {
+        for (pick, (window, params)) in ["topk", "bottomk"]
+            .into_iter()
+            .flat_map(|pick| windows.iter().take(3).map(move |window| (pick, window)))
+        {
+            let answer = async |query: String| {
+                let expr = parse(&query).expect("parse");
+                let answer = on.query_explained(&no_tenant(), &expr, params).await;
+                let (answer, _, trace) = answer.expect("answer");
+                let keeps = |sql: &str| sql.contains(" AS kept,");
+                let picks = trace
+                    .stages
+                    .iter()
+                    .filter(|stage| keeps(&stage.sql))
+                    .count();
+                (as_returned(&answer), picks)
+            };
+            let (kept, picks) = answer(format!("{pick}(2, {call})")).await;
+            let (chosen, none) = answer(format!("{pick}(2, sum without () ({call}))")).await;
+            among += kept.len();
+            if kept != chosen || (picks, none) != (1, 0) {
+                failures.push(format!(
+                    "{window}: {pick}(2, {call}): {kept:?} for {chosen:?}"
+                ));
+            }
+        }
+    }
+    assert!(among > 60, "{among} series");
+    // A unit for each run of equal values of a kept series, as answered. The
+    // second's steps are closer than its samples: a request that is refused for
+    // its runs is answered today, though a member is left out at every step.
+    let (_, wide) = &windows[0];
+    let close = range(mid - 12 * MIN, mid + 12 * MIN, SCRAPE / 3);
+    let mut charged = Vec::new();
+    for (query, params, answered_today) in [
+        ("topk by (ns) (1, rate(a_total[5m]))", wide, false),
+        (
+            "topk(6, count_over_time(a_total{ns!~\"z.*\"}[20s]))",
+            &close,
+            true,
+        ),
+    ] {
+        let expr = parse(query).expect("parse");
+        let every = parse(&query.replace("topk(6, ", "topk(1000, ")).expect("parse");
+        let of = async |expr| {
+            let answer = off.query(&no_tenant(), expr, params).await;
+            let QueryResult::Matrix(series) = answer.expect("answer").0 else {
+                panic!("a matrix")
+            };
+            let next = |one: &(i64, f64), two: &(i64, f64)| {
+                one.0 + params.step_ms == two.0 && one.1.to_bits() == two.1.to_bits()
+            };
+            let runs = |points: &[(i64, f64)]| points.chunk_by(next).count() as u64;
+            let points: usize = series.iter().map(|kept| kept.points.len()).sum();
+            (
+                series.iter().map(|kept| runs(&kept.points)).sum::<u64>(),
+                points,
+            )
+        };
+        let ((units, kept), (_, members)) = (of(&expr).await, of(&every).await);
+        assert_eq!(
+            kept < members,
+            answered_today,
+            "{query}: {kept} of {members}"
+        );
+        charged.push(units);
+        let limited = |limit| {
+            let mut config = engine_config(db);
+            config.max_samples = limit;
+            config
+        };
+        for (limit, answered) in [(units, true), (units - 1, false)] {
+            let labels = Arc::clone(&built.cache);
+            let engine = MetricsEngine::new(built.client().await, labels, limited(limit));
+            let got = engine.query(&no_tenant(), &expr, params).await;
+            if got.is_ok() != answered {
+                failures.push(format!(
+                    "{query}, a limit of {limit}: {:?}",
+                    got.map(|_| ())
+                ));
+            }
+        }
+        let labels = Arc::clone(&built.cache);
+        let today = MetricsEngine::new(built.client().await, labels, limited(units - 1));
+        let got = today
+            .without_push()
+            .query(&no_tenant(), &expr, params)
+            .await;
+        if got.is_ok() != answered_today {
+            failures.push(format!("{query}, today: {:?}", got.map(|_| ())));
+        }
+    }
+    built.finish().await;
+    eprintln!("T-P6b-1: {answers} answers, {empty} empty, {errors} errors, {charged:?} units");
+    assert!(
+        failures.is_empty(),
+        "T-P6b-1: {}\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert!(
+        answers > 3000 && errors > 100,
+        "{answers} answers, {errors} errors"
+    );
 }

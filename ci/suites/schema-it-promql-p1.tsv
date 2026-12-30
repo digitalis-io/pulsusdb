@@ -4,9 +4,10 @@
 # within design r13 section 2's distances; the finer levels and raw
 # after a level; holes; the counter across the raw piece; a window
 # touching raw is raw. Reuses this job's container.
-# Issue #843 part 3: the two 8-day levels run in schema-it-promql-p2, with
-# pushed rate after them; read cache runs in schema-it-promql-p3.
-live_metrics_rollup	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test live_metrics_rollup -- --skip _at_7200s --skip _at_86400s
+# The tests that cost the most run in schema-it-promql-p2, with pushed
+# rate after them (ci/suites/live_metrics_rollup.parts); read cache runs in
+# schema-it-promql-p3.
+live_metrics_rollup	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/suite-part.sh rest -p pulsus-read --test live_metrics_rollup
 # Issue #635 part 4: `X-Scope-OrgID` through the real binary — pushes,
 # the header's rule on every metrics route, push suppression per
 # tenant, and every `/api/v1` route over two tenants' rows.
@@ -161,3 +162,5 @@ live_metric_writer	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19
 # histograms-only series land kind-2 rows carrying value_type = 1.
 # Reuses this job's ClickHouse 26.11 container.
 live_remote_write_hist	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test live_remote_write_hist
+# Every test of a suite divided into parts runs in exactly one job.
+suite_parts	pool	all		ci/checks/suite_parts.sh

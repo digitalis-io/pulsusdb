@@ -22,6 +22,11 @@ use super::stub_server::{Mode, Reply, StubServer};
 
 /// A client over `stubs`, in order, unzoned. Binds `rr = 0`.
 pub(crate) async fn stub_client(stubs: &[&StubServer]) -> ChClient {
+    stub_client_of(stubs, 4).await
+}
+
+/// [`stub_client`], sending at most `connections` statements at once.
+pub(crate) async fn stub_client_of(stubs: &[&StubServer], connections: usize) -> ChClient {
     let cfg = ChConnConfig {
         endpoints: stubs
             .iter()
@@ -32,7 +37,7 @@ pub(crate) async fn stub_client(stubs: &[&StubServer]) -> ChClient {
             })
             .collect(),
         database: "default".to_string(),
-        pool_size: 4,
+        pool_size: connections,
         query_timeout: Duration::from_secs(5),
         ..ChConnConfig::default()
     };

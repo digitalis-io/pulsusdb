@@ -13,7 +13,7 @@
 //! contract (both selectors of a binop query issue their fetches before
 //! either completes). Pure, DB-free coverage (exact-semantics goldens,
 //! SQL-plan snapshots) lives in `pulsus-promql`'s own test suite and
-//! `src/metrics/{sample_sql,sql}.rs`.
+//! `src/metrics/{render/sample,render/series,sql}.rs`.
 //!
 //! To run these:
 //!
@@ -210,7 +210,6 @@ fn engine_config(db: &str) -> MetricsConfig {
         distributed: false,
         // Issue #549: the shipped default — every suite here exercises
         // the configuration production runs.
-        grouped_push: true,
     }
 }
 
@@ -225,17 +224,18 @@ fn engine_config(db: &str) -> MetricsConfig {
 /// correct 57 — 12 series silent for >5m were wrongly still counted). The
 /// `cache_answerable()` fast path is deleted from the product
 /// (`pulsus-promql::plan::QueryPlan`) entirely, not merely narrowed
-/// further — every `count`/`group` query, instant or range, now always
-/// resolves -> fetches `metric_samples` -> evaluates, which is correct by
-/// construction (the evaluator applies the real 5-minute lookback per
-/// step, `pulsus-promql::eval::staleness`).
+/// further — here `count by (job) (up)` reads ClickHouse with the suite's
+/// 5-minute lookback applied: pushed, inside the grouped statement (#989
+/// step P4a-2); push off, by fetching `metric_samples` and evaluating (the
+/// evaluator applies the lookback per step, `pulsus-promql::eval::staleness`).
 ///
 /// This replacement proves exactly the silent-series-must-be-excluded case
 /// the old cache-only path could not: two `job="api"` series, one live and
 /// one silent for far longer than the 5-minute lookback, must count as
-/// `1`, not `2` — and the explain trace must show `sample_fetch` (real
-/// ClickHouse I/O), never a `cache_only` stage (that stage name no longer
-/// exists anywhere in this engine).
+/// `1`, not `2`, on both routes: pushed, the explain trace shows
+/// `grouped_fetch` (since #989 step P4a-2 a `count` is pushed whatever its
+/// series per group); push off, `sample_fetch`. Never a `cache_only` stage
+/// (that stage name no longer exists anywhere in this engine).
 #[tokio::test]
 async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
     skip_unless_live!();
@@ -321,7 +321,9 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
     cache.refresh().await.expect("refresh");
     assert!(cache.is_warm());
 
-    let engine = MetricsEngine::new(engine_client, cache, engine_config(db));
+    let push_off_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (push-off engine client)");
     let expr = parse("count by (job) (up)").expect("parse");
     let params = MetricQueryParams {
         start_ms: recent_bucket,
@@ -329,29 +331,62 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
         step_ms: 0,
         peer_view: None,
     };
-    let (result, _annotations, explain) = engine
-        .query_explained(&no_tenant(), &expr, &params)
-        .await
-        .expect("query_explained");
-    stage(&explain, "sample_fetch");
-    assert!(
-        explain.stages.iter().all(|s| s.name != "cache_only"),
-        "the cache_only stage no longer exists: {:#?}",
-        explain.stages
-    );
-    match result {
-        QueryResult::Vector(mut v) => {
-            v.sort_by(|a, b| a.labels.cmp(&b.labels));
-            assert_eq!(v.len(), 2, "expected two job groups, got {v:?}");
-            assert_eq!(v[0].labels, vec![("job".to_string(), "api".to_string())]);
-            assert_eq!(
-                v[0].value, 1.0,
-                "fp2 is silent for longer than the lookback and must be excluded"
-            );
-            assert_eq!(v[1].labels, vec![("job".to_string(), "web".to_string())]);
-            assert_eq!(v[1].value, 1.0);
+    // Pushed: the lookback applied in ClickHouse. Push off: the sample read
+    // (the store.rs inventory's window-rendering row) and the evaluator's
+    // lookback. Each must exclude fp2.
+    let engines = [
+        (
+            MetricsEngine::new(engine_client, Arc::clone(&cache), engine_config(db)),
+            "pushed_aggregate",
+            "sample_fetch",
+        ),
+        (
+            MetricsEngine::new(push_off_client, Arc::clone(&cache), engine_config(db))
+                .without_push(),
+            "sample_fetch",
+            "pushed_aggregate",
+        ),
+    ];
+    for (engine, route, not_route) in engines {
+        let (result, _annotations, explain) = engine
+            .query_explained(&no_tenant(), &expr, &params)
+            .await
+            .expect("query_explained");
+        stage(&explain, route);
+        assert!(
+            explain.stages.iter().all(|s| s.name != not_route),
+            "{route}: no {not_route} stage: {:#?}",
+            explain.stages
+        );
+        assert!(
+            explain.stages.iter().all(|s| s.name != "cache_only"),
+            "the cache_only stage no longer exists: {:#?}",
+            explain.stages
+        );
+        match result {
+            QueryResult::Vector(samples) => {
+                assert_eq!(
+                    samples.len(),
+                    2,
+                    "{route}: expected two job groups, got {samples:?}"
+                );
+                assert_eq!(
+                    samples[0].labels,
+                    vec![("job".to_string(), "api".to_string())]
+                );
+                assert_eq!(
+                    samples[0].value.to_bits(),
+                    1.0f64.to_bits(),
+                    "{route}: fp2 is silent for longer than the lookback and must be excluded"
+                );
+                assert_eq!(
+                    samples[1].labels,
+                    vec![("job".to_string(), "web".to_string())]
+                );
+                assert_eq!(samples[1].value.to_bits(), 1.0f64.to_bits(), "{route}");
+            }
+            other => panic!("{route}: expected Vector, got {other:?}"),
         }
-        other => panic!("expected Vector, got {other:?}"),
     }
 
     drop_database(&bootstrap, db).await;
@@ -362,8 +397,9 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
 /// carry `__name__` — the label-set propagation seam
 /// (`pulsus_promql::eval` -> `pulsus_read::metrics::exec::exec.rs`'s
 /// `with_metric_name`) exercised through the full fetch+evaluate path,
-/// not just the cache-only fast path the test above covers (which is an
-/// aggregation, `count by (job)`, and correctly has *no* `__name__`).
+/// not just the aggregation the test above covers (`count by (job)`, read
+/// as `grouped_fetch` pushed and `sample_fetch` push off, and correctly
+/// with *no* `__name__`).
 #[tokio::test]
 async fn bare_selector_query_keeps_metric_name_end_to_end() {
     skip_unless_live!();
@@ -429,13 +465,14 @@ async fn bare_selector_query_keeps_metric_name_end_to_end() {
         .expect("query")
         .0
     {
-        QueryResult::Vector(v) => {
-            assert_eq!(v.len(), 1);
+        QueryResult::Vector(samples) => {
+            assert_eq!(samples.len(), 1);
             assert!(
-                v[0].labels
+                samples[0]
+                    .labels
                     .contains(&("__name__".to_string(), "up".to_string())),
                 "bare selector must keep __name__: {:?}",
-                v[0].labels
+                samples[0].labels
             );
         }
         other => panic!("expected Vector, got {other:?}"),
@@ -449,12 +486,12 @@ async fn bare_selector_query_keeps_metric_name_end_to_end() {
         .expect("query")
         .0
     {
-        QueryResult::Vector(v) => {
-            assert_eq!(v.len(), 1);
+        QueryResult::Vector(samples) => {
+            assert_eq!(samples.len(), 1);
             assert!(
-                !v[0].labels.iter().any(|(k, _)| k == "__name__"),
+                !samples[0].labels.iter().any(|(k, _)| k == "__name__"),
                 "aggregation must drop __name__: {:?}",
-                v[0].labels
+                samples[0].labels
             );
         }
         other => panic!("expected Vector, got {other:?}"),
@@ -542,14 +579,17 @@ async fn count_by_job_up_historical_variant_routes_through_metric_series() {
         .await
         .expect("query");
     match result {
-        QueryResult::Vector(v) => {
+        QueryResult::Vector(samples) => {
             assert_eq!(
-                v.len(),
+                samples.len(),
                 1,
-                "expected the historical series to be found, got {v:?}"
+                "expected the historical series to be found, got {samples:?}"
             );
-            assert_eq!(v[0].labels, vec![("job".to_string(), "api".to_string())]);
-            assert_eq!(v[0].value, 1.0);
+            assert_eq!(
+                samples[0].labels,
+                vec![("job".to_string(), "api".to_string())]
+            );
+            assert_eq!(samples[0].value, 1.0);
         }
         other => panic!("expected Vector, got {other:?}"),
     }
@@ -638,14 +678,14 @@ async fn group_with_offset_routes_through_metric_series() {
         .await
         .expect("query");
     match result {
-        QueryResult::Vector(v) => {
+        QueryResult::Vector(samples) => {
             assert_eq!(
-                v.len(),
+                samples.len(),
                 1,
                 "expected the offset-shifted historical series to be found via metric_series, \
-                 got {v:?}"
+                 got {samples:?}"
             );
-            assert_eq!(v[0].value, 1.0);
+            assert_eq!(samples[0].value, 1.0);
         }
         other => panic!("expected Vector, got {other:?}"),
     }
@@ -775,21 +815,31 @@ async fn count_by_service_up_over_query_range_returns_a_matrix_not_a_vector() {
         .await
         .expect("query");
     match result {
-        QueryResult::Matrix(mut m) => {
+        QueryResult::Matrix(mut series_list) => {
             // `by (service)` splits into one group per distinct `service`
             // value — `a` and `b` each have exactly one series, so each
             // group's per-step count is a constant `1.0`.
-            m.sort_by(|a, b| a.labels.cmp(&b.labels));
-            assert_eq!(m.len(), 2, "expected two service groups, got {m:?}");
-            assert_eq!(m[0].labels, vec![("service".to_string(), "a".to_string())]);
+            series_list.sort_by(|a, b| a.labels.cmp(&b.labels));
             assert_eq!(
-                m[0].points,
+                series_list.len(),
+                2,
+                "expected two service groups, got {series_list:?}"
+            );
+            assert_eq!(
+                series_list[0].labels,
+                vec![("service".to_string(), "a".to_string())]
+            );
+            assert_eq!(
+                series_list[0].points,
                 vec![(t0, 1.0), (t1, 1.0), (t2, 1.0)],
                 "series `a` present at every step -> a constant per-step count of 1"
             );
-            assert_eq!(m[1].labels, vec![("service".to_string(), "b".to_string())]);
             assert_eq!(
-                m[1].points,
+                series_list[1].labels,
+                vec![("service".to_string(), "b".to_string())]
+            );
+            assert_eq!(
+                series_list[1].points,
                 vec![(t0, 1.0), (t1, 1.0), (t2, 1.0)],
                 "series `b` present at every step -> a constant per-step count of 1"
             );
@@ -808,11 +858,12 @@ async fn count_by_service_up_over_query_range_returns_a_matrix_not_a_vector() {
 /// ratified #31 zero-ClickHouse AC on differential evidence — see
 /// `count_by_job_up_is_lookback_correct_and_excludes_a_silent_series`'s own
 /// doc comment for the underlying bug): now both legs of the identical
-/// selector always take `sample_fetch`, and `cache_only` no longer exists
+/// selector always take `grouped_fetch` (since #989 step P4a-2; before it,
+/// `sample_fetch`), and `cache_only` no longer exists
 /// as an explain stage name anywhere in this engine — this test guards
 /// exactly that routing symmetry.
 #[tokio::test]
-async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
+async fn count_by_service_routes_grouped_fetch_for_both_instant_and_range() {
     skip_unless_live!();
 
     let bootstrap = ChClient::new(test_config("default"))
@@ -876,7 +927,7 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
     let engine = MetricsEngine::new(engine_client, cache, engine_config(db));
     let expr = parse("count by (service) (up)").expect("parse");
 
-    // --- instant leg: sample_fetch, Vector ---
+    // --- instant leg: grouped_fetch, Vector ---
     let instant_params = MetricQueryParams {
         start_ms: t0,
         end_ms: t0,
@@ -887,7 +938,15 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
         .query_explained(&no_tenant(), &expr, &instant_params)
         .await
         .expect("instant query_explained");
-    stage(&instant_explain, "sample_fetch");
+    stage(&instant_explain, "pushed_aggregate");
+    assert!(
+        instant_explain
+            .stages
+            .iter()
+            .all(|s| s.name != "sample_fetch"),
+        "pushed, no sample read: {:#?}",
+        instant_explain.stages
+    );
     assert!(
         instant_explain
             .stages
@@ -899,12 +958,13 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
     match instant_result {
         QueryResult::Vector(v) => {
             assert_eq!(v.len(), 1);
-            assert_eq!(v[0].value, 1.0);
+            assert_eq!(v[0].labels, vec![("service".to_string(), "a".to_string())]);
+            assert_eq!(v[0].value.to_bits(), 1.0f64.to_bits());
         }
         other => panic!("expected Vector for the instant leg, got {other:?}"),
     }
 
-    // --- range leg: sample_fetch, Matrix ---
+    // --- range leg: grouped_fetch, Matrix ---
     let range_params = MetricQueryParams {
         start_ms: t0,
         end_ms: t1,
@@ -915,16 +975,33 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
         .query_explained(&no_tenant(), &expr, &range_params)
         .await
         .expect("range query_explained");
-    stage(&range_explain, "sample_fetch");
+    stage(&range_explain, "pushed_aggregate");
+    assert!(
+        range_explain
+            .stages
+            .iter()
+            .all(|s| s.name != "sample_fetch"),
+        "pushed, no sample read: {:#?}",
+        range_explain.stages
+    );
     assert!(
         range_explain.stages.iter().all(|s| s.name != "cache_only"),
         "the cache_only stage no longer exists: {:#?}",
         range_explain.stages
     );
     match range_result {
-        QueryResult::Matrix(m) => {
-            assert_eq!(m.len(), 1);
-            assert_eq!(m[0].points, vec![(t0, 1.0), (t1, 1.0)]);
+        QueryResult::Matrix(series_list) => {
+            assert_eq!(series_list.len(), 1);
+            assert_eq!(
+                series_list[0].labels,
+                vec![("service".to_string(), "a".to_string())]
+            );
+            let bits: Vec<(i64, u64)> = series_list[0]
+                .points
+                .iter()
+                .map(|(t, v)| (*t, v.to_bits()))
+                .collect();
+            assert_eq!(bits, vec![(t0, 1.0f64.to_bits()), (t1, 1.0f64.to_bits())]);
         }
         other => panic!("expected Matrix for the range leg, got {other:?}"),
     }
@@ -991,20 +1068,24 @@ async fn binary_expression_fetches_both_sides_concurrently() {
     for metric in ["foo", "bar"] {
         let mut series_rows = Vec::new();
         let mut sample_rows = Vec::new();
-        for s in 0..SERIES_PER_METRIC {
-            let fp = if metric == "foo" { s } else { 100_000 + s };
+        for series_index in 0..SERIES_PER_METRIC {
+            let fp = if metric == "foo" {
+                series_index
+            } else {
+                100_000 + series_index
+            };
             series_rows.push(SeedSeriesRow {
                 metric_name: metric.to_string(),
                 fingerprint: u128::from(fp),
                 unix_milli: recent_bucket,
-                labels: format!(r#"{{"series":"{s}"}}"#),
+                labels: format!(r#"{{"series":"{series_index}"}}"#),
             });
-            for t in 0..SAMPLES_PER_SERIES {
+            for reading in 0..SAMPLES_PER_SERIES {
                 sample_rows.push(SeedSampleRow {
                     org_id: String::new(),
                     fingerprint: u128::from(fp),
-                    unix_milli: recent_bucket - t * 1_000,
-                    value: t as f64,
+                    unix_milli: recent_bucket - reading * 1_000,
+                    value: reading as f64,
                 });
             }
         }
@@ -1340,9 +1421,9 @@ async fn info_cardinality_cap_rejects_over_cap_before_materialization() {
     seed_series(&cache_client, &info_series).await;
     let info_samples: Vec<SeedSampleRow> = info_series
         .iter()
-        .map(|s| SeedSampleRow {
+        .map(|reading| SeedSampleRow {
             org_id: String::new(),
-            fingerprint: s.fingerprint,
+            fingerprint: reading.fingerprint,
             unix_milli: now,
             value: 1.0,
         })
@@ -1451,9 +1532,9 @@ async fn info_cardinality_cap_rejects_over_cap_on_the_degraded_sql_fallback_path
     seed_series(&client, &info_series).await;
     let info_samples: Vec<SeedSampleRow> = info_series
         .iter()
-        .map(|s| SeedSampleRow {
+        .map(|reading| SeedSampleRow {
             org_id: String::new(),
-            fingerprint: s.fingerprint,
+            fingerprint: reading.fingerprint,
             unix_milli: last_week_bucket,
             value: 1.0,
         })
@@ -1562,9 +1643,9 @@ async fn info_over_its_cap_names_the_series_cap_not_the_sample_cap() {
     seed_series(&client, &info_series).await;
     let info_samples: Vec<SeedSampleRow> = info_series
         .iter()
-        .map(|s| SeedSampleRow {
+        .map(|reading| SeedSampleRow {
             org_id: String::new(),
-            fingerprint: s.fingerprint,
+            fingerprint: reading.fingerprint,
             unix_milli: last_week_bucket,
             value: 1.0,
         })
@@ -1754,14 +1835,19 @@ async fn sample_budget_rejects_over_cap_fetch_and_admits_exactly_at_cap() {
         .await
         .expect("exactly-cap (5 rows, budget 5) must succeed");
     match result {
-        QueryResult::Vector(v) => {
-            assert_eq!(v.len(), 1, "one series, got {v:?}");
-            assert_eq!(v[0].value, 4.0, "latest sample value");
+        QueryResult::Vector(vector_samples) => {
+            assert_eq!(
+                vector_samples.len(),
+                1,
+                "one series, got {vector_samples:?}"
+            );
+            assert_eq!(vector_samples[0].value, 4.0, "latest sample value");
             assert!(
-                v[0].labels
+                vector_samples[0]
+                    .labels
                     .contains(&("instance".to_string(), "i0".to_string())),
                 "hydrated labels must be present (hydration ran, uncharged): {:?}",
-                v[0].labels
+                vector_samples[0].labels
             );
         }
         other => panic!("expected Vector, got {other:?}"),
@@ -1815,17 +1901,17 @@ async fn info_cardinality_probe_counts_distinct_series_not_activity_bucket_rows(
     let mut samples: Vec<SeedSampleRow> = Vec::new();
     for i in 0..2u64 {
         let fp = 900_000_000_000_002_000 + i;
-        for &t in &buckets {
+        for &activity_bucket in &buckets {
             info_series.push(SeedSeriesRow {
                 metric_name: "target_info".to_string(),
                 fingerprint: u128::from(fp),
-                unix_milli: t,
+                unix_milli: activity_bucket,
                 labels: format!(r#"{{"instance":"i{i}","job":"j","data":"d{i}"}}"#),
             });
             samples.push(SeedSampleRow {
                 org_id: String::new(),
                 fingerprint: u128::from(fp),
-                unix_milli: t,
+                unix_milli: activity_bucket,
                 value: 1.0,
             });
         }
@@ -1843,11 +1929,11 @@ async fn info_cardinality_probe_counts_distinct_series_not_activity_bucket_rows(
         }],
     )
     .await;
-    for &t in &buckets {
+    for &activity_bucket in &buckets {
         samples.push(SeedSampleRow {
             org_id: String::new(),
             fingerprint: base_fp,
-            unix_milli: t,
+            unix_milli: activity_bucket,
             value: 1.0,
         });
     }
@@ -1886,12 +1972,19 @@ async fn info_cardinality_probe_counts_distinct_series_not_activity_bucket_rows(
         "2 distinct series across 3 activity buckets (6 raw rows) must NOT trip the cap of 2",
     );
     match result {
-        QueryResult::Matrix(m) => {
-            assert_eq!(m.len(), 1, "one enriched base series, got {m:?}");
+        QueryResult::Matrix(series_list) => {
+            assert_eq!(
+                series_list.len(),
+                1,
+                "one enriched base series, got {series_list:?}"
+            );
             assert!(
-                m[0].labels.iter().any(|(k, v)| k == "data" && v == "d0"),
+                series_list[0]
+                    .labels
+                    .iter()
+                    .any(|(k, v)| k == "data" && v == "d0"),
                 "the matching info series must actually enrich: {:?}",
-                m[0].labels
+                series_list[0].labels
             );
         }
         other => panic!("expected Matrix, got {other:?}"),
@@ -1964,14 +2057,14 @@ async fn time_only_query_shapes_execute_with_zero_fetch_stages() {
         .await
         .expect("vector(time()) query");
     match result {
-        QueryResult::Vector(v) => {
-            assert_eq!(v.len(), 1);
+        QueryResult::Vector(samples) => {
+            assert_eq!(samples.len(), 1);
             assert!(
-                v[0].labels.is_empty(),
+                samples[0].labels.is_empty(),
                 "vector(time()) must have an empty label set: {:?}",
-                v[0].labels
+                samples[0].labels
             );
-            assert_eq!(v[0].value, eval_ms as f64 / 1000.0);
+            assert_eq!(samples[0].value, eval_ms as f64 / 1000.0);
         }
         other => panic!("expected Vector, got {other:?}"),
     }
@@ -2050,11 +2143,11 @@ async fn explain_carries_the_real_generated_sample_fetch_sql() {
         peer_view: None,
     };
 
-    // Cache-hit chunk path: `sum(up)` goes through the ordinary
-    // per-selector fetch (every query does, since issue #33 removed the
+    // Cache-hit chunk path: `quantile(2, up)`, which is read in, goes through the ordinary
+    // per-selector fetch (every read-in query does, since issue #33 removed the
     // count/group cache-only fast path), which resolves from the (warm,
     // in-window) cache.
-    let expr = parse("sum(up)").expect("parse");
+    let expr = parse("quantile(2, up)").expect("parse");
     let (_, _annotations, explain) = engine
         .query_explained(&no_tenant(), &expr, &params)
         .await
@@ -2293,12 +2386,12 @@ async fn every_fetch_path_reads_both_tables_in_one_statement() {
     }
     // Issue #980 part 2: 257 more `up` series at `historical` alone, so the
     // lookup there lists more than 256 and the read keeps it inside.
-    for k in 0..257u128 {
+    for extra in 0..257u128 {
         series.push(SeedSeriesRow {
             metric_name: "up".to_string(),
-            fingerprint: 1_000 + k,
+            fingerprint: 1_000 + extra,
             unix_milli: historical,
-            labels: format!(r#"{{"job":"api","k":"{k}"}}"#),
+            labels: format!(r#"{{"job":"api","k":"{extra}"}}"#),
         });
     }
     seed_series(&client, &series).await;
@@ -2409,12 +2502,12 @@ async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
         unix_milli: historical_bucket,
         labels: r#"{"job":"api"}"#.to_string(),
     }];
-    for k in 0..256u128 {
+    for fp in 0..256u128 {
         series.push(SeedSeriesRow {
             metric_name: "up".to_string(),
-            fingerprint: 1_000 + k,
+            fingerprint: 1_000 + fp,
             unix_milli: historical_bucket,
-            labels: format!(r#"{{"job":"api","k":"{k}"}}"#),
+            labels: format!(r#"{{"job":"api","k":"{fp}"}}"#),
         });
     }
     seed_series(&client, &series).await;
@@ -2444,7 +2537,7 @@ async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
         peer_view: None,
     };
 
-    let expr = parse("sum(up)").expect("parse");
+    let expr = parse("quantile(2, up)").expect("parse");
     let (_, _annotations, explain) = engine
         .query_explained(&no_tenant(), &expr, &params)
         .await
@@ -2634,7 +2727,7 @@ async fn discovery_endpoints_honor_the_query_window_and_include_name() {
 /// which ACCEPTS `\p{Alphabetic}` (a Unicode property RE2 has no table
 /// for) — asserted below, so the premise of this test cannot rot
 /// silently. The pattern therefore reaches ClickHouse *by design* (RE2
-/// is the authority — `metrics::series_where`'s `PromqlRe2Fallback` exemption),
+/// is the authority — `metrics::render::series_where`'s `PromqlRe2Fallback` exemption),
 /// and before this fix ClickHouse's `Code: 427 CANNOT_COMPILE_REGEXP`
 /// came back as a bare `ReadError::Clickhouse` → **500 `internal`**.
 ///
@@ -2660,7 +2753,8 @@ async fn live_server_version(client: &ChClient) -> String {
 
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
     struct VersionRow {
-        v: String,
+        #[serde(rename = "v")]
+        version: String,
     }
     let mut stream = client
         .query_stream::<VersionRow>("SELECT version() AS v", &QuerySettings::new())
@@ -2671,7 +2765,7 @@ async fn live_server_version(client: &ChClient) -> String {
         .await
         .expect("one row from SELECT version()")
         .expect("decode version row")
-        .v
+        .version
 }
 
 #[tokio::test]
@@ -3019,9 +3113,9 @@ async fn a_warm_cache_does_not_answer_an_re2_rejected_matcher_in_process() {
     // has to keep working.
     for pattern in ["ap.*", "api|web", "a{bbb}c", ".+"] {
         let expr = parse(&format!(r#"absent_metric{{job=~"{pattern}"}}"#)).expect("parse");
-        for (label, p) in [("warm", &params), ("degraded", &degraded_params)] {
+        for (label, query_params) in [("warm", &params), ("degraded", &degraded_params)] {
             engine
-                .query(&no_tenant(), &expr, p)
+                .query(&no_tenant(), &expr, query_params)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("{label}: {pattern:?} is RE2-valid and must answer, got {e:?}")
@@ -3664,17 +3758,23 @@ async fn nameless_selector_fans_out_with_per_series_names_and_one_flat_in_set_fe
     assert!(!sql.contains("other_metric"), "{sql}");
 
     match result {
-        QueryResult::Vector(mut v) => {
-            v.sort_by(|a, b| a.labels.cmp(&b.labels));
-            assert_eq!(v.len(), 2, "one series per (metric_name, fp): {v:?}");
-            let name_of = |s: &pulsus_read::VectorSample| {
-                s.labels
+        QueryResult::Vector(mut samples) => {
+            samples.sort_by(|a, b| a.labels.cmp(&b.labels));
+            assert_eq!(
+                samples.len(),
+                2,
+                "one series per (metric_name, fp): {samples:?}"
+            );
+            let name_of = |sample: &pulsus_read::VectorSample| {
+                sample
+                    .labels
                     .iter()
                     .find(|(k, _)| k == "__name__")
                     .map(|(_, v)| v.clone())
                     .expect("per-series __name__ present")
             };
-            let mut by_name: Vec<(String, f64)> = v.iter().map(|s| (name_of(s), s.value)).collect();
+            let mut by_name: Vec<(String, f64)> =
+                samples.iter().map(|s| (name_of(s), s.value)).collect();
             by_name.sort_by(|a, b| a.0.cmp(&b.0));
             assert_eq!(
                 by_name,
@@ -3685,7 +3785,8 @@ async fn nameless_selector_fans_out_with_per_series_names_and_one_flat_in_set_fe
                 "per-series names with each series' own value"
             );
             assert!(
-                v.iter()
+                samples
+                    .iter()
                     .all(|s| s.labels.contains(&("job".to_string(), "api".to_string())))
             );
         }
@@ -3848,18 +3949,18 @@ async fn dual_read_merges_and_decodes_histogram_samples_end_to_end() {
         .await
         .expect("histogram instant query ok");
     match hist_instant {
-        QueryResult::VectorHist(v) => {
-            assert_eq!(v.len(), 1);
-            match &v[0].value {
-                pulsus_read::logql::HistOrFloat::Hist(h) => {
-                    assert_eq!(h.count, 4.0);
-                    assert_eq!(h.sum, 5.0);
+        QueryResult::VectorHist(samples) => {
+            assert_eq!(samples.len(), 1);
+            match &samples[0].value {
+                pulsus_read::logql::HistOrFloat::Hist(hist) => {
+                    assert_eq!(hist.count, 4.0);
+                    assert_eq!(hist.sum, 5.0);
                     // Issue #125 (AC6): the seed row was written WITHOUT
                     // the counter_reset_hint column (SeedHistRow is the
                     // pre-#125 shape), so the read path fetched the
                     // column DEFAULT 0 and decoded it to Unknown.
                     assert_eq!(
-                        h.counter_reset_hint,
+                        hist.counter_reset_hint,
                         pulsus_model::CounterResetHint::Unknown,
                         "stored hint 0 must decode to Unknown end to end"
                     );
@@ -3886,10 +3987,11 @@ async fn dual_read_merges_and_decodes_histogram_samples_end_to_end() {
         .await
         .expect("histogram range query ok");
     match hist_range {
-        QueryResult::MatrixHist(m) => {
-            assert_eq!(m.len(), 1);
+        QueryResult::MatrixHist(series_list) => {
+            assert_eq!(series_list.len(), 1);
             assert!(
-                m[0].points
+                series_list[0]
+                    .points
                     .iter()
                     .any(|(_, v)| matches!(v, pulsus_read::logql::HistOrFloat::Hist(_))),
                 "range materialization carries the histogram through"
@@ -4241,11 +4343,11 @@ async fn selector_regex_matches_prometheus_on_cold_and_warm_resolution() {
     let samples: Vec<SeedSampleRow> = P278_FIXTURE
         .iter()
         .enumerate()
-        .map(|(i, (_, v))| SeedSampleRow {
+        .map(|(i, (_, sample_value))| SeedSampleRow {
             org_id: String::new(),
             fingerprint: u128::from(i as u64 + 1),
             unix_milli: recent_bucket,
-            value: *v,
+            value: *sample_value,
         })
         .collect();
     seed_series(&client, &series).await;
@@ -4307,19 +4409,19 @@ async fn selector_regex_matches_prometheus_on_cold_and_warm_resolution() {
                 );
             }
 
-            let QueryResult::Vector(v) = result else {
+            let QueryResult::Vector(vector_samples) = result else {
                 panic!("[{leg}] {query}: expected an instant vector");
             };
-            let mut got: Vec<(String, f64)> = v
+            let mut got: Vec<(String, f64)> = vector_samples
                 .iter()
-                .map(|s| {
-                    let lbl = s
+                .map(|sample| {
+                    let lbl = sample
                         .labels
                         .iter()
                         .find(|(k, _)| k == "lbl")
                         .map(|(_, v)| v.clone())
                         .unwrap_or_else(|| panic!("[{leg}] {query}: a series without `lbl`"));
-                    (lbl, s.value)
+                    (lbl, sample.value)
                 })
                 .collect();
             got.sort_by(|a, b| a.0.cmp(&b.0));
@@ -4675,23 +4777,23 @@ struct SeedLabelRow {
 async fn seed_series_rows(client: &ChClient, rows: &[SeedSeriesRow]) {
     let activity: Vec<SeedActivityRow> = rows
         .iter()
-        .map(|r| SeedActivityRow {
+        .map(|row| SeedActivityRow {
             org_id: String::new(),
-            day: r.unix_milli.div_euclid(86_400_000) as u16,
-            fingerprint: r.fingerprint,
-            metric_name: r.metric_name.clone(),
-            hours: 1u32 << (r.unix_milli.rem_euclid(86_400_000) / 3_600_000),
+            day: row.unix_milli.div_euclid(86_400_000) as u16,
+            fingerprint: row.fingerprint,
+            metric_name: row.metric_name.clone(),
+            hours: 1u32 << (row.unix_milli.rem_euclid(86_400_000) / 3_600_000),
         })
         .collect();
     let labels: Vec<SeedLabelRow> = rows
         .iter()
-        .map(|r| SeedLabelRow {
+        .map(|row| SeedLabelRow {
             org_id: String::new(),
-            metric_name: r.metric_name.clone(),
-            fingerprint: r.fingerprint,
-            labels: r.labels.clone(),
-            first_seen: r.unix_milli,
-            last_seen: r.unix_milli,
+            metric_name: row.metric_name.clone(),
+            fingerprint: row.fingerprint,
+            labels: row.labels.clone(),
+            first_seen: row.unix_milli,
+            last_seen: row.unix_milli,
         })
         .collect();
     client
@@ -4706,20 +4808,20 @@ async fn seed_series_rows(client: &ChClient, rows: &[SeedSeriesRow]) {
     // them from the same kind-2 row.
     let mut index = Vec::new();
     let mut pairs: std::collections::BTreeMap<(String, String), i64> = Default::default();
-    for r in rows {
+    for row in rows {
         let map: std::collections::BTreeMap<String, String> =
-            serde_json::from_str(&r.labels).expect("canonical label JSON");
+            serde_json::from_str(&row.labels).expect("canonical label JSON");
         for (key, value) in map {
             let seen = pairs
                 .entry((key.clone(), value.clone()))
-                .or_insert(r.unix_milli);
-            *seen = (*seen).max(r.unix_milli);
+                .or_insert(row.unix_milli);
+            *seen = (*seen).max(row.unix_milli);
             index.push(SeedIndexRow {
                 org_id: String::new(),
                 key,
                 value,
-                fingerprint: r.fingerprint,
-                last_seen: r.unix_milli,
+                fingerprint: row.fingerprint,
+                last_seen: row.unix_milli,
             });
         }
     }

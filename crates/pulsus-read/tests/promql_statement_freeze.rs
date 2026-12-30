@@ -27,7 +27,7 @@
 //!
 //! **And it is a characterization of the BUILDERS, not of what the server
 //! sends.** [`render`] calls `pulsus_promql::plan`,
-//! `metrics::grouped::pushed_nodes` and the statement builders directly.
+//! `metrics::stage::node_verdicts` and the statement builders directly.
 //! Measured at issue #548's base: inserting
 //! `let lower_excl = lower_excl + 1;` after `sel.fetch_window(..)` in
 //! `crates/pulsus-read/src/metrics/exec.rs` shifts every fetch window the
@@ -101,11 +101,44 @@
 //! moved is a marker's offset or length. 43,049 bytes became 42,635, and
 //! the digest moved from `38731f06…` to `52be4aca…`.
 //!
+//! Issue #989 step P5a writes the grouped reads' array in parentheses,
+//! `fingerprint IN (fps)`: the two reads of each of the four grouped
+//! statements moved, and the markers after them. 42,635 bytes became 42,651,
+//! and the digest moved from `52be4aca…` to `c1971232…`.
+//!
+//! Issue #989 step P6a computes `stddev` in the database, so the entry that
+//! stood for an aggregation read in is `quantile by (status) (2, …)`, whose
+//! parameter is out of range: the same two statements, and the markers after
+//! its longer heading. 42,651 bytes became 42,656, and the digest moved from
+//! `c1971232…` to `fec3932f…`.
+//!
+//! Issue #989 writes each counter restart only to the steps that hold it:
+//! the shape-A entry's windows stage carries `ks`, each step's base and its
+//! restarts, in place of `rs`, the series' list of them. That one statement
+//! moved, and the markers after it. 42,656 bytes became 42,635, and the
+//! digest moved from `fec3932f…` to `8fbf6019…`.
+//!
+//! Issue #989 step P8a writes an aggregate over a range function from
+//! stages, its series numbered in a table sent beside the statement: the
+//! shape-A entry is that statement, whose sets are read from that table, and
+//! the markers after it moved. 42,635 bytes became 40,576, and the digest
+//! moved from `8fbf6019…` to `7f663927…`.
+//!
+//! Issue #989 step P8a2 writes an aggregate over a plain metric from the same
+//! stages: the four grouped statements are that statement, and the markers
+//! after them moved. 40,588 bytes became 41,845, and the
+//! digest moved from `102dd1e2…` to `042cf797…`.
+//!
+//! Issue #989 step P6b keeps `topk`'s members in the database: its entry is
+//! one statement where it was two reads, and the markers after it moved.
+//! 41,847 bytes became 43,396, and the digest moved from `21e6a3de…` to
+//! `b1c3ce1d…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
 //! corpus check (`tests/live_sql_corpus_ast.rs`) splits on those markers.
-//! No rule infers a boundary from a keyword: the four grouped statements
+//! No rule infers a boundary from a keyword: the pushed statements
 //! BEGIN with the binding keyword, so a "a line starting `SELECT ` in
 //! column 0" rule would find their inner `SELECT` and feed a parser only
 //! the tail — under which a prohibited relational binding becomes a clean
@@ -116,9 +149,7 @@ use sha2::{Digest, Sha256};
 
 use pulsus_model::{Fingerprint, FpLiteral};
 use pulsus_promql::{DEFAULT_LOOKBACK_MS, PlanParams, parse, plan};
-use pulsus_read::metrics::grouped::Grid;
-use pulsus_read::metrics::matcher::DataWindow;
-use pulsus_read::metrics::{MetricsConfig, grouped, grouped_sql, sample_sql, sql as metrics_sql};
+use pulsus_read::metrics::{grouped, render, stage};
 
 /// The marker the writer emits before every statement, and the prefix the
 /// live corpus check splits on (issue #549).
@@ -151,40 +182,6 @@ fn marker_line(index: usize, offset: usize, len: usize) -> String {
     line
 }
 
-/// The group id of each of [`FPS`], **stated here rather than resolved**:
-/// the grouped read assigns group ids in our own process from the label
-/// sets the resolver returned, and this freeze has no resolver. Writing
-/// them out keeps the golden from moving with a fixture it does not have.
-const GIDS: [u32; 3] = [0, 1, 0];
-
-/// The engine configuration this freeze renders against: the grouped
-/// push ON, because the freeze is a characterization of what the
-/// statement builders produce and the pushed statement is one of them.
-fn freeze_config() -> MetricsConfig {
-    MetricsConfig {
-        max_replica_delay_secs: 5,
-        skip_unavailable_shards: false,
-        db: "d".to_string(),
-        samples_table: SAMPLES.to_string(),
-        hist_samples_table: HIST.to_string(),
-        series_table: "metric_series".to_string(),
-        labels_table: "metric_labels".to_string(),
-        label_index_table: "metric_label_index".to_string(),
-        label_values_table: "metric_label_values".to_string(),
-        exemplars_table: "metric_exemplars".to_string(),
-        metadata_table: "metric_metadata".to_string(),
-        experimental_functions: true,
-        max_metric_fanout: 1_000,
-        max_cache_scan: 200_000,
-        cache_max_series: 50_000,
-        max_info_series: 100_000,
-        max_samples: 50_000_000,
-        distributed: false,
-        read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-        grouped_push: true,
-    }
-}
-
 const GOLDEN: &str = include_str!("golden/promql_statements.txt");
 const PINNED: &str = include_str!("golden/promql_statements.sha256");
 
@@ -196,12 +193,12 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// #399, whose fingerprint lists render as literals, and by issue #913,
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 801;
-const BYTES: usize = 42_635;
+const LINES: usize = 759;
+const BYTES: usize = 43_396;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.
-const STATEMENTS: usize = 55;
+const STATEMENTS: usize = 54;
 
 const START_MS: i64 = 1_782_907_200_000;
 const END_MS: i64 = 1_782_928_800_000;
@@ -227,7 +224,7 @@ const QUERIES: &[(&str, bool)] = &[
     ("group(http_requests_total{status=\"500\"})", false),
     ("topk(3, http_requests_total{status=\"500\"})", false),
     ("count_values(\"v\", http_requests_total{status=\"500\"})", false),
-    ("stddev by (status) (http_requests_total{status=\"500\"})", false),
+    ("quantile by (status) (2, http_requests_total{status=\"500\"})", false),
     ("histogram_quantile(0.5, http_requests_total{status=\"500\"})", false),
     ("label_replace(http_requests_total{status=\"500\"}, \"l\", \"$1\", \"status\", \"(.*)\")", false),
     ("timestamp(http_requests_total{status=\"500\"})", false),
@@ -250,6 +247,31 @@ const QUERIES: &[(&str, bool)] = &[
     ("http_requests_total{status=\"500\"} * 100", false),
     ("{__name__=~\"http_.*\",status=\"500\"}", false),
 ];
+
+/// The statement of the aggregate `shape`, read raw.
+fn fold_statement(shape: &grouped::LeafShape, window: (i64, i64)) -> String {
+    render::stages::fold_statement(&render::stages::FoldSql {
+        grid: shape.leaf.grid,
+        pair: None,
+        side: render::grouped::SideSql {
+            tenant: &no_tenant(),
+            samples_table: SAMPLES,
+            table: render::names::TableName::Lhs,
+            value: shape.leaf.value,
+            range_ms: shape.leaf.range_ms,
+            scale: None,
+            grid: shape.leaf.grid,
+            window,
+            level: None,
+        },
+        op: shape.op,
+        steps: &shape.leaf.steps,
+        on_histogram: shape.on_histogram(),
+        hist_samples_table: HIST,
+        hist_parts: None,
+        built: None,
+    })
+}
 
 fn render() -> String {
     let mut out = String::new();
@@ -275,7 +297,7 @@ fn render() -> String {
         out.push('\n');
         statement += 1;
     };
-    for (q, instant) in QUERIES {
+    for (query, instant) in QUERIES {
         let params = PlanParams {
             start_ms: START_MS,
             end_ms: if *instant { START_MS } else { END_MS },
@@ -283,18 +305,23 @@ fn render() -> String {
             lookback_ms: DEFAULT_LOOKBACK_MS,
             experimental_functions: true,
         };
-        out.push_str(&format!("== {q} ==\n"));
+        out.push_str(&format!("== {query} ==\n"));
         out.push_str(&format!(
             "params start_ms={} end_ms={} step_ms={}\n",
             params.start_ms, params.end_ms, params.step_ms
         ));
-        let p = plan(&parse(q).expect("parse"), params).expect("plan");
-        out.push_str(&format!("selectors {}\n", p.selectors.len()));
+        let query_plan = plan(&parse(query).expect("parse"), params).expect("plan");
+        out.push_str(&format!("selectors {}\n", query_plan.selectors.len()));
         // Issue #549: the same decision `exec` takes, so an eligibility
         // change reaches this golden.
         // Issue #579: any node, either shape.
-        let pushed = grouped::pushed_nodes(&p, &params, &freeze_config());
-        for (i, sel) in p.selectors.iter().enumerate() {
+        let no_arms = std::collections::HashMap::new();
+        let pushed: Vec<stage::PushShape> =
+            stage::node_verdicts(&query_plan, &params, true, &no_arms)
+                .into_iter()
+                .filter_map(Result::ok)
+                .collect();
+        for (i, sel) in query_plan.selectors.iter().enumerate() {
             let (lo, hi) = sel.fetch_window(&params);
             out.push_str(&format!(
                 "-- selector[{i}] name={} range_ms={} window=({lo}, {hi}]\n",
@@ -307,81 +334,45 @@ fn render() -> String {
                 .find(|n| n.selector() == sel.id)
                 .map(|n| &n.kind);
             match (owner, &sel.metric_name) {
-                // Issue #579: ONE statement per node, over both tables.
-                // Issue #579 part 3: over the selector's ID statement, with
-                // the group key computed in the statement.
-                (Some(grouped::PushKind::Range(shape)), Some(name)) => {
+                // ONE statement a node, over both tables. Issue #989 step
+                // P8a: its series, numbered, are in the table sent beside it.
+                (Some(stage::Stage::Fold(shape)), Some(_)) => {
+                    let op = match shape.op {
+                        grouped::OverGroup::Fold(op) => format!("{op:?}"),
+                        grouped::OverGroup::Pick(pick) => format!("{pick:?}"),
+                    };
                     out.push_str(&format!(
-                        "-- pushed op={:?} func={:?} grouping={:?}\n",
-                        shape.op, shape.func, shape.grouping
+                        "-- pushed op={op} value={:?} grouping={:?}\n",
+                        shape.leaf.value, shape.grouping
                     ));
-                    let ids_sql = metrics_sql::historical_series_subquery(
-                        &no_tenant(),
-                        "metric_series",
-                        "metric_labels",
-                        name,
-                        DataWindow {
-                            start_ms: lo,
-                            end_ms: hi,
-                        },
-                        &sel.matchers,
-                    );
-                    emit(
-                        &mut out,
-                        &grouped_sql::range_aggregate_fetch(
-                            &no_tenant(),
-                            SAMPLES,
-                            HIST,
-                            "metric_labels",
-                            &ids_sql,
-                            Some(name),
-                            shape.grouping.as_ref(),
-                            shape.grid,
-                            shape.range_ms,
-                            shape.op,
-                            shape.func,
-                        ),
-                    );
-                }
-                // ONE statement, over both tables, with the group ids
-                // stated above.
-                (Some(grouped::PushKind::Instant(shape)), Some(_)) => {
-                    out.push_str(&format!("-- grouped op={:?} gids={GIDS:?}\n", shape.op));
-                    emit(
-                        &mut out,
-                        &grouped_sql::grouped_fetch(
-                            &no_tenant(),
-                            SAMPLES,
-                            HIST,
-                            &fps(),
-                            &GIDS,
-                            shape.grid,
-                            lo,
-                            hi,
-                            shape.op,
-                        ),
-                    );
+                    emit(&mut out, &fold_statement(shape, (lo, hi)));
                 }
                 (_, Some(_)) => {
                     emit(
                         &mut out,
-                        &sample_sql::sample_fetch(&no_tenant(), SAMPLES, &fps(), lo, hi),
+                        &render::sample::sample_fetch(&no_tenant(), SAMPLES, &fps(), lo, hi),
                     );
                     emit(
                         &mut out,
-                        &sample_sql::hist_sample_fetch(&no_tenant(), HIST, &fps(), lo, hi),
+                        &render::sample::hist_sample_fetch(&no_tenant(), HIST, &fps(), lo, hi),
                     );
                 }
                 (_, None) => {
                     emit(
                         &mut out,
-                        &sample_sql::sample_fetch_multi(&no_tenant(), SAMPLES, &fps(), lo, hi)
+                        &render::sample::sample_fetch_multi(&no_tenant(), SAMPLES, &fps(), lo, hi)
                             .expect("fits"),
                     );
                     emit(
                         &mut out,
-                        &sample_sql::hist_sample_fetch_multi(&no_tenant(), HIST, &fps(), lo, hi)
-                            .expect("fits"),
+                        &render::sample::hist_sample_fetch_multi(
+                            &no_tenant(),
+                            HIST,
+                            &fps(),
+                            lo,
+                            hi,
+                        )
+                        .expect("fits"),
                     );
                 }
             }
@@ -472,10 +463,10 @@ fn the_promql_statement_freeze_matches_its_committed_digest() {
 fn every_statement_is_the_one_the_committed_golden_holds() {
     let rendered = render();
     if rendered != GOLDEN {
-        let (a, b) = first_difference(&rendered, GOLDEN);
+        let (rendered_line, golden_line) = first_difference(&rendered, GOLDEN);
         panic!(
             "a statement moved from the one the committed golden holds.\n\
-             rendered: {a:?}\n  golden: {b:?}\n\
+             rendered: {rendered_line:?}\n  golden: {golden_line:?}\n\
              Regenerating this golden against a changed tree moves the digest away from a \
              number already published; say in the notes which query's statement moved and why."
         );
@@ -514,22 +505,25 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
         .and_then(std::path::Path::parent)
         .expect("workspace root");
     let schemas = std::fs::read_to_string(root.join("docs/schemas.md")).expect("read schemas.md");
-    let rendered = grouped_sql::grouped_fetch(
-        &no_tenant(),
-        SAMPLES,
-        HIST,
-        &fps(),
-        &GIDS,
-        Grid {
-            start_ms: 1_782_907_200_000,
-            step_ms: 15_000,
-            points: 241,
-            lookback_ms: 300_000,
+    let params = PlanParams {
+        start_ms: 1_782_907_200_000,
+        end_ms: 1_782_910_800_000,
+        step_ms: 15_000,
+        lookback_ms: DEFAULT_LOOKBACK_MS,
+        experimental_functions: true,
+    };
+    let parsed = parse("max by (status) (http_requests_total)").expect("parse");
+    let query_plan = plan(&parsed, params).expect("plan");
+    let nodes = stage::node_verdicts(&query_plan, &params, true, &Default::default());
+    let shape = match &nodes[..] {
+        [Ok(node)] => match &node.kind {
+            stage::Stage::Fold(shape) => shape,
+            _ => panic!("one fold"),
         },
-        1_782_906_900_000,
-        1_782_910_800_000,
-        grouped::GroupedOp::Max,
-    );
+        _ => panic!("one node"),
+    };
+    let window = query_plan.selectors[0].fetch_window(&params);
+    let rendered = fold_statement(shape, window);
     assert!(
         schemas.contains(&rendered),
         "docs/schemas.md §2.3 must print the grouped instant read the builder renders, byte for \
@@ -538,10 +532,9 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
     // And the sentences beside it, which the block alone cannot carry.
     for needle in [
         "the grouped instant read (issue #549)",
-        "`min`, `max`, `count` and `group`",
-        "group key never enters the SQL",
-        "`pushed_rows <= 2 * raw_rows`",
-        "series >= 2 * groups",
+        "`min`, `max`, `count`, `group`, `stddev`, `stdvar` and `quantile`",
+        "The group key never enters the SQL",
+        "at most twice the raw rows",
     ] {
         assert!(
             schemas.contains(needle),
@@ -596,10 +589,10 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
 
 /// The first line the two texts disagree on, so a failure names the byte
 /// that moved rather than printing 26,727 of them.
-fn first_difference<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
-    for (x, y) in a.lines().zip(b.lines()) {
-        if x != y {
-            return (x, y);
+fn first_difference<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
+    for (left_line, right_line) in left.lines().zip(right.lines()) {
+        if left_line != right_line {
+            return (left_line, right_line);
         }
     }
     ("<one text is a prefix of the other>", "")

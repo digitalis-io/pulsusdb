@@ -252,7 +252,7 @@ ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC
 ```
 
 The `ORDER BY` there is the table's own primary key `(service, fingerprint, timestamp_ns)`, so
-ClickHouse streams the rows and sorts nothing (`sql.rs:1317-1322`).
+ClickHouse streams the rows and sorts nothing (`crates/pulsus-read/src/logql/sql.rs:1709`).
 
 **`metric_range` is unreachable from a request; since issue #614 the rollup has its own statement.**
 `metric_range` renders `intDiv(bucket_ns, <step>) * <step> AS step` over a rollup table, a floor
@@ -2734,7 +2734,7 @@ answers are right. Assert the SQL here, not only the body.
 {service_name="checkout"} | logfmt
 ```
 
-**SQL today** — one statement, `sql.rs:762`, with **no `body` term**. `metric_pipeline_construct` names `logfmt` (`plan.rs:1741`), but a parser drops no lines, so `has_unpushed_dropping_stage` stays `false` (`plan.rs:1679-1685`) and the read is a single statement with the request limit — **not** a page loop.
+**SQL today** — one statement, `sql.rs:762`, with **no `body` term**. `metric_pipeline_construct` names `logfmt` (`plan.rs:1741`), but a parser drops no lines, so `has_unpushed_dropping_stage` stays `false` (`plan.rs:1694`) and the read is a single statement with the request limit — **not** a page loop.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3283,7 +3283,7 @@ To skip all potential errors you can match empty errors.(e.g __error__="")
 The label filter can also be specified after unwrap. (e.g | unwrap latency | __error__="" )
 ```
 
-`400`, and the body below is produced character for character by `crates/pulsus-read/src/logql/error.rs:757-760`. This is the single most important case for the
+`400`, and the body below is produced character for character by `crates/pulsus-read/src/logql/error.rs:764-767`. This is the single most important case for the
 engine: **a query that is refused today must still be refused after this work**, with the same body.
 
 #### LogQL33 — the window boundary
@@ -5136,7 +5136,7 @@ table.
 
 | query | PulsusDB | grafana/loki 3.7.4, measured | evidence for the PulsusDB column |
 |---|---|---|---|
-| `sum by (level) (count_over_time({service_name="checkout"} \| json \| __error__!="LogfmtParserErr" [1m]))` | `400` `pipeline error: 'JSONParserErr' ...` | `200`, four series: `{level="error"} 1`, `{level="info"} 1`, `{level="warn"} 1`, `{} 1` | **unverified.** Read only: the filter does not clear a `JSONParserErr` label, and a non-empty error label reaching the aggregation raises the error at `logql/error.rs:757-760`. Settled by one live request against the streams route with the fourth corpus line ingested, asserting status and body |
+| `sum by (level) (count_over_time({service_name="checkout"} \| json \| __error__!="LogfmtParserErr" [1m]))` | `400` `pipeline error: 'JSONParserErr' ...` | `200`, four series: `{level="error"} 1`, `{level="info"} 1`, `{level="warn"} 1`, `{} 1` | **unverified.** Read only: the filter does not clear a `JSONParserErr` label, and a non-empty error label reaching the aggregation raises the error at `logql/error.rs:764-767`. Settled by one live request against the streams route with the fourth corpus line ingested, asserting status and body |
 | `quantile_over_time(1e-1, {service_name="checkout"} \| json \| unwrap dur_ms [1m])` | `400` `unexpected duration "1e" at byte 19: expected the quantile parameter (e.g. 0.95)` | `200`, three series | **measured** 2026-09-01: `pulsus_logql::parse` on this exact text returns that error character for character. The parser is the whole refusal, so no later layer is involved |
 | `vector(1e3)` | `400` `unexpected duration "1e3" at byte 7: expected the vector value (e.g. vector(0))` | `200`, one series, `{}` = `1000` at every grid point | **measured** 2026-09-01, the same way |
 | `{service_name="checkout"} \| json \| dur_ms > 1e1` | `400` `bad parser expression: literal "1e1" is neither a duration nor a bytes quantity` | `200`, two entries — `dur_ms` `12.5` and `31.0` | **partly measured.** The parse was run: it succeeds, giving a comparison whose right-hand side is the literal `1e1`. The refusal itself is read, not executed — the suffix `e1` is in neither `QUERY_BYTES_SUFFIXES` (`pipeline.rs:3648`) nor `DURATION_UNITS` (`pipeline.rs:3428`), so `classify_numeric_literal` (`pipeline.rs:3414`) returns that message. Part 4's LogQL19 |
@@ -5272,10 +5272,10 @@ engine will read, and what it will return:
 | LogQL entry limit, log queries only | 100 when none is sent, or the setting if it is lower; at most `reader.logql_max_entries_limit`, default 5,000; above it is `400` | `docs/api.md` §2.1 |
 | LogQL metric grid | at most 11,000 intervals; over it is `422` | `logql/window.rs:148` |
 | LogQL stream count | no refusal; past 100,000 streams of the month a route reads only the streams with data in its window (issue #1025) | `logql/params.rs:121` |
-| LogQL byte scan budget | `reader.logql_scan_budget_bytes`, default 50 GiB | field at `pulsus-config/src/model.rs:568`, default at `:764`. Exhausting it returns the entries already kept, with `stats.pulsus_partial: true` |
-| LogQL per-query memory | `reader.logql_read_max_memory_bytes`, default 8 GiB | field at `model.rs:639`, default at `:776`; exceeding it is `422`. The setting refuses rather than writing intermediate state to disk |
+| LogQL byte scan budget | `reader.logql_scan_budget_bytes`, default 50 GiB | field at `pulsus-config/src/model.rs:544`, default at `:739`. Exhausting it returns the entries already kept, with `stats.pulsus_partial: true` |
+| LogQL per-query memory | `reader.logql_read_max_memory_bytes`, default 8 GiB | field at `model.rs:615`, default at `:751`; exceeding it is `422`. The setting refuses rather than writing intermediate state to disk |
 | LogQL result bytes | 1 GiB still held when the statement ends | `logql/charge.rs:1326`; refused `422`, never cut short |
-| LogQL over-fetch factor | `reader.logql_pipeline_scan_factor`, default 10 | field at `model.rs:590`, default at `:690` @ 1cdb3e5e. Applies only while a stage that drops lines is evaluated after the read |
+| LogQL over-fetch factor | `reader.logql_pipeline_scan_factor`, default 10 | field at `model.rs:566`, default at `:690` @ 1cdb3e5e. Applies only while a stage that drops lines is evaluated after the read |
 | TraceQL candidates | `reader.traceql_max_candidates`, default 100,000 | field at `model.rs:544` @ 1cdb3e5e, default at `:692` @ 1cdb3e5e. Per first statement and for the merged set |
 | TraceQL batch size | 32 traces | `traces/exec.rs:126` @ 1cdb3e5e |
 | spans per trace | 10,000 | `traces/exec.rs:131` @ 1cdb3e5e; a trace over it is reported incomplete |
@@ -5318,7 +5318,7 @@ cheaper than having the next reader find them.
 | the 51 LogQL answers in part 4 | replayed against `grafana/loki:3.7.4`, digest `sha256:87f0a067…cfcc`, on 2026-09-01, over part 4.1's corpus; the run reproduced an earlier capture with **no differences** | only that the reference answers this way over **this** corpus. It says nothing about a corpus we did not write |
 | the corpus is exactly the 14 entries listed | the live instance was queried for each of the five streams and every line printed as hex before any answer was used | nothing — but note it caught a real problem: an earlier capture had been taken against a **different** corpus state, and one of its rows recorded a non-matching accented value that was a difference in how the accent was written, not a behaviour. That capture is discarded and is not in this document |
 | the escaped `LIKE` patterns in part 4 | computed by re-implementing `escape.rs:87-98` over `escape.rs:51-67` and printing the result for each value, rather than written by hand | that the re-implementation matches the Rust. It agrees with the five cases pinned at `logql/predicate.rs:2728-2735`, which is a check on five values, not on all of them |
-| the `400` body of LogQL32 | the template at `logql/error.rs:757-760` was rendered with the captured values and compared to the captured body: **462 bytes each, identical** | that the template is reached for this query. That is read from `logql/error.rs:750-756`, not executed |
+| the `400` body of LogQL32 | the template at `logql/error.rs:764-767` was rendered with the captured values and compared to the captured body: **462 bytes each, identical** | that the template is reached for this query. That is read from `logql/error.rs:757-763`, not executed |
 | the committed corpus cannot distinguish the two colour-stripping behaviours | all 46 corpus files read as bytes; one line has escape bytes and it has four; 46 of 50 queries using the stage carry a later filter and all 46 load colour-free lines | it is a statement about the **committed** corpus at this commit. A row added tomorrow changes it, and nothing detects that |
 | every `file:line` in this document | each was printed with `sed -n "${n}p"` and read before being written down | that the line still says that after the next commit. There is no mechanism holding these citations true |
 | every SQL text marked *decided here* parses and executes | each was run against server 26.3, server version 26.3.17.110, on 2026-09-01, over part 4.1's corpus in a `log_samples` built from `schema/schema.sql:87-109` plus `structured_metadata`, and over 200,000 synthetic spans in `trace_spans`/`trace_attrs_idx` built from `schema/schema.sql:550-632` @ 70ffa9ec and `schema/schema.sql:414-432` @ 70ffa9ec | that our code will emit that text. No code emits it. It also cannot see whether a **different** corpus makes the statement and the reference disagree |

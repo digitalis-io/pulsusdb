@@ -47,7 +47,6 @@ docs/query-lowering.md	plan.rs:1521	ambiguous_basename
 docs/query-lowering.md	plan.rs:1538	ambiguous_basename
 docs/query-lowering.md	plan.rs:1539	ambiguous_basename
 docs/query-lowering.md	plan.rs:1543	ambiguous_basename
-docs/query-lowering.md	plan.rs:1544	ambiguous_basename
 docs/query-lowering.md	plan.rs:1679-1685	ambiguous_basename
 docs/query-lowering.md	plan.rs:1687	ambiguous_basename
 docs/query-lowering.md	plan.rs:170	ambiguous_basename
@@ -127,7 +126,6 @@ docs/query-to-sql.md	metrics_sql.rs:951	not_a_tracked_file
 docs/query-to-sql.md	plan.rs:1538	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1647	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1648-1650	ambiguous_basename
-docs/query-to-sql.md	plan.rs:1679-1685	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1720	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1744	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1745	ambiguous_basename
@@ -179,7 +177,6 @@ docs/query-to-sql.md	search_sql.rs:742	not_a_tracked_file
 docs/query-to-sql.md	sql.rs:105	ambiguous_basename
 docs/query-to-sql.md	sql.rs:1247	ambiguous_basename
 docs/query-to-sql.md	sql.rs:1296	ambiguous_basename
-docs/query-to-sql.md	sql.rs:1317-1322	ambiguous_basename
 docs/query-to-sql.md	sql.rs:1318	ambiguous_basename
 docs/query-to-sql.md	sql.rs:1390	ambiguous_basename
 docs/query-to-sql.md	sql.rs:629	ambiguous_basename

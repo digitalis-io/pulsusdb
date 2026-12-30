@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::StreamExt;
 use pulsus_clickhouse::request_record::{self, Decision, PeerCalls};
 use pulsus_model::{Fingerprint, HistogramColumns, LabelSet, Tenant};
-use pulsus_promql::parser::Expr;
 use pulsus_promql::{
     Annotations, ByteBound, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue,
     RangeSeries, Sample, SelectorId, SeriesData,
@@ -123,6 +122,15 @@ impl Outcome {
     fn index(self) -> usize {
         self as usize
     }
+}
+
+/// Issue #989 step 2.1: how the memory route ended an evaluation the
+/// compile found a candidate.
+pub(super) enum Recent {
+    /// Answered from memory: the result, its annotations and plan facts.
+    Served(QueryResult, Annotations, PlanFacts),
+    /// Declined: the plan goes on to storage.
+    Declined(super::compiled::Planned),
 }
 
 /// Issue #914: what the memory route would do with an explain-only request.
@@ -836,6 +844,18 @@ pub(crate) enum Kind {
     Range,
 }
 
+impl Kind {
+    /// Issue #989 step 2.1: the kind of a grid of step `step_ms`, decided
+    /// here only; the compile keeps it and every routing site reads it.
+    pub(crate) fn of(step_ms: i64) -> Self {
+        if step_ms == 0 {
+            Kind::Instant
+        } else {
+            Kind::Range
+        }
+    }
+}
+
 /// How an evaluation from memory ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -862,7 +882,7 @@ pub(crate) fn eval_verdict<T>(result: &Result<T, ReadError>, tripped: bool) -> V
 
 /// Why the memory route's checks send a request elsewhere: a decline with
 /// its outcome, or a refusal answered to the client.
-enum Decline {
+pub(super) enum Decline {
     Out(Outcome),
     Refused(ReadError),
 }
@@ -870,17 +890,17 @@ enum Decline {
 /// What the checks before the slot (steps 3 to 5a) hand the rest of the
 /// route: each selector's name-matcher verdict, the membership view, the
 /// removal floor, and whether no other member is asked.
-struct Prechecked {
-    name_match: NameMatch,
+pub(super) struct Prechecked {
+    pub(super) name_match: NameMatch,
     view: Option<Arc<View>>,
-    floor: i64,
+    pub(super) floor: i64,
     alone: bool,
 }
 
 /// What the memory route's resolution (steps 5 and 6) hands the rest of
 /// the route: the selectors, the ones that read a series, where the
 /// resolving snapshot is, and the time step 6 checked.
-struct Checked<'p> {
+pub(super) struct Checked<'p> {
     selected: Vec<Selected<'p>>,
     of_read: Vec<usize>,
     mark: ListingMark,
@@ -892,60 +912,33 @@ struct Checked<'p> {
 type NameMatch = Vec<Option<Result<bool, FallbackReason>>>;
 
 impl MetricsEngine {
-    /// Issue #914: what the memory route would do with `expr` over `p` on
-    /// this server now: its checks run through the label cache's `Preview`
-    /// access, with no slot taken, nothing counted and nothing read.
-    pub(super) fn memory_verdict(
-        &self,
-        route: &Arc<RecentRoute>,
-        tenant: &Tenant,
-        expr: &Expr,
-        p: &MetricQueryParams,
-        stats: bool,
-    ) -> Memory {
-        let kind = if p.step_ms == 0 {
-            Kind::Instant
-        } else {
-            Kind::Range
-        };
-        let plan = pulsus_promql::plan(
-            expr,
-            p.plan_params(self.config.experimental_functions, self.lookback_ms),
-        );
-        if plan.as_ref().is_ok_and(|plan| plan.selectors.is_empty()) {
-            return Memory::NoSelector;
-        }
-        if stats {
-            return Memory::Declined(Outcome::Request);
-        }
-        let Ok(plan) = plan else {
-            return Memory::Declined(Outcome::Error);
-        };
-        let checked = self
-            .recent_prechecks(route, tenant, &plan, p, kind, Access::Preview)
-            .and_then(|pre| {
-                self.recent_resolve(
-                    route,
-                    tenant,
-                    &plan,
-                    &pre.name_match,
-                    pre.floor,
-                    kind,
-                    Access::Preview,
-                )
-            });
-        match checked {
-            Ok(_) => Memory::Candidate,
-            Err(Decline::Out(outcome)) => Memory::Declined(outcome),
-            Err(Decline::Refused(_)) => Memory::Declined(Outcome::Error),
+    /// Issue #914: what the memory route would do with the request on this
+    /// server now, from its compile's verdict: its checks ran through the
+    /// label cache's `Preview` access, with no slot taken, nothing counted
+    /// and nothing read.
+    pub(super) fn memory_verdict(front: &super::compiled::Front<'_>) -> Memory {
+        use super::compiled::MemoryGate;
+        match &front.memory {
+            MemoryGate::Off => Memory::Off,
+            MemoryGate::NoSelector => Memory::NoSelector,
+            MemoryGate::Declined(outcome) => Memory::Declined(*outcome),
+            MemoryGate::Refused(_) => Memory::Declined(Outcome::Error),
+            MemoryGate::Candidate(_) => Memory::Candidate,
         }
     }
 
-    /// Steps 3 to 5a of the route, before a slot: the rollup check, the
-    /// membership view, this server's bound, the other members' readiness,
+    /// Issue #989 step 2.1: a request the memory route declined before its
+    /// slot, counted under its kind as a decline there always was.
+    pub(super) fn count_pre_slot(&self, route: &RecentRoute, kind: Kind, outcome: Outcome) {
+        route.count_kind(kind, outcome);
+        let _ = self.recent_outcome.set(outcome);
+    }
+
+    /// Steps 3b to 5a of the route, before a slot (the rollup check, step
+    /// 3, is the compile's): the membership view, this server's bound, the other members' readiness,
     /// and the selectors only the database can resolve. Counts nothing
     /// itself.
-    fn recent_prechecks(
+    pub(super) fn recent_prechecks(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
@@ -954,25 +947,6 @@ impl MetricsEngine {
         kind: Kind,
         access: Access,
     ) -> Result<Prechecked, Decline> {
-        // 3 (Q2): an instant request by its smallest selector range; a range
-        // evaluation by the whole request's span, as today's routing reads.
-        if let Some(levels) = self
-            .rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .filter(|l| !l.levels.is_empty())
-        {
-            let routed = match kind {
-                Kind::Instant => super::rollup::instant_resolution(plan, &levels).is_some(),
-                Kind::Range => {
-                    super::exec::request_grid_routing(plan, p, Some(levels), self.request.as_ref())
-                        .is_some()
-                }
-            };
-            if routed {
-                return Err(Decline::Out(Outcome::Rollup));
-            }
-        }
         // Per selector, whether its own name matchers keep its metric name:
         // decided once, here, for the checks below and for resolution.
         let name_match: Vec<Option<Result<bool, FallbackReason>>> = plan
@@ -1095,7 +1069,7 @@ impl MetricsEngine {
     /// from one label snapshot, then this server's bound and the removal
     /// floor for every read. Counts nothing itself.
     #[allow(clippy::too_many_arguments)]
-    fn recent_resolve<'p>(
+    pub(super) fn recent_resolve<'p>(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
@@ -1150,14 +1124,12 @@ impl MetricsEngine {
                                 end_ms: hi,
                             },
                         ) {
-                            LabelledResolution::Series(pairs) => {
+                            LabelledResolution::Series { pairs, .. } => {
                                 // The read path's `info()` cap, refused
                                 // as it refuses it, before any read.
                                 if sel.info_family
-                                    && let Some(reason) = super::exec::info_cardinality_bound(
-                                        pairs.len(),
-                                        self.config.max_info_series,
-                                    )
+                                    && let Some(reason) =
+                                        self.limits().info_bound(pairs.len() as u64)
                                 {
                                     refused = Some(ReadError::QueryTooBroad(reason));
                                     return Err(Outcome::Error);
@@ -1231,27 +1203,47 @@ impl MetricsEngine {
 }
 
 impl MetricsEngine {
-    /// An instant request or range evaluation answered from memory — this
-    /// server's and every other listed server's — or declined.
-    /// `Ok(Some(..))` is the answer and its plan facts, and no statement was
-    /// sent; `Ok(None)` declines, counted with its outcome under its kind
-    /// except for a plan with no selector; `Err` is the answer too, with no
-    /// statement sent: a refusal, a plan, merge or evaluation error, or the
+    /// An instant request or range evaluation the compile found a
+    /// candidate, answered from memory — this server's and every other
+    /// listed server's — or declined. `Served` is the answer and its plan
+    /// facts, and no statement was sent; `Declined` hands the plan back,
+    /// counted with its outcome under its kind; `Err` is the answer too, with
+    /// no statement sent: a refusal, a merge or evaluation error, or the
     /// client gone.
     pub(super) async fn recent_eval(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
-        expr: &Expr,
-        p: &MetricQueryParams,
+        planned: super::compiled::Planned,
+        kind: Kind,
+        pre: Prechecked,
+        query: &str,
+    ) -> Result<Recent, ReadError> {
+        let mut held = Some(planned);
+        match self
+            .recent_eval_in(route, tenant, &mut held, kind, pre, query)
+            .await?
+        {
+            Some((result, annotations, facts)) => Ok(Recent::Served(result, annotations, facts)),
+            // Every decline is before step 12, which takes the plan.
+            None => Ok(Recent::Declined(
+                held.take().expect("a decline gives the plan back"),
+            )),
+        }
+    }
+
+    /// [`MetricsEngine::recent_eval`]'s steps 7 to 12 over the plan `held`
+    /// holds; step 12 takes it. `Ok(None)` declines.
+    async fn recent_eval_in(
+        &self,
+        route: &Arc<RecentRoute>,
+        tenant: &Tenant,
+        held: &mut Option<super::compiled::Planned>,
+        kind: Kind,
+        pre: Prechecked,
         query: &str,
     ) -> Result<Option<(QueryResult, Annotations, PlanFacts)>, ReadError> {
         let mut phases = PhaseClock::new();
-        let kind = if p.step_ms == 0 {
-            Kind::Instant
-        } else {
-            Kind::Range
-        };
         let limit = route.limit_bytes();
         let ended = std::sync::OnceLock::new();
         // An outcome other than `over_limit` declines, and today's path
@@ -1266,38 +1258,22 @@ impl MetricsEngine {
                 Ok(None)
             }
         };
-        // A plan, merge or evaluation error, or a refusal the read path
-        // makes too: returned as ClickHouse would return it, with no
-        // statement.
+        // A merge or evaluation error, or a refusal the read path makes too:
+        // returned as ClickHouse would return it, with no statement.
         let fail = |e: ReadError| {
             route.count_kind(kind, Outcome::Error);
             let _ = self.recent_outcome.set(Outcome::Error);
             let _ = ended.set(Outcome::Error);
             Err(e)
         };
-        // 0: the plan, with the engine's own parameters.
-        let plan = match pulsus_promql::plan(
-            expr,
-            p.plan_params(self.config.experimental_functions, self.lookback_ms),
-        ) {
-            Ok(plan) => plan,
-            Err(e) => return fail(e.into()),
-        };
-        // 0b: nothing to read; today's path sends nothing either.
-        if plan.selectors.is_empty() {
-            return Ok(None);
-        }
-        // 3 to 5a: the checks before a slot.
+        let plan = &held.as_ref().expect("the compiled plan").plan;
+        // 3b to 5a ran in the compile.
         let Prechecked {
             name_match,
             view,
             floor,
             alone,
-        } = match self.recent_prechecks(route, tenant, &plan, p, kind, self.access) {
-            Ok(c) => c,
-            Err(Decline::Out(outcome)) => return decline(outcome),
-            Err(Decline::Refused(e)) => return fail(e),
-        };
+        } = pre;
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
         // most `PULSUS_RECENT_MAX_CONCURRENT` requests hold resolved label
         // sets at once. The request deadline ends the wait.
@@ -1314,7 +1290,7 @@ impl MetricsEngine {
             crossed: None,
             tenant,
             query,
-            step_ms: p.step_ms,
+            step_ms: plan.params.step_ms,
             ended: &ended,
         };
         // Resolution through step 10 runs at most twice: a label pass or an
@@ -1334,7 +1310,7 @@ impl MetricsEngine {
             } = match self.recent_resolve(
                 route,
                 tenant,
-                &plan,
+                plan,
                 &name_match,
                 floor,
                 kind,
@@ -1736,7 +1712,8 @@ impl MetricsEngine {
         // evaluation returns. Each range step adds what it allocated to the
         // merged series' bytes, and the evaluation stops at the next step
         // once they pass the limit.
-        let plan_facts = super::exec::plan_facts_of(&plan);
+        let plan_facts = held.as_ref().expect("the compiled plan").facts();
+        let plan = held.take().expect("the compiled plan").plan;
         let bound = ByteBound::new(merged, route.warn_bytes(), limit);
         let hook = self.recent_eval_hook.clone();
         let evaluated = {
@@ -1794,7 +1771,7 @@ impl MetricsEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// **V1** (addendum r2): an evaluation stopped by the bound is
@@ -2137,9 +2114,11 @@ mod tests {
     /// watching began, at their most. Per thread: the allocator serves every
     /// thread of the test binary, and the merge measured runs on the test's
     /// own.
-    pub(super) mod alloc_meter {
+    pub(crate) mod alloc_meter {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 
         struct Meter;
 
@@ -2147,6 +2126,19 @@ mod tests {
             static LIVE: Cell<i64> = const { Cell::new(0) };
             static BASE: Cell<Option<i64>> = const { Cell::new(None) };
             static PEAK: Cell<i64> = const { Cell::new(0) };
+            static COUNT: Cell<u64> = const { Cell::new(0) };
+            static PHASE: Cell<usize> = const { Cell::new(0) };
+            static PHASE_PEAKS: Cell<[i64; PHASES]> = const { Cell::new([0; PHASES]) };
+        }
+
+        /// The phases a watched run is split into (issue #989 step 3.2).
+        pub const PHASES: usize = 3;
+
+        /// One allocation counted while watching.
+        fn counted() {
+            if let Ok(Some(_)) = BASE.try_with(Cell::get) {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+            }
         }
 
         fn add(n: i64) {
@@ -2155,6 +2147,13 @@ mod tests {
                 c.set(live);
                 if let Ok(Some(base)) = BASE.try_with(Cell::get) {
                     let _ = PEAK.try_with(|p| p.set(p.get().max(live - base)));
+                    if let Ok(phase) = PHASE.try_with(Cell::get) {
+                        let _ = PHASE_PEAKS.try_with(|p| {
+                            let mut peaks = p.get();
+                            peaks[phase] = peaks[phase].max(live - base);
+                            p.set(peaks);
+                        });
+                    }
                 }
             });
         }
@@ -2165,25 +2164,39 @@ mod tests {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
                 let p = unsafe { System.alloc(layout) };
                 if !p.is_null() {
+                    counted();
                     add(layout.size() as i64);
+                    joined(|s| s.add(layout.size() as i64, true, task_key(), layout.size()));
                 }
                 p
             }
             unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
                 let p = unsafe { System.alloc_zeroed(layout) };
                 if !p.is_null() {
+                    counted();
                     add(layout.size() as i64);
+                    joined(|s| s.add(layout.size() as i64, true, task_key(), layout.size()));
                 }
                 p
             }
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
                 add(-(layout.size() as i64));
+                joined(|s| s.add(-(layout.size() as i64), false, task_key(), 0));
                 unsafe { System.dealloc(ptr, layout) }
             }
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
                 let p = unsafe { System.realloc(ptr, layout, new_size) };
                 if !p.is_null() {
+                    counted();
                     add(new_size as i64 - layout.size() as i64);
+                    joined(|s| {
+                        s.add(
+                            new_size as i64 - layout.size() as i64,
+                            true,
+                            task_key(),
+                            new_size,
+                        )
+                    });
                 }
                 p
             }
@@ -2195,11 +2208,187 @@ mod tests {
         pub fn watch() {
             BASE.set(Some(LIVE.get()));
             PEAK.set(0);
+            COUNT.set(0);
+            PHASE.set(0);
+            PHASE_PEAKS.set([0; PHASES]);
+        }
+
+        /// From now on, peaks count towards `phase` (0 from [`watch`]).
+        pub fn phase(phase: usize) {
+            PHASE.set(phase.min(PHASES - 1));
+        }
+
+        /// Each phase's peak since [`watch`], relative to it.
+        pub fn phase_peaks() -> [i64; PHASES] {
+            PHASE_PEAKS.get()
+        }
+
+        /// The bytes this thread holds now beyond what it held at [`watch`].
+        pub fn live() -> i64 {
+            LIVE.get() - BASE.get().unwrap_or(0)
+        }
+
+        /// The allocations (and reallocations) since [`watch`].
+        pub fn count() -> u64 {
+            COUNT.get()
         }
 
         pub fn stop() -> i64 {
             BASE.set(None);
             PEAK.get()
+        }
+
+        /// T-P4a-15: one meter every joined thread counts into: the
+        /// test's thread and its runtime's blocking threads, where pushed
+        /// nodes are built and the query is evaluated.
+        pub struct Shared {
+            live: AtomicI64,
+            base: AtomicI64,
+            on: AtomicBool,
+            peak: AtomicI64,
+            count: AtomicU64,
+            phase: AtomicUsize,
+            phase_peaks: [AtomicI64; PHASES],
+            learning: AtomicBool,
+            background: [AtomicU64; 4],
+            bytes: AtomicU64,
+        }
+
+        /// The running tokio task, as a nonzero key; 0 outside a task.
+        fn task_key() -> u64 {
+            struct Fnv(u64);
+            impl std::hash::Hasher for Fnv {
+                fn finish(&self) -> u64 {
+                    self.0
+                }
+                fn write(&mut self, bytes: &[u8]) {
+                    for b in bytes {
+                        self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+            match tokio::task::try_id() {
+                Some(id) => {
+                    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+                    std::hash::Hash::hash(&id, &mut h);
+                    h.0 | 1
+                }
+                None => 0,
+            }
+        }
+
+        thread_local! {
+            static JOINED: Cell<Option<&'static Shared>> = const { Cell::new(None) };
+        }
+
+        fn joined(f: impl FnOnce(&'static Shared)) {
+            if let Ok(Some(s)) = JOINED.try_with(Cell::get) {
+                f(s);
+            }
+        }
+
+        impl Shared {
+            /// A new meter, held for the test binary's life.
+            pub fn leak() -> &'static Shared {
+                Box::leak(Box::new(Shared {
+                    live: AtomicI64::new(0),
+                    base: AtomicI64::new(0),
+                    on: AtomicBool::new(false),
+                    peak: AtomicI64::new(0),
+                    count: AtomicU64::new(0),
+                    phase: AtomicUsize::new(0),
+                    phase_peaks: [const { AtomicI64::new(0) }; PHASES],
+                    learning: AtomicBool::new(false),
+                    background: [const { AtomicU64::new(0) }; 4],
+                    bytes: AtomicU64::new(0),
+                }))
+            }
+
+            /// This thread counts into `self` from now on.
+            pub fn join(&'static self) {
+                JOINED.set(Some(self));
+            }
+
+            fn add(&self, n: i64, counted: bool, task: u64, size: usize) {
+                if task != 0 {
+                    if self.learning.load(Relaxed) {
+                        if counted && !self.background.iter().any(|b| b.load(Relaxed) == task) {
+                            for b in &self.background {
+                                if b.compare_exchange(0, task, Relaxed, Relaxed).is_ok() {
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if self.background.iter().any(|b| b.load(Relaxed) == task) {
+                        return;
+                    }
+                }
+                let live = self.live.fetch_add(n, Relaxed) + n;
+                if self.on.load(Relaxed) {
+                    if counted {
+                        self.count.fetch_add(1, Relaxed);
+                        self.bytes.fetch_add(size as u64, Relaxed);
+                    }
+                    let d = live - self.base.load(Relaxed);
+                    self.peak.fetch_max(d, Relaxed);
+                    self.phase_peaks[self.phase.load(Relaxed)].fetch_max(d, Relaxed);
+                }
+            }
+
+            /// While on, every task that allocates is learned as a
+            /// background task, and its allocations are never counted.
+            pub fn learn(&self, on: bool) {
+                self.learning.store(on, Relaxed);
+            }
+
+            /// How many background tasks were learned.
+            pub fn background(&self) -> usize {
+                self.background
+                    .iter()
+                    .filter(|b| b.load(Relaxed) != 0)
+                    .count()
+            }
+
+            pub fn watch(&self) {
+                self.base.store(self.live.load(Relaxed), Relaxed);
+                self.peak.store(0, Relaxed);
+                self.count.store(0, Relaxed);
+                self.bytes.store(0, Relaxed);
+                self.phase.store(0, Relaxed);
+                for p in &self.phase_peaks {
+                    p.store(0, Relaxed);
+                }
+                self.on.store(true, Relaxed);
+            }
+
+            pub fn phase(&self, phase: usize) {
+                self.phase.store(phase.min(PHASES - 1), Relaxed);
+            }
+
+            pub fn phase_peaks(&self) -> [i64; PHASES] {
+                std::array::from_fn(|i| self.phase_peaks[i].load(Relaxed))
+            }
+
+            pub fn live(&self) -> i64 {
+                self.live.load(Relaxed) - self.base.load(Relaxed)
+            }
+
+            pub fn count(&self) -> u64 {
+                self.count.load(Relaxed)
+            }
+
+            /// The bytes of every counted allocation (a reallocation's new
+            /// size), summed.
+            pub fn bytes(&self) -> u64 {
+                self.bytes.load(Relaxed)
+            }
+
+            pub fn stop(&self) -> i64 {
+                self.on.store(false, Relaxed);
+                self.peak.load(Relaxed)
+            }
         }
     }
 
@@ -2259,6 +2448,27 @@ mod tests {
         };
         (r, bound.tripped(), post, bound.held(), bound.charges())
     }
+
+    /// **T-P4a-14 (c)**: the memory route's series-first node charges and
+    /// holds what main's did, and refuses at the same byte.
+    #[test]
+    fn t_p4a_14_c_the_series_first_node_charges_as_main() {
+        let input = mb1c_input_of(e1::QUERIES[1].1);
+        let (_, tripped, _, held, charges) = mb1c_run(&input, u64::MAX);
+        assert!(!tripped);
+        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        let got = (held, charges, eval_verdict(&r, tripped));
+        println!(
+            "T-P4a-14c {} held={} charges={} verdict={:?}",
+            e1::QUERIES[1].1,
+            got.0,
+            got.1,
+            got.2
+        );
+        assert_eq!(got, (T_P4A_14C.0, T_P4A_14C.1, T_P4A_14C.2));
+    }
+
+    const T_P4A_14C: (u64, u64, Verdict) = (24_680_308, 14_004, Verdict::Refused);
 
     /// **MB1 (c)** (addendum r2): a root `rate` whose last charge, the
     /// finalizer's matrix, passes a limit one byte below what it holds has

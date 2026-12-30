@@ -4,7 +4,7 @@
 //! # Why this suite exists
 //!
 //! The statement freeze (`tests/promql_statement_freeze.rs`) is a
-//! characterization of `pulsus_promql::plan` and `metrics::sample_sql`.
+//! characterization of `pulsus_promql::plan` and `metrics::render::sample`.
 //! It cannot see the engine calling those builders with different
 //! arguments. Measured at the merge base: inserting
 //!
@@ -32,7 +32,7 @@
 //!       +--- tables ---- equal as a multiset? ---- plans[].parts[].name
 //! ```
 //!
-//! **The expectation never calls `sample_sql`.** The literal below is a
+//! **The expectation never calls `render::sample`.** The literal below is a
 //! second producer of the statement text; a test that rendered its
 //! expectation with the code under test would agree with any window the
 //! engine chose.
@@ -115,7 +115,7 @@ const MISSING_METRIC: &str = "metric_that_does_not_exist";
 const EXCLUDED_NAME: &str = "{__name__=\"up\",__name__=\"down\"}";
 
 /// The thirteen histogram value columns, in the catalogue's own order,
-/// written out here rather than read from `sample_sql` — this file is the
+/// written out here rather than read from `render::sample` — this file is the
 /// second producer of the statement text.
 const HIST_COLUMNS: &str = "schema, zero_threshold, zero_count, count, sum, \
      pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
@@ -187,7 +187,8 @@ struct SeedHistRow {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -244,11 +245,10 @@ fn engine_config(db: &str) -> MetricsConfig {
         distributed: false,
         // Issue #549: the shipped default — every suite here exercises
         // the configuration production runs.
-        grouped_push: true,
     }
 }
 
-async fn seed(client: &ChClient, t: i64, bucket: i64) {
+async fn seed(client: &ChClient, end_ms: i64, bucket: i64) {
     let mut series = Vec::new();
     let mut samples = Vec::new();
     for (i, fp) in FPS.iter().enumerate() {
@@ -263,7 +263,7 @@ async fn seed(client: &ChClient, t: i64, bucket: i64) {
         samples.push(SeedSampleRow {
             org_id: String::new(),
             fingerprint: u128::from(*fp),
-            unix_milli: t,
+            unix_milli: end_ms,
             value: i as f64,
         });
     }
@@ -279,7 +279,7 @@ async fn seed(client: &ChClient, t: i64, bucket: i64) {
         samples.push(SeedSampleRow {
             org_id: String::new(),
             fingerprint: u128::from(*fp),
-            unix_milli: t,
+            unix_milli: end_ms,
             value: i as f64,
         });
     }
@@ -294,7 +294,7 @@ async fn seed(client: &ChClient, t: i64, bucket: i64) {
     let hist = vec![SeedHistRow {
         org_id: String::new(),
         fingerprint: u128::from(FPS[1]),
-        unix_milli: t,
+        unix_milli: end_ms,
         schema: 0,
         zero_threshold: 0.0,
         zero_count: 0,
@@ -335,7 +335,7 @@ async fn now_micros(admin: &ChClient) -> i64 {
         )
         .await
         .expect("now64");
-    i64::try_from(stream.next().await.expect("a row").expect("decode").n).expect("fits i64")
+    i64::try_from(stream.next().await.expect("a row").expect("decode").count).expect("fits i64")
 }
 
 /// Every `Select` this database executed since `since_us`, with the
@@ -401,15 +401,15 @@ struct Harness {
     admin: ChClient,
     db: String,
     engine: MetricsEngine,
-    t: i64,
+    end_ms: i64,
 }
 
 impl Harness {
     /// The range this suite's queries run over: one hour, step 60 s.
     fn range(&self) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.t - 3_600_000,
-            end_ms: self.t,
+            start_ms: self.end_ms - 3_600_000,
+            end_ms: self.end_ms,
             step_ms: 60_000,
             peer_view: None,
         }
@@ -435,84 +435,65 @@ impl Harness {
 
     /// The grouped instant read (issue #549), written out the same way:
     /// one statement, reading BOTH sample tables in
-    /// a union, returning one row per run of an unchanging answer.
+    /// a union, returning one row a group.
     ///
-    /// Written out here rather than rendered by `grouped_sql`, for the
+    /// Written out here rather than rendered by `render::grouped`, for the
     /// reason at the top of this file: an expectation produced by the
     /// code under test agrees with whatever that code chose.
-    fn grouped_read(&self, fps: &str, gids: &str, back: i64) -> String {
-        let p = self.range();
-        let lower = p.start_ms - back;
-        let upper = p.end_ms;
-        let points = (p.end_ms - p.start_ms) / p.step_ms + 1;
+    fn grouped_read(&self, back: i64) -> String {
+        let params = self.range();
+        let lower = params.start_ms - back;
+        let upper = params.end_ms;
+        let points = (params.end_ms - params.start_ms) / params.step_ms + 1;
         format!(
-            "WITH {} AS grid_start, {} AS grid_step, {points} AS grid_n, {back} AS lookback,\n\
-             \x20    CAST([{fps}], 'Array(UInt128)') AS fps,\n\
-             \x20    CAST([{gids}], 'Array(UInt32)') AS gids\n\
-             SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, \
-             any(flags) AS flags\n\
-             FROM (\n\
-             \x20 SELECT gid, gi, agg, flags,\n\
-             \x20   sum(is_new) OVER (PARTITION BY gid ORDER BY gi \
-             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n\
-             \x20 FROM (\n\
-             \x20   SELECT gid, gi, agg, flags,\n\
-             \x20     toUInt8(gi != lagInFrame(gi) OVER w + 1\n\
-             \x20             OR reinterpretAsUInt64(agg) != \
-             reinterpretAsUInt64(lagInFrame(agg) OVER w)\n\
-             \x20             OR flags != lagInFrame(flags) OVER w) AS is_new\n\
-             \x20   FROM (\n\
-             \x20     SELECT gid, gi,\n\
-             \x20       if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
-             argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n\
-             \x20          maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,\n\
-             \x20       toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + \
-             if(countIf(is_hist) > 0, 2, 0)) AS flags\n\
-             \x20     FROM (\n\
-             \x20       SELECT gid, fingerprint, v, is_hist,\n\
-             \x20         arrayJoin(range(\n\
-             \x20           toUInt32(least(toInt64(grid_n),\n\
-             \x20             if(ts <= grid_start, 0, \
-             intDiv(ts - grid_start + grid_step - 1, grid_step)))),\n\
-             \x20           toUInt32(least(toInt64(grid_n),\n\
-             \x20             if(cover_end <= grid_start, 0, \
-             intDiv(cover_end - grid_start + grid_step - 1, grid_step))))\n\
-             \x20         )) AS gi\n\
-             \x20       FROM (\n\
-             \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
-             fingerprint,\n\
-             \x20           ts, v, is_hist, stale,\n\
-             \x20           least(leadInFrame(ts, 1, toInt64({upper}) + lookback + 1) OVER (\n\
-             \x20                   PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)\n\
-             \x20                   ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),\n\
-             \x20                 ts + lookback) AS cover_end\n\
-             \x20         FROM (\n\
-             \x20           SELECT fingerprint, unix_milli AS ts, value AS v, \
-             CAST(0, 'UInt8') AS is_hist,\n\
-             \x20                  reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n\
-             \x20           FROM metric_samples\n\
-             \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN fps\n\
-             \x20           UNION ALL\n\
-             \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
-             CAST(1, 'UInt8') AS is_hist,\n\
-             \x20                  reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n\
-             \x20           FROM metric_hist_samples\n\
-             \x20           WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} \
-             AND fingerprint IN fps\n\
-             \x20         )\n\
-             \x20       )\n\
-             \x20       WHERE NOT stale\n\
-             \x20     )\n\
-             \x20     GROUP BY gi, gid\n\
-             \x20   )\n\
-             \x20   WINDOW w AS (PARTITION BY gid ORDER BY gi \
-             ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n\
-             \x20 )\n\
-             )\n\
-             GROUP BY gid, run\n\
-             ORDER BY gid, gi_start",
-            p.start_ms, p.step_ms
+            "WITH {} AS grid_start, {} AS grid_step, {points} AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
+FROM (
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
+  FROM (
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64({upper}) + {back} + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + {back}) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > {lower} AND unix_milli <= {upper} AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
+  )
+)
+)
+GROUP BY g",
+            params.start_ms, params.step_ms
         )
     }
 
@@ -520,8 +501,8 @@ impl Harness {
     /// out by hand: the two selectors' sets over one window, as `ids0`, and
     /// the paired columns.
     fn merged_read(&self, back: i64) -> String {
-        let p = self.range();
-        let (lo, hi) = (p.start_ms - back, p.end_ms);
+        let params = self.range();
+        let (lo, hi) = (params.start_ms - back, params.end_ms);
         let tuple = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
                      Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)";
         let hs: Vec<String> = HIST_COLUMNS
@@ -555,9 +536,9 @@ async fn harness(db: &str) -> Harness {
     init_db(&admin, &db).await;
     let client = ChClient::new(test_config(&db)).await.expect("connect");
     let now = now_ms();
-    let t = (now / 60_000) * 60_000;
+    let end_ms = (now / 60_000) * 60_000;
     let bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
-    seed(&client, t, bucket).await;
+    seed(&client, end_ms, bucket).await;
 
     let cache = Arc::new(LabelCache::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
@@ -574,7 +555,7 @@ async fn harness(db: &str) -> Harness {
         admin,
         db,
         engine,
-        t,
+        end_ms,
     }
 }
 
@@ -603,9 +584,9 @@ fn plan_part_names(explain: &PlanExplain) -> Vec<String> {
         .collect()
 }
 
-fn sorted(mut v: Vec<String>) -> Vec<String> {
-    v.sort();
-    v
+fn sorted(mut texts: Vec<String>) -> Vec<String> {
+    texts.sort();
+    texts
 }
 
 // --------------------------------------------------------------- the tests
@@ -616,20 +597,21 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 /// Five requests, and the expectation for each is a `format!` over this
 /// file's own constants — the window as `start_ms - 300_000` arithmetic,
 /// the fingerprints as the fixture's own literals. Nothing here calls
-/// `sample_sql`.
+/// `render::sample`.
 ///
 /// This is the assertion the `+ 1` break on `exec.rs`'s fetch window
 /// reddens and the hermetic freeze cannot.
 #[tokio::test]
 async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     skip_unless_live!();
-    let h = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_stmts")).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_stmts")).await;
 
     // 1 — the aggregation, with the header.
-    let mark = now_micros(&h.admin).await;
-    h.explained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
+    let mark = now_micros(&harness.admin).await;
+    harness
+        .explained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
         .await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     let got: Vec<String> = sorted(
         rows.iter()
             .map(|r| without_format_clause(&r.query).to_string())
@@ -637,19 +619,18 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     );
     // Issue #549: `max by (status)` over a plain instant selector is ONE
     // statement, not two — and it reads both sample tables inside that
-    // one statement. The gid array is the group each fingerprint was
-    // assigned in THIS process; the selector narrows to `status="500"`,
-    // so the four matched series are one group and every gid is 0.
-    let want = sorted(vec![h.grouped_read(FPS_SQL, "0, 0, 0, 0", LOOKBACK_MS)]);
+    // one statement, its series in the table sent beside it.
+    let want = sorted(vec![harness.grouped_read(LOOKBACK_MS)]);
     assert_eq!(got, want, "the aggregation's one grouped statement");
 
     // 2 — the same query WITHOUT the header sends exactly the same two
     // statements. The chain is built only under the header, and it must
     // not move a byte of what is sent.
-    let mark = now_micros(&h.admin).await;
-    h.unexplained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
+    let mark = now_micros(&harness.admin).await;
+    harness
+        .unexplained(&format!("max by (status) ({METRIC}{{status=\"500\"}})"))
         .await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     let unexplained: Vec<String> = sorted(
         rows.iter()
             .map(|r| without_format_clause(&r.query).to_string())
@@ -660,12 +641,12 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // 3 — two chains: one statement (issue #904 part 4), the two
     // selectors' listed reads in it, and the window carries the range as
     // well as the lookback.
-    let mark = now_micros(&h.admin).await;
-    h.explained(&format!(
+    let mark = now_micros(&harness.admin).await;
+    harness.explained(&format!(
         "rate({METRIC}{{status=\"500\"}}[5m]) / on (instance) rate({ERRORS}{{status=\"500\"}}[5m])"
     ))
     .await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     let got: Vec<String> = sorted(
         rows.iter()
             .map(|r| without_format_clause(&r.query).to_string())
@@ -673,15 +654,15 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     );
     assert_eq!(
         got,
-        vec![h.merged_read(LOOKBACK_MS + RANGE_MS)],
+        vec![harness.merged_read(LOOKBACK_MS + RANGE_MS)],
         "the two chains' one statement"
     );
 
     // 4 — a query that sends nothing. The poll stops on stability without
     // ever seeing a row.
-    let mark = now_micros(&h.admin).await;
-    let explain = h.explained("time()").await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let mark = now_micros(&harness.admin).await;
+    let explain = harness.explained("time()").await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     assert!(
         rows.is_empty(),
         "time() sends no statement; the log holds {rows:?}"
@@ -697,9 +678,9 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // duplicate `__name__` matcher of issue #85: this plans with the
     // concrete name `up` and one name matcher that excludes it, so the
     // selector resolves to no read at all.
-    let mark = now_micros(&h.admin).await;
-    let explain = h.explained(EXCLUDED_NAME).await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let mark = now_micros(&harness.admin).await;
+    let explain = harness.explained(EXCLUDED_NAME).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     assert!(
         rows.is_empty(),
         "an excluded concrete name sends no statement; the log holds {rows:?}"
@@ -709,11 +690,11 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // 6 — a concrete metric the cache does not know. The name reaches the
     // resolver, which answers with an empty fingerprint set; the chunker
     // then yields no chunk and the engine sends nothing. An explain
-    // object naming two statements here would describe a read the
+    // object naming two reads here would describe a read the
     // database never performed (code review round 2).
-    let mark = now_micros(&h.admin).await;
-    let explain = h.explained(MISSING_METRIC).await;
-    let rows = settled_statements(&h.admin, &h.db, mark).await;
+    let mark = now_micros(&harness.admin).await;
+    let explain = harness.explained(MISSING_METRIC).await;
+    let rows = settled_statements(&harness.admin, &harness.db, mark).await;
     assert!(
         rows.is_empty(),
         "a metric the cache does not know sends no statement; the log holds {rows:?}"
@@ -734,7 +715,7 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
 #[tokio::test]
 async fn the_plans_sql_parts_are_the_statements_the_database_received() {
     skip_unless_live!();
-    let h = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_names")).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_plan_parts_names")).await;
 
     let cases: [(String, usize); 6] = [
         (format!("max by (status) ({METRIC}{{status=\"500\"}})"), 1),
@@ -754,9 +735,9 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
     ];
 
     for (query, plans) in cases {
-        let mark = now_micros(&h.admin).await;
-        let explain = h.explained(&query).await;
-        let rows = settled_statements(&h.admin, &h.db, mark).await;
+        let mark = now_micros(&harness.admin).await;
+        let explain = harness.explained(&query).await;
+        let rows = settled_statements(&harness.admin, &harness.db, mark).await;
 
         assert_eq!(
             explain.plans.len(),
@@ -783,10 +764,12 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
             rows.iter()
                 .flat_map(|r| r.tables.iter())
                 .map(|t| {
-                    t.strip_prefix(&format!("{}.", h.db))
+                    t.strip_prefix(&format!("{}.", harness.db))
                         .unwrap_or(t)
                         .to_string()
                 })
+                // The series sent beside an aggregate's statement.
+                .filter(|table| !table.starts_with("_temporary_and_external_tables."))
                 .collect(),
         );
         let named = sorted(plan_part_names(&explain));
@@ -805,14 +788,14 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
         //              none, its whole chain being the source link
         //   pushed     ONE SQL part, naming `metric_samples` and
         //              additively naming `metric_hist_samples` as read
-        //              inside the same statement; no cut, because there
-        //              is no second statement, and no engine part,
-        //              because every link lowers
+        //              inside the same statement; no cut, because its
+        //              predicate has one source leaf, and, for these
+        //              single-aggregate queries, no engine part
         // ```
         //
         // Which shape a plan has is read FROM THE PLAN, not chosen from
         // the query text: that is the property being asserted — the
-        // explain surface changes exactly when the statement changes.
+        // explain surface changes when the statement or the pushed node does.
         for plan in &explain.plans {
             let json = serde_json::to_value(plan).expect("serialize");
             assert_eq!(json["parts"][0]["name"], "metric_samples", "{query}");
@@ -827,16 +810,16 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
                 assert_eq!(
                     plan.parts.len(),
                     1,
-                    "{query}: the pushed read is one statement, so one part"
+                    "{query}: the pushed read is one source leaf, so one part"
                 );
                 assert_eq!(
                     json["parts"][0]["cut"],
                     serde_json::Value::Null,
-                    "{query}: one statement has nothing to be cut from"
+                    "{query}: one source leaf has nothing to be cut from"
                 );
                 assert!(
                     plan.links.iter().all(|l| l.how == "lowered"),
-                    "{query}: every link of a pushed chain lowers, so there is no engine part"
+                    "{query}: this single-aggregate pushed chain lowers every link, so there is no engine part"
                 );
                 continue;
             }
@@ -884,23 +867,23 @@ struct SeedLabelRow {
 async fn seed_series_rows(client: &ChClient, rows: &[SeedSeriesRow]) {
     let activity: Vec<SeedActivityRow> = rows
         .iter()
-        .map(|r| SeedActivityRow {
+        .map(|row| SeedActivityRow {
             org_id: String::new(),
-            day: r.unix_milli.div_euclid(86_400_000) as u16,
-            fingerprint: r.fingerprint,
-            metric_name: r.metric_name.clone(),
-            hours: 1u32 << (r.unix_milli.rem_euclid(86_400_000) / 3_600_000),
+            day: row.unix_milli.div_euclid(86_400_000) as u16,
+            fingerprint: row.fingerprint,
+            metric_name: row.metric_name.clone(),
+            hours: 1u32 << (row.unix_milli.rem_euclid(86_400_000) / 3_600_000),
         })
         .collect();
     let labels: Vec<SeedLabelRow> = rows
         .iter()
-        .map(|r| SeedLabelRow {
+        .map(|row| SeedLabelRow {
             org_id: String::new(),
-            metric_name: r.metric_name.clone(),
-            fingerprint: r.fingerprint,
-            labels: r.labels.clone(),
-            first_seen: r.unix_milli,
-            last_seen: r.unix_milli,
+            metric_name: row.metric_name.clone(),
+            fingerprint: row.fingerprint,
+            labels: row.labels.clone(),
+            first_seen: row.unix_milli,
+            last_seen: row.unix_milli,
         })
         .collect();
     client

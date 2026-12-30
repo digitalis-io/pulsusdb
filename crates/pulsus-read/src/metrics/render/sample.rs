@@ -1,6 +1,6 @@
 //! Pure fetch SQL builders for the issue #31 sample fetch — the §2.3 fetch
 //! shape. Every function here is `data -> String`: no `ChClient`, no I/O,
-//! snapshot-testable without a database (mirrors [`super::sql`]'s own
+//! snapshot-testable without a database (mirrors [`super::super::sql`]'s own
 //! contract for the label-cache fallback subquery).
 //!
 //! **Left-open right-closed window, always:** `unix_milli > lower_excl_ms
@@ -12,10 +12,9 @@
 //! **No metric name reaches a sample statement** (issue #623): the sample
 //! tables are keyed `(org_id, fingerprint, unix_milli)`, no name in it,
 //! so every read is an exact ID list (or the fallback's ID sub-query) and
-//! a time range. The one string literal here is [`names_predicate`]'s, for
-//! the explained read. Fingerprints enter as [`FpLiteral`]s and render as
+//! a time range. Fingerprints enter as [`FpLiteral`]s and render as
 //! `'<decimal>'` set elements (issue #399; no escaping surface — they come from
-//! [`super::labels::Resolution::Fingerprints`] or a resolved
+//! [`super::super::labels::Resolution::Fingerprints`] or a resolved
 //! `SqlFallback`, never from unescaped user text). No function in this
 //! module takes a `Fingerprint`: the mint is upstream, which is what makes
 //! "every fingerprint in this module's SQL is exact" a property of the
@@ -23,24 +22,23 @@
 //! variant ([`sample_fetch_subquery`]) inlines #30's already-injection-safe
 //! sub-query verbatim as `fingerprint IN ( <subquery> )` — the sub-query's
 //! own escaping (including the `?`→`??` placeholder-doubling contract for
-//! its `match(...)` regex predicates) is [`super::sql`]'s concern, not
+//! its `match(...)` regex predicates) is [`super::super::sql`]'s concern, not
 //! re-applied here; issue #31's `MetricsEngine` applies the doubling once,
 //! at the execution boundary, exactly as `logql::exec` does for its own
 //! regex SQL.
 
 use pulsus_model::{FpLiteral, Tenant};
 
-use super::TenantSql;
-use crate::logql::escape::ch_string;
+use super::super::compiled::CompiledQuery;
+use super::Statement;
+use super::names::{Col, Set, has, has_decl, member};
+use super::tenancy::{TenantLit, sql_text, table_read};
 
 // ---------------------------------------------------------------------
 // The predicate fragments (issue #548)
 // ---------------------------------------------------------------------
 //
-// One producer per fragment, used by the statement builders below AND by
-// `super::compile::selector_pred`, which expresses the same read in the
-// compile core's predicate lattice. Two producers for one predicate is
-// how a plan comes to describe a statement the engine does not send.
+// One producer per fragment, used by the statement builders below.
 //
 // **No fragment carries statement layout.** Each renders one clause's
 // text and nothing else: the newlines, the `WHERE` keyword
@@ -48,52 +46,83 @@ use crate::logql::escape::ch_string;
 // what keeps the rendered statements byte-identical to the ones this
 // module rendered before the fragments existed (issue #548 criterion 1).
 
-/// `metric_name IN ('a', 'b')` — the fan-out's metric names, which its
-/// explained read states beside the sample predicates (issue #548); no
-/// sample statement carries it (issue #623).
-pub fn names_predicate(metric_names: &[String]) -> String {
-    let name_list = metric_names
-        .iter()
-        .map(|n| ch_string(n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("metric_name IN ({name_list})")
-}
-
 /// `unix_milli > A AND unix_milli <= B` — left-open right-closed, always.
+/// At its exact length.
 pub fn window_predicate(lower_excl_ms: i64, upper_incl_ms: i64) -> String {
-    format!("unix_milli > {lower_excl_ms} AND unix_milli <= {upper_incl_ms}")
+    super::tenancy::sql_text(format_args!(
+        "{}",
+        sample_window((lower_excl_ms, upper_incl_ms))
+    ))
 }
 
-/// `lo_col > a AND hi_col <op> b` for one interval; for more,
-/// `((lo_col > a1 AND hi_col <op> b1) OR (lo_col > a2 AND hi_col <op> b2))`;
-/// `0` for none (issue #18).
-pub fn intervals_predicate(lo_col: &str, hi_col: &str, op: &str, within: &[(i64, i64)]) -> String {
-    let one = |&(a, b): &(i64, i64)| format!("{lo_col} > {a} AND {hi_col} {op} {b}");
+/// Issue #989 step 6.1: the one writer of the raw sample window,
+/// `unix_milli > {lo} AND unix_milli <= {hi}`.
+pub fn sample_window(window: (i64, i64)) -> impl std::fmt::Display {
+    window_over("unix_milli", window)
+}
+
+/// [`sample_window`] over the time column as a statement names it.
+pub fn window_over(col: &'static str, (lo, hi): (i64, i64)) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| write!(f, "{col} > {lo} AND {col} <= {hi}"))
+}
+
+/// The window for one interval; for more, `((w1) OR (w2) …)`; `0` for none
+/// (issue #18). At its exact length.
+pub fn intervals_predicate(within: &[(i64, i64)]) -> String {
     match within {
         [] => "0".to_string(),
-        [x] => one(x),
-        many => format!(
+        [one] => super::tenancy::sql_text(format_args!("{}", sample_window(*one))),
+        many => super::tenancy::sql_text(format_args!(
             "({})",
-            many.iter()
-                .map(|x| format!("({})", one(x)))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        ),
+            std::fmt::from_fn(|formatter| {
+                for (place, window) in many.iter().enumerate() {
+                    if place > 0 {
+                        formatter.write_str(" OR ")?;
+                    }
+                    write!(formatter, "({})", sample_window(*window))?;
+                }
+                Ok(())
+            })
+        )),
     }
 }
 
 /// `fingerprint IN ('101', '205')` — the resolved fingerprint set, in the
 /// set form (issue #399).
 pub fn fingerprints_predicate(fps: &[FpLiteral]) -> String {
-    format!("fingerprint IN ({})", render_fingerprint_list(fps))
+    member(Col::Fp, Set::Literals(fps)).text()
 }
 
 /// `fingerprint IN (\n<subquery>\n  )` — the degraded-cache path's
 /// inlined series selection, layout included because the sub-query is
 /// rendered on its own lines.
 pub fn subquery_predicate(subquery: &str) -> String {
-    format!("fingerprint IN (\n{subquery}\n  )")
+    member(Col::Fp, Set::Lookup(subquery)).close("  ").text()
+}
+
+/// The row order of a float read: floats of one millisecond by their value
+/// bits.
+const FLOAT_ORDER: &str = "ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)";
+/// The row order of a histogram read.
+const HIST_ORDER: &str = "ORDER BY fingerprint, unix_milli";
+
+/// The one text of a read of one sample table: `columns` of the rows in
+/// `window` whose series `series` tests.
+fn sample_text(
+    tenant: &Tenant,
+    table: &str,
+    columns: &str,
+    window: &str,
+    series: &str,
+    order: &str,
+) -> String {
+    let lit = TenantLit::of(tenant);
+    let read = table_read(table, None, &lit);
+    sql_text(format_args!(
+        "SELECT fingerprint, unix_milli, {columns}\nFROM {}\nWHERE {} AND {window}\n  AND {series}\n{order}",
+        read.from(),
+        read.org()
+    ))
 }
 
 /// The §2.3 fast-path fetch: an explicit, sorted `fingerprint IN (...)`
@@ -107,15 +136,9 @@ pub fn sample_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> String {
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        window_predicate(lower_excl_ms, upper_incl_ms)
-    );
+    let window = window_predicate(lower_excl_ms, upper_incl_ms);
     let fps = fingerprints_predicate(fps);
-    format!(
-        "SELECT fingerprint, unix_milli, value\nFROM {table}\nWHERE {window}\n  AND {fps}\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)"
-    )
+    sample_text(tenant, table, "value", &window, &fps, FLOAT_ORDER)
 }
 
 /// [`sample_fetch`] over each interval of `within`: with one interval its
@@ -126,15 +149,9 @@ pub fn sample_fetch_within(
     fps: &[FpLiteral],
     within: &[(i64, i64)],
 ) -> String {
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        intervals_predicate("unix_milli", "unix_milli", "<=", within)
-    );
+    let window = intervals_predicate(within);
     let fps = fingerprints_predicate(fps);
-    format!(
-        "SELECT fingerprint, unix_milli, value\nFROM {table}\nWHERE {window}\n  AND {fps}\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)"
-    )
+    sample_text(tenant, table, "value", &window, &fps, FLOAT_ORDER)
 }
 
 /// The over-cap / `SqlFallback` variant: `subquery` (#30's
@@ -148,22 +165,16 @@ pub fn sample_fetch_subquery(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> String {
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        window_predicate(lower_excl_ms, upper_incl_ms)
-    );
+    let window = window_predicate(lower_excl_ms, upper_incl_ms);
     let sub = subquery_predicate(subquery);
-    format!(
-        "SELECT fingerprint, unix_milli, value\nFROM {table}\nWHERE {window}\n  AND {sub}\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)"
-    )
+    sample_text(tenant, table, "value", &window, &sub, FLOAT_ORDER)
 }
 
 /// The issue #85 (M6-08c) multi-metric fan-out fetch: ONE query for a
 /// name-less/regex-`__name__` selector's whole resolved ID set,
 /// `fingerprint IN (<matched IDs>)` — the key column after the tenant,
 /// never a global unfiltered sample scan. An ID names one series (issue
-/// #623), so rows group by ID ([`super::sample_rows::MultiSampleRow`]) and
+/// #623), so rows group by ID ([`super::super::sample_rows::MultiSampleRow`]) and
 /// take their names from the resolution.
 pub fn sample_fetch_multi(
     tenant: &Tenant,
@@ -172,16 +183,46 @@ pub fn sample_fetch_multi(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Result<String, crate::logql::TooBroadReason> {
-    crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(fps))?;
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        window_predicate(lower_excl_ms, upper_incl_ms)
-    );
-    let fps = fingerprints_predicate(fps);
-    Ok(format!(
-        "SELECT fingerprint, unix_milli, value\nFROM {table}\nWHERE {window}\n  AND {fps}\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)"
+    let fps = FittedSet::of(fps.to_vec())?;
+    Ok(multi_float_text(
+        tenant,
+        table,
+        &fps,
+        lower_excl_ms,
+        upper_incl_ms,
     ))
+}
+
+/// Issue #989 step 9b-2: a multi-name read's resolved IDs, under the 8 MiB
+/// preflight: the one place a fan-out is refused for its set, when the set
+/// is made; its builders take the set as checked.
+#[derive(Debug)]
+pub(in crate::metrics) struct FittedSet(Vec<FpLiteral>);
+
+impl FittedSet {
+    pub(in crate::metrics) fn of(
+        fps: Vec<FpLiteral>,
+    ) -> Result<FittedSet, crate::logql::TooBroadReason> {
+        crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(&fps))?;
+        Ok(FittedSet(fps))
+    }
+
+    pub(in crate::metrics) fn literals(&self) -> &[FpLiteral] {
+        &self.0
+    }
+}
+
+/// [`sample_fetch_multi`]'s text over a checked set.
+pub(in crate::metrics) fn multi_float_text(
+    tenant: &Tenant,
+    table: &str,
+    fps: &FittedSet,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+) -> String {
+    let window = window_predicate(lower_excl_ms, upper_incl_ms);
+    let fps = fingerprints_predicate(fps.literals());
+    sample_text(tenant, table, "value", &window, &fps, FLOAT_ORDER)
 }
 
 /// How a paired read names its series (#835 addendum): a literal list, or
@@ -211,7 +252,7 @@ pub fn paired_fetch(
         series,
         lower_excl_ms,
         upper_incl_ms,
-        super::rollup::HIST_TUPLE,
+        super::routed::HIST_TUPLE,
         "",
         "",
     )
@@ -232,16 +273,19 @@ fn paired_fetch_as(
     hist_tail: &str,
     guard: &str,
 ) -> String {
-    let org = tenant.sql_literal();
+    let lit = TenantLit::of(tenant);
+    let samples = table_read(samples_table, None, &lit);
+    let hist = table_read(hist_table, Some("hs"), &lit);
     let window = window_predicate(lower_excl_ms, upper_incl_ms);
+    let hist_window = window_over("hs.unix_milli", (lower_excl_ms, upper_incl_ms));
     let (float_series, hist_series) = match series {
         PairedSeries::List(fps) => (
             fingerprints_predicate(fps),
-            format!("hs.fingerprint IN ({})", render_fingerprint_list(fps)),
+            member(Col::Hs, Set::Literals(fps)),
         ),
         PairedSeries::Ids(ids) => (
             subquery_predicate(ids),
-            format!("hs.fingerprint IN (\n{ids}\n  )"),
+            member(Col::Hs, Set::Lookup(ids)).close("  "),
         ),
     };
     let hist_columns = HIST_VALUE_COLUMNS
@@ -254,22 +298,26 @@ fn paired_fetch_as(
     } else {
         format!("\n{guard}")
     };
-    format!(
+    sql_text(format_args!(
         "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({tuple})') AS h\n\
-FROM {samples_table}\n\
-WHERE org_id = {org} AND {window}\n  AND {float_series}{guard}\n\
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+FROM {samples_from}\n\
+WHERE {samples_org} AND {window}\n  AND {float_series}{guard}\n\
+{FLOAT_ORDER})\n\
 UNION ALL\n\
 (SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}{hist_tail}), '{tuple}')]\n\
-FROM {hist_table} AS hs\n\
-WHERE hs.org_id = {org} AND hs.unix_milli > {lower_excl_ms} AND hs.unix_milli <= {upper_incl_ms}\n  AND {hist_series}{guard}\n\
-ORDER BY hs.fingerprint, hs.unix_milli)"
-    )
+FROM {hist_from}\n\
+WHERE {hist_org} AND {hist_window}\n  AND {hist_series}{guard}\n\
+ORDER BY hs.fingerprint, hs.unix_milli)",
+        samples_from = samples.from(),
+        samples_org = samples.org(),
+        hist_from = hist.from(),
+        hist_org = hist.org(),
+    ))
 }
 
 /// Issue #904 part 5: a read naming its series by the ID statement `ids`,
 /// and its series' labels, as one statement: [`paired_fetch`]'s two
-/// branches with [`super::rollup::HIST_TUPLE_L`] for the tuple type and
+/// branches with [`super::routed::HIST_TUPLE_L`] for the tuple type and
 /// `''` as the added element, then a branch tagged `arm` 2 reading
 /// `labels_sql` with `label_text` as each series' added element. With
 /// `guard = Some(cap)` (`info()`'s metadata selector) both sample branches
@@ -286,7 +334,7 @@ pub fn labelled_paired_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> String {
-    use super::rollup::HIST_TUPLE_L;
+    use super::routed::HIST_TUPLE_L;
     // `info()`'s cap, checked inside both sample branches before they read
     // (D5): over it the filter is the constant `0`.
     // The count also comes back on its own row, `arm` 4: the reader judges
@@ -294,10 +342,10 @@ pub fn labelled_paired_fetch(
     // A scalar sub-query is `Nullable`; `ifNull` keeps the column `Int64`.
     let (guard_line, labels_limit, count_branch) = match guard {
         Some(cap) => {
-            let probe = super::sql::info_series_cardinality_probe(ids, cap);
+            let probe = super::series::info_series_cardinality_probe(ids, cap);
             (
                 format!("  AND (SELECT count() FROM (\n{probe}\n)) <= {cap}"),
-                format!("\nLIMIT {}", cap.saturating_add(1)),
+                format!("\nLIMIT {}", super::series::one_past(cap)),
                 format!(
                     "\nUNION ALL\n(SELECT toUInt8(4), toUInt128(0), toInt64(ifNull((SELECT count() FROM (\n{probe}\n)), 0)), 0., CAST([], 'Array({HIST_TUPLE_L})'))"
                 ),
@@ -316,14 +364,14 @@ pub fn labelled_paired_fetch(
         ", ''",
         &guard_line,
     );
-    format!(
+    sql_text(format_args!(
         "{paired}\n\
 UNION ALL\n\
 (SELECT toUInt8(2), fingerprint, toInt64(0), 0., [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, {label_text}), '{HIST_TUPLE_L}')]\n\
 FROM (\n\
 {labels_sql}{labels_limit}\n\
 )){count_branch}"
-    )
+    ))
 }
 
 /// Issue #904 part 4: one listed read of a request — its sorted series and
@@ -352,17 +400,19 @@ pub fn paired_fetch_merged(
 ) -> String {
     use std::collections::BTreeMap;
 
-    use super::rollup::HIST_TUPLE;
-    let org = tenant.sql_literal();
+    use super::routed::HIST_TUPLE;
+    let lit = TenantLit::of(tenant);
+    let samples = table_read(samples_table, None, &lit);
+    let hist = table_read(hist_table, Some("hs"), &lit);
     let hist_columns = HIST_VALUE_COLUMNS
         .split(", ")
         .map(|c| format!("hs.{}", c.trim()))
         .collect::<Vec<_>>()
         .join(", ");
-    // Each window and the reads of it, by series: bit `k` for read `k`;
+    // Each window and the reads of it, by series: bit `read` for each;
     // only the keys, each window's series, reach the statement.
     let mut windows: Vec<((i64, i64), BTreeMap<FpLiteral, u64>)> = Vec::new();
-    for (k, part) in parts.iter().enumerate() {
+    for (read, part) in parts.iter().enumerate() {
         let window = (part.lower_excl_ms, part.upper_incl_ms);
         let at = match windows.iter().position(|(w, _)| *w == window) {
             Some(at) => at,
@@ -372,64 +422,71 @@ pub fn paired_fetch_merged(
             }
         };
         for lit in part.fps {
-            *windows[at].1.entry(*lit).or_default() |= 1u64 << k;
+            *windows[at].1.entry(*lit).or_default() |= 1u64 << read;
         }
     }
     let ids = |series: &BTreeMap<FpLiteral, u64>| {
         render_fingerprint_array(&series.keys().copied().collect::<Vec<_>>())
     };
-    let in_window = |col: &str, (lo, hi): (i64, i64)| format!("{col} > {lo} AND {col} <= {hi}");
 
     let with = format!(
         "WITH {}",
         windows
             .iter()
             .enumerate()
-            .map(|(w, (_, series))| format!("{} AS ids{w}", ids(series)))
+            .map(|(window_index, (_, series))| sql_text(format_args!(
+                "{}",
+                has_decl(window_index, &ids(series))
+            )))
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // The filter, the `OR` over the windows; `prefix` is the table's alias.
-    let filter = |prefix: &str| {
-        let id_col = format!("{prefix}fingerprint");
-        let time = format!("{prefix}unix_milli");
-        windows
+    // The filter, the `OR` over the windows on `col` and its time column,
+    // bracketed once when there is more than one window.
+    let filter = |col: Col, time: &'static str| {
+        let or = windows
             .iter()
             .enumerate()
-            .map(|(w, (window, _))| {
-                format!("({} AND has(ids{w}, {id_col}))", in_window(&time, *window))
+            .map(|(window_index, (window, _))| {
+                sql_text(format_args!(
+                    "({} AND {})",
+                    window_over(time, *window),
+                    has(window_index, col)
+                ))
             })
             .collect::<Vec<_>>()
-            .join(" OR ")
+            .join(" OR ");
+        if windows.len() == 1 {
+            or
+        } else {
+            sql_text(format_args!("({or})"))
+        }
     };
-    let (float_filter, hist_filter) = (filter(""), filter("hs."));
-    let float_filter = if windows.len() == 1 {
-        float_filter
-    } else {
-        format!("({float_filter})")
-    };
-    let hist_filter = if windows.len() == 1 {
-        hist_filter
-    } else {
-        format!("({hist_filter})")
-    };
-    format!(
+    let (float_filter, hist_filter) = (
+        filter(Col::Fp, "unix_milli"),
+        filter(Col::Hs, "hs.unix_milli"),
+    );
+    sql_text(format_args!(
         "{with}\n\
 SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
-FROM {samples_table}\n\
-WHERE org_id = {org} AND {float_filter}\n\
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
+FROM {samples_from}\n\
+WHERE {samples_org} AND {float_filter}\n\
+{FLOAT_ORDER}\n\
 UNION ALL\n\
 (SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
-FROM {hist_table} AS hs\n\
-WHERE hs.org_id = {org} AND {hist_filter}\n\
-ORDER BY hs.fingerprint, hs.unix_milli)"
-    )
+FROM {hist_from}\n\
+WHERE {hist_org} AND {hist_filter}\n\
+ORDER BY hs.fingerprint, hs.unix_milli)",
+        samples_from = samples.from(),
+        samples_org = samples.org(),
+        hist_from = hist.from(),
+        hist_org = hist.org(),
+    ))
 }
 
 /// The 13 `metric_hist_samples` value columns, order-locked to the catalog
 /// `CREATE` (id-23, plus the id-27 additive `counter_reset_hint` — LAST,
-/// issue #125) and [`super::sample_rows::HistSampleRow`]. Appended
+/// issue #125) and [`super::super::sample_rows::HistSampleRow`]. Appended
 /// after the identity columns in every histogram fetch's SELECT list; the
 /// **only** difference from the float builders is this column list and the
 /// table name (M7-A5a AC1/AC5 — the window/IN/ORDER-BY shape is
@@ -451,15 +508,9 @@ pub fn hist_sample_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> String {
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        window_predicate(lower_excl_ms, upper_incl_ms)
-    );
+    let window = window_predicate(lower_excl_ms, upper_incl_ms);
     let fps = fingerprints_predicate(fps);
-    format!(
-        "SELECT fingerprint, unix_milli, {HIST_VALUE_COLUMNS}\nFROM {table}\nWHERE {window}\n  AND {fps}\nORDER BY fingerprint, unix_milli"
-    )
+    sample_text(tenant, table, HIST_VALUE_COLUMNS, &window, &fps, HIST_ORDER)
 }
 
 /// The histogram half of [`sample_fetch_subquery`] — the `SqlFallback`
@@ -473,15 +524,9 @@ pub fn hist_sample_fetch_subquery(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> String {
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        window_predicate(lower_excl_ms, upper_incl_ms)
-    );
+    let window = window_predicate(lower_excl_ms, upper_incl_ms);
     let sub = subquery_predicate(subquery);
-    format!(
-        "SELECT fingerprint, unix_milli, {HIST_VALUE_COLUMNS}\nFROM {table}\nWHERE {window}\n  AND {sub}\nORDER BY fingerprint, unix_milli"
-    )
+    sample_text(tenant, table, HIST_VALUE_COLUMNS, &window, &sub, HIST_ORDER)
 }
 
 /// The histogram half of [`sample_fetch_multi`] — the name-less/regex-
@@ -495,20 +540,31 @@ pub fn hist_sample_fetch_multi(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Result<String, crate::logql::TooBroadReason> {
-    crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(fps))?;
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        window_predicate(lower_excl_ms, upper_incl_ms)
-    );
-    let fps = fingerprints_predicate(fps);
-    Ok(format!(
-        "SELECT fingerprint, unix_milli, {HIST_VALUE_COLUMNS}\nFROM {table}\nWHERE {window}\n  AND {fps}\nORDER BY fingerprint, unix_milli"
+    let fps = FittedSet::of(fps.to_vec())?;
+    Ok(multi_hist_text(
+        tenant,
+        table,
+        &fps,
+        lower_excl_ms,
+        upper_incl_ms,
     ))
 }
 
+/// [`hist_sample_fetch_multi`]'s text over a checked set.
+pub(in crate::metrics) fn multi_hist_text(
+    tenant: &Tenant,
+    table: &str,
+    fps: &FittedSet,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+) -> String {
+    let window = window_predicate(lower_excl_ms, upper_incl_ms);
+    let fps = fingerprints_predicate(fps.literals());
+    sample_text(tenant, table, HIST_VALUE_COLUMNS, &window, &fps, HIST_ORDER)
+}
+
 /// The comma-separated `'<decimal>'` set an `IN (...)` carries
-/// ([`pulsus_model::FpSet`]). `pub` because `super::compile`'s
+/// ([`pulsus_model::FpSet`]). `pub` because `super::super::compile`'s
 /// `handoff_cost` bound is asserted against what this renders (issue #548
 /// criterion 7), and a bound asserted against a second renderer would bound
 /// the wrong text.
@@ -519,7 +575,11 @@ pub fn hist_sample_fetch_multi(
 /// into one parse-tree node where a list of `toUInt128(…)` calls costs three
 /// per element (issue #399).
 pub fn render_fingerprint_list(fps: &[FpLiteral]) -> String {
-    pulsus_model::FpSet(fps).to_string()
+    // Sized first: grown by doubling, a list would be copied every time.
+    let set = pulsus_model::FpSet(fps);
+    let mut list = String::with_capacity(set.rendered_len());
+    let _ = std::fmt::Write::write_fmt(&mut list, format_args!("{set}"));
+    list
 }
 
 /// A typed fingerprint array, `CAST(['<d>', …], 'Array(UInt128)')`, for
@@ -556,6 +616,94 @@ pub fn chunk_fingerprints(fps: &[FpLiteral], chunk_size: usize) -> Vec<&[FpLiter
     fps.chunks(chunk_size).collect()
 }
 
+/// #835 addendum: the statements a listed selector's read sends: one paired
+/// statement over the whole sorted list, or, when that would pass
+/// `text_cap` (the dispatcher's limit, measured as it measures), one paired
+/// statement per [`CHUNK_THRESHOLD`]-fingerprint chunk.
+pub(in crate::metrics) fn listed_statements(
+    cq: &CompiledQuery<'_>,
+    samples_table: &str,
+    hist_samples_table: &str,
+    mut lits: Vec<FpLiteral>,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    text_cap: u64,
+) -> Vec<Statement> {
+    // No series, no statement.
+    if lits.is_empty() {
+        return Vec::new();
+    }
+    lits.sort_unstable();
+    let paired = |chunk: &[FpLiteral]| {
+        super::paired(
+            cq,
+            samples_table,
+            hist_samples_table,
+            chunk,
+            lower_excl_ms,
+            upper_incl_ms,
+        )
+    };
+    let one = paired(&lits);
+    if super::super::exec::fits_text(one.sql(), text_cap) {
+        return vec![one];
+    }
+    drop(one);
+    chunk_fingerprints(&lits, CHUNK_THRESHOLD)
+        .into_iter()
+        .map(paired)
+        .collect()
+}
+
+/// #835 addendum: the multi-name read's statements, each held by what it is
+/// for: given here, once, and read by name where they are checked, told and
+/// sent.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::metrics) struct MultiSql {
+    /// The samples; the native histograms too, in one paired statement,
+    /// unless they have their own.
+    pub samples: Statement,
+    /// The native histograms' own, past the text limit.
+    pub histograms: Option<Statement>,
+}
+
+/// #835 addendum: the multi-name read's statements: one paired statement
+/// over the flat list, or today's two when that would pass `text_cap`.
+pub(in crate::metrics) fn multi_statements(
+    cq: &CompiledQuery<'_>,
+    samples_table: &str,
+    hist_samples_table: &str,
+    fps: &FittedSet,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    text_cap: u64,
+) -> MultiSql {
+    let one = super::paired_multi(
+        cq,
+        samples_table,
+        hist_samples_table,
+        PairedSeries::List(fps.literals()),
+        lower_excl_ms,
+        upper_incl_ms,
+    );
+    if super::super::exec::fits_text(one.sql(), text_cap) {
+        return MultiSql {
+            samples: one,
+            histograms: None,
+        };
+    }
+    MultiSql {
+        samples: super::multi_floats(cq, samples_table, fps, lower_excl_ms, upper_incl_ms),
+        histograms: Some(super::multi_hists(
+            cq,
+            hist_samples_table,
+            fps,
+            lower_excl_ms,
+            upper_incl_ms,
+        )),
+    }
+}
+
 /// The four fingerprint sets the preflight tests (issue #399, T11 and T12)
 /// drive, by rendered length: A 8,388,610 bytes, B exactly 8,388,608,
 /// C 8,388,607, D 8,384,998.
@@ -565,13 +713,13 @@ pub(crate) fn preflight_sets() -> [Vec<FpLiteral>; 4] {
     let max = Fingerprint::from_raw(u128::MAX).sql_literal();
     let d38 = Fingerprint::from_raw(10u128.pow(37)).sql_literal();
     let d37 = Fingerprint::from_raw(10u128.pow(36)).sql_literal();
-    let a = vec![max; 195_084];
-    let mut b = vec![max; 195_082];
-    b.extend([d38, d38]);
-    let mut c = vec![max; 195_082];
-    c.extend([d38, d37]);
-    let d = vec![max; 195_000];
-    [a, b, c, d]
+    let over_limit = vec![max; 195_084];
+    let mut at_limit = vec![max; 195_082];
+    at_limit.extend([d38, d38]);
+    let mut one_under = vec![max; 195_082];
+    one_under.extend([d38, d37]);
+    let well_under = vec![max; 195_000];
+    [over_limit, at_limit, one_under, well_under]
 }
 
 #[cfg(test)]
@@ -587,8 +735,8 @@ mod tests {
 
     /// A minted literal from a small decimal, so these tests keep reading
     /// as `&[fp(101), fp(205)]` after the identity widened (issue #498).
-    fn fp(v: u128) -> FpLiteral {
-        Fingerprint::from_raw(v).sql_literal()
+    fn fp(value: u128) -> FpLiteral {
+        Fingerprint::from_raw(value).sql_literal()
     }
 
     /// The four values where a bare decimal and the exact call form first
@@ -1000,28 +1148,28 @@ mod tests {
     #[test]
     fn a_multi_fetch_list_at_the_text_limit_is_refused_before_it_is_built() {
         use crate::logql::TooBroadReason;
-        let [a, b, c, d] = preflight_sets();
+        let [over_limit, at_limit, one_under, well_under] = preflight_sets();
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
         assert_eq!(
-            sample_fetch_multi(&no_tenant(), "metric_samples", &a, 0, 100).err(),
+            sample_fetch_multi(&no_tenant(), "metric_samples", &over_limit, 0, 100).err(),
             Some(TooBroadReason::QueryTextBytes {
                 rendered_bytes: 8_388_610,
                 cap
             })
         );
         assert_eq!(
-            sample_fetch_multi(&no_tenant(), "metric_samples", &b, 0, 100).err(),
+            sample_fetch_multi(&no_tenant(), "metric_samples", &at_limit, 0, 100).err(),
             Some(TooBroadReason::QueryTextBytes {
                 rendered_bytes: 8_388_608,
                 cap
             })
         );
-        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &c, 0, 100).is_ok());
-        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &d, 0, 100).is_ok());
-        for (set, want) in [(&b, 8_388_608usize), (&c, 8_388_607)] {
-            let s = pulsus_model::FpSet(set);
-            assert_eq!(s.rendered_len(), want);
-            assert_eq!(s.rendered_len(), s.to_string().len());
+        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &one_under, 0, 100).is_ok());
+        assert!(sample_fetch_multi(&no_tenant(), "metric_samples", &well_under, 0, 100).is_ok());
+        for (set, want) in [(&at_limit, 8_388_608usize), (&one_under, 8_388_607)] {
+            let fp_set = pulsus_model::FpSet(set);
+            assert_eq!(fp_set.rendered_len(), want);
+            assert_eq!(fp_set.rendered_len(), fp_set.to_string().len());
         }
         let two = [
             pulsus_model::Fingerprint::from_raw(u128::MAX).sql_literal(),
@@ -1041,22 +1189,22 @@ mod tests {
     /// paired columns, each row returned once.
     #[test]
     fn listed_reads_render_one_statement() {
-        use super::super::rollup::HIST_TUPLE;
-        let t = no_tenant();
-        let (a, b, c) = ([fp(205), fp(101)], [fp(205), fp(990)], [fp(101)]);
+        use super::super::routed::HIST_TUPLE;
+        let tenant = no_tenant();
+        let (first, second, third) = ([fp(205), fp(101)], [fp(205), fp(990)], [fp(101)]);
         let parts = [
             PairedPart {
-                fps: &a,
+                fps: &first,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
             PairedPart {
-                fps: &b,
+                fps: &second,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
             PairedPart {
-                fps: &c,
+                fps: &third,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 601000,
             },
@@ -1076,20 +1224,20 @@ WHERE hs.org_id = '' AND ((hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND 
 ORDER BY hs.fingerprint, hs.unix_milli)"
         );
         assert_eq!(
-            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            paired_fetch_merged(&tenant, "metric_samples", "metric_hist_samples", &parts),
             want,
             "two windows"
         );
 
-        let (d, e) = ([fp(101), fp(205)], [fp(990)]);
+        let (fourth, fifth) = ([fp(101), fp(205)], [fp(990)]);
         let parts = [
             PairedPart {
-                fps: &d,
+                fps: &fourth,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
             PairedPart {
-                fps: &e,
+                fps: &fifth,
                 lower_excl_ms: 1000,
                 upper_incl_ms: 301000,
             },
@@ -1108,7 +1256,7 @@ WHERE hs.org_id = '' AND (hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND h
 ORDER BY hs.fingerprint, hs.unix_milli)"
         );
         assert_eq!(
-            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            paired_fetch_merged(&tenant, "metric_samples", "metric_hist_samples", &parts),
             want,
             "one window"
         );
@@ -1121,12 +1269,12 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
     /// branches. `paired_fetch`'s text is unchanged (the tests above).
     #[test]
     fn a_read_and_its_labels_render_one_statement() {
-        use super::super::rollup::HIST_TUPLE;
+        use super::super::routed::HIST_TUPLE;
         let tl = format!("{}, String)", &HIST_TUPLE[..HIST_TUPLE.len() - 1]);
-        let t = no_tenant();
+        let tenant = no_tenant();
         let render = |label_text: &str, guard: Option<u64>| {
             labelled_paired_fetch(
-                &t,
+                &tenant,
                 "metric_samples",
                 "metric_hist_samples",
                 "SELECT fingerprint FROM i",
@@ -1187,4 +1335,190 @@ SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fing
             "the labels capped at cap + 1, then the series-ID count:\n{guarded}"
         );
     }
+
+    /// **T62-5** (issue #989 step 6.2a): the merged read with one window
+    /// and with two, tenant `t2`, as the base writes it; the bracket over
+    /// the windows' `OR` is written once, for two or more.
+    #[test]
+    fn t62_5_the_merged_read_brackets_as_the_base() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let (one_id, two_ids) = (
+            [Fingerprint::from_raw(101).sql_literal()],
+            [
+                Fingerprint::from_raw(101).sql_literal(),
+                Fingerprint::from_raw(205).sql_literal(),
+            ],
+        );
+        let one = [PairedPart {
+            fps: &two_ids,
+            lower_excl_ms: 1,
+            upper_incl_ms: 2,
+        }];
+        let two = [
+            PairedPart {
+                fps: &one_id,
+                lower_excl_ms: 1,
+                upper_incl_ms: 2,
+            },
+            PairedPart {
+                fps: &two_ids,
+                lower_excl_ms: 3,
+                upper_incl_ms: 4,
+            },
+        ];
+        check(
+            &[
+                (
+                    "one window",
+                    paired_fetch_merged(&t2, "metric_samples", "metric_hist_samples", &one),
+                ),
+                (
+                    "two windows",
+                    paired_fetch_merged(&t2, "metric_samples", "metric_hist_samples", &two),
+                ),
+            ],
+            T62_5,
+        );
+    }
+
+    /// T62-5: the merged read's texts on the base (6.1's head, 42a3b989).
+    const T62_5: &[(&str, &str)] = &[
+        (
+            "one window",
+            "WITH CAST(['101', '205'], 'Array(UInt128)') AS ids0\nSELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = 't2' AND (unix_milli > 1 AND unix_milli <= 2 AND has(ids0, fingerprint))\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = 't2' AND (hs.unix_milli > 1 AND hs.unix_milli <= 2 AND has(ids0, hs.fingerprint))\nORDER BY hs.fingerprint, hs.unix_milli)",
+        ),
+        (
+            "two windows",
+            "WITH CAST(['101'], 'Array(UInt128)') AS ids0, CAST(['101', '205'], 'Array(UInt128)') AS ids1\nSELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = 't2' AND ((unix_milli > 1 AND unix_milli <= 2 AND has(ids0, fingerprint)) OR (unix_milli > 3 AND unix_milli <= 4 AND has(ids1, fingerprint)))\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = 't2' AND ((hs.unix_milli > 1 AND hs.unix_milli <= 2 AND has(ids0, hs.fingerprint)) OR (hs.unix_milli > 3 AND hs.unix_milli <= 4 AND has(ids1, hs.fingerprint)))\nORDER BY hs.fingerprint, hs.unix_milli)",
+        ),
+    ];
+
+    /// **T62-6** (issue #989 step 6.2a): `fingerprints_predicate` over 2,000
+    /// literals is one allocation of its exact length, with no list string
+    /// built first, and the base's text.
+    #[test]
+    fn t62_6_fingerprints_predicate_is_one_exact_allocation() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        use crate::metrics::render::names::{Col, Set, member};
+        let lits: Vec<FpLiteral> = (0..2000u128)
+            .map(|v| Fingerprint::from_raw(v * 7_919 + 1).sql_literal())
+            .collect();
+        let want = format!("fingerprint IN ({})", pulsus_model::FpSet(&lits));
+        let len = member(Col::Fp, Set::Literals(&lits)).len();
+        alloc_meter::watch();
+        let text = fingerprints_predicate(&lits);
+        let count = alloc_meter::count();
+        let peak = alloc_meter::stop();
+        assert_eq!(text, want, "the base's text");
+        assert_eq!(
+            (count, peak, len),
+            (1, want.len() as i64, want.len()),
+            "(allocations, peak bytes, Member::len)"
+        );
+    }
+
+    /// **T6-4** (issue #989 step 6.1), render/sample.rs's sites S10–S18 for
+    /// tenant `t2`: each text equals the base's, at its exact length.
+    #[test]
+    fn t6_4_sample_sql_rs_sites_are_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let fp = |v: u128| pulsus_model::Fingerprint::from_raw(v).sql_literal();
+        let fps = [fp(101), fp(205)];
+        check(
+            &[
+                ("S10", sample_fetch(&t2, "metric_samples", &fps, 1, 2)),
+                (
+                    "S11",
+                    sample_fetch_within(&t2, "metric_samples", &fps, &[(1, 2), (3, 4)]),
+                ),
+                (
+                    "S12",
+                    sample_fetch_subquery(&t2, "metric_samples", "SUB", 1, 2),
+                ),
+                (
+                    "S13",
+                    sample_fetch_multi(&t2, "metric_samples", &fps, 1, 2).expect("fits"),
+                ),
+                (
+                    "S14",
+                    paired_fetch(
+                        &t2,
+                        "metric_samples",
+                        "metric_hist_samples",
+                        PairedSeries::List(&fps),
+                        1,
+                        2,
+                    ),
+                ),
+                (
+                    "S15",
+                    paired_fetch_merged(
+                        &t2,
+                        "metric_samples",
+                        "metric_hist_samples",
+                        &[PairedPart {
+                            fps: &fps,
+                            lower_excl_ms: 1,
+                            upper_incl_ms: 2,
+                        }],
+                    ),
+                ),
+                (
+                    "S16",
+                    hist_sample_fetch(&t2, "metric_hist_samples", &fps, 1, 2),
+                ),
+                (
+                    "S17",
+                    hist_sample_fetch_subquery(&t2, "metric_hist_samples", "SUB", 1, 2),
+                ),
+                (
+                    "S18",
+                    hist_sample_fetch_multi(&t2, "metric_hist_samples", &fps, 1, 2).expect("fits"),
+                ),
+            ],
+            T6_4_SAMPLE_SQL,
+        );
+    }
+
+    /// T6-4: sample_sql.rs's texts on the base (ddc06311).
+    const T6_4_SAMPLE_SQL: &[(&str, &str)] = &[
+        (
+            "S10",
+            "SELECT fingerprint, unix_milli, value\nFROM metric_samples\nWHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2\n  AND fingerprint IN ('101', '205')\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)",
+        ),
+        (
+            "S11",
+            "SELECT fingerprint, unix_milli, value\nFROM metric_samples\nWHERE org_id = 't2' AND ((unix_milli > 1 AND unix_milli <= 2) OR (unix_milli > 3 AND unix_milli <= 4))\n  AND fingerprint IN ('101', '205')\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)",
+        ),
+        (
+            "S12",
+            "SELECT fingerprint, unix_milli, value\nFROM metric_samples\nWHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2\n  AND fingerprint IN (\nSUB\n  )\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)",
+        ),
+        (
+            "S13",
+            "SELECT fingerprint, unix_milli, value\nFROM metric_samples\nWHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2\n  AND fingerprint IN ('101', '205')\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)",
+        ),
+        (
+            "S14",
+            "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2\n  AND fingerprint IN ('101', '205')\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = 't2' AND hs.unix_milli > 1 AND hs.unix_milli <= 2\n  AND hs.fingerprint IN ('101', '205')\nORDER BY hs.fingerprint, hs.unix_milli)",
+        ),
+        (
+            "S15",
+            "WITH CAST(['101', '205'], 'Array(UInt128)') AS ids0\nSELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = 't2' AND (unix_milli > 1 AND unix_milli <= 2 AND has(ids0, fingerprint))\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = 't2' AND (hs.unix_milli > 1 AND hs.unix_milli <= 2 AND has(ids0, hs.fingerprint))\nORDER BY hs.fingerprint, hs.unix_milli)",
+        ),
+        (
+            "S16",
+            "SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint\nFROM metric_hist_samples\nWHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2\n  AND fingerprint IN ('101', '205')\nORDER BY fingerprint, unix_milli",
+        ),
+        (
+            "S17",
+            "SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint\nFROM metric_hist_samples\nWHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2\n  AND fingerprint IN (\nSUB\n  )\nORDER BY fingerprint, unix_milli",
+        ),
+        (
+            "S18",
+            "SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint\nFROM metric_hist_samples\nWHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2\n  AND fingerprint IN ('101', '205')\nORDER BY fingerprint, unix_milli",
+        ),
+    ];
 }

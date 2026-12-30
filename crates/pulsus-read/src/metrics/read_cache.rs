@@ -44,6 +44,7 @@ use pulsus_recent::peer::{CALL_SECONDS_BOUNDS_NS, Hold};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
+use super::compiled::WholeRequest;
 use super::exec::{MetricQueryParams, MetricsEngine, PlanFacts, ReadMix};
 use super::rollup::{LevelSlot, Levels};
 use crate::ReadError;
@@ -1368,9 +1369,31 @@ impl OutSeries {
 /// a fixed-width window ending at `t − offset`, and its labels are decided
 /// by that step alone.
 pub fn shape_allowed(plan: &QueryPlan) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    shape_probe::CALLS.with(|c| c.set(c.get() + 1));
     !plan.uses_duration_expr
         && plan.selectors.iter().all(selector_allowed)
         && node_allowed(&plan.root)
+}
+
+/// TEST SEAM (issue #989 step 2.2): the [`shape_allowed`] calls on this
+/// thread. Test builds only.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod shape_probe {
+    thread_local! {
+        pub(super) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The calls on this thread since the last [`reset`].
+    pub fn calls() -> u64 {
+        CALLS.with(|c| c.get())
+    }
+
+    /// Sets this thread's count to 0.
+    pub fn reset() {
+        CALLS.with(|c| c.set(0));
+    }
 }
 
 fn selector_allowed(s: &SelectorSpec) -> bool {
@@ -1824,10 +1847,11 @@ pub async fn answer_range_on(
     engine: &MetricsEngine,
     tenant: &Tenant,
     expr: &Expr,
+    whole: &WholeRequest,
     req: RangeRequest<'_>,
 ) -> Result<Answer, ReadError> {
     let eval = |q: MetricQueryParams| async move {
-        let (r, a, f) = engine.query_with_facts(tenant, expr, &q).await?;
+        let (r, a, f) = engine.query_whole(tenant, expr, whole, &q).await?;
         let facts = EvalFacts {
             charged: f.charged_samples,
             reads: f.reads,
@@ -1909,16 +1933,23 @@ pub fn watermark_sql(
     };
     Some(
         arms.iter()
-            .map(|&(i, t, from)| {
-                let from = from.map_or_else(String::new, |w| format!(" AND t_end >= {w}"));
-                format!(
-                    "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
-                     FROM {db}.{t} WHERE kind = 1 AND org_id = '' AND fingerprint = 0{from} GROUP BY level, shard"
-                )
-            })
+            .map(|&(i, t, from)| marker_arm(db, i, t, from, shard))
             .collect::<Vec<_>>()
             .join(" UNION ALL "),
     )
+}
+
+/// Issue #989 step 6.1: one level's watermark arm of [`watermark_sql`].
+fn marker_arm(db: &str, i: usize, t: &str, from: Option<i64>, shard: &str) -> String {
+    let from = std::fmt::from_fn(move |f| match from {
+        Some(w) => write!(f, " AND t_end >= {w}"),
+        None => Ok(()),
+    });
+    super::render::tenancy::sql_text(format_args!(
+        "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
+         FROM {db}.{t} WHERE {}{from} GROUP BY level, shard",
+        super::render::tenancy::SHARED_MARKERS
+    ))
 }
 
 /// P3: the database identity set.
@@ -4250,4 +4281,36 @@ mod tests {
         assert!(r.cache.lookup(&k("qa")).is_none(), "A, the oldest, evicted");
         assert!(r.cache.lookup(&k("qb")).is_some(), "B kept");
     }
+
+    /// **T6-4** (issue #989 step 6.1), read_cache.rs's site S33: one level's
+    /// watermark arm, whole and from a watermark.
+    #[test]
+    fn t6_4_read_cache_rs_site_is_exact() {
+        use crate::metrics::t6_4::check;
+        check(
+            &[
+                (
+                    "S33 whole",
+                    marker_arm("d", 0, "metric_samples_60s", None, "_shard_num"),
+                ),
+                (
+                    "S33 from",
+                    marker_arm("d", 1, "metric_samples_720s", Some(5), "toUInt32(1)"),
+                ),
+            ],
+            T6_4_READ_CACHE,
+        );
+    }
+
+    /// T6-4: read_cache.rs's texts on the base (ddc06311).
+    const T6_4_READ_CACHE: &[(&str, &str)] = &[
+        (
+            "S33 whole",
+            "SELECT toUInt32(0) AS level, toUInt32(_shard_num) AS shard, max(t_end) AS watermark_ms FROM d.metric_samples_60s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 GROUP BY level, shard",
+        ),
+        (
+            "S33 from",
+            "SELECT toUInt32(1) AS level, toUInt32(toUInt32(1)) AS shard, max(t_end) AS watermark_ms FROM d.metric_samples_720s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end >= 5 GROUP BY level, shard",
+        ),
+    ];
 }

@@ -162,17 +162,52 @@ pub struct FpSet<'a>(pub &'a [FpLiteral]);
 /// A typed fingerprint array: `CAST(['<d>', '<d>'], 'Array(UInt128)')`.
 pub struct FpArray<'a>(pub &'a [FpLiteral]);
 
+/// One piece of an [`FpSet`]'s text.
+enum SetPiece {
+    Text(&'static str),
+    Id(FpLiteral),
+}
+
 impl FpSet<'_> {
-    /// The exact length of this set's `Display` text, without building it:
-    /// per element its decimal digit count plus the two quotes, plus two
-    /// bytes per `", "` separator.
+    /// The set's text, piece by piece in order: `'<decimal>'` for each ID,
+    /// `", "` between two. Its length and its text are both taken from
+    /// here.
+    fn pieces(
+        lits: impl IntoIterator<Item = FpLiteral>,
+        mut each: impl FnMut(SetPiece) -> std::fmt::Result,
+    ) -> std::fmt::Result {
+        for (i, lit) in lits.into_iter().enumerate() {
+            if i > 0 {
+                each(SetPiece::Text(", "))?;
+            }
+            each(SetPiece::Text("'"))?;
+            each(SetPiece::Id(lit))?;
+            each(SetPiece::Text("'"))?;
+        }
+        Ok(())
+    }
+
+    /// The exact length of this set's `Display` text, without building it.
     pub fn rendered_len(&self) -> usize {
-        let digits: usize = self
-            .0
-            .iter()
-            .map(|lit| lit.0.0.checked_ilog10().map_or(1, |d| d as usize + 1) + 2)
-            .sum();
-        digits + 2 * self.0.len().saturating_sub(1)
+        Self::rendered_len_of(self.0.iter().copied())
+    }
+
+    /// [`FpSet::rendered_len`] of the set `lits` would make, without
+    /// collecting it (issue #989 step 8: a raw join side's list is measured
+    /// before it is written).
+    pub fn rendered_len_of(lits: impl IntoIterator<Item = FpLiteral>) -> usize {
+        let mut len = 0;
+        let _ = Self::pieces(lits, |piece| {
+            len += match piece {
+                SetPiece::Text(text) => text.len(),
+                // The decimal digits an ID is written with, counted and
+                // not formatted: this runs over every list before it is
+                // written.
+                SetPiece::Id(lit) => lit.0.0.checked_ilog10().map_or(1, |d| d as usize + 1),
+            };
+            Ok(())
+        });
+        len
     }
 }
 
@@ -194,13 +229,10 @@ impl std::fmt::Display for FpSet<'_> {
     /// nothing. The parser folds a list of literals into one node, which a
     /// list of `toUInt128(…)` calls is not (issue #399).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, lit) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "'{}'", lit.0.0)?;
-        }
-        Ok(())
+        Self::pieces(self.0.iter().copied(), |piece| match piece {
+            SetPiece::Text(text) => f.write_str(text),
+            SetPiece::Id(lit) => write!(f, "{}", lit.0.0),
+        })
     }
 }
 
@@ -392,6 +424,30 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **U8-2** (issue #989 step 8): the length of a set measured from its
+    /// IDs, without collecting them, is the set's own length and its
+    /// text's.
+    #[test]
+    fn a_set_measured_from_its_ids_is_its_texts_length() {
+        for ids in [&[][..], &[7u128][..], &[9, 10, 1u128 << 64, u128::MAX][..]] {
+            let lits: Vec<FpLiteral> = ids
+                .iter()
+                .map(|v| Fingerprint::from_raw(*v).sql_literal())
+                .collect();
+            let text = FpSet(&lits).to_string();
+            assert_eq!(
+                FpSet::rendered_len_of(lits.iter().copied()),
+                text.len(),
+                "{text}"
+            );
+            assert_eq!(FpSet(&lits).rendered_len(), text.len(), "{text}");
+        }
+        // Issue #989 step 9b-2: both read the one layout.
+        let source = include_str!("time.rs");
+        let product = &source[..source.find("mod tests {").expect("the tests")];
+        assert_eq!(product.matches("Self::pieces(").count(), 2);
+    }
 
     /// T4 (issue #999): each fingerprint's 16 bytes, little-endian, in order.
     #[test]

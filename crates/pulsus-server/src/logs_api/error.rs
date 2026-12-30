@@ -238,7 +238,9 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         }
         // M7-A5a: a histogram-decode failure is a metrics-only data-
         // integrity defect (unreachable from LogQL), 500.
-        ReadError::HistogramDecode(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        ReadError::HistogramDecode(_) | ReadError::Contract(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
         ReadError::Clickhouse(ch) => match ch {
             ChError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, e.to_string()),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -259,6 +261,21 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
 
 #[cfg(test)]
 mod tests {
+    /// **T64-5 (b)** (issue #989 step 6.4a): a compiler contract breach is
+    /// the engine's defect: `500`, the breach's text in the body.
+    #[test]
+    fn a_compiler_contract_breach_is_500() {
+        let breach = pulsus_read::metrics::render::check::Breach {
+            rule: pulsus_read::metrics::render::check::Rule::Send,
+            at: 0,
+            detail: "a statement sent with another rule's meter",
+        };
+        let (status, body) =
+            super::read_error_parts(&pulsus_read::logql::ReadError::Contract(breach));
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains(&breach.to_string()), "{body}");
+    }
+
     /// Issue #376, code review finding 5: the path that fell BETWEEN the
     /// hermetic 427 fixture check and the live `SELECT version()` check.
     /// `ReadError::Clickhouse(ChError::Server { .. })` is rendered here

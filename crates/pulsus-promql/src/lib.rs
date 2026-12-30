@@ -30,21 +30,21 @@ pub mod value;
 
 pub use annotations::{Annotation, AnnotationKind, Annotations, ForcedMonotonicityDetail};
 pub use error::PromqlError;
-pub use eval::aggregation::group_key_of;
+pub use eval::aggregation::{group_key_of, group_order};
 pub use eval::{ByteBound, CancelToken, evaluate, evaluate_cancellable};
 pub use limits::MAX_EXPR_DEPTH;
 pub use math::KahanSum;
 pub use parser::{parse, parse_metric_selector};
 pub use plan::{
-    AggOp, BinOp, DEFAULT_LOOKBACK_MS, FillValues, Group, Grouping, Matching, MathFn, OverTimeFn,
-    OverTimeParamFn, PlanExpr, PlanParams, QueryPlan, RangeFn, RollupUse, ScalarFn, SelectorFill,
-    SelectorId, SelectorSpec, SetOp, exemplar_selectors, metric_selector, plan, reads_eval_time,
-    series_selector,
+    AggOp, BinOp, DEFAULT_LOOKBACK_MS, FillValues, Group, Grouping, KeptLabels, Matching, MathFn,
+    OverTimeFn, OverTimeParamFn, PlanExpr, PlanParams, QueryPlan, RangeFn, RollupUse, ScalarFn,
+    SelectorFill, SelectorId, SelectorSpec, SetOp, exemplar_selectors, metric_selector, pair_keeps,
+    pair_name, plan, reads_eval_time, result_has, series_selector,
 };
 pub use re2_syntax::re2_pattern_to_rust;
 pub use value::{
-    FetchedSeries, InstantSample, Labels, Point, PushedNode, QueryValue, RangeSeries, RawOverlay,
-    Sample, SeriesData,
+    FetchedSeries, InstantSample, Labels, NodeAnswer, NodeCursor, NodeCursors, Point, PushedNode,
+    QueryValue, RangeSeries, RawOverlay, Sample, SeriesData, Span, SpanSeries,
 };
 
 /// True iff the (paren-stripped) root of `expr` is a call to one of the
@@ -54,12 +54,12 @@ pub use value::{
 /// the evaluator's value/label order survives on the wire; every other
 /// query keeps the label-sorted output.
 pub fn expr_is_sort_root(expr: &parser::Expr) -> bool {
-    let mut e = expr;
-    while let parser::Expr::Paren(p) = e {
-        e = &p.expr;
+    let mut inner = expr;
+    while let parser::Expr::Paren(p) = inner {
+        inner = &p.expr;
     }
     matches!(
-        e,
+        inner,
         parser::Expr::Call(call) if matches!(
             call.func.name,
             "sort" | "sort_desc" | "sort_by_label" | "sort_by_label_desc"

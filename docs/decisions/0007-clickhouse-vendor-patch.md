@@ -36,7 +36,7 @@ ADR:
 - the result bytes are tenant data, so a first-occurrence rule loses to a
   stored log line carrying a forged `Code: N. DB::Exception:`;
 - the exception description echoes the failing SQL, and we render tenant
-  regexes into `match()` predicates (`metrics/series_where.rs`,
+  regexes into `match()` predicates (`metrics/render/series_where.rs`,
   `logql/plan.rs`), so a last-occurrence rule loses to the description.
   Measured: tenant literal in `match()` + a late `intDiv` failure gave real
   code 153, parsed code 210 — and 210 is retryable while 153 is not.

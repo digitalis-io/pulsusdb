@@ -15,8 +15,13 @@
 //! Gated by `PULSUS_TEST_CLICKHOUSE=1`:
 //!
 //! ```text
-//! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-server --test promql_recent_live
+//! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-server --test promql_recent_live \
+//!     -- --test-threads 16
 //! ```
+//!
+//! Nearly all of the run is the cases waiting for their stores to age. Each
+//! has its own database, servers and ports, so with a thread for each they
+//! wait together: about 6 minutes, the longest case, against 29 in turn.
 
 #[path = "support/explain_only.rs"]
 mod explain_only;
@@ -107,8 +112,8 @@ fn try_http(
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = req.into_bytes();
@@ -144,13 +149,13 @@ fn try_http(
     })
 }
 
-fn encode(s: &str) -> String {
+fn encode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
     out
@@ -195,8 +200,8 @@ impl Server {
             .env("CLICKHOUSE_SERVER", live_db::ch_host())
             .env("CLICKHOUSE_HTTP_PORT", live_db::ch_http_port().to_string())
             .env("CLICKHOUSE_DB", db.name());
-        for (k, v) in env {
-            cmd.env(k, v);
+        for (name, value) in env {
+            cmd.env(name, value);
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
         let mut server = Server {
@@ -233,20 +238,22 @@ impl Server {
     fn outcomes(&self) -> Vec<(String, u64)> {
         OUTCOMES
             .iter()
-            .map(|o| {
+            .map(|outcome| {
                 (
-                    o.to_string(),
-                    self.metric(&format!("pulsus_recent_requests_total{{outcome=\"{o}\"}}")),
+                    outcome.to_string(),
+                    self.metric(&format!(
+                        "pulsus_recent_requests_total{{outcome=\"{outcome}\"}}"
+                    )),
                 )
             })
             .collect()
     }
 
-    fn query(&self, query: &str, at_ms: i64, extra: &str) -> Resp {
+    fn query(&self, query: &str, at: i64, extra: &str) -> Resp {
         let path = format!(
             "/api/v1/query?query={}&time={}&lookback_delta=15s{extra}",
             encode(query),
-            secs(at_ms)
+            secs(at)
         );
         http(self.port, "GET", &path, &[], b"")
     }
@@ -297,16 +304,16 @@ fn remote_write(series: &[FloatSeries]) -> Vec<u8> {
             .map(|(labels, points)| TimeSeries {
                 labels: labels
                     .iter()
-                    .map(|(n, v)| Label {
-                        name: n.clone(),
-                        value: v.clone(),
+                    .map(|(name, value)| Label {
+                        name: name.clone(),
+                        value: value.clone(),
                     })
                     .collect(),
                 samples: points
                     .iter()
-                    .map(|(t, v)| Sample {
-                        value: *v,
-                        timestamp: *t,
+                    .map(|(time, value)| Sample {
+                        value: *value,
+                        timestamp: *time,
                     })
                     .collect(),
                 ..Default::default()
@@ -320,7 +327,7 @@ fn remote_write(series: &[FloatSeries]) -> Vec<u8> {
 }
 
 fn push(port: u16, body: &[u8]) {
-    let resp = http(
+    let response = http(
         port,
         "POST",
         "/api/v1/write",
@@ -328,10 +335,10 @@ fn push(port: u16, body: &[u8]) {
         body,
     );
     assert!(
-        resp.status / 100 == 2,
+        response.status / 100 == 2,
         "push: {} {}",
-        resp.status,
-        resp.body
+        response.status,
+        response.body
     );
 }
 
@@ -341,9 +348,8 @@ fn labels(name: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
     out
 }
 
-/// One native-histogram sample at `at_ms` with count
-/// `3 * per_bucket`.
-fn push_histogram(port: u16, labels: Vec<(String, String)>, at_ms: i64, per_bucket: u64) {
+/// One native-histogram sample at `at` with count `3 * count`.
+fn push_histogram(port: u16, labels: Vec<(String, String)>, at: i64, count: u64) {
     use prost::Message;
     use pulsus_write::protocols::remote_write::{
         BucketSpan, Histogram, HistogramCount, Label, TimeSeries, WriteRequest,
@@ -352,14 +358,14 @@ fn push_histogram(port: u16, labels: Vec<(String, String)>, at_ms: i64, per_buck
         timeseries: vec![TimeSeries {
             labels: labels
                 .iter()
-                .map(|(n, v)| Label {
-                    name: n.clone(),
-                    value: v.clone(),
+                .map(|(name, value)| Label {
+                    name: name.clone(),
+                    value: value.clone(),
                 })
                 .collect(),
             histograms: vec![Histogram {
-                count: Some(HistogramCount::Int(3 * per_bucket)),
-                sum: 1.5 * per_bucket as f64,
+                count: Some(HistogramCount::Int(3 * count)),
+                sum: 1.5 * count as f64,
                 schema: 0,
                 zero_threshold: 0.001,
                 zero_count: Some(HistogramCount::Int(0)),
@@ -367,8 +373,8 @@ fn push_histogram(port: u16, labels: Vec<(String, String)>, at_ms: i64, per_buck
                     offset: 0,
                     length: 3,
                 }],
-                positive_deltas: vec![per_bucket as i64, 0, 0],
-                timestamp: at_ms,
+                positive_deltas: vec![count as i64, 0, 0],
+                timestamp: at,
                 ..Default::default()
             }],
             ..Default::default()
@@ -403,12 +409,12 @@ fn f50(first: i64, last: i64) -> Vec<FloatSeries> {
 }
 
 /// Waits until both servers' label caches list `series` series.
-fn settle(server_a: &Server, server_z: &Server, series: u64) {
+fn settle(memory: &Server, plain: &Server, series: u64) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (na, nz) = (
-            server_a.metric("pulsus_label_cache_series_count"),
-            server_z.metric("pulsus_label_cache_series_count"),
+            memory.metric("pulsus_label_cache_series_count"),
+            plain.metric("pulsus_label_cache_series_count"),
         );
         if na == series && nz == series {
             return;
@@ -453,8 +459,9 @@ async fn statements_of(db: &str, id: &str) -> Vec<String> {
         .expect("query_log")
 }
 
-fn query_id(resp: &Resp) -> String {
-    resp.header("x-pulsus-query-id")
+fn query_id(response: &Resp) -> String {
+    response
+        .header("x-pulsus-query-id")
         .expect("an X-Pulsus-Query-Id")
         .to_string()
 }
@@ -502,51 +509,48 @@ async fn write_level(db: &str, from: i64, to: i64) {
 // -- the rig and the two assertions ---------------------------------------
 
 struct Rig {
-    server_a: Server,
-    server_z: Server,
+    memory: Server,
+    plain: Server,
     db: live_db::ScopedDb,
 }
 
-/// A and Z over `db`, A with its own peer list at `a_peer_port` plus
-/// `a_env`, Z with `z_env`; returns once A has been ready for 105 s.
+/// A and Z over `db`, A with its own peer list plus `a_env`, Z with `z_env`;
+/// returns once A has been ready for 105 s.
 fn rig(
     db: live_db::ScopedDb,
     a_port: u16,
-    a_peer_port: u16,
     z_port: u16,
     a_env: &[(&str, &str)],
     z_env: &[(&str, &str)],
     wait_ms: i64,
 ) -> Rig {
-    let own = self_only(a_peer_port);
+    // Below 32768, where the ports the kernel lends to outgoing connections
+    // start.
+    let own = self_only(a_port - 10_000);
     let mut env: Vec<(&str, &str)> = own.iter().map(|(k, v)| (*k, v.as_str())).collect();
     env.extend_from_slice(a_env);
-    let server_a = Server::spawn(a_port, &db, &env);
-    let server_z = Server::spawn(z_port, &db, z_env);
-    wait_until(server_a.ready_ms + wait_ms);
-    Rig {
-        server_a,
-        server_z,
-        db,
-    }
+    let memory = Server::spawn(a_port, &db, &env);
+    let plain = Server::spawn(z_port, &db, z_env);
+    wait_until(memory.ready_ms + wait_ms);
+    Rig { memory, plain, db }
 }
 
 /// A and Z answer the same 200 body; A moved exactly `outcome` by 1; A sent
 /// `a_sent` statements (`None`: as many as Z) and Z sent `z_sent`
 /// (`None`: at least one). Returns A's body.
 async fn assert_pair(
-    servers: &Rig,
+    rig: &Rig,
     query: &str,
-    at_ms: i64,
+    at: i64,
     extra: &str,
     outcome: &str,
     a_sent: Option<usize>,
     z_sent: Option<usize>,
 ) -> String {
-    let before = servers.server_a.outcomes();
-    let ra = servers.server_a.query(query, at_ms, extra);
-    let after = servers.server_a.outcomes();
-    let rz = servers.server_z.query(query, at_ms, extra);
+    let before = rig.memory.outcomes();
+    let ra = rig.memory.query(query, at, extra);
+    let after = rig.memory.outcomes();
+    let rz = rig.plain.query(query, at, extra);
     assert_eq!(ra.status, 200, "{query}: A {}", ra.body);
     assert_eq!(rz.status, 200, "{query}: Z {}", rz.body);
     assert!(
@@ -560,33 +564,33 @@ async fn assert_pair(
         [(outcome.to_string(), 1)],
         "{query}: A's outcomes"
     );
-    let za = statements_of(&servers.db, &query_id(&rz)).await.len();
-    let aa = statements_of(&servers.db, &query_id(&ra)).await.len();
+    let za = statements_of(&rig.db, &query_id(&rz)).await.len();
+    let aa = statements_of(&rig.db, &query_id(&ra)).await.len();
     match z_sent {
-        Some(n) => assert_eq!(za, n, "{query}: Z's statements"),
+        Some(count) => assert_eq!(za, count, "{query}: Z's statements"),
         None => assert!(za >= 1, "{query}: Z sent none"),
     }
     assert_eq!(aa, a_sent.unwrap_or(za), "{query}: A's statements");
     ra.body
 }
 
-/// **served(q)**.
-async fn served(servers: &Rig, query: &str, at_ms: i64, extra: &str) -> String {
-    assert_pair(servers, query, at_ms, extra, "served", Some(0), None).await
+/// **served(query)**.
+async fn served(rig: &Rig, query: &str, at: i64, extra: &str) -> String {
+    assert_pair(rig, query, at, extra, "served", Some(0), None).await
 }
 
 /// `pulsus_recent_request_warnings_total`.
 const WARNINGS: &str = "pulsus_recent_request_warnings_total";
 
-/// **refused(q, limit)** (addendum r2): A answers `422 execution` with the
+/// **refused(query, limit)** (addendum r2): A answers `422 execution` with the
 /// memory-limit message and sends no statement; Z answers; `over_limit`
 /// +1 and one warning on A.
-async fn refused(servers: &Rig, query: &str, at_ms: i64, limit: u64) {
-    let before = servers.server_a.outcomes();
-    let warned = servers.server_a.metric(WARNINGS);
-    let ra = servers.server_a.query(query, at_ms, "");
-    let after = servers.server_a.outcomes();
-    let rz = servers.server_z.query(query, at_ms, "");
+async fn refused(rig: &Rig, query: &str, at: i64, limit: u64) {
+    let before = rig.memory.outcomes();
+    let warned = rig.memory.metric(WARNINGS);
+    let ra = rig.memory.query(query, at, "");
+    let after = rig.memory.outcomes();
+    let rz = rig.plain.query(query, at, "");
     assert_eq!(ra.status, 422, "{query}: A {}", ra.body);
     assert_eq!(rz.status, 200, "{query}: Z {}", rz.body);
     let body: serde_json::Value = serde_json::from_str(&ra.body).expect("a JSON body");
@@ -607,29 +611,25 @@ async fn refused(servers: &Rig, query: &str, at_ms: i64, limit: u64) {
         "{query}: A's outcomes"
     );
     assert_eq!(
-        servers.server_a.metric(WARNINGS),
+        rig.memory.metric(WARNINGS),
         warned + 1,
         "{query}: one warning"
     );
-    let aa = statements_of(&servers.db, &query_id(&ra)).await.len();
+    let aa = statements_of(&rig.db, &query_id(&ra)).await.len();
     assert_eq!(aa, 0, "{query}: A's statements");
 }
 
-/// **declined(query, outcome, statements)**; `statements` `None` is Z's own count.
-async fn declined(
-    servers: &Rig,
-    query: &str,
-    at_ms: i64,
-    outcome: &str,
-    statements: Option<usize>,
-) -> String {
-    assert_pair(servers, query, at_ms, "", outcome, statements, statements).await
+/// **declined(query, outcome, count)**; `count` `None` is Z's own count.
+async fn declined(rig: &Rig, query: &str, at: i64, outcome: &str, count: Option<usize>) -> String {
+    assert_pair(rig, query, at, "", outcome, count, count).await
 }
 
 /// The value of the series of `body` whose labels contain `needle`.
 fn value_of(body: &str, needle: &str) -> String {
-    let answer: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
-    let result = answer["data"]["result"].as_array().expect("a result array");
+    let body_json: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    let result = body_json["data"]["result"]
+        .as_array()
+        .expect("a result array");
     let series = result
         .iter()
         .find(|s| s["metric"].to_string().contains(needle))
@@ -638,8 +638,8 @@ fn value_of(body: &str, needle: &str) -> String {
 }
 
 fn series_in(body: &str) -> usize {
-    let answer: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
-    answer["data"]["result"]
+    let body_json: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    body_json["data"]["result"]
         .as_array()
         .expect("a result array")
         .len()
@@ -650,13 +650,13 @@ const WAIT_MS: i64 = 105_000;
 
 /// The standard case: F-50 pushed to A at `T = now`, stamped `T - 40 s +
 /// 5 s * k`, and both caches settled. Returns `T`.
-fn load_f50(servers: &Rig, extra: &[FloatSeries]) -> i64 {
-    let at_ms = now_ms();
-    let mut series = f50(at_ms - 40_000, 8);
+fn load_f50(rig: &Rig, extra: &[FloatSeries]) -> i64 {
+    let at = now_ms();
+    let mut series = f50(at - 40_000, 8);
     series.extend_from_slice(extra);
-    push(servers.server_a.port, &remote_write(&series));
-    settle(&servers.server_a, &servers.server_z, series.len() as u64);
-    at_ms
+    push(rig.memory.port, &remote_write(&series));
+    settle(&rig.memory, &rig.plain, series.len() as u64);
+    at
 }
 
 // -- the cases ------------------------------------------------------------
@@ -667,12 +667,23 @@ fn load_f50(servers: &Rig, extra: &[FloatSeries]) -> i64 {
 async fn s1_an_instant_query_is_served_from_memory() {
     skip_unless_live!();
     let a_port: u16 = 31_930;
-    let a_peer_port: u16 = 31_011;
     let z_port: u16 = 31_931;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s1_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = load_f50(&servers, &[]);
-    assert_pair(&servers, S1_QUERY, at_ms, "", "served", Some(0), Some(1)).await;
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = load_f50(&rig, &[]);
+    assert_pair(&rig, S1_QUERY, at, "", "served", Some(0), Some(1)).await;
+    // Two plain readings paired, and the members kept: worked out in the
+    // database without the memory, and by the evaluator over the memory's
+    // samples with it.
+    for (query, form) in [
+        ("sum by (job) (100 * m / m offset 10s > 0)", "AS matched"),
+        ("topk(2, m)", " AS kept,"),
+    ] {
+        assert_pair(&rig, query, at, "", "served", Some(0), Some(1)).await;
+        let asked = rig.plain.query(query, at, "");
+        let sent = statements_of(&rig.db, &query_id(&asked)).await;
+        assert!(sent[0].contains(form), "{query}: {sent:?}");
+    }
 }
 
 /// **S1b**: a cutting `limit` cuts the memory route's answer where it cuts
@@ -681,12 +692,11 @@ async fn s1_an_instant_query_is_served_from_memory() {
 async fn s1b_a_cutting_limit_cuts_the_same_series() {
     skip_unless_live!();
     let a_port: u16 = 31_932;
-    let a_peer_port: u16 = 31_012;
     let z_port: u16 = 31_933;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s1b_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = load_f50(&servers, &[]);
-    let body = served(&servers, S1_QUERY, at_ms, "&limit=2").await;
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = load_f50(&rig, &[]);
+    let body = served(&rig, S1_QUERY, at, "&limit=2").await;
     assert_eq!(series_in(&body), 2, "{body}");
     assert!(
         body.contains(r#""warnings":["results truncated due to limit"]"#),
@@ -699,22 +709,21 @@ async fn s1b_a_cutting_limit_cuts_the_same_series() {
 async fn s2_a_sample_pushed_twice_counts_once() {
     skip_unless_live!();
     let a_port: u16 = 31_934;
-    let a_peer_port: u16 = 31_013;
     let z_port: u16 = 31_935;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s2_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = now_ms();
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = now_ms();
     for other in ["1", "2"] {
         push(
-            servers.server_a.port,
+            rig.memory.port,
             &remote_write(&[
-                (labels("r", &[("i", "0")]), vec![(at_ms - 10_000, 7.0)]),
-                (labels("r", &[("i", other)]), vec![(at_ms - 10_000, 1.0)]),
+                (labels("r", &[("i", "0")]), vec![(at - 10_000, 7.0)]),
+                (labels("r", &[("i", other)]), vec![(at - 10_000, 1.0)]),
             ]),
         );
     }
-    settle(&servers.server_a, &servers.server_z, 3);
-    let body = served(&servers, "count_over_time(r{i=\"0\"}[30s])", at_ms, "").await;
+    settle(&rig.memory, &rig.plain, 3);
+    let body = served(&rig, "count_over_time(r{i=\"0\"}[30s])", at, "").await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "1", "{body}");
 }
 
@@ -723,22 +732,21 @@ async fn s2_a_sample_pushed_twice_counts_once() {
 async fn s4_two_values_at_one_millisecond_are_two_samples() {
     skip_unless_live!();
     let a_port: u16 = 31_936;
-    let a_peer_port: u16 = 31_014;
     let z_port: u16 = 31_937;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s4_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = now_ms();
-    for (v, other) in [(1.0, "1"), (2.0, "2")] {
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = now_ms();
+    for (value, other) in [(1.0, "1"), (2.0, "2")] {
         push(
-            servers.server_a.port,
+            rig.memory.port,
             &remote_write(&[
-                (labels("s", &[("i", "0")]), vec![(at_ms - 10_000, v)]),
-                (labels("s", &[("i", other)]), vec![(at_ms - 10_000, 1.0)]),
+                (labels("s", &[("i", "0")]), vec![(at - 10_000, value)]),
+                (labels("s", &[("i", other)]), vec![(at - 10_000, 1.0)]),
             ]),
         );
     }
-    settle(&servers.server_a, &servers.server_z, 3);
-    let body = served(&servers, "count_over_time(s[30s])", at_ms, "").await;
+    settle(&rig.memory, &rig.plain, 3);
+    let body = served(&rig, "count_over_time(s[30s])", at, "").await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "2", "{body}");
 }
 
@@ -747,29 +755,28 @@ async fn s4_two_values_at_one_millisecond_are_two_samples() {
 async fn s5_the_stale_marker_ends_the_series() {
     skip_unless_live!();
     let a_port: u16 = 31_938;
-    let a_peer_port: u16 = 31_015;
     let z_port: u16 = 31_939;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s5_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = now_ms();
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = now_ms();
     let stale: Vec<FloatSeries> = vec![(
         labels("stale_probe", &[("i", "0")]),
         (0..=8)
-            .map(|sample_index| {
-                let v = if sample_index == 8 {
+            .map(|step| {
+                let value = if step == 8 {
                     f64::from_bits(0x7FF0_0000_0000_0002)
                 } else {
-                    sample_index as f64
+                    step as f64
                 };
-                (at_ms - 40_000 + 5_000 * sample_index, v)
+                (at - 40_000 + 5_000 * step, value)
             })
             .collect(),
     )];
-    let mut series = f50(at_ms - 40_000, 8);
+    let mut series = f50(at - 40_000, 8);
     series.extend(stale);
-    push(servers.server_a.port, &remote_write(&series));
-    settle(&servers.server_a, &servers.server_z, 51);
-    let body = served(&servers, "stale_probe", at_ms, "").await;
+    push(rig.memory.port, &remote_write(&series));
+    settle(&rig.memory, &rig.plain, 51);
+    let body = served(&rig, "stale_probe", at, "").await;
     assert_eq!(series_in(&body), 0, "{body}");
 }
 
@@ -779,23 +786,17 @@ async fn s5_the_stale_marker_ends_the_series() {
 async fn s6_the_histogram_wins_at_one_millisecond() {
     skip_unless_live!();
     let a_port: u16 = 31_940;
-    let a_peer_port: u16 = 31_016;
     let z_port: u16 = 31_941;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s6_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = now_ms();
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = now_ms();
     push(
-        servers.server_a.port,
-        &remote_write(&[(labels("hf", &[("i", "0")]), vec![(at_ms - 10_000, 3.0)])]),
+        rig.memory.port,
+        &remote_write(&[(labels("hf", &[("i", "0")]), vec![(at - 10_000, 3.0)])]),
     );
-    push_histogram(
-        servers.server_a.port,
-        labels("hf", &[("i", "0")]),
-        at_ms - 10_000,
-        5,
-    );
-    settle(&servers.server_a, &servers.server_z, 1);
-    let body = served(&servers, "histogram_count(hf)", at_ms, "").await;
+    push_histogram(rig.memory.port, labels("hf", &[("i", "0")]), at - 10_000, 5);
+    settle(&rig.memory, &rig.plain, 1);
+    let body = served(&rig, "histogram_count(hf)", at, "").await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "15", "{body}");
 }
 
@@ -805,7 +806,6 @@ async fn s6_the_histogram_wins_at_one_millisecond() {
 async fn s12_a_query_a_level_serves_declines() {
     skip_unless_live!();
     let a_port: u16 = 31_942;
-    let a_peer_port: u16 = 31_017;
     let z_port: u16 = 31_943;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s12_it")).await;
     live_db::drop_db(db.name()).await;
@@ -825,27 +825,24 @@ async fn s12_a_query_a_level_serves_declines() {
             .await
             .expect("build the schema with one level");
     }
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], 140_000);
-    stop_levels(&servers.db, &["metric_samples_60s_mv"]).await;
+    let rig = rig(db, a_port, z_port, &[], &[], 140_000);
+    stop_levels(&rig.db, &["metric_samples_60s_mv"]).await;
     // A whole minute: a level is read only where the window ends on its
     // bucket ends.
-    let at_ms = now_ms().div_euclid(60_000) * 60_000;
-    push(
-        servers.server_a.port,
-        &remote_write(&f50(at_ms - 110_000, 22)),
-    );
-    settle(&servers.server_a, &servers.server_z, 50);
-    write_level(&servers.db, at_ms - 120_000, at_ms - 60_000).await;
+    let at = now_ms().div_euclid(60_000) * 60_000;
+    push(rig.memory.port, &remote_write(&f50(at - 110_000, 22)));
+    settle(&rig.memory, &rig.plain, 50);
+    write_level(&rig.db, at - 120_000, at - 60_000).await;
     let query = "sum(rate(m[1m]))";
-    let before = servers.server_a.outcomes();
-    let ra = servers.server_a.query(query, at_ms, "");
-    let after = servers.server_a.outcomes();
-    let rz = servers.server_z.query(query, at_ms, "");
+    let before = rig.memory.outcomes();
+    let ra = rig.memory.query(query, at, "");
+    let after = rig.memory.outcomes();
+    let rz = rig.plain.query(query, at, "");
     assert_eq!(ra.status, 200, "{}", ra.body);
     assert!(ra.body == rz.body, "A: {}\nZ: {}", ra.body, rz.body);
     assert_eq!(moved(&before, &after), [("rollup".to_string(), 1)]);
-    let sa = statements_of(&servers.db, &query_id(&ra)).await;
-    let sz = statements_of(&servers.db, &query_id(&rz)).await;
+    let sa = statements_of(&rig.db, &query_id(&ra)).await;
+    let sz = statements_of(&rig.db, &query_id(&rz)).await;
     assert_eq!(sa.len(), 1, "{sa:?}");
     assert_eq!(sz.len(), 1, "{sz:?}");
     assert!(sa[0].contains("metric_samples_60s"), "{}", sa[0]);
@@ -858,13 +855,11 @@ async fn s12_a_query_a_level_serves_declines() {
 async fn s13a_past_the_limit_after_gathering_is_refused() {
     skip_unless_live!();
     let a_port: u16 = 31_944;
-    let a_peer_port: u16 = 31_018;
     let z_port: u16 = 31_945;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s13a_it")).await;
-    let servers = rig(
+    let rig = rig(
         db,
         a_port,
-        a_peer_port,
         z_port,
         &[
             ("PULSUS_RECENT_REQUEST_WARN_BYTES", "1"),
@@ -873,8 +868,8 @@ async fn s13a_past_the_limit_after_gathering_is_refused() {
         &[],
         WAIT_MS,
     );
-    let at_ms = load_f50(&servers, &[]);
-    refused(&servers, S1_QUERY, at_ms, 1).await;
+    let at = load_f50(&rig, &[]);
+    refused(&rig, S1_QUERY, at, 1).await;
 }
 
 /// **S13f** (addendum r2): a result past the warning threshold is served
@@ -883,26 +878,24 @@ async fn s13a_past_the_limit_after_gathering_is_refused() {
 async fn s13f_a_result_past_the_threshold_is_served() {
     skip_unless_live!();
     let a_port: u16 = 31_946;
-    let a_peer_port: u16 = 31_019;
     let z_port: u16 = 31_947;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s13f_it")).await;
-    let servers = rig(
+    let rig = rig(
         db,
         a_port,
-        a_peer_port,
         z_port,
         &[("PULSUS_RECENT_REQUEST_WARN_BYTES", "65536")],
         &[],
         WAIT_MS,
     );
-    let at_ms = load_f50(&servers, &[]);
+    let at = load_f50(&rig, &[]);
     let query = format!(
         "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
         "x".repeat(4_000)
     );
-    let warned = servers.server_a.metric(WARNINGS);
-    served(&servers, &query, at_ms, "").await;
-    assert_eq!(servers.server_a.metric(WARNINGS), warned + 1, "one warning");
+    let warned = rig.memory.metric(WARNINGS);
+    served(&rig, &query, at, "").await;
+    assert_eq!(rig.memory.metric(WARNINGS), warned + 1, "one warning");
 }
 
 /// **S13g**: the default limit admits what S13a's refuses.
@@ -910,12 +903,11 @@ async fn s13f_a_result_past_the_threshold_is_served() {
 async fn s13g_the_default_limit_admits_the_query() {
     skip_unless_live!();
     let a_port: u16 = 31_948;
-    let a_peer_port: u16 = 31_020;
     let z_port: u16 = 31_949;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s13g_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = load_f50(&servers, &[]);
-    served(&servers, S1_QUERY, at_ms, "").await;
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = load_f50(&rig, &[]);
+    served(&rig, S1_QUERY, at, "").await;
 }
 
 /// **S14**: the memory route is not refused for `PULSUS_PROMQL_MAX_SAMPLES`:
@@ -925,32 +917,28 @@ async fn s13g_the_default_limit_admits_the_query() {
 async fn s14_the_memory_route_has_no_sample_budget() {
     skip_unless_live!();
     let a_port: u16 = 31_950;
-    let a_peer_port: u16 = 31_021;
     let z_port: u16 = 31_951;
     let y_port: u16 = 31_952;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s14_it")).await;
     let small = [("PULSUS_PROMQL_MAX_SAMPLES", "10")];
-    let servers = rig(db, a_port, a_peer_port, z_port, &small, &small, WAIT_MS);
-    let server_y = Server::spawn(y_port, &servers.db, &[]);
-    let at_ms = now_ms();
-    push(
-        servers.server_a.port,
-        &remote_write(&f50(at_ms - 40_000, 8)),
-    );
-    settle(&servers.server_a, &servers.server_z, 50);
-    settle(&servers.server_a, &server_y, 50);
+    let rig = rig(db, a_port, z_port, &small, &small, WAIT_MS);
+    let default = Server::spawn(y_port, &rig.db, &[]);
+    let at = now_ms();
+    push(rig.memory.port, &remote_write(&f50(at - 40_000, 8)));
+    settle(&rig.memory, &rig.plain, 50);
+    settle(&rig.memory, &default, 50);
     let query = "sum_over_time(m[30s])";
-    let before = servers.server_a.outcomes();
-    let ra = servers.server_a.query(query, at_ms, "");
-    let after = servers.server_a.outcomes();
-    let rz = servers.server_z.query(query, at_ms, "");
-    let ry = server_y.query(query, at_ms, "");
+    let before = rig.memory.outcomes();
+    let ra = rig.memory.query(query, at, "");
+    let after = rig.memory.outcomes();
+    let rz = rig.plain.query(query, at, "");
+    let ry = default.query(query, at, "");
     assert_eq!(rz.status, 422, "Z: {}", rz.body);
     assert!(rz.body.contains("query too broad"), "Z: {}", rz.body);
     assert_eq!(ra.status, 200, "A: {}", ra.body);
     assert!(ra.body == ry.body, "A: {}\nY: {}", ra.body, ry.body);
     assert_eq!(moved(&before, &after), [("served".to_string(), 1)]);
-    assert_eq!(statements_of(&servers.db, &query_id(&ra)).await.len(), 0);
+    assert_eq!(statements_of(&rig.db, &query_id(&ra)).await.len(), 0);
 }
 
 /// **S15**: a subquery and `info()` are served from memory (b10): A
@@ -959,15 +947,14 @@ async fn s14_the_memory_route_has_no_sample_budget() {
 async fn s15_a_subquery_or_info_is_served() {
     skip_unless_live!();
     let a_port: u16 = 31_953;
-    let a_peer_port: u16 = 31_022;
     let z_port: u16 = 31_954;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s15_it")).await;
     // `info()` is planned only with the experimental functions on.
     let exp = [("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS", "true")];
-    let servers = rig(db, a_port, a_peer_port, z_port, &exp, &exp, WAIT_MS);
-    let at_ms = load_f50(&servers, &[]);
-    served(&servers, "max_over_time(sum(m)[30s:5s])", at_ms, "").await;
-    served(&servers, "info(m)", at_ms, "").await;
+    let rig = rig(db, a_port, z_port, &exp, &exp, WAIT_MS);
+    let at = load_f50(&rig, &[]);
+    served(&rig, "max_over_time(sum(m)[30s:5s])", at, "").await;
+    served(&rig, "info(m)", at, "").await;
 }
 
 /// **S16**: before its start plus 60 s the store vouches for nothing, so a
@@ -976,17 +963,13 @@ async fn s15_a_subquery_or_info_is_served() {
 async fn s16_a_window_before_the_start_bound_declines() {
     skip_unless_live!();
     let a_port: u16 = 31_955;
-    let a_peer_port: u16 = 31_023;
     let z_port: u16 = 31_956;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s16_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], 0);
-    let at_ms = now_ms();
-    push(
-        servers.server_z.port,
-        &remote_write(&f50(at_ms - 40_000, 8)),
-    );
-    settle(&servers.server_a, &servers.server_z, 50);
-    declined(&servers, S1_QUERY, at_ms, "incomplete", Some(1)).await;
+    let rig = rig(db, a_port, z_port, &[], &[], 0);
+    let at = now_ms();
+    push(rig.plain.port, &remote_write(&f50(at - 40_000, 8)));
+    settle(&rig.memory, &rig.plain, 50);
+    declined(&rig, S1_QUERY, at, "incomplete", Some(1)).await;
 }
 
 // -- stage 2: range requests ----------------------------------------------
@@ -1015,11 +998,11 @@ impl Server {
     fn range_outcomes(&self) -> Vec<(String, u64)> {
         OUTCOMES
             .iter()
-            .map(|o| {
+            .map(|outcome| {
                 (
-                    o.to_string(),
+                    outcome.to_string(),
                     self.metric(&format!(
-                        "pulsus_recent_range_requests_total{{outcome=\"{o}\"}}"
+                        "pulsus_recent_range_requests_total{{outcome=\"{outcome}\"}}"
                     )),
                 )
             })
@@ -1064,40 +1047,35 @@ async fn statement_count(db: &str, id: &str) -> usize {
 async fn sr_http_a_range_request_is_served_from_memory() {
     skip_unless_live!();
     let a_port: u16 = 31_962;
-    let a_peer_port: u16 = 31_024;
     let z_port: u16 = 31_963;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_srh_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let at_ms = load_f50(&servers, &[]);
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let at = load_f50(&rig, &[]);
     let query = "sum by (job) (rate(m[20s]))";
-    let before = servers.server_a.range_outcomes();
-    let ra = servers
-        .server_a
-        .query_range(query, at_ms - 20_000, at_ms, 5, "", &[]);
-    let after = servers.server_a.range_outcomes();
-    let rz = servers
-        .server_z
-        .query_range(query, at_ms - 20_000, at_ms, 5, "", &[]);
+    let before = rig.memory.range_outcomes();
+    let ra = rig.memory.query_range(query, at - 20_000, at, 5, "", &[]);
+    let after = rig.memory.range_outcomes();
+    let rz = rig.plain.query_range(query, at - 20_000, at, 5, "", &[]);
     assert_eq!(ra.status, 200, "A: {}", ra.body);
     assert_eq!(rz.status, 200, "Z: {}", rz.body);
     assert!(ra.body == rz.body, "A: {}\nZ: {}", ra.body, rz.body);
     assert_eq!(ra.header("x-pulsus-recent"), Some("served"));
     assert_eq!(ra.header("x-pulsus-read-cache"), Some("bypass"));
     assert_eq!(moved(&before, &after), [("served".to_string(), 1)]);
-    assert_eq!(statement_count(&servers.db, &query_id(&ra)).await, 0, "A");
-    assert_eq!(statement_count(&servers.db, &query_id(&rz)).await, 1, "Z");
+    assert_eq!(statement_count(&rig.db, &query_id(&ra)).await, 0, "A");
+    assert_eq!(statement_count(&rig.db, &query_id(&rz)).await, 1, "Z");
     for (extra, headers) in [
         ("&stats=all", &[][..]),
         ("", &[("X-Pulsus-Explain", "1")][..]),
     ] {
-        let before = servers.server_a.range_outcomes();
-        let ra = servers
-            .server_a
-            .query_range(query, at_ms - 20_000, at_ms, 5, extra, headers);
-        let after = servers.server_a.range_outcomes();
-        let rz = servers
-            .server_z
-            .query_range(query, at_ms - 20_000, at_ms, 5, extra, headers);
+        let before = rig.memory.range_outcomes();
+        let ra = rig
+            .memory
+            .query_range(query, at - 20_000, at, 5, extra, headers);
+        let after = rig.memory.range_outcomes();
+        let rz = rig
+            .plain
+            .query_range(query, at - 20_000, at, 5, extra, headers);
         assert_eq!(ra.status, 200, "A {extra} {headers:?}: {}", ra.body);
         assert_eq!(rz.status, 200, "Z {extra} {headers:?}: {}", rz.body);
         assert_eq!(
@@ -1110,56 +1088,54 @@ async fn sr_http_a_range_request_is_served_from_memory() {
             [("request".to_string(), 1)],
             "{extra} {headers:?}"
         );
-        assert_eq!(statement_count(&servers.db, &query_id(&ra)).await, 1, "A");
-        assert_eq!(statement_count(&servers.db, &query_id(&rz)).await, 1, "Z");
+        assert_eq!(statement_count(&rig.db, &query_id(&ra)).await, 1, "A");
+        assert_eq!(statement_count(&rig.db, &query_id(&rz)).await, 1, "Z");
     }
     // Issue #914: explain-only on the same range names the memory route's
     // verdict and sends nothing.
     let only = [("X-Pulsus-Explain", "only")];
-    let before = servers.server_a.range_outcomes();
-    let ro = servers
-        .server_a
-        .query_range(query, at_ms - 20_000, at_ms, 5, "", &only);
+    let before = rig.memory.range_outcomes();
+    let ro = rig.memory.query_range(query, at - 20_000, at, 5, "", &only);
     assert_eq!(
-        servers.server_a.range_outcomes(),
+        rig.memory.range_outcomes(),
         before,
         "explain-only counts nothing"
     );
-    let explain = explain_only::explain_of(ro.status, &ro.body);
-    assert_eq!(explain["memory"], "candidate", "{explain}");
+    let explained = explain_only::explain_of(ro.status, &ro.body);
+    assert_eq!(explained["memory"], "candidate", "{explained}");
     assert_eq!(
-        explain_only::undetermined(&explain)
+        explain_only::undetermined(&explained)
             .first()
             .map(String::as_str),
         Some("memory: these statements are sent only if the memory route declines"),
-        "{explain}"
+        "{explained}"
     );
-    assert!(!explain_only::listed(&explain).is_empty(), "{explain}");
+    assert!(!explain_only::listed(&explained).is_empty(), "{explained}");
     // A is the only member of its cluster: a miss asks no other member, so
     // the preview has no peer entry (S11-http has the multi-member case).
-    assert_eq!(explain["read_cache"], "miss", "{explain}");
+    assert_eq!(explained["read_cache"], "miss", "{explained}");
     assert!(
-        !explain_only::undetermined(&explain)
+        !explain_only::undetermined(&explained)
             .iter()
             .any(|u| u == pulsus_read::metrics::read_cache::PEER_ENTRY),
-        "A lists no other member: {explain}"
+        "A lists no other member: {explained}"
     );
     assert_eq!(ro.header("x-pulsus-recent"), None);
     assert_eq!(
-        statement_count(&servers.db, &query_id(&ro)).await,
+        statement_count(&rig.db, &query_id(&ro)).await,
         0,
         "explain-only"
     );
-    let ro = servers
-        .server_a
-        .query_range(query, at_ms - 20_000, at_ms, 5, "&stats=all", &only);
-    let explain = explain_only::explain_of(ro.status, &ro.body);
-    assert_eq!(explain["memory"], "declined:request", "{explain}");
+    let ro = rig
+        .memory
+        .query_range(query, at - 20_000, at, 5, "&stats=all", &only);
+    let explained = explain_only::explain_of(ro.status, &ro.body);
+    assert_eq!(explained["memory"], "declined:request", "{explained}");
     assert!(
-        !explain_only::undetermined(&explain)
+        !explain_only::undetermined(&explained)
             .iter()
             .any(|u| u.starts_with("memory:")),
-        "{explain}"
+        "{explained}"
     );
 }
 
@@ -1169,29 +1145,26 @@ async fn sr_http_a_range_request_is_served_from_memory() {
 async fn sr_kept_a_fully_kept_answer_counts_nothing() {
     skip_unless_live!();
     let a_port: u16 = 31_964;
-    let a_peer_port: u16 = 31_025;
     let z_port: u16 = 31_965;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_srk_it")).await;
-    let servers = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
-    let t0 = load_f50(&servers, &[]);
+    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let t0 = load_f50(&rig, &[]);
     wait_until(t0 + 250_000);
-    let first = servers
-        .server_a
-        .query_range("m", t0 - 3_600_000, t0, 60, "", &[]);
+    let first = rig.memory.query_range("m", t0 - 3_600_000, t0, 60, "", &[]);
     assert_eq!(first.status, 200, "{}", first.body);
-    let before = servers.server_a.range_outcomes();
-    let ra = servers
-        .server_a
+    let before = rig.memory.range_outcomes();
+    let ra = rig
+        .memory
         .query_range("m", t0 - 3_600_000, t0, 60, "&stats=all", &[]);
-    let after = servers.server_a.range_outcomes();
+    let after = rig.memory.range_outcomes();
     assert_eq!(ra.status, 200, "{}", ra.body);
     assert_eq!(ra.header("x-pulsus-read-cache"), Some("hit"));
     assert_eq!(ra.header("x-pulsus-recent"), None);
     assert_eq!(moved(&before, &after), [], "nothing counted");
-    assert_eq!(statement_count(&servers.db, &query_id(&ra)).await, 0);
+    assert_eq!(statement_count(&rig.db, &query_id(&ra)).await, 0);
     // Issue #914: explain-only with `stats` on the covered range lists
     // nothing, as the plain request sends nothing (D13).
-    let ro = servers.server_a.query_range(
+    let ro = rig.memory.query_range(
         "m",
         t0 - 3_600_000,
         t0,
@@ -1199,9 +1172,9 @@ async fn sr_kept_a_fully_kept_answer_counts_nothing() {
         "&stats=all",
         &[("X-Pulsus-Explain", "only")],
     );
-    let explain = explain_only::explain_of(ro.status, &ro.body);
-    assert_eq!(explain["read_cache"], "covered", "{explain}");
-    assert_eq!(explain_only::listed(&explain), Vec::new(), "{explain}");
+    let explained = explain_only::explain_of(ro.status, &ro.body);
+    assert_eq!(explained["read_cache"], "covered", "{explained}");
+    assert_eq!(explain_only::listed(&explained), Vec::new(), "{explained}");
 }
 
 /// **S14r**: a range evaluation from memory is not refused for
@@ -1211,36 +1184,28 @@ async fn sr_kept_a_fully_kept_answer_counts_nothing() {
 async fn s14r_a_range_from_memory_has_no_sample_budget() {
     skip_unless_live!();
     let a_port: u16 = 31_966;
-    let a_peer_port: u16 = 31_026;
     let z_port: u16 = 31_967;
     let y_port: u16 = 31_968;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s14r_it")).await;
     let small = [("PULSUS_PROMQL_MAX_SAMPLES", "10")];
-    let servers = rig(db, a_port, a_peer_port, z_port, &small, &small, WAIT_MS);
-    let server_y = Server::spawn(y_port, &servers.db, &[]);
-    let at_ms = now_ms();
-    push(
-        servers.server_a.port,
-        &remote_write(&f50(at_ms - 40_000, 8)),
-    );
-    settle(&servers.server_a, &servers.server_z, 50);
-    settle(&servers.server_a, &server_y, 50);
+    let rig = rig(db, a_port, z_port, &small, &small, WAIT_MS);
+    let default = Server::spawn(y_port, &rig.db, &[]);
+    let at = now_ms();
+    push(rig.memory.port, &remote_write(&f50(at - 40_000, 8)));
+    settle(&rig.memory, &rig.plain, 50);
+    settle(&rig.memory, &default, 50);
     let query = "sum_over_time(m[30s])";
-    let before = servers.server_a.range_outcomes();
-    let ra = servers
-        .server_a
-        .query_range(query, at_ms - 10_000, at_ms, 5, "", &[]);
-    let after = servers.server_a.range_outcomes();
-    let rz = servers
-        .server_z
-        .query_range(query, at_ms - 10_000, at_ms, 5, "", &[]);
-    let ry = server_y.query_range(query, at_ms - 10_000, at_ms, 5, "", &[]);
+    let before = rig.memory.range_outcomes();
+    let ra = rig.memory.query_range(query, at - 10_000, at, 5, "", &[]);
+    let after = rig.memory.range_outcomes();
+    let rz = rig.plain.query_range(query, at - 10_000, at, 5, "", &[]);
+    let ry = default.query_range(query, at - 10_000, at, 5, "", &[]);
     assert_eq!(rz.status, 422, "Z: {}", rz.body);
     assert_eq!(ry.status, 200, "Y: {}", ry.body);
     assert_eq!(ra.status, 200, "A: {}", ra.body);
     assert!(ra.body == ry.body, "A: {}\nY: {}", ra.body, ry.body);
     assert_eq!(moved(&before, &after), [("served".to_string(), 1)]);
-    assert_eq!(statement_count(&servers.db, &query_id(&rz)).await, 1, "Z");
-    assert_eq!(statement_count(&servers.db, &query_id(&ry)).await, 1, "Y");
-    assert_eq!(statement_count(&servers.db, &query_id(&ra)).await, 0, "A");
+    assert_eq!(statement_count(&rig.db, &query_id(&rz)).await, 1, "Z");
+    assert_eq!(statement_count(&rig.db, &query_id(&ry)).await, 1, "Y");
+    assert_eq!(statement_count(&rig.db, &query_id(&ra)).await, 0, "A");
 }

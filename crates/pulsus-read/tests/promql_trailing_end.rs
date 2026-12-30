@@ -44,7 +44,7 @@ const MINUTE: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
 const SCRAPE: i64 = 15_000;
 /// The samples per series: every 15 s through two hours.
-const SAMPLES: i64 = 2 * HOUR / SCRAPE;
+const N: i64 = 2 * HOUR / SCRAPE;
 const STEP: i64 = 24 * MINUTE;
 
 /// Today's answers (plan section 5).
@@ -103,7 +103,7 @@ fn cache_config(db: &str) -> LabelCacheConfig {
     }
 }
 
-fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
+fn engine_config(db: &str) -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,
@@ -124,7 +124,6 @@ fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: false,
-        grouped_push,
     }
 }
 
@@ -141,12 +140,11 @@ async fn exec(client: &ChClient, sql: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct NowRow {
-    #[serde(rename = "t")]
     now_ms: i64,
 }
 
 async fn server_now_ms(client: &ChClient) -> i64 {
-    let sql = "SELECT toInt64(toUnixTimestamp64Milli(now64(3))) AS t";
+    let sql = "SELECT toInt64(toUnixTimestamp64Milli(now64(3))) AS now_ms";
     let mut stream = client
         .query_stream::<NowRow>(sql, &QuerySettings::new())
         .await
@@ -159,50 +157,69 @@ async fn server_now_ms(client: &ChClient) -> i64 {
         .now_ms
 }
 
-/// The time of `sample`, counted from 0: every sample lies in `(T − 2 h, T]`.
-fn at(end: i64, sample: i64) -> i64 {
-    end - 2 * HOUR + SCRAPE * (sample + 1)
+/// The time of sample `k`, `k` from 0: every sample lies in `(T − 2 h, T]`.
+fn at(end_ms: i64, number: i64) -> i64 {
+    end_ms - 2 * HOUR + SCRAPE * (number + 1)
 }
 
 /// The fixture: `w{job="x", i}` for 300 `i` and `v{job="x", i}` for 200,
 /// sample `k` of series `i` worth `(i + 1) × k`, each registered in every
 /// hour it has samples in; and the label cache, refreshed once.
-struct Fixture {
+#[derive(Clone)]
+struct Corpus {
     db: String,
-    /// `T`.
-    end: i64,
+    end_ms: i64,
     cache: Arc<LabelCache>,
 }
 
-static FIXTURE: tokio::sync::Mutex<(Option<Arc<Fixture>>, usize)> =
-    tokio::sync::Mutex::const_new((None, 0));
-
-/// The binary's tests that read [`FIXTURE`]; the last drops the database.
-const READERS: usize = 3;
-
-async fn fixture() -> Arc<Fixture> {
-    let mut guard = FIXTURE.lock().await;
-    if guard.0.is_none() {
-        guard.0 = Some(Arc::new(build().await));
-    }
-    Arc::clone(guard.0.as_ref().expect("built"))
+/// The corpus as one test reads it, over a client of that test's own. A
+/// client's connections are driven by the runtime that opened them, and each
+/// test has its own runtime: a client shared by the tests can send on a
+/// connection another test opened, and fails when that test ends first.
+struct Fixture {
+    corpus: Corpus,
+    client: ChClient,
 }
 
-async fn release() {
-    let mut guard = FIXTURE.lock().await;
+impl std::ops::Deref for Fixture {
+    type Target = Corpus;
+
+    fn deref(&self) -> &Corpus {
+        &self.corpus
+    }
+}
+
+static CORPUS: tokio::sync::Mutex<(Option<Corpus>, usize)> =
+    tokio::sync::Mutex::const_new((None, 0));
+
+/// The binary's tests that read [`CORPUS`]; the last drops the database.
+const READERS: usize = 3;
+
+async fn fixture() -> Fixture {
+    let mut guard = CORPUS.lock().await;
+    if guard.0.is_none() {
+        guard.0 = Some(build().await);
+    }
+    let corpus = guard.0.clone().expect("built");
+    let client = ChClient::new(test_config(&corpus.db))
+        .await
+        .expect("connect");
+    Fixture { corpus, client }
+}
+
+async fn release(fixture: &Fixture) {
+    let mut guard = CORPUS.lock().await;
     guard.1 += 1;
-    if guard.1 == READERS
-        && let Some(built) = guard.0.take()
-    {
+    if guard.1 == READERS && guard.0.take().is_some() {
         exec(
-            &built.client().await,
-            &format!("DROP DATABASE IF EXISTS {}", built.db),
+            &fixture.client,
+            &format!("DROP DATABASE IF EXISTS {}", fixture.db),
         )
         .await;
     }
 }
 
-async fn build() -> Fixture {
+async fn build() -> Corpus {
     let db = DB.name().to_string();
     let bootstrap = ChClient::new(test_config("default"))
         .await
@@ -213,14 +230,14 @@ async fn build() -> Fixture {
         .expect("run_init");
     let client = ChClient::new(test_config(&db)).await.expect("connect");
     let now = server_now_ms(&client).await;
-    let end = now.div_euclid(HOUR) * HOUR - HOUR;
+    let end_ms = now.div_euclid(HOUR) * HOUR - HOUR;
     let org: Arc<str> = Arc::from("");
     let mut rows = Vec::new();
     for (name, n_series) in [("w", 300usize), ("v", 200usize)] {
         let mname: Arc<str> = Arc::from(name);
-        for series_index in 0..n_series {
+        for i in 0..n_series {
             let (labels, _) = LabelSet::from_normalized(
-                [("job", "x".to_string()), ("i", series_index.to_string())]
+                [("job", "x".to_string()), ("i", i.to_string())]
                     .into_iter()
                     .map(|(k, v)| (k.to_string(), v)),
             );
@@ -230,7 +247,7 @@ async fn build() -> Fixture {
                 fingerprint,
                 labels,
             };
-            let times: Vec<i64> = (0..SAMPLES).map(|k| at(end, k)).collect();
+            let times: Vec<i64> = (0..N).map(|number| at(end_ms, number)).collect();
             let mut buckets: Vec<i64> = times
                 .iter()
                 .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
@@ -239,15 +256,15 @@ async fn build() -> Fixture {
             for &bucket in &buckets {
                 rows.push(MetricLandingRow::series(&org, now, &series, bucket, 0));
             }
-            for (sample, &at_ms) in times.iter().enumerate() {
+            for (number, &time) in times.iter().enumerate() {
                 rows.push(MetricLandingRow::float_sample(
                     &org,
                     now,
                     &MetricPoint {
                         metric_name: mname.clone(),
                         fingerprint,
-                        unix_milli: at_ms,
-                        value: (series_index as f64 + 1.0) * sample as f64,
+                        unix_milli: time,
+                        value: (i as f64 + 1.0) * number as f64,
                     },
                 ));
             }
@@ -266,22 +283,14 @@ async fn build() -> Fixture {
         cache_config(&db),
     ));
     cache.refresh_tenant(&tenant()).await.expect("refresh");
-    Fixture { db, end, cache }
+    Corpus { db, end_ms, cache }
 }
 
 impl Fixture {
-    /// A client of the calling test's own. The fixture holds none: a pooled
-    /// connection runs on the runtime that opened it, each test has its own
-    /// runtime, and a connection shared between tests breaks under one when
-    /// the other ends.
-    async fn client(&self) -> ChClient {
-        ChClient::new(test_config(&self.db)).await.expect("connect")
-    }
-
     fn request(&self) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.end - 75 * STEP,
-            end_ms: self.end,
+            start_ms: self.end_ms - 75 * STEP,
+            end_ms: self.end_ms,
             step_ms: STEP,
             peer_view: None,
         }
@@ -290,19 +299,19 @@ impl Fixture {
     /// An engine over `cache`, pushed or in process, its statements under
     /// `comment`.
     async fn engine(&self, cache: &Arc<LabelCache>, push: bool, comment: &str) -> MetricsEngine {
-        MetricsEngine::new(
-            self.client().await,
+        let engine = MetricsEngine::new(
+            ChClient::new(test_config(&self.db)).await.expect("connect"),
             Arc::clone(cache),
-            engine_config(&self.db, push),
+            engine_config(&self.db),
         )
-        .with_query_log_comment(comment)
+        .with_query_log_comment(comment);
+        if push { engine } else { engine.without_push() }
     }
 
     /// The statements sent under `comment` that began a query, oldest
     /// first.
     async fn sent(&self, comment: &str) -> Vec<String> {
-        let client = self.client().await;
-        settle_query_log(&[&client], &format!("log_comment = '{comment}'"), 1).await;
+        settle_query_log(&[&self.client], &format!("log_comment = '{comment}'"), 1).await;
         #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
         struct Logged {
             query: String,
@@ -312,7 +321,8 @@ impl Fixture {
              WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}' \
              ORDER BY query_start_time_microseconds"
         );
-        let mut stream = client
+        let mut stream = self
+            .client
             .query_stream::<Logged>(&sql, &QuerySettings::new())
             .await
             .expect("read the query log");
@@ -336,22 +346,22 @@ fn run_id() -> u128 {
 /// returned, each point's step index, bits and value; a point off the grid
 /// is a line no golden line matches.
 fn lines(tag: &str, result: &QueryResult, start: i64) -> Vec<String> {
-    let index = |at_ms: i64| {
-        if (at_ms - start).rem_euclid(STEP) == 0 {
-            ((at_ms - start) / STEP).to_string()
+    let index = |t: i64| {
+        if (t - start).rem_euclid(STEP) == 0 {
+            ((t - start) / STEP).to_string()
         } else {
-            format!("off the grid: {at_ms}")
+            format!("off the grid: {t}")
         }
     };
     let mut out = Vec::new();
     match result {
         QueryResult::Matrix(matrix) => {
             for series in matrix {
-                for (at_ms, value) in &series.points {
+                for (time, value) in &series.points {
                     out.push(format!(
                         "{tag}\t{:?}\t{}\t{:016x}\t{value:?}",
                         series.labels,
-                        index(*at_ms),
+                        index(*time),
                         value.to_bits()
                     ));
                 }
@@ -376,27 +386,27 @@ fn golden(tag: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_answer_is_todays() {
     skip_unless_live!();
-    let built = fixture().await;
-    let params = built.request();
+    let reader = fixture().await;
+    let request = reader.request();
     let run = run_id();
     let mut failures = Vec::new();
-    for (query_name, query) in QUERIES {
+    for (name, query) in QUERIES {
         for (route, push) in [("pushed", true), ("inproc", false)] {
-            let tag = format!("q={query_name}\troute={route}");
-            let engine = built
+            let tag = format!("q={name}\troute={route}");
+            let engine = reader
                 .engine(
-                    &built.cache,
+                    &reader.cache,
                     push,
-                    &format!("{}_l1_{run}_{query_name}_{route}", built.db),
+                    &format!("{}_l1_{run}_{name}_{route}", reader.db),
                 )
                 .await;
             match engine
-                .query_with_facts(&tenant(), &parse(query).expect("parse"), &params)
+                .query_with_facts(&tenant(), &parse(query).expect("parse"), &request)
                 .await
             {
                 Err(err) => failures.push(format!("{tag}: {err:?}")),
                 Ok((result, annotations, facts)) => {
-                    let mut got = lines(&tag, &result, params.start_ms);
+                    let mut got = lines(&tag, &result, request.start_ms);
                     got.push(format!(
                         "{tag}\tannotations\t{:?}",
                         annotations.as_strings(query, 10, 10)
@@ -417,7 +427,7 @@ async fn every_answer_is_todays() {
             }
         }
     }
-    release().await;
+    release(&reader).await;
     assert!(failures.is_empty(), "L1:\n{}", failures.join("\n"));
 }
 
@@ -428,31 +438,31 @@ async fn every_answer_is_todays() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_spent_lookup_is_not_sent() {
     skip_unless_live!();
-    let built = fixture().await;
-    let params = built.request();
+    let reader = fixture().await;
+    let request = reader.request();
     let run = run_id();
     let query = parse(QUERIES[0].1).expect("parse");
     let cold = Arc::new(LabelCache::new(
-        ChClient::new(test_config(&built.db))
+        ChClient::new(test_config(&reader.db))
             .await
             .expect("connect"),
-        cache_config(&built.db),
+        cache_config(&reader.db),
     ));
-    let today_comment = format!("{}_l2_{run}_today", built.db);
-    let today = built.engine(&cold, false, &today_comment).await;
+    let today_comment = format!("{}_l2_{run}_today", reader.db);
+    let today = reader.engine(&cold, false, &today_comment).await;
     today
-        .query(&tenant(), &query, &params)
+        .query(&tenant(), &query, &request)
         .await
         .expect("today's route");
-    let today = built.sent(&today_comment).await;
-    let comment = format!("{}_l2_{run}", built.db);
-    let engine = built.engine(&built.cache, false, &comment).await;
+    let today = reader.sent(&today_comment).await;
+    let comment = format!("{}_l2_{run}", reader.db);
+    let engine = reader.engine(&reader.cache, false, &comment).await;
     engine
-        .query(&tenant(), &query, &params)
+        .query(&tenant(), &query, &request)
         .await
         .expect("the request");
-    let sent = built.sent(&comment).await;
-    release().await;
+    let sent = reader.sent(&comment).await;
+    release(&reader).await;
     assert_eq!(today.len(), 2, "today's route: {today:#?}");
     assert!(today[0].ends_with("LIMIT 257"), "{}", today[0]);
     assert!(
@@ -467,28 +477,28 @@ async fn the_spent_lookup_is_not_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_that_is_used_is_still_sent() {
     skip_unless_live!();
-    let built = fixture().await;
-    let params = built.request();
+    let reader = fixture().await;
+    let request = reader.request();
     let run = run_id();
     let mut failures = Vec::new();
-    for (query_name, query) in [QUERIES[2], QUERIES[1]] {
-        let comment = format!("{}_l3_{run}_{query_name}", built.db);
-        let engine = built.engine(&built.cache, false, &comment).await;
+    for (name, query) in [QUERIES[2], QUERIES[1]] {
+        let comment = format!("{}_l3_{run}_{name}", reader.db);
+        let engine = reader.engine(&reader.cache, false, &comment).await;
         if let Err(err) = engine
-            .query(&tenant(), &parse(query).expect("parse"), &params)
+            .query(&tenant(), &parse(query).expect("parse"), &request)
             .await
         {
-            failures.push(format!("{query_name}: {err:?}"));
+            failures.push(format!("{name}: {err:?}"));
             continue;
         }
-        let sent = built.sent(&comment).await;
+        let sent = reader.sent(&comment).await;
         if sent.len() != 2
             || !sent[0].ends_with("LIMIT 257")
             || sent[1].contains("metric_series")
             || sent[1].contains("metric_labels")
         {
             failures.push(format!(
-                "{query_name}: {} statements, want statement 1 then the listed read: {:#?}",
+                "{name}: {} statements, want statement 1 then the listed read: {:#?}",
                 sent.len(),
                 sent.iter()
                     .map(|s| s.lines().next().unwrap_or(""))
@@ -496,6 +506,6 @@ async fn a_lookup_that_is_used_is_still_sent() {
             ));
         }
     }
-    release().await;
+    release(&reader).await;
     assert!(failures.is_empty(), "L3:\n{}", failures.join("\n"));
 }
