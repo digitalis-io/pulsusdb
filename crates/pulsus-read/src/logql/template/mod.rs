@@ -112,8 +112,8 @@ pub fn configured_env() -> TemplateEnv {
 /// `CompiledPipeline::run_mode_into` — the smallest lifetime that
 /// contains every render one row performs. Renders of DIFFERENT rows
 /// still get their own budget (the per-row outputs' accumulation into the
-/// streams result across up to `MAX_LIMIT` entries is a separate, larger
-/// hole, deliberately not closed here).
+/// streams result across up to `reader.logql_max_entries_limit` entries is
+/// a separate, larger hole, deliberately not closed here).
 ///
 /// **Value: 64 MiB.** A breach aborts the QUERY with the bounded 422
 /// (`TooBroadReason::TemplateOutputBytes`), never a per-line tag, a

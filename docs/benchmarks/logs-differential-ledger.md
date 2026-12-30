@@ -597,10 +597,10 @@ distinct (`Distinct (Preliminary DISTINCT)` in the measured plan), so the
     anything above `u32::MAX` runs at `u32::MAX`. There is no ceiling on
     this axis, so a value is always produced.
   - **`line_limit` — rejects.** `parse_line_limit` compares the parsed
-    `i64` against `MAX_LIMIT` and returns `LimitTooLarge` *before* any
-    `u32` conversion; the `as u32` on its success path is reached only on
-    `0 < n <= 5000`. Nothing is clamped or saturated at any magnitude —
-    the outcomes are a value in `1..=5000` or a 400. It avoids the wrap
+    value with `reader.logql_max_entries_limit` (default 5000) and returns
+    `EntriesLimit` for anything above it; the conversion to `u32` is
+    checked. Nothing is clamped or saturated at any magnitude — the
+    outcomes are a value from 1 to the setting or a 400. It avoids the wrap
     by refusing, not by pinning to a maximum.
 - **Measured** (2026-08-07, `grafana/loki:3.7.4` single-binary, default
   `limits_config` plus `allow_structured_metadata: true` /
@@ -653,8 +653,8 @@ distinct (`Distinct (Preliminary DISTINCT)` in the measured plan), so the
   4 294 967 295 returned an identical body in an identical time). On that
   axis, saturation is the last representable value of the `u32` the
   parameter already had, not a policy limit. (`line_limit`'s 5000 IS a
-  limit, but a reference-matching one — see the entry-axis bullets above;
-  #253 did not touch it.)
+  limit: the default of a setting, as in the reference — see the
+  entry-axis bullets above; #253 did not touch it.)
 - **Fixture status:** as the entries above — no
   `test/fixtures/logs/differential.json` case, so
   `informational_cases_are_recorded_in_the_committed_ledger` does not
@@ -3764,7 +3764,7 @@ a divergence at a public surface, found while implementing the cap.
   It never reads a `query` parameter, never builds a selector and so
   never reaches the cap seam; **among POST-form carriers**
   `pulsus_logql::parse`/`parse_selector` occur at `crates/pulsus-server/src/logs_api/handlers.rs:371`
-  (`/query_range`), `:455` (`/query`), `:763` (`/series`) and
+  (`/query_range`), `:459` (`/query`), `:771` (`/series`) and
   `detected.rs:88`, `:156` — the five carriers and nothing else. That
   exclusivity is scoped to the carrier set, not repo-wide: the server
   crate has **nine** production parse sites, and the other four —

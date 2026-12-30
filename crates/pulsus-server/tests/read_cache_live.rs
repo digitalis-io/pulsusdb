@@ -3470,7 +3470,7 @@ async fn c3_case12() -> Vec<String> {
 
 /// Cases 21, 22 and 22b served: status, `errorType` and `error`.
 async fn c3_refusals() -> Vec<String> {
-    let a_port: u16 = 31_010;
+    let a_port: u16 = 31_028;
     let db =
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_c3_refusals_it")).await;
     stop_levels(&db).await;
