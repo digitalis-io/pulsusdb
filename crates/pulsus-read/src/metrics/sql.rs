@@ -514,8 +514,8 @@ mod tests {
     use super::*;
     use crate::metrics::render::series::{
         historical_resolution_query, historical_series_subquery, info_series_cardinality_probe,
-        name_matcher_ids_query, nameless_ids_query, nameless_resolution_query,
-        nameless_series_labels, series_labels_by_fingerprint,
+        nameless_ids_query, nameless_resolution_query, nameless_series_labels,
+        series_labels_by_fingerprint,
     };
 
     /// **T62-6** (issue #989 step 6.2a): `ids_scope` over 2,000 literals is
@@ -1951,7 +1951,7 @@ mod tests {
             end_ms: 1_791_409_260_000,
         };
         assert_eq!(
-            nameless_resolution_query(&tenant_q, tables, &matchers, window, 50_000),
+            nameless_resolution_query(&tenant_q, tables, &[], &matchers, window, 50_000),
             "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels
 FROM (
   SELECT fingerprint, metric_name AS name, labels AS label_text
@@ -1977,7 +1977,7 @@ LIMIT 50001",
             "statement R"
         );
         assert_eq!(
-            nameless_ids_query(&tenant_q, tables, &matchers, window),
+            nameless_ids_query(&tenant_q, tables, &[], &matchers, window),
             "SELECT fingerprint
 FROM metric_series
 WHERE org_id = 'tenant-q'
@@ -2019,7 +2019,7 @@ WHERE org_id = 'tenant-q'
             start_ms: 1_791_408_060_000,
             end_ms: 1_791_409_260_000,
         };
-        let ids = nameless_ids_query(&tenant_q, tables, &matchers, window);
+        let ids = nameless_ids_query(&tenant_q, tables, &[], &matchers, window);
         assert_eq!(
             nameless_series_labels(&tenant_q, "metric_labels", &ids, 50_000),
             format!(
@@ -2090,30 +2090,23 @@ LIMIT 50001"
             ),
             (
                 "__name__=~\"a.*\"",
-                name_matcher_ids_query(
-                    &no_tenant(),
-                    "metric_series",
-                    "metric_labels",
-                    &name_re,
-                    &[],
-                    evening(),
-                ),
+                nameless_ids_query(&no_tenant(), indexed, &name_re, &[], evening()),
             ),
             (
                 "nameless, no label index",
-                nameless_ids_query(&no_tenant(), no_index, &[eq("job", "api")], evening()),
+                nameless_ids_query(&no_tenant(), no_index, &[], &[eq("job", "api")], evening()),
             ),
             (
                 "nameless, no label index, a negative matcher",
-                nameless_ids_query(&no_tenant(), no_index, &negative, evening()),
+                nameless_ids_query(&no_tenant(), no_index, &[], &negative, evening()),
             ),
             (
                 "nameless, the label index",
-                nameless_ids_query(&no_tenant(), indexed, &[eq("job", "api")], evening()),
+                nameless_ids_query(&no_tenant(), indexed, &[], &[eq("job", "api")], evening()),
             ),
             (
                 "nameless, the label index, a negative matcher",
-                nameless_ids_query(&no_tenant(), indexed, &negative, evening()),
+                nameless_ids_query(&no_tenant(), indexed, &[], &negative, evening()),
             ),
         ];
         for (what, sql) in statements {

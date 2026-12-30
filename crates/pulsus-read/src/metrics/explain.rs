@@ -222,7 +222,8 @@ impl Trace {
                     .to_string(),
                 None,
             ),
-            Taken::ByIndex(_) => return,
+            // Its lookup, if it has one, has its stage already.
+            Taken::ByIndex(_) | Taken::LookedUp(_) => return,
             Taken::Groups(groups) => (
                 format!(
                     "label cache: {} matching series across {} metric names \
@@ -703,7 +704,7 @@ mod tests {
             (series, "trace.listed_as_of_now(", &["split"]),
             // Statement 1, and a range node's two lookups (step P8a).
             (series, "trace.lookup(", &["split"; 3]),
-            (series, "trace.numbered(", &["split"]),
+            (series, "trace.numbered(", &["found"]),
             (series, "trace.looked_up(", &["split"]),
             (series, "Found::of(", &["split"]),
             (exec, "trace.series(", &["read_selectors"]),

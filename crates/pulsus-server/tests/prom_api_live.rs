@@ -499,12 +499,12 @@ async fn prom_api_name_regex_discovery_over_the_fanout_cap_is_422_execution() {
 
     // Warm the label cache with BOTH seeded names before asserting. The
     // fan-out count is taken over the resident snapshot, so until both `up`
-    // and `up_alias` are swept in the name-less selector can transiently
-    // fail as `NamelessSelectorUnresolvable` (a cold-cache race) — which
-    // maps to the *same* (422, "execution") tuple as the fan-out breach
-    // (prom_api/error.rs), differing only in message text. Warming first
-    // makes the breach deterministic so the message assertion below proves
-    // the FAN-OUT CAP specifically, not the cold-cache race. `status/tsdb`
+    // and `up_alias` are swept in, the selector can be answered by the
+    // degraded-cache name probe instead (issue #96), which breaches the
+    // same cap with the same (422, "execution") tuple and message
+    // (prom_api/error.rs). Warming first makes the route deterministic, so
+    // the message assertion below proves the FAN-OUT CAP of the resident
+    // cache's walk, not the probe's. `status/tsdb`
     // is served entirely from the resident label cache (zero ClickHouse),
     // so its `numSeries` reaching 2 is a direct signal that both seeded
     // series are resident — and unlike `/query` it needs no seeded samples
@@ -539,8 +539,8 @@ async fn prom_api_name_regex_discovery_over_the_fanout_cap_is_422_execution() {
     assert_eq!(status, 422, "body: {body}");
     assert!(body.contains("\"errorType\":\"execution\""), "body: {body}");
     // Discriminate the fan-out breach from the (identically-tupled)
-    // `NamelessSelectorUnresolvable` cold-cache error by its message text:
-    // only the fan-out message names the cap knob.
+    // scan-budget breach by its message text: only the fan-out message
+    // names the cap knob.
     assert!(
         body.contains("fan-out cap (reader.promql_max_metric_fanout)"),
         "expected the fan-out-cap breach message, not the nameless-unresolvable one; body: {body}"
@@ -629,8 +629,8 @@ async fn prom_api_name_regex_discovery_over_the_cache_scan_budget_is_422_executi
 
     // Warm the label cache with BOTH seeded names before asserting — the
     // scan budget is examined against the resident snapshot, so a cold
-    // cache would instead surface `NamelessSelectorUnresolvable` (the same
-    // (422, "execution") tuple, differing only in message text).
+    // cache would instead be answered by the name probe (issue #96), which
+    // has no scan budget.
     // `status/tsdb` is served entirely from the resident label cache (zero
     // ClickHouse), so its `numSeries` reaching 2 is a direct residency
     // signal.
@@ -670,8 +670,8 @@ async fn prom_api_name_regex_discovery_over_the_cache_scan_budget_is_422_executi
             "path {path}, body: {body}"
         );
         // Discriminate the scan-budget breach from the (identically-tupled)
-        // `MetricFanout`/`NamelessSelectorUnresolvable` errors by message
-        // text: only the scan-budget message names its knob.
+        // `MetricFanout` error by message text: only the scan-budget
+        // message names its knob.
         assert!(
             body.contains("scan budget (reader.promql_max_cache_scan)"),
             "path {path}: expected the scan-budget breach message; body: {body}"

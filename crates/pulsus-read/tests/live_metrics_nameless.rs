@@ -666,8 +666,9 @@ async fn p1_p2_name_less_selectors_answer_through_the_label_index() {
     fx.finish().await;
 }
 
-/// **P3: before the cache's first sweep, the example answers.** T-P8a-5: an
-/// aggregate over a name regex is refused, and nothing is sent.
+/// **P3: before the cache's first sweep, the example answers**, and an
+/// aggregate over a name regex answers as over a warm cache, its lookup sent
+/// first (T-P8a-5, #988).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p3_a_cold_cache_does_not_stop_a_name_less_selector() {
     skip_unless_live!();
@@ -684,16 +685,283 @@ async fn p3_a_cold_cache_does_not_stop_a_name_less_selector() {
     let fresh = engine(&fx.db, &cold, engine_config(&fx.db)).await;
     for params in [fx.range(), fx.instant()] {
         assert_answers(&fx, &fresh, EXAMPLE, &example(), &params).await;
-        let query = r#"sum by (job) (rate({__name__=~"http_.*"}[5m]))"#;
+        let query = r#"sum by (job) (rate({__name__=~"m_1.*"}[5m]))"#;
         let marker = fx.marker().await;
-        match run(&fresh, query, &params).await {
-            Err(ReadError::NamelessSelectorUnresolvable { .. }) => {}
-            Err(other) => panic!("{query}: {other:?}"),
-            Ok(_) => panic!("{query}: answered from an empty cache"),
-        }
+        let got = run(&fresh, query, &params).await.expect("answers");
         let sent = started_since(&fx, &marker).await;
-        assert!(sent.is_empty(), "{query}: {sent:#?}");
+        assert_eq!(sent.len(), 2, "{query}: {sent:#?}");
+        let warm = run(&fx.pushed, query, &params).await.expect("answers");
+        assert_eq!(told(&got), told(&warm), "{query}");
     }
+    fx.finish().await;
+}
+
+/// An answer whole: values, order and annotations, each float by its digits.
+fn told(ran: &Ran) -> String {
+    format!("{:?} {:?}", ran.result, ran.annotations)
+}
+
+/// **#988: a window that starts before the label cache's is answered** for a
+/// selector by a match on its name as it is from a warm cache, each tenant's
+/// own, and as the plain name is where the match fits one name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p11_a_window_older_than_the_cache_is_looked_up() {
+    skip_unless_live!();
+    let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p988")).await;
+    // Two series a tenant that the names match: one last seen three days ago,
+    // one in an hour just before the first that the queries read.
+    for tenant in P6_TENANTS {
+        for (one, minutes) in [(20, 3 * 24 * 60), (21, 120 + 80)] {
+            let seen = fx.t_end - minutes * MINUTE_MS;
+            let sql = format!(
+                "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+                 unix_milli, labels, value_type) VALUES ('{tenant}', \
+                 toUnixTimestamp64Milli(now64(3)), 2, 'p6_old', {}, {seen}, \
+                 '{{\"grp\":\"0\",\"job\":\"p6\",\"s\":\"old{one}\"}}', 0)",
+                p6_fingerprint(one)
+            );
+            exec(&fx.admin, &sql).await;
+        }
+    }
+    let short = Arc::new(LabelCache::new(
+        ChClient::new(test_config(&fx.db)).await.expect("connect"),
+        LabelCacheConfig {
+            window_ms: 5 * MINUTE_MS,
+            ..cache_config(&fx.db)
+        },
+    ));
+    let at_most = |series| MetricsConfig {
+        cache_max_series: series,
+        ..engine_config(&fx.db)
+    };
+    // 11 and 12 series are active: in `t2` either old one would be too many.
+    let pushed = engine(&fx.db, &short, at_most(12)).await;
+    let unpushed = engine(&fx.db, &short, at_most(12)).await.without_push();
+    let too_few = engine(&fx.db, &short, at_most(10)).await;
+    // A tenant's first read has its series cached by the next pass.
+    for engine in [&fx.pushed, &pushed] {
+        run_as(engine, "t2", "p6_m", &fx.range())
+            .await
+            .expect("answers");
+    }
+    fx.cache.refresh().await.expect("refresh");
+    short.refresh().await.expect("refresh");
+
+    // The cache begins on an hour, so two hours back is before it.
+    let params = MetricQueryParams {
+        start_ms: fx.t_end - 120 * MINUTE_MS,
+        ..fx.range()
+    };
+    // Each query, how many statements it sends, how many of them are lookups,
+    // and the same by plain name.
+    let cases = [
+        (r#"{__name__=~"p6_.*", job="p6"}"#, 2, 1, None),
+        (r#"{__name__!="p6_h", job="p6"}"#, 2, 1, Some("p6_m")),
+        (r#"{__name__=~"none.*"}"#, 1, 1, None),
+        (r#"count by (grp) ({__name__=~"p6_.*"})"#, 2, 1, None),
+        (r#"count by (grp) ({__name__=~"p6_m|p6_h"})"#, 2, 1, None),
+        // Its histogram is read in.
+        (r#"sum by (s) ({__name__=~"p6_.*"})"#, 3, 1, None),
+        (
+            r#"sum by (grp) (rate({__name__=~"p6_m"}[5m]))"#,
+            2,
+            1,
+            Some("sum by (grp) (rate(p6_m[5m]))"),
+        ),
+        // No series has the label `none`.
+        (
+            r#"{__name__!~"p6_h", job="p6", none!~"x.*"}"#,
+            2,
+            1,
+            Some("p6_m"),
+        ),
+        // Each selector in its own window.
+        (
+            r#"{__name__=~"p6_m"} - {__name__=~"p6_m"} offset 10m"#,
+            3,
+            2,
+            Some("p6_m - p6_m offset 10m"),
+        ),
+    ];
+    for tenant in P6_TENANTS {
+        let mut answers = Vec::new();
+        for (query, statements, looked_up, by_name) in cases {
+            let marker = fx.marker().await;
+            let got = run_as(&pushed, tenant, query, &params).await;
+            let got = got.unwrap_or_else(|e| panic!("{query}: {e:?}"));
+            let sent = started_since(&fx, &marker).await;
+            assert_eq!(sent.len(), statements, "{tenant} {query}: {sent:#?}");
+            let lookups = sent.iter().filter(|sql| {
+                sql.starts_with("SELECT fingerprint, ") && sql.contains("\nLIMIT 13")
+            });
+            assert_eq!(lookups.count(), looked_up, "{tenant} {query}: {sent:#?}");
+            let got = told(&got);
+            let warm = run_as(&fx.pushed, tenant, query, &params).await;
+            assert_eq!(got, told(&warm.expect("answers")), "{tenant} {query}");
+            let raw = run_as(&unpushed, tenant, query, &params).await;
+            assert_eq!(got, told(&raw.expect("answers")), "{tenant} {query}");
+            if let Some(by_name) = by_name {
+                let plain = run_as(&pushed, tenant, by_name, &params).await;
+                assert_eq!(got, told(&plain.expect("answers")), "{tenant} {by_name}");
+            }
+            answers.push(got);
+        }
+        // Over the limit an aggregate is refused before its samples are read.
+        let marker = fx.marker().await;
+        let refused = run_as(&too_few, tenant, cases[3].0, &params).await;
+        let refused = refused.err().expect("refused").to_string();
+        assert!(refused.contains("OverCardinality"), "{refused}");
+        let sent = started_since(&fx, &marker).await;
+        assert_eq!(sent.len(), 1, "{tenant}: {sent:#?}");
+        // All but the empty one hold something.
+        for (at, answer) in answers.iter().enumerate() {
+            assert_eq!(
+                answer.contains("points: [("),
+                at != 2,
+                "{tenant} {at}: {answer}"
+            );
+        }
+    }
+    fx.finish().await;
+}
+
+/// **#988: `info()` over a matched name is looked up**, its own limit checked
+/// on what the lookup found, before a sample is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p13_info_over_a_matched_name_is_looked_up() {
+    skip_unless_live!();
+    let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p13")).await;
+    for (one, name, labels) in [
+        (40, "i_m", r#"{"instance":"i0","job":"j"}"#),
+        (
+            41,
+            "a_info",
+            r#"{"instance":"i0","job":"j","version":"v1"}"#,
+        ),
+        (42, "b_info", r#"{"instance":"i0","job":"j","zone":"z1"}"#),
+        (43, "b_info", r#"{"instance":"i9","job":"j","zone":"z9"}"#),
+    ] {
+        let fingerprint = p6_fingerprint(one);
+        for sql in [
+            format!(
+                "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+                 unix_milli, labels, value_type) VALUES ('', toUnixTimestamp64Milli(now64(3)), \
+                 2, '{name}', {fingerprint}, {}, '{labels}', 0)",
+                fx.t_end
+            ),
+            format!(
+                "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+                 unix_milli, value) SELECT '', toUnixTimestamp64Milli(now64(3)), 0, '{name}', \
+                 {fingerprint}, {} - number * {MINUTE_MS}, 1 FROM numbers(3)",
+                fx.t_end
+            ),
+        ] {
+            exec(&fx.admin, &sql).await;
+        }
+    }
+    let cold = Arc::new(LabelCache::new(
+        ChClient::new(test_config(&fx.db)).await.expect("connect"),
+        cache_config(&fx.db),
+    ));
+    let at_most = |series| MetricsConfig {
+        experimental_functions: true,
+        max_info_series: series,
+        ..engine_config(&fx.db)
+    };
+    let params = fx.range();
+    let within = engine(&fx.db, &cold, at_most(3)).await;
+    let preview = engine(&fx.db, &cold, at_most(3)).await.explain_only();
+    let marker = fx.marker().await;
+    let query = r#"info(i_m, {__name__=~".+_info"})"#;
+    let expr = parse(query).expect("parse");
+    let preview = preview
+        .query_explain_only(&tenant_named(""), &expr, &params, None, false)
+        .await
+        .expect("lists");
+    // Both lookups listed; nothing sent or counted.
+    assert_eq!(preview.statements.len(), 2);
+    for name in [
+        "metric_name = 'i_m'",
+        "match(metric_name, '(?-s)^(?:.+_info)$')",
+    ] {
+        let naming = |sql: &str| sql.contains(name) && sql.contains("\nLIMIT ");
+        let listed = preview.statements.iter().filter(|one| naming(&one.sql));
+        assert_eq!(listed.count(), 1, "{name}");
+        let staged = preview.explain.stages.iter().filter(|stage| {
+            stage.name == "series_resolution" && naming(&stage.sql) && stage.note.is_none()
+        });
+        assert_eq!(staged.count(), 1, "{name}");
+    }
+    assert_eq!(
+        preview.explain.undetermined,
+        ["statements after these depend on their rows"]
+    );
+    let sent = started_since(&fx, &marker).await;
+    assert!(sent.is_empty(), "{sent:#?}");
+    let counted = cold.metrics();
+    assert_eq!((counted.hits_total, counted.miss_cold_total), (0, 0));
+
+    let marker = fx.marker().await;
+    let (result, annotations, explain) = within
+        .query_explained(&tenant_named(""), &expr, &params)
+        .await
+        .expect("answers");
+    let got = Ran {
+        result,
+        annotations: annotations.as_strings(query, 0, 0),
+        stages: Vec::new(),
+    };
+    let answered = started_since(&fx, &marker).await;
+    let told_labels = told(&got);
+    assert!(told_labels.contains("v1"), "{told_labels}");
+    assert!(told_labels.contains("z1"), "{told_labels}");
+    assert!(!told_labels.contains("z9"), "{told_labels}");
+    let is_lookup = |sql: &&String| sql.contains("any(label_text) AS labels");
+    assert_eq!(
+        answered.iter().filter(is_lookup).count(),
+        2,
+        "{answered:#?}"
+    );
+    // Then one read for both selectors.
+    assert_eq!(answered.len(), 3, "{answered:#?}");
+    let notes: Vec<&str> = explain
+        .stages
+        .iter()
+        .filter_map(|stage| stage.note.as_deref())
+        .filter(|note| note.contains("label lookup"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "ColdCache; label lookup: 1 series",
+            "ColdCache; label lookup: 3 series"
+        ]
+    );
+    let counted = cold.metrics();
+    assert_eq!((counted.hits_total, counted.miss_cold_total), (0, 2));
+    // The same as from a cache that holds them.
+    fx.cache.refresh().await.expect("refresh");
+    let warm = engine(&fx.db, &fx.cache, at_most(3)).await;
+    let warm = run_as(&warm, "", query, &params).await.expect("answers");
+    assert_eq!(told_labels, told(&warm));
+
+    let over = engine(&fx.db, &cold, at_most(2)).await;
+    let marker = fx.marker().await;
+    let refused = run_as(&over, "", query, &params).await;
+    let refused = refused.err().expect("refused");
+    assert!(
+        matches!(
+            refused,
+            ReadError::QueryTooBroad(pulsus_read::logql::TooBroadReason::InfoCardinality {
+                matched: 3,
+                cap: 2
+            })
+        ),
+        "{refused:?}"
+    );
+    let sent = started_since(&fx, &marker).await;
+    assert_eq!(sent.iter().filter(is_lookup).count(), 2, "{sent:#?}");
+    assert_eq!(sent.len(), 2, "{sent:#?}");
     fx.finish().await;
 }
 
@@ -814,6 +1082,15 @@ fn p6_corpus(t_end: i64) -> Vec<String> {
             ));
         }
     }
+    // A writer registers a series in every hour it has samples in: the first
+    // sample's hour may be the one before `t_end`'s.
+    let first = t_end - 29 * MINUTE_MS;
+    let registered: Vec<String> = out
+        .iter()
+        .filter(|sql| sql.contains("labels, value_type"))
+        .map(|sql| sql.replace(&t_end.to_string(), &first.to_string()))
+        .collect();
+    out.extend(registered);
     out
 }
 
@@ -907,10 +1184,10 @@ fn p6_expected(query: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
                 .collect(),
             // The histogram-only group has no float, so no value.
             "max_by_s" => (0..10u64)
-                .map(|s| {
+                .map(|series| {
                     (
-                        labels_of(&[("s", &s.to_string())]),
-                        p6_value(tenant, s, step),
+                        labels_of(&[("s", &series.to_string())]),
+                        p6_value(tenant, series, step),
                     )
                 })
                 .collect(),
