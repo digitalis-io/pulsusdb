@@ -856,40 +856,87 @@ by `measure/fixture/structural_answers.py` and committed at
 `results/fixture-structural.tsv`; they are the expected values of test case
 `T-A9`.
 
-**`>>` and `<<` are one pass per trace, without recursion** (issue #1094,
-`crates/pulsus-read/src/traces/spans/climb.rs`):
+**A search holding `>>` or `<<` is one walk per trace, without recursion**
+(issue #1094, `crates/pulsus-read/src/traces/spans/climb.rs`):
 
-1. find the traces holding a span of each side;
+1. find the traces that can answer;
 2. read those traces' spans, one row per span id;
 3. build one array per trace, sorted by span id, each span's parent as an index
-   into it;
-4. repeat: every span takes over what the span it points at knows — where that
-   one points, how many links away, whether a seed was met. The reach doubles
-   each round, so `ceil(log2(spans + 1))` rounds walk every chain to its end.
+   into it, and beside it one array of flags for each filter;
+4. for each operator, read its two sides' arrays of flags and add a third.
+
+So a filter is written a fixed number of times, whatever the length of the
+chain, and each operator adds one step:
 
 ```sql
-SELECT trace_id, arraySort(groupArray((span_id, up, is_seed, is_cand))) AS nodes
-FROM (SELECT trace_id, span_id,
-             max(if(parent_span_id = span_id, toFixedString('', 8), parent_span_id)) AS up,
-             toUInt8(countIf(<seed>) > 0) AS is_seed, toUInt8(countIf(<candidate>) > 0) AS is_cand
-      FROM spans WHERE <tenant, scope and window>
-        AND trace_id IN (SELECT trace_id FROM spans WHERE <tenant, scope and window> GROUP BY trace_id
-                         HAVING countIf(<seed>) > 0 AND countIf(<candidate>) > 0)
-      GROUP BY trace_id, span_id)
-GROUP BY trace_id
-SETTINGS max_block_size = 256
+-- { kind = server } >> { kind = client } ~ { status = error }
+(status_code = 2) AND (trace_id, span_id) IN (
+  SELECT trace_id, arrayJoin(arrayFilter((id, m) -> m != 0, ids, r2))
+  FROM (SELECT *, <f3 where beside r1, else 0> AS r2        -- ~
+        FROM (SELECT *, <f2 where below f1, else 0> AS r1   -- >>
+              FROM (SELECT trace_id, nodes, ids, hops, <f1>, <f2>, <f3>
+                    FROM (… groupArray((span_id, parent, f1, f2, f3)) AS nodes
+                          FROM (SELECT trace_id, span_id, max(parent_span_id) AS parent,
+                                       if(countIf(kind = 2) > 0, 1, 0)        AS f1,
+                                       if(countIf(kind = 3) > 0, 2, 0)        AS f2,
+                                       if(countIf(status_code = 2) > 0, 4, 0) AS f3
+                                FROM spans WHERE <tenant, scope and window>
+                                  AND trace_id IN (SELECT trace_id FROM spans
+                                                   WHERE <tenant, scope and window>
+                                                   GROUP BY trace_id HAVING <need>)
+                                GROUP BY trace_id, span_id)
+                          GROUP BY trace_id SETTINGS max_block_size = 256)))))
+```
+
+| operator | for each span of the trace | rounds |
+|---|---|---|
+| `>>`, `<<` | is a left span above it, or below it? Every span takes over what the span it points at knows, so the reach doubles each round | `ceil(log2(spans + 1))`, or none when the trace lacks a side |
+| `>`, `<` | the same, one link, no depth limit | 1 |
+| `~` | one sort by parent: a left span other than itself under the same parent | none |
+| `&&` | in either side, if the trace holds a span of both | none |
+| `\|\|` | in either side | none |
+
+A plain operator keeps the right spans that are related, `!` those that are
+not, and `&` adds the related left spans.
+
+**`need`, the traces that can answer.** A filter needs a span that matches it; a
+plain or `&` operator and `&&` need both their sides; `||` needs either; `!`
+needs its right side only, and still evaluates the left one, so that a filter
+there that cannot be evaluated is refused.
+
+**The bit of each filter.** Two halves of one call can be stored under one span
+id. The walk sees the id once, so each filter's flag is a bit of its own, 1, 2,
+4 and on, and a step passes the bits on. The outer condition then keeps a row
+only when the row meets a filter whose bit is set. With one such filter the
+condition is the plain set test above; with several (`&`, `&&`, `||`) it is
+
+```sql
+arrayExists(b -> (trace_id, span_id, b) IN (<walk, one row per id and bit>),
+            [if(<filter 1>, 1, 0), if(<filter 2>, 2, 0)])
 ```
 
 A parent that is the all-zero id or the span itself is no link; a parent not
 stored in the window is a link the chain ends at. A span id stored more than
-once is one node: it is a seed or a candidate when any copy is, and its parent
-is the larger parent id, which matters only when the copies disagree.
+once is one node with the larger parent id, which matters only when the copies
+disagree. A `||` at the top is split first, and each side is a condition of its
+own.
 
-A statement names `spans` a fixed number of times, whatever the depth of its
-traces: 6 for one plain or negated operator, 10 for a union, 14 for two `>>` in
-a row, and each naming reads the window's rows at most once. The walk's memory
-grows with the spans of the traces holding both sides, about 0.2 to 0.4 KB a
-span, and not with their depth.
+**A search without `>>` or `<<` keeps its set tests while these write at most 12
+filters in all**, each counted as often as it is written; a `||` of filters is
+one filter. Beyond that it is a walk too: two `~` in a row, three `&>`, twelve
+`>`. A set test holds the set tests of its sides, and ClickHouse reads such a
+nesting in a time that doubles with each level, which neither a time limit nor a
+kill ends.
+
+**A search with a structural operator joins its spansets with at most 16
+operators.** More is a `400` before anything is sent.
+
+Each walk names `spans` 6 times, whatever its operators and the depth of its
+traces, and each naming reads the window's rows at most once; the newest slice's
+candidates are one read more, and a filter that reads spans itself adds its own.
+The walk's memory grows with the spans of the traces it reads, about 0.2 to
+0.4 KB a span and a flag of at most four bytes for each filter and operator, and
+not with their depth.
 
 **The bound is a number of parent links.** Each node carries the links to where
 its chain ends and, for `>>`, the links to its nearest seed. `throwIf` refuses
@@ -899,6 +946,10 @@ inside the statement, and the reader answers `422 query_too_broad`:
   `PULSUS_TRACEQL_MAX_DEPTH` links and has no A span within them;
 - `{A} << {B}` refuses when an A span's chain is deeper than that, since every
   span of the chain is wanted.
+
+A trace that lacks a span of a side the search needs is not walked, so it is
+not refused: `({a} >> {b}) >> {c}` refuses a deep chain only in a trace with a
+`{c}`.
 
 The check and the match are added in one expression. As two conditions the
 database evaluated the match first and skipped the check.

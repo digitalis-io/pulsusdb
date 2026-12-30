@@ -209,7 +209,7 @@ or lost by accident: `served` must keep working, `400` must keep refusing.
 | `&&`, `\|\|`, `!`, parentheses | served | SQL boolean over the same predicates | every search statement |
 | static keywords (`true`, `false`, `ok`/`error`/`unset`, the six kinds, `minInt`, `maxInt`) | served | literals | fixture F3/F20 |
 | `{A} > {B}`, `< `, `~`, each plain, `!` and `&` | served | one grouped pass over the spans matching either side; the relation is a set test inside the group | `st01`–`st09` |
-| `{A} >> {B}`, `<<`, each plain, `!` and `&` | served | one pass per trace, without recursion (`sql-schema.md` §5.8): the traces holding both sides, one array of spans each, and rounds that double how far every span has walked. A chain deeper than `PULSUS_TRACEQL_MAX_DEPTH` parent links raises inside the statement and answers `422`, whether or not anything matched | `t_a10_t_a11_a_climb_past_the_bound_answers_422`, `a_transitive_operator_answers_as_today` |
+| `{A} >> {B}`, `<<`, each plain, `!` and `&` | served | one pass per trace, without recursion (`sql-schema.md` §5.8): the traces that can answer, one array of spans each, and rounds that double how far every span has walked. Every other operator in the same part of the search is a step of the same walk, a `\|\|` at the top splitting a search into parts. A condition without `>>` or `<<` whose set tests would write more than 12 filters is a walk too. A chain deeper than `PULSUS_TRACEQL_MAX_DEPTH` parent links raises inside the statement and answers `422`, whether or not anything matched | `t_a10_t_a11_a_climb_past_the_bound_answers_422`, `a_transitive_operator_answers_as_today` |
 | `\| count()`, `sum`, `avg`, `min`, `max` as a spanset filter | served | the fold (`sql-schema.md` §5.2): each aggregate's partials per fine group, merged over its prefix group, a group surviving by its pass (#602 part 2a) | `s13`, `c03` |
 | `\| select(...)` | served | extra projected slots in the spanset tuple | `s12` |
 | a `{...}` filter as a **later** pipeline element | served | the fold: a condition ANDed into every stage written after it (#602 part 2a) | `c19` |
@@ -283,7 +283,8 @@ admitted timestamp domain is 1970-01-01 … 2106-02-06 (per-span rejection).
 
 The new shapes add one bound of their own: **`PULSUS_TRACEQL_MAX_DEPTH`**,
 default 64, the parent links past which `>>` and `<<` refuse a chain. The
-statement walks every chain to its end and raises on one deeper than the bound,
+statement walks every chain to its end, in the traces that can answer, and
+raises on one deeper than the bound,
 which answers `422` even when nothing matched; a cycle is answered, not refused
 (`sql-schema.md` §5.8, `T-A10`/`T-A11`). The key set built from the per-trace table is bounded by the
 candidate cap, as the slice loop is bounded by its statement count.
@@ -394,7 +395,7 @@ table.
 |---|---|---|
 | far more distinct attribute keys than g1's 48 | the JSON column spills past `max_dynamic_paths` (1,024 per part) into shared data, and a filter on a rare key stops being a single subcolumn read | bytes read for a key filter as the key count grows; the setting is per table. The 1,024 is measured, not quoted: `measure/json_paths_default.sh` offers one part 2,000 distinct paths and reads back 1,024 kept and 976 pushed to shared data, with a column declared `JSON(max_dynamic_paths=8)` in the same result reading 8 |
 | a key whose values are unique per span | `tag_values` grows linearly with spans — the same unbounded growth today's `trace_tag_catalog` has | rows in `tag_values` per span; a per-key cap is the fix, and it is future work, not claimed here |
-| very wide traces (10⁴–10⁵ spans) | the memory of a `>>` or `<<` grows with the spans of the traces holding both sides, about 0.2 to 0.4 KB a span, whatever their depth | the descendant query on such a corpus. On 5 traces of 100,000 spans it peaked at 123 to 156 MB; `PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES` is the backstop |
+| very wide traces (10⁴–10⁵ spans) | the memory of a `>>` or `<<` grows with the spans of the traces that can answer, about 0.2 to 0.4 KB a span, whatever their depth | the descendant query on such a corpus. On 5 traces of 100,000 spans it peaked at 123 to 156 MB; `PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES` is the backstop |
 | `compare()` on a wide attribute space | 1,191 ms here against the reference's 1,229, reading 20,071,121 rows for 2,000,064 spans — one row per attribute per span, which is what the shape means | its cost as attributes per span grows |
 | `by(<expression>)` | it answers `400` (`search_plan.rs:2013-2020`) where the reference groups by the expression's value — a gap against the reference, not a correctness decision | closed by #649; none of the twenty tasks serves it |
 | `final = 1` under a heavy insert rate | read latency rising with unmerged parts | the 41 → 68 ms measurement of `sql-schema.md` §4 is its shape; merge settings are the lever |
