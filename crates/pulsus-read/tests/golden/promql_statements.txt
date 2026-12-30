@@ -36,281 +36,294 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- grouped op=Max gids=[0, 1, 0]
--- statement[004] offset=00002199 len=002729
-WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n, 300000 AS lookback,
-     CAST(['101', '205', '990'], 'Array(UInt128)') AS fps,
-     CAST([0, 1, 0], 'Array(UInt32)') AS gids
-SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags
+-- pushed op=Max value=LastReading grouping=Some(Grouping { without: false, labels: ["status"] })
+-- statement[004] offset=00002264 len=002881
+WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
 FROM (
-  SELECT gid, gi, agg, flags,
-    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
   FROM (
-    SELECT gid, gi, agg, flags,
-      toUInt8(gi != lagInFrame(gi) OVER w + 1
-              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)
-              OR flags != lagInFrame(flags) OVER w) AS is_new
-    FROM (
-      SELECT gid, gi,
-        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),
-           maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,
-        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + if(countIf(is_hist) > 0, 2, 0)) AS flags
-      FROM (
-        SELECT gid, fingerprint, v, is_hist,
-          arrayJoin(range(
-            toUInt32(least(toInt64(grid_n),
-              if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))),
-            toUInt32(least(toInt64(grid_n),
-              if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step))))
-          )) AS gi
-        FROM (
-          SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
-            ts, v, is_hist, stale,
-            least(leadInFrame(ts, 1, toInt64(1782928800000) + lookback + 1) OVER (
-                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
-                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
-                  ts + lookback) AS cover_end
-          FROM (
-            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
-            FROM metric_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-            UNION ALL
-            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
-            FROM metric_hist_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-          )
-        )
-        WHERE NOT stale
-      )
-      GROUP BY gi, gid
-    )
-    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), maxIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1782928800000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
   )
 )
-GROUP BY gid, run
-ORDER BY gid, gi_start
+)
+GROUP BY g
 
 == min without (instance) (http_requests_total{status="500"}) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- grouped op=Min gids=[0, 1, 0]
--- statement[005] offset=00005239 len=002729
-WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n, 300000 AS lookback,
-     CAST(['101', '205', '990'], 'Array(UInt128)') AS fps,
-     CAST([0, 1, 0], 'Array(UInt32)') AS gids
-SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags
+-- pushed op=Min value=LastReading grouping=Some(Grouping { without: true, labels: ["instance"] })
+-- statement[005] offset=00005522 len=002881
+WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
 FROM (
-  SELECT gid, gi, agg, flags,
-    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  vs AS own,
+  if(gi >= grid_n, 1., own) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), whole[r[1]]),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
   FROM (
-    SELECT gid, gi, agg, flags,
-      toUInt8(gi != lagInFrame(gi) OVER w + 1
-              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)
-              OR flags != lagInFrame(flags) OVER w) AS is_new
-    FROM (
-      SELECT gid, gi,
-        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),
-           minIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,
-        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + if(countIf(is_hist) > 0, 2, 0)) AS flags
-      FROM (
-        SELECT gid, fingerprint, v, is_hist,
-          arrayJoin(range(
-            toUInt32(least(toInt64(grid_n),
-              if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))),
-            toUInt32(least(toInt64(grid_n),
-              if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step))))
-          )) AS gi
-        FROM (
-          SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
-            ts, v, is_hist, stale,
-            least(leadInFrame(ts, 1, toInt64(1782928800000) + lookback + 1) OVER (
-                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
-                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
-                  ts + lookback) AS cover_end
-          FROM (
-            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
-            FROM metric_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-            UNION ALL
-            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
-            FROM metric_hist_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-          )
-        )
-        WHERE NOT stale
-      )
-      GROUP BY gi, gid
-    )
-    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  SELECT grouped[num] AS g, step AS gi, if(countIf(NOT isNaN(v)) = 0, argMax(v, ord), minIf(v, NOT isNaN(v))) AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(multiIf(is_hist, [toUInt32(grid_n + 1)], sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1782928800000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
   )
 )
-GROUP BY gid, run
-ORDER BY gid, gi_start
+)
+GROUP BY g
 
 == count(http_requests_total{status="500"}) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- grouped op=Count gids=[0, 1, 0]
--- statement[006] offset=00008263 len=002338
-WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n, 300000 AS lookback,
-     CAST(['101', '205', '990'], 'Array(UInt128)') AS fps,
-     CAST([0, 1, 0], 'Array(UInt32)') AS gids
-SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg
+-- pushed op=Count value=LastReading grouping=None
+-- statement[006] offset=00008714 len=002741
+WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
 FROM (
-  SELECT gid, gi, agg,
-    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(vs) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
   FROM (
-    SELECT gid, gi, agg,
-      toUInt8(gi != lagInFrame(gi) OVER w + 1
-              OR agg != lagInFrame(agg) OVER w) AS is_new
-    FROM (
-      SELECT gid, gi,
-        toUInt32(count()) AS agg
-      FROM (
-        SELECT gid, fingerprint, v, is_hist,
-          arrayJoin(range(
-            toUInt32(least(toInt64(grid_n),
-              if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))),
-            toUInt32(least(toInt64(grid_n),
-              if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step))))
-          )) AS gi
-        FROM (
-          SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
-            ts, v, is_hist, stale,
-            least(leadInFrame(ts, 1, toInt64(1782928800000) + lookback + 1) OVER (
-                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
-                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
-                  ts + lookback) AS cover_end
-          FROM (
-            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
-            FROM metric_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-            UNION ALL
-            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
-            FROM metric_hist_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-          )
-        )
-        WHERE NOT stale
-      )
-      GROUP BY gi, gid
-    )
-    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  SELECT grouped[num] AS g, step AS gi, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1782928800000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
   )
 )
-GROUP BY gid, run
-ORDER BY gid, gi_start
+)
+GROUP BY g
 
 == group(http_requests_total{status="500"}) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- grouped op=Group gids=[0, 1, 0]
--- statement[007] offset=00010896 len=002332
-WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n, 300000 AS lookback,
-     CAST(['101', '205', '990'], 'Array(UInt128)') AS fps,
-     CAST([0, 1, 0], 'Array(UInt32)') AS gids
-SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg
+-- pushed op=Group value=LastReading grouping=None
+-- statement[007] offset=00011766 len=002740
+WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  arrayReduce('sumMap', arrayMap(g -> [g], grouped), arrayMap(g -> [toUInt32(1)], grouped)).2 AS sizes
+SELECT g AS sn, arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + 2147483648), p.3)]), arraySort(groupArray((gi, till, agg))))) AS points
 FROM (
-  SELECT gid, gi, agg,
-    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+SELECT g, piece.1 AS gi, piece.2 AS till, piece.3 AS vs,
+  toFloat64(1) AS agg
+FROM (
+  SELECT g, arrayJoin(if(gi < 4294967295, [(gi, toUInt32(gi + 1), members)],
+    arrayMap(r -> (toUInt32(bitShiftRight(places[r[1]], 32)), toUInt32(bitAnd(places[r[-1]], 4294967295)), toUInt64(1)),
+      arraySplit((i, o, p, x, y) -> bitShiftRight(o, 32) != bitAnd(p, 4294967295) OR reinterpretAsUInt64(x) != reinterpretAsUInt64(y),
+        arrayEnumerate(places), places, arrayShiftRight(places, 1), whole, arrayShiftRight(whole, 1))))) AS piece
   FROM (
-    SELECT gid, gi, agg,
-      toUInt8(gi != lagInFrame(gi) OVER w + 1
-              OR agg != lagInFrame(agg) OVER w) AS is_new
-    FROM (
-      SELECT gid, gi,
-        toUInt32(1) AS agg
-      FROM (
-        SELECT gid, fingerprint, v, is_hist,
-          arrayJoin(range(
-            toUInt32(least(toInt64(grid_n),
-              if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))),
-            toUInt32(least(toInt64(grid_n),
-              if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step))))
-          )) AS gi
-        FROM (
-          SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
-            ts, v, is_hist, stale,
-            least(leadInFrame(ts, 1, toInt64(1782928800000) + lookback + 1) OVER (
-                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
-                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
-                  ts + lookback) AS cover_end
-          FROM (
-            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
-            FROM metric_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-            UNION ALL
-            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
-                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
-            FROM metric_hist_samples
-            WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN fps
-          )
-        )
-        WHERE NOT stale
-      )
-      GROUP BY gi, gid
-    )
-    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  SELECT grouped[num] AS g, step AS gi, count() AS members,
+    arraySort(groupArrayIf(ord, step = 4294967295)) AS places,
+    arraySort((x, r) -> r, groupArrayIf(v, step = 4294967295), groupArrayIf(ord, step = 4294967295)) AS whole
+  FROM (
+SELECT sn AS num, 1. AS v,
+  arrayJoin(if(sizes[grouped[sn]] = 1, [toUInt32(4294967295)], range(from_step, to_step))) AS step,
+  if(step < 4294967295, toUInt64(sn), bitShiftLeft(toUInt64(from_step), 32) + to_step) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1782928800000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+FROM metric_hist_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+  )
+  GROUP BY g, gi
   )
 )
-GROUP BY gid, run
-ORDER BY gid, gi_start
+)
+GROUP BY g
 
 == topk(3, http_requests_total{status="500"}) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[008] offset=00013490 len=000242
-SELECT fingerprint, unix_milli, value
+-- pushed op=Pick { by: Largest, keep: 3 } value=LastReading grouping=None
+-- statement[008] offset=00014843 len=002167
+WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped
+SELECT p.1 AS sn, arraySort(groupArray((gi, p.2))) AS points
+FROM (
+SELECT gi,
+  arrayPartialSort(3, arrayMap(x -> -x, vs))[least(3, length(vs))] AS last,
+  arraySlice(arraySort(x -> (isNaN(x.2), if(isNaN(x.2), 0., -x.2), x.1),
+    arrayZip(arrayFilter((n, x) -> isNaN(last) OR -x <= last, ns, vs), arrayFilter(x -> isNaN(last) OR -x <= last, vs))), 1, 3) AS kept,
+  arrayJoin(if(g = 0, [(toUInt32(0), least)], kept)) AS p
+FROM (
+  SELECT grouped[sn] AS g, gi, groupArray(toUInt32(sn)) AS ns, groupArray(v) AS vs, 1. AS least
+  FROM (
+SELECT num AS sn, step AS gi, v
+FROM (
+SELECT if(is_hist, 0, sn) AS num, y AS v,
+  arrayJoin(if(is_hist, [toUInt32(grid_n + 1)], range(from_step, to_step))) AS step,
+  toUInt64(sn) AS ord
+FROM (
+SELECT *, toUInt32(least(grid_n, intDiv(greatest(ts, grid_start) - grid_start + grid_step - 1, grid_step))) AS from_step, toUInt32(least(grid_n, intDiv(greatest(cover_end, grid_start) - grid_start + grid_step - 1, grid_step))) AS to_step
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, ts, y, stale, is_hist,
+  least(leadInFrame(ts, 1, toInt64(1782928800000) + 300000 + 1) OVER (PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(y)
+    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), ts + 300000) AS cover_end
+FROM (
+SELECT fingerprint, unix_milli AS ts, value AS y, toUInt8(0) AS is_hist, reinterpretAsUInt64(value) = 9218868437227405314 AS stale
 FROM metric_samples
-WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
-  AND fingerprint IN ('101', '205', '990')
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[009] offset=00013778 len=000405
-SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+UNION ALL
+SELECT fingerprint, unix_milli AS ts, 0. AS y, toUInt8(1) AS is_hist, reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
 FROM metric_hist_samples
-WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
-  AND fingerprint IN ('101', '205', '990')
-ORDER BY fingerprint, unix_milli
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+)
+)
+WHERE NOT stale AND from_step < to_step
+)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY p.1
 
 == count_values("v", http_requests_total{status="500"}) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[010] offset=00014455 len=000242
+-- statement[009] offset=00017282 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[011] offset=00014743 len=000405
+-- statement[010] offset=00017570 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 
-== stddev by (status) (http_requests_total{status="500"}) ==
+== quantile by (status) (2, http_requests_total{status="500"}) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[012] offset=00015422 len=000242
+-- statement[011] offset=00018254 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[013] offset=00015710 len=000405
+-- statement[012] offset=00018542 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -321,13 +334,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[014] offset=00016393 len=000242
+-- statement[013] offset=00019225 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[015] offset=00016681 len=000405
+-- statement[014] offset=00019513 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -338,13 +351,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[016] offset=00017383 len=000242
+-- statement[015] offset=00020215 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[017] offset=00017671 len=000405
+-- statement[016] offset=00020503 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -355,13 +368,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[018] offset=00018340 len=000242
+-- statement[017] offset=00021172 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[019] offset=00018628 len=000405
+-- statement[018] offset=00021460 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -372,13 +385,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[020] offset=00019294 len=000242
+-- statement[019] offset=00022126 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[021] offset=00019582 len=000405
+-- statement[020] offset=00022414 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -389,13 +402,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782907200000 step_ms=0
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782907200000]
--- statement[022] offset=00020247 len=000242
+-- statement[021] offset=00023079 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782907200000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[023] offset=00020535 len=000405
+-- statement[022] offset=00023367 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782907200000
@@ -406,13 +419,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782928800000]
--- statement[024] offset=00021208 len=000242
+-- statement[023] offset=00024040 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[025] offset=00021496 len=000405
+-- statement[024] offset=00024328 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
@@ -423,23 +436,28 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782928800000]
--- pushed op=Sum func=Rate grouping=Some(Grouping { without: false, labels: ["status"] })
--- statement[026] offset=00022277 len=006939
-WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n, 300000 AS range_ms
-SELECT gid, gi, agg FROM (
-SELECT gid, gi,
+-- pushed op=Sum value=Window(Rate) grouping=Some(Grouping { without: false, labels: ["status"] })
+-- statement[025] offset=00025118 len=004859
+WITH 1782907200000 AS grid_start, 60000 AS grid_step, 361 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
   arrayCumSum(arrayPushFront(vs, 0.)) AS t,
   arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
   arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
            arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
   t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
 FROM (
-  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
   FROM (
-    SELECT gid, rank, toUInt32(st.4) AS gi,
-        st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
+SELECT sn, toUInt32(st.4) AS gi,
+  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
         i_l - i_f + 1 AS n,
-        toFloat64(t_f - (grid_start + gi * grid_step - range_ms)) / 1000. AS d_start_raw,
+        toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,
         toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,
         toFloat64(t_l - t_f) / 1000. AS sampled,
         sampled / toFloat64(n - 1) AS avg_dur,
@@ -448,33 +466,30 @@ FROM (
         if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,
         if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,
         if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,
-        ((sampled + d_start + d_end) / sampled) / (toFloat64(range_ms) / 1000.) AS factor,
+        ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,
         result * factor AS v
-    FROM (
-      SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st
-      FROM (
-        SELECT fingerprint,
-          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
-            if(empty(rs),
-               arrayMap((f, l) -> if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3), firsts, lasts),
-               arrayMap((f, l) -> arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > f.2 AND x.1 <= l.2, rs)),
-                                                            if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)))[-1], firsts, lasts)),
-            range(grid_n))) AS sts
+FROM (
+        SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn,
+          arrayJoin(arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
+            if(length(ks) = grid_n, ks.2,
+               arrayMap(x -> arrayCumSum(x)[-1], arraySplit((x, k) -> k % 4294967296 = 0, arraySort((x, k) -> k, ks.2, ks.1), arraySort(ks.1)))),
+            range(grid_n)))) AS st
         FROM (
-          SELECT fingerprint, rs,
+          SELECT fingerprint,
             arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),
                         arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
             arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
-                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - range_ms, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts,
+            arrayConcat(arrayMap((f, l, g) -> (g * 4294967296, if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)), firsts, lasts, range(grid_n)),
+                        arrayFlatten(arrayMap((x, p, a, z) -> arrayMap(g -> (g * 4294967296 + x.2, p.3), range(a, if(x.3 < p.3, z, a))),
+                                              pts, arrayPushFront(arrayPopBack(pts), pts[1]), c, arrayPushFront(arrayPopBack(d), d[1])))) AS ks
           FROM (
-            SELECT fingerprint, pts, rs,
+            SELECT fingerprint, pts,
               arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
-              arrayMap(x -> toUInt32(if(x.1 <= grid_start - range_ms, 0, least(intDiv(x.1 - (grid_start - range_ms) + grid_step - 1, grid_step), grid_n))), pts) AS d
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
               SELECT fingerprint,
-                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
-                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts
               FROM (
                 SELECT fingerprint,
                   arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
@@ -483,95 +498,38 @@ FROM (
                   SELECT fingerprint, raw,
                     arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
-                      FROM metric_samples
-                      WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (
-SELECT fingerprint
-FROM metric_series
-WHERE org_id = ''
-  AND day BETWEEN '2026-07-01' AND '2026-07-01'
-  AND bitAnd(hours, multiIf(day = '2026-07-01' AND day = '2026-07-01', 522240, day = '2026-07-01', 16775168, day = '2026-07-01', 524287, 16777215)) != 0
-  AND fingerprint IN (
-    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
-      SELECT fingerprint
-      FROM metric_labels
-      WHERE org_id = ''
-        AND metric_name = 'http_requests_total'
-        AND JSONExtractString(labels, 'status') = '500'
-    ))) AS fingerprint
-  )
-)
-                        AND reinterpretAsUInt64(value) != 9218868437227405314
-                      GROUP BY fingerprint
+SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
+GROUP BY fingerprint
                   )
                 )
               )
             )
           )
         )
-      ) AS s
-      INNER JOIN (
-        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, arrayFilter(kv -> kv.1 IN ('status'), JSONExtractKeysAndValues(l, 'String')) AS gkey
-        FROM (
-          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
-          FROM metric_labels
-          WHERE org_id = '' AND metric_name = 'http_requests_total'
-            AND fingerprint IN (
-SELECT fingerprint
-FROM metric_series
-WHERE org_id = ''
-  AND day BETWEEN '2026-07-01' AND '2026-07-01'
-  AND bitAnd(hours, multiIf(day = '2026-07-01' AND day = '2026-07-01', 522240, day = '2026-07-01', 16775168, day = '2026-07-01', 524287, 16777215)) != 0
-  AND fingerprint IN (
-    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
-      SELECT fingerprint
-      FROM metric_labels
-      WHERE org_id = ''
-        AND metric_name = 'http_requests_total'
-        AND JSONExtractString(labels, 'status') = '500'
-    ))) AS fingerprint
+)
   )
-            )
-          GROUP BY fingerprint
-        )
-      ) AS m USING (fingerprint)
-    )
-  )
-  GROUP BY gid, gi
+  GROUP BY g, gi
 )
 )
+GROUP BY g
 UNION ALL
-SELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM metric_hist_samples
-             WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000 AND fingerprint IN (
-SELECT fingerprint
-FROM metric_series
-WHERE org_id = ''
-  AND day BETWEEN '2026-07-01' AND '2026-07-01'
-  AND bitAnd(hours, multiIf(day = '2026-07-01' AND day = '2026-07-01', 522240, day = '2026-07-01', 16775168, day = '2026-07-01', 524287, 16777215)) != 0
-  AND fingerprint IN (
-    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
-      SELECT fingerprint
-      FROM metric_labels
-      WHERE org_id = ''
-        AND metric_name = 'http_requests_total'
-        AND JSONExtractString(labels, 'status') = '500'
-    ))) AS fingerprint
-  )
-))) AS agg
-ORDER BY gid, gi
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
 
 == max_over_time(http_requests_total{status="500"}[1m]) ==
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=60000 window=(1782906840000, 1782928800000]
--- statement[027] offset=00029492 len=000242
+-- statement[026] offset=00030253 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906840000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[028] offset=00029780 len=000405
+-- statement[027] offset=00030541 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906840000 AND unix_milli <= 1782928800000
@@ -582,13 +540,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=600000 window=(1782906300000, 1782928800000]
--- statement[029] offset=00030473 len=000242
+-- statement[028] offset=00031234 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906300000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[030] offset=00030761 len=000405
+-- statement[029] offset=00031522 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906300000 AND unix_milli <= 1782928800000
@@ -599,13 +557,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782903000000, 1782925200000]
--- statement[031] offset=00031453 len=000242
+-- statement[030] offset=00032214 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782903000000 AND unix_milli <= 1782925200000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[032] offset=00031741 len=000405
+-- statement[031] offset=00032502 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782903000000 AND unix_milli <= 1782925200000
@@ -616,13 +574,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782899400000, 1782900000000]
--- statement[033] offset=00032436 len=000242
+-- statement[032] offset=00033197 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782899400000 AND unix_milli <= 1782900000000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[034] offset=00032724 len=000405
+-- statement[033] offset=00033485 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782899400000 AND unix_milli <= 1782900000000
@@ -633,13 +591,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906600000, 1782928800000]
--- statement[035] offset=00033395 len=000242
+-- statement[034] offset=00034156 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[036] offset=00033683 len=000405
+-- statement[035] offset=00034444 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
@@ -650,13 +608,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782907200000 step_ms=0
 selectors 1
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782907200000]
--- statement[037] offset=00034346 len=000242
+-- statement[036] offset=00035107 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782907200000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[038] offset=00034634 len=000405
+-- statement[037] offset=00035395 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782907200000
@@ -679,26 +637,26 @@ selectors 0
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 2
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[039] offset=00035572 len=000242
+-- statement[038] offset=00036333 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[040] offset=00035860 len=000405
+-- statement[039] offset=00036621 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 -- selector[1] name=target_info range_ms=- window=(1782906900000, 1782928800000]
--- statement[041] offset=00036392 len=000242
+-- statement[040] offset=00037153 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[042] offset=00036680 len=000405
+-- statement[041] offset=00037441 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -709,26 +667,26 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 2
 -- selector[0] name=http_requests_total range_ms=300000 window=(1782906600000, 1782928800000]
--- statement[043] offset=00037411 len=000242
+-- statement[042] offset=00038172 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[044] offset=00037699 len=000405
+-- statement[043] offset=00038460 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 -- selector[1] name=http_errors_total range_ms=300000 window=(1782906600000, 1782928800000]
--- statement[045] offset=00038242 len=000242
+-- statement[044] offset=00039003 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[046] offset=00038530 len=000405
+-- statement[045] offset=00039291 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906600000 AND unix_milli <= 1782928800000
@@ -739,26 +697,26 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 2
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[047] offset=00039226 len=000242
+-- statement[046] offset=00039987 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[048] offset=00039514 len=000405
+-- statement[047] offset=00040275 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli
 -- selector[1] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[049] offset=00040054 len=000242
+-- statement[048] offset=00040815 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[050] offset=00040342 len=000405
+-- statement[049] offset=00041103 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -769,13 +727,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=http_requests_total range_ms=- window=(1782906900000, 1782928800000]
--- statement[051] offset=00041006 len=000242
+-- statement[050] offset=00041767 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[052] offset=00041294 len=000405
+-- statement[051] offset=00042055 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
@@ -786,13 +744,13 @@ ORDER BY fingerprint, unix_milli
 params start_ms=1782907200000 end_ms=1782928800000 step_ms=60000
 selectors 1
 -- selector[0] name=<none> range_ms=- window=(1782906900000, 1782928800000]
--- statement[053] offset=00041940 len=000242
+-- statement[052] offset=00042701 len=000242
 SELECT fingerprint, unix_milli, value
 FROM metric_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000
   AND fingerprint IN ('101', '205', '990')
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)
--- statement[054] offset=00042228 len=000405
+-- statement[053] offset=00042989 len=000405
 SELECT fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, counter_reset_hint
 FROM metric_hist_samples
 WHERE org_id = '' AND unix_milli > 1782906900000 AND unix_milli <= 1782928800000

@@ -66,6 +66,8 @@
 //!   computed once per statement (issue #913).
 //! * [`SeriesWhere::with_labels`] — statement 2, whole. The probe is in
 //!   the activity read of both, so it cannot be dropped from a regex.
+//! * [`SeriesWhere::labelled`] — statement 2 as it is sent alone, with the
+//!   shape that gives its settings (issue #989).
 //! * [`SeriesWhere::label_keys`] — `/labels` over the label index, whole
 //!   (issue #635).
 //! * [`SeriesWhere::label_values`] — `/label/{name}/values` over the label
@@ -97,7 +99,7 @@
 //! | attempted spelling | rustc |
 //! |---|---|
 //! | `anchored_re2_literal(..)`, `matcher_regex_literal(..)`, `predicate(..)` — unqualified | `E0425` cannot find function in this scope |
-//! | `crate::metrics::series_where::predicate(..)` — fully qualified | `E0603` private function |
+//! | `crate::metrics::render::series_where::predicate(..)` — fully qualified | `E0603` private function |
 //! | `SeriesWhere { activity: … }` (struct literal) | `E0451` private field |
 //! | `w.activity` (field access) | `E0616` private field |
 //! | `PromqlRe2Fallback::new()` — including under a `use … as` alias | `E0624` private associated function |
@@ -142,8 +144,9 @@
 use crate::logql::escape::{ch_regex_anchored_promql_re2, ch_string};
 use pulsus_model::LabelMatcher as Matcher;
 
-use super::TenantSql;
-use super::matcher::{DataWindow, LabelMatcher, MatchOp, matches_empty};
+use super::super::exec::{BareText, ReadShape};
+use super::super::matcher::{DataWindow, LabelMatcher, MatchOp, matches_empty};
+use super::tenancy::{TenantLit, sql_text, table_read};
 use pulsus_model::Tenant;
 
 /// Capability token (issue #240). Possession proves the caller is on the
@@ -183,11 +186,11 @@ impl PromqlRe2Fallback {
 /// added without the build failing here — the same "adding a variant
 /// breaks the build" property the `MatchOp` arms already carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MatcherTarget {
+pub(in crate::metrics) enum MatcherTarget {
     /// Ordinary label matchers, read out of the lookup row's canonical JSON
     /// (`metric_labels`, one row per series, issue #623).
     /// `JSONExtractString` returns `''` for a missing key, which is
-    /// Prometheus's absent-label rule and matches `super::labels`'
+    /// Prometheus's absent-label rule and matches `super::super::labels`'
     /// in-process `""` — load-bearing for the cache-vs-SQL differential.
     Labels,
     /// `__name__` matchers, which address the lookup's **`metric_name`
@@ -205,11 +208,11 @@ pub(super) enum MatcherTarget {
 /// lookup, and the label index with its values table. Both index tables are
 /// `None` where a read must not use them; the index route needs both.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SeriesTables<'a> {
-    pub(super) series: &'a str,
-    pub(super) labels: &'a str,
-    pub(super) label_index: Option<&'a str>,
-    pub(super) label_values: Option<&'a str>,
+pub(in crate::metrics) struct SeriesTables<'a> {
+    pub(in crate::metrics) series: &'a str,
+    pub(in crate::metrics) labels: &'a str,
+    pub(in crate::metrics) label_index: Option<&'a str>,
+    pub(in crate::metrics) label_values: Option<&'a str>,
 }
 
 /// What a series read matches on the lookup table (issue #623): the
@@ -218,10 +221,10 @@ pub(super) struct SeriesTables<'a> {
 /// matchers. Every one of them runs on the lookup; the activity table
 /// answers only the window.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Lookup<'a> {
-    pub(super) scope: &'a [String],
-    pub(super) name_matchers: &'a [LabelMatcher],
-    pub(super) matchers: &'a [LabelMatcher],
+pub(in crate::metrics) struct Lookup<'a> {
+    pub(in crate::metrics) scope: &'a [String],
+    pub(in crate::metrics) name_matchers: &'a [LabelMatcher],
+    pub(in crate::metrics) matchers: &'a [LabelMatcher],
 }
 
 /// A series read's window on the activity table and its matchers on the
@@ -247,7 +250,7 @@ pub(super) struct Lookup<'a> {
 /// therefore carries one `0 * match('', <pattern>) = 0` line per regex
 /// matcher, over a **constant** subject, which ClickHouse folds during
 /// query analysis, before a single part is read: a pattern RE2 refuses
-/// raises `Code: 427 CANNOT_COMPILE_REGEXP` there, and [`super::dispatch`]
+/// raises `Code: 427 CANNOT_COMPILE_REGEXP` there, and [`super::super::dispatch`]
 /// classifies it into the same 400 the row predicate would have produced.
 /// The patterns themselves run on the lookup rows, inside the activity
 /// read's `fingerprint IN` set, so no activity row evaluates a regex.
@@ -257,7 +260,7 @@ pub(super) struct Lookup<'a> {
 /// FIRST invalid pattern is the one reported, matching upstream's own
 /// order and issue #316's in-process `first_invalid_regex_detail`.
 #[derive(Debug)]
-pub(super) struct SeriesWhere {
+pub(in crate::metrics) struct SeriesWhere {
     /// The activity read's conditions after `WHERE`: the day range, the
     /// probe lines and the hour mask, one per line, unindented.
     activity: Vec<String>,
@@ -270,23 +273,28 @@ pub(super) struct SeriesWhere {
     /// decided in-process, and at least one matcher that does not match
     /// `""`. Rendered on the index only when both index tables are named.
     index: Option<Vec<(LabelMatcher, bool)>>,
-    /// Issue #635 part 4: `org_id = <the tenant>`, the term every metrics
-    /// table this read names carries in its own `WHERE`.
-    tenant: String,
+    /// Issue #635 part 4: the tenant's literal, which every metrics table
+    /// this read names carries in its own `WHERE` (issue #989 step 6.1).
+    lit: TenantLit,
 }
 
 impl SeriesWhere {
     /// Renders `window` as the activity read's day range and hour mask, the
     /// compile probe for every regex in `lookup`, and `lookup`'s
     /// predicates.
-    pub(super) fn activity(tenant: &Tenant, window: DataWindow, lookup: Lookup<'_>) -> Self {
+    pub(in crate::metrics) fn activity(
+        tenant: &Tenant,
+        window: DataWindow,
+        lookup: Lookup<'_>,
+    ) -> Self {
         let (first, _) = day_and_hour(window.start_ms);
         let (last, _) = day_and_hour(window.end_ms);
-        let tenant = format!("org_id = {}", tenant.sql_literal());
-        let mut activity = vec![
-            tenant.clone(),
-            format!("day BETWEEN '{}' AND '{}'", day_text(first), day_text(last)),
-        ];
+        let lit = TenantLit::of(tenant);
+        let mut activity = vec![format!(
+            "day BETWEEN '{}' AND '{}'",
+            day_text(first),
+            day_text(last)
+        )];
         for literal in lookup
             .name_matchers
             .iter()
@@ -327,15 +335,15 @@ impl SeriesWhere {
             activity,
             lookup: lookup_preds,
             index,
-            tenant,
+            lit,
         }
     }
 
     /// Statement 1's `FROM … WHERE …`: the activity rows in the window
     /// whose IDs the lookup predicates select. A builder prepends its own
     /// projection.
-    pub(super) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {
-        self.activity_read(t, "")
+    pub(in crate::metrics) fn ids_from_where(&self, tables: SeriesTables<'_>) -> String {
+        self.activity_read(tables, "")
     }
 
     /// Issue #913: statement 1 whole, its lookup computed once per
@@ -343,8 +351,8 @@ impl SeriesWhere {
     /// argument of one scalar subquery, so a statement that nests this
     /// text several times matches labels once, on the server that received
     /// it; the activity read around it runs wherever the statement reads.
-    pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {
-        let (mut lines, set) = self.activity_parts(t, "");
+    pub(in crate::metrics) fn ids(&self, tables: SeriesTables<'_>) -> String {
+        let (mut lines, set) = self.activity_parts(tables, "");
         lines.insert(0, "SELECT fingerprint".to_string());
         if let Some(set) = set {
             lines.push("  AND fingerprint IN (".to_string());
@@ -361,39 +369,50 @@ impl SeriesWhere {
     /// Statement 2 whole: each series the lookup predicates select whose
     /// ID the activity read finds in the window, with its own name and
     /// labels, once.
-    pub(super) fn with_labels(&self, t: SeriesTables<'_>) -> String {
-        let labels_table = t.labels;
-        let mut out = format!(
+    pub(in crate::metrics) fn with_labels(&self, tables: SeriesTables<'_>) -> String {
+        let labels_read = table_read(tables.labels, None, &self.lit);
+        // On the index route the ID set decides every matcher, so the
+        // outer read repeats none of them.
+        let on_index = self.index_route(tables).is_some();
+        let preds = std::fmt::from_fn(|f| {
+            if !on_index {
+                for pred in &self.lookup {
+                    writeln!(f, "    AND {pred}")?;
+                }
+            }
+            Ok(())
+        });
+        sql_text(format_args!(
             "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
              FROM (\n\
              \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
-             \x20 FROM {labels_table}\n"
-        );
-        out.push_str(&format!("  WHERE {}\n", self.tenant));
-        // On the index route the ID set decides every matcher, so the
-        // outer read repeats none of them.
-        if self.index_route(t).is_none() {
-            for pred in &self.lookup {
-                out.push_str(&format!("    AND {pred}\n"));
-            }
-        }
-        out.push_str(&format!(
-            "    AND fingerprint IN (\n\
+             \x20 FROM {}\n\
+             \x20 WHERE {}\n\
+             {preds}\
+             \x20   AND fingerprint IN (\n\
              \x20     SELECT fingerprint\n\
              {}\n\
              \x20   )\n\
              )\n\
              GROUP BY fingerprint\n\
              ORDER BY metric_name, fingerprint",
-            self.activity_read(t, "      ")
-        ));
-        out
+            labels_read.from(),
+            labels_read.org(),
+            self.activity_read(tables, "      ")
+        ))
+    }
+
+    /// [`Self::with_labels`] as a read of its own: every caller that sends it
+    /// has its shape from here.
+    pub(in crate::metrics) fn labelled(&self, tables: SeriesTables<'_>) -> BareText {
+        BareText::new(ReadShape::Series, self.with_labels(tables))
     }
 
     /// Issue #635: the distinct label keys of the series this read selects,
     /// from the label index.
-    pub(super) fn label_keys(&self, t: SeriesTables<'_>) -> String {
-        format!(
+    pub(in crate::metrics) fn label_keys(&self, tables: SeriesTables<'_>) -> String {
+        let index_read = table_read(tables.label_index.unwrap_or_default(), None, &self.lit);
+        sql_text(format_args!(
             "SELECT DISTINCT key\n\
              FROM {}\n\
              WHERE {}\n\
@@ -402,16 +421,17 @@ impl SeriesWhere {
              {}\n\
              \x20 )\n\
              ORDER BY key",
-            t.label_index.unwrap_or_default(),
-            self.tenant,
-            self.activity_read(t, "    ")
-        )
+            index_read.from(),
+            index_read.org(),
+            self.activity_read(tables, "    ")
+        ))
     }
 
     /// Issue #635: the distinct values of `key` over the series this read
     /// selects, from the label index.
-    pub(super) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {
-        format!(
+    pub(in crate::metrics) fn label_values(&self, key: &str, tables: SeriesTables<'_>) -> String {
+        let index_read = table_read(tables.label_index.unwrap_or_default(), None, &self.lit);
+        sql_text(format_args!(
             "SELECT DISTINCT value\n\
              FROM {}\n\
              WHERE {}\n\
@@ -421,30 +441,34 @@ impl SeriesWhere {
              {}\n\
              \x20 )\n\
              ORDER BY value",
-            t.label_index.unwrap_or_default(),
-            self.tenant,
+            index_read.from(),
+            index_read.org(),
             ch_string(key),
-            self.activity_read(t, "    ")
-        )
+            self.activity_read(tables, "    ")
+        ))
     }
 
     /// The index route's matchers and both index tables, when the read may
-    /// take the route and `t` names both tables; `None` sends the read to
+    /// take the route and `tables` names both tables; `None` sends the read to
     /// the lookup.
     #[allow(clippy::type_complexity)]
     fn index_route<'t>(
         &self,
-        t: SeriesTables<'t>,
+        tables: SeriesTables<'t>,
     ) -> Option<(&[(LabelMatcher, bool)], &'t str, &'t str)> {
-        Some((self.index.as_deref()?, t.label_index?, t.label_values?))
+        Some((
+            self.index.as_deref()?,
+            tables.label_index?,
+            tables.label_values?,
+        ))
     }
 
     /// The activity read, every line indented by `indent`: the window, then
     /// the IDs the matchers select — from the label index when the read
-    /// takes the index route and `t` names both index tables, from the
+    /// takes the index route and `tables` names both index tables, from the
     /// lookup's predicates otherwise, when there are any.
-    fn activity_read(&self, t: SeriesTables<'_>, indent: &str) -> String {
-        let (mut lines, set) = self.activity_parts(t, indent);
+    fn activity_read(&self, tables: SeriesTables<'_>, indent: &str) -> String {
+        let (mut lines, set) = self.activity_parts(tables, indent);
         if let Some(set) = set {
             lines.push(format!("{indent}  AND fingerprint IN ("));
             lines.extend(set);
@@ -459,23 +483,27 @@ impl SeriesWhere {
     /// scope and no matcher selects IDs.
     fn activity_parts(
         &self,
-        t: SeriesTables<'_>,
+        tables: SeriesTables<'_>,
         indent: &str,
     ) -> (Vec<String>, Option<Vec<String>>) {
-        let mut lines = vec![format!("{indent}FROM {}", t.series)];
-        let mut keyword = "WHERE";
+        let series = table_read(tables.series, None, &self.lit);
+        let mut lines = vec![
+            sql_text(format_args!("{indent}FROM {}", series.from())),
+            sql_text(format_args!("{indent}WHERE {}", series.org())),
+        ];
         for cond in &self.activity {
-            lines.push(format!("{indent}{keyword} {cond}"));
-            keyword = "  AND";
+            lines.push(format!("{indent}  AND {cond}"));
         }
         let mut set = Vec::new();
-        if let Some((roles, index_table, values_table)) = self.index_route(t) {
-            let row = |m: &LabelMatcher, e: bool| {
-                format!(
-                    "SELECT fingerprint FROM {index_table} WHERE {} AND {}",
-                    self.tenant,
-                    index_row(m, e, values_table, &self.tenant)
-                )
+        if let Some((roles, index_table, values_table)) = self.index_route(tables) {
+            let row = |matcher: &LabelMatcher, matches_empty: bool| {
+                let index_read = table_read(index_table, None, &self.lit);
+                sql_text(format_args!(
+                    "SELECT fingerprint FROM {} WHERE {} AND {}",
+                    index_read.from(),
+                    index_read.org(),
+                    index_row(matcher, matches_empty, values_table, &self.lit)
+                ))
             };
             let positive: Vec<String> = roles
                 .iter()
@@ -507,9 +535,16 @@ impl SeriesWhere {
                 }
             }
         } else if !self.lookup.is_empty() {
+            let labels_read = table_read(tables.labels, None, &self.lit);
             set.push(format!("{indent}    SELECT fingerprint"));
-            set.push(format!("{indent}    FROM {}", t.labels));
-            set.push(format!("{indent}    WHERE {}", self.tenant));
+            set.push(sql_text(format_args!(
+                "{indent}    FROM {}",
+                labels_read.from()
+            )));
+            set.push(sql_text(format_args!(
+                "{indent}    WHERE {}",
+                labels_read.org()
+            )));
             for pred in &self.lookup {
                 set.push(format!("{indent}      AND {pred}"));
             }
@@ -542,16 +577,8 @@ pub(crate) fn profile_series(t: &Tenant, w: DataWindow, from: &str, ms: &[LabelM
 /// One line, as [`profile_series`], so the census reads the whole
 /// declaration; `Matcher` is `LabelMatcher`, aliased to fit it.
 pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Matcher]) -> String {
-    let (first, _) = day_and_hour(w.start_ms);
-    let (last, _) = day_and_hour(w.end_ms);
     let mut lines = vec![
-        format!("FROM {f}"),
-        format!(
-            "WHERE org_id = {} AND day BETWEEN '{}' AND '{}'",
-            t.sql_literal(),
-            day_text(first),
-            day_text(last)
-        ),
+        profile_head(t, w, f),
         format!("  AND bitAnd(hours, {}) != 0", hour_mask(w)),
     ];
     for m in ms {
@@ -561,6 +588,22 @@ pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Mat
         lines.push(format!("  AND 0 * match('', {literal}) = 0"));
     }
     lines.join("\n")
+}
+
+/// Issue #989 step 6.1: a profile series read's `FROM` and `WHERE` lines,
+/// its table and its tenant from one read.
+fn profile_head(tenant: &Tenant, window: DataWindow, from: &str) -> String {
+    let (first, _) = day_and_hour(window.start_ms);
+    let (last, _) = day_and_hour(window.end_ms);
+    let lit = TenantLit::of(tenant);
+    let series_read = table_read(from, None, &lit);
+    sql_text(format_args!(
+        "FROM {}\nWHERE {} AND day BETWEEN '{}' AND '{}'",
+        series_read.from(),
+        series_read.org(),
+        day_text(first),
+        day_text(last)
+    ))
 }
 
 /// Issue #823: each `service_name` matcher of `ms`, in order, on a sample
@@ -617,28 +660,31 @@ fn anchored_re2_literal(pattern: &str) -> String {
 
 /// `Some(literal)` for the two ops whose value is a regex, `None` for the
 /// two whose value is a literal string and is never compiled.
-fn matcher_regex_literal(m: &LabelMatcher) -> Option<String> {
-    match m.op {
-        MatchOp::Re | MatchOp::Nre => Some(anchored_re2_literal(&m.value)),
+fn matcher_regex_literal(matcher: &LabelMatcher) -> Option<String> {
+    match matcher.op {
+        MatchOp::Re | MatchOp::Nre => Some(anchored_re2_literal(&matcher.value)),
         MatchOp::Eq | MatchOp::Neq => None,
     }
 }
 
 /// One matcher, against whichever column `target` names. Label keys are
-/// always string literals (see `super::sql`'s escaping table) — never
+/// always string literals (see `super::super::sql`'s escaping table) — never
 /// `ch_ident`, which is reserved for trusted schema identifiers.
-fn predicate(m: &LabelMatcher, target: MatcherTarget) -> String {
+fn predicate(matcher: &LabelMatcher, target: MatcherTarget) -> String {
     let column = match target {
-        MatcherTarget::Labels => format!("JSONExtractString(labels, {})", ch_string(&m.key)),
+        MatcherTarget::Labels => format!("JSONExtractString(labels, {})", ch_string(&matcher.key)),
         MatcherTarget::MetricNameColumn => "metric_name".to_string(),
         MatcherTarget::ProfileTypeColumn => "type_id".to_string(),
         MatcherTarget::ServiceColumn => "service".to_string(),
     };
-    match m.op {
-        MatchOp::Eq => format!("{column} = {}", ch_string(&m.value)),
-        MatchOp::Neq => format!("{column} != {}", ch_string(&m.value)),
-        MatchOp::Re => format!("match({column}, {})", anchored_re2_literal(&m.value)),
-        MatchOp::Nre => format!("NOT match({column}, {})", anchored_re2_literal(&m.value)),
+    match matcher.op {
+        MatchOp::Eq => format!("{column} = {}", ch_string(&matcher.value)),
+        MatchOp::Neq => format!("{column} != {}", ch_string(&matcher.value)),
+        MatchOp::Re => format!("match({column}, {})", anchored_re2_literal(&matcher.value)),
+        MatchOp::Nre => format!(
+            "NOT match({column}, {})",
+            anchored_re2_literal(&matcher.value)
+        ),
     }
 }
 
@@ -648,7 +694,7 @@ fn predicate(m: &LabelMatcher, target: MatcherTarget) -> String {
 /// it fails for, and a series without the key satisfies it. A stored empty
 /// value reads as absent, exactly as `JSONExtractString` reads it: the two
 /// rows that test presence carry `value != ''`.
-fn index_row(m: &LabelMatcher, matches_empty: bool, values_table: &str, tenant: &str) -> String {
+fn index_row(m: &LabelMatcher, matches_empty: bool, values_table: &str, lit: &TenantLit) -> String {
     let key = ch_string(&m.key);
     let value = ch_string(&m.value);
     match m.op {
@@ -665,10 +711,13 @@ fn index_row(m: &LabelMatcher, matches_empty: bool, values_table: &str, tenant: 
             } else {
                 "match"
             };
-            format!(
-                "key = {key} AND value IN (SELECT value FROM {values_table} WHERE {tenant} AND key = {key} AND {test}(value, {}))",
+            let values_read = table_read(values_table, None, lit);
+            sql_text(format_args!(
+                "key = {key} AND value IN (SELECT value FROM {} WHERE {} AND key = {key} AND {test}(value, {}))",
+                values_read.from(),
+                values_read.org(),
                 anchored_re2_literal(&m.value)
-            )
+            ))
         }
     }
 }
@@ -772,7 +821,7 @@ mod tests {
 
         let names = [m(MatchOp::Re, "__name__", "up|down")];
         let labels = [m(MatchOp::Eq, "job", "api")];
-        let w = SeriesWhere::activity(
+        let series_where = SeriesWhere::activity(
             &no_tenant(),
             evening(),
             Lookup {
@@ -782,7 +831,7 @@ mod tests {
             },
         );
         assert_eq!(
-            w.ids_from_where(lookup()),
+            series_where.ids_from_where(lookup()),
             "FROM metric_series\n\
              WHERE org_id = ''\n\
              \x20 AND day BETWEEN '2026-09-07' AND '2026-09-07'\n\
@@ -952,23 +1001,24 @@ mod tests {
             declared("pub"),
             [
                 "pub(crate) struct PromqlRe2Fallback(());",
-                "pub(super) enum MatcherTarget {",
-                "pub(super) struct SeriesTables<'a> {",
-                "pub(super) series: &'a str,",
-                "pub(super) labels: &'a str,",
-                "pub(super) label_index: Option<&'a str>,",
-                "pub(super) label_values: Option<&'a str>,",
-                "pub(super) struct Lookup<'a> {",
-                "pub(super) scope: &'a [String],",
-                "pub(super) name_matchers: &'a [LabelMatcher],",
-                "pub(super) matchers: &'a [LabelMatcher],",
-                "pub(super) struct SeriesWhere {",
-                "pub(super) fn activity(tenant: &Tenant, window: DataWindow, lookup: Lookup<'_>) -> Self {",
-                "pub(super) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn with_labels(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn label_keys(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) enum MatcherTarget {",
+                "pub(in crate::metrics) struct SeriesTables<'a> {",
+                "pub(in crate::metrics) series: &'a str,",
+                "pub(in crate::metrics) labels: &'a str,",
+                "pub(in crate::metrics) label_index: Option<&'a str>,",
+                "pub(in crate::metrics) label_values: Option<&'a str>,",
+                "pub(in crate::metrics) struct Lookup<'a> {",
+                "pub(in crate::metrics) scope: &'a [String],",
+                "pub(in crate::metrics) name_matchers: &'a [LabelMatcher],",
+                "pub(in crate::metrics) matchers: &'a [LabelMatcher],",
+                "pub(in crate::metrics) struct SeriesWhere {",
+                "pub(in crate::metrics) fn activity(",
+                "pub(in crate::metrics) fn ids_from_where(&self, tables: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn ids(&self, tables: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn with_labels(&self, tables: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn labelled(&self, tables: SeriesTables<'_>) -> BareText {",
+                "pub(in crate::metrics) fn label_keys(&self, tables: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn label_values(&self, key: &str, tables: SeriesTables<'_>) -> String {",
                 "pub(crate) fn profile_series(t: &Tenant, w: DataWindow, from: &str, ms: &[LabelMatcher]) -> String {",
                 "pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Matcher]) -> String {",
                 "pub(crate) fn profile_service_terms(ms: &[Matcher]) -> String {",
@@ -1016,6 +1066,7 @@ mod tests {
                 "SeriesWhere::ids_from_where",
                 "SeriesWhere::ids",
                 "SeriesWhere::with_labels",
+                "SeriesWhere::labelled",
                 "SeriesWhere::label_keys",
                 "SeriesWhere::label_values",
                 "profile_series",
@@ -1128,7 +1179,7 @@ mod tests {
     fn index_row_scopes_the_values_sub_query() {
         let header = http::HeaderValue::from_static("tenant-q");
         let tenant = Tenant::from_header(Some(&header), false).expect("a tenant");
-        let t = SeriesTables {
+        let tables = SeriesTables {
             series: "metric_series",
             labels: "metric_labels",
             label_index: Some("metric_label_index"),
@@ -1150,7 +1201,7 @@ mod tests {
                     matchers: &matchers,
                 },
             )
-            .ids_from_where(t);
+            .ids_from_where(tables);
             assert!(
                 sql.contains("FROM metric_label_values WHERE org_id = 'tenant-q' AND key ="),
                 "{matchers:?}:\n{sql}"
@@ -1164,7 +1215,7 @@ mod tests {
     fn the_scope_leads_the_lookup_predicates() {
         let scope = ["metric_name = 'up'".to_string()];
         let labels = [m(MatchOp::Eq, "job", "api")];
-        let w = SeriesWhere::activity(
+        let series_where = SeriesWhere::activity(
             &no_tenant(),
             window(),
             Lookup {
@@ -1174,11 +1225,11 @@ mod tests {
             },
         );
         assert!(
-            w.ids_from_where(sl()).ends_with(
+            series_where.ids_from_where(sl()).ends_with(
                 "    WHERE org_id = ''\n      AND metric_name = 'up'\n      AND JSONExtractString(labels, 'job') = 'api'\n  )"
             ),
             "{}",
-            w.ids_from_where(sl())
+            series_where.ids_from_where(sl())
         );
         let none = SeriesWhere::activity(
             &no_tenant(),
@@ -1199,6 +1250,70 @@ mod tests {
     }
 
     // ------------------------------------------------------- issue #635
+
+    /// **T6-4** (issue #989 step 6.1), series_where.rs's sites S29 and S30
+    /// for tenant `t2`: each read's text equals the base's, at its exact
+    /// length.
+    #[test]
+    fn t6_4_series_where_rs_sites_are_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let names = [m(MatchOp::Re, "__name__", "up|down")];
+        let labels = [m(MatchOp::Eq, "job", "api"), m(MatchOp::Re, "k", "a.*")];
+        let series_where = SeriesWhere::activity(
+            &t2,
+            evening(),
+            Lookup {
+                scope: &[],
+                name_matchers: &names,
+                matchers: &labels,
+            },
+        );
+        check(
+            &[
+                ("S29 ids", series_where.ids_from_where(lookup())),
+                ("S29 labels", series_where.with_labels(lookup())),
+                ("S29 keys", series_where.label_keys(lookup())),
+                ("S29 values", series_where.label_values("job", lookup())),
+                ("S29 index", series_where.ids_from_where(indexed())),
+                ("S29 index labels", series_where.with_labels(indexed())),
+                ("S30", profile_head(&t2, evening(), "metric_profile_series")),
+            ],
+            T6_4_SERIES_WHERE,
+        );
+    }
+
+    /// T6-4: series_where.rs's texts on the base (ddc06311).
+    const T6_4_SERIES_WHERE: &[(&str, &str)] = &[
+        (
+            "S29 ids",
+            "FROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-09-07' AND '2026-09-07'\n  AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n  AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n  AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND match(metric_name, '(?-s)^(?:up|down)$')\n      AND JSONExtractString(labels, 'job') = 'api'\n      AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n  )",
+        ),
+        (
+            "S29 labels",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND match(metric_name, '(?-s)^(?:up|down)$')\n    AND JSONExtractString(labels, 'job') = 'api'\n    AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n    AND fingerprint IN (\n      SELECT fingerprint\n      FROM metric_series\n      WHERE org_id = 't2'\n        AND day BETWEEN '2026-09-07' AND '2026-09-07'\n        AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n        AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n        AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n        AND fingerprint IN (\n          SELECT fingerprint\n          FROM metric_labels\n          WHERE org_id = 't2'\n            AND match(metric_name, '(?-s)^(?:up|down)$')\n            AND JSONExtractString(labels, 'job') = 'api'\n            AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n        )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint",
+        ),
+        (
+            "S29 keys",
+            "SELECT DISTINCT key\nFROM \nWHERE org_id = 't2'\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_series\n    WHERE org_id = 't2'\n      AND day BETWEEN '2026-09-07' AND '2026-09-07'\n      AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n      AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n      AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n      AND fingerprint IN (\n        SELECT fingerprint\n        FROM metric_labels\n        WHERE org_id = 't2'\n          AND match(metric_name, '(?-s)^(?:up|down)$')\n          AND JSONExtractString(labels, 'job') = 'api'\n          AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n      )\n  )\nORDER BY key",
+        ),
+        (
+            "S29 values",
+            "SELECT DISTINCT value\nFROM \nWHERE org_id = 't2'\n  AND key = 'job'\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_series\n    WHERE org_id = 't2'\n      AND day BETWEEN '2026-09-07' AND '2026-09-07'\n      AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n      AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n      AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n      AND fingerprint IN (\n        SELECT fingerprint\n        FROM metric_labels\n        WHERE org_id = 't2'\n          AND match(metric_name, '(?-s)^(?:up|down)$')\n          AND JSONExtractString(labels, 'job') = 'api'\n          AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n      )\n  )\nORDER BY value",
+        ),
+        (
+            "S29 index",
+            "FROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-09-07' AND '2026-09-07'\n  AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n  AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n  AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND match(metric_name, '(?-s)^(?:up|down)$')\n      AND JSONExtractString(labels, 'job') = 'api'\n      AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n  )",
+        ),
+        (
+            "S29 index labels",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND match(metric_name, '(?-s)^(?:up|down)$')\n    AND JSONExtractString(labels, 'job') = 'api'\n    AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n    AND fingerprint IN (\n      SELECT fingerprint\n      FROM metric_series\n      WHERE org_id = 't2'\n        AND day BETWEEN '2026-09-07' AND '2026-09-07'\n        AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n        AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n        AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n        AND fingerprint IN (\n          SELECT fingerprint\n          FROM metric_labels\n          WHERE org_id = 't2'\n            AND match(metric_name, '(?-s)^(?:up|down)$')\n            AND JSONExtractString(labels, 'job') = 'api'\n            AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n        )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint",
+        ),
+        (
+            "S30",
+            "FROM metric_profile_series\nWHERE org_id = 't2' AND day BETWEEN '2026-09-07' AND '2026-09-07'",
+        ),
+    ];
 
     fn lookup() -> SeriesTables<'static> {
         SeriesTables {
@@ -1434,24 +1549,41 @@ mod tests {
             ),
         ];
         for (scope, names, labels) in cases {
-            let w = read(&scope, &names, &labels);
-            assert_eq!(w.ids_from_where(indexed()), w.ids_from_where(lookup()));
-            assert_eq!(w.with_labels(indexed()), w.with_labels(lookup()));
+            let series_where = read(&scope, &names, &labels);
+            assert_eq!(
+                series_where.ids_from_where(indexed()),
+                series_where.ids_from_where(lookup())
+            );
+            assert_eq!(
+                series_where.with_labels(indexed()),
+                series_where.with_labels(lookup())
+            );
             assert!(
-                !w.ids_from_where(indexed()).contains("metric_label_index"),
+                !series_where
+                    .ids_from_where(indexed())
+                    .contains("metric_label_index"),
                 "{labels:?}"
             );
         }
         // An index-eligible read with no index table named.
-        let w = read(&[], &[], &[m(MatchOp::Eq, "job", "api")]);
+        let series_where = read(&[], &[], &[m(MatchOp::Eq, "job", "api")]);
         let half = SeriesTables {
             label_values: None,
             ..indexed()
         };
-        assert!(!w.ids_from_where(half).contains("metric_label_index"));
-        assert!(!w.ids_from_where(lookup()).contains("metric_label_index"));
         assert!(
-            w.ids_from_where(lookup())
+            !series_where
+                .ids_from_where(half)
+                .contains("metric_label_index")
+        );
+        assert!(
+            !series_where
+                .ids_from_where(lookup())
+                .contains("metric_label_index")
+        );
+        assert!(
+            series_where
+                .ids_from_where(lookup())
                 .contains("WHERE org_id = ''\n      AND JSONExtractString(labels, 'job') = 'api'")
         );
     }

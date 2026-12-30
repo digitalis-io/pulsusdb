@@ -135,21 +135,21 @@ async fn explain_raw(client: &ChClient, sql: &str) -> String {
     out
 }
 
-/// Collapses every run of ASCII digits in `s` to a single `#`, so a
+/// Collapses every run of ASCII digits in `text` to a single `#`, so a
 /// deterministic-but-dynamic value (a fixture's wall-clock nanosecond
 /// timestamp, a literal fingerprint) doesn't defeat an `assert_eq!`
 /// snapshot.
-fn normalize_numbers(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c.is_ascii_digit() {
+fn normalize_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character.is_ascii_digit() {
             out.push('#');
             while matches!(chars.peek(), Some(d) if d.is_ascii_digit()) {
                 chars.next();
             }
         } else {
-            out.push(c);
+            out.push(character);
         }
     }
     out
@@ -497,7 +497,7 @@ fn without_skip_blocks(usage: &[String]) -> Vec<String> {
 
 /// The in-run pruning identity (issue #376 rule R2). Runs `sql` and
 /// `control_sql` against the **same server in the same test** and asserts
-/// the gated form's net granule selection is at least `k`x smaller.
+/// the gated form's net granule selection is at least `factor`x smaller.
 ///
 /// Both numbers come from the server, so a pasted expectation cannot
 /// satisfy this — which is what makes "regenerate until green"
@@ -512,14 +512,14 @@ async fn assert_prunes_at_least(
     client: &ChClient,
     sql: &str,
     control_sql: &str,
-    k: u64,
+    factor: u64,
     what: &str,
 ) {
     let (gated, control) = gated_and_control_granules(client, sql, control_sql, what).await;
     assert!(
-        gated.saturating_mul(k) <= control,
+        gated.saturating_mul(factor) <= control,
         "{what}: gated selected {gated} granules against the control's {control}; required \
-         gated x {k} <= control"
+         gated x {factor} <= control"
     );
 }
 
@@ -2385,7 +2385,7 @@ fn promql_sample_fetch_sql(query: &str, params: pulsus_promql::PlanParams, db: &
         plan.selectors[0].metric_name.is_some(),
         "these cases use concrete-name selectors"
     );
-    pulsus_read::metrics::sample_sql::sample_fetch(
+    pulsus_read::metrics::render::sample::sample_fetch(
         &no_tenant(),
         &table,
         &[Fingerprint::from_raw(u128::from(MFP)).sql_literal()],
@@ -2518,7 +2518,7 @@ async fn promql_multi_metric_fanout_prunes_on_both_metric_name_and_fingerprint_k
     assert_eq!(plan.selectors[0].metric_name, None, "name-less selector");
     let (lower_excl, upper_incl) = plan.selectors[0].fetch_window(&params);
     let table = format!("{db}.metric_samples");
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch_multi(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch_multi(
         &no_tenant(),
         &table,
         &[
@@ -2563,7 +2563,7 @@ async fn promql_multi_metric_fanout_prunes_on_both_metric_name_and_fingerprint_k
 /// concrete-name `metric_samples` fetch (no new/looser SQL shape — see
 /// `expected_metric_samples_fetch_usage`, same shape, `target_info`
 /// literal); (b) the degraded-path series-RESOLUTION probe
-/// (`info_series_cardinality_probe`, `metrics/sql.rs`) both carries a
+/// (`info_series_cardinality_probe`, `metrics/render/series.rs`) both carries a
 /// `LIMIT cap+1` in its rendered SQL text AND still PK-prunes on
 /// `metric_series`'s leading `metric_name` component in the live plan —
 /// the resolution stage is bounded BEFORE the sample fetch, not a
@@ -2619,7 +2619,7 @@ async fn info_selector_fetch_prunes_on_metric_name_and_its_resolution_probe_is_l
 
     let (lower_excl, upper_incl) = info_sel.fetch_window(&params);
     let samples_table = format!("{db}.metric_samples");
-    let fetch_sql = pulsus_read::metrics::sample_sql::sample_fetch(
+    let fetch_sql = pulsus_read::metrics::render::sample::sample_fetch(
         &no_tenant(),
         &samples_table,
         &[Fingerprint::from_raw(u128::from(INFO_FP)).sql_literal()],
@@ -2659,7 +2659,7 @@ async fn info_selector_fetch_prunes_on_metric_name_and_its_resolution_probe_is_l
         end_ms: now_ms,
     };
     let labels_table = format!("{db}.metric_labels");
-    let series_sql = pulsus_read::metrics::sql::historical_series_subquery(
+    let series_sql = pulsus_read::metrics::render::series::historical_series_subquery(
         &no_tenant(),
         &series_table,
         &labels_table,
@@ -2668,7 +2668,8 @@ async fn info_selector_fetch_prunes_on_metric_name_and_its_resolution_probe_is_l
         &[],
     );
     let cap = 100_000u64;
-    let probe_sql = pulsus_read::metrics::sql::info_series_cardinality_probe(&series_sql, cap);
+    let probe_sql =
+        pulsus_read::metrics::render::series::info_series_cardinality_probe(&series_sql, cap);
     assert!(
         probe_sql.starts_with("SELECT DISTINCT fingerprint"),
         "the probe must count DISTINCT series, not activity-bucket rows: {probe_sql}"
@@ -2767,7 +2768,7 @@ async fn discovery_multi_metric_fanout_prunes_on_both_metric_name_and_fingerprin
     )
     .expect("fits");
 
-    let usage = explain(&client, &sql).await;
+    let usage = explain(&client, sql.sql()).await;
     assert_eq!(
         usage,
         v(&[
@@ -2909,7 +2910,7 @@ async fn discovery_fetch_by_names_prunes_on_the_metric_name_primary_key_componen
         window,
     );
 
-    let usage = explain(&client, &sql).await;
+    let usage = explain(&client, sql.sql()).await;
     assert_eq!(
         usage,
         v(&[
@@ -2962,7 +2963,7 @@ async fn the_re2_compile_probe_costs_the_metric_series_fallback_no_index_engagem
         value: "api".to_string(),
     };
     let subquery = |op| {
-        pulsus_read::metrics::sql::historical_series_subquery(
+        pulsus_read::metrics::render::series::historical_series_subquery(
             &no_tenant(),
             &table,
             &format!("{db}.metric_labels"),
@@ -3248,10 +3249,10 @@ async fn metric_raw_fallback_uses_the_service_fingerprint_timestamp_primary_key(
 fn primary_key_granules(raw: &str) -> Option<(u64, u64)> {
     let mut in_pk = false;
     for line in raw.lines() {
-        let t = line.trim();
-        if matches!(t, "Min-Max" | "Partition" | "PrimaryKey" | "Skip") {
-            in_pk = t == "PrimaryKey";
-        } else if in_pk && let Some(rest) = t.strip_prefix("Granules: ") {
+        let title = line.trim();
+        if matches!(title, "Min-Max" | "Partition" | "PrimaryKey" | "Skip") {
+            in_pk = title == "PrimaryKey";
+        } else if in_pk && let Some(rest) = title.strip_prefix("Granules: ") {
             let (m, n) = rest.split_once('/')?;
             return Some((m.trim().parse().ok()?, n.trim().parse().ok()?));
         }
@@ -3352,17 +3353,18 @@ async fn a_uint128_fingerprint_point_read_prunes_the_primary_key() {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
     struct FpRow {
         fingerprint: u128,
-        n: u64,
+        #[serde(rename = "n")]
+        number: u64,
     }
 
     let rows: Vec<FpRow> = (0..NARROW_ROWS)
         .map(|i| FpRow {
             fingerprint: i,
-            n: i as u64,
+            number: i as u64,
         })
         .chain((0..(ROWS as u128 - NARROW_ROWS)).map(|i| FpRow {
             fingerprint: WIDE_BASE + i * 7_919,
-            n: (NARROW_ROWS + i) as u64,
+            number: (NARROW_ROWS + i) as u64,
         }))
         .collect();
     assert_eq!(rows.len() as u64, ROWS, "the fixture is 300 rows");
@@ -3440,7 +3442,8 @@ async fn a_uint128_fingerprint_point_read_prunes_the_primary_key() {
     // away from any stored value.
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug)]
     struct NRow {
-        n: u64,
+        #[serde(rename = "n")]
+        number: u64,
     }
     let mut stream = client
         .query_stream::<NRow>(&read, &QuerySettings::new())
@@ -3448,7 +3451,7 @@ async fn a_uint128_fingerprint_point_read_prunes_the_primary_key() {
         .expect("the point read dispatches");
     let mut got: Vec<u64> = Vec::new();
     while let Some(row) = stream.next().await {
-        got.push(row.expect("decode").n);
+        got.push(row.expect("decode").number);
     }
     drop(stream);
     got.sort_unstable();
@@ -3529,9 +3532,9 @@ async fn land_seeded_streams(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded streams failed: {e}
+                    "land seeded streams failed: {error}
 SQL:
 {sql}"
                 )
@@ -3569,9 +3572,9 @@ async fn land_seeded_lines(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded lines failed: {e}
+                    "land seeded lines failed: {error}
 SQL:
 {sql}"
                 )
@@ -3649,7 +3652,8 @@ async fn f614_exec(client: &ChClient, sql: &str) {
 async fn f614_number(client: &ChClient, sql: &str) -> u64 {
     #[derive(Row, serde::Serialize, serde::Deserialize)]
     struct N {
-        n: u64,
+        #[serde(rename = "n")]
+        number: u64,
     }
     let mut stream = client
         .query_stream::<N>(sql, &QuerySettings::new())
@@ -3660,7 +3664,7 @@ async fn f614_number(client: &ChClient, sql: &str) -> u64 {
         .await
         .expect("one row")
         .unwrap_or_else(|e| panic!("{e}\n{sql}"))
-        .n
+        .number
 }
 
 /// The low series and the high series into `table`, merged to one part.
@@ -3694,7 +3698,7 @@ async fn f614_seed(client: &ChClient, table: &str, day0: i64) {
 
 /// The production fetch for `table`: the float builder or the histogram one.
 fn f614_fetch(table: &str, fps: &[FpLiteral], lo: i64, hi: i64) -> String {
-    use pulsus_read::metrics::sample_sql::{hist_sample_fetch, sample_fetch};
+    use pulsus_read::metrics::render::sample::{hist_sample_fetch, sample_fetch};
     match table {
         "metric_hist_samples" => hist_sample_fetch(&no_tenant(), table, fps, lo, hi),
         _ => sample_fetch(&no_tenant(), table, fps, lo, hi),
@@ -3812,7 +3816,7 @@ async fn characterisation_a_many_series_window_prunes_no_granules_inside_a_day()
     let hi = day0 + F614_DAY_MS / 2;
     let mut seen = Vec::new();
     for window in [300_000, 3_600_000] {
-        let sql = pulsus_read::metrics::sample_sql::sample_fetch(
+        let sql = pulsus_read::metrics::render::sample::sample_fetch(
             &no_tenant(),
             "metric_samples",
             &low,
@@ -3858,7 +3862,7 @@ async fn a_window_inside_one_day_prunes_the_other_days_part() {
     .await;
     assert_eq!(parts, 2, "the fixture spans two daily partitions");
     let hi = day1 + 12 * 3_600_000;
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch(
         &no_tenant(),
         "metric_samples",
         &[Fingerprint::from_raw(F614_HIGH_FP).sql_literal()],

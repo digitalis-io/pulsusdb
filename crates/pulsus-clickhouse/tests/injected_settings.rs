@@ -42,6 +42,8 @@ use pulsus_clickhouse::{
 /// plus `ANSWER_PIN_NAMES`, whose overflow modes `QuerySettings::answer_pins`
 /// sets in a loop the textual scan cannot see.
 const INJECTED_SETTINGS: &[&str] = &[
+    // Issue #989 step P7a: a range function that ClickHouse computes.
+    "allow_experimental_ts_to_grid_aggregate_function",
     // A trace statement carrying a `!` demand keeps its conjuncts in the
     // order written.
     "allow_reorder_prewhere_conditions",
@@ -87,6 +89,9 @@ const INJECTED_SETTINGS: &[&str] = &[
     "load_balancing",
     "log_comment",
     "materialized_views_ignore_errors",
+    // Issue #989 step P4c (T-P4c-5): a listed node's statement under
+    // `EXPLAIN AST` at ClickHouse's own syntax-tree limit.
+    "max_ast_elements",
     "max_block_size",
     "max_bytes_before_external_group_by",
     "max_bytes_in_set",

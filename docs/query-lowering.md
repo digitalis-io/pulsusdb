@@ -1061,7 +1061,7 @@ rather than suspected.
 
 Our other two languages rewrite a user pattern into the Rust `regex` crate's dialect before
 compiling it, so that the crate reads it the way RE2 does — `pulsus_re2::re2_pattern_to_rust`,
-applied at `crates/pulsus-read/src/metrics/labels.rs:285` and `:666`,
+applied at `crates/pulsus-read/src/metrics/labels.rs:325` and `:709`,
 `crates/pulsus-read/src/metrics/re2_authority.rs:89` and `crates/pulsus-read/src/logql/plan.rs:174`.
 **The TraceQL path applies it nowhere.** `git grep -n re2_pattern_to_rust -- crates/pulsus-read/src/traces/ crates/pulsus-traceql/src/`
 returns no line; `search_plan.rs:958` compiles the **raw** pattern with
@@ -1664,7 +1664,7 @@ The rule §3.1 states for TraceQL is not a TraceQL rule: **for every payload the
 rejects, the rejection governs and the disposition below is unreachable.** `ReadError::PipelineInvalid`
 maps to **`400`** with `Content-Type: text/plain; charset=utf-8` and `X-Content-Type-Options: nosniff`
 (`crates/pulsus-server/src/logs_api/error.rs:212`, `:147-157`); the body is the bare reason
-(`crates/pulsus-read/src/logql/error.rs:746-747`).
+(`crates/pulsus-read/src/logql/error.rs:755-756`).
 
 **How this table is derived, because the previous one was transcribed and missed two rejections a
 user can reach today.** The enumeration is over a literal scope: **every `ReadError::` construction
@@ -1684,7 +1684,7 @@ and folded a helper with four distinct message bodies into a single row.
 | `VectorAgg` | `sort`/`sort_desc` carrying a grouping clause (`plan.rs:1521`) | `sort by (x) (count_over_time({service_name="checkout"}[5m]))` | `` `sort` does not accept a grouping clause `` |
 | `VectorAgg` | `approx_topk` on a range query (`plan.rs:1538`) | `approx_topk(3, count_over_time({service_name="checkout"}[5m]))` **as a range query** | `count min sketches are only supported on instant queries` |
 | `VectorAgg` | an op that takes `k`, given none (`plan.rs:1539`) | **nothing — parser-shadowed.** `topk(count_over_time({service_name="checkout"}[5m]))` is refused by the parser: `unexpected identifier "count_over_time" at byte 5: expected the k parameter (e.g. topk(5, ...))` | `` `<op>` requires a k parameter (e.g. <op>(5, ...)) `` — unreachable |
-| `VectorAgg` | an op that takes no parameter, given one (`plan.rs:1544`) | **nothing — parser-shadowed.** `sum(3, count_over_time({service_name="checkout"}[5m]))` is refused: `unexpected ',' at byte 5: expected ')'` | `` `<op>` takes no parameter `` — unreachable |
+| `VectorAgg` | an op that takes no parameter, given one (`takes_param`, `crates/pulsus-read/src/logql/plan.rs:1542`) | **nothing — parser-shadowed.** `sum(3, count_over_time({service_name="checkout"}[5m]))` is refused: `unexpected ',' at byte 5: expected ')'` | `` `<op>` takes no parameter `` — unreachable |
 | `VectorAgg` | a `k` that is not a finite number (`plan.rs:1497`, from `plan.rs:1543`) | **nothing — parser-shadowed.** `topk(<320 nines>, count_over_time({service_name="checkout"}[5m]))` is refused: `invalid parameter topk(…)` | `` invalid `<op>` parameter "…" `` — unreachable |
 | `RangeAgg` | a quantile that is not a finite number (`plan.rs:1497`, from `plan.rs:2648`) | `quantile_over_time(<320 nines>, {service_name="checkout"} \| unwrap latency [5m])` | `invalid quantile parameter "999…"` |
 | `RangeAgg` | an op that requires `unwrap`, without one (`plan.rs:2258`) | `sum_over_time({service_name="checkout"}[5m])` | `invalid aggregation sum_over_time without unwrap` |
@@ -5542,19 +5542,19 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | quantity | at this revision |
 |---|---|
 | citation occurrences in the five artefacts | 650 |
-| of those, citing a bare basename | 472 |
+| of those, citing a bare basename | 470 |
 | of those, written as a continuation of a citation earlier in the paragraph | 65 |
 | of those continuations, on a later line than the citation they continue | 26 |
-| `(document, token)` pairs the rule resolves | 257 |
-| occurrences those resolved pairs cover | 350 |
-| `(document, token)` pairs it cannot resolve | 193 |
-| occurrences those frozen pairs cover | 300 |
-| resolved rows anchored on a token the citing prose prints | 140 |
+| `(document, token)` pairs the rule resolves | 258 |
+| occurrences those resolved pairs cover | 353 |
+| `(document, token)` pairs it cannot resolve | 190 |
+| occurrences those frozen pairs cover | 297 |
+| resolved rows anchored on a token the citing prose prints | 141 |
 | resolved rows anchored on a snapshot of the cited line | 117 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
-| `ambiguous_basename` | 84 | the basename matches several tracked files and the citing line prints no identifier that separates them |
+| `ambiguous_basename` | 81 | the basename matches several tracked files and the citing line prints no identifier that separates them |
 | `not_a_tracked_file` | 109 | the citation names a file the tree does not hold: a throwaway probe that was never committed, which §10 records deliberately, a file of the previous search engine that #602 part 2c-2b deleted, or a file of the previous metrics and graph SQL that #602 part 3a deleted |
 
 | the reviewed verdict on a fallback disagreement | cases |
@@ -5568,7 +5568,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 472 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 257 `(document, token)` pairs covering 350 occurrences, and cannot resolve 193 covering 300. Of the resolved rows, 140 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 353 occurrences, and cannot resolve 190 covering 297. Of the resolved rows, 141 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 
@@ -5670,7 +5670,7 @@ renumbering the two that are already anchored.
 **This section is read from source and carries no measurement.** PromQL's chain model is
 [#548](https://github.com/digitalis-io/pulsusdb/issues/548)'s, and it changes **no statement**: the
 chain is built from the planner's own tree, only when `X-Pulsus-Explain: 1` is set, and every link
-above the source is residual. What it buys is that the piece which writes SQL from it is reviewable
+above the source is residual but the aggregate a grouped statement was sent for (below). What it buys is that the piece which writes SQL from it is reviewable
 as SQL rather than as SQL-and-model at once.
 
 **The chain rule**, stated in `crates/pulsus-read/src/metrics/compile.rs`'s module doc in the same
@@ -5688,8 +5688,8 @@ The chain a PromQL request lowers is one per entry, innermost first:
 Select(i) -> Node -> Node -> ... -> Node
    |          \_____ the nodes whose entry set is exactly {i} _____/
    |
-   the selector's OWN read, which is TWO statements: the float read and
-   its complementary histogram read, one SQL part each
+   the selector's OWN read, the ordinary paired read: TWO reads in one statement, the float
+   read and its complementary histogram read, one SQL part each (a grouped read is one part)
 ```
 
 The planner's tree has **29** `PlanExpr` variants and they decompose without remainder:
@@ -5719,9 +5719,10 @@ a word on a public surface that no code can produce.
 **The condition is the SHAPE of the rows, not the operator.** `Aggregate` lowers only when the
 relation it is asked against carries `PqlShape::GroupedRuns` — which `seed_relation` sets only for a
 selector whose push was taken. Reading the operator alone would claim a lowering for
-`max by (status) (m)` on every route, including the one where the push declined on the threshold and
-the engine still does the reduction. So the explain surface changes exactly when the statement
-changes, and a query that is eligible but declines has an unchanged plan.
+`max by (status) (m)` on every route, including one where the push declined, or where a `sum`
+met a native histogram in its rows, and the engine still does the reduction. The shape also names the node it was sent for
+(`GroupedRuns { node }`), so an outer aggregate over the pushed one stays residual. The links before that node, a number inside the aggregate, are in its statement and lower with it. So the explain surface changes when the statement
+changes or the pushed node does, and a query that is eligible but declines has an unchanged plan.
 
 Every variant named in the first column is declared in
 `crates/pulsus-promql/src/plan.rs`; the variant name is the pointer rather than a line number,
@@ -5731,7 +5732,7 @@ address in any case.
 
 | link | accepts → produces | precondition to lower | residual state effect | disposition | continuation |
 |---|---|---|---|---|---|
-| `Selector` → `PqlLink::Select(i)` | — → `Samples`, or → `GroupedRuns` when the push was taken | none; the seed **is** the statements the shipped builders render, so it always emits | **none — the identity.** The seed is always applied, so there is no residual case, and the row asserts that rather than leaving the exemption silent | **always lowers**, `Fidelity::Wider`: `SelectorSpec::fetch_window` subtracts one lookback unconditionally, so the evaluator MUST re-apply | *none* — the entry's two statements are this plan's two SQL parts, the second cut `Cut::DisjointSources`; a **pushed** selector is ONE part, named for the float sample table, with an additive `also_reads` naming the histogram table it unions inside the same statement, no cut, and no engine part |
+| `Selector` → `PqlLink::Select(i)` | — → `Samples`, or → `GroupedRuns` when a grouped push was taken (a pushed rate keeps `Samples`) | none; the seed **is** the statements the shipped builders render, so it always emits | **none — the identity.** The seed is always applied, so there is no residual case, and the row asserts that rather than leaving the exemption silent | **always lowers**, `Fidelity::Wider`: `SelectorSpec::fetch_window` subtracts one lookback unconditionally, so the evaluator MUST re-apply | *none* — the entry's two source leaves are this plan's two SQL parts (one paired statement on the ordinary fetch), the second cut `Cut::DisjointSources`; a selector read by a grouped statement (`GroupedRuns { node }`) is ONE part, named for the float sample table, with an additive `also_reads` naming the histogram table it unions inside the same statement, no cut, and no engine part unless a later link stays residual (an outer aggregate over the pushed one) |
 | `RangeVector` | `Samples` → `Samples` | none today | **none — the identity**: no label name is in the column set, so nothing to rewrite | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `RangeFn` | `Samples` → `Series` | none today: the per-step grid has no SQL form written | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `OverTime` | `Samples` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
@@ -5746,9 +5747,9 @@ address in any case.
 | `HistogramQuantiles` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `HistogramAccessor` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `HistogramFraction` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
-| `Aggregate` | `Series` → `Series` grouped, or `GroupedRuns` → `GroupedRuns` | **lowers** for `min`/`max`/`count`/`group` when the relation's shape is `GroupedRuns`; `NotYetLowered` for every other operator and for those four over ordinary sample rows | **none — the identity** | `Yes` on `GroupedRuns`, else residual `No(NotYetLowered)` | *none*: the engine part when residual, and **no engine part at all** when it lowers, because the chain then has no residual link. **A pushed aggregate is not a plain `GROUP BY` over the fetched rows** — the source is `Wider`, so the statement produces the per-step grid itself, from each sample's coverage interval, and the group key never enters the SQL (issue #549) |
+| `Aggregate` | `Series` → `Series` grouped, or `GroupedRuns` → `GroupedRuns` | **lowers** for the node the grouped statement was sent for, when the relation's shape is `GroupedRuns { node }` naming it; `NotYetLowered` for every other link, an outer aggregate over the pushed one included | **none — the identity** | `Yes` on `GroupedRuns { node }` naming this link, else residual `No(NotYetLowered)` | *none*: the engine part when residual, and **no engine part at all** when it lowers and no later link is residual (an outer aggregate over it keeps the engine part). **A pushed aggregate is not a plain `GROUP BY` over the fetched rows** — the source is `Wider`, so the statement produces the per-step grid itself, from each sample's coverage interval, and the group key never enters the SQL: each series' group number is sent beside the statement (issues #549 and #989) |
 | `CountValues` | `Series` → `Series` grouped | as `Aggregate`, and its parameter is an injected LABEL name | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
-| `Binary` | `Series` × `Series` → `Series` | **a tree, not a chain.** A left fold cannot represent two operands; when both operands bear entries the link is on no chain at all, and when one does it is on that entry's | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
+| `Binary` | `Series` × `Series` → `Series` | **a tree, not a chain.** A left fold cannot represent two operands; when both operands bear entries the link is on no chain at all, and when one does it is on that entry's. **Lowers** under a pushed aggregate, where its other operand is a number, or where each operand is a plain selector or a range function of one, with or without numbers applied to it or to the result: the reader matches their series from the labels and the statement applies the operator to the pairs, by number (issue #989) | **none — the identity** | `Yes` before the node of `GroupedRuns { node }`, else residual `No(NotYetLowered)` | *none*: the engine part when residual |
 | `SetOp` | `Series` × `Series` → `Series` | as `Binary` | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `MathFn` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `ScalarFn` | — → scalar | none today; it bears an entry only when a scalar argument does | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
@@ -5789,7 +5790,7 @@ sentence above.
 | not represented | why, and who owes it |
 |---|---|
 | **Label names in the column set.** `ColSet` holds the statement's columns (`fingerprint`, `unix_milli`, `value`), and a PromQL group key is a *label*, which is not a column. | So every residual effect above is the identity and no link may lower against a label name. The piece that lowers `by (l)` must first decide how a label enters the column set — an `OpenSource` over the resolved fingerprint-to-labels map is the candidate — and it cannot be done by half. |
-| **The chunk driver.** A selector resolving to more than `CHUNK_THRESHOLD` = 500 fingerprints sends one statement per chunk per table (`crates/pulsus-read/src/metrics/sample_sql.rs`); 1,200 fingerprints is 3 + 3. The plan says `issue: once`. | The core attaches a chunk driver only to a *seeded* part, and this seed is a fingerprint set our own cache resolved, not a value an earlier statement produced. Owed by whichever piece first needs the count to be right. |
+| **The chunk driver.** A selector resolving to more than `CHUNK_THRESHOLD` = 500 fingerprints sends one paired statement per chunk when one statement would pass the text cap (`crates/pulsus-read/src/metrics/render/sample.rs`); 1,200 fingerprints is then 3. The plan says `issue: once`. | The core attaches a chunk driver only to a *seeded* part, and this seed is a fingerprint set our own cache resolved, not a value an earlier statement produced. Owed by whichever piece first needs the count to be right. |
 | **The second and later chunks' predicate.** The `Pred` leaf carries the FIRST chunk's fingerprint list. | The rule the explain surface already follows for stage SQL. Same owner as the chunk driver. |
 | **The `info()` cardinality probe.** On the degraded-cache path an `info()` selector sends a `LIMIT`-bounded probe before the fetch. | It is a guard, not part of the answer, and not a part. No piece owes it until a plan drives execution. |
 | **The histogram branch's projection.** `plan_of` clones one relation per branch and only the predicate and the source differ, so both parts carry the float read's three projected columns rather than the histogram read's fifteen. | Invisible today: `PlanShape` has no projection key. Owed by the first piece that renders a statement from the relation. |

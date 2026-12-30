@@ -58,7 +58,7 @@
 //! descendant. This file is therefore flat — it declares no `mod` item other
 //! than its trailing `#[cfg(test)] mod tests` — and each newtype's `sql`
 //! field carries **no visibility modifier at all**. That is the
-//! `metrics/series_where.rs` posture (`series_where.rs:19-31`) and its
+//! `metrics/render/series_where.rs` posture (`series_where.rs:19-31`) and its
 //! reason.
 //!
 //! Because every mint here validates (a mint that emits `match(` takes its
@@ -142,7 +142,7 @@
 //!    a macro invoked here expands here, so the expansion reaches the
 //!    private field. **Compiled and confirmed** (issue #286 plan review
 //!    round 2). This is a known limit of a text census, not an oversight,
-//!    and it is the same residual `metrics/series_where.rs:34-42` records
+//!    and it is the same residual `metrics/render/series_where.rs:34-42` records
 //!    from #315's round 9.
 //! 3. **`unsafe`.** `std::mem::transmute::<String, CheckedFragment>(s)`
 //!    compiles anywhere in the crate. A workspace `forbid(unsafe_code)` is
@@ -189,7 +189,7 @@
 //! TraceQL's production `match(` renderings all route through
 //! `anchored_regex_sql` → `ch_regex_anchored_checked`
 //! (`traces/sql_text.rs`'s `anchored_regex_sql`); PromQL's sit inside #315's
-//! sealed leaf (`metrics/series_where.rs:378-400`). That is a **measurement
+//! sealed leaf (`metrics/render/series_where.rs:382-404`). That is a **measurement
 //! taken today, with no mechanism keeping it true** — `ch_string` is `pub`,
 //! so either file could acquire the same unanchored bypass this issue exists
 //! to close for LogQL. Check G's inventory detects the drift for spellings

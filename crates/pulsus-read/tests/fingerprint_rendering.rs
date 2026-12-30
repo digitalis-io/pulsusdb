@@ -39,17 +39,17 @@
 //!                                                           the `rx` column (issue #624)
 //!   3  fingerprint_test               logql/predicate.rs  private, reached through
 //!                                                           metadata_string_filter
-//!   4  render_fingerprint_list        metrics/sample_sql.rs
-//!   5  ids_scope                      metrics/sql.rs      private, reached through
+//!   4  render_fingerprint_list        metrics/render/sample.rs
+//!   5  ids_scope                      metrics/render/series.rs  reached through
 //!                                                           discovery_fetch_multi
-//!   6  render_fingerprint_array       metrics/sample_sql.rs
+//!   6  render_fingerprint_array       metrics/render/sample.rs
 //!   7  fp_array                       logql/sql.rs        private; its pub builders need
 //!                                                           a lowered unwrap, so its case
 //!                                                           is a unit test beside it
 //! ```
 //!
-//! `metrics/sample_sql.rs`'s `fingerprints_predicate` and
-//! `metrics/compile.rs` consume site 4's text, and `grouped_sql.rs` embeds
+//! `metrics/render/sample.rs`'s `fingerprints_predicate` and
+//! `metrics/compile.rs` consume site 4's text, and `render/grouped.rs` embeds
 //! site 6's; they are not separate sites and are covered here through them.
 
 use pulsus_model::{Fingerprint, FpLiteral};
@@ -57,7 +57,8 @@ use pulsus_read::logql::Direction;
 use pulsus_read::logql::predicate::{self, MetadataNameClasses};
 use pulsus_read::logql::sql::{self, KeysetLower, TimeWindow};
 use pulsus_read::metrics::matcher::{DataWindow, DiscoveryFilter};
-use pulsus_read::metrics::{sample_sql, sql as metrics_sql};
+use pulsus_read::metrics::render::sample;
+use pulsus_read::metrics::sql as metrics_sql;
 
 /// `2^64-1`, `2^64`, `2^64+1`, `2^64+2`.
 const BOUNDARY: [u128; 4] = [
@@ -77,8 +78,8 @@ fn literals() -> Vec<FpLiteral> {
 /// No boundary value appears written bare: every occurrence's preceding
 /// byte is the opening quote of `'<decimal>'`, alone or inside a call.
 fn assert_no_boundary_value_is_written_bare(site: &str, sql: &str) {
-    for v in BOUNDARY {
-        let decimal = v.to_string();
+    for value in BOUNDARY {
+        let decimal = value.to_string();
         let mut from = 0usize;
         while let Some(at) = sql[from..].find(&decimal) {
             let at = from + at;
@@ -110,8 +111,8 @@ fn assert_every_boundary_value_is_in_the_set_form(site: &str, sql: &str) {
         "{site}: the rendered statement does not carry the set {}\n{sql}",
         set_form()
     );
-    for v in BOUNDARY {
-        let call = format!("toUInt128('{v}')");
+    for value in BOUNDARY {
+        let call = format!("toUInt128('{value}')");
         assert!(
             !sql.contains(&call),
             "{site}: a set element is rendered as the call {call}\n{sql}"
@@ -247,22 +248,17 @@ fn site_3_fingerprint_test_renders_the_set_form() {
 /// the cost model is bounded against what it renders.
 #[test]
 fn site_4_render_fingerprint_list_renders_the_set_form() {
-    let rendered = sample_sql::render_fingerprint_list(&literals());
+    let rendered = sample::render_fingerprint_list(&literals());
     assert_every_boundary_value_is_in_the_set_form("render_fingerprint_list", &rendered);
     // And the statements that embed it, so the list reaches SQL whole.
-    let sql = sample_sql::sample_fetch(&no_tenant(), "metric_samples", &literals(), 0, 100);
+    let sql = sample::sample_fetch(&no_tenant(), "metric_samples", &literals(), 0, 100);
     assert_every_boundary_value_is_in_the_set_form("sample_fetch", &sql);
-    let sql = sample_sql::sample_fetch_multi(&no_tenant(), "metric_samples", &literals(), 0, 100)
+    let sql = sample::sample_fetch_multi(&no_tenant(), "metric_samples", &literals(), 0, 100)
         .expect("fits");
     assert_every_boundary_value_is_in_the_set_form("sample_fetch_multi", &sql);
-    let sql = sample_sql::hist_sample_fetch_multi(
-        &no_tenant(),
-        "metric_hist_samples",
-        &literals(),
-        0,
-        100,
-    )
-    .expect("fits");
+    let sql =
+        sample::hist_sample_fetch_multi(&no_tenant(), "metric_hist_samples", &literals(), 0, 100)
+            .expect("fits");
     assert_every_boundary_value_is_in_the_set_form("hist_sample_fetch_multi", &sql);
 }
 
@@ -282,7 +278,7 @@ fn site_6_discovery_fetch_multi_renders_the_set_form() {
         },
     )
     .expect("fits");
-    assert_every_boundary_value_is_in_the_set_form("discovery_fetch_multi", &sql);
+    assert_every_boundary_value_is_in_the_set_form("discovery_fetch_multi", sql.sql());
     let _ = DiscoveryFilter::default();
 }
 
@@ -290,7 +286,7 @@ fn site_6_discovery_fetch_multi_renders_the_set_form() {
 /// read directly.
 #[test]
 fn site_7_render_fingerprint_array_renders_the_array_form() {
-    let rendered = sample_sql::render_fingerprint_array(&literals());
+    let rendered = sample::render_fingerprint_array(&literals());
     assert_eq!(
         rendered,
         format!("CAST([{}], 'Array(UInt128)')", set_form()),
@@ -298,7 +294,7 @@ fn site_7_render_fingerprint_array_renders_the_array_form() {
     );
     assert_every_boundary_value_is_in_the_array_form("render_fingerprint_array", &rendered);
     assert_eq!(
-        sample_sql::render_fingerprint_array(&[]),
+        sample::render_fingerprint_array(&[]),
         "CAST([], 'Array(UInt128)')"
     );
 }

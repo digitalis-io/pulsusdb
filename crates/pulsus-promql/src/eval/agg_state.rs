@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Weak;
 
-use super::aggregation::{FloatAcc, group_key_of};
+use super::aggregation::{FloatAcc, group_key_of, group_order};
 use crate::plan::{AggOp, Grouping, SelectorSpec};
 use crate::value::{FetchedSeries, InstantSample, Labels};
 
@@ -32,7 +32,7 @@ pub(super) fn folds(op: AggOp) -> bool {
 
 /// `by (…)` naming `__name__`: the key then depends on the name too.
 fn by_name(grouping: Option<&Grouping>) -> bool {
-    grouping.is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"))
+    grouping.is_some_and(Grouping::keeps_name)
 }
 
 /// The groups kept: one ordinal per key; each ordinal's rank in
@@ -47,14 +47,14 @@ struct Groups {
 
 impl Groups {
     fn intern(&mut self, key: Key) -> u32 {
-        if let Some(&o) = self.index.get(&key) {
-            return o;
+        if let Some(&ordinal) = self.index.get(&key) {
+            return ordinal;
         }
-        let o = self.keys.len() as u32;
+        let ordinal = self.keys.len() as u32;
         self.keys.push(key.clone());
-        self.index.insert(key, o);
+        self.index.insert(key, ordinal);
         self.unranked = true;
-        o
+        ordinal
     }
 
     /// Ranks the kept keys; only in a step that added one.
@@ -64,12 +64,12 @@ impl Groups {
         }
         let mut order: Vec<u32> = (0..self.keys.len() as u32).collect();
         order.sort_unstable_by(|&a, &b| {
-            let (x, y) = (&self.keys[a as usize], &self.keys[b as usize]);
-            (&x.0, &x.1).cmp(&(&y.0, &y.1))
+            let (one, other) = (&self.keys[a as usize], &self.keys[b as usize]);
+            group_order(one.0.cmp(&other.0), || one.1.cmp(&other.1))
         });
         self.rank.resize(self.keys.len(), 0);
-        for (r, &o) in order.iter().enumerate() {
-            self.rank[o as usize] = r as u32;
+        for (rank, &ordinal) in order.iter().enumerate() {
+            self.rank[ordinal as usize] = rank as u32;
         }
         self.unranked = false;
     }
@@ -148,35 +148,35 @@ impl AggNode {
     fn fold(
         slot: &mut Vec<u32>,
         members: &mut Vec<(u32, FloatAcc, bool, i64)>,
-        o: u32,
+        ordinal: u32,
         op: AggOp,
-        v: f64,
+        value: f64,
         drop_name: bool,
         t_ms: i64,
     ) {
-        let i = o as usize;
+        let i = ordinal as usize;
         if slot.len() <= i {
             slot.resize(i + 1, NONE);
         }
         match slot[i] {
             NONE => {
-                let mut f = FloatAcc::fresh();
-                f.fold(op, v, true);
+                let mut acc = FloatAcc::fresh();
+                acc.fold(op, value, true);
                 slot[i] = members.len() as u32;
-                members.push((o, f, drop_name, t_ms));
+                members.push((ordinal, acc, drop_name, t_ms));
             }
-            m => {
-                let m = &mut members[m as usize];
-                m.1.fold(op, v, false);
-                m.2 |= drop_name;
+            member => {
+                let member = &mut members[member as usize];
+                member.1.fold(op, value, false);
+                member.2 |= drop_name;
             }
         }
     }
 
     /// Drops a partly folded step and hands the node back for good.
     fn decline(&mut self) {
-        for (o, ..) in self.members.drain(..) {
-            self.slot[o as usize] = NONE;
+        for (ordinal, ..) in self.members.drain(..) {
+            self.slot[ordinal as usize] = NONE;
         }
         self.declined = true;
     }
@@ -188,15 +188,15 @@ impl AggNode {
         let rank = &self.groups.rank;
         self.members.sort_unstable_by_key(|m| rank[m.0 as usize]);
         let mut out = Vec::with_capacity(self.members.len());
-        for &(o, f, drop_name, t_ms) in &self.members {
-            self.slot[o as usize] = NONE;
-            let (labels, name) = &self.groups.keys[o as usize];
+        for &(ordinal, acc, drop_name, t_ms) in &self.members {
+            self.slot[ordinal as usize] = NONE;
+            let (labels, name) = &self.groups.keys[ordinal as usize];
             out.push(InstantSample {
                 labels: labels.clone(),
                 metric_name: name.clone(),
                 drop_name,
                 t_ms,
-                v: f.value(op),
+                v: acc.value(op),
                 h: None,
             });
         }
@@ -212,9 +212,9 @@ impl AggNode {
     fn compact(&mut self) {
         let mut remap = vec![NONE; self.groups.keys.len()];
         let mut keys = Vec::with_capacity(self.members.len());
-        for (n, m) in self.members.iter().enumerate() {
-            remap[m.0 as usize] = n as u32;
-            keys.push(self.groups.keys[m.0 as usize].clone());
+        for (number, member) in self.members.iter().enumerate() {
+            remap[member.0 as usize] = number as u32;
+            keys.push(self.groups.keys[member.0 as usize].clone());
         }
         self.groups.index = keys.iter().cloned().zip(0..).collect();
         self.groups.rank = (0..keys.len() as u32).collect();
@@ -222,15 +222,15 @@ impl AggNode {
         self.groups.unranked = false;
         self.slot = vec![NONE; self.groups.keys.len()];
         if let Some(st) = &mut self.selected {
-            for g in &mut st.group {
-                if *g != NONE {
-                    *g = remap[*g as usize];
+            for group in &mut st.group {
+                if *group != NONE {
+                    *group = remap[*group as usize];
                 }
             }
         }
-        self.addresses.map.retain(|_, (_, o)| {
-            *o = remap[*o as usize];
-            *o != NONE
+        self.addresses.map.retain(|_, (_, ordinal)| {
+            *ordinal = remap[*ordinal as usize];
+            *ordinal != NONE
         });
     }
 
@@ -245,20 +245,20 @@ impl AggNode {
         self.evals += 1;
         if grouping.is_none() {
             let mut acc: Option<(FloatAcc, bool, i64)> = None;
-            for s in vector {
-                if s.h.is_some() {
+            for sample in vector {
+                if sample.h.is_some() {
                     self.declined = true;
                     return None;
                 }
                 match &mut acc {
                     None => {
-                        let mut f = FloatAcc::fresh();
-                        f.fold(op, s.v, true);
-                        acc = Some((f, s.drop_name, s.t_ms));
+                        let mut floats = FloatAcc::fresh();
+                        floats.fold(op, sample.v, true);
+                        acc = Some((floats, sample.drop_name, sample.t_ms));
                     }
-                    Some((f, d, _)) => {
-                        f.fold(op, s.v, false);
-                        *d |= s.drop_name;
+                    Some((floats, dropped, _)) => {
+                        floats.fold(op, sample.v, false);
+                        *dropped |= sample.drop_name;
                     }
                 }
             }
@@ -267,36 +267,40 @@ impl AggNode {
         }
         let by_address =
             self.evals > 1 && !self.addresses.off && grouping.is_some() && !by_name(grouping);
-        for s in vector {
-            if s.h.is_some() {
+        for sample in vector {
+            if sample.h.is_some() {
                 self.decline();
                 return None;
             }
-            let o = if by_address {
-                let at = s.labels.ptr();
+            let ordinal = if by_address {
+                let at = sample.labels.ptr();
                 match self.addresses.map.get(&at) {
-                    Some(&(_, o)) => o,
+                    Some(&(_, ordinal)) => ordinal,
                     None => {
                         self.addresses.misses += 1;
-                        let key = group_key_of(&s.labels, s.metric_name.as_deref(), grouping);
-                        let o = self.groups.intern(key);
-                        let weak = std::sync::Arc::downgrade(&s.labels.0);
-                        self.addresses.map.insert(at, (weak, o));
-                        o
+                        let key =
+                            group_key_of(&sample.labels, sample.metric_name.as_deref(), grouping);
+                        let ordinal = self.groups.intern(key);
+                        let weak = std::sync::Arc::downgrade(&sample.labels.0);
+                        self.addresses.map.insert(at, (weak, ordinal));
+                        ordinal
                     }
                 }
             } else {
-                self.groups
-                    .intern(group_key_of(&s.labels, s.metric_name.as_deref(), grouping))
+                self.groups.intern(group_key_of(
+                    &sample.labels,
+                    sample.metric_name.as_deref(),
+                    grouping,
+                ))
             };
             Self::fold(
                 &mut self.slot,
                 &mut self.members,
-                o,
+                ordinal,
                 op,
-                s.v,
-                s.drop_name,
-                s.t_ms,
+                sample.v,
+                sample.drop_name,
+                sample.t_ms,
             );
         }
         if by_address {
@@ -312,7 +316,7 @@ impl AggNode {
 
     /// The ungrouped aggregate's output: one sample, or none on an empty step.
     fn anon_output(&mut self, op: AggOp, acc: Option<(FloatAcc, bool, i64)>) -> Vec<InstantSample> {
-        let Some((f, drop_name, t_ms)) = acc else {
+        let Some((acc, drop_name, t_ms)) = acc else {
             return Vec::new();
         };
         let labels = self.anon.get_or_insert_with(Labels::default).clone();
@@ -321,7 +325,7 @@ impl AggNode {
             metric_name: None,
             drop_name,
             t_ms,
-            v: f.value(op),
+            v: acc.value(op),
             h: None,
         }]
     }
@@ -367,38 +371,38 @@ impl AggNode {
         let lower_excl = eff_t - lookback_ms;
         let mut histogram = false;
         let mut anon_acc: Option<(FloatAcc, bool, i64)> = None;
-        for (i, s) in read.iter().enumerate() {
+        for (i, series) in read.iter().enumerate() {
             let from = if back { 0 } else { st.upto[i] as usize };
-            let hi = from + s.samples[from..].partition_point(|x| x.t_ms <= eff_t);
+            let hi = from + series.samples[from..].partition_point(|sample| sample.t_ms <= eff_t);
             st.upto[i] = hi as u32;
             if hi == 0 {
                 continue;
             }
-            let c = &s.samples[hi - 1];
-            if c.t_ms <= lower_excl || c.is_stale() {
+            let current = &series.samples[hi - 1];
+            if current.t_ms <= lower_excl || current.is_stale() {
                 continue;
             }
-            if c.h.is_some() {
+            if current.h.is_some() {
                 histogram = true;
                 break;
             }
             if grouping.is_none() {
                 match &mut anon_acc {
                     None => {
-                        let mut f = FloatAcc::fresh();
-                        f.fold(op, c.v, true);
-                        anon_acc = Some((f, false, t_ms));
+                        let mut acc = FloatAcc::fresh();
+                        acc.fold(op, current.v, true);
+                        anon_acc = Some((acc, false, t_ms));
                     }
-                    Some((f, ..)) => f.fold(op, c.v, false),
+                    Some((acc, ..)) => acc.fold(op, current.v, false),
                 }
                 continue;
             }
             if st.group[i] == NONE {
-                let name = s.metric_name.as_deref().or(sel.metric_name.as_deref());
-                st.group[i] = groups.intern(group_key_of(&s.labels, name, grouping));
+                let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
+                st.group[i] = groups.intern(group_key_of(&series.labels, name, grouping));
             }
-            let o = st.group[i];
-            Self::fold(slot, members, o, op, c.v, false, t_ms);
+            let ordinal = st.group[i];
+            Self::fold(slot, members, ordinal, op, current.v, false, t_ms);
         }
         if histogram {
             self.decline();
@@ -422,14 +426,14 @@ mod tests {
     /// from the start of the series again.
     #[test]
     fn p2_t10_an_earlier_time_reads_back() {
-        let p = PlanParams {
+        let params = PlanParams {
             start_ms: 0,
             end_ms: 0,
             step_ms: 0,
             lookback_ms: 300_000,
             experimental_functions: false,
         };
-        let planned = crate::plan::plan(&crate::parser::parse("m").unwrap(), p).unwrap();
+        let planned = crate::plan::plan(&crate::parser::parse("m").unwrap(), params).unwrap();
         let sel = &planned.selectors[0];
         let read = vec![FetchedSeries {
             fingerprint: pulsus_model::Fingerprint::from_raw(1),
@@ -444,8 +448,8 @@ mod tests {
             raw_overlay: None,
         }];
         let mut node = AggNode::default();
-        let mut at = |t: i64| {
-            node.reduce_selected(AggOp::Sum, sel, &read, None, t, 300_000, t)
+        let mut at = |eff_t: i64| {
+            node.reduce_selected(AggOp::Sum, sel, &read, None, eff_t, 300_000, eff_t)
                 .map(|out| out.iter().map(|s| s.v).collect::<Vec<_>>())
         };
         let got = [at(60_000), at(30_000), at(45_000), at(0)];

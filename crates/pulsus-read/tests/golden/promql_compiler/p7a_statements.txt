@@ -1,0 +1,521 @@
+=== raw, listed | None | max by (job) (max_over_time(m[5m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayFilter(x -> NOT isNaN(x), vs) AS nn,
+  arrayMax(nn) AS extremum,
+  if(empty(nn), vs[-1], arrayFirst(x -> x = extremum, nn)) AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, toUInt32(st.1) AS gi,
+        toFloat64(assumeNotNull(st.2)) AS v
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, arrayJoin(sts) AS st FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesMaxToGrid(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(300000, 3) / 1000)(fromUnixTimestamp64Milli(unix_milli), value))) AS sts
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
+GROUP BY fingerprint
+)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== raw, looked up | Some("t2") | sum(count_over_time(m{i=~"1.*"}[5m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, toUInt32(st.1) AS gi,
+        toFloat64(assumeNotNull(st.2)) AS v
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, arrayJoin(sts) AS st FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesCountToGrid(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(300000, 3) / 1000)(fromUnixTimestamp64Milli(unix_milli), value))) AS sts
+FROM metric_samples
+WHERE org_id = 't2' AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
+GROUP BY fingerprint
+)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== raw, no name | None | avg(quantile_over_time(0.9, {i="1"}[5m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(vs) AS t,
+  arrayFirstIndex((x, j) -> j > 1 AND isInfinite(x), t, arrayEnumerate(t)) AS inf_at,
+  arrayMap((p, x, s) -> if(abs(p) >= abs(x), (p - s) + x, (x - s) + p),
+           arrayPopBack(t), arrayPopFront(vs), arrayPopFront(t)) AS terms,
+  toFloat64(length(vs)) AS n,
+  arrayFold((acc, x) -> ((acc.1 * x.2 + x.1), if(isInfinite((acc.1 * x.2 + x.1)), 0., if(abs(acc.1 * x.2) >= abs(x.1), acc.2 * x.2 + ((acc.1 * x.2 - (acc.1 * x.2 + x.1)) + x.1), acc.2 * x.2 + ((x.1 - (acc.1 * x.2 + x.1)) + acc.1 * x.2)))),
+           arrayMap((x, j) -> (x / j, (j - 1) / j), if(inf_at = 0, [], arraySlice(vs, inf_at)), if(inf_at = 0, [], arraySlice(arrayEnumerate(vs), inf_at))),
+           (t[inf_at - 1] / (inf_at - 1), arrayCumSum(arrayPushFront(terms, 0.))[inf_at - 1] / (inf_at - 1))) AS m,
+  [t[-1] / n + arrayCumSum(arrayPushFront(terms, 0.))[-1] / n, m.1 + m.2][(inf_at != 0) + 1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, toUInt32(st.1) AS gi,
+        toFloat64(assumeNotNull(st.2)) AS v
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, arrayJoin(sts) AS st FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesQuantileToGrid(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(300000, 3) / 1000)(fromUnixTimestamp64Milli(unix_milli), value, 0.9))) AS sts
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
+GROUP BY fingerprint
+)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== raw, a join | Some("t2") | sum(delta(m[5m]) / rate(n[5m]))
+
+=== raw, a parameter | None | min(predict_linear(m[5m], -600))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayFilter(x -> NOT isNaN(x), vs) AS nn,
+  arrayMin(nn) AS extremum,
+  if(empty(nn), vs[-1], arrayFirst(x -> x = extremum, nn)) AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, toUInt32(st.1) AS gi,
+        toFloat64(assumeNotNull(st.2)) AS v
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, arrayJoin(sts) AS st FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesPredictLinearToGrid(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(300000, 3) / 1000, (-600.0))(fromUnixTimestamp64Milli(unix_milli), value))) AS sts
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
+GROUP BY fingerprint
+)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== raw, the bits compared | None | sum(changes(m[5m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, toUInt32(st.1) AS gi,
+        toFloat64(assumeNotNull(st.2)) AS v
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, arrayJoin(sts) AS st FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesChangesToGrid(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(300000, 3) / 1000)(fromUnixTimestamp64Milli(unix_milli), value + 0.))) AS sts
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
+GROUP BY fingerprint
+)
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== raw, a number | None | sum((max_over_time(m[5m]) > 0.5) * 8)
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray((v * 8.0)), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, toUInt32(st.1) AS gi,
+        toFloat64(assumeNotNull(st.2)) AS v
+FROM (
+SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, arrayJoin(sts) AS st FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesMaxToGrid(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(300000, 3) / 1000)(fromUnixTimestamp64Milli(unix_milli), value))) AS sts
+FROM metric_samples
+WHERE org_id = '' AND unix_milli > 1764984660000 AND unix_milli <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs)
+  AND reinterpretAsUInt64(value) != 9218868437227405314 AND hist_n = 0
+GROUP BY fingerprint
+)
+)
+  )
+  WHERE (v > 0.5)
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== level, a number | None | sum(avg_over_time(m[12m]) / 1024)
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg0,
+  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(if(gi = grid_n, v, (v / 1024.0))), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, gi,
+  [toFloat64(assumeNotNull(st.2)), toFloat64(built)][(gi = grid_n) + 1] AS v
+FROM (
+  SELECT sn, built, st, toUInt32(st.1) AS gi
+  FROM (
+    SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, built, arrayJoin(if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)) AS st
+    FROM (
+SELECT fingerprint, e, built FROM (
+SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesAvgToGridIf(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(720000, 3) / 1000)(fromUnixTimestamp64Milli(t_end), multiIf(bitAnd(flags, 2) != 0, nan, count > 0, sum / count, 0.), bitAnd(flags, 2) != 0 OR count > 0))) AS e,
+  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0
+FROM (
+  SELECT fingerprint, t_end, t_last, last, min, max, sum, count, flags, toUInt32(1) AS shard
+  FROM metric_samples_720s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0
+)
+GROUP BY fingerprint
+)
+)
+WHERE fingerprint = 0 OR notEmpty(e)
+    )
+  )
+  WHERE gi = grid_n OR grid_start + gi * grid_step <= built
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== level | Some("t2") | sum by (job) (sum_over_time(m[15m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764983760000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg0,
+  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, gi,
+  [toFloat64(assumeNotNull(st.2)) * 0.625, toFloat64(built)][(gi = grid_n) + 1] AS v
+FROM (
+  SELECT sn, built, st, toUInt32(st.1) AS gi
+  FROM (
+    SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, built, arrayJoin(if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)) AS st
+    FROM (
+SELECT fingerprint, e, built FROM (
+SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983220000)) AS built FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesSumToGridIf(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(1440000, 3) / 1000)(fromUnixTimestamp64Milli(t_end), multiIf(bitAnd(flags, 2) != 0, nan, count > 0, sum, 0.), bitAnd(flags, 2) != 0 OR count > 0))) AS e,
+  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983220000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0
+FROM (
+  SELECT fingerprint, t_end, t_last, last, min, max, sum, count, flags, toUInt32(_shard_num) AS shard
+  FROM metric_samples_720s
+  WHERE kind = 0 AND org_id = 't2' AND t_end > 1764983220000 AND t_end <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983220000 AND t_last < 1764999360000 AND hist_n = 0
+)
+GROUP BY fingerprint
+)
+)
+WHERE fingerprint = 0 OR notEmpty(e)
+    )
+  )
+  WHERE gi = grid_n OR grid_start + gi * grid_step <= built
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&log_comment=request 7&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== level, at each reading's time | None | count(last_over_time(m[12m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  toFloat64(length(vs)) AS agg0,
+  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, gi,
+  [toFloat64(assumeNotNull(st.2)), toFloat64(built)][(gi = grid_n) + 1] AS v
+FROM (
+  SELECT sn, built, st, toUInt32(st.1) AS gi
+  FROM (
+    SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, built, arrayJoin(if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)) AS st
+    FROM (
+SELECT fingerprint, e, built FROM (
+SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesLastToGridIf(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(720000, 3) / 1000)(fromUnixTimestamp64Milli(t_last), multiIf(t_last > 0, last, 0.), t_last > 0))) AS e,
+  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0
+FROM (
+  SELECT fingerprint, t_end, t_last, last, min, max, sum, count, flags, toUInt32(1) AS shard
+  FROM metric_samples_720s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0
+)
+GROUP BY fingerprint
+)
+)
+WHERE fingerprint = 0 OR notEmpty(e)
+    )
+  )
+  WHERE gi = grid_n OR grid_start + gi * grid_step <= built
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== level, keyed | None | max without (i) (min_over_time(m[12m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  series.3 AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayFilter(x -> NOT isNaN(x), vs) AS nn,
+  arrayMax(nn) AS extremum,
+  if(empty(nn), vs[-1], arrayFirst(x -> x = extremum, nn)) AS agg0,
+  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT sn, gi,
+  [toFloat64(assumeNotNull(st.2)), toFloat64(built)][(gi = grid_n) + 1] AS v
+FROM (
+  SELECT sn, built, st, toUInt32(st.1) AS gi
+  FROM (
+    SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, built, arrayJoin(if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)) AS st
+    FROM (
+SELECT fingerprint, e, built FROM (
+SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesMinToGridIf(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(720000, 3) / 1000)(fromUnixTimestamp64Milli(t_end), multiIf(count > 0, min, bitAnd(flags, 2) != 0, last, 0.), count > 0 OR bitAnd(flags, 2) != 0))) AS e,
+  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0
+FROM (
+  SELECT fingerprint, t_end, t_last, last, min, max, sum, count, flags, toUInt32(1) AS shard
+  FROM metric_samples_720s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0
+)
+GROUP BY fingerprint
+)
+)
+WHERE fingerprint = 0 OR notEmpty(e)
+    )
+  )
+  WHERE gi = grid_n OR grid_start + gi * grid_step <= built
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, labels String&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw
+=== level, a join | None | sum(avg_over_time(m[12m]) - max_over_time(n[12m]))
+WITH 1764984960000 AS grid_start, 720000 AS grid_step, 21 AS grid_n,
+  (SELECT arraySort(groupArray((rank, fp, matched, side, grouped))) FROM ids_lhs) AS series,
+  series.2 AS series_ids,
+  (SELECT arraySort(groupArray((rank, fp, matched, side, grouped))) FROM ids_rhs) AS second,
+  second.2 AS second_ids,
+  arrayConcat(series.3, second.3) AS matched,
+  arrayConcat(series.4, second.4) AS side,
+  arrayConcat(series.5, second.5) AS grouped,
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000) OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
+FROM (
+SELECT g, gi,
+  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
+  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
+  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
+           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
+  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg0,
+  [agg0, arrayMin(vs)][(gi = grid_n) + 1] AS agg
+FROM (
+  SELECT grouped[sn] AS g, gi, arraySort((x, r) -> r, groupArray(v), groupArray(sn)) AS vs
+  FROM (
+SELECT k AS sn, gi, if(k = 0, least, mv - ov) AS v
+FROM (
+SELECT matched[sn] AS k, gi, anyIf(v, bitTest(side[sn], 0)) AS mv, anyIf(v, bitTest(side[sn], 1)) AS ov, groupBitOr(side[sn]) AS sides, if(count() < 2, toFloat64(1764983940000), min(v)) AS least
+FROM (
+SELECT sn, gi, v FROM (
+SELECT sn, gi,
+  [toFloat64(assumeNotNull(st.2)), toFloat64(built)][(gi = grid_n) + 1] AS v
+FROM (
+  SELECT sn, built, st, toUInt32(st.1) AS gi
+  FROM (
+    SELECT transform(fingerprint, series_ids, arrayEnumerate(series_ids), toUInt32(0)) AS sn, built, arrayJoin(if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)) AS st
+    FROM (
+SELECT fingerprint, e, built FROM (
+SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesAvgToGridIf(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(720000, 3) / 1000)(fromUnixTimestamp64Milli(t_end), multiIf(bitAnd(flags, 2) != 0, nan, count > 0, sum / count, 0.), bitAnd(flags, 2) != 0 OR count > 0))) AS e,
+  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0
+FROM (
+  SELECT fingerprint, t_end, t_last, last, min, max, sum, count, flags, toUInt32(1) AS shard
+  FROM metric_samples_720s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_lhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0
+)
+GROUP BY fingerprint
+)
+)
+WHERE fingerprint = 0 OR notEmpty(e)
+    )
+  )
+  WHERE gi = grid_n OR grid_start + gi * grid_step <= built
+)
+)
+UNION ALL
+SELECT if(sn = 0, 0, sn + length(series_ids)) AS sn, gi, v FROM (
+SELECT sn, gi,
+  [toFloat64(assumeNotNull(st.2)), toFloat64(built)][(gi = grid_n) + 1] AS v
+FROM (
+  SELECT sn, built, st, toUInt32(st.1) AS gi
+  FROM (
+    SELECT transform(fingerprint, second_ids, arrayEnumerate(second_ids), toUInt32(0)) AS sn, built, arrayJoin(if(fingerprint = 0, [(toUInt32(grid_n), CAST(0, 'Nullable(Float64)'))], e)) AS st
+    FROM (
+SELECT fingerprint, e, built FROM (
+SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1764983940000)) AS built FROM (
+SELECT fingerprint, arrayFilter(x -> isNotNull(x.2), arrayZip(range(toUInt32(grid_n)), timeSeriesMaxToGridIf(fromUnixTimestamp64Milli(toInt64(grid_start)), fromUnixTimestamp64Milli(toInt64(grid_start + (grid_n - 1) * grid_step)), toDecimal64(grid_step, 3) / 1000, toDecimal64(720000, 3) / 1000)(fromUnixTimestamp64Milli(t_end), multiIf(count > 0, max, bitAnd(flags, 2) != 0, last, 0.), count > 0 OR bitAnd(flags, 2) != 0))) AS e,
+  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 1, toInt64(1764983940000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0
+FROM (
+  SELECT fingerprint, t_end, t_last, last, min, max, sum, count, flags, toUInt32(1) AS shard
+  FROM metric_samples_720s
+  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN (SELECT fp FROM ids_rhs) AND hist_n = 0
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0
+)
+GROUP BY fingerprint
+)
+)
+WHERE fingerprint = 0 OR notEmpty(e)
+    )
+  )
+  WHERE gi = grid_n OR grid_start + gi * grid_step <= built
+)
+)
+)
+GROUP BY k, gi
+HAVING sides = 3 OR k = 0
+)
+  )
+  GROUP BY g, gi
+)
+)
+GROUP BY g
+UNION ALL
+SELECT toUInt32(0) AS sn, CAST([(grid_n + 1, hist_n), (grid_n + 2, hist_n)], 'Array(Tuple(UInt32, Float64))') AS points
+WHERE hist_n > 0
+allow_experimental_ts_to_grid_aggregate_function=1&compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&fallback_to_stale_replicas_for_distributed_queries=1&group_by_overflow_mode=throw&ids_lhs_format=RowBinary&ids_lhs_structure=fp UInt128, rank UInt64, matched UInt32, side UInt8, grouped UInt32&ids_rhs_format=RowBinary&ids_rhs_structure=fp UInt128, rank UInt64, matched UInt32, side UInt8, grouped UInt32&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&max_replica_delay_for_distributed_queries=5&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&prefer_localhost_replica=1&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw

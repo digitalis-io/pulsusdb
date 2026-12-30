@@ -162,12 +162,12 @@ pub fn instant_value_hist(
     }
     let (last_h, prev_h) = match (&last.h, &prev.h) {
         (None, None) => {
-            let f = if is_rate {
+            let answer = if is_rate {
                 super::functions::eval_range_fn(RangeFn::Irate, samples, 0, 0, 0, start_ts)
             } else {
                 super::functions::eval_over_time(OverTimeFn::Idelta, samples)
             };
-            return f.map(RangeValue::Float);
+            return answer.map(RangeValue::Float);
         }
         (Some(l), Some(p)) => (l, p),
         _ => {
@@ -329,8 +329,8 @@ fn histogram_rate(
 
     let mut min_schema = last.schema.min(prev.schema);
     if is_counter {
-        for p in &points[1..points.len() - 1] {
-            let curr = p.h.as_ref()?;
+        for point in &points[1..points.len() - 1] {
+            let curr = point.h.as_ref()?;
             // Mid-window gauge-hinted sample under a counter function —
             // the pin's per-sample check (`functions.go:649-651`; dedup
             // collapses repeats to one warning).
@@ -353,16 +353,16 @@ fn histogram_rate(
         }
     }
 
-    let mut h = if min_schema == last.schema {
+    let mut result = if min_schema == last.schema {
         last.clone()
     } else {
         last.copy_to_schema(min_schema)
     };
     // `Sub`'s own internal schema reduction handles `prev` regardless of
     // its (>= min_schema) schema — see `float_histogram_ops.rs`'s doc.
-    match h.sub(&prev) {
+    match result.sub(&prev) {
         Ok(outcome) => {
-            h = outcome.result;
+            result = outcome.result;
             // `histogramRate`'s Sub reconcile info (`functions.go:672-674`).
             if outcome.nhcb_bounds_reconciled {
                 annos.info_at(
@@ -394,26 +394,26 @@ fn histogram_rate(
         // startTimestamps[i+1], currPoint.T) || curr.DetectReset(prev)`.
         match start_ts {
             None => {
-                for p in &points[1..] {
-                    let curr = p.h.as_ref()?;
+                for point in &points[1..] {
+                    let curr = point.h.as_ref()?;
                     if curr.detect_reset(&prev_iter) {
-                        fold_reset_add(&mut h, &prev_iter, metric_name, pos, annos)?;
+                        fold_reset_add(&mut result, &prev_iter, metric_name, pos, annos)?;
                     }
                     prev_iter = curr.as_ref().clone();
                 }
             }
             Some(st) => {
-                for (i, p) in points[1..].iter().enumerate() {
-                    let curr = p.h.as_ref()?;
+                for (i, point) in points[1..].iter().enumerate() {
+                    let curr = point.h.as_ref()?;
                     let st_reset = i + 1 < st.len()
                         && super::functions::is_start_timestamp_reset(
                             st[i],
                             points[i].t_ms,
                             st[i + 1],
-                            p.t_ms,
+                            point.t_ms,
                         );
                     if st_reset || curr.detect_reset(&prev_iter) {
-                        fold_reset_add(&mut h, &prev_iter, metric_name, pos, annos)?;
+                        fold_reset_add(&mut result, &prev_iter, metric_name, pos, annos)?;
                     }
                     prev_iter = curr.as_ref().clone();
                 }
@@ -436,27 +436,27 @@ fn histogram_rate(
     }
     // The rate/increase/delta result is a computed difference, never a
     // counter — marked gauge unconditionally (`functions.go:699`).
-    h.counter_reset_hint = Gauge;
-    h.compact();
-    Some(h)
+    result.counter_reset_hint = Gauge;
+    result.compact();
+    Some(result)
 }
 
 /// The reset-add correction shared by [`histogram_rate`]'s two
 /// per-window loop arms (issue #155 code-review fix — factored out so
 /// hoisting the ST branch does not duplicate the fold): folds the
-/// pre-reset `prev` back into `h` (`functions.go:682-692`), emitting the
+/// pre-reset `prev` back into `histogram` (`functions.go:682-692`), emitting the
 /// Add reconcile info (`:689-691`). `None` = incompatible schema — the
 /// caller's early return, exactly like the pin's error arm.
 fn fold_reset_add(
-    h: &mut FloatHistogram,
+    histogram: &mut FloatHistogram,
     prev: &FloatHistogram,
     metric_name: &str,
     pos: usize,
     annos: &mut Annotations,
 ) -> Option<()> {
-    match h.add(prev) {
+    match histogram.add(prev) {
         Ok(outcome) => {
-            *h = outcome.result;
+            *histogram = outcome.result;
             if outcome.nhcb_bounds_reconciled {
                 annos.info_at(
                     pos,
@@ -556,8 +556,8 @@ pub enum OverTimeValue {
 }
 
 impl From<RangeValue> for OverTimeValue {
-    fn from(v: RangeValue) -> Self {
-        match v {
+    fn from(value: RangeValue) -> Self {
+        match value {
             RangeValue::Float(f) => OverTimeValue::Float(f),
             RangeValue::Histogram(h) => OverTimeValue::Histogram(h),
         }
@@ -689,7 +689,7 @@ fn eval_sum_avg_over_time_hist(
         .clone();
     // The running FULL compensation histogram (upstream `comp`/`kahanC`,
     // `nil` until the first KahanAdd).
-    let mut c: Option<FloatHistogram> = None;
+    let mut compensation: Option<FloatHistogram> = None;
     let mut count = 1.0_f64;
     let mut incremental_mean = false;
     let mut mean: Option<FloatHistogram> = None;
@@ -721,28 +721,28 @@ fn eval_sum_avg_over_time_hist(
         }};
     }
 
-    for h in hists {
-        track_counter_reset(h);
+    for histogram in hists {
+        track_counter_reset(histogram);
         count += 1.0;
         match func {
-            OverTimeFn::Sum => match sum.kahan_add(h, c.as_ref()) {
+            OverTimeFn::Sum => match sum.kahan_add(histogram, compensation.as_ref()) {
                 Ok(outcome) => {
                     nhcb_seen |= outcome.nhcb_bounds_reconciled;
                     sum = outcome.result;
-                    c = Some(outcome.compensation);
+                    compensation = Some(outcome.compensation);
                 }
                 Err(FloatHistogramOpError::IncompatibleSchema) => incompatible_schema!(),
             },
             OverTimeFn::Avg => {
                 if !incremental_mean {
-                    let outcome = match sum.kahan_add(h, c.as_ref()) {
+                    let outcome = match sum.kahan_add(histogram, compensation.as_ref()) {
                         Ok(o) => o,
                         Err(FloatHistogramOpError::IncompatibleSchema) => incompatible_schema!(),
                     };
                     nhcb_seen |= outcome.nhcb_bounds_reconciled;
                     if !outcome.result.has_overflow() {
                         sum = outcome.result;
-                        c = Some(outcome.compensation);
+                        compensation = Some(outcome.compensation);
                         continue;
                     }
                     // Overflow: switch to incremental mean, seeded from
@@ -750,26 +750,26 @@ fn eval_sum_avg_over_time_hist(
                     // scaled as a WHOLE histogram (`kahanC.Div(count-1)`,
                     // `functions.go:1229-1232`).
                     incremental_mean = true;
-                    let mut m = sum.clone();
-                    m.div(count - 1.0);
-                    mean = Some(m);
-                    if let Some(c) = c.as_mut() {
+                    let mut seed = sum.clone();
+                    seed.div(count - 1.0);
+                    mean = Some(seed);
+                    if let Some(c) = compensation.as_mut() {
                         c.div(count - 1.0);
                     }
                 }
-                let q = (count - 1.0) / count;
-                if let Some(c) = c.as_mut() {
-                    c.mul(q);
+                let prior_weight = (count - 1.0) / count;
+                if let Some(c) = compensation.as_mut() {
+                    c.mul(prior_weight);
                 }
-                let mut to_add = h.clone();
+                let mut to_add = histogram.clone();
                 to_add.div(count);
                 let mut scaled_mean = mean.clone().expect("incremental_mean implies mean is Some");
-                scaled_mean.mul(q);
-                match scaled_mean.kahan_add(&to_add, c.as_ref()) {
+                scaled_mean.mul(prior_weight);
+                match scaled_mean.kahan_add(&to_add, compensation.as_ref()) {
                     Ok(outcome) => {
                         nhcb_seen |= outcome.nhcb_bounds_reconciled;
                         mean = Some(outcome.result);
-                        c = Some(outcome.compensation);
+                        compensation = Some(outcome.compensation);
                     }
                     Err(FloatHistogramOpError::IncompatibleSchema) => incompatible_schema!(),
                 }
@@ -784,7 +784,7 @@ fn eval_sum_avg_over_time_hist(
     let result = match (func, incremental_mean) {
         // `funcSumOverTime` (`:1547-1554`): `sum.Add(comp)` — the flush's
         // own `nhcbBoundsReconciled` counts toward the deferred info.
-        (OverTimeFn::Sum, _) => match c {
+        (OverTimeFn::Sum, _) => match compensation {
             Some(comp) => match sum.add(&comp) {
                 Ok(outcome) => {
                     nhcb_seen |= outcome.nhcb_bounds_reconciled;
@@ -798,7 +798,7 @@ fn eval_sum_avg_over_time_hist(
         // `mean.Add(kahanC)`, nhcb flag discarded (`_, _, _, err :=`).
         (OverTimeFn::Avg, true) => {
             let mean = mean.expect("incremental_mean implies mean is Some");
-            match c {
+            match compensation {
                 Some(comp) => match mean.add(&comp) {
                     Ok(outcome) => outcome.result,
                     Err(FloatHistogramOpError::IncompatibleSchema) => incompatible_schema!(),
@@ -811,7 +811,7 @@ fn eval_sum_avg_over_time_hist(
         // scaled as a whole histogram; nhcb flag discarded.
         (OverTimeFn::Avg, false) => {
             sum.div(count);
-            match c {
+            match compensation {
                 Some(mut comp) => {
                     comp.div(count);
                     match sum.add(&comp) {
@@ -843,10 +843,10 @@ fn eval_sum_avg_over_time_hist(
     Some(OverTimeValue::Histogram(result))
 }
 
-fn sample_to_over_time_value(s: &Sample) -> OverTimeValue {
-    match &s.h {
+fn sample_to_over_time_value(sample: &Sample) -> OverTimeValue {
+    match &sample.h {
         Some(h) => OverTimeValue::Histogram(h.as_ref().clone()),
-        None => OverTimeValue::Float(s.v),
+        None => OverTimeValue::Float(sample.v),
     }
 }
 
@@ -871,9 +871,9 @@ fn eval_resets_hist(samples: &[Sample], start_ts: Option<&[i64]>) -> f64 {
     // float path's hoisted structure).
     match start_ts {
         None => {
-            for w in samples.windows(2) {
-                let is_reset = match (&w[0].h, &w[1].h) {
-                    (None, None) => w[1].v < w[0].v,
+            for pair in samples.windows(2) {
+                let is_reset = match (&pair[0].h, &pair[1].h) {
+                    (None, None) => pair[1].v < pair[0].v,
                     (Some(prev), Some(curr)) => curr.detect_reset(prev),
                     _ => true, // a float<->histogram transition is always a reset.
                 };
@@ -883,15 +883,15 @@ fn eval_resets_hist(samples: &[Sample], start_ts: Option<&[i64]>) -> f64 {
             }
         }
         Some(st) => {
-            for (i, w) in samples.windows(2).enumerate() {
+            for (i, pair) in samples.windows(2).enumerate() {
                 let st_reset = super::functions::is_start_timestamp_reset(
                     st[i],
-                    w[0].t_ms,
+                    pair[0].t_ms,
                     st[i + 1],
-                    w[1].t_ms,
+                    pair[1].t_ms,
                 );
-                let is_reset = match (&w[0].h, &w[1].h) {
-                    (None, None) => w[1].v < w[0].v || st_reset,
+                let is_reset = match (&pair[0].h, &pair[1].h) {
+                    (None, None) => pair[1].v < pair[0].v || st_reset,
                     (Some(prev), Some(curr)) => st_reset || curr.detect_reset(prev),
                     _ => true, // a float<->histogram transition is always a reset.
                 };
@@ -912,10 +912,10 @@ fn eval_resets_hist(samples: &[Sample], start_ts: Option<&[i64]>) -> f64 {
 /// a histogram→histogram pair.
 fn eval_changes_hist(samples: &[Sample]) -> f64 {
     let mut changes = 0.0_f64;
-    for w in samples.windows(2) {
-        let is_change = match (&w[0].h, &w[1].h) {
+    for pair in samples.windows(2) {
+        let is_change = match (&pair[0].h, &pair[1].h) {
             (None, None) => {
-                let (prev, cur) = (w[0].v, w[1].v);
+                let (prev, cur) = (pair[0].v, pair[1].v);
                 cur != prev && !(cur.is_nan() && prev.is_nan())
             }
             (Some(prev), Some(curr)) => !curr.equals(prev),
@@ -977,9 +977,9 @@ pub fn eval_quantile_over_time_hist(
     if floats.is_empty() {
         return None;
     }
-    // NaN is outside the range too (`contains` is false for NaN) — the
-    // pin's `IsNaN(q) || q < 0 || q > 1` collapses into one check.
-    if !(0.0..=1.0).contains(&phi) {
+    // `valid_quantile` is the one place with the bounds, NaN outside them;
+    // the pin's `IsNaN(q) || q < 0 || q > 1` collapses into one check.
+    if !super::functions::valid_quantile(phi) {
         annos.warning_at(pos, messages::invalid_quantile_warning(phi));
     }
     let hist_present = floats.len() != samples.len();
@@ -1052,7 +1052,7 @@ mod tests {
     use super::*;
 
     fn hist_sample(t_ms: i64, count: u64, sum: f64, buckets: Vec<i64>) -> Sample {
-        let h = NativeHistogram {
+        let histogram = NativeHistogram {
             counter_reset_hint: pulsus_model::CounterResetHint::Unknown,
             schema: 0,
             zero_threshold: 0.0,
@@ -1069,16 +1069,24 @@ mod tests {
             custom_values: vec![],
         }
         .to_float();
-        Sample::hist(t_ms, h)
+        Sample::hist(t_ms, histogram)
     }
 
-    fn assert_hist_eq(v: Option<RangeValue>, count: f64, sum: f64, buckets: &[f64]) {
-        match v {
-            Some(RangeValue::Histogram(h)) => {
-                assert!((h.count - count).abs() < 1e-9, "count: got {}", h.count);
-                assert!((h.sum - sum).abs() < 1e-9, "sum: got {}", h.sum);
-                assert_eq!(h.positive_buckets.len(), buckets.len());
-                for (a, b) in h.positive_buckets.iter().zip(buckets) {
+    fn assert_hist_eq(answer: Option<RangeValue>, count: f64, sum: f64, buckets: &[f64]) {
+        match answer {
+            Some(RangeValue::Histogram(histogram)) => {
+                assert!(
+                    (histogram.count - count).abs() < 1e-9,
+                    "count: got {}",
+                    histogram.count
+                );
+                assert!(
+                    (histogram.sum - sum).abs() < 1e-9,
+                    "sum: got {}",
+                    histogram.sum
+                );
+                assert_eq!(histogram.positive_buckets.len(), buckets.len());
+                for (a, b) in histogram.positive_buckets.iter().zip(buckets) {
                     assert!((a - b).abs() < 1e-9, "bucket: got {a} want {b}");
                 }
             }
@@ -1100,7 +1108,7 @@ mod tests {
             hist_sample(600_000, 6, 7.0, vec![1, 1, 1]), // absolute [1,2,3]
         ];
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Increase,
             &samples,
             RangeWindow {
@@ -1113,7 +1121,7 @@ mod tests {
             0,
             &mut annos,
         );
-        assert_hist_eq(v, 9.0, 10.5, &[1.5, 3.0, 4.5]);
+        assert_hist_eq(answer, 9.0, 10.5, &[1.5, 3.0, 4.5]);
         assert!(annos.is_empty(), "no_warn expected per the corpus case");
     }
 
@@ -1128,17 +1136,17 @@ mod tests {
     #[test]
     fn rate_over_incr_histogram_matches_the_pinned_corpus_value() {
         // Absolute buckets [1, 2+n, 1] delta-encode to [1, 1+n, -1-n].
-        let at = |n: i64, t_ms: i64| {
+        let at = |increments: i64, t_ms: i64| {
             hist_sample(
                 t_ms,
-                4 + n as u64,
-                4.0 + 2.0 * n as f64,
-                vec![1, 1 + n, -1 - n],
+                4 + increments as u64,
+                4.0 + 2.0 * increments as f64,
+                vec![1, 1 + increments, -1 - increments],
             )
         };
         let samples = vec![at(8, 2_400_000), at(9, 2_700_000), at(10, 3_000_000)];
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Rate,
             &samples,
             RangeWindow {
@@ -1151,23 +1159,23 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
-            Some(RangeValue::Histogram(h)) => {
+        match answer {
+            Some(RangeValue::Histogram(histogram)) => {
                 assert!(
-                    (h.count - 0.0033333333333333335).abs() < 1e-12,
+                    (histogram.count - 0.0033333333333333335).abs() < 1e-12,
                     "count {}",
-                    h.count
+                    histogram.count
                 );
                 assert!(
-                    (h.sum - 0.006666666666666667).abs() < 1e-12,
+                    (histogram.sum - 0.006666666666666667).abs() < 1e-12,
                     "sum {}",
-                    h.sum
+                    histogram.sum
                 );
-                assert_eq!(h.positive_buckets.len(), 1);
+                assert_eq!(histogram.positive_buckets.len(), 1);
                 assert!(
-                    (h.positive_buckets[0] - 0.0033333333333333335).abs() < 1e-12,
+                    (histogram.positive_buckets[0] - 0.0033333333333333335).abs() < 1e-12,
                     "bucket {}",
-                    h.positive_buckets[0]
+                    histogram.positive_buckets[0]
                 );
             }
             other => panic!("expected a histogram, got {other:?}"),
@@ -1180,7 +1188,7 @@ mod tests {
         let mut samples = vec![hist_sample(0, 4, 5.0, vec![1, 1, -1])];
         samples.push(Sample::float(300_000, 1.0));
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Rate,
             &samples,
             RangeWindow {
@@ -1193,7 +1201,7 @@ mod tests {
             0,
             &mut annos,
         );
-        assert!(v.is_none());
+        assert!(answer.is_none());
         let (warnings, _) = annos.as_strings("", 0, 0);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("mix of histograms and floats"));
@@ -1203,7 +1211,7 @@ mod tests {
     fn float_only_window_delegates_to_the_byte_unchanged_float_path() {
         let samples = vec![Sample::float(0, 1.0), Sample::float(60_000, 3.0)];
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Delta,
             &samples,
             RangeWindow {
@@ -1216,7 +1224,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(RangeValue::Float(f)) => assert!((f - 2.0).abs() < 1e-9),
             other => panic!("expected a float, got {other:?}"),
         }
@@ -1234,7 +1242,7 @@ mod tests {
             hist_sample(60_000, 3, 3.0, vec![3]), // reset: count/bucket both dropped
         ];
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Irate,
             &samples,
             RangeWindow {
@@ -1247,7 +1255,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(RangeValue::Histogram(h)) => {
                 // irate divides by interval seconds even on a reset
                 // (`functions.go:874-880` runs unconditionally): the last
@@ -1273,8 +1281,8 @@ mod tests {
             hist_sample(60_000, 3, 3.0, vec![3]),
         ];
         let mut annos = Annotations::new();
-        let v = instant_value_hist(&samples, false, None, "m", 0, &mut annos);
-        match v {
+        let answer = instant_value_hist(&samples, false, None, "m", 0, &mut annos);
+        match answer {
             Some(RangeValue::Histogram(h)) => {
                 assert!((h.count - (-7.0)).abs() < 1e-9, "count {}", h.count);
             }
@@ -1296,8 +1304,8 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Last, &samples, None, "m", 0, &mut annos);
-        match v {
+        let answer = eval_over_time_hist(OverTimeFn::Last, &samples, None, "m", 0, &mut annos);
+        match answer {
             Some(OverTimeValue::Histogram(h)) => assert_eq!(h.count, 4.0),
             other => panic!("expected a preserved histogram, got {other:?}"),
         }
@@ -1311,8 +1319,8 @@ mod tests {
             Sample::float(60_000, 1.0),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::First, &samples, None, "m", 0, &mut annos);
-        match v {
+        let answer = eval_over_time_hist(OverTimeFn::First, &samples, None, "m", 0, &mut annos);
+        match answer {
             Some(OverTimeValue::Histogram(h)) => assert_eq!(h.count, 4.0),
             other => panic!("expected a preserved histogram, got {other:?}"),
         }
@@ -1326,8 +1334,8 @@ mod tests {
             hist_sample(120_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Count, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 3.0));
+        let answer = eval_over_time_hist(OverTimeFn::Count, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 3.0));
     }
 
     #[test]
@@ -1340,8 +1348,8 @@ mod tests {
             hist_sample(600_000, 6, 7.0, vec![1, 1, 1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Resets, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 1.0));
+        let answer = eval_over_time_hist(OverTimeFn::Resets, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 1.0));
     }
 
     #[test]
@@ -1351,8 +1359,8 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Resets, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 1.0));
+        let answer = eval_over_time_hist(OverTimeFn::Resets, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 1.0));
     }
 
     /// Issue #130: an EMPTY window drops the series (`None`), never a
@@ -1362,8 +1370,11 @@ mod tests {
     #[test]
     fn resets_over_an_empty_window_returns_none() {
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Resets, &[], None, "m", 0, &mut annos);
-        assert!(v.is_none(), "empty window must drop the series, got {v:?}");
+        let answer = eval_over_time_hist(OverTimeFn::Resets, &[], None, "m", 0, &mut annos);
+        assert!(
+            answer.is_none(),
+            "empty window must drop the series, got {answer:?}"
+        );
         assert!(annos.is_empty());
     }
 
@@ -1374,8 +1385,8 @@ mod tests {
             hist_sample(60_000, 5, 6.0, vec![1, 1, 0]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Changes, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 1.0));
+        let answer = eval_over_time_hist(OverTimeFn::Changes, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 1.0));
     }
 
     #[test]
@@ -1385,8 +1396,8 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Changes, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 0.0));
+        let answer = eval_over_time_hist(OverTimeFn::Changes, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 0.0));
     }
 
     /// Issue #130: the `changes` twin of
@@ -1395,8 +1406,11 @@ mod tests {
     #[test]
     fn changes_over_an_empty_window_returns_none() {
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Changes, &[], None, "m", 0, &mut annos);
-        assert!(v.is_none(), "empty window must drop the series, got {v:?}");
+        let answer = eval_over_time_hist(OverTimeFn::Changes, &[], None, "m", 0, &mut annos);
+        assert!(
+            answer.is_none(),
+            "empty window must drop the series, got {answer:?}"
+        );
         assert!(annos.is_empty());
     }
 
@@ -1411,8 +1425,8 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Min, &samples, None, "m", 0, &mut annos);
-        assert!(v.is_none());
+        let answer = eval_over_time_hist(OverTimeFn::Min, &samples, None, "m", 0, &mut annos);
+        assert!(answer.is_none());
         assert!(annos.is_empty(), "no annotation on a histogram-only window");
     }
 
@@ -1427,8 +1441,8 @@ mod tests {
             hist_sample(120_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Min, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 1.0));
+        let answer = eval_over_time_hist(OverTimeFn::Min, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 1.0));
         let (_, infos) = annos.as_strings("", 0, 0);
         assert_eq!(infos.len(), 1);
         assert!(infos[0].contains("ignored histograms in a range"));
@@ -1442,8 +1456,8 @@ mod tests {
             hist_sample(120_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::TsOfMin, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if (f - 60.0).abs() < 1e-9));
+        let answer = eval_over_time_hist(OverTimeFn::TsOfMin, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if (f - 60.0).abs() < 1e-9));
         assert!(!annos.is_empty());
     }
 
@@ -1454,8 +1468,8 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_quantile_over_time_hist(0.5, &samples, "m", 0, &mut annos);
-        assert!(v.is_none());
+        let answer = eval_quantile_over_time_hist(0.5, &samples, "m", 0, &mut annos);
+        assert!(answer.is_none());
         assert!(annos.is_empty());
     }
 
@@ -1467,8 +1481,8 @@ mod tests {
             hist_sample(120_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_quantile_over_time_hist(1.0, &samples, "m", 0, &mut annos);
-        assert!(matches!(v, Some(f) if (f - 3.0).abs() < 1e-9));
+        let answer = eval_quantile_over_time_hist(1.0, &samples, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(f) if (f - 3.0).abs() < 1e-9));
         assert!(!annos.is_empty());
     }
 
@@ -1476,8 +1490,8 @@ mod tests {
     fn idelta_over_a_float_only_window_matches_the_byte_unchanged_float_path() {
         let samples = vec![Sample::float(0, 1.0), Sample::float(60_000, 4.0)];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Idelta, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if (f - 3.0).abs() < 1e-9));
+        let answer = eval_over_time_hist(OverTimeFn::Idelta, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if (f - 3.0).abs() < 1e-9));
         assert!(annos.is_empty());
     }
 
@@ -1493,7 +1507,7 @@ mod tests {
         for w in buckets.windows(2) {
             deltas.push(w[1] - w[0]);
         }
-        let h = NativeHistogram {
+        let histogram = NativeHistogram {
             counter_reset_hint: pulsus_model::CounterResetHint::Unknown,
             schema: pulsus_model::CUSTOM_BUCKETS_SCHEMA,
             zero_threshold: 0.0,
@@ -1510,7 +1524,7 @@ mod tests {
             custom_values: bounds,
         }
         .to_float();
-        Sample::hist(t_ms, h)
+        Sample::hist(t_ms, histogram)
     }
 
     /// The 12m-window slice of the corpus fixture: samples at 0/6m/12m,
@@ -1530,7 +1544,7 @@ mod tests {
     #[test]
     fn increase_over_nhcb_bounds_change_matches_the_pinned_corpus_value() {
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Increase,
             &nhcb_metric_window_at_12m(),
             RangeWindow {
@@ -1543,13 +1557,13 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
-            Some(RangeValue::Histogram(h)) => {
-                assert_eq!(h.schema, pulsus_model::CUSTOM_BUCKETS_SCHEMA);
-                assert_eq!(h.custom_values, vec![5.0]);
-                assert_eq!(h.count, 0.0);
-                assert_eq!(h.sum, 0.0);
-                assert!(h.positive_buckets.is_empty());
+        match answer {
+            Some(RangeValue::Histogram(histogram)) => {
+                assert_eq!(histogram.schema, pulsus_model::CUSTOM_BUCKETS_SCHEMA);
+                assert_eq!(histogram.custom_values, vec![5.0]);
+                assert_eq!(histogram.count, 0.0);
+                assert_eq!(histogram.sum, 0.0);
+                assert!(histogram.positive_buckets.is_empty());
             }
             other => panic!("expected a reconciled histogram, got {other:?}"),
         }
@@ -1572,7 +1586,7 @@ mod tests {
     #[test]
     fn rate_over_nhcb_bounds_change_matches_the_pinned_corpus_value() {
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Rate,
             &nhcb_metric_window_at_12m(),
             RangeWindow {
@@ -1585,7 +1599,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(RangeValue::Histogram(h)) => {
                 assert_eq!(h.custom_values, vec![5.0]);
                 assert_eq!(h.count, 0.0);
@@ -1615,7 +1629,7 @@ mod tests {
             nhcb_sample(1_080_000, vec![5.0, 10.0], vec![1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Delta,
             &samples,
             RangeWindow {
@@ -1628,7 +1642,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(RangeValue::Histogram(h)) => {
                 assert_eq!(h.custom_values, vec![5.0]);
                 assert_eq!(h.count, 0.0);
@@ -1659,7 +1673,7 @@ mod tests {
     #[test]
     fn delta_at_12m_emits_the_pinned_not_gauge_warning() {
         let mut annos = Annotations::new();
-        let v = eval_range_fn_hist(
+        let answer = eval_range_fn_hist(
             RangeFn::Delta,
             &nhcb_metric_window_at_12m(),
             RangeWindow {
@@ -1672,7 +1686,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(RangeValue::Histogram(h)) => {
                 assert_eq!(h.custom_values, vec![5.0]);
                 assert_eq!(h.count, 0.0);
@@ -1696,7 +1710,7 @@ mod tests {
     #[test]
     fn resets_over_nhcb_bounds_change_matches_the_pinned_corpus_zero() {
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(
+        let answer = eval_over_time_hist(
             OverTimeFn::Resets,
             &nhcb_metric_window_at_12m(),
             None,
@@ -1704,7 +1718,7 @@ mod tests {
             0,
             &mut annos,
         );
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 0.0));
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 0.0));
         assert!(annos.is_empty());
     }
 
@@ -1715,7 +1729,7 @@ mod tests {
     #[test]
     fn changes_over_nhcb_bounds_change_matches_the_pinned_corpus_one() {
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(
+        let answer = eval_over_time_hist(
             OverTimeFn::Changes,
             &nhcb_metric_window_at_12m(),
             None,
@@ -1723,7 +1737,7 @@ mod tests {
             0,
             &mut annos,
         );
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 1.0));
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 1.0));
     }
 
     #[test]
@@ -1733,8 +1747,8 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Idelta, &samples, None, "m", 0, &mut annos);
-        assert!(v.is_none());
+        let answer = eval_over_time_hist(OverTimeFn::Idelta, &samples, None, "m", 0, &mut annos);
+        assert!(answer.is_none());
         let (warnings, _) = annos.as_strings("", 0, 0);
         assert_eq!(warnings.len(), 1);
     }
@@ -1748,7 +1762,7 @@ mod tests {
     #[test]
     fn sum_over_time_over_nhcb_bounds_change_matches_the_pinned_corpus_value() {
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(
+        let answer = eval_over_time_hist(
             OverTimeFn::Sum,
             &nhcb_metric_window_at_12m(),
             None,
@@ -1756,7 +1770,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(OverTimeValue::Histogram(h)) => {
                 assert_eq!(h.custom_values, vec![5.0]);
                 assert_eq!(h.count, 3.0);
@@ -1782,7 +1796,7 @@ mod tests {
     #[test]
     fn avg_over_time_over_nhcb_bounds_change_matches_the_pinned_corpus_value() {
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(
+        let answer = eval_over_time_hist(
             OverTimeFn::Avg,
             &nhcb_metric_window_at_12m(),
             None,
@@ -1790,7 +1804,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(OverTimeValue::Histogram(h)) => {
                 assert_eq!(h.custom_values, vec![5.0]);
                 assert_eq!(h.count, 1.0);
@@ -1814,8 +1828,8 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
-        assert!(v.is_none());
+        let answer = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
+        assert!(answer.is_none());
         let (warnings, _) = annos.as_strings("", 0, 0);
         assert_eq!(
             warnings,
@@ -1829,8 +1843,8 @@ mod tests {
     fn sum_over_time_over_a_pure_float_window_is_unaffected() {
         let samples = vec![Sample::float(0, 1.0), Sample::float(60_000, 2.0)];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
-        assert!(matches!(v, Some(OverTimeValue::Float(f)) if f == 3.0));
+        let answer = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
+        assert!(matches!(answer, Some(OverTimeValue::Float(f)) if f == 3.0));
         assert!(annos.is_empty());
     }
 
@@ -1844,8 +1858,8 @@ mod tests {
             hist_sample(120_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
-        match v {
+        let answer = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
+        match answer {
             Some(OverTimeValue::Histogram(h)) => {
                 assert_eq!(h.count, 12.0);
                 assert_eq!(h.sum, 15.0);
@@ -1894,17 +1908,17 @@ mod tests {
             float_hist_sample(120_000, 1.0),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
-        match v {
-            Some(OverTimeValue::Histogram(h)) => {
-                assert_eq!(h.positive_buckets, vec![BIG_PLUS_2]);
+        let answer = eval_over_time_hist(OverTimeFn::Sum, &samples, None, "m", 0, &mut annos);
+        match answer {
+            Some(OverTimeValue::Histogram(histogram)) => {
+                assert_eq!(histogram.positive_buckets, vec![BIG_PLUS_2]);
                 assert_ne!(
-                    h.positive_buckets,
+                    histogram.positive_buckets,
                     vec![BIG],
                     "plain bucket accumulation would plateau at 2^53"
                 );
-                assert_eq!(h.count, BIG_PLUS_2);
-                assert_eq!(h.sum, BIG_PLUS_2);
+                assert_eq!(histogram.count, BIG_PLUS_2);
+                assert_eq!(histogram.sum, BIG_PLUS_2);
             }
             other => panic!("expected a folded histogram, got {other:?}"),
         }
@@ -1924,17 +1938,17 @@ mod tests {
             float_hist_sample(120_000, 1.0),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(OverTimeFn::Avg, &samples, None, "m", 0, &mut annos);
-        match v {
-            Some(OverTimeValue::Histogram(h)) => {
+        let answer = eval_over_time_hist(OverTimeFn::Avg, &samples, None, "m", 0, &mut annos);
+        match answer {
+            Some(OverTimeValue::Histogram(histogram)) => {
                 let expected = BIG / 3.0 + 2.0 / 3.0;
-                assert_eq!(h.positive_buckets, vec![expected]);
+                assert_eq!(histogram.positive_buckets, vec![expected]);
                 assert_ne!(
-                    h.positive_buckets,
+                    histogram.positive_buckets,
                     vec![BIG / 3.0],
                     "the compensation must survive the mean division"
                 );
-                assert_eq!(h.count, expected);
+                assert_eq!(histogram.count, expected);
             }
             other => panic!("expected a folded histogram, got {other:?}"),
         }
@@ -1952,7 +1966,7 @@ mod tests {
             hist_sample(60_000, 4, 5.0, vec![1, 1, -1]),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_param_hist(
+        let answer = eval_over_time_param_hist(
             crate::plan::OverTimeParamFn::PredictLinear,
             &samples,
             &[10.0],
@@ -1962,7 +1976,7 @@ mod tests {
             &mut annos,
         )
         .unwrap();
-        assert!(v.is_none());
+        assert!(answer.is_none());
         assert!(annos.is_empty(), "histogram-only window is silent");
     }
 
@@ -1974,7 +1988,7 @@ mod tests {
             Sample::float(60_000, 60.0),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_param_hist(
+        let answer = eval_over_time_param_hist(
             crate::plan::OverTimeParamFn::PredictLinear,
             &samples,
             &[0.0],
@@ -1986,7 +2000,7 @@ mod tests {
         .unwrap();
         // Floats regress to slope 1/s, intercept 60 at t=60s; the
         // interleaved histogram must not perturb the regression.
-        assert_eq!(v, Some(60.0));
+        assert_eq!(answer, Some(60.0));
         let (warnings, infos) = annos.as_strings("", 0, 0);
         assert!(warnings.is_empty());
         assert_eq!(
@@ -2004,7 +2018,7 @@ mod tests {
             Sample::float(60_000, 1.0),
         ];
         let mut annos = Annotations::new();
-        let v = eval_over_time_param_hist(
+        let answer = eval_over_time_param_hist(
             crate::plan::OverTimeParamFn::PredictLinear,
             &samples,
             &[10.0],
@@ -2014,7 +2028,7 @@ mod tests {
             &mut annos,
         )
         .unwrap();
-        assert!(v.is_none());
+        assert!(answer.is_none());
         assert_eq!(
             annos.as_strings("", 0, 0).1,
             vec![messages::histogram_ignored_in_mixed_range_info("m")]
@@ -2027,7 +2041,7 @@ mod tests {
     fn predict_linear_float_only_window_is_unchanged() {
         let samples = vec![Sample::float(0, 0.0), Sample::float(60_000, 60.0)];
         let mut annos = Annotations::new();
-        let v = eval_over_time_param_hist(
+        let answer = eval_over_time_param_hist(
             crate::plan::OverTimeParamFn::PredictLinear,
             &samples,
             &[0.0],
@@ -2044,7 +2058,7 @@ mod tests {
             60_000,
         )
         .unwrap();
-        assert_eq!(v, direct);
+        assert_eq!(answer, direct);
         assert!(annos.is_empty());
     }
 
@@ -2073,7 +2087,7 @@ mod tests {
             .is_err()
         );
         // Valid factors → silent empty.
-        let v = eval_over_time_param_hist(
+        let answer = eval_over_time_param_hist(
             crate::plan::OverTimeParamFn::DoubleExpSmoothing,
             &samples,
             &[0.5, 0.5],
@@ -2083,7 +2097,7 @@ mod tests {
             &mut annos,
         )
         .unwrap();
-        assert!(v.is_none());
+        assert!(answer.is_none());
         assert!(annos.is_empty());
     }
 
@@ -2204,7 +2218,7 @@ mod tests {
     fn eval_over_time_hist_forwards_the_st_channel_to_resets_only() {
         let samples = vec![Sample::float(0, 1.0), Sample::float(60_000, 2.0)];
         let mut annos = Annotations::new();
-        let v = eval_over_time_hist(
+        let answer = eval_over_time_hist(
             OverTimeFn::Resets,
             &samples,
             Some(&[0, 30_000]),
@@ -2212,13 +2226,13 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(OverTimeValue::Float(f)) => assert_eq!(f, 1.0),
             other => panic!("expected a float, got {other:?}"),
         }
         // `changes` (outside the gate) ignores the channel entirely: two
         // distinct values = one change, ST reset notwithstanding.
-        let v = eval_over_time_hist(
+        let answer = eval_over_time_hist(
             OverTimeFn::Changes,
             &samples,
             Some(&[0, 30_000]),
@@ -2226,7 +2240,7 @@ mod tests {
             0,
             &mut annos,
         );
-        match v {
+        match answer {
             Some(OverTimeValue::Float(f)) => assert_eq!(f, 1.0),
             other => panic!("expected a float, got {other:?}"),
         }

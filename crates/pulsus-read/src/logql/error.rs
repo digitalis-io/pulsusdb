@@ -715,6 +715,15 @@ pub enum ReadError {
     )]
     NamelessSelectorUnresolvable { reason: String },
 
+    /// Issue #989 steps 6.3a and 6.4a: a compiler contract breached before
+    /// a send: a rule a statement's text breaks, or the send contract (a
+    /// statement sent with another rule's meter, a lookup metered, a
+    /// charged statement sent as a lookup, a statement not checked when
+    /// built). Nothing of its phase is sent. A defect in the engine, not in
+    /// the query: a `500`, never a client error (design part 7 §1).
+    #[error("internal error: {0}")]
+    Contract(crate::metrics::render::check::Breach),
+
     /// Issue M6-09: a metric query whose log range carries a pipeline
     /// stage beyond plain line filters (a parser, label filter,
     /// `line_format`, `label_format`, or `unwrap`). Executing the pipeline

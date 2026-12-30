@@ -1,0 +1,4 @@
+c4	m_total{job="x"}	''	f1cc85c237c09f3cfb35b6c0e3156ff643710f3a81e1c238c2217647a8f12797	served
+c4	m_total{job="x"}	't2'	5aa9680ddd960e395bd506dba5e719b7042241c2adec468676784bb6efb5d83c	served
+c4	sum by (i) (rate(m_total{job="x"}[5m]))	''	d02789b35b8870b37019dd822c350233e93da8ca30c3d8fc9256856f273dafb6	served
+c4	sum by (i) (rate(m_total{job="x"}[5m]))	't2'	f7de963924018597e17cb680d65454f052b655b037ceefcb13d1cb1256b5cecd	served

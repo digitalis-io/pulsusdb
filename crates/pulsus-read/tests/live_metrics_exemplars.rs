@@ -84,7 +84,6 @@ fn engine_config(db: &str) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: false,
-        grouped_push: true,
     }
 }
 

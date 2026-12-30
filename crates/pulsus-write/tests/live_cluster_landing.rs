@@ -1371,7 +1371,6 @@ async fn cluster_reader(db: &str) -> (Arc<pulsus_read::LabelCache>, pulsus_read:
             max_info_series: 100_000,
             max_samples: 50_000_000,
             distributed: true,
-            grouped_push: true,
         },
     );
     (cache, engine)

@@ -3,7 +3,7 @@
 //! # Why the handle lives in a leaf module
 //!
 //! A PromQL label-matcher regex reaches ClickHouse uncompiled *on
-//! purpose*: `super::series_where` renders `match(<target>,
+//! purpose*: `super::render::series_where` renders `match(<target>,
 //! '(?-s)^(?:pat)$')` with the
 //! user's pattern verbatim, because RE2 — ClickHouse's engine, and Go's,
 //! and therefore upstream Prometheus's — is the authority for what a
@@ -45,14 +45,15 @@
 //! memory with no ceiling at all.
 
 use futures::StreamExt;
-use pulsus_clickhouse::{ChError, QuerySettings};
+use pulsus_clickhouse::ChError;
 use pulsus_promql::PromqlError;
 
 use crate::logql::error::{ReadError, TooBroadReason};
+#[cfg(test)]
 use crate::metrics::exec::SampleBudget;
 use crate::metrics::exemplars::{AnswerBudget, EXEMPLAR_ANSWER_BYTES};
 
-pub(super) use leaf::MetricsDispatch;
+pub(super) use leaf::{MetricsDispatch, Outgoing};
 
 /// ClickHouse's `CANNOT_COMPILE_REGEXP`. Raised on the metrics read path
 /// only by a `match()` predicate, and every `match()` this path renders
@@ -160,27 +161,27 @@ fn re2_reject_detail(message: &str) -> String {
 /// the pre-#398 `500`; a false 241 only relabels an already-failing query;
 /// and this mapper is a pure function of the already-parsed `code` for the
 /// memory arm, so it inherited #412's fix with no edit here.
-fn map_metrics_read_error(e: ChError, read_max_memory_bytes: u64) -> ReadError {
+fn map_metrics_read_error(error: ChError, read_max_memory_bytes: u64) -> ReadError {
     if let ChError::Server {
         code: CODE_MEMORY_LIMIT_EXCEEDED,
         ..
-    } = &e
+    } = &error
     {
         return ReadError::QueryTooBroad(TooBroadReason::PromqlReadMemory {
             budget_bytes: read_max_memory_bytes,
         });
     }
-    if let Some(detail) = regex_rejection_detail(&e) {
+    if let Some(detail) = regex_rejection_detail(&error) {
         return ReadError::Promql(PromqlError::InvalidRegexMatcher { detail });
     }
-    ReadError::Clickhouse(e)
+    ReadError::Clickhouse(error)
 }
 
 /// The client-facing detail of a statement refused with code 427 — a label
 /// matcher's regex RE2 cannot compile — and `None` for every other error.
 /// The one 427 rule of the metrics and profiles paths (issue #820).
-pub(crate) fn regex_rejection_detail(e: &ChError) -> Option<String> {
-    match e {
+pub(crate) fn regex_rejection_detail(error: &ChError) -> Option<String> {
+    match error {
         ChError::Server {
             code: CODE_CANNOT_COMPILE_REGEXP,
             message,
@@ -210,108 +211,85 @@ impl std::fmt::Debug for MetricsDispatch {
 /// It fails closed: `false` also for an `IN` not followed by `(`, an
 /// unbalanced parenthesis or a quote left open. Text inside quotes is not
 /// read as keywords.
-pub(crate) fn one_table_per_access(sql: &str) -> bool {
-    let b = sql.as_bytes();
-    // One entry per open parenthesis: whether it was opened by an `IN`.
-    let mut open: Vec<bool> = Vec::new();
+pub(crate) fn one_table_per_access(sql: &str, supplied: &[Option<&str>]) -> bool {
+    let bytes = sql.as_bytes();
+    // How many parentheses are open, and at which depth the outermost one
+    // opened by an `IN` is. Nothing is allocated: the check runs this as it
+    // marks a statement (issue #989 step 9c).
+    let mut depth = 0usize;
+    let mut in_at: Option<usize> = None;
     let mut after_in = false;
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c == b'\'' || c == b'"' || c == b'`' {
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'\'' || byte == b'"' || byte == b'`' {
             // A quoted literal or identifier: `\x` and a doubled quote
             // stay inside it.
-            i += 1;
+            at += 1;
             loop {
-                match b.get(i) {
+                match bytes.get(at) {
                     None => return false,
-                    Some(b'\\') => i += 2,
-                    Some(&q) if q == c && b.get(i + 1) == Some(&c) => i += 2,
-                    Some(&q) if q == c => break,
-                    Some(_) => i += 1,
+                    Some(b'\\') => at += 2,
+                    Some(&q) if q == byte && bytes.get(at + 1) == Some(&byte) => at += 2,
+                    Some(&q) if q == byte => break,
+                    Some(_) => at += 1,
                 }
             }
-            i += 1;
+            at += 1;
             continue;
         }
-        if c.is_ascii_whitespace() {
-            i += 1;
+        if byte.is_ascii_whitespace() {
+            at += 1;
             continue;
         }
-        if after_in && c != b'(' {
+        if after_in && byte != b'(' {
             return false;
         }
-        if c == b'(' {
-            open.push(after_in);
+        if byte == b'(' {
+            depth += 1;
+            if after_in && in_at.is_none() {
+                in_at = Some(depth);
+            }
             after_in = false;
-        } else if c == b')' {
-            if open.pop().is_none() {
+        } else if byte == b')' {
+            if depth == 0 {
                 return false;
             }
-        } else if c.is_ascii_alphanumeric() || c == b'_' {
-            let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
+            if in_at == Some(depth) {
+                in_at = None;
             }
-            let word = &sql[start..i];
+            depth -= 1;
+        } else if byte.is_ascii_alphanumeric() || byte == b'_' {
+            let start = at;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+            let word = &sql[start..at];
             if word.eq_ignore_ascii_case("IN") {
                 after_in = true;
-            } else if word.eq_ignore_ascii_case("FROM") && open.iter().any(|&by_in| by_in) {
-                return false;
+            } else if word.eq_ignore_ascii_case("FROM") && in_at.is_some() {
+                // P3b: `FROM` a table sent with the request is no table
+                // access.
+                let mut end = at;
+                while end < bytes.len() && bytes[end].is_ascii_whitespace() {
+                    end += 1;
+                }
+                let mut name_end = end;
+                while name_end < bytes.len()
+                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
+                {
+                    name_end += 1;
+                }
+                if !supplied.contains(&Some(&sql[end..name_end])) {
+                    return false;
+                }
+                at = name_end;
             }
             continue;
         }
-        i += 1;
+        at += 1;
     }
-    !after_in && open.is_empty()
-}
-
-/// Issue #18 part 2c r20: the three settings of
-/// [`crate::metrics::exec::lag_guard`], which only a statement
-/// [`one_table_per_access`] recognises keeps.
-const LAG_GUARD_KEYS: [&str; 3] = [
-    "max_replica_delay_for_distributed_queries",
-    "fallback_to_stale_replicas_for_distributed_queries",
-    "prefer_localhost_replica",
-];
-
-/// `settings` for `sql`: unchanged when `sql` is one-table, and otherwise
-/// without the lag guard's three settings, as before issue #18 part 2c.
-fn scoped(sql: &str, settings: &QuerySettings) -> QuerySettings {
-    if one_table_per_access(sql) {
-        return settings.clone();
-    }
-    LAG_GUARD_KEYS
-        .iter()
-        .fold(settings.clone(), |s, key| s.without(key))
-}
-
-/// The settings `fetch_rows_with` sends `sql` with: `settings` scoped by
-/// [`one_table_per_access`] and tagged with the request's `log_comment`.
-pub(crate) fn rows_with_settings(
-    sql: &str,
-    settings: &QuerySettings,
-    log_comment: Option<&str>,
-) -> QuerySettings {
-    tag(scoped(sql, settings), log_comment)
-}
-
-/// The settings `fetch_rows_charged_bytes` sends `sql` with, as
-/// [`rows_with_settings`].
-pub(crate) fn charged_bytes_settings(
-    sql: &str,
-    settings: &QuerySettings,
-    log_comment: Option<&str>,
-) -> QuerySettings {
-    tag(scoped(sql, settings), log_comment)
-}
-
-/// `settings` with `log_comment = comment`, when there is one.
-fn tag(settings: QuerySettings, log_comment: Option<&str>) -> QuerySettings {
-    match log_comment {
-        Some(c) => settings.set("log_comment", c),
-        None => settings,
-    }
+    !after_in && depth == 0
 }
 
 /// **Leaf module — its entire contents are the ClickHouse handle, its
@@ -333,13 +311,34 @@ mod leaf {
 
     use crate::logql::error::ReadError;
     use crate::logql::exec::escape_query_placeholders;
-    use crate::metrics::exec::SampleBudget;
+    use crate::metrics::charge::{InFlight, Meter, Metered};
+    use crate::metrics::exec::{ReadSettings, Sendable, StatementProbe};
+    use crate::metrics::render::Statement;
 
     use super::{
-        Drained, drain_charged, drain_charged_bytes, map_exemplar_read_error,
+        Drained, drain_charged, drain_charged_bytes, drain_each, map_exemplar_read_error,
         map_metrics_read_error,
     };
     use crate::metrics::exemplars::AnswerBudget;
+
+    /// Issue #989 step 9c: a read and the settings it is sent with. Its
+    /// fields are private and [`Self::of`] asks the read for its settings,
+    /// so no send carries another read's.
+    pub(crate) struct Outgoing<T> {
+        read: T,
+        settings: QuerySettings,
+    }
+
+    impl<T: Sendable> Outgoing<T> {
+        /// `list` gives the settings' list (`MetricsEngine::sent_settings`).
+        pub(in crate::metrics) fn of(
+            read: T,
+            list: impl FnOnce(ReadSettings) -> QuerySettings,
+        ) -> Self {
+            let settings = list(read.settings());
+            Outgoing { read, settings }
+        }
+    }
 
     /// The sealed owner of the metrics engine's ClickHouse handle.
     pub(crate) struct MetricsDispatch {
@@ -372,6 +371,12 @@ mod leaf {
         pub(crate) fn with_log_comment(mut self, comment: String) -> Self {
             self.log_comment = Some(comment);
             self
+        }
+
+        /// Issue #989 step 9c: the comment, for the one function that makes
+        /// a statement's settings. A read, like [`Self::server_failure`].
+        pub(crate) fn log_comment(&self) -> Option<&str> {
+            self.log_comment.as_deref()
         }
 
         /// Issue #803: the first server failure this dispatch's reads met.
@@ -443,58 +448,86 @@ mod leaf {
         /// no caller can obtain a `ChRowStream` to drain unmapped.
         pub(crate) async fn fetch_rows_with<R: ChRow>(
             &self,
-            sql: String,
-            settings: &QuerySettings,
-            budget: Option<&SampleBudget>,
+            sent: Outgoing<impl Sendable>,
         ) -> Result<Vec<R>, ReadError> {
-            self.fetch_rows_charging(sql, settings, budget, |_| true)
-                .await
+            let mut out = Vec::new();
+            self.fetch_each_with(sent, |row| out.push(row)).await?;
+            Ok(out)
         }
 
-        /// Issue #810: [`Self::fetch_rows_with`], charging `budget` only for
-        /// the rows `charge` accepts: a routed statement's labels and
-        /// `hist_n` rows are series hydration, never charged.
-        pub(crate) async fn fetch_rows_charging<R: ChRow>(
+        /// [`Self::fetch_rows_with`], each row given to `each` as it is
+        /// decoded and none kept.
+        pub(crate) async fn fetch_each_with<R: ChRow>(
             &self,
-            sql: String,
-            settings: &QuerySettings,
-            budget: Option<&SampleBudget>,
-            charge: impl Fn(&R) -> bool,
-        ) -> Result<Vec<R>, ReadError> {
-            let sql = escape_query_placeholders(&sql);
-            if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
-                return Err(ReadError::QueryTooBroad(reason));
-            }
-            let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
-            let stream: ChRowStream<'_, R> = self
-                .client
-                .query_stream::<R>(&sql, settings)
-                .await
-                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
-            drain_charged(stream, budget, self.read_max_memory_bytes, charge).await
-        }
-
-        /// Issue #904 part 4: each row is handed to `each` as it is
-        /// decoded, with no `Vec` of the rows. Both `ChError` seams go
-        /// through `map_metrics_read_error`, as in
-        /// [`Self::fetch_rows_charging`]. The caller charges the budget.
-        pub(crate) async fn fetch_rows_each<R: ChRow>(
-            &self,
-            sql: String,
-            settings: &QuerySettings,
-            each: impl FnMut(R) -> Result<(), ReadError>,
+            sent: Outgoing<impl Sendable>,
+            mut each: impl FnMut(R),
         ) -> Result<(), ReadError> {
+            let Outgoing { read, settings } = sent;
+            let stream = self
+                .stream::<R, _>(read.into_sql(), settings, clickhouse::query::NoTables)
+                .await?;
+            drain_each(stream, self.read_max_memory_bytes, |row| {
+                each(row);
+                Ok(())
+            })
+            .await
+        }
+
+        /// Issue #989 step 5.1: one charged statement, each row handed to
+        /// `each` with its class as it is decoded (issue #904 part 4), with
+        /// no `Vec` of the rows. `meter`, whose rule must be the
+        /// statement's, charges each row by it as it arrives
+        /// ([`drain_charged`]). `probe` is the in-flight statement probe
+        /// (issue #623 TEST SEAM), entered until the drain ends; `None` in
+        /// production.
+        pub(crate) async fn fetch_each_charged<R: ChRow + Metered, C: clickhouse::query::Tables>(
+            &self,
+            sent: Outgoing<Statement>,
+            probe: Option<&StatementProbe>,
+            meter: &mut Meter<'_>,
+            tables: C,
+            each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
+        ) -> Result<(), ReadError> {
+            let Outgoing { read, settings } = sent;
+            let sql = meter.sendable(read)?;
+            // Held, not read, until the drain ends: it drops with this
+            // future, in place.
+            #[cfg_attr(not(test), allow(unused_variables))]
+            let in_flight = InFlight::enter(probe).await;
+            let stream = self.stream::<R, C>(sql, settings, tables).await?;
+            // Tests only: the drain's rows count for the statement's probe
+            // until `in_flight` drops, here at the end, or with this future
+            // if it is cancelled. It is not moved after this.
+            #[cfg(test)]
+            crate::metrics::charge::taken::register_drain(
+                &in_flight,
+                std::ptr::from_ref(meter.budget()) as usize,
+            );
+            drain_charged(stream, meter, self.read_max_memory_bytes, each).await
+        }
+
+        /// The statement's text checked and its stream opened, the
+        /// dispatch's error mapped. Issue #989 step 9c: `settings` are sent
+        /// as they are given (`MetricsEngine::sent_settings`), and dropped
+        /// when the stream opens.
+        async fn stream<R: ChRow, C: clickhouse::query::Tables>(
+            &self,
+            sql: String,
+            settings: QuerySettings,
+            tables: C,
+        ) -> Result<ChRowStream<'_, R>, ReadError> {
             let sql = escape_query_placeholders(&sql);
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
-            let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
-            let stream: ChRowStream<'_, R> = self
-                .client
-                .query_stream::<R>(&sql, settings)
-                .await
-                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
-            super::drain_each(stream, self.read_max_memory_bytes, each).await
+            let stream = if tables.as_slice().is_empty() {
+                self.client.query_stream::<R>(&sql, &settings).await
+            } else {
+                self.client
+                    .query_stream_with_tables::<R>(&sql, &settings, tables.into_vec())
+                    .await
+            };
+            stream.map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))
         }
 
         /// [`Self::fetch_rows_with`] for an exemplar statement (issue #501
@@ -506,24 +539,23 @@ mod leaf {
         /// the stream.
         pub(crate) async fn fetch_rows_charged_bytes<R: ChRow, T>(
             &self,
-            sql: String,
-            settings: &QuerySettings,
+            sent: Outgoing<impl Sendable>,
             budget: &mut AnswerBudget,
             cost: impl Fn(&R) -> usize,
             convert: impl FnMut(R) -> T,
             sentinel: Option<usize>,
         ) -> Result<Drained<T>, ReadError> {
+            let Outgoing { read, settings } = sent;
+            let sql = read.into_sql();
             let sql = escape_query_placeholders(&sql);
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
-            let settings =
-                &super::charged_bytes_settings(&sql, settings, self.log_comment.as_deref());
-            let stream: ChRowStream<'_, R> = self
-                .client
-                .query_stream::<R>(&sql, settings)
-                .await
-                .map_err(|e| map_exemplar_read_error(e, self.read_max_memory_bytes))?;
+            let stream: ChRowStream<'_, R> =
+                self.client
+                    .query_stream::<R>(&sql, &settings)
+                    .await
+                    .map_err(|e| map_exemplar_read_error(e, self.read_max_memory_bytes))?;
             drain_charged_bytes(
                 stream,
                 budget,
@@ -537,8 +569,8 @@ mod leaf {
     }
 }
 
-/// Drains one statement's row stream, charging `budget` **per row as
-/// rows arrive**, and returns the rows.
+/// Drains one statement's row stream, charging the budget **per row as
+/// rows arrive**.
 ///
 /// # Why this is a named function and not four lines inside the dispatch
 ///
@@ -572,26 +604,30 @@ mod leaf {
 /// a row that did not arrive did not cost us memory — and is what makes
 /// the cap-at-charge and one-below readings differ rather than both
 /// answering the budget.
+///
+/// Issue #989 step 5.1: the one charged drain. Per row, in issue #138's
+/// order: the row's error is mapped first, so a row that did not arrive is
+/// not charged; then the row's class is taken from `meter`, which charges
+/// where the statement's rule says; then `each` stores it. The caller owns
+/// `meter` and reads it after the drain.
 pub(crate) async fn drain_charged<R, S>(
     mut stream: S,
-    budget: Option<&SampleBudget>,
+    meter: &mut super::charge::Meter<'_>,
     read_max_memory_bytes: u64,
-    charge: impl Fn(&R) -> bool,
-) -> Result<Vec<R>, ReadError>
+    mut each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
+) -> Result<(), ReadError>
 where
+    R: super::charge::Metered,
     S: futures::Stream<Item = Result<R, ChError>> + Unpin,
 {
-    let mut out = Vec::new();
     while let Some(row) = stream.next().await {
         let row = row.map_err(|e| map_metrics_read_error(e, read_max_memory_bytes))?;
-        if let Some(b) = budget
-            && charge(&row)
-        {
-            b.charge_one().map_err(ReadError::QueryTooBroad)?;
-        }
-        out.push(row);
+        let class = row.take(meter)?;
+        #[cfg(test)]
+        super::charge::taken::row(std::ptr::from_ref(meter.budget()) as usize);
+        each(row, class)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Issue #904 part 6: hands each row of `stream` to `each` as it is
@@ -622,17 +658,17 @@ const CODE_TOO_MANY_BYTES: i32 = 307;
 /// result-byte codes are the answer's byte refusal, and every other error
 /// is [`map_metrics_read_error`]'s, which is unchanged — so no other
 /// metrics read can produce the refusal.
-pub(crate) fn map_exemplar_read_error(e: ChError, read_max_memory_bytes: u64) -> ReadError {
+pub(crate) fn map_exemplar_read_error(error: ChError, read_max_memory_bytes: u64) -> ReadError {
     if let ChError::Server {
         code: CODE_TOO_MANY_ROWS_OR_BYTES | CODE_TOO_MANY_BYTES,
         ..
-    } = &e
+    } = &error
     {
         return ReadError::QueryTooBroad(TooBroadReason::ExemplarAnswerBytes {
             budget_bytes: EXEMPLAR_ANSWER_BYTES as u64,
         });
     }
-    map_metrics_read_error(e, read_max_memory_bytes)
+    map_metrics_read_error(error, read_max_memory_bytes)
 }
 
 /// What one exemplar statement's drain ends with (issue #501 part 2).
@@ -747,10 +783,51 @@ mod tests {
     /// the server exception, because the loop never consults the budget
     /// before the stream fails. The previous two-statement test stayed
     /// green under that mutation, which is why this one exists.
+    /// **T5-3** (issue #989 step 5.1): a row type the tests charge under
+    /// `Every`, once a row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TestRow(u32);
+
+    impl super::super::charge::Metered for TestRow {
+        type Class = ();
+        fn take(&self, meter: &mut super::super::charge::Meter<'_>) -> Result<(), ReadError> {
+            match meter.rule() {
+                super::super::charge::ChargeRule::Every => meter
+                    .budget()
+                    .charge_one()
+                    .map_err(ReadError::QueryTooBroad),
+                rule => panic!("TestRow takes `Every`, not {rule:?}"),
+            }
+        }
+    }
+
+    /// [`rows_then_error`] as [`TestRow`]s.
+    fn test_rows_then_error(
+        rows: usize,
+    ) -> impl futures::Stream<Item = Result<TestRow, ChError>> + Unpin {
+        futures::stream::StreamExt::map(rows_then_error(rows), |r| r.map(TestRow))
+    }
+
+    /// Drains `stream` under `Every` against a budget of `cap`.
+    async fn drain_every(
+        stream: impl futures::Stream<Item = Result<TestRow, ChError>> + Unpin,
+        budget: &SampleBudget,
+    ) -> Result<Vec<TestRow>, ReadError> {
+        let mut meter =
+            super::super::charge::Meter::new(super::super::charge::ChargeRule::Every, budget);
+        let mut out = Vec::new();
+        drain_charged(stream, &mut meter, TEST_READ_MEM, |row, ()| {
+            out.push(row);
+            Ok(())
+        })
+        .await?;
+        Ok(out)
+    }
+
     #[tokio::test]
     async fn the_budget_refuses_mid_statement_before_a_later_row_fails() {
         let budget = SampleBudget::new(2);
-        let err = drain_charged(rows_then_error(3), Some(&budget), TEST_READ_MEM, |_| true)
+        let err = drain_every(test_rows_then_error(3), &budget)
             .await
             .expect_err("a cap below the rows must refuse");
         match err {
@@ -770,7 +847,7 @@ mod tests {
     #[tokio::test]
     async fn a_cap_equal_to_the_rows_admits_them_and_the_streams_error_surfaces() {
         let budget = SampleBudget::new(3);
-        let err = drain_charged(rows_then_error(3), Some(&budget), TEST_READ_MEM, |_| true)
+        let err = drain_every(test_rows_then_error(3), &budget)
             .await
             .expect_err("the stream ends in an error");
         // Both refusals are `QueryTooBroad`; the REASON is what separates
@@ -792,7 +869,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_row_is_not_charged() {
         let budget = SampleBudget::new(3);
-        let _ = drain_charged(rows_then_error(3), Some(&budget), TEST_READ_MEM, |_| true).await;
+        let _ = drain_every(test_rows_then_error(3), &budget).await;
         // Three admitted, none spent on the failure: the fourth charge is
         // the first to breach.
         assert!(
@@ -801,14 +878,18 @@ mod tests {
         );
     }
 
-    /// With no budget the loop drains to the stream's end and charges
-    /// nothing — the probe/hydration/discovery dispatches' shape.
+    /// The uncharged loop returns every row and charges nothing — the
+    /// probe/hydration/discovery dispatches' shape.
     #[tokio::test]
     async fn an_uncharged_drain_returns_every_row() {
         let rows: Vec<Result<u32, ChError>> = (0..5u32).map(Ok).collect();
-        let got = drain_charged(futures::stream::iter(rows), None, TEST_READ_MEM, |_| true)
-            .await
-            .expect("a clean stream");
+        let mut got = Vec::new();
+        drain_each(futures::stream::iter(rows), TEST_READ_MEM, |r| {
+            got.push(r);
+            Ok(())
+        })
+        .await
+        .expect("a clean stream");
         assert_eq!(got, vec![0, 1, 2, 3, 4]);
     }
 
@@ -1142,13 +1223,13 @@ mod tests {
 
     #[test]
     fn non_server_errors_pass_through_as_clickhouse_errors() {
-        for e in [
+        for error in [
             ChError::Timeout("deadline".to_string()),
             ChError::Connect("refused".to_string()),
             ChError::Decode("bad row".to_string()),
         ] {
-            let expected = e.to_string();
-            match map_metrics_read_error(e, TEST_READ_MEM) {
+            let expected = error.to_string();
+            match map_metrics_read_error(error, TEST_READ_MEM) {
                 ReadError::Clickhouse(inner) => assert_eq!(inner.to_string(), expected),
                 other => panic!("expected passthrough, got {other:?}"),
             }
@@ -1161,11 +1242,11 @@ mod tests {
     #[test]
     fn only_the_exemplar_reads_map_the_result_byte_codes() {
         for code in [396, 307] {
-            let e = || ChError::Server {
+            let limit_error = || ChError::Server {
                 code,
                 message: "DB::Exception: Limit for result exceeded".to_string(),
             };
-            match map_exemplar_read_error(e(), TEST_READ_MEM) {
+            match map_exemplar_read_error(limit_error(), TEST_READ_MEM) {
                 ReadError::QueryTooBroad(
                     reason @ TooBroadReason::ExemplarAnswerBytes { budget_bytes },
                 ) => {
@@ -1179,7 +1260,7 @@ mod tests {
                 }
                 other => panic!("{code}: expected the exemplar refusal, got {other:?}"),
             }
-            match map_metrics_read_error(e(), TEST_READ_MEM) {
+            match map_metrics_read_error(limit_error(), TEST_READ_MEM) {
                 ReadError::Clickhouse(ChError::Server { code: c, .. }) => assert_eq!(c, code),
                 other => panic!("{code}: the metrics mapper must pass it through, got {other:?}"),
             }
@@ -1282,42 +1363,18 @@ mod tests {
 
     /// **U8 (issue #18 part 2c r20): only a statement that reads one table
     /// per access carries the lag guard.** Each case through the
-    /// classifier and both accessors' settings step: a recognised
+    /// classifier and the one function that makes what is sent: a recognised
     /// statement keeps the three settings, every other one is sent with
     /// none of them, as before this part.
-    #[test]
-    fn only_a_one_table_statement_carries_the_lag_guard() {
-        use crate::metrics::grouped::{Grid, GroupedOp};
-        use pulsus_model::{Fingerprint, Tenant};
+    #[tokio::test]
+    async fn only_a_one_table_statement_carries_the_lag_guard() {
+        use crate::metrics::exec::{ReadSettings, ReadShape};
         const KEYS: [(&str, &str); 3] = [
-            ("max_replica_delay_for_distributed_queries", "7"),
+            ("max_replica_delay_for_distributed_queries", "30"),
             ("fallback_to_stale_replicas_for_distributed_queries", "1"),
             ("prefer_localhost_replica", "1"),
         ];
-        // (f): the grouped instant statement as the code renders it, with
-        // `the_max_template_renders_this_statement`'s arguments.
-        let grouped = crate::metrics::grouped_sql::grouped_fetch(
-            &Tenant::from_header(None, false).expect("the empty tenant"),
-            "metric_samples_dist",
-            "metric_hist_samples_dist",
-            &[
-                Fingerprint::from_raw(101).sql_literal(),
-                Fingerprint::from_raw(205).sql_literal(),
-                Fingerprint::from_raw(990).sql_literal(),
-            ],
-            &[0, 1, 0],
-            Grid {
-                start_ms: 1_782_907_200_000,
-                step_ms: 15_000,
-                points: 241,
-                lookback_ms: 300_000,
-            },
-            1_782_906_900_000,
-            1_782_910_800_000,
-            GroupedOp::Max,
-        );
-        assert!(grouped.contains("fingerprint IN fps"), "{grouped}");
-        let cases: [(&str, &str, bool); 8] = [
+        let cases: [(&str, &str, bool); 10] = [
             (
                 "a",
                 "SELECT fingerprint, unix_milli, value FROM metric_samples_dist \
@@ -1348,7 +1405,6 @@ mod tests {
                  WHERE fingerprint IN (SELECT toUInt128(arrayJoin(splitByChar(',', '1,2'))))",
                 true,
             ),
-            ("f", grouped.as_str(), false),
             (
                 "g",
                 "SELECT fingerprint FROM metric_samples_dist WHERE fingerprint IN (SELECT fingerprint",
@@ -1359,28 +1415,100 @@ mod tests {
                 "SELECT fingerprint FROM metric_samples_dist WHERE fingerprint IN metric_series_dist",
                 false,
             ),
+            // Issue #989 step 9c: an `IN` inside another ends before the
+            // outer one does; a `FROM` after both have ended is in neither;
+            // a `)` that closes nothing.
+            (
+                "i",
+                "SELECT value FROM metric_samples_dist \
+                 WHERE fingerprint IN (SELECT if(type IN ('1'), fingerprint, 0) FROM metric_series_dist)",
+                false,
+            ),
+            (
+                "j",
+                "SELECT fingerprint IN ('1', '2') FROM metric_samples_dist",
+                true,
+            ),
+            (
+                "k",
+                "SELECT value) FROM metric_samples_dist WHERE fingerprint IN ('1', '2')",
+                false,
+            ),
         ];
-        let base = crate::metrics::exec::lag_guard(QuerySettings::new(), 7);
+        let engine = crate::metrics::exec::read_settings_tests::engine(true)
+            .await
+            .with_query_log_comment("c");
         for (case, sql, one_table) in cases {
             assert_eq!(
-                one_table_per_access(sql),
+                one_table_per_access(sql, &[]),
                 one_table,
                 "({case}) the classifier"
             );
-            for (step, sent) in [
-                ("fetch_rows_with", rows_with_settings(sql, &base, Some("c"))),
-                (
-                    "fetch_rows_charged_bytes",
-                    charged_bytes_settings(sql, &base, Some("c")),
-                ),
-            ] {
-                assert_eq!(sent.get("log_comment"), Some("c"), "({case}) {step}");
-                for (key, value) in KEYS {
-                    let want = if one_table { Some(value) } else { None };
-                    assert_eq!(sent.get(key), want, "({case}) {step}: {key}");
-                }
+            let sent = engine.sent_settings(ReadSettings::of(ReadShape::Samples, sql, &[]));
+            assert_eq!(sent.get("log_comment"), Some("c"), "({case})");
+            for (key, value) in KEYS {
+                let want = if one_table { Some(value) } else { None };
+                assert_eq!(sent.get(key), want, "({case}) {key}");
             }
         }
+    }
+
+    /// **U9c-3** (issue #989 step 9c): a statement's text is judged as it is
+    /// written, and is sent with each `?` doubled: the two are judged alike,
+    /// over every statement C1 and P4a record and over texts whose `?` stand
+    /// beside what the judge reads.
+    #[test]
+    fn u9c_3_a_text_is_judged_as_its_sent_text() {
+        use crate::logql::exec::escape_query_placeholders;
+        let c1 = include_str!("../../tests/golden/promql_compiler/c1.txt");
+        // Each statement ends in `-- end`, and starts after its case's count
+        // of statements or the one before it.
+        let mut texts: Vec<&str> = Vec::new();
+        let mut from = 0;
+        for (at, _) in c1.match_indices("\n-- end\n") {
+            let sql = &c1[from..at];
+            let head = sql.rfind("-- statements ");
+            let head = head.map_or(0, |h| h + sql[h..].find('\n').expect("a line") + 1);
+            texts.push(&sql[head..]);
+            from = at + "\n-- end\n".len();
+        }
+        for sql in &texts {
+            assert!(
+                ["SELECT", "WITH", "("].iter().any(|s| sql.starts_with(s)) && !sql.contains("\n--"),
+                "U9c-3: not a statement: {sql}"
+            );
+        }
+        let recorded = texts.len();
+        texts.extend([
+            "SELECT a FROM t WHERE m(b, '^(?:x|y)$') AND f IN ('1')",
+            "SELECT a FROM t WHERE f IN (SELECT f FROM u WHERE m(b, '^(?:x)$'))",
+            r"SELECT a FROM t WHERE b = '\\?' AND f IN (SELECT f FROM u)",
+            r"SELECT a FROM t WHERE b = '\'?' AND f IN ('1')",
+            "SELECT a FROM t WHERE b = '''?' AND f IN ('?', '??')",
+            "SELECT a FROM t WHERE f IN ?",
+            "SELECT a FROM t WHERE f IN ? (SELECT 1)",
+            "SELECT a FROM t WHERE f IN (SELECT 1 FROM ids_lhs?)",
+            "SELECT a FROM t WHERE `?` IN (? FROM u)",
+        ]);
+        let mut guarded = [0, 0];
+        let mut marked = 0;
+        for sql in texts {
+            let sent = escape_query_placeholders(sql);
+            for supplied in [&[][..], &[Some("ids_lhs"), None]] {
+                let written = one_table_per_access(sql, supplied);
+                assert_eq!(
+                    written,
+                    one_table_per_access(&sent, supplied),
+                    "U9c-3: {sql}"
+                );
+                guarded[usize::from(written)] += 1;
+            }
+            marked += usize::from(sent != sql);
+        }
+        assert!(
+            recorded > 20 && marked > 8 && guarded.iter().all(|n| *n > 8),
+            "U9c-3: {recorded} recorded, {marked} with a `?`, {guarded:?}"
+        );
     }
 
     /// **U3 (issue #904 part 4): a merged read keeps the lag guard.** Its
@@ -1388,9 +1516,9 @@ mod tests {
     /// per access, so [`one_table_per_access`] keeps the guard settings on.
     #[test]
     fn a_merged_read_keeps_the_lag_guard() {
-        use super::super::sample_sql::{PairedPart, paired_fetch_merged};
+        use super::super::render::sample::{PairedPart, paired_fetch_merged};
         let fp = |v: u128| pulsus_model::Fingerprint::from_raw(v).sql_literal();
-        let (a, b, c) = ([fp(101), fp(205)], [fp(205), fp(990)], [fp(101)]);
+        let (first, second, third) = ([fp(101), fp(205)], [fp(205), fp(990)], [fp(101)]);
         let part = |fps, upper_incl_ms| PairedPart {
             fps,
             lower_excl_ms: 1000,
@@ -1401,26 +1529,101 @@ mod tests {
             &tenant,
             "metric_samples",
             "metric_hist_samples",
-            &[part(&a, 301000), part(&b, 301000), part(&c, 601000)],
+            &[
+                part(&first, 301000),
+                part(&second, 301000),
+                part(&third, 601000),
+            ],
         );
         assert!(
             sql.contains("FROM metric_samples") && sql.contains("FROM metric_hist_samples AS hs"),
             "the merged read reads both tables:\n{sql}"
         );
-        assert!(one_table_per_access(&sql), "{sql}");
-        // The settings step every metrics read goes through keeps the
-        // three lag guard settings on it.
-        let sent = rows_with_settings(
-            &sql,
-            &crate::metrics::exec::lag_guard(QuerySettings::new(), 7),
-            Some("c"),
+        assert!(one_table_per_access(&sql, &[]), "{sql}");
+    }
+
+    /// **T-P3b-6** (plan-P3b §2.5): a `FROM` reading a table sent with the
+    /// request is no table access, so the lag guard stays on a table
+    /// statement; a name not supplied, or a side read by a metric lookup,
+    /// is one.
+    #[test]
+    fn t_p3b_6_a_supplied_table_is_no_table_access() {
+        let table = include_str!("../../tests/golden/promql_compiler/p3b_12j_table.txt");
+        let supplied = [Some("ids_lhs"), Some("ids_rhs")];
+        let lookup = table.replacen(
+            "(SELECT fp FROM ids_rhs)",
+            "(SELECT fingerprint FROM metric_series_dist WHERE org_id = 't2' AND metric_name = 'n_total')",
+            1,
         );
-        for (key, value) in [
-            ("max_replica_delay_for_distributed_queries", "7"),
-            ("fallback_to_stale_replicas_for_distributed_queries", "1"),
-            ("prefer_localhost_replica", "1"),
+        assert_ne!(lookup, table, "the lookup replaced one table read");
+        let mut failures = Vec::new();
+        for (what, sql, names, want) in [
+            ("tables supplied", table, &supplied[..], true),
+            ("no table supplied", table, &[][..], false),
+            ("one side a lookup", lookup.as_str(), &supplied[..], false),
         ] {
-            assert_eq!(sent.get(key), Some(value), "{key}");
+            if one_table_per_access(sql, names) != want {
+                failures.push(format!("{what}: want {want}"));
+            }
         }
+        assert!(failures.is_empty(), "T-P3b-6:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P3b-6** (plan-P3b §2.4–§2.5): 12j's explain-only statement at
+    /// its node's length is sent with the default cap's parameters, lag
+    /// settings included, then its table's pair. Since step P8b it is sent
+    /// with its table at either cap.
+    #[tokio::test]
+    async fn t_p3b_6_a_table_statement_keeps_its_settings() {
+        use crate::metrics::exec::statement_tests::p3b_join_explain_only as run;
+        let at_default = run(None).await;
+        let node = at_default
+            .explain
+            .stages
+            .iter()
+            .find(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined"))
+            .unwrap_or_else(|| panic!("no pushed node: {:#?}", at_default.explain.stages));
+        let len = node.sql.replace('?', "??").len() as u64;
+        assert_eq!(
+            at_default.statements.len(),
+            1,
+            "{:#?}",
+            at_default.statements
+        );
+        let at_len = run(Some(len)).await;
+        assert_eq!(at_len.statements.len(), 1, "{:#?}", at_len.statements);
+        let (base, sent) = (&at_default.statements[0], &at_len.statements[0]);
+        assert!(
+            sent.sql.contains("IN (SELECT fp FROM ids_lhs)"),
+            "{}",
+            sent.sql
+        );
+        let split = |params: &[(String, String)]| -> (Vec<_>, Vec<_>) {
+            params
+                .iter()
+                .cloned()
+                .partition(|(name, _)| !name.starts_with("ids_"))
+        };
+        let ((mut want, _), (mut got, tables)) = (split(&base.params), split(&sent.params));
+        want.sort();
+        got.sort();
+        let mut failures = Vec::new();
+        if got != want {
+            failures.push(format!("params: {got:?}, want {want:?}"));
+        }
+        for key in [
+            "max_replica_delay_for_distributed_queries",
+            "fallback_to_stale_replicas_for_distributed_queries",
+            "prefer_localhost_replica",
+        ] {
+            if !got.iter().any(|(k, _)| k == key) {
+                failures.push(format!("the lag setting {key} is missing"));
+            }
+        }
+        let names: Vec<&str> = tables.iter().map(|(k, _)| k.as_str()).collect();
+        if names != ["ids_lhs_structure", "ids_lhs_format"] {
+            failures.push(format!("the table pairs: {tables:?}"));
+        }
+        assert!(failures.is_empty(), "T-P3b-6:\n{}", failures.join("\n"));
     }
 }

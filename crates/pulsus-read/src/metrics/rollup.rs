@@ -11,12 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use pulsus_clickhouse::{ChClient, QuerySettings, Row, replica_connect_timeout_clause};
-use pulsus_model::{Fingerprint, STALE_NAN_BITS, Tenant};
+use pulsus_model::{Fingerprint, STALE_NAN_BITS};
 use pulsus_promql::{PlanParams, QueryPlan, RawOverlay, RollupUse, Sample, SelectorSpec};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
-use super::TenantSql;
 use super::exec::MetricQueryParams;
 use crate::logql::escape::ch_string;
 
@@ -48,21 +47,21 @@ pub fn build_age_ms(levels: &Levels, res_ms: i64) -> i64 {
     let Some(first) = levels.levels.first() else {
         return 0;
     };
-    let p = first.res_ms.max(60_000);
+    let period = first.res_ms.max(60_000);
     if res_ms <= first.res_ms {
-        return 2 * p + 150_000;
+        return 2 * period + 150_000;
     }
-    let mut d = 150_000_i64.div_euclid(p) * p;
-    if d < 150_000 {
-        d += p;
+    let mut delay = 150_000_i64.div_euclid(period) * period;
+    if delay < 150_000 {
+        delay += period;
     }
-    for l in levels.levels.iter().skip(1) {
-        d += 60_000;
-        if l.res_ms >= res_ms {
-            return l.res_ms + d;
+    for level in levels.levels.iter().skip(1) {
+        delay += 60_000;
+        if level.res_ms >= res_ms {
+            return level.res_ms + delay;
         }
     }
-    res_ms + d
+    res_ms + delay
 }
 
 /// Issue #836: a read's built point from its run rows, `(shard, newest
@@ -72,8 +71,8 @@ pub fn build_age_ms(levels: &Levels, res_ms: i64) -> i64 {
 pub fn built_point(runs: &[(u32, i64)], shards: u32, lo: i64) -> i64 {
     let mut newest: std::collections::BTreeMap<u32, i64> = std::collections::BTreeMap::new();
     for &(shard, t_end) in runs {
-        let e = newest.entry(shard).or_insert(t_end);
-        *e = (*e).max(t_end);
+        let newest_end = newest.entry(shard).or_insert(t_end);
+        *newest_end = (*newest_end).max(t_end);
     }
     if (newest.len() as u32) < shards.max(1) {
         return lo;
@@ -121,6 +120,8 @@ impl LevelSlot {
     }
 
     pub fn get(&self) -> Option<Arc<Levels>> {
+        #[cfg(test)]
+        slot_probe::GETS.with(|c| c.set(c.get() + 1));
         match self.current.read() {
             Ok(g) => g.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -150,8 +151,11 @@ impl LevelSlot {
             for seen in history.values_mut() {
                 seen.1 = false;
             }
-            for r in &rows {
-                history.insert((r.host.clone(), r.table.clone()), (r.absolute_delay, true));
+            for replica in &rows {
+                history.insert(
+                    (replica.host.clone(), replica.table.clone()),
+                    (replica.absolute_delay, true),
+                );
             }
         }
         match self.replicas.write() {
@@ -385,11 +389,11 @@ pub struct Route {
 /// point is at most `end − start`: the widest level any selector may
 /// read. `None` for an instant query, no levels, or a range below the
 /// first switch point.
-pub fn resolution(p: &MetricQueryParams, levels: &Levels) -> Option<i64> {
-    if p.end_ms < p.start_ms {
+pub fn resolution(params: &MetricQueryParams, levels: &Levels) -> Option<i64> {
+    if params.end_ms < params.start_ms {
         return None;
     }
-    resolution_for_span(p.end_ms - p.start_ms, p.step_ms, levels)
+    resolution_for_span(params.end_ms - params.start_ms, params.step_ms, levels)
 }
 
 /// Issue #778: [`resolution`] for a range of `span_ms`, whatever the grid
@@ -437,28 +441,39 @@ pub fn instant_resolution(plan: &QueryPlan, levels: &Levels) -> Option<i64> {
 /// buckets of the smallest.
 pub fn round_counter_range(
     sel: &SelectorSpec,
-    p: &PlanParams,
+    params: &PlanParams,
     levels: &Levels,
     res: i64,
 ) -> Option<i64> {
-    if p.step_ms <= 0
-        || sel.rollup_use != Some(RollupUse::Counter)
-        || !eligible(sel)
-        || route(sel, p, levels, res).is_some()
-    {
-        return None;
-    }
-    let r = i128::from(sel.range_ms?);
+    super::route::counter_rounding(
+        &mut super::route::Routes::new(levels),
+        sel,
+        params,
+        super::promql_recent::Kind::of(params.step_ms),
+        res,
+    )
+}
+
+/// Issue #989 step 2.1: D6's range for a selector
+/// [`super::route::counter_rounding`] has found to be an eligible counter
+/// of a range request with no level at its range.
+pub(crate) fn rounded_counter_range(
+    sel: &SelectorSpec,
+    params: &PlanParams,
+    levels: &Levels,
+    res: i64,
+) -> Option<i64> {
+    let range = i128::from(sel.range_ms?);
     let fit: Vec<i128> = levels
         .levels
         .iter()
-        .filter(|l| l.res_ms > 0 && l.res_ms <= res && fits_time(sel, p, l.res_ms))
+        .filter(|l| l.res_ms > 0 && l.res_ms <= res && fits_time(sel, params, l.res_ms))
         .map(|l| i128::from(l.res_ms))
         .collect();
     let rounded = fit
         .iter()
         .rev()
-        .map(|&w| (w, (r + w - 1).div_euclid(w)))
+        .map(|&w| (w, (range + w - 1).div_euclid(w)))
         .find(|&(w, n)| n >= i128::from(min_buckets(levels, RollupUse::Counter, w as i64)))
         .map(|(w, n)| n * w)
         .or_else(|| {
@@ -469,9 +484,9 @@ pub fn round_counter_range(
     i64::try_from(rounded).ok()
 }
 
-/// D4: the buckets of a level of width `w` a range of `use_` covers at least.
-pub fn min_buckets(levels: &Levels, use_: RollupUse, w: i64) -> i64 {
-    if use_ == RollupUse::Counter && w < START_POINT_FROM_MS {
+/// D4: the buckets of a level of width `width` a range of `use_` covers at least.
+pub fn min_buckets(levels: &Levels, use_: RollupUse, width: i64) -> i64 {
+    if use_ == RollupUse::Counter && width < START_POINT_FROM_MS {
         i64::from(levels.counter_buckets)
     } else {
         1
@@ -491,46 +506,76 @@ pub struct Lattice {
 
 /// D3: the range a selector is read with at the bucket ends; `None` without a range or a use.
 pub fn lattice_range(sel: &SelectorSpec, levels: &Levels, width: i64) -> Option<i64> {
-    let (r, use_) = (i128::from(sel.range_ms?), sel.rollup_use?);
-    let w = i128::from(width);
-    let n = ((r + w - 1) / w).max(i128::from(min_buckets(levels, use_, width)));
-    i64::try_from(n * w).ok()
+    let (range, use_) = (i128::from(sel.range_ms?), sel.rollup_use?);
+    let bucket = i128::from(width);
+    let buckets = ((range + bucket - 1) / bucket).max(i128::from(min_buckets(levels, use_, width)));
+    i64::try_from(buckets * bucket).ok()
 }
 
 /// D2 and D5: the lattice of a range query, or `None` for `main`'s path.
-pub fn lattice(plan: &QueryPlan, p: &MetricQueryParams, levels: &Levels) -> Option<Lattice> {
-    lattice_with(plan, p, levels, resolution(p, levels)?)
+pub fn lattice(plan: &QueryPlan, params: &MetricQueryParams, levels: &Levels) -> Option<Lattice> {
+    lattice_with(plan, params, levels, resolution(params, levels)?)
 }
 
 /// Issue #778: [`lattice`] at a given resolution `width`.
 pub fn lattice_with(
     plan: &QueryPlan,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     levels: &Levels,
     width: i64,
 ) -> Option<Lattice> {
-    if p.step_ms <= 0 {
+    if super::promql_recent::Kind::of(params.step_ms) != super::promql_recent::Kind::Range {
         return None;
     }
+    lattice_grid(
+        plan,
+        params,
+        levels,
+        width,
+        &mut super::route::Routes::new(levels),
+    )
+    .map(|(l, _)| l)
+}
+
+/// Issue #989 step 2.1: what a lattice attempt computed, kept for the read:
+/// the first bucket `g0`, the evaluated grid's last step, and each
+/// selector's range at the bucket ends and its route, by position.
+#[derive(Debug, Clone)]
+pub(crate) struct LatticeGrid {
+    pub start_ms: i64,
+    pub t_last_ms: i64,
+    pub ranges: Vec<Option<i64>>,
+    pub routes: Vec<Route>,
+}
+
+/// Issue #989 step 2.1: [`lattice_with`] for a range request, each
+/// selector's route asked through `routes`, and its grid kept.
+pub(crate) fn lattice_grid(
+    plan: &QueryPlan,
+    params: &MetricQueryParams,
+    levels: &Levels,
+    width: i64,
+    routes: &mut super::route::Routes<'_>,
+) -> Option<(Lattice, LatticeGrid)> {
     if plan.selectors.is_empty()
         || plan.selectors.iter().any(|s| s.at_ms.is_some())
         || pulsus_promql::reads_eval_time(&plan.root)
     {
         return None;
     }
-    let (start, end, step, w) = (
-        i128::from(p.start_ms),
-        i128::from(p.end_ms),
-        i128::from(p.step_ms),
+    let (start, end, step, bucket) = (
+        i128::from(params.start_ms),
+        i128::from(params.end_ms),
+        i128::from(params.step_ms),
         i128::from(width),
     );
     let t_last = start + (end - start).div_euclid(step) * step;
-    let g0 = -(-start).div_euclid(w) * w;
-    let gu = -(-t_last).div_euclid(w) * w;
+    let g0 = -(-start).div_euclid(bucket) * bucket;
+    let gu = -(-t_last).div_euclid(bucket) * bucket;
     if g0 > gu {
         return None;
     }
-    let on_grid = start.rem_euclid(w) == 0 && step.rem_euclid(w) == 0;
+    let on_grid = start.rem_euclid(bucket) == 0 && step.rem_euclid(bucket) == 0;
     let until_ms = if on_grid {
         None
     } else {
@@ -545,28 +590,54 @@ pub fn lattice_with(
             ..plan.params
         },
     };
-    let fits = plan.selectors.iter().all(|sel| {
-        let mut s = sel.clone();
-        if let Some(r) = lattice_range(sel, levels, width) {
-            s.range_ms = Some(r);
+    let mut ranges = Vec::with_capacity(plan.selectors.len());
+    let mut fitted = Vec::with_capacity(plan.selectors.len());
+    for sel in &plan.selectors {
+        let mut read_as = sel.clone();
+        let range = lattice_range(sel, levels, width);
+        if let Some(range_ms) = range {
+            read_as.range_ms = Some(range_ms);
         }
-        eligible(&s) && route(&s, &epp, levels, width).is_some()
-    });
-    fits.then_some(Lattice { width, until_ms })
+        if !eligible(&read_as) {
+            return None;
+        }
+        fitted.push(routes.route_once(&read_as, &epp, width)?);
+        ranges.push(range);
+    }
+    let grid = LatticeGrid {
+        start_ms: i64::try_from(g0).ok()?,
+        t_last_ms: i64::try_from(t_last).ok()?,
+        ranges,
+        routes: fitted,
+    };
+    Some((Lattice { width, until_ms }, grid))
 }
 
 /// Plan section 3 and issue #18 follow-up R3: the largest level of width
 /// at most `res` that the selector's time and range fit, or `None`.
-pub fn route(sel: &SelectorSpec, p: &PlanParams, levels: &Levels, res: i64) -> Option<Route> {
+pub fn route(sel: &SelectorSpec, params: &PlanParams, levels: &Levels, res: i64) -> Option<Route> {
+    #[cfg(test)]
+    route_probe::CALLS.with(|c| c.set(c.get() + 1));
     let use_ = sel.rollup_use?;
     if excluded(sel) {
         return None;
     }
-    let (index, level) = levels.levels.iter().enumerate().rev().find(|(_, l)| {
-        l.res_ms > 0
-            && l.res_ms <= res
-            && fits(sel, p, use_, l.res_ms, min_buckets(levels, use_, l.res_ms))
-    })?;
+    let (index, level) = levels
+        .levels
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, candidate)| {
+            candidate.res_ms > 0
+                && candidate.res_ms <= res
+                && fits(
+                    sel,
+                    params,
+                    use_,
+                    candidate.res_ms,
+                    min_buckets(levels, use_, candidate.res_ms),
+                )
+        })?;
     Some(Route {
         level: index,
         res_ms: level.res_ms,
@@ -579,26 +650,21 @@ pub fn route(sel: &SelectorSpec, p: &PlanParams, levels: &Levels, res: i64) -> O
 /// ends on the level's bucket ends, and the range is a whole number of
 /// buckets, at least one, or `min_buckets` for a counter (`counter_buckets`
 /// under 720 s).
-fn fits(sel: &SelectorSpec, p: &PlanParams, use_: RollupUse, res: i64, buckets: i64) -> bool {
+fn fits(sel: &SelectorSpec, params: &PlanParams, use_: RollupUse, res: i64, buckets: i64) -> bool {
     let range = match (sel.range_ms, use_) {
         (None, _) => true,
         (Some(r), RollupUse::Counter) => r.rem_euclid(res) == 0 && r >= buckets * res,
         (Some(r), _) => r.rem_euclid(res) == 0 && r >= res,
     };
-    fits_time(sel, p, res) && range
+    fits_time(sel, params, res) && range
 }
 
 /// G2: every window of the selector ends on a bucket end of the level of
-/// width `res`: the `@` time less the offset, or `start` less the offset
-/// and the step, are whole numbers of buckets.
-fn fits_time(sel: &SelectorSpec, p: &PlanParams, res: i64) -> bool {
-    match sel.at_ms {
-        Some(t) => (t - sel.offset_ms).rem_euclid(res) == 0,
-        None => {
-            (p.start_ms - sel.fetch.total_offset_ms).rem_euclid(res) == 0
-                && (p.step_ms == 0 || p.step_ms.rem_euclid(res) == 0)
-        }
-    }
+/// width `res`: the time it is read at for the first step, and how far a
+/// step moves that time, are whole numbers of buckets.
+fn fits_time(sel: &SelectorSpec, params: &PlanParams, res: i64) -> bool {
+    sel.data_time(params.start_ms).rem_euclid(i128::from(res)) == 0
+        && sel.data_step(params.step_ms).rem_euclid(res) == 0
 }
 
 /// Plan Q5: what keeps a selector on raw whatever its step and range.
@@ -615,210 +681,6 @@ fn excluded(sel: &SelectorSpec) -> bool {
 /// its series were found (issue #18 follow-up, R4).
 pub fn eligible(sel: &SelectorSpec) -> bool {
     sel.metric_name.is_some() && sel.name_matchers.is_empty() && !excluded(sel)
-}
-
-/// Issue #810 (D11): the tables one routed statement reads.
-#[derive(Debug, Clone, Copy)]
-pub struct RoutedTables<'a> {
-    /// The route's level table.
-    pub level: &'a str,
-    pub samples: &'a str,
-    pub hist: &'a str,
-    pub labels: &'a str,
-    /// Issue #836: the expression naming the shard a level row was read
-    /// from, `_shard_num` over a distributed table, else `1`.
-    pub shard: &'a str,
-}
-
-/// Issue #810 (D11): the windows one routed statement reads.
-#[derive(Debug, Clone, Copy)]
-pub struct RoutedWindow {
-    /// `(lo, hi]`, the selector's fetch window, `hi` at `t_last` less the
-    /// offset (D3).
-    pub level: (i64, i64),
-    /// `(rlo, rhi]`, the selector's window in the routing-off plan.
-    pub raw: (i64, i64),
-}
-
-/// Issue #810 (D9, addendum r6): what a routed statement reads.
-#[derive(Debug, Clone, Copy)]
-pub enum RoutedFetch<'a> {
-    /// The level arm, and the raw arms gated on `hist_n`: the statement's
-    /// own series' native-histogram samples, named as it reads them, and
-    /// `others`', each another routed selector's listed condition. The
-    /// `others` are dropped when the statement would pass the text cap.
-    Gated { others: &'a [&'a str] },
-    /// The raw arms alone, ungated: a selector read again raw.
-    Raw,
-}
-
-/// Issue #810 (addendum r6): one routed selector's native-histogram
-/// samples over its raw window, its series named by `series` (a literal
-/// list, or an ID statement on lines of its own).
-pub fn hist_part(series: &str, (rlo, rhi): (i64, i64)) -> String {
-    format!("(fingerprint IN ({series}) AND unix_milli > {rlo} AND unix_milli <= {rhi})")
-}
-
-/// Issue #810 (D11): `metric_hist_samples`' value columns as one tuple.
-pub const HIST_TUPLE: &str = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
-Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)";
-
-/// Issue #904 part 5: [`HIST_TUPLE`] with one more element, a `String`
-/// that carries a series' label text on the labels branch of a raw read.
-pub const HIST_TUPLE_L: &str = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
-Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)";
-
-/// Issue #810 (D11): one routed selector's one statement, and whether it
-/// names its series by `ids` (with the labels arm) rather than `known`.
-/// `known` is used when the statement it renders is under `text_cap`,
-/// measured over its escaped text as the dispatcher measures it.
-#[allow(clippy::too_many_arguments)]
-pub fn routed_fetch(
-    tenant: &Tenant,
-    tables: &RoutedTables<'_>,
-    name: &str,
-    window: &RoutedWindow,
-    fetch: RoutedFetch<'_>,
-    known: Option<&str>,
-    ids: &str,
-    text_cap: u64,
-) -> (String, bool) {
-    let fits =
-        |sql: &str| (crate::logql::exec::escape_query_placeholders(sql).len() as u64) < text_cap;
-    let others: &[&str] = match fetch {
-        RoutedFetch::Gated { others } => others,
-        RoutedFetch::Raw => &[],
-    };
-    // The statement's own form first, by the list's fit; then the others'
-    // lists, kept only while the statement fits.
-    let mut forms: Vec<(Option<&str>, &[&str])> = Vec::with_capacity(4);
-    if let Some(list) = known {
-        if !others.is_empty() {
-            forms.push((Some(list), others));
-        }
-        forms.push((Some(list), &[]));
-    }
-    if !others.is_empty() {
-        forms.push((None, others));
-    }
-    let last = (None, &[][..]);
-    for (list, with) in forms {
-        let sql = routed_statement(tenant, tables, name, window, fetch, list, ids, with);
-        if fits(&sql) {
-            return (sql, list.is_none());
-        }
-    }
-    (
-        routed_statement(tenant, tables, name, window, fetch, last.0, ids, last.1),
-        true,
-    )
-}
-
-/// Plan section 2.3: the level arm, the raw arms (read only with
-/// `hist_n > 0`), with no list the labels arm, and `hist_n`'s own row.
-/// Read again raw (addendum r6): the raw arms alone, ungated, and with no
-/// list the labels arm. Issue #836: the level arm's scan also returns the
-/// level's run rows overlapping the window (ID `0`, with their shard), so
-/// the replica that answers a shard's data rows answers its built point.
-#[allow(clippy::too_many_arguments)]
-fn routed_statement(
-    tenant: &Tenant,
-    tables: &RoutedTables<'_>,
-    name: &str,
-    window: &RoutedWindow,
-    fetch: RoutedFetch<'_>,
-    known: Option<&str>,
-    ids: &str,
-    others: &[&str],
-) -> String {
-    let org = tenant.sql_literal();
-    let (lo, hi) = window.level;
-    let (rlo, rhi) = window.raw;
-    let hist = format!("Array({HIST_TUPLE})");
-    let (level_filter, raw_filter) = match known {
-        Some(list) => (
-            format!("fingerprint IN ({list})"),
-            format!("fingerprint IN ({list})"),
-        ),
-        None => (
-            format!("fingerprint GLOBAL IN (\n{ids}\n)"),
-            format!("fingerprint IN (\n{ids}\n)"),
-        ),
-    };
-    let labels_arm = match known {
-        Some(_) => String::new(),
-        None => format!(
-            "  UNION ALL
-  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,
-         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], '{hist}') AS h, labels, toUInt32(0) AS shard
-  FROM (
-{}
-  )
-",
-            super::sql::series_labels_by_fingerprint(
-                tenant,
-                tables.labels,
-                &[name.to_string()],
-                ids
-            )
-        ),
-    };
-    let raw_arms = |gate: &str| {
-        format!(
-            "  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,
-         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], '{hist}') AS h, '' AS labels, toUInt32(0) AS shard
-  FROM {samples}
-  WHERE org_id = {org} AND unix_milli > {rlo} AND unix_milli <= {rhi} AND {raw_filter}{gate}
-  UNION ALL
-  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,
-         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,
-         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,
-                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,
-                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), '{HIST_TUPLE}')] AS h, '' AS labels, toUInt32(0) AS shard
-  FROM {hist_table} AS hs
-  WHERE hs.org_id = {org} AND hs.unix_milli > {rlo} AND hs.unix_milli <= {rhi} AND {raw_filter}{gate}
-",
-            samples = tables.samples,
-            hist_table = tables.hist,
-        )
-    };
-    if let RoutedFetch::Raw = fetch {
-        return format!(
-            "SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (
-{}{labels_arm})
-ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
-            raw_arms("")
-        );
-    }
-    // The statement's own series as it names them, then the others'.
-    let own = match known {
-        Some(list) => hist_part(list, (rlo, rhi)),
-        None => hist_part(&format!("\n{ids}\n"), (rlo, rhi)),
-    };
-    let hist_where = std::iter::once(own.as_str())
-        .chain(others.iter().copied())
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    format!(
-        "WITH ifNull((SELECT count() FROM {hist_table} WHERE org_id = {org} AND ({hist_where})), 0) AS hist_n
-SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (
-  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,
-         CAST([], '{hist}') AS h, '' AS labels, toUInt32({shard}) AS shard
-  FROM {level}
-  WHERE kind = 0 AND org_id = {org} AND t_end > {lo} AND t_end <= {hi} AND {level_filter} AND hist_n = 0
-     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
-  UNION ALL
-{}{labels_arm}  UNION ALL
-  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,
-         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], '{hist}') AS h, '' AS labels,
-         toUInt32(0) AS shard
-)
-ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
-        raw_arms(" AND hist_n > 0"),
-        hist_table = tables.hist,
-        level = tables.level,
-        shard = tables.shard,
-    )
 }
 
 /// One histogram sample of a routed statement's arm 1, in
@@ -841,36 +703,36 @@ pub struct HistTuple {
 }
 
 impl<'de> Deserialize<'de> for HistTuple {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct HistTupleVisitor;
+        impl<'de> serde::de::Visitor<'de> for HistTupleVisitor {
             type Value = HistTuple;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a histogram sample tuple of 13 elements")
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a histogram sample tuple of 13 elements")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
-                mut a: A,
+                mut elements: A,
             ) -> Result<HistTuple, A::Error> {
                 let missing = |i| serde::de::Error::invalid_length(i, &self);
                 Ok(HistTuple {
-                    schema: a.next_element()?.ok_or_else(|| missing(0))?,
-                    zero_threshold: a.next_element()?.ok_or_else(|| missing(1))?,
-                    zero_count: a.next_element()?.ok_or_else(|| missing(2))?,
-                    count: a.next_element()?.ok_or_else(|| missing(3))?,
-                    sum: a.next_element()?.ok_or_else(|| missing(4))?,
-                    pos_span_offsets: a.next_element()?.ok_or_else(|| missing(5))?,
-                    pos_span_lengths: a.next_element()?.ok_or_else(|| missing(6))?,
-                    pos_bucket_deltas: a.next_element()?.ok_or_else(|| missing(7))?,
-                    neg_span_offsets: a.next_element()?.ok_or_else(|| missing(8))?,
-                    neg_span_lengths: a.next_element()?.ok_or_else(|| missing(9))?,
-                    neg_bucket_deltas: a.next_element()?.ok_or_else(|| missing(10))?,
-                    custom_values: a.next_element()?.ok_or_else(|| missing(11))?,
-                    counter_reset_hint: a.next_element()?.ok_or_else(|| missing(12))?,
+                    schema: elements.next_element()?.ok_or_else(|| missing(0))?,
+                    zero_threshold: elements.next_element()?.ok_or_else(|| missing(1))?,
+                    zero_count: elements.next_element()?.ok_or_else(|| missing(2))?,
+                    count: elements.next_element()?.ok_or_else(|| missing(3))?,
+                    sum: elements.next_element()?.ok_or_else(|| missing(4))?,
+                    pos_span_offsets: elements.next_element()?.ok_or_else(|| missing(5))?,
+                    pos_span_lengths: elements.next_element()?.ok_or_else(|| missing(6))?,
+                    pos_bucket_deltas: elements.next_element()?.ok_or_else(|| missing(7))?,
+                    neg_span_offsets: elements.next_element()?.ok_or_else(|| missing(8))?,
+                    neg_span_lengths: elements.next_element()?.ok_or_else(|| missing(9))?,
+                    neg_bucket_deltas: elements.next_element()?.ok_or_else(|| missing(10))?,
+                    custom_values: elements.next_element()?.ok_or_else(|| missing(11))?,
+                    counter_reset_hint: elements.next_element()?.ok_or_else(|| missing(12))?,
                 })
             }
         }
-        d.deserialize_tuple(13, V)
+        deserializer.deserialize_tuple(13, HistTupleVisitor)
     }
 }
 
@@ -884,38 +746,38 @@ pub struct LabelledHistTuple {
 }
 
 impl<'de> Deserialize<'de> for LabelledHistTuple {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LabelledHistVisitor;
+        impl<'de> serde::de::Visitor<'de> for LabelledHistVisitor {
             type Value = LabelledHistTuple;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a histogram sample tuple of 14 elements")
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a histogram sample tuple of 14 elements")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
-                mut a: A,
+                mut elements: A,
             ) -> Result<LabelledHistTuple, A::Error> {
                 let missing = |i| serde::de::Error::invalid_length(i, &self);
                 let hist = HistTuple {
-                    schema: a.next_element()?.ok_or_else(|| missing(0))?,
-                    zero_threshold: a.next_element()?.ok_or_else(|| missing(1))?,
-                    zero_count: a.next_element()?.ok_or_else(|| missing(2))?,
-                    count: a.next_element()?.ok_or_else(|| missing(3))?,
-                    sum: a.next_element()?.ok_or_else(|| missing(4))?,
-                    pos_span_offsets: a.next_element()?.ok_or_else(|| missing(5))?,
-                    pos_span_lengths: a.next_element()?.ok_or_else(|| missing(6))?,
-                    pos_bucket_deltas: a.next_element()?.ok_or_else(|| missing(7))?,
-                    neg_span_offsets: a.next_element()?.ok_or_else(|| missing(8))?,
-                    neg_span_lengths: a.next_element()?.ok_or_else(|| missing(9))?,
-                    neg_bucket_deltas: a.next_element()?.ok_or_else(|| missing(10))?,
-                    custom_values: a.next_element()?.ok_or_else(|| missing(11))?,
-                    counter_reset_hint: a.next_element()?.ok_or_else(|| missing(12))?,
+                    schema: elements.next_element()?.ok_or_else(|| missing(0))?,
+                    zero_threshold: elements.next_element()?.ok_or_else(|| missing(1))?,
+                    zero_count: elements.next_element()?.ok_or_else(|| missing(2))?,
+                    count: elements.next_element()?.ok_or_else(|| missing(3))?,
+                    sum: elements.next_element()?.ok_or_else(|| missing(4))?,
+                    pos_span_offsets: elements.next_element()?.ok_or_else(|| missing(5))?,
+                    pos_span_lengths: elements.next_element()?.ok_or_else(|| missing(6))?,
+                    pos_bucket_deltas: elements.next_element()?.ok_or_else(|| missing(7))?,
+                    neg_span_offsets: elements.next_element()?.ok_or_else(|| missing(8))?,
+                    neg_span_lengths: elements.next_element()?.ok_or_else(|| missing(9))?,
+                    neg_bucket_deltas: elements.next_element()?.ok_or_else(|| missing(10))?,
+                    custom_values: elements.next_element()?.ok_or_else(|| missing(11))?,
+                    counter_reset_hint: elements.next_element()?.ok_or_else(|| missing(12))?,
                 };
-                let labels = a.next_element()?.ok_or_else(|| missing(13))?;
+                let labels = elements.next_element()?.ok_or_else(|| missing(13))?;
                 Ok(LabelledHistTuple { hist, labels })
             }
         }
-        d.deserialize_tuple(14, V)
+        deserializer.deserialize_tuple(14, LabelledHistVisitor)
     }
 }
 
@@ -924,7 +786,8 @@ impl<'de> Deserialize<'de> for LabelledHistTuple {
 pub struct RoutedRow {
     pub arm: u8,
     pub fingerprint: Fingerprint,
-    pub t: i64,
+    #[serde(rename = "t")]
+    pub time_or_count: i64,
     pub t_last: i64,
     pub last: f64,
     pub min: f64,
@@ -933,11 +796,43 @@ pub struct RoutedRow {
     pub count: u32,
     pub inc: f64,
     pub flags: u8,
-    pub h: Vec<HistTuple>,
+    #[serde(rename = "h")]
+    pub hists: Vec<HistTuple>,
     pub labels: String,
     /// Issue #836: on a run row (`arm` 0, ID `0`), the shard it was read
     /// from.
     pub shard: u32,
+}
+
+/// Issue #989 step 5.1: the routed statement's arms, one predicate each.
+/// Arm 0, a level point: not a run row.
+pub fn routed_is_level(row: &RoutedRow) -> bool {
+    row.arm == 0 && row.fingerprint != super::exec::RUN_ROW_ID
+}
+
+/// Arm 0, a run row (issue #836): the newest built bucket of a shard.
+pub fn routed_is_run(row: &RoutedRow) -> bool {
+    row.arm == 0 && row.fingerprint == super::exec::RUN_ROW_ID
+}
+
+/// Arm 1, a raw native histogram sample.
+pub fn routed_is_raw_hist(row: &RoutedRow) -> bool {
+    row.arm == 1
+}
+
+/// Arm 2, a series' labels.
+pub fn routed_is_labels(row: &RoutedRow) -> bool {
+    row.arm == 2
+}
+
+/// Arm 3, a raw float sample.
+pub fn routed_is_raw_float(row: &RoutedRow) -> bool {
+    row.arm == 3
+}
+
+/// Arm 4, the window's histogram count (`hist_n`, D9).
+pub fn routed_is_hist_n(row: &RoutedRow) -> bool {
+    row.arm == 4
 }
 
 /// One data row of a level, as a routed statement's level arm returns it.
@@ -960,10 +855,14 @@ pub struct LevelRow {
 /// Sorted, disjoint, left-open right-closed intervals `(a, b]`.
 pub type Intervals = Vec<(i64, i64)>;
 
-/// `a` and `b` both.
-pub fn intersect(a: &[(i64, i64)], b: &[(i64, i64)]) -> Intervals {
-    let merged = |x: &[(i64, i64)]| {
-        let mut all: Vec<(i64, i64)> = x.iter().copied().filter(|(lo, hi)| lo < hi).collect();
+/// `left` and `right` both.
+pub fn intersect(left: &[(i64, i64)], right: &[(i64, i64)]) -> Intervals {
+    let merged = |intervals: &[(i64, i64)]| {
+        let mut all: Vec<(i64, i64)> = intervals
+            .iter()
+            .copied()
+            .filter(|(lo, hi)| lo < hi)
+            .collect();
         all.sort_unstable();
         let mut out: Intervals = Vec::new();
         for (lo, hi) in all {
@@ -974,13 +873,13 @@ pub fn intersect(a: &[(i64, i64)], b: &[(i64, i64)]) -> Intervals {
         }
         out
     };
-    let b = merged(b);
+    let right = merged(right);
     let mut out = Vec::new();
-    for &(lo, hi) in &merged(a) {
-        for &(c, d) in &b {
-            let (x, y) = (lo.max(c), hi.min(d));
-            if x < y {
-                out.push((x, y));
+    for &(lo, hi) in &merged(left) {
+        for &(other_lo, other_hi) in &right {
+            let (from, to) = (lo.max(other_lo), hi.min(other_hi));
+            if from < to {
+                out.push((from, to));
             }
         }
     }
@@ -992,7 +891,7 @@ pub fn intersect(a: &[(i64, i64)], b: &[(i64, i64)]) -> Intervals {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Piece {
     Level { res_ms: i64, row: LevelRow },
-    Raw { t_ms: i64, v: f64 },
+    Raw { t_ms: i64, value: f64 },
 }
 
 impl Piece {
@@ -1070,8 +969,8 @@ pub fn assemble(
         counter(seq, &mut out);
         return (out, None);
     }
-    for t in seq {
-        match t {
+    for element in seq {
+        match element {
             Tagged::Raw(s) => out.push(s.clone()),
             Tagged::Level { row, .. } => level_points(use_, row, &mut out),
         }
@@ -1084,74 +983,214 @@ pub const FLAG_STALE_END: u8 = 1;
 /// The bucket holds a NaN that is not a stale marker.
 pub const FLAG_NAN: u8 = 2;
 
+/// P4b: one event a level row gives its series under `Last`, in order: the
+/// one definition both the routed read's decoder (`level_points`) and the
+/// pushed level statement (`render::routed::last_events`) consume. Each
+/// event's presence condition ([`LastEvent::when`]), time column
+/// ([`LastEvent::time`]) and value ([`LastEvent::value`]) are defined here once, as data both paths read.
+#[derive(Debug, Clone, Copy)]
+pub enum LastEvent {
+    /// The bucket's last reading, at `t_last`, when the bucket has one.
+    Reading,
+    /// A stale marker at the bucket's end, when the bucket ended on one.
+    StaleEnd,
+}
+
+/// P4b: `Last`'s events, in the order a series meets them.
+pub const LAST_EVENTS: [LastEvent; 2] = [LastEvent::Reading, LastEvent::StaleEnd];
+
+/// P4b: a level row's time column an event reads (its text:
+/// `render::routed::level_time`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelTime {
+    /// `t_last`: the bucket's last reading.
+    Last,
+    /// `t_end`: the bucket's end.
+    End,
+}
+
+impl LevelTime {
+    fn of(self, row: &LevelRow) -> i64 {
+        match self {
+            LevelTime::Last => row.t_last,
+            LevelTime::End => row.t_end,
+        }
+    }
+}
+
+/// P4b: when a level row holds an event: a time column is set, a flag bit
+/// is, or the bucket counts a number (its text:
+/// `render::routed::level_when`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelWhen {
+    /// The column is above 0.
+    Set(LevelTime),
+    /// `flags` has this bit.
+    Flag(u8),
+    /// `count` is above 0: the bucket has a sample that is a number.
+    Counted,
+}
+
+impl LevelWhen {
+    fn holds(self, row: &LevelRow) -> bool {
+        match self {
+            LevelWhen::Set(t) => t.of(row) > 0,
+            LevelWhen::Flag(bit) => row.flags & bit != 0,
+            LevelWhen::Counted => row.count > 0,
+        }
+    }
+}
+
+impl LastEvent {
+    /// When a row holds this event.
+    pub const fn when(self) -> LevelWhen {
+        match self {
+            LastEvent::Reading => LevelWhen::Set(LevelTime::Last),
+            LastEvent::StaleEnd => LevelWhen::Flag(FLAG_STALE_END),
+        }
+    }
+
+    /// The column this event's time is.
+    pub const fn time(self) -> LevelTime {
+        match self {
+            LastEvent::Reading => LevelTime::Last,
+            LastEvent::StaleEnd => LevelTime::End,
+        }
+    }
+
+    /// What the event is worth: `None` for the stale marker, which no column
+    /// holds.
+    pub const fn value(self) -> Option<LevelValue> {
+        match self {
+            LastEvent::Reading => Some(LevelValue::Last),
+            LastEvent::StaleEnd => None,
+        }
+    }
+}
+
+/// Issue #989 step P7a: what a level row's point is worth (its text:
+/// `render::routed::level_value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelValue {
+    Last,
+    Max,
+    Min,
+    Sum,
+    /// `sum` over `count`.
+    Mean,
+    Nan,
+}
+
+impl LevelValue {
+    fn of(self, row: &LevelRow) -> f64 {
+        match self {
+            LevelValue::Last => row.last,
+            LevelValue::Max => row.max,
+            LevelValue::Min => row.min,
+            LevelValue::Sum => row.sum,
+            LevelValue::Mean => row.sum / f64::from(row.count),
+            LevelValue::Nan => f64::NAN,
+        }
+    }
+}
+
+/// Issue #989 step P7a: the one sample a level row gives a range function,
+/// at `time`: the first of `values` whose condition holds, or none. The one
+/// definition the routed read's decoder (`level_points`) and the pushed
+/// statement (`render::grouped`) consume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelSample {
+    pub time: LevelTime,
+    pub values: &'static [(LevelWhen, LevelValue)],
+}
+
+impl LevelSample {
+    /// `use_`'s. `None` for the counter, whose points are made of the rows
+    /// before it too. `Last` gives a range function its reading and not the
+    /// stale marker after it, which is in no window.
+    pub fn of(use_: RollupUse) -> Option<Self> {
+        const NAN: LevelWhen = LevelWhen::Flag(FLAG_NAN);
+        const LAST: LevelValue = LastEvent::Reading.value().expect("a reading's");
+        const READING: LevelWhen = LastEvent::Reading.when();
+        // Every sample that is not a stale marker is NaN: `last` is the last
+        // of them, its payload kept.
+        let (time, values): (_, &'static [_]) = match use_ {
+            RollupUse::Last => (LastEvent::Reading.time(), &[(READING, LAST)]),
+            RollupUse::Max => (
+                LevelTime::End,
+                &[(LevelWhen::Counted, LevelValue::Max), (NAN, LAST)],
+            ),
+            RollupUse::Min => (
+                LevelTime::End,
+                &[(LevelWhen::Counted, LevelValue::Min), (NAN, LAST)],
+            ),
+            RollupUse::Sum => (
+                LevelTime::End,
+                &[
+                    (NAN, LevelValue::Nan),
+                    (LevelWhen::Counted, LevelValue::Sum),
+                ],
+            ),
+            RollupUse::Avg => (
+                LevelTime::End,
+                &[
+                    (NAN, LevelValue::Nan),
+                    (LevelWhen::Counted, LevelValue::Mean),
+                ],
+            ),
+            RollupUse::Counter => return None,
+        };
+        Some(LevelSample { time, values })
+    }
+
+    fn read(self, row: &LevelRow) -> Option<Sample> {
+        let (_, value) = self.values.iter().find(|(when, _)| when.holds(row))?;
+        Some(Sample::float(self.time.of(row), value.of(row)))
+    }
+}
+
 /// Plan r9 section 3 and r10 section 1: the points one level row gives
 /// for a use other than the counter, so a stale marker and a NaN read as
 /// they do raw.
 fn level_points(use_: RollupUse, row: &LevelRow, out: &mut Vec<Sample>) {
-    let nan = row.flags & FLAG_NAN != 0;
     match use_ {
         RollupUse::Last => {
-            if row.t_last > 0 {
-                out.push(Sample::float(row.t_last, row.last));
-            }
-            if row.flags & FLAG_STALE_END != 0 {
-                out.push(Sample::float(row.t_end, f64::from_bits(STALE_NAN_BITS)));
-            }
-        }
-        RollupUse::Max | RollupUse::Min => {
-            if row.count > 0 {
-                let v = if use_ == RollupUse::Max {
-                    row.max
-                } else {
-                    row.min
-                };
-                out.push(Sample::float(row.t_end, v));
-            } else if nan {
-                // Every sample that is not a stale marker is NaN: `last` is
-                // the last of them, its payload kept.
-                out.push(Sample::float(row.t_end, row.last));
+            for event in LAST_EVENTS {
+                if event.when().holds(row) {
+                    let stale = f64::from_bits(STALE_NAN_BITS);
+                    let value = event.value().map_or(stale, |value| value.of(row));
+                    out.push(Sample::float(event.time().of(row), value));
+                }
             }
         }
-        RollupUse::Sum | RollupUse::Avg => {
-            if nan {
-                out.push(Sample::float(row.t_end, f64::NAN));
-            } else if row.count > 0 {
-                let v = if use_ == RollupUse::Sum {
-                    row.sum
-                } else {
-                    row.sum / f64::from(row.count)
-                };
-                out.push(Sample::float(row.t_end, v));
-            }
-        }
-        RollupUse::Counter => {}
+        _ => out.extend(LevelSample::of(use_).and_then(|sample| sample.read(row))),
     }
 }
 
-/// Plan section 5's counter: one value `c` that never resets, folded over
-/// the merged sequence in time order. A level row adds its `inc`, which
-/// counts the step from the last sample before its bucket; a raw sample
-/// adds `v − p`, or `v` on a drop, `p` the previous raw value or the last
-/// level row's `last`. The first element starts `c` at its own value. A
-/// NaN value, stale marker or not, passes through as itself and moves
-/// neither `c` nor `p`.
+/// Plan section 5's counter: one value `total` that never resets, folded
+/// over the merged sequence in time order. A level row adds its `inc`,
+/// which counts the step from the last sample before its bucket; a raw
+/// sample adds `value − previous`, or `value` on a drop, `previous` the
+/// previous raw value or the last level row's `last`. The first element
+/// starts `total` at its own value. A NaN value, stale marker or not,
+/// passes through as itself and moves neither `total` nor `previous`.
 fn counter(seq: &[Tagged], out: &mut Vec<Sample>) {
-    let mut c: Option<f64> = None;
-    let mut p: Option<f64> = None;
-    for t in seq {
-        match t {
+    let mut total: Option<f64> = None;
+    let mut previous: Option<f64> = None;
+    for element in seq {
+        match element {
             Tagged::Level { row, .. } if row.t_last == 0 => {
                 // No sample that is not a stale marker: no point; its
                 // increase, 0, still counts (plan r9 section 3).
-                if let Some(x) = c {
-                    c = Some(x + row.inc);
+                if let Some(so_far) = total {
+                    total = Some(so_far + row.inc);
                 }
             }
             Tagged::Level { res_ms, row } => {
-                // Issue #863: the start point is `c` before this row, not
+                // Issue #863: the start point is `total` before this row, not
                 // `now − inc`, which can round below the previous point.
-                let before = c;
-                let now = match c {
+                let before = total;
+                let now = match total {
                     Some(c) => c + row.inc,
                     None if row.last.is_nan() => {
                         out.push(Sample::float(row.t_last, row.last));
@@ -1159,7 +1198,7 @@ fn counter(seq: &[Tagged], out: &mut Vec<Sample>) {
                     }
                     None => row.last,
                 };
-                c = Some(now);
+                total = Some(now);
                 if row.last.is_nan() {
                     out.push(Sample::float(row.t_last, row.last));
                     continue;
@@ -1169,23 +1208,23 @@ fn counter(seq: &[Tagged], out: &mut Vec<Sample>) {
                     out.push(Sample::float(row.t_end - res_ms + 1, start));
                 }
                 out.push(Sample::float(row.t_last, now));
-                p = Some(row.last);
+                previous = Some(row.last);
             }
-            Tagged::Raw(s) => {
-                let v = s.v;
-                if s.h.is_some() || v.is_nan() {
-                    out.push(s.clone());
+            Tagged::Raw(sample) => {
+                let value = sample.v;
+                if sample.h.is_some() || value.is_nan() {
+                    out.push(sample.clone());
                     continue;
                 }
-                let now = match (c, p) {
-                    (Some(c), Some(p)) if v >= p => c + (v - p),
-                    (Some(c), Some(_)) => c + v,
+                let now = match (total, previous) {
+                    (Some(c), Some(p)) if value >= p => c + (value - p),
+                    (Some(c), Some(_)) => c + value,
                     (Some(c), None) => c,
-                    (None, _) => v,
+                    (None, _) => value,
                 };
-                c = Some(now);
-                p = Some(v);
-                out.push(Sample::float(s.t_ms, now));
+                total = Some(now);
+                previous = Some(value);
+                out.push(Sample::float(sample.t_ms, now));
             }
         }
     }
@@ -1233,16 +1272,17 @@ pub fn promql_duration_text(ms: i64) -> String {
     out
 }
 
-/// The column a use reads, as explain names it.
+/// The column a use reads, as explain names it: the counter's two, or the
+/// one a bucket that counts a number gives.
 pub fn column_of(use_: RollupUse) -> &'static str {
-    match use_ {
-        RollupUse::Last => "last",
-        RollupUse::Max => "max",
-        RollupUse::Min => "min",
-        RollupUse::Sum => "sum",
-        RollupUse::Avg => "sum / count",
-        RollupUse::Counter => "last, inc",
-    }
+    let reading = |sample: LevelSample| {
+        let of = sample
+            .values
+            .iter()
+            .find(|(when, _)| *when != LevelWhen::Flag(FLAG_NAN));
+        super::render::routed::level_value(of.expect("a reading").1)
+    };
+    LevelSample::of(use_).map_or("last, inc", reading)
 }
 
 /// The settings of every statement the level discovery sends, its replica
@@ -1251,8 +1291,32 @@ pub(crate) fn level_settings() -> QuerySettings {
     QuerySettings::new().set("log_comment", "background:rollup-levels")
 }
 
+/// Tests only (issue #989 step 2.2): the [`LevelSlot::get`] calls on this
+/// thread.
+#[cfg(test)]
+pub(crate) mod slot_probe {
+    thread_local! {
+        pub(crate) static GETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+}
+
+/// Issue #989 step 2.1, tests only: the [`route`] evaluations on this
+/// thread.
+#[cfg(test)]
+pub(crate) mod route_probe {
+    thread_local! {
+        pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::metrics::render::names::Named;
+    use crate::metrics::render::routed::{
+        HIST_TUPLE, HIST_TUPLE_L, RoutedTables, RoutedWindow, routed_again, routed_fetch,
+    };
+    use pulsus_model::Tenant;
+
     /// U43 (issue #778, addendum 6): the level discovery's statements name
     /// their task, so none is taken for a request's.
     #[test]
@@ -1290,6 +1354,233 @@ mod tests {
         assert_eq!(slot.get().as_deref(), Some(&lv), "the levels are kept");
         assert_eq!(slot.replicas(), Some(rows2), "the replica rows still move");
         assert_eq!(slot.failures(), 1);
+    }
+
+    /// T-P4b-3's level rows `(t_end, t_last, last bits, flags)`: `flags` 0,
+    /// 1, 2 and 3, `t_last` 0, and a reading that is a stale marker; the
+    /// cluster suite sends the same rows through `last_events()`.
+    pub(crate) const P4B_3_ROWS: [(i64, i64, u64, u8); 7] = [
+        (60_000, 45_000, 0x3ff8_0000_0000_0000, 0),
+        (120_000, 105_000, 0x4004_0000_0000_0000, 1),
+        (180_000, 165_000, 0x7ff8_0000_0000_0001, 2),
+        (240_000, 225_000, 0x7ff8_0000_0000_0001, 3),
+        (300_000, 0, 0, 1),
+        (360_000, 0, 0, 0),
+        (420_000, 405_000, STALE_NAN_BITS, 0),
+    ];
+
+    /// T-P4b-3: each row's `Last` events `(time, value bits, stale)`, in
+    /// order: the reading at `t_last` when `t_last > 0` (stale iff its bits
+    /// are the stale marker), then a stale event at `t_end` when `flags & 1`.
+    pub(crate) const P4B_3_EVENTS: [&[(i64, u64, bool)]; 7] = [
+        &[(45_000, 0x3ff8_0000_0000_0000, false)],
+        &[
+            (105_000, 0x4004_0000_0000_0000, false),
+            (120_000, STALE_NAN_BITS, true),
+        ],
+        &[(165_000, 0x7ff8_0000_0000_0001, false)],
+        &[
+            (225_000, 0x7ff8_0000_0000_0001, false),
+            (240_000, STALE_NAN_BITS, true),
+        ],
+        &[(300_000, STALE_NAN_BITS, true)],
+        &[],
+        &[(405_000, STALE_NAN_BITS, true)],
+    ];
+
+    /// **T-P4b-3**: `level_points(Last)` gives each row's events as
+    /// [`P4B_3_EVENTS`] holds them: the same times, the value bits on value
+    /// rows, the stale events.
+    #[test]
+    fn t_p4b_3_last_gives_each_rows_events() {
+        let mut failures = Vec::new();
+        for (row, want) in P4B_3_ROWS.iter().zip(P4B_3_EVENTS) {
+            let (t_end, t_last, bits, flags) = *row;
+            let level = LevelRow {
+                fingerprint: Fingerprint::from_raw(7),
+                t_end,
+                t_last,
+                last: f64::from_bits(bits),
+                min: 0.0,
+                max: 0.0,
+                sum: 0.0,
+                count: 1,
+                inc: 0.0,
+                flags,
+            };
+            let mut out = Vec::new();
+            level_points(RollupUse::Last, &level, &mut out);
+            let got: Vec<(i64, u64, bool)> = out
+                .iter()
+                .map(|s| (s.t_ms, s.v.to_bits(), s.v.to_bits() == STALE_NAN_BITS))
+                .collect();
+            if got != want {
+                failures.push(format!("{row:?}: {got:x?}, want {want:x?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P7a-4** (issue #989 step P7a): the one sample a level row gives a
+    /// range function, for each use and each kind of bucket: the decoder's
+    /// points, and the text the pushed statement reads the row by.
+    #[test]
+    fn t_p7a_4_a_level_row_gives_each_range_function_one_sample() {
+        let payload = f64::from_bits(0x7ff8_0000_0000_0007);
+        let row = |t_last, last, count, flags| LevelRow {
+            fingerprint: Fingerprint::from_raw(7),
+            t_end: 60_000,
+            t_last,
+            last,
+            min: 1.5,
+            max: 9.5,
+            sum: 21.0,
+            count,
+            inc: 0.0,
+            flags,
+        };
+        // Numbers alone; numbers and a NaN; NaN alone; numbers, then a stale
+        // marker; stale markers alone.
+        let rows = [
+            row(45_000, 4.5, 4, 0),
+            row(45_000, 4.5, 4, FLAG_NAN),
+            row(45_000, payload, 0, FLAG_NAN),
+            row(45_000, 4.5, 4, FLAG_STALE_END),
+            row(0, 0.0, 0, FLAG_STALE_END),
+        ];
+        let nan = f64::NAN;
+        for (use_, time, wants, text) in [
+            (
+                RollupUse::Last,
+                45_000,
+                [Some(4.5), Some(4.5), Some(payload), Some(4.5), None],
+                "t_last: t_last > 0, last",
+            ),
+            (
+                RollupUse::Max,
+                60_000,
+                [Some(9.5), Some(9.5), Some(payload), Some(9.5), None],
+                "t_end: count > 0, max; bitAnd(flags, 2) != 0, last",
+            ),
+            (
+                RollupUse::Min,
+                60_000,
+                [Some(1.5), Some(1.5), Some(payload), Some(1.5), None],
+                "t_end: count > 0, min; bitAnd(flags, 2) != 0, last",
+            ),
+            (
+                RollupUse::Sum,
+                60_000,
+                [Some(21.0), Some(nan), Some(nan), Some(21.0), None],
+                "t_end: bitAnd(flags, 2) != 0, nan; count > 0, sum",
+            ),
+            (
+                RollupUse::Avg,
+                60_000,
+                [Some(5.25), Some(nan), Some(nan), Some(5.25), None],
+                "t_end: bitAnd(flags, 2) != 0, nan; count > 0, sum / count",
+            ),
+        ] {
+            let sample = LevelSample::of(use_).expect("a sample");
+            for (row, want) in rows.iter().zip(wants) {
+                let bits = |of: Option<(i64, f64)>| of.map(|(at, value)| (at, value.to_bits()));
+                let read = sample.read(row).map(|one| (one.t_ms, one.v));
+                let want = bits(want.map(|value| (time, value)));
+                assert_eq!(bits(read), want, "{use_:?}: {row:?}");
+                // The routed read's decoder gives the same, a stale marker
+                // apart, which no window holds.
+                let mut points = Vec::new();
+                level_points(use_, row, &mut points);
+                points.retain(|one| one.v.to_bits() != STALE_NAN_BITS);
+                let decoded = points.first().map(|one| (one.t_ms, one.v));
+                assert_eq!(
+                    (points.len(), bits(decoded)),
+                    (usize::from(want.is_some()), want)
+                );
+            }
+            use crate::metrics::render::routed::{level_time, level_value, level_when};
+            let values: Vec<String> = sample
+                .values
+                .iter()
+                .map(|(when, value)| format!("{}, {}", level_when(*when), level_value(*value)))
+                .collect();
+            assert_eq!(
+                format!("{}: {}", level_time(sample.time), values.join("; ")),
+                text
+            );
+        }
+        assert_eq!(LevelSample::of(RollupUse::Counter), None);
+    }
+
+    /// **T-P4b-3**: the statement's text of `Last`'s events, one element an
+    /// event of `LAST_EVENTS`, as plan-P4b §2 writes it.
+    #[test]
+    fn t_p4b_3_last_events_text() {
+        assert_eq!(
+            crate::metrics::render::routed::last_events(),
+            "arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = \
+             9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, \
+             [(t_end, last, toUInt8(1), toUInt32(0))], []))"
+        );
+    }
+
+    /// **T-P4b-3 (one definition)**: each `Last` event's condition and time
+    /// column are read from its definition on both paths. The decoder gives
+    /// a row's events exactly where `when()` holds, at `time()`'s column,
+    /// and the statement writes each event's element from the same two; a
+    /// path that picks either on its own fails here.
+    #[test]
+    fn t_p4b_3_both_paths_read_each_events_definition() {
+        let mut failures = Vec::new();
+        for (row, want) in P4B_3_ROWS.iter().zip(P4B_3_EVENTS) {
+            let (t_end, t_last, bits, flags) = *row;
+            let level = LevelRow {
+                fingerprint: Fingerprint::from_raw(7),
+                t_end,
+                t_last,
+                last: f64::from_bits(bits),
+                min: 0.0,
+                max: 0.0,
+                sum: 0.0,
+                count: 1,
+                inc: 0.0,
+                flags,
+            };
+            let defined: Vec<i64> = LAST_EVENTS
+                .iter()
+                .filter(|e| e.when().holds(&level))
+                .map(|e| e.time().of(&level))
+                .collect();
+            let mut out = Vec::new();
+            level_points(RollupUse::Last, &level, &mut out);
+            let decoded: Vec<i64> = out.iter().map(|s| s.t_ms).collect();
+            let pinned: Vec<i64> = want.iter().map(|w| w.0).collect();
+            if decoded != defined || defined != pinned {
+                failures.push(format!(
+                    "{row:?}: decoded {decoded:?}, defined {defined:?}, pinned {pinned:?}"
+                ));
+            }
+        }
+        let text = crate::metrics::render::routed::last_events();
+        let body = text
+            .strip_prefix("arrayConcat(")
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or("");
+        let parts: Vec<&str> = body.split("], []), ").collect();
+        if parts.len() != LAST_EVENTS.len() {
+            failures.push(format!("{} elements in {text}", parts.len()));
+        }
+        for (event, part) in LAST_EVENTS.iter().zip(&parts) {
+            let head = format!(
+                "if({}, [({}, last, ",
+                crate::metrics::render::routed::level_when(event.when()),
+                crate::metrics::render::routed::level_time(event.time())
+            );
+            if !part.starts_with(&head) {
+                failures.push(format!("{event:?}: {part:?} does not open with {head:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
     }
 
     /// A UTC midnight: on every level's grid.
@@ -1383,17 +1674,20 @@ mod tests {
     /// The plan parameters of a range query over `range` from `start` at
     /// `step`, `end = start + range`.
     fn over(start: i64, range: i64, step: i64) -> (MetricQueryParams, PlanParams) {
-        let p = query(start, start + range, step);
-        (p.clone(), p.plan_params(true, DEFAULT_LOOKBACK_MS))
+        let request = query(start, start + range, step);
+        (
+            request.clone(),
+            request.plan_params(true, DEFAULT_LOOKBACK_MS),
+        )
     }
 
     /// The level the query's one selector routes to on the request's own
     /// grid, at the resolution its range selects.
-    fn routed(q: &str, start: i64, range: i64, step: i64, lv: &Levels) -> Option<i64> {
-        let (p, pp) = over(start, range, step);
-        let res = resolution(&p, lv).expect("a resolution");
-        let sels = selectors(q, &pp);
-        assert_eq!(sels.len(), 1, "{q}: one selector");
+    fn routed(promql: &str, start: i64, range: i64, step: i64, lv: &Levels) -> Option<i64> {
+        let (request, pp) = over(start, range, step);
+        let res = resolution(&request, lv).expect("a resolution");
+        let sels = selectors(promql, &pp);
+        assert_eq!(sels.len(), 1, "{promql}: one selector");
         route(&sels[0], &pp, lv, res).map(|r| r.res_ms)
     }
 
@@ -1431,13 +1725,45 @@ mod tests {
         );
     }
 
+    /// **T-P7b-13** (issue #989 step P7b): the level is chosen for the time
+    /// the selector is read at: its first step's, or its `@`, less its
+    /// offset; a step off the buckets is no matter under an `@`.
+    #[test]
+    fn t_p7b_13_a_shifted_selectors_level_is_its_windows() {
+        let lv = defaults(5);
+        let pin = |ms: i64| format!("@ {}", ms / 1_000);
+        for (shift, step, want) in [
+            (String::new(), 12 * MIN, Some(720_000)),
+            ("offset 24m".into(), 12 * MIN, Some(720_000)),
+            ("offset -12m".into(), 12 * MIN, Some(720_000)),
+            ("offset 1m".into(), 12 * MIN, Some(60_000)),
+            ("offset 90s".into(), 12 * MIN, None),
+            ("offset 24m".into(), 90_000, None),
+            (pin(BASE), 90_000, Some(720_000)),
+            (pin(BASE + MIN), 90_000, Some(60_000)),
+            (
+                format!("{} offset 1m", pin(BASE + MIN)),
+                90_000,
+                Some(720_000),
+            ),
+            (format!("{} offset 90s", pin(BASE)), 90_000, None),
+        ] {
+            let query = format!("rate(x[12m] {shift})");
+            assert_eq!(
+                routed(&query, BASE, DAY, step, &lv),
+                want,
+                "{query}, {step}"
+            );
+        }
+    }
+
     /// The range `round_counter_range` reads the query's one selector
     /// with, on the request's grid at the resolution its range selects.
-    fn rounded(q: &str, start: i64, range: i64, step: i64, lv: &Levels) -> Option<i64> {
-        let (p, pp) = over(start, range, step);
-        let res = resolution(&p, lv).unwrap_or(lv.levels[0].res_ms);
-        let sels = selectors(q, &pp);
-        assert_eq!(sels.len(), 1, "{q}: one selector");
+    fn rounded(promql: &str, start: i64, range: i64, step: i64, lv: &Levels) -> Option<i64> {
+        let (request, pp) = over(start, range, step);
+        let res = resolution(&request, lv).unwrap_or(lv.levels[0].res_ms);
+        let sels = selectors(promql, &pp);
+        assert_eq!(sels.len(), 1, "{promql}: one selector");
         round_counter_range(&sels[0], &pp, lv, res)
     }
 
@@ -1512,12 +1838,12 @@ mod tests {
     fn lattice_range_rounds_up_to_whole_buckets() {
         let lv = defaults(5);
         let pp = query(BASE, BASE + DAY, 2 * MIN).plan_params(true, DEFAULT_LOOKBACK_MS);
-        let at = |q: &str, width: i64| {
-            let sels = selectors(q, &pp);
-            assert_eq!(sels.len(), 1, "{q}: one selector");
+        let at = |promql: &str, width: i64| {
+            let sels = selectors(promql, &pp);
+            assert_eq!(sels.len(), 1, "{promql}: one selector");
             lattice_range(&sels[0], &lv, width)
         };
-        for (q, width, want) in [
+        for (promql, width, want) in [
             ("rate(x[2m15s])", 720_000, Some(720_000)),
             ("rate(x[1h0m15s])", 720_000, Some(4_320_000)),
             ("rate(x[18m])", 720_000, Some(1_440_000)),
@@ -1529,16 +1855,20 @@ mod tests {
             ("max_over_time(x[30s])", 60_000, Some(60_000)),
             ("rate(x[10m15s])", 7_200_000, Some(7_200_000)),
         ] {
-            assert_eq!(at(q, width), want, "{q} at {width} ms");
+            assert_eq!(at(promql, width), want, "{promql} at {width} ms");
         }
     }
 
-    /// The lattice of `q` over `(start, start + span)` at `step`.
-    fn lattice_of(q: &str, start: i64, span: i64, step: i64) -> Option<Lattice> {
+    /// The lattice of `promql` over `(start, start + span)` at `step`.
+    fn lattice_of(promql: &str, start: i64, span: i64, step: i64) -> Option<Lattice> {
         let lv = defaults(5);
-        let p = query(start, start + span, step);
-        let planned = plan(&parse(q).unwrap(), p.plan_params(true, DEFAULT_LOOKBACK_MS)).unwrap();
-        lattice(&planned, &p, &lv)
+        let request = query(start, start + span, step);
+        let planned = plan(
+            &parse(promql).unwrap(),
+            request.plan_params(true, DEFAULT_LOOKBACK_MS),
+        )
+        .unwrap();
+        lattice(&planned, &request, &lv)
     }
 
     /// **U10 (issue #18): the lattice of a request.** The width and the last
@@ -1546,8 +1876,8 @@ mod tests {
     /// tail); `None` where D2 keeps the request's own steps.
     #[test]
     fn the_lattice_of_a_request() {
-        let s = BASE + 6 * MIN;
-        let two_days = |q: &str| lattice_of(q, s, 2 * DAY, 2 * MIN);
+        let start = BASE + 6 * MIN;
+        let two_days = |q: &str| lattice_of(q, start, 2 * DAY, 2 * MIN);
         assert_eq!(
             two_days("rate(x[2m15s])"),
             Some(Lattice {
@@ -1572,14 +1902,18 @@ mod tests {
             }),
             "(c)"
         );
-        assert_eq!(lattice_of("rate(x[2m15s])", s, HOUR, 2 * MIN), None, "(d)");
+        assert_eq!(
+            lattice_of("rate(x[2m15s])", start, HOUR, 2 * MIN),
+            None,
+            "(d)"
+        );
         assert_eq!(two_days("x offset 90s"), None, "(e)");
         assert_eq!(two_days("irate(x[5m])"), None, "(f)");
         assert_eq!(two_days("rate(x[5m] @ 1788825960)"), None, "(g)");
         assert!(two_days("x offset 1m").is_some(), "(h)");
         assert_eq!(two_days("vector(1)"), None, "(i)");
         assert_eq!(
-            lattice_of("rate(x[2m15s])", s, 2 * DAY, 3 * DAY),
+            lattice_of("rate(x[2m15s])", start, 2 * DAY, 3 * DAY),
             Some(Lattice {
                 width: 720_000,
                 until_ms: Some(BASE + 12 * MIN),
@@ -1599,48 +1933,176 @@ mod tests {
     /// at its bucket end, the last at `⌈13:00:30 / 1 m⌉ × 1 m = 13:01:00`.
     #[test]
     fn lattice_has_no_tail() {
-        let l = lattice_of("rate(x[5m])", BASE + 10 * HOUR, 3 * HOUR + 30_000, 15_000)
+        let found = lattice_of("rate(x[5m])", BASE + 10 * HOUR, 3 * HOUR + 30_000, 15_000)
             .expect("a lattice");
-        assert_eq!(l.width, 60_000, "the width");
-        assert_eq!(l.until_ms, Some(BASE + 13 * HOUR + MIN), "until");
+        assert_eq!(found.width, 60_000, "the width");
+        assert_eq!(found.until_ms, Some(BASE + 13 * HOUR + MIN), "until");
     }
-
-    /// **T12 (issue #810): a long list reads by its IDs.** The cache's list
-    /// of 10 series renders under the statement cap; at a cap of 200 bytes
-    /// the statement names its series by the ID statement and reads their
-    /// labels in its own arm.
-    #[test]
-    fn a_long_list_reads_by_its_ids() {
-        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-        let list = (1..=10)
-            .map(|i| format!("toUInt128('{i}')"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let tables = RoutedTables {
+    fn t62b_tables() -> RoutedTables<'static> {
+        RoutedTables {
             level: "metric_samples_60s",
             samples: "metric_samples",
             hist: "metric_hist_samples",
             labels: "metric_labels",
             shard: "1",
-        };
-        let window = RoutedWindow {
+        }
+    }
+
+    fn t62b_window() -> RoutedWindow {
+        RoutedWindow {
             level: (1_000, 2_000),
             raw: (900, 2_000),
-        };
-        let ids = "SELECT fingerprint FROM metric_series";
-        let gated = RoutedFetch::Gated { others: &[] };
-        let (small, by_ids) =
-            routed_fetch(&tenant, &tables, "m", &window, gated, Some(&list), ids, 200);
-        assert!(by_ids, "at 200 bytes: by the IDs");
-        assert!(small.contains("fingerprint GLOBAL IN ("), "{small}");
-        assert!(small.contains("toUInt8(2) AS arm"), "{small}");
-        let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
-        let (big, by_ids) =
-            routed_fetch(&tenant, &tables, "m", &window, gated, Some(&list), ids, cap);
-        assert!(!by_ids, "at the cap: by the list");
-        assert!(big.contains(&list), "{big}");
-        assert!(!big.contains("toUInt8(2)"), "{big}");
+        }
     }
+
+    /// **T62b-1** (issue #989 step 6.2b): `routed_fetch` records the form it
+    /// sent. At 200 bytes a 4-ID list does not fit: the lookup, its labels
+    /// from the rows. At the cap: the list, its labels from the list, no
+    /// labels arm. At a cap the list alone fits and the list with another
+    /// selector's part does not: the list, without that part.
+    #[test]
+    fn t62b_1_the_routed_read_records_the_form_it_sent() {
+        use crate::metrics::render::names::{Form, LabelSource};
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let list = (1..=4)
+            .map(|i| format!("'{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ids = "SELECT fingerprint FROM metric_series";
+        let fetch = |others: &[&str], cap: u64| {
+            routed_fetch(
+                &tenant,
+                &t62b_tables(),
+                "m",
+                &t62b_window(),
+                others,
+                Some(list.clone()),
+                ids.to_string(),
+                cap,
+            )
+        };
+        let mut failures = Vec::new();
+        let small = fetch(&[], 200);
+        if (small.named.form(), small.named.as_ref().labels_from())
+            != (Form::Lookup, LabelSource::Rows)
+            || !small.sql.contains("fingerprint GLOBAL IN (")
+            || !small.sql.contains("toUInt8(2) AS arm")
+        {
+            failures.push(format!("at 200: {:?}\n{}", small.named, small.sql));
+        }
+        let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
+        let big = fetch(&[], cap);
+        if (big.named.form(), big.named.as_ref().labels_from()) != (Form::Inline, LabelSource::List)
+            || !big.sql.contains(&list)
+            || big.sql.contains("toUInt8(2)")
+        {
+            failures.push(format!("at the cap: {:?}\n{}", big.named, big.sql));
+        }
+        let other = "(fingerprint IN ('99') AND unix_milli > 900 AND unix_milli <= 2000)";
+        let alone = crate::logql::exec::escape_query_placeholders(&big.sql).len() as u64;
+        let middle = fetch(&[other], alone + 1);
+        if middle.named.form() != Form::Inline
+            || middle.sql.contains("'99'")
+            || middle.sql != big.sql
+        {
+            failures.push(format!(
+                "the list alone: {:?}\n{}",
+                middle.named, middle.sql
+            ));
+        }
+        assert!(failures.is_empty(), "T62b-1:\n{}", failures.join("\n"));
+    }
+
+    /// **T62b-2** (issue #989 step 6.2b): the raw re-read in each recorded
+    /// form writes the base's re-read text for the same inputs, tenant `t2`:
+    /// by the list with no labels arm, by the lookup with one.
+    #[test]
+    fn t62b_2_the_raw_re_read_writes_the_recorded_form() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let (list, ids) = ("'1', '2'", "SELECT fingerprint FROM metric_series");
+        let again = |named: Named| routed_again(&t2, &t62b_tables(), "m", (900, 2_000), &named);
+        let inline = again(Named::Inline {
+            list: list.to_string(),
+        });
+        let lookup = again(Named::Lookup {
+            ids: ids.to_string(),
+        });
+        assert!(!inline.contains("toUInt8(2) AS arm"), "{inline}");
+        assert!(lookup.contains("toUInt8(2) AS arm"), "{lookup}");
+        check(&[("inline", inline), ("lookup", lookup)], T62B_2);
+    }
+
+    /// T62b-2: the re-read texts on the base (6.2a's head, 723d5f6e).
+    const T62B_2: &[(&str, &str)] = &[
+        (
+            "inline",
+            "SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN ('1', '2')\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN ('1', '2')\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+        (
+            "lookup",
+            "SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, labels, toUInt32(0) AS shard\n  FROM (\nSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND metric_name IN ('m')\n    AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\n  )\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+    ];
+
+    /// **T6-4** (issue #989 step 6.1), rollup.rs's site S28 for tenant `t2`:
+    /// the routed statement, by the cache's list and by its IDs, with one
+    /// other selector's count.
+    #[test]
+    fn t6_4_rollup_rs_site_is_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let ids = "SELECT fingerprint FROM metric_series";
+        let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
+        let fetch = |known: Option<&str>| {
+            routed_fetch(
+                &t2,
+                &t62b_tables(),
+                "m",
+                &t62b_window(),
+                &["OTHER"],
+                known.map(str::to_string),
+                ids.to_string(),
+                cap,
+            )
+            .sql
+        };
+        let listed = fetch(Some("toUInt128('1')"));
+        let by_ids = fetch(None);
+        let raw = routed_again(
+            &t2,
+            &t62b_tables(),
+            "m",
+            t62b_window().raw,
+            &Named::Lookup {
+                ids: ids.to_string(),
+            },
+        );
+        check(
+            &[
+                ("S28 listed", listed),
+                ("S28 ids", by_ids),
+                ("S28 raw", raw),
+            ],
+            T6_4_ROLLUP,
+        );
+    }
+
+    /// T6-4: rollup.rs's texts on the base (ddc06311).
+    const T6_4_ROLLUP: &[(&str, &str)] = &[
+        (
+            "S28 listed",
+            "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (toUInt128('1')) AND unix_milli > 900 AND unix_milli <= 2000) OR OTHER)), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_60s\n  WHERE kind = 0 AND org_id = 't2' AND t_end > 1000 AND t_end <= 2000 AND fingerprint IN (toUInt128('1')) AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1000 AND t_last < 2000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (toUInt128('1')) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (toUInt128('1')) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+        (
+            "S28 ids",
+            "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 900 AND unix_milli <= 2000) OR OTHER)), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_60s\n  WHERE kind = 0 AND org_id = 't2' AND t_end > 1000 AND t_end <= 2000 AND fingerprint GLOBAL IN (\nSELECT fingerprint FROM metric_series\n) AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1000 AND t_last < 2000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, labels, toUInt32(0) AS shard\n  FROM (\nSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND metric_name IN ('m')\n    AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\n  )\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+        (
+            "S28 raw",
+            "SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, labels, toUInt32(0) AS shard\n  FROM (\nSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND metric_name IN ('m')\n    AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\n  )\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+    ];
 
     fn all() -> Levels {
         levels(&[60, 720, 7200, 86400])
@@ -1656,15 +2118,17 @@ mod tests {
         }
     }
 
-    fn selectors(query: &str, p: &PlanParams) -> Vec<SelectorSpec> {
-        plan(&parse(query).unwrap(), *p).unwrap().selectors
+    fn selectors(query: &str, plan_params: &PlanParams) -> Vec<SelectorSpec> {
+        plan(&parse(query).unwrap(), *plan_params)
+            .unwrap()
+            .selectors
     }
 
     /// The level each selector of `query` reads, in milliseconds.
-    fn chosen(query: &str, p: &PlanParams, lv: &Levels) -> Vec<Option<i64>> {
-        selectors(query, p)
+    fn chosen(query: &str, plan_params: &PlanParams, lv: &Levels) -> Vec<Option<i64>> {
+        selectors(query, plan_params)
             .iter()
-            .map(|s| route(s, p, lv, i64::MAX).map(|r| r.res_ms))
+            .map(|s| route(s, plan_params, lv, i64::MAX).map(|r| r.res_ms))
             .collect()
     }
 
@@ -1698,44 +2162,44 @@ mod tests {
         // The counter functions: range on the level and at least five
         // times it under 720 s, once from 720 s (issue #18, D4); one
         // millisecond off the range or the step reads raw.
-        for f in ["rate", "increase"] {
+        for func in ["rate", "increase"] {
             assert_eq!(
-                one(&format!("{f}(m[1h])"), BASE, 12 * MIN, &lv),
+                one(&format!("{func}(m[1h])"), BASE, 12 * MIN, &lv),
                 Some(720_000)
             );
             assert_eq!(
-                one(&format!("{f}(m[48m])"), BASE, 12 * MIN, &lv),
+                one(&format!("{func}(m[48m])"), BASE, 12 * MIN, &lv),
                 Some(720_000),
-                "{f}: 4 x res, one bucket being enough from 720 s"
+                "{func}: 4 x res, one bucket being enough from 720 s"
             );
             assert_eq!(
-                one(&format!("{f}(m[3600001ms])"), BASE, 12 * MIN, &lv),
+                one(&format!("{func}(m[3600001ms])"), BASE, 12 * MIN, &lv),
                 None,
-                "{f}: range off"
+                "{func}: range off"
             );
             assert_eq!(
-                one(&format!("{f}(m[1h])"), BASE, 12 * MIN + 1, &lv),
+                one(&format!("{func}(m[1h])"), BASE, 12 * MIN + 1, &lv),
                 None,
-                "{f}: step off"
+                "{func}: step off"
             );
             assert_eq!(
-                one(&format!("{f}(m[1h])"), BASE + 1, 12 * MIN, &lv),
+                one(&format!("{func}(m[1h])"), BASE + 1, 12 * MIN, &lv),
                 None,
-                "{f}: start off"
+                "{func}: start off"
             );
             assert_eq!(
-                one(&format!("{f}(m[50h])"), BASE, 2 * HOUR, &lv),
+                one(&format!("{func}(m[50h])"), BASE, 2 * HOUR, &lv),
                 Some(7_200_000)
             );
             assert_eq!(
-                one(&format!("{f}(m[5d])"), BASE, 24 * HOUR, &lv),
+                one(&format!("{func}(m[5d])"), BASE, 24 * HOUR, &lv),
                 Some(86_400_000)
             );
         }
 
         // Every other served function: range on the level and at least
         // once it.
-        for f in [
+        for func in [
             "max_over_time",
             "min_over_time",
             "sum_over_time",
@@ -1745,39 +2209,51 @@ mod tests {
             "absent_over_time",
         ] {
             assert_eq!(
-                one(&format!("{f}(m[12m])"), BASE, 12 * MIN, &lv),
+                one(&format!("{func}(m[12m])"), BASE, 12 * MIN, &lv),
                 Some(720_000),
-                "{f}"
+                "{func}"
             );
             assert_eq!(
-                one(&format!("{f}(m[719999ms])"), BASE, 12 * MIN, &lv),
+                one(&format!("{func}(m[719999ms])"), BASE, 12 * MIN, &lv),
                 None,
-                "{f}: res - 1"
+                "{func}: res - 1"
             );
             assert_eq!(
-                one(&format!("{f}(m[720001ms])"), BASE, 12 * MIN, &lv),
+                one(&format!("{func}(m[720001ms])"), BASE, 12 * MIN, &lv),
                 None,
-                "{f}: range off"
+                "{func}: range off"
             );
             assert_eq!(
-                one(&format!("{f}(m[12m])"), BASE, 12 * MIN + 1, &lv),
+                one(&format!("{func}(m[12m])"), BASE, 12 * MIN + 1, &lv),
                 None,
-                "{f}: step off"
+                "{func}: step off"
             );
             assert_eq!(
-                one(&format!("{f}(m[1d])"), BASE, 24 * HOUR, &lv),
+                one(&format!("{func}(m[1d])"), BASE, 24 * HOUR, &lv),
                 Some(86_400_000),
-                "{f}"
+                "{func}"
             );
         }
 
         // An instant selector and `timestamp`: the step and start only.
-        for q in ["m", "timestamp(m)"] {
-            assert_eq!(one(q, BASE, 12 * MIN, &lv), Some(720_000), "{q}");
-            assert_eq!(one(q, BASE, 2 * HOUR, &lv), Some(7_200_000), "{q}");
-            assert_eq!(one(q, BASE, MIN, &lv), Some(60_000), "{q}");
-            assert_eq!(one(q, BASE, 12 * MIN + 1, &lv), None, "{q}: step off");
-            assert_eq!(one(q, BASE + 1, 12 * MIN, &lv), None, "{q}: start off");
+        for promql in ["m", "timestamp(m)"] {
+            assert_eq!(one(promql, BASE, 12 * MIN, &lv), Some(720_000), "{promql}");
+            assert_eq!(
+                one(promql, BASE, 2 * HOUR, &lv),
+                Some(7_200_000),
+                "{promql}"
+            );
+            assert_eq!(one(promql, BASE, MIN, &lv), Some(60_000), "{promql}");
+            assert_eq!(
+                one(promql, BASE, 12 * MIN + 1, &lv),
+                None,
+                "{promql}: step off"
+            );
+            assert_eq!(
+                one(promql, BASE + 1, 12 * MIN, &lv),
+                None,
+                "{promql}: start off"
+            );
         }
         // An instant query needs only the start.
         let instant = PlanParams {
@@ -1793,7 +2269,7 @@ mod tests {
         );
 
         // Every function kept on raw.
-        for q in [
+        for promql in [
             "irate(m[1h])",
             "delta(m[1h])",
             "idelta(m[1h])",
@@ -1813,7 +2289,7 @@ mod tests {
             "predict_linear(m[1h], 60)",
             "double_exponential_smoothing(m[1h], 0.5, 0.5)",
         ] {
-            assert_eq!(one(q, BASE, 12 * MIN, &lv), None, "{q}");
+            assert_eq!(one(promql, BASE, 12 * MIN, &lv), None, "{promql}");
         }
 
         // `@ t`: only `t - offset` must be on the level's grid, whatever
@@ -1871,25 +2347,34 @@ mod tests {
         );
 
         // Q5's exclusions.
-        let p = params(BASE, 12 * MIN, true);
+        let plan_params = params(BASE, 12 * MIN, true);
         assert_eq!(
-            chosen("max_over_time(max_over_time(m[12m])[1h:12m])", &p, &lv),
+            chosen(
+                "max_over_time(max_over_time(m[12m])[1h:12m])",
+                &plan_params,
+                &lv
+            ),
             vec![None],
             "a selector in a subquery"
         );
         assert_eq!(
-            chosen("rate(m[1h] anchored)", &p, &lv),
+            chosen("rate(m[1h] anchored)", &plan_params, &lv),
             vec![None],
             "anchored"
         );
         assert_eq!(
-            chosen("rate(m[1h] smoothed)", &p, &lv),
+            chosen("rate(m[1h] smoothed)", &plan_params, &lv),
             vec![None],
             "smoothed"
         );
-        let info: Vec<(bool, Option<i64>)> = selectors("info(m)", &p)
+        let info: Vec<(bool, Option<i64>)> = selectors("info(m)", &plan_params)
             .iter()
-            .map(|s| (s.info_family, route(s, &p, &lv, i64::MAX).map(|r| r.res_ms)))
+            .map(|selector| {
+                (
+                    selector.info_family,
+                    route(selector, &plan_params, &lv, i64::MAX).map(|r| r.res_ms),
+                )
+            })
             .collect();
         assert!(
             info.contains(&(true, None)) && info.contains(&(false, Some(720_000))),
@@ -1897,9 +2382,9 @@ mod tests {
         );
 
         // The route names the level's table and the consumer's column.
-        let sel = &selectors("rate(m[1h])", &p)[0];
+        let sel = &selectors("rate(m[1h])", &plan_params)[0];
         assert_eq!(
-            route(sel, &p, &lv, i64::MAX),
+            route(sel, &plan_params, &lv, i64::MAX),
             Some(Route {
                 level: 1,
                 res_ms: 720_000,
@@ -1924,8 +2409,8 @@ mod tests {
         }
     }
 
-    fn points(s: &[Sample]) -> Vec<(i64, f64)> {
-        s.iter().map(|x| (x.t_ms, x.v)).collect()
+    fn points(samples: &[Sample]) -> Vec<(i64, f64)> {
+        samples.iter().map(|x| (x.t_ms, x.v)).collect()
     }
 
     /// **B1c (issue #18 part B): `assemble`, plan sections 5 and Q12.** A
@@ -1936,8 +2421,8 @@ mod tests {
     /// aggregate point.
     #[test]
     fn b1c_assemble() {
-        let r = 720_000;
-        let (e1, e2) = (BASE + r, BASE + 2 * r);
+        let width = 720_000;
+        let (e1, e2) = (BASE + width, BASE + 2 * width);
         let rows = [
             row(e1, e1 - 5_000, 900.0, 900.0, 48),
             row(e2, e2 - 5_000, 100.0, 200.0, 48),
@@ -1957,13 +2442,13 @@ mod tests {
             ]
         };
         let piece: Intervals = vec![(e2, e2 + 60_000)];
-        let (pts, overlay) = assemble(RollupUse::Counter, r, &seq(r), &piece);
+        let (pts, overlay) = assemble(RollupUse::Counter, width, &seq(width), &piece);
         assert_eq!(
             points(&pts),
             vec![
-                (e1 - r + 1, 0.0),
+                (e1 - width + 1, 0.0),
                 (e1 - 5_000, 900.0),
-                (e2 - r + 1, 900.0),
+                (e2 - width + 1, 900.0),
                 (e2 - 5_000, 1100.0),
                 (e2 + 15_000, 1130.0),
                 (e2 + 30_000, 1150.0),
@@ -1992,22 +2477,22 @@ mod tests {
         ];
         let gseq = vec![
             Tagged::Level {
-                res_ms: r,
+                res_ms: width,
                 row: gauge[0],
             },
             Tagged::Level {
-                res_ms: r,
+                res_ms: width,
                 row: gauge[1],
             },
             Tagged::Raw(Sample::float(e2 + 1_000, 7.5)),
         ];
-        let at = |u: RollupUse, res: i64| {
-            let (pts, overlay) = assemble(u, res, &gseq, &piece);
-            assert_eq!(overlay, None, "{u:?}: no overlay");
+        let at = |use_: RollupUse, res: i64| {
+            let (pts, overlay) = assemble(use_, res, &gseq, &piece);
+            assert_eq!(overlay, None, "{use_:?}: no overlay");
             points(&pts)
         };
         assert_eq!(
-            at(RollupUse::Max, r),
+            at(RollupUse::Max, width),
             vec![(e1, 4.0), (e2 + 1_000, 7.5)],
             "a row with count = 0 gives no point"
         );
@@ -2016,12 +2501,12 @@ mod tests {
             vec![(e1, 4.0), (e2 + 1_000, 7.5)]
         );
         assert_eq!(
-            at(RollupUse::Avg, r),
+            at(RollupUse::Avg, width),
             vec![(e1, 2.0), (e2 + 1_000, 7.5)],
             "sum / count"
         );
         assert_eq!(
-            at(RollupUse::Last, r),
+            at(RollupUse::Last, width),
             vec![(e1 - 5_000, 4.0), (e2 - 9_000, 6.0), (e2 + 1_000, 7.5)]
         );
     }
@@ -2033,8 +2518,8 @@ mod tests {
     /// as it was before the row, so no point falls below the one before it.
     #[test]
     fn a_start_point_never_falls_below_the_previous_point() {
-        let r = 720_000;
-        let (e1, e2) = (BASE + r, BASE + 2 * r);
+        let width = 720_000;
+        let (e1, e2) = (BASE + width, BASE + 2 * width);
         let rows = [
             row(
                 e1,
@@ -2047,16 +2532,16 @@ mod tests {
         ];
         let seq: Vec<Tagged> = rows
             .iter()
-            .map(|&row| Tagged::Level { res_ms: r, row })
+            .map(|&row| Tagged::Level { res_ms: width, row })
             .collect();
-        let (pts, _) = assemble(RollupUse::Counter, r, &seq, &Vec::new());
+        let (pts, _) = assemble(RollupUse::Counter, width, &seq, &Vec::new());
         assert_eq!(pts.len(), 4, "a start point and an end point per row");
-        for w in pts.windows(2) {
+        for pair in pts.windows(2) {
             assert!(
-                w[1].v >= w[0].v,
+                pair[1].v >= pair[0].v,
                 "a point below the one before it: {:?} after {:?}",
-                (w[1].t_ms, w[1].v),
-                (w[0].t_ms, w[0].v)
+                (pair[1].t_ms, pair[1].v),
+                (pair[0].t_ms, pair[0].v)
             );
         }
         assert_eq!(
@@ -2066,8 +2551,8 @@ mod tests {
         );
     }
 
-    fn bits(s: &[Sample]) -> Vec<(i64, u64)> {
-        s.iter().map(|x| (x.t_ms, x.v.to_bits())).collect()
+    fn bits(samples: &[Sample]) -> Vec<(i64, u64)> {
+        samples.iter().map(|x| (x.t_ms, x.v.to_bits())).collect()
     }
 
     /// **S3 (issue #18 part B, plan r9 section 3 and r10 section 1): each
@@ -2080,8 +2565,8 @@ mod tests {
     #[test]
     fn s3_flags_and_empty_rows() {
         use pulsus_model::STALE_NAN_BITS;
-        let r = 720_000;
-        let (e1, e2, e3) = (BASE + r, BASE + 2 * r, BASE + 3 * r);
+        let width = 720_000;
+        let (e1, e2, e3) = (BASE + width, BASE + 2 * width, BASE + 3 * width);
         let payload = f64::from_bits(9_221_120_237_041_090_562);
         let flagged = |t_end: i64, t_last: i64, last: f64, count: u32, flags: u8| LevelRow {
             sum: if count > 0 { 12.0 } else { 0.0 },
@@ -2091,8 +2576,12 @@ mod tests {
             ..row(t_end, t_last, last, 0.0, count)
         };
         let one = |use_: RollupUse, row: LevelRow| {
-            let (pts, overlay) =
-                assemble(use_, r, &[Tagged::Level { res_ms: r, row }], &Vec::new());
+            let (pts, overlay) = assemble(
+                use_,
+                width,
+                &[Tagged::Level { res_ms: width, row }],
+                &Vec::new(),
+            );
             assert_eq!(overlay, None);
             bits(&pts)
         };
@@ -2114,67 +2603,67 @@ mod tests {
             vec![(e1 - 9_000, 5.0f64.to_bits())]
         );
         // `Max`, `Min`.
-        for (u, v) in [(RollupUse::Max, 7.0f64), (RollupUse::Min, 3.0)] {
+        for (use_, value) in [(RollupUse::Max, 7.0f64), (RollupUse::Min, 3.0)] {
             assert_eq!(
-                one(u, flagged(e1, e1 - 9_000, 7.0, 2, 2)),
-                vec![(e1, v.to_bits())],
-                "{u:?}: a bucket holding a NaN beside numbers"
+                one(use_, flagged(e1, e1 - 9_000, 7.0, 2, 2)),
+                vec![(e1, value.to_bits())],
+                "{use_:?}: a bucket holding a NaN beside numbers"
             );
             assert_eq!(
-                one(u, flagged(e1, e1 - 9_000, payload, 0, 2)),
+                one(use_, flagged(e1, e1 - 9_000, payload, 0, 2)),
                 vec![(e1, payload.to_bits())],
-                "{u:?}: an all-NaN bucket gives its last NaN"
+                "{use_:?}: an all-NaN bucket gives its last NaN"
             );
             assert_eq!(
-                one(u, flagged(e1, 0, 0.0, 0, 1)),
+                one(use_, flagged(e1, 0, 0.0, 0, 1)),
                 vec![],
-                "{u:?}: stale only"
+                "{use_:?}: stale only"
             );
         }
         // `Sum`, `Avg`.
-        for (u, v) in [(RollupUse::Sum, 12.0f64), (RollupUse::Avg, 6.0)] {
-            let nan = one(u, flagged(e1, e1 - 9_000, 7.0, 2, 2));
-            assert_eq!(nan.len(), 1, "{u:?}");
+        for (use_, value) in [(RollupUse::Sum, 12.0f64), (RollupUse::Avg, 6.0)] {
+            let nan = one(use_, flagged(e1, e1 - 9_000, 7.0, 2, 2));
+            assert_eq!(nan.len(), 1, "{use_:?}");
             assert_eq!(nan[0].0, e1);
             assert!(
                 f64::from_bits(nan[0].1).is_nan(),
-                "{u:?}: NaN when the bucket holds a NaN"
+                "{use_:?}: NaN when the bucket holds a NaN"
             );
             assert_eq!(
-                one(u, flagged(e1, e1 - 9_000, 7.0, 2, 0)),
-                vec![(e1, v.to_bits())]
+                one(use_, flagged(e1, e1 - 9_000, 7.0, 2, 0)),
+                vec![(e1, value.to_bits())]
             );
             assert_eq!(
-                one(u, flagged(e1, 0, 0.0, 0, 1)),
+                one(use_, flagged(e1, 0, 0.0, 0, 1)),
                 vec![],
-                "{u:?}: stale only"
+                "{use_:?}: stale only"
             );
         }
         // `Counter`: the empty row gives no point and adds its increase.
         let seq = [
             Tagged::Level {
-                res_ms: r,
+                res_ms: width,
                 row: row(e1, e1 - 9_000, 100.0, 0.0, 48),
             },
             Tagged::Level {
-                res_ms: r,
+                res_ms: width,
                 row: LevelRow {
                     flags: 1,
                     ..row(e2, 0, 0.0, 0.0, 0)
                 },
             },
             Tagged::Level {
-                res_ms: r,
+                res_ms: width,
                 row: row(e3, e3 - 9_000, 130.0, 30.0, 48),
             },
         ];
-        let (pts, _) = assemble(RollupUse::Counter, r, &seq, &Vec::new());
+        let (pts, _) = assemble(RollupUse::Counter, width, &seq, &Vec::new());
         assert_eq!(
             points(&pts),
             vec![
-                (e1 - r + 1, 100.0),
+                (e1 - width + 1, 100.0),
                 (e1 - 9_000, 100.0),
-                (e3 - r + 1, 100.0),
+                (e3 - width + 1, 100.0),
                 (e3 - 9_000, 130.0),
             ]
         );
@@ -2195,30 +2684,38 @@ mod tests {
     /// is the control.
     #[test]
     fn b1f_eligible_refuses_the_unrouted_classes() {
-        let p = params(BASE, 12 * MIN, false);
-        let sel = |q: &str| selectors(q, &p).remove(0);
+        let plan_params = params(BASE, 12 * MIN, false);
+        let sel = |q: &str| selectors(q, &plan_params).remove(0);
         assert!(eligible(&sel("rate(m[1h])")), "the control");
         assert!(!eligible(&sel(r#"rate({job="x"}[1h])"#)), "no metric name");
         // The parser refuses a bare name beside a `__name__` matcher, so
         // the name is the first `__name__="m"` and the matcher beside it
         // is the second.
-        for q in [
+        for promql in [
             r#"rate({__name__="m",__name__=~"m.*"}[1h])"#,
             r#"rate({__name__="m",__name__!~"x"}[1h])"#,
             r#"rate({__name__="m",__name__!="x"}[1h])"#,
             r#"rate({__name__="m",__name__="m"}[1h])"#,
         ] {
-            let s = sel(q);
-            assert_eq!(s.metric_name.as_deref(), Some("m"), "{q}: a concrete name");
-            assert_eq!(s.name_matchers.len(), 1, "{q}: one matcher beside it");
-            assert!(!eligible(&s), "{q}");
+            let selector = sel(promql);
+            assert_eq!(
+                selector.metric_name.as_deref(),
+                Some("m"),
+                "{promql}: a concrete name"
+            );
+            assert_eq!(
+                selector.name_matchers.len(),
+                1,
+                "{promql}: one matcher beside it"
+            );
+            assert!(!eligible(&selector), "{promql}");
         }
         // T3 (issue #18 follow-up): `eligible` reads the selector alone;
         // that a selector the label cache cannot answer is routed is held
         // where routing is decided, `exec::routed_series`
         // (`a_selector_the_label_cache_cannot_answer_is_routed`), and live
         // by `a_week_reads_two_hour_rows`.
-        let stats = selectors("histogram_count(rate(h[5m]))", &p).remove(0);
+        let stats = selectors("histogram_count(rate(h[5m]))", &plan_params).remove(0);
         assert!(
             stats.histogram_stats,
             "the case is a histogram-stats selector"
