@@ -129,6 +129,11 @@
 //! after them moved. 40,588 bytes became 41,845, and the
 //! digest moved from `102dd1e2…` to `042cf797…`.
 //!
+//! Issue #989 step P6b keeps `topk`'s members in the database: its entry is
+//! one statement where it was two reads, and the markers after it moved.
+//! 41,847 bytes became 43,396, and the digest moved from `21e6a3de…` to
+//! `b1c3ce1d…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -188,12 +193,12 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// #399, whose fingerprint lists render as literals, and by issue #913,
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 726;
-const BYTES: usize = 41_847;
+const LINES: usize = 759;
+const BYTES: usize = 43_396;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.
-const STATEMENTS: usize = 55;
+const STATEMENTS: usize = 54;
 
 const START_MS: i64 = 1_782_907_200_000;
 const END_MS: i64 = 1_782_928_800_000;
@@ -332,9 +337,13 @@ fn render() -> String {
                 // ONE statement a node, over both tables. Issue #989 step
                 // P8a: its series, numbered, are in the table sent beside it.
                 (Some(stage::Stage::Fold(shape)), Some(_)) => {
+                    let op = match shape.op {
+                        grouped::OverGroup::Fold(op) => format!("{op:?}"),
+                        grouped::OverGroup::Pick(pick) => format!("{pick:?}"),
+                    };
                     out.push_str(&format!(
-                        "-- pushed op={:?} value={:?} grouping={:?}\n",
-                        shape.op, shape.leaf.value, shape.grouping
+                        "-- pushed op={op} value={:?} grouping={:?}\n",
+                        shape.leaf.value, shape.grouping
                     ));
                     emit(&mut out, &fold_statement(shape, (lo, hi)));
                 }

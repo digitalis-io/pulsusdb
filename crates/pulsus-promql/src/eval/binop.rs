@@ -16,7 +16,9 @@ use pulsus_model::{FloatHistogram, FloatHistogramOpError};
 use super::quote::go_quote;
 use crate::annotations::{Annotations, messages};
 use crate::error::PromqlError;
-use crate::plan::{BinOp, FillValues, Group, KeptLabels, Matching, SetOp, pair_keeps, result_has};
+use crate::plan::{
+    BinOp, FillValues, Group, KeptLabels, Matching, SetOp, pair_keeps, pair_name, result_has,
+};
 use crate::value::{InstantSample, Labels};
 
 fn apply_arith(op: BinOp, left: f64, right: f64) -> f64 {
@@ -494,13 +496,10 @@ fn matching_key(labels: &Labels, metric_name: &Option<String>, matching: &Matchi
 /// filter-mode comparisons (the sole case that ever keeps a name at all —
 /// arithmetic and `bool`-mode always drop, per `vector_vector`'s own
 /// callers below).
-pub(super) fn name_kept(matching: &Matching) -> bool {
-    let name_listed = matching.labels.iter().any(|l| l == "__name__");
-    if matching.on {
-        name_listed
-    } else {
-        !name_listed
-    }
+#[cfg(test)]
+fn name_kept(matching: &Matching) -> bool {
+    let matching = (matching.on, &matching.labels[..]);
+    pair_name(BinOp::Gt, matching, None, Some("up"), None).is_some()
 }
 
 /// The `and`/`or`/`unless` set operators (issue #70, M6-07) — upstream
@@ -731,23 +730,20 @@ fn emit_pair(
     let immediate_drop = ctx.op.changes_metric_schema();
     let drop_name = ctx.bool_modifier;
     let one_to_one = ctx.include.is_none();
-    let (mut labels, mut metric_name) = if one_to_one {
-        // `Keep(on)`/`Del(ignoring)` over the ls labels == the signature's
-        // ordinary-label reduction; `__name__` survives iff it survives
-        // the same reduction (`name_kept`).
-        let name = if immediate_drop || !name_kept(ctx.matching) {
-            None
-        } else {
-            ls.metric_name.clone()
-        };
-        (key.0.clone(), name)
+    let metric_name = pair_name(
+        ctx.op,
+        (ctx.matching.on, &ctx.matching.labels),
+        ctx.include,
+        ls.metric_name.as_deref(),
+        rs.metric_name.as_deref(),
+    )
+    .map(str::to_string);
+    // `Keep(on)`/`Del(ignoring)` over the ls labels == the signature's
+    // ordinary-label reduction.
+    let mut labels = if one_to_one {
+        key.0.clone()
     } else {
-        let name = if immediate_drop {
-            None
-        } else {
-            ls.metric_name.clone()
-        };
-        (ls.labels.clone(), name)
+        ls.labels.clone()
     };
     // `Metadata{}.SetToLabels` deletes `__type__`/`__unit__` too — the single
     // metadata drop that stays eager under delayed removal (see
@@ -755,12 +751,10 @@ fn emit_pair(
     keep_own(&mut labels, ctx.include.unwrap_or(&[]), immediate_drop);
     if let Some(include) = ctx.include {
         for ln in include {
-            if ln == "__name__" {
-                // Plan v2 D2: `group_left(__name__)` copies the one
-                // side's name through the metric-name channel, never a
-                // `Labels` entry (that type's own invariant).
-                metric_name = rs.metric_name.clone().filter(|name| result_has(name));
-            } else if let Some(value) = rs.labels.get(ln)
+            // `group_left(__name__)` copies the one side's name through the
+            // metric-name channel ([`pair_name`]), never a `Labels` entry.
+            if ln != "__name__"
+                && let Some(value) = rs.labels.get(ln)
                 // Upstream `rhs.Get(ln)` treats an empty value as absent
                 // (`if v != ""`).
                 && result_has(value)

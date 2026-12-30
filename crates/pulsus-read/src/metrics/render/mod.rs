@@ -756,7 +756,8 @@ mod tests {
     use pulsus_model::Fingerprint;
 
     use super::super::grouped::{
-        BuiltLeaves, Grid, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp, ScalarSteps,
+        BuiltLeaves, Grid, LeafValue, OnHistogram, OverGroup, PushedRangeFn, RangeAggOp,
+        ScalarSteps,
     };
     use super::*;
 
@@ -907,7 +908,7 @@ mod tests {
                 level: None,
             },
             pair: None,
-            op: RangeAggOp::Sum,
+            op: OverGroup::Fold(RangeAggOp::Sum),
             steps: &ScalarSteps::NONE,
             on_histogram: OnHistogram::ReadIn,
             hist_samples_table: "h",
@@ -989,6 +990,7 @@ mod tests {
                     one_is_left: None,
                     checked: true,
                     adds: false,
+                    apart: None,
                 }),
                 ..folded
             };
@@ -1510,7 +1512,7 @@ mod tests {
                         grid,
                         side,
                         pair: None,
-                        op,
+                        op: OverGroup::Fold(op),
                         steps: &ScalarSteps::NONE,
                         on_histogram: OnHistogram::ReadIn,
                         hist_samples_table: hists,
@@ -1741,6 +1743,7 @@ mod tests {
                                                             one_is_left,
                                                             checked,
                                                             adds,
+                                                            apart: None,
                                                         }),
                                                         hist_parts: parts.as_deref(),
                                                         built,
@@ -2763,6 +2766,7 @@ mod tests {
             ("grouped.rs", "ignored_in_aggregation_name"),
             // Step P8a2: PromQL's names, for the stages an entry begins with.
             ("grouped.rs", "name"),
+            ("grouped.rs", "result_name"),
             ("grouped.rs", "stages"),
             ("grouped.rs", "told"),
             ("grouped.rs", "told_fold"),

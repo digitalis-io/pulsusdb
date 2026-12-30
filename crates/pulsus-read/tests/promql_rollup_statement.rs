@@ -22,7 +22,8 @@ use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, Tenant};
 use pulsus_promql::Grouping;
 use pulsus_read::metrics::grouped::{
-    BuiltLeaves, Grid, Leaf, LeafShape, LeafValue, OnHistogram, PushedRangeFn, RangeAggOp,
+    BuiltLeaves, Grid, Leaf, LeafShape, LeafValue, OnHistogram, OverGroup, PushedRangeFn,
+    RangeAggOp,
 };
 use pulsus_read::metrics::render::grouped::{BuiltCut, LevelRead, SideSql, range_agg_expression};
 use pulsus_read::metrics::render::names::{self, Set};
@@ -532,7 +533,7 @@ fn cases() -> Vec<(Case, usize)> {
 /// What numbers the series of an aggregate of `grouping`.
 fn numbered(grouping: Option<Grouping>) -> LeafShape {
     LeafShape {
-        op: RangeAggOp::Sum,
+        op: OverGroup::Fold(RangeAggOp::Sum),
         grouping,
         leaf: Leaf {
             value: LeafValue::Window(PushedRangeFn::Rate),
@@ -550,7 +551,7 @@ fn numbered(grouping: Option<Grouping>) -> LeafShape {
             },
             arm: pulsus_read::metrics::grouped::Arm::Raw,
         },
-        expr_pos: 0,
+        noted_at: 0,
     }
 }
 
@@ -613,7 +614,7 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
             }),
         },
         pair: None,
-        op: case.op,
+        op: OverGroup::Fold(case.op),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         on_histogram: OnHistogram::ReadIn,
         hist_samples_table: &format!("metric_hist_samples{suffix}"),
@@ -705,7 +706,7 @@ async fn t_p8a_3_the_fold_answers_as_the_level_statement() {
                     failures.push(format!("{tag}: points out of order"));
                 }
                 if row.sn > 0 {
-                    let group = group_text(&table.group(row.sn).0.0);
+                    let group = group_text(&table.told(row.sn).0.0);
                     group_rows += row.points.len();
                     told.extend(
                         row.points
@@ -986,7 +987,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
             }),
         },
         pair: None,
-        op: RangeAggOp::Sum,
+        op: OverGroup::Fold(RangeAggOp::Sum),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         on_histogram: OnHistogram::ReadIn,
         hist_samples_table: "metric_hist_samples",

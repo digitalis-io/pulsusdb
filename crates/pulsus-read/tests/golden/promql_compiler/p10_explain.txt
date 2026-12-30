@@ -1112,7 +1112,7 @@ explain-only, 1 listed
   stage series_resolution [3c077e0859bdc6b7] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
   undetermined statements after these depend on their rows
-=== nodes the planner declines | None | quantile by (job) (2, m) or max by (job) ({__name__="m",__name__!="n"}) or topk(1, m) or sum by (__name__) (rate(m[5m]))
+=== nodes the planner declines | None | quantile by (job) (2, m) or max by (job) ({__name__="m",__name__!="n"}) or topk(0, m) or sum by (__name__) (rate(m[5m]))
 explained
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")
@@ -2426,7 +2426,7 @@ explain-only, 1 listed
   stage series_resolution [7739192bca6a4b36] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started false plans 5319210a0fc63fb6
   undetermined statements after these depend on their rows
-=== nodes the planner declines | Some("t2") | quantile by (job) (2, m) or max by (job) ({__name__="m",__name__!="n"}) or topk(1, m) or sum by (__name__) (rate(m[5m]))
+=== nodes the planner declines | Some("t2") | quantile by (job) (2, m) or max by (job) ({__name__="m",__name__!="n"}) or topk(0, m) or sum by (__name__) (rate(m[5m]))
 explained
   stage pushed_aggregate [declined: Aggregation] Some("issue #579: this node is evaluated over the sample fetch")
   stage pushed_aggregate [declined: Selector] Some("issue #579: this node is evaluated over the sample fetch")

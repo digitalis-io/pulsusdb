@@ -5315,6 +5315,7 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
                 grid: node.shape.grid(),
                 drop_name: node.shape.drops_name(),
                 left_out: node.shape.left_out(),
+                kept: node.shape.members(),
                 series: node.series,
             },
             fallbacks: own_reads(node.sides),
@@ -9206,8 +9207,8 @@ mod tests {
             vs.iter().map(|&v| Fingerprint::from_raw(v)).collect()
         };
         let chunks_over =
-            |vs: &[Fingerprint], window: (i64, i64), n: usize| SelectorFetchPlan::Chunks {
-                sqls: (0..n).map(|_| test_statement::listed()).collect(),
+            |vs: &[Fingerprint], window: (i64, i64), lists: usize| SelectorFetchPlan::Chunks {
+                sqls: (0..lists).map(|_| test_statement::listed()).collect(),
                 labels_by_fp: vs.iter().map(|&f| (f, LabelSet::default())).collect(),
                 window,
             };
@@ -9241,6 +9242,7 @@ mod tests {
                         one_window: true,
                     },
                     left_out: None,
+                    kept: None,
                     series: no_series().into(),
                     drop_name: false,
                 },
@@ -9800,9 +9802,9 @@ mod instant_routing_tests {
             levels: pulsus_schema::DEFAULT_ROLLUP_LEVELS
                 .iter()
                 .zip(pulsus_schema::DEFAULT_ROLLUP_RANGES)
-                .map(|(&s, &from)| Level {
-                    res_ms: i64::from(s) * 1000,
-                    table: format!("metric_samples_{s}s"),
+                .map(|(&seconds, &from)| Level {
+                    res_ms: i64::from(seconds) * 1000,
+                    table: format!("metric_samples_{seconds}s"),
                     from_ms: u64::from(from) * 1000,
                 })
                 .collect(),
@@ -12782,8 +12784,8 @@ pub(crate) mod statement_tests {
                         let head = String::from_utf8_lossy(&pending[..head_end]).to_string();
                         let len: usize = head
                             .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
                                     .strip_prefix("content-length:")
                                     .map(|v| v.trim().to_string())
                             })

@@ -4572,6 +4572,25 @@ fn eval_step<N: Nodes>(
                         .borrow_mut()
                         .merge(node.annotations.clone());
                 }
+                // Issue #989 step P6b: the kept results of a pick, put in
+                // the order the evaluator gives them.
+                if let Some(kept) = node.kept() {
+                    let pos = aggregation::AggPos {
+                        expr_pos: *expr_pos,
+                        param_pos: param_pos.unwrap_or(0),
+                        self_pos: *self_pos,
+                    };
+                    let mut annos = caches.annotations.borrow_mut();
+                    return aggregation::aggregate(
+                        *op,
+                        &vector,
+                        grouping.as_ref(),
+                        Some(kept),
+                        pos,
+                        &mut annos,
+                    )
+                    .map(StepValue::Vector);
+                }
                 return Ok(StepValue::Vector(vector));
             }
             // Issue #964 part 2: the node keeps its groups from step to
@@ -12318,9 +12337,9 @@ mod tests {
         /// Whether this series event recounts what is live.
         fn recount_due(last: bool) -> bool {
             RECORDER.with(|cell| {
-                cell.borrow_mut().as_mut().is_some_and(|r| {
-                    let i = r.series;
-                    r.series += 1;
+                cell.borrow_mut().as_mut().is_some_and(|recorded| {
+                    let i = recorded.series;
+                    recorded.series += 1;
                     i < 256 || i % 512 == 0 || last
                 })
             })
@@ -12398,9 +12417,9 @@ mod tests {
         /// built so far, the newest last.
         pub fn on_step(held: u64, prepared: u64, outer: &Vec<Vec<InstantSample>>) {
             let growth = RECORDER.with(|cell| {
-                cell.borrow_mut().as_mut().map_or(0, |r| {
-                    let grown = outer.capacity() - r.outer_cap;
-                    r.outer_cap = outer.capacity();
+                cell.borrow_mut().as_mut().map_or(0, |recorded| {
+                    let grown = outer.capacity() - recorded.outer_cap;
+                    recorded.outer_cap = outer.capacity();
                     grown
                 })
             });
@@ -12566,9 +12585,9 @@ mod tests {
     /// step counts there alone.
     #[test]
     fn a_prepared_slot_starts_at_its_first_member() {
-        let every = |v: f64| {
+        let every = |value: f64| {
             (20..=25)
-                .map(|k| float_at(k * 1_000, v))
+                .map(|k| float_at(k * 1_000, value))
                 .collect::<Vec<_>>()
         };
         let series = vec![
@@ -13407,9 +13426,9 @@ mod tests {
             2.0,
         ];
         let stale = f64::from_bits(STALE_NAN_BITS);
-        let make = |f: &dyn Fn(usize) -> f64| -> Vec<Sample> {
+        let make = |value_of: &dyn Fn(usize) -> f64| -> Vec<Sample> {
             (0..120usize)
-                .map(|k| float_at(k as i64 * 15_000, f(k)))
+                .map(|k| float_at(k as i64 * 15_000, value_of(k)))
                 .collect()
         };
         vec![
@@ -13575,9 +13594,9 @@ mod tests {
     #[test]
     fn duplicate_errors_keep_their_text() {
         let plan_params = params(0, 30_000, 15_000);
-        let every = |v: f64| {
+        let every = |value: f64| {
             (0..3i64)
-                .map(|k| float_at(k * 15_000, v))
+                .map(|k| float_at(k * 15_000, value))
                 .collect::<Vec<_>>()
         };
         let cases: [(&str, ByName<'_>, &str); 3] = [

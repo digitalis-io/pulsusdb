@@ -10,7 +10,7 @@ use pulsus_promql::plan::{RangeSource, for_each_child};
 use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
 use super::grouped::{
-    Arm, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MatchSpec, RangeAggOp, RangeCall,
+    Arm, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MatchSpec, OverGroup, RangeCall,
     ScalarStep, ScalarSteps, by_name, constant_of, grid_of, range_scale,
 };
 
@@ -65,8 +65,10 @@ impl PushShape {
 /// selector's arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeDecline {
-    /// An aggregation no statement computes, `quantile` with a number that
-    /// is not one from 0 to 1 at every step, or one over another aggregate.
+    /// An aggregation no statement computes, `quantile` with a number that is
+    /// not one from 0 to 1 at every step, `topk`, `bottomk` or `limitk` with
+    /// one that keeps no member or is not known beforehand, or an aggregate
+    /// over another.
     Aggregation,
     /// A range function the database does not compute, or not with the
     /// number it is given.
@@ -294,9 +296,10 @@ impl Stage {
                 ..
             } => {
                 let self_pos = *self_pos;
-                let stage = RangeAggOp::of(*op, param.as_deref())
+                let noted_at = op.noted_at(*expr_pos, self_pos);
+                let stage = OverGroup::of(*op, param.as_deref())
                     .ok_or(NodeDecline::Aggregation)
-                    .and_then(|op| Self::over(op, expr, grouping.as_ref(), *expr_pos, asked));
+                    .and_then(|op| Self::over(op, expr, grouping.as_ref(), noted_at, asked));
                 Some(match stage {
                     Ok(kind) => Ok(PushShape { self_pos, kind }),
                     Err(why) => Err(Refused {
@@ -316,10 +319,10 @@ impl Stage {
 
     /// `op` over `expr`.
     fn over(
-        op: RangeAggOp,
+        op: OverGroup,
         expr: &PlanExpr,
         grouping: Option<&Grouping>,
-        expr_pos: usize,
+        noted_at: usize,
         asked: &Asked<'_>,
     ) -> Result<Stage, NodeDecline> {
         let operand = Operand::of(expr);
@@ -348,7 +351,7 @@ impl Stage {
                 op,
                 grouping: grouping.cloned(),
                 leaf: leaf.ok_or(NodeDecline::GridOverflow)?,
-                expr_pos,
+                noted_at,
             }));
         };
         let side = |expr| {
@@ -496,6 +499,15 @@ mod tests {
                 "count(m == bool n)",
                 format!("count; == bool; {LAST}; {LAST}"),
             ),
+            // Step P6b: the members kept, and how many.
+            (
+                "topk by (i) (2 * 5, m / n)",
+                format!("topk 10 by (i); /; {LAST}; {LAST}"),
+            ),
+            (
+                "limitk without (i) (3.9, m / n)",
+                format!("limitk 3 without (i); /; {LAST}; {LAST}"),
+            ),
             (
                 "count(rate(m[10m]) != on (i) n)",
                 format!("count; != on (i); rate[10m]; {LAST}"),
@@ -542,10 +554,27 @@ mod tests {
             ("sum(m * 8)", &["plain"]),
             ("sum(rate(m[5m]))", &["range"]),
             ("sum(rate(m[5m]) / rate(n[5m]))", &["join"]),
-            // An aggregation no statement computes.
-            ("topk(5, m)", &["Aggregation"]),
-            ("bottomk(5, rate(m[5m]))", &["Aggregation"]),
-            ("limitk(5, m)", &["Aggregation"]),
+            // The members kept, and an aggregation no statement computes.
+            ("topk(5, m)", &["plain"]),
+            ("bottomk(5, rate(m[5m]))", &["range"]),
+            ("topk by (i) (2 * 5, rate(m[5m]) > 0)", &["range"]),
+            ("topk(5.7, rate(m[5m]) / rate(n[5m]))", &["join"]),
+            ("topk by (__name__) (5, rate(m[5m]))", &["NameGrouping"]),
+            ("topk(0.9, rate(m[5m]))", &["Aggregation"]),
+            ("topk(-1, rate(m[5m]))", &["Aggregation"]),
+            ("topk(NaN, rate(m[5m]))", &["Aggregation"]),
+            ("topk(Inf, rate(m[5m]))", &["Aggregation"]),
+            ("topk(9223372036854775807, rate(m[5m]))", &["Aggregation"]),
+            ("topk(9223372036854774784, rate(m[5m]))", &["range"]),
+            ("topk(scalar(n), rate(m[5m]))", &["Aggregation"]),
+            ("sum(topk(5, rate(m[5m])))", &["Aggregation", "range"]),
+            ("limitk(5, m)", &["plain"]),
+            ("limitk by (i) (5, m > 0)", &["plain"]),
+            ("limitk(5, m / rate(n[5m]))", &["join"]),
+            ("limitk(Inf, m)", &["Aggregation"]),
+            ("topk by (__name__) (5, m)", &["plain"]),
+            ("topk by (__name__) (5, m / n)", &["NameGrouping"]),
+            ("topk(5, abs(m))", &["Function"]),
             ("limit_ratio(0.5, abs(m))", &["Aggregation"]),
             ("quantile(scalar(n), m)", &["Aggregation"]),
             (r#"count_values("v", m)"#, &["Aggregation"]),
@@ -630,7 +659,7 @@ mod tests {
             ("sum(m atan2 n)", &["Operator"]),
             ("sum(clamp_max(m / n, 1))", &["Function"]),
             ("sum(sum by (i) (m) / n)", &["Aggregation", "plain"]),
-            ("topk(5, m / n)", &["Aggregation"]),
+            ("topk(5, m / n)", &["join"]),
             ("sum(rate(m[5m] smoothed) / n)", &["Selector"]),
             ("sum(m or n)", &["Operator"]),
             ("sum(m unless n)", &["Operator"]),
