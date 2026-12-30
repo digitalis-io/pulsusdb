@@ -237,34 +237,34 @@ const PINNED_SPANS_METRICS_CORPUS: u64 = 0xfd17_26b0_ee36_e3fc;
 
 #[test]
 fn the_search_statement_golden_corpus_matches_its_committed_digest() {
-    let h = corpus_digest(&["traces_spans_search"]);
+    let digest = corpus_digest(&["traces_spans_search"]);
     assert_eq!(
-        h, PINNED_SPANS_SEARCH_CORPUS,
+        digest, PINNED_SPANS_SEARCH_CORPUS,
         "the 18 search statement goldens changed: `search_sql`'s output moved. If that was \
          deliberate, regenerate them, say which statement changed and why, and update \
-         PINNED_SPANS_SEARCH_CORPUS to {h:#x} in the same change"
+         PINNED_SPANS_SEARCH_CORPUS to {digest:#x} in the same change"
     );
 }
 
 #[test]
 fn the_metrics_statement_golden_corpus_matches_its_committed_digest() {
-    let h = corpus_digest(&["traces_spans_metrics"]);
+    let digest = corpus_digest(&["traces_spans_metrics"]);
     assert_eq!(
-        h, PINNED_SPANS_METRICS_CORPUS,
+        digest, PINNED_SPANS_METRICS_CORPUS,
         "the 24 metrics statement goldens changed: the metrics statement's output moved. If that \
          was deliberate, regenerate them, say which statement changed and why, and update \
-         PINNED_SPANS_METRICS_CORPUS to {h:#x} in the same change"
+         PINNED_SPANS_METRICS_CORPUS to {digest:#x} in the same change"
     );
 }
 
 /// The digest of the named corpora, in the order given, each entry in
 /// sorted path order.
 fn corpus_digest(names: &[&str]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |b: &[u8]| {
         for byte in b {
-            h ^= u64::from(*byte);
-            h = h.wrapping_mul(0x1000_0000_01b3);
+            digest ^= u64::from(*byte);
+            digest = digest.wrapping_mul(0x1000_0000_01b3);
         }
     };
     // One record per entry: KIND · len(path) · path · len(bytes) · bytes,
@@ -298,7 +298,7 @@ fn corpus_digest(names: &[&str]) -> u64 {
             feed(&content);
         }
     }
-    h
+    digest
 }
 
 // ADR 0008 D2 — **the check that enforces it lives in

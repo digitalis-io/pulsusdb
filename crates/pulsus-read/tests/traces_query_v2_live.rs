@@ -13546,7 +13546,7 @@ async fn ranking_is_per_timestamp_with_zeros() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ranking_no_span_reaches_is_empty() {
     skip_unless_live!();
-    let (db, _client, l) = seed_metrics("ranking_empty", 0x22, fixture_k).await;
+    let (db, _client, end_s) = seed_metrics("ranking_empty", 0x22, fixture_k).await;
     let engine = metrics_engine(&db, 1_000).await;
     let one = "by(resource.service.name)";
     let two = "by(resource.service.name, span:name)";
@@ -13566,11 +13566,17 @@ async fn a_ranking_no_span_reaches_is_empty() {
         for tail in ["topk(5)", "bottomk(5)"] {
             let query = format!("{{ span:name = \"no-such-name\" }} | {shape} | {tail}");
             for (route, answer) in [
-                ("range", range_answer(&engine, &query, l - 240, l).await),
-                ("instant", instant_answer(&engine, &query, l - 240, l).await),
+                (
+                    "range",
+                    range_answer(&engine, &query, end_s - 240, end_s).await,
+                ),
+                (
+                    "instant",
+                    instant_answer(&engine, &query, end_s - 240, end_s).await,
+                ),
             ] {
                 let series = answer
-                    .map(|a| a.series.iter().map(series_name).collect::<Vec<_>>())
+                    .map(|answer| answer.series.iter().map(series_name).collect::<Vec<_>>())
                     .map_err(|e| e.to_string());
                 got.push((route, query.clone(), series));
                 want.push((route, query.clone(), Ok(Vec::new())));
