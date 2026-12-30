@@ -294,24 +294,31 @@ async fn until_idle_on(node: &ChClient, db: &str, r: u32) {
     panic!("level {r}s still writes run rows after 4000 runs");
 }
 
-/// The built fixture: its database, its nodes, `T`, and the label cache
+/// The built fixture: its database, `T`, and the label cache
 /// and level slot every engine reads.
 struct Fixture {
     db: String,
-    shard1: ChClient,
     t: i64,
     cache: Arc<LabelCache>,
     slot: Arc<LevelSlot>,
 }
 
 impl Fixture {
+    /// A client of the calling test's own. The fixture holds none: a pooled
+    /// connection runs on the runtime that opened it, each test has its own
+    /// runtime, and a connection shared between tests breaks under one when
+    /// the other ends.
+    async fn shard1(&self) -> ChClient {
+        ChClient::new(shard1_config(&self.db))
+            .await
+            .expect("connect")
+    }
+
     /// An engine over the fixture: pushed or in process, its sample limit,
     /// and its statements under `comment`.
     async fn engine(&self, push: bool, max_samples: u64, comment: &str) -> MetricsEngine {
         MetricsEngine::new(
-            ChClient::new(shard1_config(&self.db))
-                .await
-                .expect("connect"),
+            self.shard1().await,
             Arc::clone(&self.cache),
             engine_config(&self.db, push, max_samples),
         )
@@ -322,7 +329,7 @@ impl Fixture {
     /// `metric`'s IDs in `org`, as a statement lists them.
     async fn list(&self, org: &str, metric: &str) -> String {
         texts(
-            &self.shard1,
+            &self.shard1().await,
             &format!(
                 "SELECT arrayStringConcat(arrayMap(x -> concat('''', toString(x), ''''), arraySort(groupArray(fp))), ', ') AS s \
                  FROM {}.d983 WHERE org = '{org}' AND metric = '{metric}'",
@@ -346,9 +353,10 @@ impl Fixture {
 
     /// The statements `comment` sent, in order, from the initiator's log.
     async fn sent(&self, comment: &str) -> Vec<String> {
-        settle_query_log(&[&self.shard1], &format!("log_comment = '{comment}'"), 1).await;
+        let shard1 = self.shard1().await;
+        settle_query_log(&[&shard1], &format!("log_comment = '{comment}'"), 1).await;
         texts(
-            &self.shard1,
+            &shard1,
             &format!(
                 "SELECT query AS s FROM system.query_log \
                  WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}' \
@@ -391,7 +399,7 @@ async fn release() {
         && let Some(f) = guard.0.take()
     {
         exec(
-            &f.shard1,
+            &f.shard1().await,
             &format!(
                 "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
                 f.db
@@ -494,13 +502,7 @@ async fn build() -> Fixture {
         .await
         .expect("level discovery");
     assert_eq!(slot.get().expect("levels").shards, 2);
-    Fixture {
-        db,
-        shard1,
-        t,
-        cache,
-        slot,
-    }
+    Fixture { db, t, cache, slot }
 }
 
 /// An answer's lines as the golden file has them: per series in the order
@@ -799,8 +801,8 @@ async fn the_lookup_is_read_once() {
             .await
             .unwrap_or_else(|err| panic!("{q}: {err:?}"));
         f.sent(&comment).await;
-        let mut stream = f
-            .shard1
+        let shard1 = f.shard1().await;
+        let mut stream = shard1
             .query_stream::<LookupRow>(
                 &format!(
                     "SELECT toUInt64(countSubstrings(query, 'FROM metric_series_dist')) AS lookups, \

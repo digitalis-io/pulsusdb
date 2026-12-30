@@ -163,7 +163,6 @@ fn at(t: i64, k: i64) -> i64 {
 /// hour it has samples in; and the label cache, refreshed once.
 struct Fixture {
     db: String,
-    client: ChClient,
     t: i64,
     cache: Arc<LabelCache>,
 }
@@ -188,7 +187,11 @@ async fn release() {
     if guard.1 == READERS
         && let Some(f) = guard.0.take()
     {
-        exec(&f.client, &format!("DROP DATABASE IF EXISTS {}", f.db)).await;
+        exec(
+            &f.client().await,
+            &format!("DROP DATABASE IF EXISTS {}", f.db),
+        )
+        .await;
     }
 }
 
@@ -256,15 +259,18 @@ async fn build() -> Fixture {
         cache_config(&db),
     ));
     cache.refresh_tenant(&tenant()).await.expect("refresh");
-    Fixture {
-        db,
-        client,
-        t,
-        cache,
-    }
+    Fixture { db, t, cache }
 }
 
 impl Fixture {
+    /// A client of the calling test's own. The fixture holds none: a pooled
+    /// connection runs on the runtime that opened it, each test has its own
+    /// runtime, and a connection shared between tests breaks under one when
+    /// the other ends.
+    async fn client(&self) -> ChClient {
+        ChClient::new(test_config(&self.db)).await.expect("connect")
+    }
+
     fn request(&self) -> MetricQueryParams {
         MetricQueryParams {
             start_ms: self.t - 75 * STEP,
@@ -278,7 +284,7 @@ impl Fixture {
     /// `comment`.
     async fn engine(&self, cache: &Arc<LabelCache>, push: bool, comment: &str) -> MetricsEngine {
         MetricsEngine::new(
-            ChClient::new(test_config(&self.db)).await.expect("connect"),
+            self.client().await,
             Arc::clone(cache),
             engine_config(&self.db, push),
         )
@@ -288,7 +294,8 @@ impl Fixture {
     /// The statements sent under `comment` that began a query, oldest
     /// first.
     async fn sent(&self, comment: &str) -> Vec<String> {
-        settle_query_log(&[&self.client], &format!("log_comment = '{comment}'"), 1).await;
+        let client = self.client().await;
+        settle_query_log(&[&client], &format!("log_comment = '{comment}'"), 1).await;
         #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
         struct Logged {
             query: String,
@@ -298,8 +305,7 @@ impl Fixture {
              WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}' \
              ORDER BY query_start_time_microseconds"
         );
-        let mut stream = self
-            .client
+        let mut stream = client
             .query_stream::<Logged>(&sql, &QuerySettings::new())
             .await
             .expect("read the query log");
