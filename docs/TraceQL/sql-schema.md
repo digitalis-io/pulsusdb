@@ -836,87 +836,87 @@ on the corpus with `A = { resource.service.name = "frontend" }` and
 
 The three non-transitive operators need only the spans matching either side,
 grouped by trace: the relation is a set test inside the group. The two
-transitive ones climb, and the row counts are the climb's repeated reads of the
-candidate traces' spans.
-
-`measure/sql/s09_descendant.sql` is the same relation as `st10` in the tuned
-form the compiler emits for a search — it carries the spanset projection and the
-per-trace header — and runs in **396 ms** against `st10`'s 994, because it
-climbs from the B spans only and reads each candidate trace once more, rather
-than materialising the pair set.
+transitive ones walk the chains of parents. **The rows and times of `st10`–`st15`
+are the earlier, recursive design's**, which read the candidate traces' spans
+again at every parent link, and so are those of `measure/sql/s09_descendant.sql`,
+the same relation as `st10` with the spanset projection and the per-trace header
+(396 ms). The statement sent today is below.
 
 **Sliced, a structural search reads only its candidates' keys** (issue #602
 part 2b). The OR of its filters picks the newest slice's candidates, and every
 relation, `&&` and climb inside the membership reads only the
 `(intDiv(start_ns, 300000000000), trace_id)` keys those candidates hold in the
 window (§5.3), so a trace's membership is decided over all its spans in the
-window. Unsliced, the whole-window statement reads the window. On g1 at
-`limit = 20`, `{ status = error } << { }` is answered by its first slice in one
-statement reading 2,875,068 rows at a 26.7 MiB peak; the same climb over the
-whole window reads 68,017,801 rows, because it re-reads its traces' spans at
-every parent link.
+window. Unsliced, the whole-window statement reads the window. The detail read,
+sliced or not, decides the same membership over the returned traces alone:
+its relations also carry `trace_id IN (SELECT arrayJoin(top.1))` (issue #1094).
 
 **The literal answers of all fifteen forms on the worked fixture** are produced
 by `measure/fixture/structural_answers.py` and committed at
 `results/fixture-structural.tsv`; they are the expected values of test case
 `T-A9`.
 
-```sql
-WITH RECURSIVE climb AS (
-    SELECT trace_id, span_id AS seed, parent_span_id AS cur, 0 AS depth
-    FROM spans WHERE <the candidate traces' keys> AND <window> AND (B)
-    UNION ALL
-    SELECT c.trace_id, c.seed, x.parent_span_id, c.depth + 1
-    FROM climb AS c
-    INNER JOIN (SELECT trace_id, span_id, parent_span_id
-                FROM spans WHERE <the candidate traces' keys> AND <window>) AS x
-        ON x.trace_id = c.trace_id AND x.span_id = c.cur
-    WHERE c.depth < 64 - 1)          -- PULSUS_TRACEQL_MAX_DEPTH parent links
-```
+**`>>` and `<<` are one pass per trace, without recursion** (issue #1094,
+`crates/pulsus-read/src/traces/spans/climb.rs`):
 
-**The bound is a number of parent links, and the row that reports it is its
-own row.** A row of `climb` at depth `d` has already followed `d + 1` links, so
-expanding rows up to `depth = 63` follows at most 64 — the bound — and an
-ancestor 65 links up is out of reach. Written `c.depth < 64` the climb follows
-65, which is the off-by-one a 66-span chain shows: measured, that chain matched.
+1. find the traces holding a span of each side;
+2. read those traces' spans, one row per span id;
+3. build one array per trace, sorted by span id, each span's parent as an index
+   into it;
+4. repeat: every span takes over what the span it points at knows — where that
+   one points, how many links away, whether a seed was met. The reach doubles
+   each round, so `ceil(log2(spans + 1))` rounds walk every chain to its end.
 
 ```sql
-overflow AS (SELECT count() AS unresolved
-             FROM climb AS c
-             INNER JOIN (SELECT trace_id, span_id, parent_span_id
-                         FROM spans WHERE <keys> AND <window>) AS x
-                 ON x.trace_id = c.trace_id AND x.span_id = c.cur
-             WHERE c.depth = 64 - 1 AND x.parent_span_id != toFixedString('', 8))
+SELECT trace_id, arraySort(groupArray((span_id, up, is_seed, is_cand))) AS nodes
+FROM (SELECT trace_id, span_id,
+             max(if(parent_span_id = span_id, toFixedString('', 8), parent_span_id)) AS up,
+             toUInt8(countIf(<seed>) > 0) AS is_seed, toUInt8(countIf(<candidate>) > 0) AS is_cand
+      FROM spans WHERE <tenant, scope and window>
+        AND trace_id IN (SELECT trace_id FROM spans WHERE <tenant, scope and window> GROUP BY trace_id
+                         HAVING countIf(<seed>) > 0 AND countIf(<candidate>) > 0)
+      GROUP BY trace_id, span_id)
+GROUP BY trace_id
+SETTINGS max_block_size = 256
 ```
 
-The count is a row of the result, not a column of the matches:
+A parent that is the all-zero id or the span itself is no link; a parent not
+stored in the window is a link the chain ends at. A span id stored more than
+once is one node: it is a seed or a candidate when any copy is, and its parent
+is the larger parent id, which matters only when the copies disagree.
 
-```sql
-SELECT * FROM (
-    (SELECT 'match' AS row_kind, trace_id, …  FROM (<the matching spans>)
-     GROUP BY trace_id ORDER BY last DESC, trace_id ASC LIMIT 20)
-    UNION ALL
-    (SELECT 'overflow', …, (SELECT unresolved FROM overflow)))
-```
+A statement names `spans` a fixed number of times, whatever the depth of its
+traces: 6 for one plain or negated operator, 10 for a union, 14 for two `>>` in
+a row, and each naming reads the window's rows at most once. The walk's memory
+grows with the spans of the traces holding both sides, about 0.2 to 0.4 KB a
+span, and not with their depth.
 
-Carried as a scalar in the `SELECT` list of the grouped query it disappears
-when nothing matches, which is exactly the case it exists for. Measured: a
-database holding only a 67-span chain returned **0 rows** from the earlier
-shape and returns **1 overflow row with `unresolved = 1`** from this one. A
-non-zero `unresolved` is the reader's signal to answer `422 query_too_broad`
-rather than an answer it cannot stand behind.
+**The bound is a number of parent links.** Each node carries the links to where
+its chain ends and, for `>>`, the links to its nearest seed. `throwIf` refuses
+inside the statement, and the reader answers `422 query_too_broad`:
 
-| trace | matched | unresolved | the route answers |
-|---|---:|---:|---|
-| 65 spans, the leaf exactly 64 links below the A root | the leaf | 0 | the match |
-| 66 spans, the leaf 65 links below | none | ≥ 1 | `422` |
-| two spans that are each other's parent | none | ≥ 1 | `422` |
-| the 66-span chain alone in a database | none, **0 rows of matches** | 1 | `422` |
+- `{A} >> {B}` refuses when a B span's chain is deeper than
+  `PULSUS_TRACEQL_MAX_DEPTH` links and has no A span within them;
+- `{A} << {B}` refuses when an A span's chain is deeper than that, since every
+  span of the chain is wanted.
 
-`measure/edge_checks.sh` runs all four against
-`measure/fixture/make_edge_fixture.py`, with the expected answers written down.
-Without the bound the cycle does not terminate; without the overflow row the
-first three are indistinguishable from "no match".
+The check and the match are added in one expression. As two conditions the
+database evaluated the match first and skipped the check.
+
+After the last round a chain that ended points at nothing, and one that runs
+into a loop still points at a span. That is how a loop, of any length, is
+answered and not refused.
+
+| trace | `{A} >> {B}` answers |
+|---|---|
+| 65 spans, the leaf exactly 64 links below the A root | the leaf |
+| 66 spans, the leaf 65 links below | `422` |
+| the same 66-span chain with an A span 1 link above the leaf | the leaf |
+| two spans that are each other's parent, one A and one B | the B span |
+
+`measure/edge_checks.sh` records the earlier, recursive statement on
+`measure/fixture/make_edge_fixture.py`; it counted unresolved chains in a row of
+their own, which the statement above does not have.
 
 **The union modifier's partner set is relation-specific**, and one expression
 for all three relations is wrong. Union returns both sides of every pair the
@@ -944,12 +944,11 @@ span of each side in the trace, the negated forms only a B span. Trace `ee07`
 of the edge fixture holds B spans and no A span, and `edge_checks.sh` asserts it
 is returned by `!>`, `!<`, `!~`, `!>>` and `!<<` and by none of the others.
 
-**The alternative that was measured and rejected**: per-trace arrays with
-pointer jumping inside `arrayFold`. Identical answer (same checksum), 2,721 ms
-and 840 MB against 162 ms and 7.3 MB, because ClickHouse replicates a captured
-array once per element inside a lambda, making `indexOf(ids, parent)` quadratic
-in the spans of a trace. Today's engine answers the same query in 5,069 ms with
-185.8 statements.
+**Each round is a sort, never a lookup through a captured array.** The lookup
+form was measured on the earlier design and rejected: 2,721 ms and 840 MB
+against 162 ms and 7.3 MB, because ClickHouse replicates a captured array once
+per element inside a lambda, making `indexOf(ids, parent)` quadratic in the
+spans of a trace. The numbering of §5.9 sorts for the same reason.
 
 ### 5.9 Nested-set numbering
 
@@ -1034,7 +1033,7 @@ Corpus g1 holds no orphan and no cycle — every one of its 2,000,064 spans is
 numbered — so the catalogue's answers are the statement's there. Six other files
 there carry a recursive CTE — `structural_shl`, `structural_shr` and
 `structural_precedence`, each with its membership twin — where the recursion is
-the bounded climb of §5.8 and not a numbering.
+the earlier form of the climb of §5.8 and not a numbering.
 
 
 ## 6. Retention
