@@ -112,6 +112,7 @@ clickhouse:
   #promql_grouped_push: true
   #logql_scan_budget_bytes: 50GiB
   #logql_pipeline_scan_factor: 10
+  #logql_max_entries_limit: 5000
   #template_timezone: UTC          # IANA zone for LogQL template time functions; never the host's
   #traceql_scan_budget_rows: 50000000
   #traceql_max_depth: 64

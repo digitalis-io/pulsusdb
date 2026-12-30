@@ -562,7 +562,10 @@ eval detected at <T> [line_limit=<N>] [field_limit=<N>] {selector} [| pipeline]
 - `line_limit=` / `field_limit=` default to 100 / 1000 (the server's
   `DEFAULT_LINE_LIMIT`/`DEFAULT_FIELD_LIMIT`, the reference's defaults).
   A repeated key, non-numeric value, `0`, or a value `> 5000` is a
-  grammar error. The query must start with `{`.
+  grammar error. That `1` to `5000` is this grammar's own rule, not the
+  server's `reader.logql_max_entries_limit`: a larger `line_limit` is
+  tested at the HTTP handler, which checks that it is admitted and not
+  the sample it returns. The query must start with `{`.
 - One expected line per field, in the engine's label-sorted order,
   compared as an ORDERED list: exactly four whitespace-delimited tokens;
   `<parsers>` is `-` (no attribution) or a comma-separated list of
