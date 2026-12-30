@@ -158,8 +158,9 @@ pub const TAIL_CATCH_UP_RECHECK_NS: i64 = 60_000_000_000;
 /// connection: stage-2/3 read the cached union, not just the current
 /// poll's narrow result, so a fingerprint resolved once (in its
 /// registration month) stays resolvable for the rest of the connection.
-/// The cache is capped by the same `max_streams` ceiling stage-1 already
-/// obeys (reject, not silently truncate). These fields are only ever
+/// The cache is not refused for its size (issue #1025): past
+/// `narrow_above_streams` a poll adds only streams with data in its window.
+/// These fields are only ever
 /// constructed by [`LogQlEngine::tail_setup`], so `TailSetup`'s public
 /// re-export surface is unchanged.
 ///
@@ -338,10 +339,24 @@ impl LogQlEngine {
         let plan_full = setup.covered_months.0 == plan::year_month(start);
         let sweep = !plan_full
             && lower_ns.saturating_sub(setup.last_full_scan_lower_ns) >= TAIL_REGISTRATION_GRACE_NS;
-        let mut found = self.resolve_fingerprints(&setup.plan.stage1_sql).await?;
+        // Issue #1025: past `narrow_above_streams`, the poll reads the streams
+        // with data in its own window; `setup.resolved` keeps every stream
+        // seen so far.
+        let poll_window = super::sql::TimeWindow {
+            start_ns: lower_ns,
+            end_ns: upper_ns.max(lower_ns),
+        };
+        let mut found = self
+            .resolve_streams(&setup.plan.stage1_sql, poll_window, None)
+            .await?
+            .fingerprints;
         if sweep {
             let sql = self.full_span_stage1(setup, start, upper_ns.max(lower_ns))?;
-            found.extend(self.resolve_fingerprints(&sql).await?);
+            found.extend(
+                self.resolve_streams(&sql, poll_window, None)
+                    .await?
+                    .fingerprints,
+            );
             found.sort_unstable();
             found.dedup();
         }
@@ -349,7 +364,6 @@ impl LogQlEngine {
             .into_iter()
             .filter(|fp| setup.resolved.binary_search(fp).is_err())
             .collect();
-        check_stream_cap(setup.resolved.len() + added.len(), self.config.max_streams)?;
         let mut pending: Vec<Fingerprint> = setup
             .resolved
             .iter()
@@ -452,19 +466,21 @@ impl LogQlEngine {
         after_ns: i64,
         ceiling: TailCeiling,
     ) -> Result<Vec<(Fingerprint, i64)>, ReadError> {
-        let sql = super::sql::tail_first_lines(
-            &self.tenant,
-            &setup.plan.samples_table,
-            &distinct_escaped_services(&setup.hydrated),
-            &sql_literals(fps),
-            super::sql::TimeWindow {
-                start_ns: after_ns,
-                end_ns: ceiling.ts(),
-            },
-        );
+        let stmt = over_streams(fps, |set| {
+            super::sql::tail_first_lines(
+                &self.tenant,
+                &setup.plan.samples_table,
+                &distinct_escaped_services(&setup.hydrated),
+                set,
+                super::sql::TimeWindow {
+                    start_ns: after_ns,
+                    end_ns: ceiling.ts(),
+                },
+            )
+        });
         let mut out = Vec::new();
         let mut stream = self
-            .query_stream::<FirstLineRow>(&sql, &self.budget_settings())
+            .query_statement::<FirstLineRow>(&stmt, &self.budget_settings())
             .await?;
         while let Some(row) = stream.next().await {
             let row = row.map_err(|e| {
@@ -526,18 +542,20 @@ impl LogQlEngine {
         // Issue #624, part 3a (D6): the database runs the `regexp` stages
         // over the stored line.
         let rx = rx_column(&setup.compiled)?;
-        let sql = super::sql::stage3_keyset_with_rx(
-            &self.tenant,
-            &setup.plan.samples_table,
-            &services,
-            &sql_literals(fingerprints),
-            window,
-            ks_lower,
-            Direction::Forward,
-            &setup.plan.line_filters,
-            fetch_limit,
-            rx.as_ref(),
-        );
+        let stmt = over_streams(fingerprints, |set| {
+            super::sql::stage3_keyset_with_rx(
+                &self.tenant,
+                &setup.plan.samples_table,
+                &services,
+                set,
+                window,
+                ks_lower,
+                Direction::Forward,
+                &setup.plan.line_filters,
+                fetch_limit,
+                rx.as_ref(),
+            )
+        });
 
         // Streamed, not staged (issue #312): a poll used to build a
         // page-sized `Vec<TailSampleRow>` and re-materialise it into a
@@ -553,8 +571,8 @@ impl LogQlEngine {
             // Scoped: the row stream holds its pooled connection until
             // dropped (the `ChRowStream` lease rule).
             let mut stream = self
-                .query_rows::<TailSampleRow, TailSampleRxRow>(
-                    &sql,
+                .query_statement_rows::<TailSampleRow, TailSampleRxRow>(
+                    &stmt,
                     &self.budget_settings(),
                     rx.is_some(),
                 )

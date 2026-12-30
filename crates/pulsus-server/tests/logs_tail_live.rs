@@ -547,7 +547,7 @@ fn engine_for_db_with_budget(client: ChClient, scan_budget_bytes: u64) -> LogQlE
             patterns_table: "log_patterns".to_string(),
             rollup_res_ns: 5_000_000_000,
             scan_budget_bytes,
-            max_streams: 100_000,
+            narrow_above_streams: 100_000,
             pipeline_scan_factor: 10,
             distributed: false,
         },

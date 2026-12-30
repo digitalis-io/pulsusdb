@@ -196,7 +196,7 @@ pub use labels::{EMPTY_STRUCTURED_METADATA, StructuredMetadataCtx};
 /// `nested-sort-order` ledger entry for what we deliberately do not.
 pub use order::{SortDir, sorted_order_reaches_the_wire};
 pub use params::{
-    DEFAULT_MAX_STREAMS, Direction, MAX_DURATION_NS, PlanCtx, QueryParams, QuerySpec,
+    DEFAULT_NARROW_ABOVE_STREAMS, Direction, MAX_DURATION_NS, PlanCtx, QueryParams, QuerySpec,
     ResponseOptions, TimeBounds, ValidatedDuration, validate_duration_ns,
 };
 pub use pipeline::{

@@ -1,0 +1,1 @@
+paths-ignore: ["**/tests/**", "**/examples/**", "**/benches/**", "e2e/**", "xtask/**"]

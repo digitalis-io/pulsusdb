@@ -38,7 +38,9 @@
 #   # or: docker build -t pulsusdb:e2e .
 
 FROM docker.io/library/rust:1.93-bookworm AS planner
-RUN cargo install cargo-chef --locked --version 0.1.77
+# Tool versions come from ci/pins.env, their one owner.
+COPY ci/pins.env /pins.env
+RUN . /pins.env && cargo install cargo-chef --locked --version "$CARGO_CHEF_VERSION"
 WORKDIR /src
 # Copies the whole build context — including vendor/promql-parser, not
 # excluded by .dockerignore — so `cargo chef prepare` below can already
@@ -48,7 +50,11 @@ COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM docker.io/library/rust:1.93-bookworm AS build
-RUN cargo install cargo-chef --locked --version 0.1.77
+COPY ci/pins.env /pins.env
+RUN . /pins.env && cargo install cargo-chef --locked --version "$CARGO_CHEF_VERSION"
+# cargo-auditable embeds the dependency list in the binary, so the image and
+# binary SBOMs list the crates the binary was built from.
+RUN . /pins.env && cargo install cargo-auditable --locked --version "$CARGO_AUDITABLE_VERSION"
 WORKDIR /src
 COPY --from=planner /src/recipe.json recipe.json
 # rust-toolchain.toml pins an exact patch (1.93.0) that the `rust:1.93-bookworm`
@@ -80,7 +86,7 @@ ARG PULSUS_BUILD_VERSION=""
 ARG PULSUS_BUILD_REVISION=""
 ENV PULSUS_BUILD_VERSION=${PULSUS_BUILD_VERSION}
 ENV PULSUS_BUILD_REVISION=${PULSUS_BUILD_REVISION}
-RUN cargo build --release -p pulsus-server --bin pulsusdb
+RUN cargo auditable build --release -p pulsus-server --bin pulsusdb
 
 FROM docker.io/library/debian:bookworm-slim AS runtime
 # `wget` backs this image's own `/ready` healthcheck (compose overrides);
@@ -88,7 +94,10 @@ FROM docker.io/library/debian:bookworm-slim AS runtime
 # `CLICKHOUSE_PROTO=https` deployment); `curl` and `mawk` are what
 # `schema/schema.sh` needs — the binary creates no schema, so the image
 # carries the script that does and an install has something to run.
+# `apt-get upgrade` takes the distribution's security fixes into every image
+# build (the release build reruns this stage: no-cache-filters runtime).
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates wget curl mawk \
     && rm -rf /var/lib/apt/lists/*
 

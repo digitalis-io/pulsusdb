@@ -211,6 +211,19 @@ impl FpSet<'_> {
     }
 }
 
+impl FpSet<'_> {
+    /// The set as the rows of a one-column `UInt128` table in `RowBinary`:
+    /// each fingerprint's 16 bytes, little-endian, in order (issue #999).
+    /// The data form of the same set [`FpSet`]'s `Display` writes as text.
+    pub fn row_binary(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.0.len() * 16);
+        for lit in self.0 {
+            out.extend_from_slice(&lit.0.0.to_le_bytes());
+        }
+        out
+    }
+}
+
 impl std::fmt::Display for FpSet<'_> {
     /// `'<decimal>'` per element, joined with `", "`; empty input renders
     /// nothing. The parser folds a list of literals into one node, which a
@@ -434,6 +447,19 @@ mod tests {
         let source = include_str!("time.rs");
         let product = &source[..source.find("mod tests {").expect("the tests")];
         assert_eq!(product.matches("Self::pieces(").count(), 2);
+    }
+
+    /// T4 (issue #999): each fingerprint's 16 bytes, little-endian, in order.
+    #[test]
+    fn a_set_as_row_binary_is_sixteen_little_endian_bytes_each() {
+        let lits =
+            [0u128, 1, 1u128 << 64, u128::MAX].map(|v| Fingerprint::from_raw(v).sql_literal());
+        let mut want = Vec::new();
+        want.extend_from_slice(&[0u8; 16]);
+        want.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        want.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        want.extend_from_slice(&[0xff; 16]);
+        assert_eq!(FpSet(&lits).row_binary(), want);
     }
 
     #[test]

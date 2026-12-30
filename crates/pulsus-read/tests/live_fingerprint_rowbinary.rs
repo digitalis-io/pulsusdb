@@ -850,12 +850,13 @@ async fn the_set_and_array_forms_select_exactly_the_named_fingerprint() {
     drop_database(&bootstrap, &db).await;
 }
 
-/// **T6 (issue #399).** A list at the stream cap is admitted: stage 2, the
+/// **T6 (issue #399).** A list of `DEFAULT_NARROW_ABOVE_STREAMS` (100,000)
+/// fingerprints is admitted: stage 2, the
 /// flat PromQL fetch and the PromQL discovery read each carry 100,000
 /// fingerprints and answer. The literals are disjoint from the stored
 /// values, so each answers zero rows.
 #[tokio::test]
-async fn a_list_at_the_stream_cap_is_admitted() {
+async fn a_list_of_100000_fingerprints_is_admitted() {
     skip_unless_live!();
     let db = pulsus_testkit::test_db("pulsus_read_it_fp_at_cap");
     let bootstrap = ChClient::new(test_config("default"))
@@ -873,7 +874,11 @@ async fn a_list_at_the_stream_cap_is_admitted() {
     let lits = far_literals(100_000);
     let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
 
-    let sql = pulsus_read::logql::sql::stage2(&tenant, "log_streams", &lits);
+    let sql = pulsus_read::logql::sql::stage2(
+        &tenant,
+        "log_streams",
+        pulsus_read::logql::sql::StreamSet::Listed(&lits),
+    );
     let metas = try_read_all::<logql_rows::StreamMetaRow>(&client, &sql, &settings).await;
     assert!(metas.is_ok(), "stage2: {metas:?}");
     assert!(metas.unwrap().is_empty(), "stage2: zero rows");

@@ -5222,7 +5222,6 @@ mod tests {
             rollup_table: "log_metrics_5s",
             rollup_res_ns: 5_000_000_000,
             scan_budget_bytes: 1024,
-            max_streams: 100_000,
             pipeline_scan_factor: 10,
         }
     }
@@ -8168,10 +8167,10 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             &mp.table,
             &[super::super::predicate::literal("checkout")],
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(1).sql_literal(),
                 Fingerprint::from_raw(2).sql_literal(),
-            ],
+            ]),
             super::super::sql::TimeWindow {
                 start_ns: mp.start_ns,
                 end_ns: mp.end_ns,
@@ -10205,7 +10204,6 @@ mod tests {
                 rollup_table: "log_metrics_5s",
                 rollup_res_ns: 5_000_000_000,
                 scan_budget_bytes: 1024,
-                max_streams: 100_000,
                 pipeline_scan_factor: 10,
             }
         }

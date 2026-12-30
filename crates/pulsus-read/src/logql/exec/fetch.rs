@@ -1,28 +1,30 @@
 use super::*;
+use clickhouse::query::ExternalTable;
+
+/// The one preparation of a statement's text before it is sent (issues #35
+/// and #999): the placeholder escaping every send needs, then the admission
+/// guard ([`crate::querytext::ensure_query_text_fits`]) against the FINAL,
+/// escaped text, so a `?`-heavy predicate is never undercounted.
+pub(super) fn prepare_statement(sql: &str) -> Result<Cow<'_, str>, TooBroadReason> {
+    let sql = escape_query_placeholders(sql);
+    crate::querytext::ensure_query_text_fits(&sql)?;
+    Ok(sql)
+}
 
 impl LogQlEngine {
-    /// Wraps [`ChClient::query_stream`] with the placeholder-escaping fix
-    /// (see [`escape_query_placeholders`]) every call site in this module
-    /// must apply — centralized here so no future call site can forget it.
-    /// Issue #35: also the guard choke point — [`ensure_query_text_fits`]
-    /// runs against the FINAL text (after doubling, so a `?`-heavy regex
-    /// predicate is never undercounted) before the query ever reaches
-    /// ClickHouse, and a dispatch-time `ChError` is mapped through
-    /// [`map_read_error`] here so call sites no longer need their own
-    /// outer `map_err` (per-row mapping inside the streaming loop is
-    /// unchanged — a `ChRowStream` yields raw `ChError` per row, not
-    /// through this wrapper).
-    pub(super) async fn query_stream<'a, R: ChRow>(
+    /// The one prepare-and-dispatch of every LogQL read (issue #999): the
+    /// text is escaped and admitted by [`prepare_statement`], sent with its
+    /// table if it has one by [`LogQlEngine::send_statement`], and a
+    /// dispatch-time `ChError` is mapped through [`map_read_error`] (per-row
+    /// errors of the returned stream are raw `ChError`, mapped by callers).
+    async fn dispatch<'a, R: ChRow>(
         &'a self,
         sql: &str,
+        table: Option<&ExternalTable>,
         settings: &QuerySettings,
     ) -> Result<ChRowStream<'a, R>, ReadError> {
-        let sql = escape_query_placeholders(sql);
-        if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
-            return Err(ReadError::QueryTooBroad(reason));
-        }
-        self.client
-            .query_stream::<R>(&sql, settings)
+        let sql = prepare_statement(sql).map_err(ReadError::QueryTooBroad)?;
+        self.send_statement::<R>(&sql, table, settings)
             .await
             .map_err(|e| {
                 map_read_error(
@@ -33,32 +35,113 @@ impl LogQlEngine {
             })
     }
 
-    /// [`LogQlEngine::query_stream`] for a read that sends the `rx` column
-    /// when `rx` is true (issue #624, part 3a, D6): the twin `T` is decoded
-    /// and turned into the base row `B`, which carries the captures.
-    pub(super) async fn query_rows<'a, B: ChRow, T: ChRow + Into<B>>(
+    /// A read with no stream set (stage 1, activity scans, discovery):
+    /// [`LogQlEngine::dispatch`] with no table.
+    pub(super) async fn query_stream<'a, R: ChRow>(
         &'a self,
         sql: &str,
+        settings: &QuerySettings,
+    ) -> Result<ChRowStream<'a, R>, ReadError> {
+        self.dispatch::<R>(sql, None, settings).await
+    }
+
+    /// A [`Statement`] over the resolved set: [`LogQlEngine::dispatch`]
+    /// with its table, if any.
+    pub(super) async fn query_statement<'a, R: ChRow>(
+        &'a self,
+        stmt: &Statement,
+        settings: &QuerySettings,
+    ) -> Result<ChRowStream<'a, R>, ReadError> {
+        self.dispatch::<R>(&stmt.sql, stmt.table.as_ref(), settings)
+            .await
+    }
+
+    /// The one send (issue #999): `sql` is already prepared
+    /// ([`prepare_statement`]); `table`, if any, rides beside it. The two
+    /// callers that act on a raw `ChError` (the bucketed and reduced range
+    /// reads, which fall back to today's route) call this directly.
+    pub(super) async fn send_statement<R: ChRow>(
+        &self,
+        sql: &str,
+        table: Option<&ExternalTable>,
+        settings: &QuerySettings,
+    ) -> Result<ChRowStream<'_, R>, ChError> {
+        match table {
+            None => self.client.query_stream::<R>(sql, settings).await,
+            Some(table) => {
+                self.client
+                    .query_stream_with_tables::<R>(sql, settings, vec![table.clone()])
+                    .await
+            }
+        }
+    }
+
+    /// [`LogQlEngine::query_rows`] for a [`Statement`].
+    pub(super) async fn query_statement_rows<'a, B: ChRow, T: ChRow + Into<B>>(
+        &'a self,
+        stmt: &Statement,
         settings: &QuerySettings,
         rx: bool,
     ) -> Result<RxRows<'a, B, T>, ReadError> {
         Ok(if rx {
-            RxRows::Rx(self.query_stream::<T>(sql, settings).await?)
+            RxRows::Rx(self.query_statement::<T>(stmt, settings).await?)
         } else {
-            RxRows::Plain(self.query_stream::<B>(sql, settings).await?)
+            RxRows::Plain(self.query_statement::<B>(stmt, settings).await?)
         })
     }
 
-    /// Stage 1 — stream resolution. **Budget-capped** (fix-plan amendment
-    /// §1, code review finding "Stage 1 bypasses the scan budget"):
-    /// docs/schemas.md §3.2 line 305 ties the "aborts with 'query too
-    /// broad'" guarantee to the stage-1 index scan itself, not just
-    /// stage 3/metric reads — a broad `log_streams_idx` scan must never run
-    /// uncapped.
-    pub(super) async fn resolve_fingerprints(
+    /// Stage 1, stream resolution: the one place that decides whether a
+    /// selector's streams are narrowed (issue #1025). Budget-capped, as
+    /// every stage-1 read is. At or under `narrow_above_streams` streams of
+    /// the month the set is stage 1's, sorted, with no other read. Past it,
+    /// stage 1 is abandoned after `narrow_above_streams + 1` rows and the
+    /// streams are read again as only those with data in `window`, the
+    /// window the caller's reads cover: stage 1 nested in the activity read
+    /// label discovery sends, recorded in `explain` as
+    /// `stage1_active_streams`. Nothing is refused for its stream count.
+    pub(super) async fn resolve_streams(
         &self,
         stage1_sql: &str,
-    ) -> Result<Vec<Fingerprint>, ReadError> {
+        window: super::sql::TimeWindow,
+        explain: Option<&mut PlanExplain>,
+    ) -> Result<ResolvedStreams, ReadError> {
+        match self
+            .read_stage1(stage1_sql, self.config.narrow_above_streams)
+            .await?
+        {
+            Stage1::Complete(mut fingerprints) => {
+                // The server returns the rows in no fixed order; sorted, every
+                // statement built from the list has one text, and so does the
+                // explain trace (issue #624, part 3d).
+                fingerprints.sort_unstable();
+                return Ok(ResolvedStreams {
+                    fingerprints,
+                    narrowed: false,
+                });
+            }
+            Stage1::PastThePoint => {}
+        }
+        let sql = super::sql::active_fingerprints(
+            &self.tenant,
+            &self.config.rollup_table,
+            super::sql::ActivityScope::Resolved(stage1_sql),
+            window,
+            self.config.rollup_res_ns,
+        );
+        if let Some(e) = explain {
+            e.push("stage1_active_streams", sql.clone(), None);
+        }
+        Ok(ResolvedStreams {
+            fingerprints: self.run_activity_scan(&sql).await?,
+            narrowed: true,
+        })
+    }
+
+    /// Stage 1's rows, unsorted, when there are at most `stop_above` of
+    /// them; [`Stage1::PastThePoint`] as soon as row `stop_above + 1`
+    /// arrives, when the read is abandoned and the rows are dropped. The
+    /// one comparison with the point (issue #1025).
+    async fn read_stage1(&self, stage1_sql: &str, stop_above: usize) -> Result<Stage1, ReadError> {
         let mut fingerprints = Vec::new();
         let mut stream = self
             .query_stream::<StreamRow>(stage1_sql, &self.budget_settings())
@@ -71,14 +154,12 @@ impl LogQlEngine {
                     self.config.read_max_memory_bytes,
                 )
             })?;
+            if fingerprints.len() == stop_above {
+                return Ok(Stage1::PastThePoint);
+            }
             fingerprints.push(row.fingerprint);
-            check_stream_cap(fingerprints.len(), self.config.max_streams)?;
         }
-        // The server returns the rows in no fixed order; sorted, every
-        // statement built from the list has one text, and so does the
-        // explain trace (issue #624, part 3d), as the unscoped read below.
-        fingerprints.sort_unstable();
-        Ok(fingerprints)
+        Ok(Stage1::Complete(fingerprints))
     }
 
     /// Every fingerprint ACTIVE in `window`, with no selector to narrow it
@@ -86,11 +167,6 @@ impl LogQlEngine {
     /// `label_names`/`label_values`/`detected_labels` already render today
     /// (issue #399). Issue #406 Part A: this is what `/series` with no
     /// `match[]` resolves against.
-    ///
-    /// Caps INSIDE the streaming loop, exactly as
-    /// [`LogQlEngine::resolve_fingerprints`] does, so an oversized store is
-    /// refused after `max_streams + 1` rows rather than after all of them —
-    /// and so the caller must not re-check the cap on the result.
     ///
     /// Sorted before returning so the stage-2 `fingerprint IN (...)` text
     /// (and therefore the explain trace) is deterministic, matching the
@@ -114,13 +190,9 @@ impl LogQlEngine {
     /// Runs one already-rendered [`super::sql::active_fingerprints`] statement
     /// and returns its sorted, deduplicated result.
     ///
-    /// **The cap is applied INSIDE the streaming loop**, so an oversized store
-    /// is refused after `max_streams + 1` rows rather than after all of them —
-    /// and the caller must not re-check it on the result. That refusal is the
-    /// shipped `422 query_too_broad` carrying `TooBroadReason::StreamCap`, the
-    /// same one stage-1 resolution has always raised. Since issue #399 only
-    /// `/series` reads its activity set this way; label discovery nests the
-    /// read inside its one statement.
+    /// Since issue #399 only `/series` reads its activity set this way;
+    /// label discovery nests the read inside its one statement; issue #1025
+    /// adds narrowed resolution ([`LogQlEngine::resolve_streams`]).
     ///
     /// Sorted before returning so the rendered `fingerprint IN (...)` text —
     /// and therefore the explain trace — is deterministic. `DISTINCT
@@ -143,7 +215,6 @@ impl LogQlEngine {
                     )
                 })?;
                 fingerprints.push(row.fingerprint);
-                check_stream_cap(fingerprints.len(), self.config.max_streams)?;
             }
         }
         fingerprints.sort_unstable();
@@ -163,9 +234,11 @@ impl LogQlEngine {
         if fingerprints.is_empty() {
             return Ok(out);
         }
-        let sql = super::sql::stage2(&self.tenant, streams_table, &sql_literals(fingerprints));
+        let stmt = over_streams(fingerprints, |set| {
+            super::sql::stage2(&self.tenant, streams_table, set)
+        });
         let mut stream = self
-            .query_stream::<StreamMetaRow>(&sql, &self.budget_settings())
+            .query_statement::<StreamMetaRow>(&stmt, &self.budget_settings())
             .await?;
         while let Some(row) = stream.next().await {
             let row = row.map_err(|e| {
@@ -229,9 +302,7 @@ impl LogQlEngine {
     /// always has; the three label-discovery endpoints nest it inside their
     /// one statement instead (issue #399).
     ///
-    /// Runs AFTER `check_stream_cap` so the cap keeps its current meaning
-    /// — the deduped pre-window union — and the cap test keeps failing for
-    /// the reason it was written for (`series_stream_cap.rs`). PK-pruned:
+    /// PK-pruned:
     /// the caller's list is the `(fingerprint, bucket_ns)` prefix
     /// (measured, issue #399: 73,728 rows vs 29,080,654 unscoped on the
     /// cost fixture). Dispatched with [`LogQlEngine::budget_settings`], as
@@ -244,19 +315,21 @@ impl LogQlEngine {
         fingerprints: &[Fingerprint],
         window: super::sql::TimeWindow,
     ) -> Result<Vec<Fingerprint>, ReadError> {
-        let sql = super::sql::active_fingerprints(
-            &self.tenant,
-            &self.config.rollup_table,
-            super::sql::ActivityScope::Listed(&sql_literals(fingerprints)),
-            window,
-            self.config.rollup_res_ns,
-        );
+        let stmt = over_streams(fingerprints, |set| {
+            super::sql::active_fingerprints(
+                &self.tenant,
+                &self.config.rollup_table,
+                super::sql::ActivityScope::Listed(set),
+                window,
+                self.config.rollup_res_ns,
+            )
+        });
         let mut active: BTreeSet<Fingerprint> = BTreeSet::new();
         // Scoped so the pooled connection's lease drops before the caller
         // issues stage 2 (the `ChRowStream` lease contract).
         {
             let mut stream = self
-                .query_stream::<StreamRow>(&sql, &self.budget_settings())
+                .query_statement::<StreamRow>(&stmt, &self.budget_settings())
                 .await?;
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|e| {
@@ -350,6 +423,47 @@ impl LogQlEngine {
                 .saturating_mul(self.config.pipeline_scan_factor)
         } else {
             sp.result_limit
+        }
+    }
+}
+
+/// What [`LogQlEngine::read_stage1`] read (issue #1025).
+enum Stage1 {
+    /// Every row, at most `narrow_above_streams` of them.
+    Complete(Vec<Fingerprint>),
+    /// More rows than `narrow_above_streams`; none are kept.
+    PastThePoint,
+}
+
+/// What [`LogQlEngine::resolve_streams`] resolved (issue #1025).
+pub(super) struct ResolvedStreams {
+    /// Sorted.
+    pub(super) fingerprints: Vec<Fingerprint>,
+    /// `true` when the set is the streams with data in the caller's window,
+    /// read by the narrowed statement; `false` when it is stage 1's month
+    /// set.
+    pub(super) narrowed: bool,
+}
+
+// The window narrowed resolution reads (issue #1025) is the window the
+// plan's reads cover, so each route passes its plan's, never one of its own.
+impl crate::logql::plan::StreamsPlan {
+    /// `start_ns..end_ns`, the bounds of every read of a log query.
+    pub(crate) fn read_window(&self) -> super::sql::TimeWindow {
+        super::sql::TimeWindow {
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+        }
+    }
+}
+
+impl crate::logql::plan::MetricPlan {
+    /// `start_ns..end_ns`: `start_ns` is already widened by the range, so
+    /// every grid point's lookback is inside it.
+    pub(crate) fn read_window(&self) -> super::sql::TimeWindow {
+        super::sql::TimeWindow {
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
         }
     }
 }

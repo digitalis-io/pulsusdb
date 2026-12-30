@@ -134,7 +134,7 @@ struct MultiSampleRow {
 /// A synthetic fingerprint set whose `IN (...)` list alone renders past
 /// ClickHouse's 262,144-byte `max_query_size` default — ~13,000 worst-case
 /// `u64::MAX` literals (22 B/entry ≈ 286,000 B), well below
-/// `DEFAULT_MAX_STREAMS` (100,000) so this witness is conservative, not a
+/// `DEFAULT_NARROW_ABOVE_STREAMS` (100,000) so this witness is conservative, not a
 /// contrived edge.
 fn oversized_fingerprint_set() -> Vec<FpLiteral> {
     vec![Fingerprint::from_raw(u128::MAX).sql_literal(); 13_000]
@@ -175,7 +175,7 @@ async fn stage2_oversized_sql_fails_under_ch_defaults_and_succeeds_under_the_rai
     let sql = sql::stage2(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_streams",
-        &fps,
+        pulsus_read::logql::sql::StreamSet::Listed(&fps),
     );
     assert!(
         sql.len() > 262_144,
