@@ -12101,10 +12101,6 @@ async fn t_p6b_1_the_members_kept_are_the_evaluators() {
     ] {
         for (window, params) in &windows {
             let done = side_by_side(&queries, 4, async |query| {
-                // Only the label cache resolves a pattern of the name.
-                if name == "looked up" && query.contains("__name__=~") {
-                    return (3, None);
-                }
                 let expr = parse(query).expect("parse");
                 let (kept, evaluated) = futures::join!(
                     engine.query_explained(&org, &expr, params),
@@ -12160,8 +12156,7 @@ async fn t_p6b_1_the_members_kept_are_the_evaluators() {
                 match kind {
                     0 => answers += 1,
                     1 => errors += 1,
-                    2 => empty += 1,
-                    _ => {}
+                    _ => empty += 1,
                 }
                 failures.extend(failure);
             }

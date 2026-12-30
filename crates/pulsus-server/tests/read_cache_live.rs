@@ -2864,40 +2864,59 @@ async fn s1_a_future_end_is_served_as_main_serves_it() {
     assert!(got.body.contains("(1:1)"), "S1 mixed: {}", cut(&got.body));
 }
 
-/// **S2**: a regex-name selector ending ahead is the same 422 on A and B,
+/// **S2**: a regex-name selector ending ahead, the tenant's first request to
+/// the server, is looked up (issue #988) and answers as the plain name does,
 /// range and instant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s2_a_future_regex_name_is_the_same_422() {
+async fn s2_a_future_regex_name_answers_as_the_plain_name() {
     skip_unless_live!();
-    let base = base_bin();
     let a_port: u16 = 31_927;
     let b_port: u16 = 31_928;
-    let rig = rig_against_base(
+    let rig = rig(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s2_it")).await,
         a_port,
         b_port,
         &[],
-        &base,
     )
     .await;
     let end = ahead();
-    let selector = encode(r#"{__name__=~"rc_total",i="1"}"#);
-    for (what, path) in [
+    let ask = |selector: &str, tail: &str| {
+        let path = format!("/api/v1/{}", tail.replace("{q}", &encode(selector)));
+        let got = http(
+            rig.server_a.port,
+            "GET",
+            &path,
+            &[("X-Scope-OrgID", "a")],
+            b"",
+        );
+        assert_eq!(got.status, 200, "S2 {path}: {}", got.body);
+        got.body
+    };
+    for (what, tail, points) in [
         (
             "range",
             format!(
-                "/api/v1/query_range?query={selector}&start={}&end={}&step=60",
+                "query_range?query={{q}}&start={}&end={}&step=60",
                 secs(end - HOUR),
                 secs(end)
             ),
+            true,
         ),
+        // Ten minutes ahead of the last sample there is nothing to return.
         (
             "instant",
-            format!("/api/v1/query?query={selector}&time={}", secs(end)),
+            format!("query?query={{q}}&time={}", secs(end)),
+            false,
         ),
     ] {
-        let got = same_get(&rig.server_a, &rig.server_b, &path, &format!("S2 {what}"));
-        assert_eq!(got.status, 422, "S2 {what}: {}", got.body);
+        let matched = ask(r#"{__name__=~"rc_total",i="1"}"#, &tail);
+        let plain = ask(r#"rc_total{i="1"}"#, &tail);
+        assert_eq!(matched, plain, "S2 {what}");
+        assert_eq!(
+            matched.contains(r#""i":"1""#),
+            points,
+            "S2 {what}: {matched}"
+        );
     }
 }
 

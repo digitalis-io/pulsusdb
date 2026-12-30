@@ -1211,8 +1211,10 @@ mod tests {
         }
         for (token, want) in [
             ("resolve_multi_metric_in(", 1),
+            ("unanswerable_in(", 1),
             ("concrete_name_matches(", 1),
             ("nameless_ids_query(", 1),
+            ("within_cardinality(", 1),
             ("MetricFanout {", 1),
             ("CacheScan {", 1),
             ("name_matchers.is_empty()", 1),

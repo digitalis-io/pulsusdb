@@ -703,7 +703,7 @@ mod tests {
             (series, "trace.listed_as_of_now(", &["split"]),
             // Statement 1, and a range node's two lookups (step P8a).
             (series, "trace.lookup(", &["split"; 3]),
-            (series, "trace.numbered(", &["split"]),
+            (series, "trace.numbered(", &["found"]),
             (series, "trace.looked_up(", &["split"]),
             (series, "Found::of(", &["split"]),
             (exec, "trace.series(", &["read_selectors"]),

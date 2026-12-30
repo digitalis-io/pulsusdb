@@ -15,6 +15,12 @@ pub(in crate::metrics) fn name_scope(metric_name: &str) -> String {
     format!("metric_name = {}", ch_string(metric_name))
 }
 
+/// Not written yet.
+#[cfg(test)]
+fn name_range(_matcher: &LabelMatcher) -> Option<String> {
+    None
+}
+
 /// `metric_name IN ('<a>', '<b>')`: several metrics' scope.
 pub(in crate::metrics) fn names_scope(metric_names: &[String]) -> String {
     let name_list = metric_names
@@ -327,4 +333,90 @@ pub(crate) fn split_lookup_query(
         one_name_labels(tenant, labels_table, metric_name, &ids),
         one_past(cap)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::matcher::MatchOp;
+    use super::*;
+
+    /// **#988**: where every name of a pattern is in the key, or nothing.
+    #[test]
+    fn t_988_4_where_the_names_of_a_pattern_are() {
+        for (op, pattern, want) in [
+            (
+                MatchOp::Re,
+                "node_cpu_seconds_total",
+                Some("metric_name IN ('node_cpu_seconds_total')"),
+            ),
+            (
+                MatchOp::Re,
+                "node_.*",
+                Some("startsWith(metric_name, 'node_')"),
+            ),
+            (
+                MatchOp::Re,
+                "^node_.+",
+                Some("startsWith(metric_name, 'node_')"),
+            ),
+            (
+                MatchOp::Re,
+                "job:up:sum[0-9]",
+                Some("startsWith(metric_name, 'job:up:sum')"),
+            ),
+            (MatchOp::Re, "ab+", Some("startsWith(metric_name, 'ab')")),
+            (MatchOp::Re, "ab?c", Some("startsWith(metric_name, 'a')")),
+            (MatchOp::Re, "ab*", Some("startsWith(metric_name, 'a')")),
+            (MatchOp::Re, "ab{0,2}", Some("startsWith(metric_name, 'a')")),
+            (MatchOp::Re, "a?", None),
+            (
+                MatchOp::Re,
+                "node_a|up",
+                Some("metric_name IN ('node_a', 'up')"),
+            ),
+            (
+                MatchOp::Re,
+                "^node_a|up",
+                Some("metric_name IN ('node_a', 'up')"),
+            ),
+            (MatchOp::Re, "node_a|up.*", None),
+            (
+                MatchOp::Re,
+                "node_m(1|2)[0-9]",
+                Some("startsWith(metric_name, 'node_m')"),
+            ),
+            (
+                MatchOp::Re,
+                "node_(a|b(c|d))_total",
+                Some("startsWith(metric_name, 'node_')"),
+            ),
+            (
+                MatchOp::Re,
+                "node_(?:a|b).*",
+                Some("startsWith(metric_name, 'node_')"),
+            ),
+            // `ac` matches each of these.
+            (MatchOp::Re, r"ab\Q\E?c", None),
+            (MatchOp::Re, r"ab+\Q\E?c", None),
+            (MatchOp::Re, "ab(?i)?c", None),
+            (MatchOp::Re, "node_(a|b)|up", None),
+            (MatchOp::Re, "node_a)|(up", None),
+            (MatchOp::Re, "node_[(]|up", None),
+            (MatchOp::Re, r"node_\(|up", None),
+            (MatchOp::Re, "node_a|", None),
+            (MatchOp::Re, "(node|up)_.*", None),
+            (MatchOp::Re, "(?i)node_.*", None),
+            (MatchOp::Re, ".*_total", None),
+            (MatchOp::Re, "", None),
+            (MatchOp::Nre, "node_.*", None),
+            (MatchOp::Neq, "node_a", None),
+        ] {
+            let matcher = LabelMatcher {
+                key: "__name__".to_string(),
+                op,
+                value: pattern.to_string(),
+            };
+            assert_eq!(name_range(&matcher).as_deref(), want, "{pattern}");
+        }
+    }
 }

@@ -2288,13 +2288,12 @@ mod tests {
                 "nameless_resolution_query",
                 "nameless_ids_query",
                 "nameless_series_labels",
-                "name_matcher_ids_query",
                 "name_scope",
                 "names_scope",
                 "ids_scope",
                 "series_read",
                 "lookup_tables",
-                "nameless_filter",
+                "nameless_read",
                 "discovery_read",
                 "discovery_series_query",
                 "split_lookup_query",
@@ -2523,7 +2522,6 @@ mod tests {
             ("exec.rs", "exemplars"),
             ("exec.rs", "metadata"),
             ("exec.rs", "tsdb_status"),
-            ("series.rs", "first_answers"),
         ]
         .into_iter()
         .collect();
@@ -2573,7 +2571,16 @@ mod tests {
                     "raw_again",
                 ][..],
             ),
-            ("series.rs", &["take_series", "cache_groups", "split"][..]),
+            (
+                "series.rs",
+                &[
+                    "take_series",
+                    "cache_groups",
+                    "cache_or_lookup",
+                    "first_answers",
+                    "split",
+                ][..],
+            ),
         ] {
             for fn_name in fns {
                 let body = bodies(file(name), fn_name);
@@ -2879,7 +2886,6 @@ mod tests {
             "nameless_resolution_query",
             "nameless_ids_query",
             "nameless_series_labels",
-            "name_matcher_ids_query",
             "discovery_read",
             "name",
             "text",
