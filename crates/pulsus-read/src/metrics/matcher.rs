@@ -50,6 +50,17 @@ pub struct DataWindow {
     pub end_ms: i64,
 }
 
+impl DataWindow {
+    /// The window as of `now_ms`, for the label cache: no series is known of
+    /// a time after now, so a window that ends there is asked for up to now.
+    pub(super) fn as_of(self, now_ms: i64) -> Self {
+        DataWindow {
+            end_ms: self.end_ms.min(now_ms),
+            ..self
+        }
+    }
+}
+
 /// One `match[]` selector for the discovery endpoints (issue #32:
 /// `/labels`, `/label/{name}/values`, `/series`) — deliberately looser than
 /// [`pulsus_promql::SelectorSpec`]: `metric_name` is optional so a caller

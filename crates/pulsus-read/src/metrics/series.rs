@@ -454,9 +454,7 @@ impl MetricsEngine {
                 window: (window.start_ms, window.end_ms),
                 numbered: series.numbered.remove(&id),
             })),
-            Some(Slot::Cache) => self
-                .cache_groups(cq.tenant(), sel, window)
-                .map(Taken::Groups),
+            Some(Slot::Cache) => self.cache_groups(cq, sel, window).map(Taken::Groups),
             Some(Slot::Taken) | None => panic!("selector {id} is taken once, after the pass"),
         }
     }
@@ -466,16 +464,16 @@ impl MetricsEngine {
     /// degraded cache is a named error, never an unbounded scan.
     fn cache_groups(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         sel: &SelectorSpec,
         window: DataWindow,
     ) -> Result<MetricGroups, ReadError> {
         let resolution = self.resolver.resolve_multi_metric_in(
             self.access,
-            tenant,
+            cq.tenant(),
             &sel.name_matchers,
             &sel.matchers,
-            window,
+            window.as_of(cq.now_ms),
             self.limits().max_metric_fanout(),
             self.limits().max_cache_scan(),
         );
@@ -648,10 +646,7 @@ impl MetricsEngine {
                     ..
                 }) = series.concrete(id)
             {
-                let as_of_now = DataWindow {
-                    start_ms: window.start_ms,
-                    end_ms: now_ms,
-                };
+                let as_of_now = window.as_of(now_ms);
                 let cap = self.resolver.config.cache_max_series;
                 let found = if let Some(wanted) = wanted {
                     let table = self.resolver.resident_each_upto(
