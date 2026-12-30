@@ -42,8 +42,8 @@ use query_log_wait::settle_query_log;
 const MIN: i64 = 60_000;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 86_400_000;
-const T: i64 = 720_000;
-const W: i64 = 7_200_000;
+const LEVEL_720_MS: i64 = 720_000;
+const LEVEL_7200_MS: i64 = 7_200_000;
 
 static DB: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_promql_rollup_statement");
@@ -83,7 +83,8 @@ async fn exec(client: &ChClient, sql: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct FpRow {
-    n: u64,
+    #[serde(rename = "n")]
+    series: u64,
     fp: String,
 }
 
@@ -115,7 +116,8 @@ struct LogRow {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct StrRow {
-    s: String,
+    #[serde(rename = "s")]
+    text: String,
 }
 
 async fn rows<R>(client: &ChClient, sql: &str) -> Vec<R>
@@ -227,18 +229,18 @@ async fn build_fixture(merged: bool) -> Fixture {
     };
     drop_database(&bootstrap, &db).await;
     run_init(&bootstrap, &ctx).await.expect("run_init");
-    for r in &ctx.rollup_levels {
-        let view = format!("{db}.metric_samples_{r}s_mv");
+    for level in &ctx.rollup_levels {
+        let view = format!("{db}.metric_samples_{level}s_mv");
         exec(&bootstrap, &format!("SYSTEM WAIT VIEW {view}")).await;
         exec(&bootstrap, &format!("SYSTEM STOP VIEW {view}")).await;
         exec(
             &bootstrap,
-            &format!("TRUNCATE TABLE {db}.metric_samples_{r}s"),
+            &format!("TRUNCATE TABLE {db}.metric_samples_{level}s"),
         )
         .await;
         exec(
             &bootstrap,
-            &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
+            &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{level}s_stage"),
         )
         .await;
     }
@@ -252,7 +254,7 @@ async fn build_fixture(merged: bool) -> Fixture {
         !clusters.is_empty(),
         "the server's built-in `default` cluster"
     );
-    for t in [
+    for table in [
         "metric_samples_60s",
         "metric_samples_720s",
         "metric_samples_7200s",
@@ -261,15 +263,15 @@ async fn build_fixture(merged: bool) -> Fixture {
     ] {
         exec(
             &client,
-            &format!("CREATE TABLE {db}.{t}_dist AS {db}.{t} ENGINE = Distributed('default', '{db}', '{t}')"),
+            &format!("CREATE TABLE {db}.{table}_dist AS {db}.{table} ENGINE = Distributed('default', '{db}', '{table}')"),
         )
         .await;
     }
     let end = now_ms().div_euclid(DAY) * DAY;
     for (res, n_rows, lag) in [
         (60_000, 4_320, 600_000),
-        (T, 3_600, 1_440_000),
-        (W, 720, 7_200_000),
+        (LEVEL_720_MS, 3_600, 1_440_000),
+        (LEVEL_7200_MS, 720, 7_200_000),
     ] {
         for sql in level_insert(&db, res, n_rows, lag, end, merged) {
             exec(&client, &sql).await;
@@ -286,7 +288,7 @@ async fn build_fixture(merged: bool) -> Fixture {
     )
     .await
     .remove(0)
-    .s;
+    .text;
     let want = if merged { 1 } else { PARTS };
     assert!(
         fewest.parse::<u64>().expect("a count") >= want,
@@ -315,7 +317,7 @@ async fn build_fixture(merged: bool) -> Fixture {
     )
     .await
     .into_iter()
-    .map(|r| (r.n, r.fp.parse::<u128>().expect("a fingerprint")))
+    .map(|r| (r.series, r.fp.parse::<u128>().expect("a fingerprint")))
     .collect();
     eprintln!("{db}: at least {fewest} active parts in every level partition");
     Fixture {
@@ -371,7 +373,7 @@ struct Case {
     range: i64,
     back: i64,
     step: i64,
-    n: u32,
+    points: u32,
     func: PushedRangeFn,
     op: RangeAggOp,
     grouping: Option<Grouping>,
@@ -380,14 +382,14 @@ struct Case {
 }
 
 impl Case {
-    fn new(series: Vec<u64>, res: i64, range: i64, back: i64, step: i64, n: u32) -> Self {
+    fn new(series: Vec<u64>, res: i64, range: i64, back: i64, step: i64, points: u32) -> Self {
         Case {
             series,
             res,
             range,
             back,
             step,
-            n,
+            points,
             func: PushedRangeFn::Rate,
             op: RangeAggOp::Sum,
             grouping: Some(Grouping {
@@ -403,15 +405,15 @@ impl Case {
 /// Issue #983: one case's level statement, with its IDs named once
 /// (`ids_once`) or as today: the members, the list and `hist_n`'s names as
 /// the engine gives them for each.
-fn level_statement(fx: &Fixture, c: &Case, ids_once: bool) -> String {
+fn level_statement(fx: &Fixture, case: &Case, ids_once: bool) -> String {
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let mut known: Vec<(u128, LabelSet)> = c
+    let mut known: Vec<(u128, LabelSet)> = case
         .series
         .iter()
-        .map(|&n| {
-            let (inst, cpu, mode) = (n / 128, (n / 8) % 16, (n % 8) as usize);
+        .map(|&series| {
+            let (inst, cpu, mode) = (series / 128, (series / 8) % 16, (series % 8) as usize);
             (
-                fx.fps[&n],
+                fx.fps[&series],
                 LabelSet::from_verbatim([
                     ("cpu".to_string(), cpu.to_string()),
                     ("instance".to_string(), format!("i{inst}")),
@@ -432,15 +434,18 @@ fn level_statement(fx: &Fixture, c: &Case, ids_once: bool) -> String {
         .zip(known.iter().map(|(_, l)| l))
         .collect();
     let members = if ids_once {
-        level_members(&pairs, c.grouping.as_ref())
+        level_members(&pairs, case.grouping.as_ref())
     } else {
         members_known(&pairs)
     };
     let list = render_fingerprint_list(&lits);
-    let start = fx.end - c.back;
-    let (lo, hi) = (start - c.range, start + i64::from(c.n - 1) * c.step);
-    let suffix = if c.dist { "_dist" } else { "" };
-    let table = format!("metric_samples_{}s{suffix}", c.res / 1000);
+    let start = fx.end - case.back;
+    let (lo, hi) = (
+        start - case.range,
+        start + i64::from(case.points - 1) * case.step,
+    );
+    let suffix = if case.dist { "_dist" } else { "" };
+    let table = format!("metric_samples_{}s{suffix}", case.res / 1000);
     let hist_table = format!("metric_hist_samples{suffix}");
     let names = if ids_once {
         LEVEL_IDS_SET.to_string()
@@ -457,32 +462,32 @@ fn level_statement(fx: &Fixture, c: &Case, ids_once: bool) -> String {
             members: &members,
         },
         metric_name: "node_cpu_seconds_total",
-        func: c.func,
-        range_ms: c.range,
-        scale: c.scale,
+        func: case.func,
+        range_ms: case.range,
+        scale: case.scale,
         window: (lo, hi),
         level: Some(LevelRead {
             table: &table,
-            res_ms: c.res,
+            res_ms: case.res,
             served: (lo, hi),
-            built: (c.n > 1).then_some(BuiltCut {
-                shard: if c.dist { "_shard_num" } else { "1" },
+            built: (case.points > 1).then_some(BuiltCut {
+                shard: if case.dist { "_shard_num" } else { "1" },
                 shards: 1,
             }),
         }),
     };
     let grid = Grid {
         start_ms: start,
-        step_ms: c.step,
-        points: c.n,
+        step_ms: case.step,
+        points: case.points,
         lookback_ms: 300_000,
     };
     level_aggregate_fetch(
         &side,
         &hist_table,
-        c.grouping.as_ref(),
+        case.grouping.as_ref(),
         grid,
-        c.op,
+        case.op,
         &Counts {
             hist_where: Some(&hist_where),
         },
@@ -499,15 +504,15 @@ struct Rendered {
     steps_after: String,
 }
 
-fn render(fx: &Fixture, c: &Case) -> Rendered {
+fn render(fx: &Fixture, case: &Case) -> Rendered {
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-    let mut known: Vec<(u128, LabelSet)> = c
+    let mut known: Vec<(u128, LabelSet)> = case
         .series
         .iter()
-        .map(|&n| {
-            let (inst, cpu, mode) = (n / 128, (n / 8) % 16, (n % 8) as usize);
+        .map(|&series| {
+            let (inst, cpu, mode) = (series / 128, (series / 8) % 16, (series % 8) as usize);
             (
-                fx.fps[&n],
+                fx.fps[&series],
                 LabelSet::from_verbatim([
                     ("cpu".to_string(), cpu.to_string()),
                     ("instance".to_string(), format!("i{inst}")),
@@ -529,10 +534,13 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
         .collect();
     let members = members_known(&pairs);
     let list = render_fingerprint_list(&lits);
-    let start = fx.end - c.back;
-    let (lo, hi) = (start - c.range, start + i64::from(c.n - 1) * c.step);
-    let suffix = if c.dist { "_dist" } else { "" };
-    let table = format!("metric_samples_{}s{suffix}", c.res / 1000);
+    let start = fx.end - case.back;
+    let (lo, hi) = (
+        start - case.range,
+        start + i64::from(case.points - 1) * case.step,
+    );
+    let suffix = if case.dist { "_dist" } else { "" };
+    let table = format!("metric_samples_{}s{suffix}", case.res / 1000);
     let hist_table = format!("metric_hist_samples{suffix}");
     let hist_where = format!("org_id = '' AND ({})", hist_part(&list, (lo, hi)));
     let side = SideSql {
@@ -544,32 +552,32 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
             members: &members,
         },
         metric_name: "node_cpu_seconds_total",
-        func: c.func,
-        range_ms: c.range,
-        scale: c.scale,
+        func: case.func,
+        range_ms: case.range,
+        scale: case.scale,
         window: (lo, hi),
         level: Some(LevelRead {
             table: &table,
-            res_ms: c.res,
+            res_ms: case.res,
             served: (lo, hi),
-            built: (c.n > 1).then_some(BuiltCut {
-                shard: if c.dist { "_shard_num" } else { "1" },
+            built: (case.points > 1).then_some(BuiltCut {
+                shard: if case.dist { "_shard_num" } else { "1" },
                 shards: 1,
             }),
         }),
     };
     let grid = Grid {
         start_ms: start,
-        step_ms: c.step,
-        points: c.n,
+        step_ms: case.step,
+        points: case.points,
         lookback_ms: 300_000,
     };
     let after = level_aggregate_fetch(
         &side,
         &hist_table,
-        c.grouping.as_ref(),
+        case.grouping.as_ref(),
         grid,
-        c.op,
+        case.op,
         &Counts {
             hist_where: Some(&hist_where),
         },
@@ -585,7 +593,7 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
     let before = after.replace(&steps_after, &steps_before);
     let with = format!(
         "WITH {start} AS grid_start, {} AS grid_step, {} AS grid_n, 0 AS hist_n\n",
-        c.step, c.n
+        case.step, case.points
     );
     let steps = |s: &str| {
         format!(
@@ -610,7 +618,7 @@ fn cases() -> Vec<(Case, usize)> {
     let funcs = [PushedRangeFn::Rate, PushedRangeFn::Increase];
     // 1-27: the 60 s level, three ranges.
     for range in [2 * MIN, 5 * MIN, HOUR] {
-        for (step, n, back, rows) in [
+        for (step, points, back, rows) in [
             (MIN, 361, 6 * HOUR, 2_808),
             (2 * MIN, 16, 40 * MIN, 128),
             (5 * MIN, 289, 25 * HOUR, 2_312),
@@ -618,7 +626,7 @@ fn cases() -> Vec<(Case, usize)> {
         ] {
             for f in funcs {
                 out.push((
-                    with(Case::new(edge(), 60_000, range, back, step, n), f),
+                    with(Case::new(edge(), 60_000, range, back, step, points), f),
                     rows,
                 ));
             }
@@ -672,29 +680,61 @@ fn cases() -> Vec<(Case, usize)> {
         2_808,
     ));
     // 34-54: the 720 s level, three ranges.
-    for range in [T, 5 * T, 10 * T] {
-        for (step, n, back, rows) in [
-            (T, 241, 48 * HOUR, 1_912),
-            (2 * T, 120, 72 * HOUR, 960),
-            (T, 1, 30 * HOUR, 8),
+    for range in [LEVEL_720_MS, 5 * LEVEL_720_MS, 10 * LEVEL_720_MS] {
+        for (step, points, back, rows) in [
+            (LEVEL_720_MS, 241, 48 * HOUR, 1_912),
+            (2 * LEVEL_720_MS, 120, 72 * HOUR, 960),
+            (LEVEL_720_MS, 1, 30 * HOUR, 8),
         ] {
             for f in funcs {
-                out.push((with(Case::new(edge(), T, range, back, step, n), f), rows));
+                out.push((
+                    with(
+                        Case::new(edge(), LEVEL_720_MS, range, back, step, points),
+                        f,
+                    ),
+                    rows,
+                ));
             }
         }
-        out.push((Case::new(edge(), T, range, 3604 * T, T, 50), 360));
+        out.push((
+            Case::new(
+                edge(),
+                LEVEL_720_MS,
+                range,
+                3604 * LEVEL_720_MS,
+                LEVEL_720_MS,
+                50,
+            ),
+            360,
+        ));
     }
     // 55.
-    out.push((Case::new(instance3(), T, 5 * T, 48 * HOUR, T, 241), 1_912));
+    out.push((
+        Case::new(
+            instance3(),
+            LEVEL_720_MS,
+            5 * LEVEL_720_MS,
+            48 * HOUR,
+            LEVEL_720_MS,
+            241,
+        ),
+        1_912,
+    ));
     // 56-67: the 7200 s level, two ranges.
-    for range in [W, 3 * W] {
-        for (step, n, back, rows) in [
-            (W, 169, 14 * DAY, 1_344),
-            (W, 360, 30 * DAY, 2_880),
-            (W, 1, 26 * DAY, 8),
+    for range in [LEVEL_7200_MS, 3 * LEVEL_7200_MS] {
+        for (step, points, back, rows) in [
+            (LEVEL_7200_MS, 169, 14 * DAY, 1_344),
+            (LEVEL_7200_MS, 360, 30 * DAY, 2_880),
+            (LEVEL_7200_MS, 1, 26 * DAY, 8),
         ] {
             for f in funcs {
-                out.push((with(Case::new(edge(), W, range, back, step, n), f), rows));
+                out.push((
+                    with(
+                        Case::new(edge(), LEVEL_7200_MS, range, back, step, points),
+                        f,
+                    ),
+                    rows,
+                ));
             }
         }
     }
@@ -726,32 +766,32 @@ async fn the_level_statement_answers_as_before() {
         let state = fx.state;
         let client = fx.client().await;
         let mut data_rows = 0;
-        for (i, (c, want)) in all.iter().enumerate() {
+        for (i, (inputs, want)) in all.iter().enumerate() {
             let case = i + 1;
-            let r = render(fx, c);
+            let rendered = render(fx, inputs);
             let ordered = |s: &str| {
                 format!(
                     "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
                 )
             };
-            let a: Vec<AggRow> = rows(&client, &ordered(&r.before)).await;
-            let b: Vec<AggRow> = rows(&client, &ordered(&r.after)).await;
-            if a != b {
-                let first = a
+            let before: Vec<AggRow> = rows(&client, &ordered(&rendered.before)).await;
+            let after: Vec<AggRow> = rows(&client, &ordered(&rendered.after)).await;
+            if before != after {
+                let first = before
                     .iter()
-                    .zip(&b)
+                    .zip(&after)
                     .position(|(x, y)| x != y)
-                    .unwrap_or(a.len().min(b.len()));
+                    .unwrap_or(before.len().min(after.len()));
                 failures.push(format!(
                 "{state} case {case} (a): {} rows before, {} after; first difference at row {first}: {:?} / {:?}",
-                a.len(),
-                b.len(),
-                a.get(first),
-                b.get(first)
+                before.len(),
+                after.len(),
+                before.get(first),
+                after.get(first)
             ));
             }
-            let sa: Vec<StepRow> = rows(&client, &r.steps_before).await;
-            let sb: Vec<StepRow> = rows(&client, &r.steps_after).await;
+            let sa: Vec<StepRow> = rows(&client, &rendered.steps_before).await;
+            let sb: Vec<StepRow> = rows(&client, &rendered.steps_after).await;
             if sa != sb {
                 failures.push(format!(
                     "{state} case {case} (b): {} steps before, {} after",
@@ -759,14 +799,14 @@ async fn the_level_statement_answers_as_before() {
                     sb.len()
                 ));
             }
-            let data = b.iter().filter(|x| !sentinel(&x.gid)).count();
+            let data = after.iter().filter(|x| !sentinel(&x.gid)).count();
             data_rows += data;
             if data != *want {
                 failures.push(format!(
                     "{state} case {case} (c): {data} data rows, {want} expected"
                 ));
             }
-            if !r.after.contains("AS ft") {
+            if !rendered.after.contains("AS ft") {
                 failures.push(format!(
                     "{state} case {case} (d): the new statement has no `AS ft`"
                 ));
@@ -789,23 +829,31 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
     let mut all: Vec<Case> = cases().into_iter().map(|(c, _)| c).collect();
     all.push(Case {
         func: PushedRangeFn::Increase,
-        scale: Some(30.0 * MIN as f64 / (3 * T) as f64),
-        ..Case::new(edge(), T, 3 * T, 48 * HOUR, T, 241)
+        scale: Some(30.0 * MIN as f64 / (3 * LEVEL_720_MS) as f64),
+        ..Case::new(
+            edge(),
+            LEVEL_720_MS,
+            3 * LEVEL_720_MS,
+            48 * HOUR,
+            LEVEL_720_MS,
+            241,
+        )
     });
     let mut failures = Vec::new();
     for fx in guard.iter() {
         let state = fx.state;
         let client = fx.client().await;
-        for (i, c) in all.iter().enumerate() {
+        for (i, inputs) in all.iter().enumerate() {
             let case = i + 1;
             let ordered = |s: &str| {
                 format!(
                     "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
                 )
             };
-            let today: Vec<AggRow> = rows(&client, &ordered(&level_statement(fx, c, false))).await;
+            let today: Vec<AggRow> =
+                rows(&client, &ordered(&level_statement(fx, inputs, false))).await;
             let once: Vec<AggRow> =
-                match try_rows(&client, &ordered(&level_statement(fx, c, true))).await {
+                match try_rows(&client, &ordered(&level_statement(fx, inputs, true))).await {
                     Ok(r) => r,
                     Err(e) => {
                         failures.push(format!("{state} case {case}: with the IDs once: {e}"));
@@ -839,13 +887,27 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
 /// The named queries of the plan's section 5.1, on local tables (`dist`
 /// false) or through `_dist`.
 fn named(name: &str, dist: bool) -> Case {
-    let c = match name {
+    let case = match name {
         "Q1" => Case::new(iowait8(), 60_000, 5 * MIN, 30 * MIN, 2 * MIN, 5),
         "Q2" => Case::new(instance3(), 60_000, 5 * MIN, 6 * HOUR + 10 * MIN, MIN, 361),
-        "Q3" => Case::new(instance3(), T, HOUR, 24 * HOUR, T, 121),
-        "Q4" => Case::new(instance3(), W, 2 * HOUR, 7 * DAY, W, 85),
+        "Q3" => Case::new(
+            instance3(),
+            LEVEL_720_MS,
+            HOUR,
+            24 * HOUR,
+            LEVEL_720_MS,
+            121,
+        ),
+        "Q4" => Case::new(
+            instance3(),
+            LEVEL_7200_MS,
+            2 * HOUR,
+            7 * DAY,
+            LEVEL_7200_MS,
+            85,
+        ),
         "Q5" => Case::new(iowait8(), 60_000, 5 * MIN, 2 * HOUR, MIN, 1),
-        "Q7" => Case::new(instance3(), T, HOUR, 7 * DAY, T, 841),
+        "Q7" => Case::new(instance3(), LEVEL_720_MS, HOUR, 7 * DAY, LEVEL_720_MS, 841),
         "Q8" => Case::new(
             instance3(),
             60_000,
@@ -856,17 +918,17 @@ fn named(name: &str, dist: bool) -> Case {
         ),
         other => panic!("no query {other}"),
     };
-    Case { dist, ..c }
+    Case { dist, ..case }
 }
 
 fn median(xs: &[u64]) -> f64 {
     let mut xs = xs.to_vec();
     xs.sort_unstable();
-    let n = xs.len();
-    if n % 2 == 1 {
-        xs[n / 2] as f64
+    let count = xs.len();
+    if count % 2 == 1 {
+        xs[count / 2] as f64
     } else {
-        (xs[n / 2 - 1] + xs[n / 2]) as f64 / 2.0
+        (xs[count / 2 - 1] + xs[count / 2]) as f64 / 2.0
     }
 }
 
@@ -886,13 +948,22 @@ fn bytes_grew(pairs: &[(u64, u64)]) -> bool {
     median(&after) > median(&before) + spread as f64
 }
 
-/// A steady +8 bytes fails although a later before round read B + 8: the
-/// first nine before readings are B, one of the next six is B + 8, and
-/// every after reading is its paired before plus 8 (code review fix2 r1).
+/// A steady +8 bytes fails although a later before round read
+/// `FIRST_BYTES` + 8: the first nine before readings are `FIRST_BYTES`, one
+/// of the next six is `FIRST_BYTES` + 8, and every after reading is its
+/// paired before plus 8 (code review fix2 r1).
 #[test]
 fn a_steady_increase_fails_the_bytes_rule() {
-    const B: u64 = 41_217_860;
-    let before: Vec<u64> = (0..15).map(|i| if i == 11 { B + 8 } else { B }).collect();
+    const FIRST_BYTES: u64 = 41_217_860;
+    let before: Vec<u64> = (0..15)
+        .map(|i| {
+            if i == 11 {
+                FIRST_BYTES + 8
+            } else {
+                FIRST_BYTES
+            }
+        })
+        .collect();
     let pairs: Vec<(u64, u64)> = before.iter().map(|b| (*b, b + 8)).collect();
     assert!(bytes_grew(&pairs), "a steady +8 must fail: {pairs:?}");
     let same: Vec<(u64, u64)> = before.iter().map(|b| (*b, *b)).collect();
@@ -914,8 +985,8 @@ const LOCAL: [&str; 7] = ["Q1", "Q2", "Q3", "Q4", "Q5", "Q7", "Q8"];
 /// Each named query's after statement has at most these `SELECT`s and
 /// `->` (addendum 2): what the builder renders, so a statement that grows
 /// fails without timing.
-fn shape_ceiling(q: &str) -> (usize, usize) {
-    match q {
+fn shape_ceiling(query: &str) -> (usize, usize) {
+    match query {
         "Q1" | "Q2" | "Q8" => (20, 16),
         "Q3" | "Q4" | "Q7" => (20, 19),
         "Q5" => (17, 14),
@@ -927,21 +998,21 @@ fn shape_ceiling(q: &str) -> (usize, usize) {
 /// `P(Binomial(n, ½) ≤ k − 1) ≤ 0.05 / (2 × TIMED_ROWS)`, so that equal
 /// statements put any one row's interval wholly on one side of 1 with
 /// probability at most 0.05 / 18.
-fn interval_rank(n: usize) -> usize {
-    let n = n as u32;
+fn interval_rank(rounds: usize) -> usize {
+    let rounds = rounds as u32;
     let choose = |n: u32, i: u32| -> u128 {
         (0..i).fold(1u128, |c, j| c * u128::from(n - j) / u128::from(j + 1))
     };
-    let total = 1u128 << n;
-    let mut k = 0;
-    for j in 1..=n / 2 {
-        let below: u128 = (0..j).map(|i| choose(n, i)).sum();
+    let total = 1u128 << rounds;
+    let mut rank = 0;
+    for j in 1..=rounds / 2 {
+        let below: u128 = (0..j).map(|i| choose(rounds, i)).sum();
         // below / total <= 0.05 / (2 m), in integers.
         if below * 2 * u128::from(TIMED_ROWS) * 100 <= 5 * total {
-            k = j as usize;
+            rank = j as usize;
         }
     }
-    k
+    rank
 }
 
 /// One timed row's verdict over its paired ratios `after_i / before_i`.
@@ -954,28 +1025,28 @@ enum Verdict {
 /// The sorted ratios' interval `(k-th smallest, k-th largest)` and its
 /// verdict against `ceiling`.
 fn decide(ratios: &[f64], ceiling: f64) -> (Verdict, usize, f64, f64) {
-    let mut s = ratios.to_vec();
-    s.sort_by(f64::total_cmp);
-    let k = interval_rank(s.len());
-    let (lo, hi) = (s[k - 1], s[s.len() - k]);
-    let v = if hi <= ceiling {
+    let mut sorted = ratios.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = interval_rank(sorted.len());
+    let (lo, hi) = (sorted[rank - 1], sorted[sorted.len() - rank]);
+    let verdict = if hi <= ceiling {
         Verdict::Pass
     } else if lo > ceiling {
         Verdict::Fail
     } else {
         Verdict::Undecided
     };
-    (v, k, lo, hi)
+    (verdict, rank, lo, hi)
 }
 
 fn median_f(xs: &[f64]) -> f64 {
-    let mut s = xs.to_vec();
-    s.sort_by(f64::total_cmp);
-    let n = s.len();
-    if n % 2 == 1 {
-        s[n / 2]
+    let mut sorted = xs.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let count = sorted.len();
+    if count % 2 == 1 {
+        sorted[count / 2]
     } else {
-        (s[n / 2 - 1] + s[n / 2]) / 2.0
+        (sorted[count / 2 - 1] + sorted[count / 2]) / 2.0
     }
 }
 
@@ -1045,14 +1116,14 @@ async fn measure(
     let since = rows::<StrRow>(&client, "SELECT toString(now64(6)) AS s")
         .await
         .remove(0)
-        .s;
+        .text;
     let comment = |q: &str, path: &str, side: &str, round: usize| {
         format!("967_cpu_{state}_{tag}_{q}_{path}_{side}_{round}")
     };
     let mut sent = 0;
-    for (q, dist) in queries {
+    for (query, dist) in queries {
         let path = if *dist { "dist" } else { "local" };
-        let r = render(fx, &named(q, *dist));
+        let rendered = render(fx, &named(query, *dist));
         let run = |sql: &str, comment: String| {
             let sql = format!("{sql}\nFORMAT Null");
             let client = &client;
@@ -1068,14 +1139,18 @@ async fn measure(
             }
         };
         run(
-            &r.before,
-            format!("967_warm_{state}_{tag}_{q}_{path}_before"),
+            &rendered.before,
+            format!("967_warm_{state}_{tag}_{query}_{path}_before"),
         )
         .await;
-        run(&r.after, format!("967_warm_{state}_{tag}_{q}_{path}_after")).await;
+        run(
+            &rendered.after,
+            format!("967_warm_{state}_{tag}_{query}_{path}_after"),
+        )
+        .await;
         for round in 0..rounds {
-            run(&r.before, comment(q, path, "before", round)).await;
-            run(&r.after, comment(q, path, "after", round)).await;
+            run(&rendered.before, comment(query, path, "before", round)).await;
+            run(&rendered.after, comment(query, path, "after", round)).await;
             sent += 2;
         }
     }
@@ -1106,23 +1181,23 @@ async fn measure(
     };
     queries
         .iter()
-        .map(|(q, dist)| {
+        .map(|(query, dist)| {
             let path = if *dist { "dist" } else { "local" };
             let pairs = (0..rounds)
                 .map(|round| {
                     (
-                        find(comment(q, path, "before", round)),
-                        find(comment(q, path, "after", round)),
+                        find(comment(query, path, "before", round)),
+                        find(comment(query, path, "after", round)),
                     )
                 })
                 .collect();
-            ((q.to_string(), *dist), pairs)
+            ((query.to_string(), *dist), pairs)
         })
         .collect()
 }
 
-fn planning(r: &LogRow) -> u64 {
-    r.parse + r.analysis + r.build + r.optimize
+fn planning(row: &LogRow) -> u64 {
+    row.parse + row.analysis + row.build + row.optimize
 }
 
 /// A timed row of addendum 2.
@@ -1161,20 +1236,20 @@ impl Timed {
     /// The row's paired ratios `after_i / before_i`.
     fn ratios(
         self,
-        m: &std::collections::BTreeMap<(String, bool), Paired>,
+        measured: &std::collections::BTreeMap<(String, bool), Paired>,
         rounds: usize,
     ) -> Vec<f64> {
         match self {
             Timed::PooledPlanning => (0..rounds)
                 .map(|i| {
                     let (b, a) = LOCAL.iter().fold((0u64, 0u64), |(b, a), q| {
-                        let (pb, pa) = &m[&(q.to_string(), false)][i];
+                        let (pb, pa) = &measured[&(q.to_string(), false)][i];
                         (b + planning(pb), a + planning(pa))
                     });
                     a as f64 / b as f64
                 })
                 .collect(),
-            Timed::Cpu(q, dist) => m[&(q.to_string(), dist)]
+            Timed::Cpu(q, dist) => measured[&(q.to_string(), dist)]
                 .iter()
                 .map(|(b, a)| a.cpu as f64 / b.cpu as f64)
                 .collect(),
@@ -1184,19 +1259,19 @@ impl Timed {
 
 /// One verdict's line: the ratios, interval, rank and ceiling.
 fn verdict_line(ratios: &[f64], ceiling: f64) -> (Verdict, String) {
-    let (v, k, lo, hi) = decide(ratios, ceiling);
+    let (verdict, rank, lo, hi) = decide(ratios, ceiling);
     let mut sorted = ratios.to_vec();
     sorted.sort_by(f64::total_cmp);
     let text: Vec<String> = sorted.iter().map(|r| format!("{r:.2}")).collect();
-    let word = match v {
+    let word = match verdict {
         Verdict::Pass => "pass",
         Verdict::Fail => "FAIL",
         Verdict::Undecided => "undecided",
     };
     (
-        v,
+        verdict,
         format!(
-            "{word}: n {}, k {k}, interval [{lo:.2}, {hi:.2}], median {:.2}, ceiling {ceiling:.2}; ratios {}",
+            "{word}: n {}, k {rank}, interval [{lo:.2}, {hi:.2}], median {:.2}, ceiling {ceiling:.2}; ratios {}",
             ratios.len(),
             median_f(ratios),
             text.join(" ")
@@ -1215,24 +1290,24 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
     let mut failures = Vec::new();
     let mut table = vec![format!("{state}: shape, rows and bytes")];
     // Every run, no timing: the statement's size.
-    for (q, dist) in &queries {
-        let after = render(fx, &named(q, *dist)).after;
+    for (query, dist) in &queries {
+        let after = render(fx, &named(query, *dist)).after;
         let (selects, lambdas) = (after.matches("SELECT").count(), after.matches("->").count());
-        let (s_max, l_max) = shape_ceiling(q);
+        let (s_max, l_max) = shape_ceiling(query);
         let path = if *dist { "dist" } else { "local" };
         table.push(format!(
-            "{state} | {q} | {path} | {selects} SELECTs, {lambdas} lambdas (at most {s_max}, {l_max})"
+            "{state} | {query} | {path} | {selects} SELECTs, {lambdas} lambdas (at most {s_max}, {l_max})"
         ));
         if selects > s_max || lambdas > l_max {
             failures.push(format!(
-                "{state} {q} {path}: {selects} SELECTs and {lambdas} lambdas, at most {s_max} and {l_max}"
+                "{state} {query} {path}: {selects} SELECTs and {lambdas} lambdas, at most {s_max} and {l_max}"
             ));
         }
     }
-    let m = measure(fx, &queries, ROUNDS, "main").await;
-    for (q, dist) in &queries {
+    let measured = measure(fx, &queries, ROUNDS, "main").await;
+    for (query, dist) in &queries {
         let path = if *dist { "dist" } else { "local" };
-        let pairs = &m[&(q.to_string(), *dist)];
+        let pairs = &measured[&(query.to_string(), *dist)];
         // Bytes: the first nine pairs (addendum 1's rule, kept by
         // addendum 2); timing uses all 15.
         let bytes_b: Vec<u64> = pairs[..BYTE_ROUNDS]
@@ -1251,7 +1326,7 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
             .map(|(b, a)| (b.read_bytes, a.read_bytes))
             .collect();
         let line = format!(
-            "{state} | {q} | {path} | read_rows {:?} → {:?} | read_bytes median {} → {} (before's spread {spread})",
+            "{state} | {query} | {path} | read_rows {:?} → {:?} | read_bytes median {} → {} (before's spread {spread})",
             rows_b.iter().collect::<std::collections::BTreeSet<_>>(),
             rows_a.iter().collect::<std::collections::BTreeSet<_>>(),
             median(&bytes_b),
@@ -1278,9 +1353,9 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
         .collect();
     for row in timed {
         let ceiling = row.ceiling();
-        let (v, first) = verdict_line(&row.ratios(&m, ROUNDS), ceiling);
+        let (verdict, first) = verdict_line(&row.ratios(&measured, ROUNDS), ceiling);
         let mut line = format!("{state} | {} | {first}", row.name());
-        let failed = match v {
+        let failed = match verdict {
             Verdict::Pass => false,
             Verdict::Fail => true,
             Verdict::Undecided => {
@@ -1342,33 +1417,36 @@ fn l4_first_level_insert(ctx: &RenderCtx, lo: i64, hi: i64) -> String {
     )
 }
 
-/// Level `r`'s view statement as an insert, its run capped at the end of
+/// Level `level`'s view statement as an insert, its run capped at the end of
 /// the day rather than ten buckets on (`live_metrics_rollup.rs`).
-fn l4_later_level_insert(ctx: &RenderCtx, r: u32) -> String {
-    let head = format!("CREATE MATERIALIZED VIEW {}.metric_samples_{r}s_mv", ctx.db);
+fn l4_later_level_insert(ctx: &RenderCtx, level: u32) -> String {
+    let head = format!(
+        "CREATE MATERIALIZED VIEW {}.metric_samples_{level}s_mv",
+        ctx.db
+    );
     let view = pulsus_schema::rendered_statements(ctx)
         .into_iter()
         .find(|s| s.starts_with(&head))
         .expect("the level's view");
     let body = &view[view.find("AS WITH ").expect("AS WITH") + 3..];
-    let cap = format!(", b + 9 * {r}000)");
+    let cap = format!(", b + 9 * {level}000)");
     assert_eq!(body.matches(&cap).count(), 1, "the 10-bucket cap, once");
     format!(
-        "INSERT INTO {}.metric_samples_{r}s\n{}",
+        "INSERT INTO {}.metric_samples_{level}s\n{}",
         ctx.db,
         body.replacen(&cap, ", (intDiv(b - 1, 86400000) + 1) * 86400000)", 1)
     )
 }
 
-/// Level `r`'s run rows.
-async fn l4_runs(client: &ChClient, db: &str, r: u32) -> String {
+/// Level `level`'s run rows.
+async fn l4_runs(client: &ChClient, db: &str, level: u32) -> String {
     rows::<StrRow>(
         client,
-        &format!("SELECT toString(count()) AS s FROM {db}.metric_samples_{r}s WHERE kind = 1"),
+        &format!("SELECT toString(count()) AS s FROM {db}.metric_samples_{level}s WHERE kind = 1"),
     )
     .await
     .remove(0)
-    .s
+    .text
 }
 
 /// **L4 (issue #983): the fold order.** Six series rising `i × 60` a
@@ -1396,24 +1474,24 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
     };
     drop_database(&bootstrap, &db).await;
     run_init(&bootstrap, &ctx).await.expect("run_init");
-    for r in &ctx.rollup_levels {
-        let view = format!("{db}.metric_samples_{r}s_mv");
+    for level in &ctx.rollup_levels {
+        let view = format!("{db}.metric_samples_{level}s_mv");
         exec(&bootstrap, &format!("SYSTEM WAIT VIEW {view}")).await;
         exec(&bootstrap, &format!("SYSTEM STOP VIEW {view}")).await;
         exec(
             &bootstrap,
-            &format!("TRUNCATE TABLE {db}.metric_samples_{r}s"),
+            &format!("TRUNCATE TABLE {db}.metric_samples_{level}s"),
         )
         .await;
         exec(
             &bootstrap,
-            &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
+            &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{level}s_stage"),
         )
         .await;
     }
     let client = ChClient::new(test_config(&db)).await.expect("connect");
-    // T: the database clock floored to the hour, minus 1 h.
-    let t: i64 = rows::<StrRow>(
+    // `end_ms`: the database clock floored to the hour, minus 1 h.
+    let end_ms: i64 = rows::<StrRow>(
         &client,
         &format!(
             "SELECT toString(intDiv(toUnixTimestamp64Milli(now64(3)), {HOUR}) * {HOUR} - {HOUR}) AS s"
@@ -1421,10 +1499,10 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
     )
     .await
     .remove(0)
-    .s
+    .text
     .parse()
     .expect("T");
-    let lo = t - 32 * HOUR;
+    let lo = end_ms - 32 * HOUR;
     // L1's fingerprint rule (`d983_land`). Samples at lo + 60 s × n,
     // n in (n0, n1]: the six over (T − 26 h, T], the 300 over
     // (T − 32 h, T − 28 h].
@@ -1465,10 +1543,14 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         ),
     )
     .await;
-    let mut a = lo;
-    while a < t {
-        exec(&client, &l4_first_level_insert(&ctx, a, a + HOUR)).await;
-        a += HOUR;
+    let mut from_ms = lo;
+    while from_ms < end_ms {
+        exec(
+            &client,
+            &l4_first_level_insert(&ctx, from_ms, from_ms + HOUR),
+        )
+        .await;
+        from_ms += HOUR;
     }
     let later = l4_later_level_insert(&ctx, 720);
     let mut before = l4_runs(&client, &db, 720).await;
@@ -1521,8 +1603,8 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
 
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let step = 1_440_000;
-    let start = t - 20 * HOUR;
-    let window = (start - step, t);
+    let start = end_ms - 20 * HOUR;
+    let window = (start - step, end_ms);
     let ids_sql = pulsus_read::metrics::sql::historical_series_subquery(
         &tenant,
         "metric_series",
@@ -1612,7 +1694,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
             )
             .await;
             let got = match got {
-                Ok(r) => r[0].s.clone(),
+                Ok(r) => r[0].text.clone(),
                 Err(e) => {
                     failures.push(format!("{label}: {e}"));
                     continue;
