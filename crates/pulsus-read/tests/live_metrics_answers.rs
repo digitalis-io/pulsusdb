@@ -1311,11 +1311,8 @@ async fn the_dual_read_merge_preserves_every_float_sample() {
 /// test through its own query, and the sixth is the one query that
 /// survives all five markers.
 ///
-/// **A name-less selector is deliberately absent from the cold loop.**
-/// `{status="418"}` against a cold cache is `NamelessSelectorUnresolvable
-/// { reason: "ColdCache" }`, and that is correct: without the cache there
-/// is no way to enumerate the metric names such a selector could match.
-/// Asserting an empty vector there would be asserting a wrong answer.
+/// The cold loop asks by plain name only. A selector without one is looked
+/// up from a cold cache too; `live_metrics_nameless.rs` tests that.
 #[tokio::test]
 async fn an_unmatched_selector_is_an_empty_answer_not_an_error() {
     skip_unless_live!();

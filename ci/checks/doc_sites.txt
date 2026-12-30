@@ -152,7 +152,9 @@ rewrite docs/schemas.md:691-692
 # Issue #988 adds #30, carried: the label cache's recency gate already cited it,
 # and now also says which window a selector matched on its name asks for, so the
 # rule reads the line as added.
-rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904,#33,#913,#917,#948,#956,#980,#31,#989,#30
+# Issue #988 adds #988, its own issue, where series resolution says how a
+# selector matched on its name is found when the label cache cannot answer.
+rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904,#33,#913,#917,#948,#956,#980,#31,#989,#30,#988
 rewrite docs/116.md:64-64
 rewrite docs/116.md:75-75
 # Issue #803 adds #803, its own issue, where the client gains a read binding,
@@ -215,7 +217,10 @@ rewrite docs/architecture.md:196-196
 # Issue #989 carries #635: the `PULSUS_CACHE_MAX_SERIES` row already cited it,
 # and the row now says how an aggregate over a range function looks its series
 # up (step P8a), so the rule reads the line as added.
-rewrite docs/configuration.md:126-126 refs=#412,#579,#586,#603,#635
+# Issue #988 adds #988, its own issue, where the two rows that bound a selector
+# without a fixed name say which of them applies to its lookup. #25 and #35 are
+# carried: those rows already cited them, so the rule reads the lines as added.
+rewrite docs/configuration.md:126-126 refs=#412,#579,#586,#603,#635,#25,#35,#988
 # The two `crates/pulsus-schema/src/catalog.rs` rows are gone with the file.
 # A row needs its path in BOTH the merge base and the tree (`doc_sites.sh`,
 # the two checks either side of its `git show "$BASE:$file"`), so a site

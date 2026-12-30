@@ -707,7 +707,12 @@ pub(in crate::metrics) fn split_lookup(
         matchers,
         cap,
     );
-    // Statement 1 charges nothing: no meter takes it.
+    series_lookup(cq, sql)
+}
+
+/// A lookup of series, each with its name and labels: `sql`, sent uncharged.
+pub(in crate::metrics) fn series_lookup(cq: &CompiledQuery<'_>, sql: String) -> Statement {
+    // It charges nothing: no meter takes it.
     built(
         cq,
         Statement::new(
@@ -1445,10 +1450,9 @@ mod tests {
                         ),
                         (
                             "name_matcher_ids_query",
-                            series::name_matcher_ids_query(
+                            series::nameless_ids_query(
                                 tenant,
-                                "metric_series",
-                                labels_table,
+                                indexed,
                                 &[matcher(MatchOp::Re, "__name__", "m_.*")],
                                 ms,
                                 window,
@@ -1456,11 +1460,11 @@ mod tests {
                         ),
                         (
                             "nameless_ids_query indexed",
-                            series::nameless_ids_query(tenant, indexed, ms, window),
+                            series::nameless_ids_query(tenant, indexed, &[], ms, window),
                         ),
                         (
                             "nameless_ids_query plain",
-                            series::nameless_ids_query(tenant, plain, ms, window),
+                            series::nameless_ids_query(tenant, plain, &[], ms, window),
                         ),
                     ] {
                         put(
@@ -1521,7 +1525,7 @@ mod tests {
                     }
                 };
                 let nameless_ids =
-                    series::nameless_ids_query(tenant, indexed, &matcher_sets[1].1, window);
+                    series::nameless_ids_query(tenant, indexed, &[], &matcher_sets[1].1, window);
                 // sample::paired_fetch: list; lookup.
                 put(
                     "paired List".into(),

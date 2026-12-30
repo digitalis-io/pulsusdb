@@ -222,7 +222,8 @@ impl Trace {
                     .to_string(),
                 None,
             ),
-            Taken::ByIndex(_) => return,
+            // Its lookup, if it has one, has its stage already.
+            Taken::ByIndex(_) | Taken::LookedUp(_) => return,
             Taken::Groups(groups) => (
                 format!(
                     "label cache: {} matching series across {} metric names \

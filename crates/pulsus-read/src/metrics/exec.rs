@@ -154,8 +154,8 @@ pub struct MetricsConfig {
     /// this to the degraded-cache probe fallback.
     pub max_cache_scan: u64,
     /// Issue #635 part 3: `reader.cache_max_series` — the most series one
-    /// selector with no metric name and no `__name__` matcher may resolve
-    /// to in SQL. Statement R reads `cache_max_series + 1` rows at most;
+    /// selector with no metric name may resolve to in SQL. Statement R
+    /// reads `cache_max_series + 1` rows at most;
     /// more than `cache_max_series` answers `NamelessSelectorUnresolvable`
     /// naming `OverCardinality`, the label cache's own error for the case.
     pub cache_max_series: u64,
@@ -1469,7 +1469,7 @@ impl MetricsEngine {
         // Stage S (design part 1 §4.1): each concrete-name selector's
         // series, over its read's own fetch window.
         let window_of = |sel: &SelectorSpec| series_window(cq, &candidates, sel);
-        let mut series = self.first_answers(cq.tenant(), plan, &window_of).await;
+        let mut series = self.first_answers(cq, &window_of).await;
         // Issue #980 part 2: the histogram scope is the misses', so a
         // looked-up selector's siblings are read, charged and refused as
         // before the lookup.
@@ -3592,8 +3592,8 @@ impl MetricsEngine {
     /// #96) — a bounded `SELECT DISTINCT metric_name` probe over
     /// `metric_series` whose sorted names feed the SAME flat fetch shape
     /// with label matchers in SQL. The cap-breach error mapping stays
-    /// identical to [`Self::resolve_multi`] (the query path keeps
-    /// its degraded `422`; only discovery falls back). A
+    /// identical to [`Self::resolve_multi`] (the query path has a
+    /// lookup of its own, [`Self::cache_or_lookup`]). A
     /// [`MultiMetricResolution::ScanBudgetExceeded`] breach (retroactive
     /// re-review) is a THIRD, distinct outcome: it maps to the same named
     /// `422` [`Self::resolve_multi`] uses, never the `Probe`

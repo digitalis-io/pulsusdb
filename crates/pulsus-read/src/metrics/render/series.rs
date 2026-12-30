@@ -4,7 +4,7 @@
 use pulsus_model::{FpLiteral, Tenant};
 
 use super::super::exec::BareText;
-use super::super::matcher::{DataWindow, DiscoveryFilter, LabelMatcher};
+use super::super::matcher::{DataWindow, DiscoveryFilter, LabelMatcher, MatchOp};
 use super::names::{Col, Set, member};
 use super::series_where::{Lookup, SeriesTables, SeriesWhere};
 use super::tenancy::{TenantLit, sql_text, table_read};
@@ -15,10 +15,50 @@ pub(in crate::metrics) fn name_scope(metric_name: &str) -> String {
     format!("metric_name = {}", ch_string(metric_name))
 }
 
-/// Not written yet.
-#[cfg(test)]
-fn name_range(_matcher: &LabelMatcher) -> Option<String> {
-    None
+/// Where in its key the lookup finds every name `matcher` can match, so it
+/// reads that and not every name of the tenant: the names, where the pattern
+/// spells them out, else the plain letters each begins with. `None` where the
+/// pattern gives neither.
+fn name_range(matcher: &LabelMatcher) -> Option<String> {
+    if matcher.op != MatchOp::Re {
+        return None;
+    }
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+    let pattern = matcher.value.strip_prefix('^').unwrap_or(&matcher.value);
+    let names: Vec<String> = pattern.split('|').map(str::to_string).collect();
+    if names
+        .iter()
+        .all(|name| !name.is_empty() && name.chars().all(is_plain))
+    {
+        return Some(names_scope(&names));
+    }
+    if has_other_starts(pattern) || has_silent_parts(pattern) {
+        return None;
+    }
+    let plain = pattern.find(|c| !is_plain(c))?;
+    // The letter before one of these need not be there.
+    let optional = pattern[plain..].starts_with(|c| "?*{".contains(c));
+    let start = &pattern[..plain.saturating_sub(usize::from(optional))];
+    (!start.is_empty()).then(|| format!("startsWith(metric_name, {})", ch_string(start)))
+}
+
+/// Whether `pattern` may have alternatives of its own, outside any group, so
+/// its names need not begin alike. `true` too where a `[` or `\` before the
+/// last `|` leaves the groups untold.
+fn has_other_starts(pattern: &str) -> bool {
+    let mut depth = 0;
+    let upto = pattern.rfind('|').map_or(0, |last| last + 1);
+    pattern[..upto].chars().any(|letter| {
+        depth += i32::from(letter == '(') - i32::from(letter == ')');
+        letter == '[' || letter == '\\' || (letter == '|' && depth < 1)
+    })
+}
+
+/// Whether `pattern` has a quoted span or sets a flag. Either may match
+/// nothing and still stand between a letter and its repeat, so that `ac`
+/// matches `ab\Q\E?c` and `ab(?i)?c`.
+fn has_silent_parts(pattern: &str) -> bool {
+    pattern.contains(r"\Q") || pattern.replace("(?:", "(").contains("(?")
 }
 
 /// `metric_name IN ('<a>', '<b>')`: several metrics' scope.
@@ -212,13 +252,14 @@ pub(in crate::metrics) fn discovery_series_query(
 pub(in crate::metrics) fn nameless_resolution_query(
     tenant: &Tenant,
     tables: SeriesTables<'_>,
+    name_matchers: &[LabelMatcher],
     matchers: &[LabelMatcher],
     window: DataWindow,
     cap: u64,
 ) -> String {
     format!(
         "{}\nLIMIT {}",
-        discovery_read(tenant, &nameless_filter(matchers), window).with_labels(tables),
+        nameless_read(tenant, name_matchers, matchers, window).with_labels(tables),
         one_past(cap)
     )
 }
@@ -228,10 +269,11 @@ pub(in crate::metrics) fn nameless_resolution_query(
 pub(in crate::metrics) fn nameless_ids_query(
     tenant: &Tenant,
     tables: SeriesTables<'_>,
+    name_matchers: &[LabelMatcher],
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> String {
-    discovery_read(tenant, &nameless_filter(matchers), window).ids(tables)
+    nameless_read(tenant, name_matchers, matchers, window).ids(tables)
 }
 
 /// Issue #904 part 5: the names and label sets of the series statement 1
@@ -262,28 +304,15 @@ pub(in crate::metrics) fn nameless_series_labels(
     ))
 }
 
-/// Issue #579 part 3: the IDs of the series a selector with no concrete
-/// metric name and at least one `__name__` matcher selects in `window`, as
-/// the sub-query a pushed shape-A statement nests.
-pub fn name_matcher_ids_query(
+/// The series read of a selector with no metric name.
+fn nameless_read(
     tenant: &Tenant,
-    series_table: &str,
-    labels_table: &str,
     name_matchers: &[LabelMatcher],
     matchers: &[LabelMatcher],
     window: DataWindow,
-) -> String {
-    series_read(tenant, window, &[], name_matchers, matchers)
-        .ids(lookup_tables(series_table, labels_table))
-}
-
-/// The filter of a selector with no metric name and no `__name__` matcher.
-pub(in crate::metrics) fn nameless_filter(matchers: &[LabelMatcher]) -> DiscoveryFilter {
-    DiscoveryFilter {
-        metric_name: None,
-        name_matchers: Vec::new(),
-        matchers: matchers.to_vec(),
-    }
+) -> SeriesWhere {
+    let scope: Vec<String> = name_matchers.iter().filter_map(name_range).collect();
+    series_read(tenant, window, &scope, name_matchers, matchers)
 }
 
 /// The one series read [`discovery_query`] and
@@ -337,7 +366,6 @@ pub(crate) fn split_lookup_query(
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::matcher::MatchOp;
     use super::*;
 
     /// **#988**: where every name of a pattern is in the key, or nothing.

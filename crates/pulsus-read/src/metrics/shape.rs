@@ -482,8 +482,8 @@ pub(super) fn choose<'s, 'n>(
             Some((node, _)) => Shape::IndexFold { node, by_index },
             None => Shape::IndexRead(by_index),
         },
-        Taken::Groups(groups) if groups.names_len() == 0 => Shape::Empty,
-        Taken::Groups(groups) => match owned() {
+        Taken::Groups(groups) | Taken::LookedUp(groups) if groups.names_len() == 0 => Shape::Empty,
+        Taken::Groups(groups) | Taken::LookedUp(groups) => match owned() {
             Some((node, wanted)) => Shape::GroupsFold {
                 node,
                 wanted,
@@ -606,7 +606,7 @@ impl super::exec::MetricsEngine {
                 end_ms: hi,
             }
         };
-        let mut series = self.first_answers(tenant, plan, &window_of).await;
+        let mut series = self.first_answers(&compiled, &window_of).await;
         self.split(&compiled, &mut series, &candidates, &window_of, None)
             .await?;
         let mut candidates = candidates;

@@ -60,8 +60,8 @@ pub(crate) fn first_matcher_requiring_re2_authority(
 /// Upstream Prometheus compiles every matcher in `promql/parser`, so an
 /// uncompilable pattern is a **400 `bad_data`** there. Every path that
 /// reaches storage already returns that status by way of #280's classifier,
-/// and the name-less selector path — which has no SQL fallback by design
-/// (#85) — is the one that could not: it surfaced the same input as a
+/// and the label cache's walk of a name-less selector, which no statement
+/// follows, is the one that could not: it surfaced the same input as a
 /// `422 execution` degraded-cache error, or (when the name matchers matched
 /// nothing, so the label matchers were never compiled) as `200` with an
 /// empty result.

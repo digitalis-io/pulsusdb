@@ -4570,7 +4570,7 @@ mod split_lookup {
                     Ok(Taken::ByIndex(ByIndex { ids_sql, cap, .. })) => {
                         format!("index {cap} {}", ids_sql == S3_12_IDS)
                     }
-                    Ok(Taken::Groups(groups)) => {
+                    Ok(Taken::Groups(groups) | Taken::LookedUp(groups)) => {
                         let ids: Vec<(String, Vec<String>)> = groups
                             .groups()
                             .iter()
