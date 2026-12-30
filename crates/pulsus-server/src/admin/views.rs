@@ -167,3 +167,17 @@ impl DatabaseView {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// **T-P4e-7**: the admin page's and API's configuration JSON no longer
+    /// lists the removed push flag.
+    #[test]
+    fn t_p4e_7_the_admin_json_lists_no_push_flag() {
+        let json = super::config_json(&pulsus_config::Config::default()).expect("json");
+        assert!(
+            !json.to_string().contains("promql_grouped_push"),
+            "the admin JSON lists the removed flag"
+        );
+    }
+}

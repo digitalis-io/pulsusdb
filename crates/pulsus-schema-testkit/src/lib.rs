@@ -46,6 +46,34 @@ pub async fn run_init(client: &ChClient, params: &SchemaParams) -> Result<(), Sc
     Ok(())
 }
 
+/// [`run_init`] on a cluster without its distributed DDL queue, which runs
+/// one statement at a time for the whole cluster: each of `nodes`, which must
+/// be every node of `params.cluster`, runs every statement itself, the nodes
+/// side by side. The objects are the same, as `ON CLUSTER` runs the same
+/// statement on every node; a suite that builds many databases builds them
+/// several at once.
+pub async fn run_init_on_nodes(
+    nodes: &[&ChClient],
+    params: &SchemaParams,
+) -> Result<(), SchemaError> {
+    let cluster = params.cluster.as_deref().unwrap_or_default();
+    let on_cluster = format!(" ON CLUSTER '{cluster}'");
+    let statements: Vec<String> = rendered_statements(params)
+        .iter()
+        .map(|statement| statement.replacen(&on_cluster, "", 1).replace('?', "??"))
+        .collect();
+    futures::future::try_join_all(nodes.iter().map(|node| async {
+        let version = pulsus_schema::server_version(node).await?;
+        pulsus_schema::check_version(&version)?;
+        for statement in &statements {
+            apply(node, None, statement).await?;
+        }
+        Ok::<(), SchemaError>(())
+    }))
+    .await?;
+    Ok(())
+}
+
 /// Sends one schema statement, and sends it again when its answer was lost
 /// (a timeout, a dropped connection).
 ///
@@ -87,12 +115,12 @@ const CREATED_BY_WAIT: Duration = Duration::from_secs(60);
 /// a count.
 fn query_id_base() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("pulsus-schema-{}-{nanos}-{n}", std::process::id())
+    format!("pulsus-schema-{}-{nanos}-{sequence}", std::process::id())
 }
 
 /// Whether a statement started as one of `ids` created an object, on every
@@ -126,10 +154,10 @@ async fn created_by(
          AND initial_query_id IN ({list})"
     );
     let sql = match cluster {
-        Some(c) => format!(
-            "SELECT toUInt64(ifNull((SELECT count() FROM system.clusters WHERE cluster = '{c}'), 0)) AS hosts, \
+        Some(cluster_name) => format!(
+            "SELECT toUInt64(ifNull((SELECT count() FROM system.clusters WHERE cluster = '{cluster_name}'), 0)) AS hosts, \
                     hostName() AS node \
-             FROM clusterAllReplicas('{c}', system.query_log) WHERE {made_here}"
+             FROM clusterAllReplicas('{cluster_name}', system.query_log) WHERE {made_here}"
         ),
         None => format!(
             "SELECT toUInt64(1) AS hosts, hostName() AS node \
@@ -191,25 +219,25 @@ where
             });
         match answer {
             Ok(()) => return Ok(()),
-            Err(e @ ChError::Server { code, .. })
+            Err(error @ ChError::Server { code, .. })
                 if code == TABLE_ALREADY_EXISTS && !earlier.is_empty() =>
             {
                 return match tokio::time::timeout(evidence_limit, created_by(earlier)).await {
                     Ok(Ok(true)) => Ok(()),
-                    Ok(Ok(false)) => Err(e),
+                    Ok(Ok(false)) => Err(error),
                     Ok(Err(lookup)) => Err(lookup),
                     Err(_) => Err(ChError::Timeout(format!(
                         "no record within {evidence_limit:?} that an earlier attempt made \
-                         the object a resend found: {e}"
+                         the object a resend found: {error}"
                     ))),
                 };
             }
-            Err(e) if e.is_retryable() && earlier.len() < RESENDS as usize => {
+            Err(error) if error.is_retryable() && earlier.len() < RESENDS as usize => {
                 earlier.push(id);
-                let n = u32::try_from(earlier.len()).unwrap_or(RESENDS);
-                tokio::time::sleep(Duration::from_millis(100) * n).await;
+                let resends = u32::try_from(earlier.len()).unwrap_or(RESENDS);
+                tokio::time::sleep(Duration::from_millis(100) * resends).await;
             }
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -248,7 +276,7 @@ mod tests {
         let ids = Arc::new(Mutex::new(Vec::new()));
         let asked = Arc::new(Mutex::new(None));
         let asked_in = Arc::clone(&asked);
-        let r = resend(
+        let outcome = resend(
             scripted(
                 vec![
                     Err(ChError::Connect("no connection".to_string())),
@@ -266,8 +294,8 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(r, Err(ChError::Server { code: 57, .. })),
-            "a view no attempt of ours made: {r:?}"
+            matches!(outcome, Err(ChError::Server { code: 57, .. })),
+            "a view no attempt of ours made: {outcome:?}"
         );
         assert_eq!(*ids.lock().unwrap(), ["q-1", "q-2"]);
         assert_eq!(
@@ -284,7 +312,7 @@ mod tests {
         let ids = Arc::new(Mutex::new(Vec::new()));
         let asked = Arc::new(Mutex::new(None));
         let asked_in = Arc::clone(&asked);
-        let r = resend(
+        let outcome = resend(
             scripted(
                 vec![
                     Err(ChError::Server {
@@ -304,7 +332,7 @@ mod tests {
             CREATED_BY_WAIT,
         )
         .await;
-        assert!(r.is_ok(), "{r:?}");
+        assert!(outcome.is_ok(), "{outcome:?}");
         assert_eq!(
             *asked.lock().unwrap(),
             Some(vec!["q-1".to_string()]),
@@ -319,7 +347,7 @@ mod tests {
     async fn a_record_lookup_that_never_ends_is_cut() {
         let ids = Arc::new(Mutex::new(Vec::new()));
         let started = tokio::time::Instant::now();
-        let r = tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             Duration::from_secs(3600),
             resend(
                 scripted(
@@ -339,8 +367,8 @@ mod tests {
             ),
         )
         .await;
-        let r = r.expect("the statement fails within the lookup's limit");
-        assert!(matches!(r, Err(ChError::Timeout(_))), "{r:?}");
+        let outcome = outcome.expect("the statement fails within the lookup's limit");
+        assert!(matches!(outcome, Err(ChError::Timeout(_))), "{outcome:?}");
         assert!(started.elapsed() < Duration::from_secs(60));
     }
 
@@ -354,7 +382,7 @@ mod tests {
         let tries_in = Arc::clone(&tries);
         let limit = Duration::from_secs(5);
         let started = tokio::time::Instant::now();
-        let r = tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             Duration::from_secs(3600),
             resend(
                 move |_id| {
@@ -368,8 +396,8 @@ mod tests {
             ),
         )
         .await;
-        let r = r.expect("the statement fails within its attempts' limits");
-        assert!(matches!(r, Err(ChError::Timeout(_))), "{r:?}");
+        let outcome = outcome.expect("the statement fails within its attempts' limits");
+        assert!(matches!(outcome, Err(ChError::Timeout(_))), "{outcome:?}");
         assert_eq!(*tries.lock().unwrap(), 1 + RESENDS as usize);
         assert!(started.elapsed() < Duration::from_secs(60));
     }

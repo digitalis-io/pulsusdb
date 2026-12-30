@@ -753,17 +753,18 @@ async fn try_read_all<R: ChRow>(
     Ok(out)
 }
 
-/// `n` literals `(1 << 100) + i`, disjoint from the four stored boundary
+/// `count` literals `(1 << 100) + i`, disjoint from the four stored boundary
 /// values.
-fn far_literals(n: u128) -> Vec<pulsus_model::FpLiteral> {
-    (0..n)
+fn far_literals(count: u128) -> Vec<pulsus_model::FpLiteral> {
+    (0..count)
         .map(|i| Fingerprint::from_raw((1u128 << 100) + i).sql_literal())
         .collect()
 }
 
 #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug)]
 struct IndexRow {
-    i: u8,
+    #[serde(rename = "i")]
+    position: u8,
 }
 
 /// **T5 (issue #399).** The set form and the array form select exactly the
@@ -793,22 +794,23 @@ async fn the_set_and_array_forms_select_exactly_the_named_fingerprint() {
     for extra in [0u128, 20_000] {
         let far = far_literals(extra);
         // (a) each boundary value, alone in the set or with `far` after it.
-        for (k, v) in four.iter().enumerate() {
-            let mut set = vec![*v];
+        for (boundary, literal) in four.iter().enumerate() {
+            let mut set = vec![*literal];
             set.extend(far.iter().copied());
             let sql = format!(
                 "SELECT DISTINCT fingerprint FROM log_streams WHERE org_id = '' \
                  AND fingerprint IN ({}) ORDER BY fingerprint",
                 pulsus_model::FpSet(&set)
             );
-            let r = try_read_all::<logql_rows::StreamRow>(&client, &sql, &settings).await;
-            assert!(r.is_ok(), "set, {extra} further: {r:?}");
+            let streams = try_read_all::<logql_rows::StreamRow>(&client, &sql, &settings).await;
+            assert!(streams.is_ok(), "set, {extra} further: {streams:?}");
             assert_eq!(
-                r.unwrap()
+                streams
+                    .unwrap()
                     .into_iter()
                     .map(|r| r.fingerprint)
                     .collect::<Vec<_>>(),
-                vec![Fingerprint::from_raw(BOUNDARY[k])],
+                vec![Fingerprint::from_raw(BOUNDARY[boundary])],
                 "set, {extra} further: exactly the named value"
             );
         }
@@ -832,10 +834,14 @@ async fn the_set_and_array_forms_select_exactly_the_named_fingerprint() {
             pulsus_model::FpArray(&array),
             to.join(", ")
         );
-        let r = try_read_all::<IndexRow>(&client, &sql, &settings).await;
-        assert!(r.is_ok(), "array, {extra} further: {r:?}");
+        let positions = try_read_all::<IndexRow>(&client, &sql, &settings).await;
+        assert!(positions.is_ok(), "array, {extra} further: {positions:?}");
         assert_eq!(
-            r.unwrap().into_iter().map(|r| r.i).collect::<Vec<_>>(),
+            positions
+                .unwrap()
+                .into_iter()
+                .map(|r| r.position)
+                .collect::<Vec<_>>(),
             vec![0, 1, 2, 3],
             "array, {extra} further"
         );
@@ -873,11 +879,11 @@ async fn a_list_of_100000_fingerprints_is_admitted() {
         "log_streams",
         pulsus_read::logql::sql::StreamSet::Listed(&lits),
     );
-    let r = try_read_all::<logql_rows::StreamMetaRow>(&client, &sql, &settings).await;
-    assert!(r.is_ok(), "stage2: {r:?}");
-    assert!(r.unwrap().is_empty(), "stage2: zero rows");
+    let metas = try_read_all::<logql_rows::StreamMetaRow>(&client, &sql, &settings).await;
+    assert!(metas.is_ok(), "stage2: {metas:?}");
+    assert!(metas.unwrap().is_empty(), "stage2: zero rows");
 
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch_multi(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch_multi(
         &tenant,
         "metric_samples",
         &lits,
@@ -885,9 +891,10 @@ async fn a_list_of_100000_fingerprints_is_admitted() {
         100,
     );
     assert!(sql.is_ok(), "sample_fetch_multi builds: {sql:?}");
-    let r = try_read_all::<sample_rows::MultiSampleRow>(&client, &sql.unwrap(), &settings).await;
-    assert!(r.is_ok(), "sample_fetch_multi: {r:?}");
-    assert!(r.unwrap().is_empty(), "sample_fetch_multi: zero rows");
+    let samples =
+        try_read_all::<sample_rows::MultiSampleRow>(&client, &sql.unwrap(), &settings).await;
+    assert!(samples.is_ok(), "sample_fetch_multi: {samples:?}");
+    assert!(samples.unwrap().is_empty(), "sample_fetch_multi: zero rows");
 
     let sql = pulsus_read::metrics::sql::discovery_fetch_multi(
         &tenant,
@@ -901,9 +908,10 @@ async fn a_list_of_100000_fingerprints_is_admitted() {
         },
     );
     assert!(sql.is_ok(), "discovery_fetch_multi builds: {sql:?}");
-    let r = try_read_all::<metrics_rows::SeriesRow>(&client, &sql.unwrap(), &settings).await;
-    assert!(r.is_ok(), "discovery_fetch_multi: {r:?}");
-    assert!(r.unwrap().is_empty(), "discovery_fetch_multi: zero rows");
+    let read =
+        try_read_all::<metrics_rows::SeriesRow>(&client, sql.unwrap().sql(), &settings).await;
+    assert!(read.is_ok(), "discovery_fetch_multi: {read:?}");
+    assert!(read.unwrap().is_empty(), "discovery_fetch_multi: zero rows");
 
     drop_database(&bootstrap, &db).await;
 }

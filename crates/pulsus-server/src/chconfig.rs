@@ -422,10 +422,6 @@ pub(crate) fn metrics_config_from(config: &Config) -> MetricsConfig {
         // metrics::exec::metrics_read_settings` and the sealed
         // `MetricsDispatch`'s error mapper.
         read_max_memory_bytes: config.reader.promql_read_max_memory_bytes,
-        // Issue #549: the grouped-instant-read flag's production carrier
-        // — `ReaderConfig -> MetricsConfig -> metrics::grouped::node_verdicts`,
-        // which is the only reader of it.
-        grouped_push: config.reader.promql_grouped_push,
         // #603 follow-up: sent on every metrics read as part of the answer pins.
         skip_unavailable_shards: config.skip_unavailable_shards,
     }

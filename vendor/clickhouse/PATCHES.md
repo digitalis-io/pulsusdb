@@ -71,7 +71,7 @@ body are why:
   first-occurrence rule returns the forgery.
 - **The exception description echoes the failing SQL**, and `pulsus-read`
   renders tenant regexes into `match()` predicates
-  (`crates/pulsus-read/src/metrics/series_where.rs`,
+  (`crates/pulsus-read/src/metrics/render/series_where.rs`,
   `crates/pulsus-read/src/logql/plan.rs`). So a last-occurrence rule returns
   the forgery too. Measured: a tenant literal in `match()` plus a late
   `intDiv` failure gave a real code of 153 and a parsed code of 210 — and 210
@@ -720,6 +720,8 @@ ids_<side>)`, on the same request. Its encoder is
   not capped. With tables, a finished query longer than
   `EXTERNAL_TABLES_QUERY_MAX` (131,072 bytes) is refused with
   `Error::InvalidParams` whose source is `QueryTooLongForTables(len)`.
+  `fits_with_external_tables` is the one comparison with that limit; a
+  caller that chooses between tables and a list asks it too.
   The server reads the query as a form field, and its default
   `http_max_field_value_size` is 131,072. A query or table holding the
   multipart boundary is refused with `Error::InvalidParams` too.

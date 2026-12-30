@@ -11,46 +11,51 @@ use std::sync::Weak;
 use pulsus_model::FloatHistogram;
 
 use super::binop::{
-    MatchKey, duplicate_one_side, name_kept, reference_identity_key, vector_elem_binop_hist,
+    MatchKey, drop_empty, duplicate_one_side, group_error, keep_own, one_to_one_error,
+    reference_identity_key, vector_elem_binop_hist,
 };
 use super::ordinals::{AddressMap, NONE, Pairs, weak};
 use crate::annotations::Annotations;
 use crate::error::PromqlError;
-use crate::plan::{BinOp, Group, Matching, SetOp};
+use crate::plan::{BinOp, Group, KeptLabels, Matching, SetOp, result_has};
 use crate::value::{InstantSample, Labels};
 
 /// Whether a node's signature depends only on its label sets: not
 /// `on (__name__, …)`.
 pub(super) fn by_labels(matching: &Matching) -> bool {
-    !(matching.on && matching.labels.iter().any(|l| l == "__name__"))
+    let (_, by_name) = KeptLabels::matched_by(matching.on, &matching.labels);
+    !by_name
 }
 
 /// The set's pairs that `binop::matching_key` keeps.
-fn kept<'a>(m: &'a Matching, l: &'a Labels) -> impl Iterator<Item = &'a (String, String)> + 'a {
-    l.0.iter()
-        .filter(move |(k, _)| m.labels.contains(k) == m.on)
+fn kept<'a>(
+    matching: &'a Matching,
+    labels: &'a Labels,
+) -> impl Iterator<Item = &'a (String, String)> + 'a {
+    let (kept, _) = KeptLabels::matched_by(matching.on, &matching.labels);
+    labels.0.iter().filter(move |(label, _)| kept.keeps(label))
 }
 
 /// The kept pairs' hash; nothing is built.
-fn sig_hash(m: &Matching, l: &Labels) -> u64 {
+fn sig_hash(matching: &Matching, labels: &Labels) -> u64 {
     #[cfg(test)]
     if super::tests::collide::on() {
         return 0;
     }
-    let mut h = DefaultHasher::new();
-    for (k, v) in kept(m, l) {
-        k.hash(&mut h);
-        v.hash(&mut h);
+    let mut hasher = DefaultHasher::new();
+    for (name, value) in kept(matching, labels) {
+        name.hash(&mut hasher);
+        value.hash(&mut hasher);
     }
-    h.finish()
+    hasher.finish()
 }
 
 /// `binop::matching_key`'s labels; the set itself when it keeps them all.
-fn signature(m: &Matching, l: &Labels) -> Labels {
-    if kept(m, l).count() == l.0.len() {
-        l.clone()
+fn signature(matching: &Matching, labels: &Labels) -> Labels {
+    if kept(matching, labels).count() == labels.0.len() {
+        labels.clone()
     } else {
-        Labels::from_vec(kept(m, l).cloned().collect())
+        Labels::from_vec(kept(matching, labels).cloned().collect())
     }
 }
 
@@ -76,64 +81,64 @@ impl Sigs {
         self.step
     }
 
-    fn find(&self, m: &Matching, l: &Labels, h: u64) -> Option<usize> {
-        let mut o = *self.by_hash.get(&h)?;
-        while o != NONE {
-            if kept(m, l).eq(kept(m, &self.keys[o as usize])) {
-                return Some(o as usize);
+    fn find(&self, matching: &Matching, labels: &Labels, hash: u64) -> Option<usize> {
+        let mut ordinal = *self.by_hash.get(&hash)?;
+        while ordinal != NONE {
+            if kept(matching, labels).eq(kept(matching, &self.keys[ordinal as usize])) {
+                return Some(ordinal as usize);
             }
-            o = self.next[o as usize];
+            ordinal = self.next[ordinal as usize];
         }
         None
     }
 
-    fn mark(&mut self, o: usize) {
-        if self.used[o] != self.step {
-            self.used[o] = self.step;
+    fn mark(&mut self, ordinal: usize) {
+        if self.used[ordinal] != self.step {
+            self.used[ordinal] = self.step;
             self.used_now += 1;
         }
     }
 
-    /// The probe side: the ordinal of `l`'s signature if it is a key. Marks
+    /// The probe side: the ordinal of `labels`'s signature if it is a key. Marks
     /// nothing: only the set side keeps a signature alive.
-    fn probe(&self, m: &Matching, l: &Labels) -> Option<usize> {
-        self.find(m, l, sig_hash(m, l))
+    fn probe(&self, matching: &Matching, labels: &Labels) -> Option<usize> {
+        self.find(matching, labels, sig_hash(matching, labels))
     }
 
-    /// The set side: the ordinal of `l`'s signature, added if new.
-    fn of(&mut self, m: &Matching, l: &Labels) -> usize {
-        let h = sig_hash(m, l);
-        let o = match self.find(m, l, h) {
-            Some(o) => o,
+    /// The set side: the ordinal of `labels`'s signature, added if new.
+    fn of(&mut self, matching: &Matching, labels: &Labels) -> usize {
+        let hash = sig_hash(matching, labels);
+        let ordinal = match self.find(matching, labels, hash) {
+            Some(ordinal) => ordinal,
             None => {
-                let o = self.keys.len();
-                self.keys.push(l.clone());
+                let ordinal = self.keys.len();
+                self.keys.push(labels.clone());
                 self.used.push(0);
                 self.next
-                    .push(self.by_hash.insert(h, o as u32).unwrap_or(NONE));
-                o
+                    .push(self.by_hash.insert(hash, ordinal as u32).unwrap_or(NONE));
+                ordinal
             }
         };
-        self.mark(o);
-        o
+        self.mark(ordinal);
+        ordinal
     }
 
     /// When more than twice this step's ordinals are kept, keeps only this
     /// step's, renumbered in their old order. Returns whether it did.
-    fn end(&mut self, m: &Matching) -> bool {
+    fn end(&mut self, matching: &Matching) -> bool {
         if self.keys.len() <= 2 * self.used_now {
             return false;
         }
         let keys: Vec<Labels> = (0..self.keys.len())
-            .filter(|&o| self.used[o] == self.step)
-            .map(|o| self.keys[o].clone())
+            .filter(|&ordinal| self.used[ordinal] == self.step)
+            .map(|ordinal| self.keys[ordinal].clone())
             .collect();
         self.by_hash = HashMap::with_capacity(keys.len());
         self.next = Vec::with_capacity(keys.len());
-        for (o, k) in keys.iter().enumerate() {
-            let h = sig_hash(m, k);
+        for (ordinal, key) in keys.iter().enumerate() {
+            let hash = sig_hash(matching, key);
             self.next
-                .push(self.by_hash.insert(h, o as u32).unwrap_or(NONE));
+                .push(self.by_hash.insert(hash, ordinal as u32).unwrap_or(NONE));
         }
         self.used = vec![self.step; keys.len()];
         self.keys = keys;
@@ -196,28 +201,28 @@ impl MatchNode {
         self.pairs.hits
     }
 
-    fn mark(&mut self, o: usize, step: u32, pos: usize) -> Option<usize> {
-        if self.one.len() <= o {
-            self.one.resize(o + 1, (0, 0));
+    fn mark(&mut self, ordinal: usize, step: u32, pos: usize) -> Option<usize> {
+        if self.one.len() <= ordinal {
+            self.one.resize(ordinal + 1, (0, 0));
         }
-        let (s, p) = self.one[o];
-        if s == step {
-            return Some(p as usize);
+        let (stamp, at) = self.one[ordinal];
+        if stamp == step {
+            return Some(at as usize);
         }
-        self.one[o] = (step, pos as u32);
+        self.one[ordinal] = (step, pos as u32);
         None
     }
 
-    fn present(&self, o: usize, step: u32) -> Option<usize> {
+    fn present(&self, ordinal: usize, step: u32) -> Option<usize> {
         self.one
-            .get(o)
-            .filter(|(s, _)| *s == step)
-            .map(|&(_, p)| p as usize)
+            .get(ordinal)
+            .filter(|(stamp, _)| *stamp == step)
+            .map(|&(_, at)| at as usize)
     }
 
     /// Ends a step; after a compaction the per-ordinal tables start again.
-    fn finish(&mut self, m: &Matching) {
-        if self.sigs.end(m) {
+    fn finish(&mut self, matching: &Matching) {
+        if self.sigs.end(matching) {
             self.one.clear();
             self.matched.clear();
             self.outs.clear();
@@ -257,51 +262,53 @@ impl MatchNode {
         let step = self.sigs.begin();
         self.pairs.begin();
         self.seen.clear();
-        for (i, r) in one.iter().enumerate() {
-            let o = self.sigs.of(matching, &r.labels);
-            if let Some(d) = self.mark(o, step, i) {
-                let key: MatchKey = (signature(matching, &self.sigs.keys[o]), None);
-                return Err(duplicate_one_side(&key, swapped, r, &one[d]));
+        for (i, sample) in one.iter().enumerate() {
+            let ordinal = self.sigs.of(matching, &sample.labels);
+            if let Some(duplicate) = self.mark(ordinal, step, i) {
+                let key: MatchKey = (signature(matching, &self.sigs.keys[ordinal]), None);
+                return Err(duplicate_one_side(&key, swapped, sample, &one[duplicate]));
             }
         }
         let mut out = Vec::new();
         for ls in many {
-            let Some(o) = self.sigs.probe(matching, &ls.labels) else {
+            let Some(ordinal) = self.sigs.probe(matching, &ls.labels) else {
                 continue;
             };
-            let Some(p) = self.present(o, step) else {
+            let Some(place) = self.present(ordinal, step) else {
                 continue;
             };
-            let rs = &one[p];
+            let rs = &one[place];
             let Some((value, hist, keep)) = pair_value(&ctx, ls, rs, pos, annos) else {
                 continue;
             };
             let metric_name = pair_name(&ctx, ls, rs);
             let labels = if include.is_none() {
-                if self.outs.len() <= o {
-                    self.outs.resize(o + 1, None);
+                if self.outs.len() <= ordinal {
+                    self.outs.resize(ordinal + 1, None);
                 }
                 let keys = &self.sigs.keys;
-                self.outs[o]
-                    .get_or_insert_with(|| one_to_one_labels(&ctx, signature(matching, &keys[o])))
+                self.outs[ordinal]
+                    .get_or_insert_with(|| {
+                        one_to_one_labels(&ctx, signature(matching, &keys[ordinal]))
+                    })
                     .clone()
             } else {
                 let (labels, hash) = self.group_out(&ctx, ls, rs, metric_name.is_none());
                 let hash =
                     hash.unwrap_or_else(|| reference_identity_key(&labels, metric_name.as_deref()));
-                if !self.seen.insert((o as u32, hash)) {
+                if !self.seen.insert((ordinal as u32, hash)) {
                     return Err(group_error());
                 }
                 labels
             };
             if include.is_none() {
-                if self.matched.len() <= o {
-                    self.matched.resize(o + 1, 0);
+                if self.matched.len() <= ordinal {
+                    self.matched.resize(ordinal + 1, 0);
                 }
-                if self.matched[o] == step {
+                if self.matched[ordinal] == step {
                     return Err(one_to_one_error());
                 }
-                self.matched[o] = step;
+                self.matched[ordinal] = step;
             }
             if keep {
                 out.push(InstantSample {
@@ -328,13 +335,13 @@ impl MatchNode {
         rs: &InstantSample,
         nameless: bool,
     ) -> (Labels, Option<u64>) {
-        if let Some(p) = self.pairs.get(&ls.labels)
-            && p.one_at == rs.labels.ptr()
+        if let Some(pair) = self.pairs.get(&ls.labels)
+            && pair.one_at == rs.labels.ptr()
         {
-            if nameless && p.hash.is_none() {
-                p.hash = Some(reference_identity_key(&p.labels, None));
+            if nameless && pair.hash.is_none() {
+                pair.hash = Some(reference_identity_key(&pair.labels, None));
             }
-            return (p.labels.clone(), p.hash.filter(|_| nameless));
+            return (pair.labels.clone(), pair.hash.filter(|_| nameless));
         }
         let labels = group_labels(ctx, ls, rs);
         let hash = nameless.then(|| reference_identity_key(&labels, None));
@@ -371,22 +378,22 @@ impl MatchNode {
             };
         }
         let step = self.sigs.begin();
-        for s in set {
-            let o = self.sigs.of(matching, &s.labels);
-            self.mark(o, step, 0);
+        for sample in set {
+            let ordinal = self.sigs.of(matching, &sample.labels);
+            self.mark(ordinal, step, 0);
         }
         // `or` appends the right side's survivors to one vector.
         let mut out = match op {
             SetOp::Or => lhs.to_vec(),
             _ => Vec::new(),
         };
-        for s in probe {
+        for sample in probe {
             let present = self
                 .sigs
-                .probe(matching, &s.labels)
-                .is_some_and(|o| self.present(o, step).is_some());
+                .probe(matching, &sample.labels)
+                .is_some_and(|ordinal| self.present(ordinal, step).is_some());
             if present == (op == SetOp::And) {
-                out.push(s.clone());
+                out.push(sample.clone());
             }
         }
         self.finish(matching);
@@ -422,30 +429,21 @@ fn pair_value(
     Some(if ctx.op.is_comparison() && ctx.bool_modifier {
         (f64::from(elem.keep), None, true)
     } else {
-        (elem.v, elem.h, elem.keep)
+        (elem.value, elem.histogram, elem.keep)
     })
 }
 
 /// A pair's name (`binop.rs:713-733`, `:751-755`).
 fn pair_name(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Option<String> {
-    let immediate_drop = ctx.op.changes_metric_schema();
-    let mut name = match ctx.include {
-        None if immediate_drop || !name_kept(ctx.matching) => None,
-        Some(_) if immediate_drop => None,
-        _ => ls.metric_name.clone(),
-    };
-    if let Some(include) = ctx.include
-        && include.iter().any(|l| l == "__name__")
-    {
-        name = rs.metric_name.clone().filter(|n| !n.is_empty());
-    }
-    name
+    let matching = (ctx.matching.on, &ctx.matching.labels[..]);
+    let (many, one) = (ls.metric_name.as_deref(), rs.metric_name.as_deref());
+    crate::plan::pair_name(ctx.op, matching, ctx.include, many, one).map(str::to_string)
 }
 
 /// A one-to-one pair's labels from its signature's (`binop.rs:725`,
 /// `:734-748`, `:769-771`).
 fn one_to_one_labels(ctx: &Ctx<'_>, mut labels: Labels) -> Labels {
-    strip_metadata(ctx, &mut labels);
+    keep_own(&mut labels, &[], ctx.op.changes_metric_schema());
     drop_empty(&mut labels);
     labels
 }
@@ -454,52 +452,20 @@ fn one_to_one_labels(ctx: &Ctx<'_>, mut labels: Labels) -> Labels {
 /// `:769-771`).
 fn group_labels(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Labels {
     let mut labels = ls.labels.clone();
-    strip_metadata(ctx, &mut labels);
-    for ln in ctx.include.unwrap_or(&[]) {
+    let copied = ctx.include.unwrap_or(&[]);
+    keep_own(&mut labels, copied, ctx.op.changes_metric_schema());
+    for ln in copied {
         if ln == "__name__" {
             continue;
         }
-        match rs.labels.get(ln) {
-            Some(v) if !v.is_empty() => labels.set(ln.clone(), v.to_string()),
-            _ => labels = labels.without(std::slice::from_ref(ln)),
+        if let Some(value) = rs.labels.get(ln)
+            && result_has(value)
+        {
+            labels.set(ln.clone(), value.to_string());
         }
     }
     drop_empty(&mut labels);
     labels
-}
-
-fn strip_metadata(ctx: &Ctx<'_>, labels: &mut Labels) {
-    if ctx.op.changes_metric_schema()
-        && labels
-            .0
-            .iter()
-            .any(|(k, _)| super::METADATA_LABEL_KEYS.contains(&k.as_str()))
-    {
-        labels
-            .make_mut()
-            .retain(|(k, _)| !super::METADATA_LABEL_KEYS.contains(&k.as_str()));
-    }
-}
-
-fn drop_empty(labels: &mut Labels) {
-    if labels.0.iter().any(|(_, v)| v.is_empty()) {
-        labels.make_mut().retain(|(_, v)| !v.is_empty());
-    }
-}
-
-fn one_to_one_error() -> PromqlError {
-    PromqlError::BadMatching {
-        detail: "multiple matches for labels: many-to-one matching must be explicit \
-                 (group_left/group_right)"
-            .to_string(),
-    }
-}
-
-fn group_error() -> PromqlError {
-    PromqlError::BadMatching {
-        detail: "multiple matches for labels: grouping labels must ensure unique matches"
-            .to_string(),
-    }
 }
 
 #[cfg(test)]

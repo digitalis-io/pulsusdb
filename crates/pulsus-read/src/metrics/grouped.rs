@@ -1,178 +1,69 @@
-//! Issues #549 and #579: the aggregate nodes the database answers —
-//! eligibility, group assignment, the threshold, and the reading of the
-//! statements' rows back into each node's answer.
+//! Issues #549, #579 and #989: the aggregates the database works out: what a
+//! node of the query is ([`LeafShape`], [`JoinShape`]), the steps it is asked
+//! at ([`Grid`]), and the reading of its statement's rows back into its
+//! answer.
 //!
-//! Two shapes, at any node of the query:
+//! An aggregate is a leaf, the numbers applied to it, and a fold:
 //!
-//! - **shape B** (#549): `min`/`max`/`count`/`group` over a plain instant
-//!   selector, one run statement;
-//! - **shape A** (#579): `sum`/`avg`/`count`/`min`/`max` over
-//!   `rate`/`irate`/`increase` of a plain range selector, one statement
-//!   per node, returning one row per group per step.
+//! - **the leaf** ([`LeafValue`]) gives what a series' value is at a step: a
+//!   plain metric's last reading, or a range function over its window
+//!   (`rate`, `irate`, `increase`, or one of [`GRID_FNS`]);
+//! - **the fold** ([`RangeAggOp`]) is `sum`, `avg`, `min`, `max`, `count`,
+//!   `group`, `stddev`, `stdvar` or `quantile`;
+//! - a pair of two leaves ([`JoinShape`]) stands where one leaf does.
 //!
 //! # Where the decision is taken
 //!
 //! ```text
 //! query_inner
 //!   |-- plan = pulsus_promql::plan(expr, params)
-//!   |-- grouped::node_verdicts(&plan, &plan_params, &cfg)
-//!   |     PURE, before the fetch loop. Every Aggregate node over a
-//!   |     selector or a range function, with a PushShape or the
-//!   |     NodeDecline that names why not. The flag is on.
+//!   |-- stage::node_verdicts(&plan, &plan_params, push, arms)
+//!   |     PURE, before the fetch loop. Every aggregate of the query,
+//!   |     with a PushShape or the NodeDecline that names why not
+//!   |     (stage::Stage::of).
 //!   `-- the phase-1 loop, for each selector a pushed node owns
 //!         resolution = resolver.resolve_labelled(...)   <- the ONE resolve
-//!         grouped::decide (shape B)
-//!           Series(pairs) -> gids from the pairs, then the
-//!                            `series >= 2 * groups` threshold
-//!           SqlFallback   -> Err(ResolutionNotFingerprints)
-//!         grouped::decide_range (shape A)
-//!           any resolution -> the node's statements read the selector's
-//!                             ID statement; the resolution only says how
-//!                             many series there are, when it knows
-//!         Ok  -> render the node's statements, skip the chunk builders
-//!         Err -> fall through with the SAME resolution
+//!         shape::choose: what the selector is read as; a node's series are
+//!           numbered from the naming's list, or from a lookup sent first
+//!         the node's one statement, its series in a table beside it
 //! ```
 //!
 //! The evaluator then takes each pushed node's vector at every step from
 //! `SeriesData::pushed` and evaluates nothing below it; every other node
 //! is evaluated over the pushed nodes' results as before.
 //!
-//! [`node_verdicts`] is the **sole owner** of the overflow guard and of
-//! the feature flag: [`decide`] and [`decide_range`] re-check neither,
-//! and neither statement builder re-checks either.
+//! [`super::stage::node_verdicts`] is the **sole owner** of the overflow guard
+//! and of the feature flag: no statement builder re-checks either.
 //!
 //! # Where the group key is computed
 //!
-//! Shape B: a group id is assigned here, in this process, by
-//! [`pulsus_promql::group_key_of`] — the same function the evaluator's
-//! own aggregation uses, so the pushed route cannot partition series
-//! differently from the unpushed one. `by`, `without` and bare therefore
-//! produce byte-identical statement text for the same assignment; only
-//! the `gids` array moves.
-//!
-//! Shape A (issue #579 part 3): the statement computes each series' group
-//! key from its stored labels, by `group_key_of`'s rule
-//! ([`super::grouped_sql::group_key_expression`]), and each row carries
-//! its group's labels, so no ID list reaches the statement whatever the
-//! series count.
-//!
-//! # The threshold
-//!
-//! `series >= 2 * groups`, computed from the gid map before anything is
-//! rendered.
-//!
-//! **It is a heuristic, and the quantity it stands in for is a TRANSITION
-//! count, not a ratio.** A run ends where the group's answer changes, so
-//! what a statement returns is how often that happens — which the series
-//! and group counts do not determine. Measured on two corpora with the
-//! same 100 series in the same 1 group:
-//!
-//! ```text
-//!   100 one-sample series, evenly spaced, count    39 rows
-//!   100 arrivals arranged to change the count at
-//!     nearly every grid point, count              199 rows
-//! ```
-//!
-//! The transition count is not knowable before the statement runs, so the
-//! threshold uses what the resolver's answer alone supplies: it declines
-//! where the query has as many groups as series, the shape with no
-//! grouping work to do.
-//!
-//! **That is a proxy for the shape, and not a bound on rows on either
-//! side of it.** Measured on a corpus the rule declines — three constant
-//! series, one group each, 241 samples apiece — the push returns **3 rows
-//! against the raw read's 723**, under every one of the four operations
-//! (`crates/pulsus-read/tests/live_metrics_grouped.rs`, the corpus named
-//! "one group per series, constant values (declined)"). So the threshold
-//! turns away queries the push would have helped, and it claims nothing
-//! about the ones it admits either.
-//!
-//! Rows ARE bounded either way: every run boundary is a sample's coverage
-//! opening or closing, so a sample can begin at most two runs and
-//! `pushed_rows <= 2 * raw_rows`. Bytes are not — the run row is wider
-//! than a sample row and the wire size depends on framing.
+//! This process numbers a node's series and their groups
+//! ([`super::series_table::Numbering`], [`super::pair_table::PairTable`]), by
+//! the evaluator's own rule for which labels a clause keeps and its own order
+//! of the groups ([`pulsus_promql::group_order`]); the statement reads the
+//! numbers from the tables sent beside it, and each row carries its group's.
 //!
 //! # What the charge counts
 //!
-//! The pushed route charges the per-statement **partial run rows** it
-//! materialises, per row, inside the same drain loop and against the same
-//! query-wide `SampleBudget` the unpushed route uses. That is a different
-//! number from the source rows ClickHouse read, and deliberately so: the
-//! budget's own contract is the query's total *materialized* rows, and
-//! what this path materialises is runs. Owner ruling, 2026-09-17.
+//! A statement is charged the runs of its groups, stretches of steps with one
+//! value, against the same query-wide `SampleBudget` the unpushed route uses.
+//! That is a different number from the source rows ClickHouse read, and
+//! deliberately so: the budget's own contract is the query's total
+//! *materialized* rows, and what this path materialises is runs. Every run of
+//! one series ends where a sample's coverage opens or closes, so a statement
+//! returns at most two a sample.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::sync::Arc;
 
+use pulsus_promql::eval::binop;
+use pulsus_promql::eval::functions::valid_quantile;
 use pulsus_promql::{
-    AggOp, Annotations, CancelToken, Grouping, InstantSample, Labels, PlanExpr, PlanParams, Point,
-    PromqlError, PushedNode, QueryPlan, QueryValue, RangeSeries, SelectorId, group_key_of,
+    AggOp, Annotations, CancelToken, Grouping, PlanExpr, PlanParams, PromqlError, PushedNode,
+    SelectorId, group_order,
 };
 
-use super::exec::MetricsConfig;
-use super::labels::LabelledResolution;
-use pulsus_model::Fingerprint;
-
-/// The four aggregations that are exactly reproducible in a statement
-/// with no runtime condition.
-///
-/// `sum` and `avg` are not here: they need a per-group condition on
-/// whether the group mixed floats and histograms. `stddev`/`stdvar`
-/// accumulate a float through Welford's recurrence and are never pushed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupedOp {
-    Min,
-    Max,
-    Count,
-    Group,
-}
-
-impl GroupedOp {
-    fn of(op: AggOp) -> Option<Self> {
-        match op {
-            AggOp::Min => Some(GroupedOp::Min),
-            AggOp::Max => Some(GroupedOp::Max),
-            AggOp::Count => Some(GroupedOp::Count),
-            AggOp::Group => Some(GroupedOp::Group),
-            _ => None,
-        }
-    }
-
-    /// The name the ignored-histogram info annotation carries — the
-    /// `Min`/`Max` arms of `pulsus-promql`'s own
-    /// `ignored_in_aggregation_name`. `Count`/`Group` raise no
-    /// annotation at all: they count a histogram member rather than
-    /// ignoring it, so they have nothing to report.
-    fn ignored_in_aggregation_name(self) -> Option<&'static str> {
-        match self {
-            GroupedOp::Min => Some("min"),
-            GroupedOp::Max => Some("max"),
-            GroupedOp::Count | GroupedOp::Group => None,
-        }
-    }
-}
-
-/// Why [`decide`] declined: what `decide` and the staging of its push can
-/// produce.
-///
-/// [`node_verdicts`] consumes the aggregate shape, the plain-selector
-/// checks, the grid arithmetic and the flag, so none of them has a variant
-/// here. A refusal reason is written only
-/// after naming the line that returns it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeclineReason {
-    /// The resolver answered `SqlFallback` — a degraded or cold cache, so
-    /// there is no fingerprint list to assign group ids over.
-    ResolutionNotFingerprints,
-    /// `series < 2 * groups` — as many groups as series, the shape with
-    /// no grouping work to do. A proxy for that shape and not a row
-    /// bound: see this module's header for a declined corpus that would
-    /// have returned 3 rows against 723.
-    TooFewSeriesPerGroup,
-    /// The node's one run statement would pass the query text cap; the
-    /// selector takes the sample fetch. Set by `stage_instant_push`, not
-    /// by `decide`.
-    StatementTooLarge,
-}
+use super::stage::NodeDecline;
 
 /// The evaluation grid the statement reduces onto.
 ///
@@ -180,67 +71,95 @@ pub enum DeclineReason {
 /// becomes a one-point grid with a step of 1, which the coverage
 /// arithmetic divides by and the single `least(grid_n, …)` clamp makes
 /// irrelevant.
+///
+/// Issue #989 step P7b: the grid is in data time, the time a selector's
+/// windows end at: `x offset 1h` at 10:00 is a point at 09:00. A shift is
+/// this one struct's: every statement renders `start_ms`, `step_ms` and
+/// `points` as they are, and only [`Grid::step_time`] and
+/// [`Grid::answered`] turn a data time into the request's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grid {
     pub start_ms: i64,
     pub step_ms: i64,
     pub points: u32,
-    pub lookback_ms: i64,
+    /// How much later than its window's end a point is answered: the
+    /// selector's offset. `None` when the one window answers every step of a
+    /// range query (`@`).
+    pub later_ms: Option<i64>,
+    /// Issue #989 step P8d: whether one window serves the whole answer
+    /// ([`one_window`]).
+    pub one_window: bool,
 }
 
-/// One partial run, as the reader holds it: a stretch of consecutive grid
-/// indices over which one group's answer from ONE statement does not
-/// change.
-///
-/// `flags` is `None` for `count`/`group`, whose templates carry no flags
-/// column — the distinction is the row shape's, not a sentinel value.
-#[derive(Debug, Clone, Copy)]
-pub struct Run {
-    pub gid: u32,
-    pub gi_start: u32,
-    pub gi_end: u32,
-    pub agg: f64,
-    pub flags: Option<u8>,
-}
+impl Grid {
+    /// Issue #989 step P8d: whether a leaf on this grid, read at a level or
+    /// not, tells the point the level is built to, and no step after it is
+    /// answered: at a level, and its windows move with the steps.
+    pub fn tells_built(self, at_level: bool) -> bool {
+        at_level && !self.one_window
+    }
 
-/// What [`node_verdicts`] establishes for a shape-B node without looking
-/// at any resolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GroupedShape {
-    pub op: GroupedOp,
-    pub selector: SelectorId,
-    /// The selector's one concrete metric name, or `None` for a selector
-    /// with no concrete name (issue #579 part 2). [`decide`] reads each
-    /// member's own name into the group key's name channel.
-    pub metric_name: Option<String>,
-    pub grouping: Option<Grouping>,
-    pub grid: Grid,
-    /// The aggregated inner expression's start byte offset — the position
-    /// `aggregate_reduce` gives its ignored-histogram info annotation
-    /// (`e.Expr.PositionRange()`).
-    pub expr_pos: usize,
-    /// `true` for an instant query, whose answer is a vector; `false` for
-    /// a range query, whose answer is a matrix.
-    pub instant: bool,
-}
+    /// Issue #989 step P2: the one-point grid at index `index`; a pinned
+    /// grid's one point is every index's.
+    pub fn point(self, index: u32) -> Grid {
+        if self.is_pinned() {
+            return self;
+        }
+        Grid {
+            start_ms: self.start_ms + i64::from(index) * self.step_ms,
+            points: 1,
+            ..self
+        }
+    }
 
-/// What [`decide`] establishes once the resolution is in hand.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GroupedPush {
-    pub op: GroupedOp,
-    pub selector: SelectorId,
-    pub metric_name: Option<String>,
-    /// In member order, `(metric_name, fingerprint)`: the order the run
-    /// statement's NaN payload rule folds in.
-    pub fingerprints: Vec<Fingerprint>,
-    /// Parallel to `fingerprints`: `gids[i]` is the group id of
-    /// `fingerprints[i]`.
-    pub gids: Vec<u32>,
-    /// Indexed by group id — the output identity of each group.
-    pub groups: Vec<(Labels, Option<String>)>,
-    pub grid: Grid,
-    pub expr_pos: usize,
-    pub instant: bool,
+    /// Issue #989 step P7b: whether the one window answers every step of a
+    /// range query.
+    pub fn is_pinned(self) -> bool {
+        self.later_ms.is_none()
+    }
+
+    /// Whether it is one point, as an instant's is, and a range's pinned by
+    /// `@`.
+    pub fn one_step(self) -> bool {
+        self.points == 1
+    }
+
+    /// What a level is read over for these points, of a selector's window
+    /// `(lo, hi]`: nothing after the last of them.
+    pub fn served(self, (lo, hi): (i64, i64)) -> (i64, i64) {
+        (lo, self.end_ms().min(hi))
+    }
+
+    /// The data time of the last point.
+    pub fn end_ms(self) -> i64 {
+        self.start_ms + (i64::from(self.points) - 1) * self.step_ms
+    }
+
+    /// The request's time for the data time `data_ms`; `None` when pinned:
+    /// a data time is then no step's.
+    pub fn step_time(self, data_ms: i64) -> Option<i64> {
+        self.later_ms.map(|later| data_ms.saturating_add(later))
+    }
+
+    /// The start and step the evaluator reads this grid's answer at
+    /// ([`PushedNode`]): a pinned grid's answer holds at every step.
+    fn answered(self) -> (i64, i64) {
+        match self.step_time(self.start_ms) {
+            Some(start_ms) => (start_ms, self.step_ms),
+            None => (self.start_ms, 0),
+        }
+    }
+
+    /// How much later this grid's points are than those of `side`, a grid
+    /// of the same node: what takes `side`'s data time to this one's.
+    pub fn ahead_of(self, side: Grid) -> i64 {
+        self.start_ms.saturating_sub(side.start_ms)
+    }
+
+    /// A data time of `side`, a grid of the same node, in this grid's.
+    pub fn told(self, side: Grid, data_ms: i64) -> i64 {
+        data_ms.saturating_add(self.ahead_of(side))
+    }
 }
 
 /// Issue #904: past this many series × steps a node listing more than
@@ -251,7 +170,7 @@ pub const LISTED_SPLIT_SERIES_STEPS: usize = 1_048_576;
 /// Issue #904: the server's `max_ast_elements` default; see [`LISTED_SPLIT_SERIES_STEPS`].
 pub const SPLIT_LISTED_NODES: usize = 50_000;
 
-/// Issue #579: the aggregations shape A answers in the database.
+/// Issue #579: the aggregations the database answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeAggOp {
     Sum,
@@ -259,14 +178,350 @@ pub enum RangeAggOp {
     Count,
     Min,
     Max,
+    Group,
+    Stddev,
+    Stdvar,
+    Quantile(Phi),
 }
 
-/// Issue #579: the range functions shape A computes in the database.
+/// Issue #989 step P6b: what becomes of a group's members at a step: one
+/// value, or some of them as they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverGroup {
+    Fold(RangeAggOp),
+    Pick(Pick),
+}
+
+/// Which members of a group are kept, and at most how many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pick {
+    pub by: PickBy,
+    pub keep: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickBy {
+    Largest,
+    Smallest,
+    /// The first in series order.
+    First,
+}
+
+impl PickBy {
+    /// Its aggregation's name in PromQL.
+    fn name(self) -> &'static str {
+        match self {
+            PickBy::Largest => "topk",
+            PickBy::Smallest => "bottomk",
+            PickBy::First => "limitk",
+        }
+    }
+}
+
+impl Pick {
+    /// `number` as the evaluator reads it; `None` where it answers nothing or
+    /// an error without looking at a member.
+    fn of(by: PickBy, number: f64) -> Option<Self> {
+        (1. ..i64::MAX as f64).contains(&number).then_some(Pick {
+            by,
+            keep: number as u64,
+        })
+    }
+}
+
+impl OverGroup {
+    pub fn pick(self) -> Option<Pick> {
+        match self {
+            OverGroup::Fold(_) => None,
+            OverGroup::Pick(pick) => Some(pick),
+        }
+    }
+
+    /// The one owner of which aggregations, with which parameter, the
+    /// database computes: over a plain selector, a range function and a pair.
+    pub(super) fn of(op: AggOp, param: Option<&PlanExpr>) -> Option<Self> {
+        let number = || param.and_then(constant_of);
+        let pick = |by| number().and_then(|number| Pick::of(by, number));
+        Some(match op {
+            AggOp::Sum => OverGroup::Fold(RangeAggOp::Sum),
+            AggOp::Avg => OverGroup::Fold(RangeAggOp::Avg),
+            AggOp::Count => OverGroup::Fold(RangeAggOp::Count),
+            AggOp::Min => OverGroup::Fold(RangeAggOp::Min),
+            AggOp::Max => OverGroup::Fold(RangeAggOp::Max),
+            AggOp::Group => OverGroup::Fold(RangeAggOp::Group),
+            AggOp::Stddev => OverGroup::Fold(RangeAggOp::Stddev),
+            AggOp::Stdvar => OverGroup::Fold(RangeAggOp::Stdvar),
+            AggOp::Quantile => OverGroup::Fold(RangeAggOp::Quantile(number().and_then(Phi::of)?)),
+            AggOp::Topk => OverGroup::Pick(pick(PickBy::Largest)?),
+            AggOp::Bottomk => OverGroup::Pick(pick(PickBy::Smallest)?),
+            AggOp::LimitK => OverGroup::Pick(pick(PickBy::First)?),
+            _ => return None,
+        })
+    }
+
+    /// As an explain entry says it.
+    fn told(self) -> String {
+        match self {
+            OverGroup::Fold(op) => op.name().to_string(),
+            OverGroup::Pick(Pick { by, keep }) => format!("{} {keep}", by.name()),
+        }
+    }
+}
+
+/// Issue #989 step P6a: a `quantile`'s parameter where the database answers
+/// it: from 0 to 1. Any other (NaN among them) is the evaluator's, which
+/// answers it without reading the members and warns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Phi(f64);
+
+/// No NaN is a [`Phi`].
+impl Eq for Phi {}
+
+impl Phi {
+    pub fn of(number: f64) -> Option<Self> {
+        valid_quantile(number).then_some(Phi(number))
+    }
+
+    pub fn number(self) -> f64 {
+        self.0
+    }
+}
+
+/// Issue #579: the range functions the database computes.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PushedRangeFn {
     Rate,
     Irate,
     Increase,
+    /// Issue #989 step P7a: a function ClickHouse computes itself.
+    Grid(GridCall),
+}
+
+/// Issue #989 step P7a: a range function ClickHouse has an aggregate
+/// function for, `timeSeries…ToGrid`: one series' samples in, its value at
+/// every step out.
+#[derive(Debug, PartialEq)]
+pub struct GridFn {
+    /// The PromQL function.
+    of: Windowed,
+    /// Its name there.
+    promql: &'static str,
+    /// ClickHouse's, between `timeSeries` and `ToGrid`.
+    pub name: &'static str,
+    /// The number it is given beside the range.
+    pub parameter: Parameter,
+    /// Whether it compares its samples' bits, so that `-0` is given to it as
+    /// the `0` it is equal to.
+    pub compares_bits: bool,
+}
+
+/// A range function as the plan names it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Windowed {
+    Range(pulsus_promql::RangeFn),
+    Over(pulsus_promql::plan::OverTimeFn),
+    With(pulsus_promql::plan::OverTimeParamFn),
+}
+
+/// The evaluator's own properties of each.
+impl Windowed {
+    fn keeps_name(self) -> bool {
+        matches!(self, Windowed::Over(func) if func.keeps_name())
+    }
+
+    fn grows_with_range(self) -> bool {
+        match self {
+            Windowed::Range(func) => func.grows_with_range(),
+            Windowed::Over(func) => func.grows_with_range(),
+            Windowed::With(_) => false,
+        }
+    }
+}
+
+/// The number a [`GridFn`] is given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Parameter {
+    None,
+    /// A quantile, from 0 to 1: ClickHouse takes it after the value.
+    Quantile,
+    /// Seconds: ClickHouse takes them after the range.
+    Seconds,
+}
+
+impl Parameter {
+    /// The one test of a function's parameters: `args` as the number the
+    /// database is given, or `None` where the evaluator must answer: one
+    /// that is not the same at every step, a quantile it warns of, or no
+    /// time at all.
+    fn read(self, args: &[Box<PlanExpr>]) -> Option<Option<f64>> {
+        let number = match args {
+            [] => None,
+            [arg] => Some(constant_of(arg)?),
+            _ => return None,
+        };
+        match (self, number) {
+            (Parameter::None, None) => Some(None),
+            (Parameter::Quantile, Some(phi)) => {
+                pulsus_promql::eval::functions::valid_quantile(phi).then_some(number)
+            }
+            (Parameter::Seconds, Some(seconds)) => seconds.is_finite().then_some(number),
+            _ => None,
+        }
+    }
+}
+
+/// A [`GridFn`] and the number it is given.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridCall {
+    pub func: &'static GridFn,
+    pub parameter: Option<f64>,
+}
+
+/// Every range function ClickHouse computes: the one place that says which,
+/// and what each needs. `docs/api.md` §3.6 says how far the last six are
+/// from the evaluator.
+static GRID_FNS: [GridFn; 16] = {
+    use pulsus_promql::RangeFn;
+    use pulsus_promql::plan::{OverTimeFn, OverTimeParamFn};
+    const fn entry(of: Windowed, promql: &'static str, name: &'static str) -> GridFn {
+        GridFn {
+            of,
+            promql,
+            name,
+            parameter: Parameter::None,
+            compares_bits: false,
+        }
+    }
+    [
+        entry(Windowed::Over(OverTimeFn::Max), "max_over_time", "Max"),
+        entry(Windowed::Over(OverTimeFn::Min), "min_over_time", "Min"),
+        entry(Windowed::Over(OverTimeFn::Sum), "sum_over_time", "Sum"),
+        entry(
+            Windowed::Over(OverTimeFn::Count),
+            "count_over_time",
+            "Count",
+        ),
+        entry(Windowed::Over(OverTimeFn::Last), "last_over_time", "Last"),
+        entry(
+            Windowed::Over(OverTimeFn::Present),
+            "present_over_time",
+            "Present",
+        ),
+        GridFn {
+            parameter: Parameter::Quantile,
+            ..entry(
+                Windowed::With(OverTimeParamFn::Quantile),
+                "quantile_over_time",
+                "Quantile",
+            )
+        },
+        GridFn {
+            compares_bits: true,
+            ..entry(Windowed::Over(OverTimeFn::Changes), "changes", "Changes")
+        },
+        entry(Windowed::Over(OverTimeFn::Resets), "resets", "Resets"),
+        entry(Windowed::Over(OverTimeFn::Idelta), "idelta", "InstantDelta"),
+        entry(Windowed::Over(OverTimeFn::Avg), "avg_over_time", "Avg"),
+        entry(
+            Windowed::Over(OverTimeFn::Stddev),
+            "stddev_over_time",
+            "Stddev",
+        ),
+        entry(
+            Windowed::Over(OverTimeFn::Stdvar),
+            "stdvar_over_time",
+            "Stdvar",
+        ),
+        entry(Windowed::Range(RangeFn::Delta), "delta", "Delta"),
+        entry(Windowed::Over(OverTimeFn::Deriv), "deriv", "Deriv"),
+        GridFn {
+            parameter: Parameter::Seconds,
+            ..entry(
+                Windowed::With(OverTimeParamFn::PredictLinear),
+                "predict_linear",
+                "PredictLinear",
+            )
+        },
+    ]
+};
+
+/// Issue #989 step P8a2: what a leaf gives of each series at a step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LeafValue {
+    /// A plain metric's: its last reading, none after a stale marker.
+    LastReading,
+    /// A range function's, over its window.
+    Window(PushedRangeFn),
+}
+
+impl LeafValue {
+    /// The range function it is, if it is one.
+    pub fn windowed(self) -> Option<PushedRangeFn> {
+        match self {
+            LeafValue::LastReading => None,
+            LeafValue::Window(func) => Some(func),
+        }
+    }
+
+    /// Whether its leaf applies the aggregate's numbers, to each reading; the
+    /// others' rows are given them by the last stage.
+    pub fn applies_numbers(self) -> bool {
+        self.windowed().is_none()
+    }
+}
+
+/// Issue #989 step P8a2: what a native histogram among a leaf's readings does
+/// to the aggregate over it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnHistogram {
+    /// It counts as a reading.
+    Counted,
+    /// It is passed over, and the answer says so, naming the aggregation, at
+    /// a place in the query.
+    LeftOut {
+        aggregation: &'static str,
+        noted_at: usize,
+    },
+    /// The database has no answer: the selector is read in instead.
+    ReadIn,
+}
+
+impl OnHistogram {
+    /// The one place that says it, for `op` over `value`, with the numbers
+    /// `steps` applied, a note about it at `noted_at` in the query. A number
+    /// applied first may drop a histogram, scale it or raise an annotation, so
+    /// such an aggregate answers over numbers alone, as one over a range
+    /// function does. Members kept by their value leave one out, as `min` and
+    /// `max` do; one kept by its place would be a member.
+    pub fn of(value: LeafValue, op: OverGroup, steps: &ScalarSteps, noted_at: usize) -> Self {
+        if value != LeafValue::LastReading || !steps.is_empty() {
+            return OnHistogram::ReadIn;
+        }
+        let left_out = |aggregation| OnHistogram::LeftOut {
+            aggregation,
+            noted_at,
+        };
+        match op {
+            OverGroup::Fold(RangeAggOp::Count | RangeAggOp::Group) => OnHistogram::Counted,
+            OverGroup::Fold(op @ (RangeAggOp::Min | RangeAggOp::Max)) => left_out(op.name()),
+            OverGroup::Pick(Pick {
+                by: by @ (PickBy::Largest | PickBy::Smallest),
+                ..
+            }) => left_out(by.name()),
+            OverGroup::Fold(_) | OverGroup::Pick(_) => OnHistogram::ReadIn,
+        }
+    }
+
+    /// The note it raises, and where.
+    pub fn left_out(self) -> Option<(&'static str, usize)> {
+        match self {
+            OnHistogram::LeftOut {
+                aggregation,
+                noted_at,
+            } => Some((aggregation, noted_at)),
+            OnHistogram::Counted | OnHistogram::ReadIn => None,
+        }
+    }
 }
 
 /// Issue #579 part 4: where a selector's rows come from, decided once in
@@ -278,50 +533,170 @@ pub enum Arm {
     Level(super::rollup::Route),
 }
 
-/// Issue #579: what [`pushed_nodes`] establishes for a shape-A node — an
-/// aggregation over `rate`/`irate`/`increase` of a plain range selector.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RangeShape {
-    pub op: RangeAggOp,
-    pub func: PushedRangeFn,
+/// One selector an aggregate reads, alone or on a side of a pair: what of it,
+/// at which steps, and the numbers applied to each of its values. The one
+/// place it is read from the query is `stage.rs`'s `leaf_of`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leaf {
+    pub value: LeafValue,
+    /// Step P5c: the numbers applied to a series' value before it is
+    /// aggregated or matched.
+    pub steps: ScalarSteps,
     pub selector: SelectorId,
+    /// The selector's one concrete metric name, or `None` for a selector with
+    /// none (issue #579 part 2), which a side of a pair is not.
     pub metric_name: Option<String>,
-    pub grouping: Option<Grouping>,
-    /// The request's grid. `lookback_ms` is carried but unused: a range
-    /// function's window is `range_ms`.
-    pub grid: Grid,
+    /// How far back a step's value reads: a range function's window, or the
+    /// lookback.
     pub range_ms: i64,
-    pub instant: bool,
+    /// A rounded range's `asked / read` ([`range_scale`]).
+    pub scale: Option<f64>,
+    /// Its own grid (issue #989 step P7b).
+    pub grid: Grid,
     /// Part 4: the selector's arm. Issue #18 part 2a: any level (D5).
     pub arm: Arm,
 }
 
-/// Issue #579 part 4: one side of a shape-C node, `rate`/`increase`/`irate`
-/// of a plain concrete-name selector.
-#[derive(Debug, Clone, PartialEq)]
-pub struct JoinSide {
-    pub func: PushedRangeFn,
-    pub selector: SelectorId,
-    pub metric_name: String,
-    pub range_ms: i64,
-    /// A rounded `increase`'s `asked / read`, the evaluator's own factor.
-    pub scale: Option<f64>,
-    pub arm: Arm,
+impl Leaf {
+    /// Whether its series' metric name is no part of its answer: as its range
+    /// function has it, or the numbers applied.
+    pub fn drops_name(&self) -> bool {
+        let window = self.value.windowed().is_some_and(PushedRangeFn::drops_name);
+        window || self.steps.drops_name()
+    }
+
+    /// What it reads, as an explain entry says it.
+    fn told(&self) -> String {
+        let range = super::rollup::duration_text(self.range_ms);
+        let read = match self.value {
+            LeafValue::LastReading => format!("the last reading within {range}"),
+            LeafValue::Window(func) => format!("{}[{range}]", func.name()),
+        };
+        format!("{}{read}", self.steps.told())
+    }
 }
 
-/// Issue #579 part 4: shape C, an aggregation over a one-to-one `R1 op R2`.
+/// What [`super::stage::Stage::of`] establishes for an aggregate over one
+/// selector: a leaf and a fold over it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeafShape {
+    pub op: OverGroup,
+    pub grouping: Option<Grouping>,
+    pub leaf: Leaf,
+    /// Where in the query a note about its members points
+    /// ([`AggOp::noted_at`]).
+    pub noted_at: usize,
+}
+
+impl LeafShape {
+    pub fn on_histogram(&self) -> OnHistogram {
+        let leaf = &self.leaf;
+        OnHistogram::of(leaf.value, self.op, &leaf.steps, self.noted_at)
+    }
+
+    /// The stages of its statement, as its explain entry begins with them,
+    /// the last worked out first: `sum by (i); numbers applied: 1; rate[5m]`.
+    pub fn stages(&self) -> String {
+        let fold = told_fold(self.op, self.grouping.as_ref());
+        format!("{fold}; {}", self.leaf.told())
+    }
+}
+
+/// An aggregation and its clause, as an explain entry says them.
+fn told_fold(op: OverGroup, grouping: Option<&Grouping>) -> String {
+    let clause = grouping.map_or_else(String::new, |grouping| {
+        let word = if grouping.without { "without" } else { "by" };
+        format!(" {word} ({})", grouping.labels.join(", "))
+    });
+    format!("{}{clause}", op.told())
+}
+
+/// Issue #579 part 4: shape C, an aggregation over `R1 op R2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinShape {
-    pub op: RangeAggOp,
+    pub op: OverGroup,
     pub grouping: Option<Grouping>,
-    pub bin: pulsus_promql::BinOp,
+    /// The numbers applied to a result.
+    pub steps: ScalarSteps,
+    /// The operator as the query has it: what it is called, and whether it
+    /// takes the type and the unit from its result.
+    pub operator: pulsus_promql::BinOp,
+    /// The same as the statement computes it.
+    pub bin: JoinOp,
     pub bool_modifier: bool,
-    pub lhs: JoinSide,
-    pub rhs: JoinSide,
-    pub grid: Grid,
+    pub lhs: Leaf,
+    pub rhs: Leaf,
     /// Part 5: `None` for the default matching (S3b); the node's `on`,
     /// `ignoring` and `group_*` otherwise (S3c).
     pub matching: Option<MatchSpec>,
+}
+
+impl JoinShape {
+    /// Issue #989 step 9b-3: the operands in the order a join's sides are
+    /// listed, staged and rendered in: left, then right.
+    pub fn sides(&self) -> [&Leaf; 2] {
+        [&self.lhs, &self.rhs]
+    }
+
+    /// Issue #989 step P7b: the node's grid: that of its first side that is
+    /// not pinned, or, when both are, of its first.
+    pub fn grid(&self) -> Grid {
+        let (lhs, rhs) = (self.lhs.grid, self.rhs.grid);
+        if lhs.is_pinned() && !rhs.is_pinned() {
+            rhs
+        } else {
+            lhs
+        }
+    }
+
+    /// Whether its matching is `on` its labels or ignores them; the default
+    /// matching ignores none.
+    pub fn matched_by(&self) -> (bool, &[String]) {
+        let spec = self.matching.as_ref();
+        spec.map_or((false, &[]), |spec| (spec.on, &spec.labels))
+    }
+
+    /// The place among [`Self::sides`] of the side a result keeps the series
+    /// of: the "many" one, the left of a one-to-one match.
+    pub fn many_at(&self) -> usize {
+        usize::from(self.matching.as_ref().is_some_and(MatchSpec::one_is_left))
+    }
+
+    /// The labels `group_left` or `group_right` copies, `None` one to one.
+    pub fn copied(&self) -> Option<&[String]> {
+        let copied = self.matching.as_ref().and_then(MatchSpec::grouping);
+        copied.map(Vec::as_slice)
+    }
+
+    /// The metric's name its results have, each side being one metric's.
+    pub fn result_name(&self) -> Option<String> {
+        let (matched_by, copied) = (self.matched_by(), self.copied());
+        let names = self.sides().map(|side| side.metric_name.as_deref());
+        let (many, one) = (names[self.many_at()], names[1 - self.many_at()]);
+        pulsus_promql::pair_name(self.operator, matched_by, copied, many, one).map(str::to_string)
+    }
+
+    /// Whether its results' names are no part of its answer.
+    pub fn drops_name(&self) -> bool {
+        self.bool_modifier || self.steps.drops_name()
+    }
+
+    /// The stages of its statement, as its explain entry begins with them,
+    /// the last worked out first, then each side.
+    pub fn stages(&self) -> String {
+        let fold = told_fold(self.op, self.grouping.as_ref());
+        let modifier = if self.bool_modifier { " bool" } else { "" };
+        let matching = self
+            .matching
+            .as_ref()
+            .map_or_else(String::new, MatchSpec::told);
+        let [left, right] = self.sides().map(Leaf::told);
+        format!(
+            "{fold}; {}{}{modifier}{matching}; {left}; {right}",
+            self.steps.told(),
+            self.operator.item_type_str()
+        )
+    }
 }
 
 /// Issue #579 part 5: a C-match node's matching — `on` or `ignoring`, its
@@ -333,750 +708,551 @@ pub struct MatchSpec {
     pub group: pulsus_promql::Group,
 }
 
-/// Issue #579: the kinds of node the database answers.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PushKind {
-    /// Shape A: plan section 3.1.
-    Range(RangeShape),
-    /// Shape B: issue #549's grouped instant read, at any node.
-    Instant(GroupedShape),
-    /// Shape C: part 4.
-    Join(JoinShape),
-}
-
-/// Issue #579: one `Aggregate` node the database can answer, keyed by its
-/// `self_pos` — the key the evaluator looks the answer up by.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PushShape {
-    pub self_pos: usize,
-    pub kind: PushKind,
-}
-
-impl PushShape {
-    /// The first selector under this node: shape C's left side.
-    pub fn selector(&self) -> SelectorId {
-        match &self.kind {
-            PushKind::Range(r) => r.selector,
-            PushKind::Instant(g) => g.selector,
-            PushKind::Join(j) => j.lhs.selector,
-        }
+impl MatchSpec {
+    /// The match as an explain entry says it.
+    fn told(&self) -> String {
+        let word = if self.on { "on" } else { "ignoring" };
+        let group = match &self.group {
+            pulsus_promql::Group::OneToOne => String::new(),
+            pulsus_promql::Group::Left(copied) => format!(" group_left ({})", copied.join(", ")),
+            pulsus_promql::Group::Right(copied) => format!(" group_right ({})", copied.join(", ")),
+        };
+        format!(" {word} ({}){group}", self.labels.join(", "))
     }
 
-    /// Every selector under this node, in written order.
-    pub fn selectors(&self) -> Vec<SelectorId> {
-        match &self.kind {
-            PushKind::Join(j) => vec![j.lhs.selector, j.rhs.selector],
-            _ => vec![self.selector()],
+    /// Issue #989 step P2: the one owner of the node's orientation: under
+    /// `group_right` the "one" side is the left operand, as the evaluator
+    /// swaps them; otherwise the right.
+    pub fn one_is_left(&self) -> bool {
+        matches!(self.group, pulsus_promql::Group::Right(_))
+    }
+
+    /// Issue #989 step P2: the one owner of which collision a step raises
+    /// beside many-to-many: `None` (one-to-one) raises many-to-one, the
+    /// `group_*` labels raise the grouping error.
+    pub fn grouping(&self) -> Option<&Vec<String>> {
+        match &self.group {
+            pulsus_promql::Group::OneToOne => None,
+            pulsus_promql::Group::Left(copied) | pulsus_promql::Group::Right(copied) => {
+                Some(copied)
+            }
         }
     }
 }
 
-/// Issue #579: why an `Aggregate` node over a selector or a range
-/// function is not pushed, decided from the plan alone. The numbers are
-/// the design's named fallbacks.
+/// The operator of a pushed join (shape C) or of a number inside an
+/// aggregate ([`ScalarStep`]). [`JoinOp::of`] is the one owner of which
+/// PromQL operators are pushed, and [`JoinOp::sql`] of the SQL each is
+/// written as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NodeDecline {
-    /// F1: an aggregation neither shape answers over this child.
-    Aggregation,
-    /// F2: a range function other than `rate`, `irate` or `increase`.
-    RangeFunction,
-    /// F3: the selector is not plain — `offset`, `@`, a subquery source,
-    /// `anchored`/`smoothed`, the `info()` family, histogram statistics,
-    /// or no single concrete metric name.
-    Selector,
-    /// F4: `by (__name__)` over a range function.
-    NameGrouping,
-    /// F8: the grid arithmetic would overflow in the database.
-    GridOverflow,
-    /// Part 4, D6: shape C's operator is not `+ - * /` or a comparison.
-    Operator,
-    /// Part 4, D7: shape C names `on`, `ignoring (…)`, `group_*` or `fill`.
-    Matching,
+pub enum JoinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
-/// Issue #579: a shape-A node the database answers. Part 3: its
-/// statements read the selector's ID statement and compute the groups
-/// themselves, so nothing here depends on the resolution.
+impl JoinOp {
+    /// `bin`'s join operator, or the decline for an operator no join
+    /// statement computes. Every operator is named: a new one must be
+    /// placed here before it compiles.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn of(bin: pulsus_promql::BinOp) -> Result<JoinOp, NodeDecline> {
+        use pulsus_promql::BinOp;
+        match bin {
+            BinOp::Add => Ok(JoinOp::Add),
+            BinOp::Sub => Ok(JoinOp::Sub),
+            BinOp::Mul => Ok(JoinOp::Mul),
+            BinOp::Div => Ok(JoinOp::Div),
+            BinOp::Eq => Ok(JoinOp::Eq),
+            BinOp::Ne => Ok(JoinOp::Ne),
+            BinOp::Lt => Ok(JoinOp::Lt),
+            BinOp::Le => Ok(JoinOp::Le),
+            BinOp::Gt => Ok(JoinOp::Gt),
+            BinOp::Ge => Ok(JoinOp::Ge),
+            BinOp::Mod | BinOp::Pow | BinOp::Atan2 | BinOp::TrimUpper | BinOp::TrimLower => {
+                Err(NodeDecline::Operator)
+            }
+        }
+    }
+
+    /// The operator as the statement writes it.
+    pub fn sql(self) -> &'static str {
+        match self {
+            JoinOp::Add => "+",
+            JoinOp::Sub => "-",
+            JoinOp::Mul => "*",
+            JoinOp::Div => "/",
+            JoinOp::Eq => "=",
+            JoinOp::Ne => "!=",
+            JoinOp::Lt => "<",
+            JoinOp::Le => "<=",
+            JoinOp::Gt => ">",
+            JoinOp::Ge => ">=",
+        }
+    }
+
+    /// Whether it is a comparison.
+    pub fn is_cmp(self) -> bool {
+        match self {
+            JoinOp::Add | JoinOp::Sub | JoinOp::Mul | JoinOp::Div => false,
+            JoinOp::Eq | JoinOp::Ne | JoinOp::Lt | JoinOp::Le | JoinOp::Gt | JoinOp::Ge => true,
+        }
+    }
+}
+
+/// Issue #989 step P5c: one number applied to a value inside an aggregate:
+/// `x * 8`, `0.01 < x`, `x > bool 1`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarStep {
+    pub op: JoinOp,
+    pub number: f64,
+    /// `number op x`, not `x op number`.
+    pub number_on_left: bool,
+    pub bool_modifier: bool,
+    /// Whether the evaluator drops the series' name for it.
+    pub drops_name: bool,
+}
+
+/// Issue #989 step P5c: the numbers applied to each member's value before it
+/// is aggregated, in the order they are applied: `(x / 1024) / 1024`.
+/// `render::grouped::stepped` writes them. Most nodes have none, which holds
+/// nothing.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RangePush {
-    pub op: RangeAggOp,
-    pub func: PushedRangeFn,
-    pub selector: SelectorId,
-    /// The selector's one metric name, when it has one: the members'
-    /// label rows are read in that name's key range.
-    pub metric_name: Option<String>,
-    pub grouping: Option<Grouping>,
-    pub grid: Grid,
-    pub range_ms: i64,
-}
+pub struct ScalarSteps(Option<Arc<Vec<ScalarStep>>>);
 
-/// Issue #579: a shape-A node's rows, read back.
-#[derive(Debug, Clone)]
-pub enum RangeOutcome {
-    /// The node's answer.
-    Node(PushedNode),
-    /// The sentinel row counted this many histogram samples in the
-    /// window (F6): the answer is discarded and the selector is fetched
-    /// as it is without the push.
-    Histograms(u64),
-}
+impl ScalarSteps {
+    pub const NONE: ScalarSteps = ScalarSteps(None);
 
-/// Issue #579: every `Aggregate` node over a selector or a range function,
-/// in written order, with its verdict. Nodes inside a subquery are not
-/// visited: a subquery evaluates its inner expression on its own grid.
-pub fn node_verdicts(
-    plan: &QueryPlan,
-    params: &PlanParams,
-    cfg: &MetricsConfig,
-    arms: &HashMap<SelectorId, Arm>,
-) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
-    // The flag is read HERE and nowhere else in this module or in
-    // `grouped_sql`.
-    if !cfg.grouped_push {
-        return Vec::new();
+    pub fn of(steps: Vec<ScalarStep>) -> Self {
+        ScalarSteps((!steps.is_empty()).then(|| Arc::new(steps)))
     }
-    let mut out = Vec::new();
-    walk(&plan.root, plan, params, arms, &mut out);
-    out
-}
 
-/// Visits `e` and its children in written order. A node that is pushed
-/// is not descended into: everything below it is the database's.
-fn walk(
-    e: &PlanExpr,
-    plan: &QueryPlan,
-    params: &PlanParams,
-    arms: &HashMap<SelectorId, Arm>,
-    out: &mut Vec<(usize, Result<PushShape, NodeDecline>)>,
-) {
-    if let PlanExpr::Aggregate {
-        op,
-        expr,
-        param,
-        grouping,
-        expr_pos,
-        self_pos,
-        ..
-    } = e
-        && let Some(verdict) = verdict_of(
-            *op,
-            expr,
-            param.is_some(),
-            grouping.as_ref(),
-            *expr_pos,
-            plan,
-            params,
-            arms,
-        )
-    {
-        let pushed = verdict.is_ok();
-        out.push((
-            *self_pos,
-            verdict.map(|kind| PushShape {
-                self_pos: *self_pos,
-                kind,
-            }),
-        ));
-        if pushed {
-            return;
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ScalarStep> {
+        self.0.iter().flat_map(|steps| steps.iter())
+    }
+
+    /// Whether the evaluator drops the series' name for them.
+    pub fn drops_name(&self) -> bool {
+        self.iter().any(|step| step.drops_name)
+    }
+
+    /// How many there are, before what they are applied to, as an explain
+    /// entry says it; nothing for none.
+    fn told(&self) -> String {
+        match self.iter().count() {
+            0 => String::new(),
+            count => format!("numbers applied: {count}; "),
         }
     }
-    for child in children(e) {
-        walk(child, plan, params, arms, out);
-    }
 }
 
-/// A node's children in written order. **No `_` arm**, so a new
-/// [`PlanExpr`] variant fails to compile here. A subquery's inner
-/// expression is deliberately not a child: it is evaluated on the
-/// subquery's own grid, never the request's.
-fn children(e: &PlanExpr) -> Vec<&PlanExpr> {
-    match e {
-        PlanExpr::Selector(_)
-        | PlanExpr::Time
-        | PlanExpr::Scalar(_)
-        | PlanExpr::StringLiteral(_)
-        | PlanExpr::RangeVector { .. }
-        | PlanExpr::RangeFn { .. }
-        | PlanExpr::OverTime { .. }
-        | PlanExpr::AbsentOverTime { .. } => Vec::new(),
-        PlanExpr::OverTimeParam { args, .. } | PlanExpr::ScalarFn { args, .. } => {
-            args.iter().map(Box::as_ref).collect()
-        }
-        PlanExpr::Absent { arg, .. }
-        | PlanExpr::Sort { arg, .. }
-        | PlanExpr::SortByLabel { arg, .. }
-        | PlanExpr::LabelReplace { arg, .. }
-        | PlanExpr::LabelJoin { arg, .. }
-        | PlanExpr::HistogramAccessor { arg, .. }
-        | PlanExpr::Timestamp { arg, .. }
-        | PlanExpr::ScalarOf { arg }
-        | PlanExpr::VectorOf { arg } => vec![arg.as_ref()],
-        PlanExpr::HistogramQuantile { quantile, expr, .. } => vec![quantile, expr],
-        PlanExpr::HistogramQuantiles {
-            expr, quantiles, ..
-        } => std::iter::once(expr.as_ref())
-            .chain(quantiles.iter().map(Box::as_ref))
-            .collect(),
-        PlanExpr::HistogramFraction {
-            lower, upper, expr, ..
-        } => vec![lower, upper, expr],
-        PlanExpr::Aggregate { expr, param, .. } => std::iter::once(expr.as_ref())
-            .chain(param.iter().map(Box::as_ref))
-            .collect(),
-        PlanExpr::CountValues { expr, .. } => vec![expr.as_ref()],
-        PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => vec![lhs, rhs],
-        PlanExpr::MathFn {
-            arg, scalar_args, ..
-        } => std::iter::once(arg.as_ref())
-            .chain(scalar_args.iter().map(Box::as_ref))
-            .collect(),
-        PlanExpr::DateFn { arg, .. } => arg.iter().map(Box::as_ref).collect(),
-        PlanExpr::Info { base, .. } => vec![base.as_ref()],
-    }
-}
-
-/// The verdict on one `Aggregate` node, or `None` when its child is
-/// neither a selector nor a range function — not a candidate for either
-/// shape, so there is nothing to report.
-#[allow(clippy::too_many_arguments)]
-fn verdict_of(
-    op: AggOp,
-    expr: &PlanExpr,
-    has_param: bool,
-    grouping: Option<&Grouping>,
-    expr_pos: usize,
-    plan: &QueryPlan,
-    params: &PlanParams,
-    arms: &HashMap<SelectorId, Arm>,
-) -> Option<Result<PushKind, NodeDecline>> {
+/// Issue #989 step P5c: the number `expr` is at every step: a literal, or
+/// arithmetic between such numbers, worked out by the evaluator's own
+/// function. `time()`, `scalar(…)` and `pi()` are not read as one.
+pub(super) fn constant_of(expr: &PlanExpr) -> Option<f64> {
     match expr {
-        // Shape B: issue #549's checks, at any node.
-        PlanExpr::Selector(id) => {
-            let Some(op) = GroupedOp::of(op).filter(|_| !has_param) else {
-                return Some(Err(NodeDecline::Aggregation));
-            };
-            let sel = plan.selectors.iter().find(|s| s.id == *id)?;
-            let Some(metric_name) = plain_metric_name(sel).filter(|_| sel.range_ms.is_none())
-            else {
-                return Some(Err(NodeDecline::Selector));
-            };
-            let Some(grid) = grid_of(params) else {
-                return Some(Err(NodeDecline::GridOverflow));
-            };
-            Some(Ok(PushKind::Instant(GroupedShape {
-                op,
-                selector: *id,
-                metric_name,
-                grouping: grouping.cloned(),
-                grid,
-                expr_pos,
-                instant: params.step_ms == 0,
-            })))
-        }
-        // Shape A.
-        PlanExpr::RangeFn { func, source, .. } => {
-            let Some(op) = RangeAggOp::of(op).filter(|_| !has_param) else {
-                return Some(Err(NodeDecline::Aggregation));
-            };
-            let Some(func) = PushedRangeFn::of(*func) else {
-                return Some(Err(NodeDecline::RangeFunction));
-            };
-            let pulsus_promql::plan::RangeSource::Selector(id) = source else {
-                return Some(Err(NodeDecline::Selector));
-            };
-            let sel = plan.selectors.iter().find(|s| s.id == *id)?;
-            let (Some(metric_name), Some(range_ms)) = (plain_metric_name(sel), sel.range_ms) else {
-                return Some(Err(NodeDecline::Selector));
-            };
-            // The output's name channel is the group key's, which the gid
-            // does not carry.
-            if by_name(grouping) {
-                return Some(Err(NodeDecline::NameGrouping));
-            }
-            let arm = arm_of(arms, *id);
-            let Some(grid) = range_grid_of(params, range_ms) else {
-                return Some(Err(NodeDecline::GridOverflow));
-            };
-            Some(Ok(PushKind::Range(RangeShape {
-                op,
-                func,
-                selector: *id,
-                metric_name,
-                grouping: grouping.cloned(),
-                grid,
-                range_ms,
-                instant: params.step_ms == 0,
-                arm,
-            })))
-        }
-        // Shape C (part 4): conditions D1 to D8 of plan section 4, in
-        // that order. A child other than two range functions is not a
-        // candidate.
-        PlanExpr::Binary {
-            op: bin,
-            lhs,
-            rhs,
-            bool_modifier,
-            matching,
-            group,
-            fill,
-            ..
-        } => {
-            let (
-                PlanExpr::RangeFn {
-                    func: lf,
-                    source: ls,
-                    ..
-                },
-                PlanExpr::RangeFn {
-                    func: rf,
-                    source: rs,
-                    ..
-                },
-            ) = (lhs.as_ref(), rhs.as_ref())
-            else {
-                return None;
-            };
-            let Some(op) = RangeAggOp::of(op).filter(|_| !has_param) else {
-                return Some(Err(NodeDecline::Aggregation));
-            };
-            let (Some(lf), Some(rf)) = (PushedRangeFn::of(*lf), PushedRangeFn::of(*rf)) else {
-                return Some(Err(NodeDecline::RangeFunction));
-            };
-            let mut sides = Vec::with_capacity(2);
-            for (func, source) in [(lf, ls), (rf, rs)] {
-                let pulsus_promql::plan::RangeSource::Selector(id) = source else {
-                    return Some(Err(NodeDecline::Selector));
-                };
-                let sel = plan.selectors.iter().find(|s| s.id == *id)?;
-                let (Some(Some(metric_name)), Some(range_ms)) =
-                    (plain_metric_name(sel), sel.range_ms)
-                else {
-                    return Some(Err(NodeDecline::Selector));
-                };
-                sides.push(JoinSide {
-                    func,
-                    selector: *id,
-                    metric_name,
-                    range_ms,
-                    scale: increase_scale(func, sel),
-                    arm: arm_of(arms, *id),
-                });
-            }
-            if by_name(grouping) {
-                return Some(Err(NodeDecline::NameGrouping));
-            }
-            use pulsus_promql::BinOp;
-            if !(matches!(bin, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
-                || bin.is_comparison())
-            {
-                return Some(Err(NodeDecline::Operator));
-            }
-            // Part 5, D7a: `fill` stays in the process.
-            if *fill != pulsus_promql::FillValues::default() {
-                return Some(Err(NodeDecline::Matching));
-            }
-            // D7b: the default matching is part 4's S3b; D7c: any other
-            // `on`, `ignoring` or `group_*` is S3c.
-            let match_spec = (matching.on
-                || !matching.labels.is_empty()
-                || *group != pulsus_promql::Group::OneToOne)
-                .then(|| MatchSpec {
-                    on: matching.on,
-                    labels: matching.labels.clone(),
-                    group: group.clone(),
-                });
-            let mut grid = None;
-            for side in &sides {
-                let Some(g) = range_grid_of(params, side.range_ms) else {
-                    return Some(Err(NodeDecline::GridOverflow));
-                };
-                grid = Some(g);
-            }
-            let rhs = sides.pop()?;
-            let lhs = sides.pop()?;
-            Some(Ok(PushKind::Join(JoinShape {
-                op,
-                grouping: grouping.cloned(),
-                bin: *bin,
-                bool_modifier: *bool_modifier,
-                lhs,
-                rhs,
-                grid: grid?,
-                matching: match_spec,
-            })))
-        }
-        PlanExpr::OverTime { .. } | PlanExpr::OverTimeParam { .. } => {
-            Some(Err(if RangeAggOp::of(op).is_some() && !has_param {
-                NodeDecline::RangeFunction
-            } else {
-                NodeDecline::Aggregation
-            }))
+        PlanExpr::Scalar(number) => Some(*number),
+        PlanExpr::Binary { op, lhs, rhs, .. } => {
+            binop::scalar_scalar(*op, constant_of(lhs)?, constant_of(rhs)?)
         }
         _ => None,
     }
 }
 
-/// D4: `by (__name__)`, whose output name the statement's group key does
-/// not carry.
-fn by_name(grouping: Option<&Grouping>) -> bool {
-    grouping.is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"))
+/// Issue #579: a node of stages the database answers, and what its rows are
+/// read by.
+#[derive(Debug, Clone)]
+pub struct RangePush {
+    pub grid: Grid,
+    /// Issue #989 steps P8a and P8b: the series its statement numbers, whose
+    /// groups, or for a pick its results, its rows' numbers are of.
+    pub series: std::sync::Arc<super::series_table::NodeSeries>,
+    /// The output's delayed name drop.
+    pub drop_name: bool,
+    /// The note a native histogram its rows tell of raises, and where; `None`
+    /// where it raises none, the node being read in or counting it.
+    pub left_out: Option<(&'static str, usize)>,
+    /// How many members of a group it keeps, where it does.
+    pub kept: Option<f64>,
 }
 
-/// A selector's arm; one the caller did not decide is `Raw`.
-fn arm_of(arms: &HashMap<SelectorId, Arm>, id: SelectorId) -> Arm {
-    arms.get(&id).cloned().unwrap_or(Arm::Raw)
+/// D4: `by (__name__)`: the one test of whether a group has its series'
+/// metric name, which a range function's leaf cannot tell apart.
+pub(super) fn by_name(grouping: Option<&Grouping>) -> bool {
+    grouping.is_some_and(Grouping::keeps_name)
 }
 
-/// A rounded `increase`'s factor, `asked / read`: the evaluator's own
-/// (`eval/mod.rs`, the `scale` of `RangeFn`). `None` for every other
-/// function and an unrounded range.
-pub fn increase_scale(func: PushedRangeFn, sel: &pulsus_promql::SelectorSpec) -> Option<f64> {
-    match (func, sel.written_range_ms, sel.range_ms) {
-        (PushedRangeFn::Increase, Some(w), Some(r)) if w != r && r > 0 => Some(w as f64 / r as f64),
-        _ => None,
+/// Issue #989 step P7a: a range function's call in the plan.
+pub(super) struct RangeCall<'e> {
+    of: Windowed,
+    args: &'e [Box<PlanExpr>],
+    source: &'e pulsus_promql::plan::RangeSource,
+}
+
+impl<'e> RangeCall<'e> {
+    /// The one reader of a range function, or `None` for any other
+    /// expression.
+    pub(super) fn of(expr: &'e PlanExpr) -> Option<Self> {
+        let (of, args, source): (_, &[Box<PlanExpr>], _) = match expr {
+            PlanExpr::RangeFn { func, source, .. } => (Windowed::Range(*func), &[], source),
+            PlanExpr::OverTime { func, source, .. } => (Windowed::Over(*func), &[], source),
+            PlanExpr::OverTimeParam {
+                func, source, args, ..
+            } => (Windowed::With(*func), args, source),
+            _ => return None,
+        };
+        Some(RangeCall { of, args, source })
+    }
+
+    /// The function as the database computes it, `None` when it does not,
+    /// and what it is over.
+    pub(super) fn parts(self) -> (Option<PushedRangeFn>, &'e pulsus_promql::plan::RangeSource) {
+        let counter = [
+            PushedRangeFn::Rate,
+            PushedRangeFn::Irate,
+            PushedRangeFn::Increase,
+        ]
+        .into_iter()
+        .find(|func| func.windowed() == self.of);
+        let grid = || {
+            let func = GRID_FNS.iter().find(|func| func.of == self.of)?;
+            let parameter = func.parameter.read(self.args)?;
+            Some(PushedRangeFn::Grid(GridCall { func, parameter }))
+        };
+        (counter.or_else(grid), self.source)
+    }
+}
+/// A rounded range's factor, `asked / read`: the evaluator's own
+/// ([`pulsus_promql::SelectorSpec::written_scale`]), for a function whose
+/// value grows with its range. `None` for every other function and an
+/// unrounded range.
+pub fn range_scale(func: PushedRangeFn, sel: &pulsus_promql::SelectorSpec) -> Option<f64> {
+    sel.range_ms
+        .filter(|_| func.windowed().grows_with_range())
+        .and_then(|read_ms| sel.written_scale(read_ms))
+}
+
+/// Issue #989 step P8a: a row of an aggregate's statement, by what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunsClass {
+    /// Number 0's: counts, built times and the steps a match is wrong at.
+    Facts,
+    /// A number's runs.
+    Runs,
+}
+
+/// A row's class, for its charge and for [`RangeRows::push_runs_as`].
+pub fn runs_class(row: &super::grouped_rows::RunsRow) -> RunsClass {
+    match row.sn {
+        0 => RunsClass::Facts,
+        _ => RunsClass::Runs,
     }
 }
 
-/// `None` when the selector is not PLAIN: an offset, an `@`, an enclosing
-/// subquery context, the `info()` family, a histogram-stats reduction,
-/// either extended-range modifier, or a concrete name that also carries
-/// `__name__` matchers. Otherwise its concrete name, or `Some(None)` for a
-/// selector with no concrete name — a `__name__` regex or label matchers
-/// only, which the multi-name fan-out resolves (issue #579 part 2). The
-/// range is the caller's to check.
-fn plain_metric_name(sel: &pulsus_promql::SelectorSpec) -> Option<Option<String>> {
-    let name = sel.metric_name.clone();
-    if (name.is_some() && !sel.name_matchers.is_empty())
-        || sel.offset_ms != 0
-        || sel.at_ms.is_some()
-        || sel.fetch != pulsus_promql::plan::FetchExtent::default()
-        || sel.info_family
-        || sel.histogram_stats
-        || sel.anchored
-        || sel.smoothed
-    {
-        return None;
+/// The rows of a statement written from stages (issue #989 step P8a), read as
+/// they arrive: each number's runs, and number 0's facts.
+#[derive(Debug, Default)]
+pub struct RangeRows {
+    histograms: f64,
+    hist_n: f64,
+    /// Issue #989 step P8b: the first step, in grid order, at which a match
+    /// is wrong.
+    first_bad: Option<u32>,
+    /// P3-cut: the least point its levels are built to.
+    built: Option<i64>,
+    /// The runs, and each number's place among them.
+    spans: Vec<pulsus_promql::Span>,
+    places: Vec<(u32, std::ops::Range<u32>)>,
+}
+
+impl RangeRows {
+    /// Takes one number's runs, or the facts, of a node of `points` steps.
+    pub fn push_runs_as(
+        &mut self,
+        row: super::grouped_rows::RunsRow,
+        class: RunsClass,
+        points: u32,
+    ) {
+        use super::render::stages::{NODE_HISTOGRAMS, SCOPE_HISTOGRAMS};
+        match class {
+            RunsClass::Facts => {
+                for (gi, value) in row.points {
+                    if gi < points {
+                        self.first_bad = Some(self.first_bad.map_or(gi, |bad| bad.min(gi)));
+                    } else if gi == points {
+                        self.built = Some(self.built.map_or(value as i64, |b| b.min(value as i64)));
+                    } else if gi == points + NODE_HISTOGRAMS {
+                        self.histograms += value;
+                    } else if gi == points + SCOPE_HISTOGRAMS {
+                        self.hist_n += value;
+                    }
+                }
+            }
+            RunsClass::Runs => {
+                let first = self.spans.len() as u32;
+                self.spans.extend(row.runs());
+                self.places.push((row.sn, first..self.spans.len() as u32));
+            }
+        }
     }
-    Some(name)
+
+    /// How many histogram samples the node's own series have (F6).
+    pub fn histograms(&self) -> f64 {
+        self.histograms
+    }
+
+    /// `hist_n`'s count (issue #810, D9).
+    pub fn hist_n(&self) -> f64 {
+        self.hist_n
+    }
+
+    /// P3-cut: the least point its levels are built to, if a scan said one.
+    pub fn built(&self) -> Option<i64> {
+        self.built
+    }
+
+    /// The first grid index at which a match is wrong (F12).
+    pub fn first_bad(&self) -> Option<u32> {
+        self.first_bad
+    }
 }
 
-/// Issue #579 part 2: one series a pushed node aggregates — its ID, its
-/// own metric name, and its labels.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Member {
-    pub fingerprint: Fingerprint,
-    pub metric_name: String,
-    pub labels: pulsus_model::LabelSet,
+/// P3-cut: the built point a level statement that ran reports: its
+/// carrier's point, else `lo`, because its scan saw no run row.
+pub fn observed(carrier: Option<i64>, lo: i64) -> i64 {
+    carrier.unwrap_or(lo)
 }
 
-/// Issue #579 part 2: a concrete-name selector's members. A `SqlFallback`
-/// resolution has no fingerprint list to assign groups over.
-pub fn members_of(
-    resolution: &LabelledResolution,
-    metric_name: &str,
-) -> Result<Vec<Member>, DeclineReason> {
-    let LabelledResolution::Series(pairs) = resolution else {
-        return Err(DeclineReason::ResolutionNotFingerprints);
-    };
-    Ok(pairs
-        .iter()
-        .map(|(fp, labels)| Member {
-            fingerprint: *fp,
-            metric_name: metric_name.to_string(),
-            labels: labels.clone(),
-        })
-        .collect())
+/// P3-cut: the leaves of a node that tell the point their level is built to,
+/// and the point taken where one tells none: its scan saw no run, so nothing
+/// after its window's start is known to be built. Worked out once for a node,
+/// for its statement, which takes the point where some leaf tells none, and
+/// for the reader, which takes it where none does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltLeaves {
+    pub count: usize,
+    /// The least start of their windows, in the node's data time.
+    pub least_start_ms: i64,
 }
 
-/// Issue #579 part 2: a multi-name selector's members, from the name-keyed
-/// fan-out's groups.
-pub fn members_of_groups(groups: &[super::labels::MetricSeriesGroup]) -> Vec<Member> {
-    groups
-        .iter()
-        .flat_map(|g| {
-            g.series.iter().map(|(fp, labels)| Member {
-                fingerprint: *fp,
-                metric_name: g.metric_name.clone(),
-                labels: labels.clone(),
+impl BuiltLeaves {
+    /// `starts`: each such leaf's window start, in the node's data time.
+    /// `None` where no leaf tells its point.
+    pub fn of(starts: impl Iterator<Item = i64>) -> Option<Self> {
+        starts.fold(None, |met: Option<Self>, start_ms| {
+            let (count, least) = met.map_or((0, start_ms), |met| (met.count, met.least_start_ms));
+            Some(BuiltLeaves {
+                count: count + 1,
+                least_start_ms: least.min(start_ms),
             })
         })
-        .collect()
-}
+    }
 
-/// Issue #579: every `Aggregate` node the database can answer.
-pub fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, cfg: &MetricsConfig) -> Vec<PushShape> {
-    node_verdicts(plan, params, cfg, &HashMap::new())
-        .into_iter()
-        .filter_map(|(_, v)| v.ok())
-        .collect()
-}
-
-/// Issue #579: a shape-A node, pushed whatever the resolution. No
-/// threshold: one row per group per step is fewer rows than the raw
-/// samples for every grouping. Part 3: no member list either — the
-/// statement reads the selector's ID statement — so nothing declines here.
-pub fn decide_range(shape: &RangeShape) -> RangePush {
-    RangePush {
-        op: shape.op,
-        func: shape.func,
-        selector: shape.selector,
-        metric_name: shape.metric_name.clone(),
-        grouping: shape.grouping.clone(),
-        grid: shape.grid,
-        range_ms: shape.range_ms,
+    /// The point the node is answered to, of what its statement `told`.
+    pub fn observed(self, told: Option<i64>) -> i64 {
+        observed(told, self.least_start_ms)
     }
 }
 
-/// Issue #579 part 3: whether a shape-A row is the sentinel that counts
-/// the window's histogram samples — the one key no series' labels make,
-/// [`super::grouped_sql::HISTOGRAM_SENTINEL_KEY`].
-pub fn is_histogram_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v.is_empty())
+/// `items`, and none more once the request is cancelled.
+fn until_cancelled<T>(items: Vec<T>, cancel: &CancelToken) -> impl Iterator<Item = T> {
+    let items = items.into_iter();
+    items.take_while(|_| !cancel.is_cancelled())
 }
 
-/// Issue #810 (D9): whether a row carries `hist_n`,
-/// [`super::grouped_sql::HIST_N_SENTINEL_KEY`].
-pub fn is_hist_n_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "hist_n")
-}
-
-/// Issue #904 part 6: whether a shape-A row carries a statement-R-fed
-/// statement's series count, [`super::grouped_sql::SERIES_SENTINEL_KEY`].
-pub fn is_series_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "series")
-}
-
-/// Issue #904 part 6: a shape-B node's push from the group keys its one
-/// statement computed (`keys_json`, `toJSONString(keys)`, indexed by group
-/// id) and its runs, `(gid, gi_start, gi_end, agg, flags)`. A key's
-/// `__name__` pair is the group's name channel.
-pub fn push_from_mem(
-    shape: &GroupedShape,
-    keys_json: &str,
-    runs: Vec<(u32, u32, u32, f64, u8)>,
-) -> Result<(GroupedPush, Vec<Run>), PromqlError> {
-    let keys: Vec<Vec<(String, String)>> =
-        serde_json::from_str(keys_json).map_err(|e| PromqlError::Unsupported {
-            construct: format!("a pushed node's group keys: {e}"),
-        })?;
-    let groups = keys
-        .into_iter()
-        .map(|pairs| {
-            let mut name = None;
-            let labels = pairs
-                .into_iter()
-                .filter_map(|(k, v)| {
-                    if k == "__name__" {
-                        name = Some(v);
-                        None
-                    } else {
-                        Some((k, v))
-                    }
-                })
-                .collect::<Vec<_>>();
-            (Labels::new(labels), name)
-        })
-        .collect();
-    // `min` and `max` carry their flags; `count` and `group` none.
-    let flagged = matches!(shape.op, GroupedOp::Min | GroupedOp::Max);
-    let runs = runs
-        .into_iter()
-        .map(|(gid, gi_start, gi_end, agg, flags)| Run {
-            gid,
-            gi_start,
-            gi_end,
-            agg,
-            flags: flagged.then_some(flags),
-        })
-        .collect();
-    Ok((
-        GroupedPush {
-            op: shape.op,
-            selector: shape.selector,
-            metric_name: shape.metric_name.clone(),
-            fingerprints: Vec::new(),
-            gids: Vec::new(),
-            groups,
-            grid: shape.grid,
-            expr_pos: shape.expr_pos,
-            instant: shape.instant,
-        },
-        runs,
-    ))
-}
-
-/// Issue #579 part 5: whether a row is S3c's matching sentinel,
-/// [`super::grouped_sql::MATCH_SENTINEL_KEY`].
-pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "match")
-}
-
-/// Issue #579: a shape-A node's rows read into the node's answer. `chunks`
-/// is `(0, rows)` of the node's one statement, or empty. Each row's `gid`
-/// is its group's labels; the groups are output in label order,
-/// `aggregate_reduce`'s own.
-pub fn range_node(
+/// The node's answer from its rows, its groups in label order and a pick's
+/// results in series order: their numbers' order, but where two parts of a
+/// number make a group ([`NodeSeries`]). A request cancelled meanwhile has none: it is asked before each group is
+/// named.
+///
+/// [`NodeSeries`]: super::series_table::NodeSeries
+pub fn range_rows_node(
     push: &RangePush,
-    chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
-    drop_name: bool,
-    cancel: &CancelToken,
-) -> Result<RangeOutcome, PromqlError> {
-    let points = push.grid.points as usize;
-    let mut cells: Vec<Vec<(u32, f64)>> = vec![Vec::new(); points];
-    let mut histograms = 0.0f64;
-    let mut groups: Vec<Labels> = Vec::new();
-    let mut seen: HashMap<Vec<(String, String)>, u32> = HashMap::new();
-    for (g0, rows) in chunks {
-        if cancel.is_cancelled() {
-            return Err(PromqlError::Cancelled);
-        }
-        for row in rows {
-            // Picked out by its key, never by its position: the final
-            // `ORDER BY` binds only to the last `SELECT` of the union.
-            if is_histogram_sentinel(&row.gid) {
-                histograms += row.agg.unwrap_or(0.0);
-                continue;
-            }
-            // Issue #810: the statement's own counts, read by the executor;
-            // issue #904 part 6: the series count, read as the rows arrive.
-            if is_hist_n_sentinel(&row.gid) || is_series_sentinel(&row.gid) {
-                continue;
-            }
-            let Some(agg) = row.agg else {
-                return Err(PromqlError::Unsupported {
-                    construct: "a NULL aggregate in a pushed node's row".to_string(),
-                });
-            };
-            let gi = g0 as usize + row.gi as usize;
-            // Unreachable: `gi` is below the chunk's points.
-            if gi >= points {
-                continue;
-            }
-            let gid = match seen.get(&row.gid) {
-                Some(g) => *g,
-                None => {
-                    let g = groups.len() as u32;
-                    groups.push(Labels::new(row.gid.iter().cloned()));
-                    seen.insert(row.gid, g);
-                    g
-                }
-            };
-            cells[gi].push((gid, agg));
-        }
-    }
-    if histograms > 0.0 {
-        return Ok(RangeOutcome::Histograms(histograms as u64));
-    }
-    // `aggregate_reduce`'s output order: by labels. The name is never
-    // part of a shape-A key (F4).
-    let mut rank: Vec<u32> = (0..groups.len() as u32).collect();
-    rank.sort_by(|a, b| groups[*a as usize].cmp(&groups[*b as usize]));
-    let mut position = vec![0u32; groups.len()];
-    for (i, gid) in rank.iter().enumerate() {
-        position[*gid as usize] = i as u32;
-    }
-    let mut steps = Vec::with_capacity(points);
-    for (gi, mut cell) in cells.into_iter().enumerate() {
-        if gi % 1_024 == 0 && cancel.is_cancelled() {
-            return Err(PromqlError::Cancelled);
-        }
-        cell.sort_by_key(|(gid, _)| position[*gid as usize]);
-        let t_ms = push.grid.start_ms + gi as i64 * push.grid.step_ms;
-        steps.push(
-            cell.into_iter()
-                .map(|(gid, v)| InstantSample {
-                    labels: groups[gid as usize].clone(),
-                    metric_name: None,
-                    // The group's verdict is the OR of its members': a
-                    // range function's, `true`; shape C's, its operator's
-                    // (part 4, plan section 5.3).
-                    drop_name,
-                    t_ms,
-                    v,
-                    h: None,
-                })
-                .collect(),
-        );
-    }
-    Ok(RangeOutcome::Node(PushedNode {
-        start_ms: push.grid.start_ms,
-        step_ms: push.grid.step_ms,
-        steps,
-        annotations: Annotations::new(),
-    }))
-}
-
-/// Issue #579: a shape-B node's runs, folded into the node's answer.
-pub fn instant_node(
-    push: &GroupedPush,
-    chunks: Vec<Vec<Run>>,
+    rows: RangeRows,
     cancel: &CancelToken,
 ) -> Result<PushedNode, PromqlError> {
     let mut annotations = Annotations::new();
-    let value = fold(push, chunks, &mut annotations, cancel)?;
-    let mut steps: Vec<Vec<InstantSample>> = vec![Vec::new(); push.grid.points as usize];
-    let index = |t_ms: i64| ((t_ms - push.grid.start_ms) / push.grid.step_ms) as usize;
-    // `fold`'s output is already in `(labels, name)` order, so each step
-    // receives its samples in that order.
-    match value {
-        QueryValue::Vector(v) => {
-            for s in v {
-                steps[index(s.t_ms)].push(s);
-            }
-        }
-        QueryValue::Matrix(m) => {
-            for series in m {
-                for p in series.points {
-                    steps[index(p.t_ms)].push(InstantSample {
-                        labels: series.labels.clone(),
-                        metric_name: series.metric_name.clone(),
-                        drop_name: series.drop_name,
-                        t_ms: p.t_ms,
-                        v: p.v,
-                        h: None,
-                    });
-                }
-            }
-        }
-        // `fold` answers a vector or a matrix and nothing else.
-        _ => {}
+    if let Some((aggregation, at)) = push.left_out.filter(|_| rows.histograms > 0.) {
+        use pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info;
+        annotations.info_at(at, histogram_ignored_in_aggregation_info(aggregation));
     }
+    let RangeRows {
+        mut spans,
+        mut places,
+        ..
+    } = rows;
+    places.sort_unstable_by_key(|(number, _)| *number);
+    spans.shrink_to_fit();
+    let groups = until_cancelled(places, cancel).map(|(number, place)| {
+        let (labels, name) = push.series.told(number);
+        (labels, name, push.drop_name, place)
+    });
+    let answer = if push.series.in_order() {
+        pulsus_promql::SpanSeries::of_runs(push.grid.points, spans, groups)
+    } else {
+        let mut groups: Vec<_> = groups.collect();
+        // A pair's groups have no name.
+        groups.sort_by(|(one, ..), (other, ..)| group_order(one.cmp(other), || Ordering::Equal));
+        pulsus_promql::SpanSeries::of_runs(push.grid.points, spans, groups.into_iter())
+    };
+    if cancel.is_cancelled() {
+        return Err(PromqlError::Cancelled);
+    }
+    let (start_ms, step_ms) = push.grid.answered();
     Ok(PushedNode {
-        start_ms: push.grid.start_ms,
-        step_ms: push.grid.step_ms,
-        steps,
+        start_ms,
+        step_ms,
+        answer: pulsus_promql::NodeAnswer::Spans(Box::new(answer.keeping(push.kept))),
         annotations,
     })
 }
 
 impl RangeAggOp {
-    fn of(op: AggOp) -> Option<Self> {
-        match op {
-            AggOp::Sum => Some(RangeAggOp::Sum),
-            AggOp::Avg => Some(RangeAggOp::Avg),
-            AggOp::Count => Some(RangeAggOp::Count),
-            AggOp::Min => Some(RangeAggOp::Min),
-            AggOp::Max => Some(RangeAggOp::Max),
-            _ => None,
+    /// Its name in PromQL.
+    fn name(self) -> &'static str {
+        match self {
+            RangeAggOp::Sum => "sum",
+            RangeAggOp::Avg => "avg",
+            RangeAggOp::Count => "count",
+            RangeAggOp::Min => "min",
+            RangeAggOp::Max => "max",
+            RangeAggOp::Group => "group",
+            RangeAggOp::Stddev => "stddev",
+            RangeAggOp::Stdvar => "stdvar",
+            RangeAggOp::Quantile(_) => "quantile",
         }
     }
 }
 
 impl PushedRangeFn {
-    fn of(f: pulsus_promql::RangeFn) -> Option<Self> {
-        match f {
-            pulsus_promql::RangeFn::Rate => Some(PushedRangeFn::Rate),
-            pulsus_promql::RangeFn::Irate => Some(PushedRangeFn::Irate),
-            pulsus_promql::RangeFn::Increase => Some(PushedRangeFn::Increase),
-            pulsus_promql::RangeFn::Delta => None,
+    /// Its name in PromQL, and the number it is given, if one:
+    /// `quantile_over_time(0.9)`.
+    fn name(self) -> String {
+        match self {
+            PushedRangeFn::Rate => "rate".to_string(),
+            PushedRangeFn::Irate => "irate".to_string(),
+            PushedRangeFn::Increase => "increase".to_string(),
+            PushedRangeFn::Grid(GridCall { func, parameter }) => match parameter {
+                None => func.promql.to_string(),
+                Some(number) => format!("{}({number})", func.promql),
+            },
         }
+    }
+
+    /// The PromQL function it is: the one place that pairs the two.
+    fn windowed(self) -> Windowed {
+        use pulsus_promql::RangeFn;
+        match self {
+            PushedRangeFn::Rate => Windowed::Range(RangeFn::Rate),
+            PushedRangeFn::Irate => Windowed::Range(RangeFn::Irate),
+            PushedRangeFn::Increase => Windowed::Range(RangeFn::Increase),
+            PushedRangeFn::Grid(call) => call.func.of,
+        }
+    }
+
+    /// Whether ClickHouse computes it with a function of its own, which its
+    /// statement must ask leave for.
+    pub fn is_grid(self) -> bool {
+        matches!(self, PushedRangeFn::Grid(_))
+    }
+
+    /// The function as it answers over `grid`. `predict_linear`'s seconds
+    /// run from the step asked, and ClickHouse's from its window's end, so an
+    /// `offset` is added to them. `None` where that is no one number: a
+    /// window pinned by `@` is another distance from each step.
+    pub(super) fn on(self, grid: Grid) -> Option<Self> {
+        let PushedRangeFn::Grid(call) = self else {
+            return Some(self);
+        };
+        let (Parameter::Seconds, Some(seconds)) = (call.func.parameter, call.parameter) else {
+            return Some(self);
+        };
+        let later_ms = grid.later_ms?;
+        Some(PushedRangeFn::Grid(GridCall {
+            parameter: Some(seconds + later_ms as f64 / 1000.),
+            ..call
+        }))
+    }
+
+    /// Whether the evaluator drops the series' name for it.
+    pub fn drops_name(self) -> bool {
+        !self.windowed().keeps_name()
     }
 }
 
-/// The request's grid, or `None` when the arithmetic the DATABASE
-/// evaluates would overflow.
+/// Issue #989 step P7b: how much later than its window's end an answer over
+/// `sel` stands; `None` under an `@`, whose window no step moves.
+pub(super) fn later_ms(sel: &pulsus_promql::SelectorSpec) -> Option<i64> {
+    sel.steps_move_it().then_some(sel.offset_ms)
+}
+
+/// Issue #989 step P8d: whether `sel` reads one window for the whole answer
+/// of a request of `step_ms`: an instant query's, or an `@`'s. Read at a
+/// level, such a window ends where the level is built, if that is earlier
+/// ([`WindowEnd`]); one that moves with the steps ends at its step, and a
+/// step past the built point has no value. The one place that is decided.
+pub(super) fn one_window(sel: &pulsus_promql::SelectorSpec, step_ms: i64) -> bool {
+    sel.data_step(step_ms) == 0
+}
+
+/// Issue #989 step P8d: where the one window of a read at a level ends, asked
+/// for at the data time `asked_ms`: there, or where the level is built. The
+/// one rule for a statement (`render::grouped::window_end`) and for the
+/// reader ([`WindowEnd::at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowEnd {
+    pub asked_ms: i64,
+}
+
+impl WindowEnd {
+    /// Which of the two times it is: by the database's function and by the
+    /// reader's.
+    pub const EARLIER: (&'static str, fn(i64, i64) -> i64) = ("least", i64::min);
+
+    /// Its end, the level built to `built_ms`.
+    pub fn at(self, built_ms: i64) -> i64 {
+        Self::EARLIER.1(self.asked_ms, built_ms)
+    }
+}
+
+/// Issue #989 step P7b: the request as `sel` reads it, in data time, and
+/// how much later its answers stand ([`Grid::later_ms`]): its window's end
+/// at a step is the step, or its `@` time, less its offset, as the
+/// evaluator's. The one place a shift is read. `None` when a time overflows.
+fn shifted(
+    sel: &pulsus_promql::SelectorSpec,
+    params: &PlanParams,
+) -> Option<(PlanParams, Option<i64>)> {
+    let start_ms = i64::try_from(sel.data_time(params.start_ms)).ok()?;
+    let end_ms = i64::try_from(sel.data_time(params.end_ms)).ok()?;
+    let request = PlanParams {
+        start_ms,
+        end_ms,
+        step_ms: sel.data_step(params.step_ms),
+        ..*params
+    };
+    // An instant query has the one step.
+    let later = match params.step_ms {
+        0 => Some(params.start_ms.checked_sub(start_ms)?),
+        _ => later_ms(sel),
+    };
+    Some((request, later))
+}
+
+/// The grid of a selector's windows, `range_ms` long, a range function's range
+/// or the lookback; `None` when the arithmetic the DATABASE evaluates would
+/// overflow: a reading covers steps up to `range_ms` after it.
 ///
 /// **The guard is the database's own expression, not a proxy for it.**
 /// Measured on 26.3: `toInt64(i64::MAX) + 300000` wraps to
@@ -1094,7 +1270,22 @@ impl PushedRangeFn {
 ///
 /// So the check below is the numerator the statement evaluates, in the
 /// same association order, plus the `leadInFrame` default.
-fn grid_of(params: &PlanParams) -> Option<Grid> {
+pub(super) fn grid_of(
+    sel: &pulsus_promql::SelectorSpec,
+    params: &PlanParams,
+    range_ms: i64,
+) -> Option<Grid> {
+    let (request, later_ms) = shifted(sel, params)?;
+    let grid = data_grid(&request, range_ms)?;
+    Some(Grid {
+        later_ms,
+        one_window: one_window(sel, params.step_ms),
+        ..grid
+    })
+}
+
+/// The grid of `params`' own times ([`grid_of`]'s guard).
+fn data_grid(params: &PlanParams, range_ms: i64) -> Option<Grid> {
     // `step_ms == 0` stays the request's instant test.
     let (end_ms, eval_step) = (params.end_ms, params.step_ms);
     if params.step_ms < 0 || end_ms < params.start_ms {
@@ -1109,39 +1300,26 @@ fn grid_of(params: &PlanParams) -> Option<Grid> {
         (eval_step, u32::try_from(intervals.checked_add(1)?).ok()?)
     };
     // `intDiv(cover_end - grid_start + grid_step - 1, grid_step)` at
-    // `cover_end`'s maximum, which is `end + lookback`.
+    // `cover_end`'s maximum, which is `end + range`.
     end_ms
-        .checked_add(params.lookback_ms)?
+        .checked_add(range_ms)?
         .checked_sub(params.start_ms)?
         .checked_add(step_ms)?
         .checked_sub(1)?;
-    // `leadInFrame(ts, 1, toInt64(<upper>) + lookback + 1)`.
-    end_ms.checked_add(params.lookback_ms)?.checked_add(1)?;
+    // `leadInFrame(ts, 1, toInt64(<upper>) + range + 1)`.
+    end_ms.checked_add(range_ms)?.checked_add(1)?;
+    // The window's lower bound.
+    params.start_ms.checked_sub(range_ms)?;
     Some(Grid {
         start_ms: params.start_ms,
         step_ms,
         points,
-        lookback_ms: params.lookback_ms,
+        later_ms: Some(0),
+        one_window: false,
     })
 }
 
-/// Issue #579: the request's grid for a shape-A node, or `None` when the
-/// arithmetic its statement evaluates would overflow: [`grid_of`]'s guard
-/// with the range in place of the lookback — a sample covers grid indices
-/// up to `ts + range` — and the window's lower bound, `start - range`.
-fn range_grid_of(params: &PlanParams, range_ms: i64) -> Option<Grid> {
-    params.start_ms.checked_sub(range_ms)?;
-    let grid = grid_of(&PlanParams {
-        lookback_ms: range_ms,
-        ..*params
-    })?;
-    Some(Grid {
-        lookback_ms: params.lookback_ms,
-        ..grid
-    })
-}
-
-/// A gid must fit the statement's `UInt32` column.
+/// A group's number must fit the statement's `UInt32` column.
 ///
 /// There is **no runtime guard** on the cast, and there does not need to
 /// be one while the configuration ceiling holds: a selector cannot
@@ -1151,313 +1329,59 @@ fn range_grid_of(params: &PlanParams, range_ms: i64) -> Option<Grid> {
 /// compilation stops and nothing in the test list could report it.
 const _: () = assert!(
     pulsus_config::CACHE_MAX_SERIES_CEILING <= u32::MAX as u64,
-    "a gid no longer fits u32: the grouped read's gid column must widen"
+    "a group's number no longer fits u32: the statement's column must widen"
 );
 
-/// Assign every resolved fingerprint to a group, then apply the
-/// threshold.
-///
-/// Borrows the resolution, so the caller's existing `match resolution`
-/// still consumes it on the declining path: no clone, no second resolve.
-pub fn decide(
-    shape: &GroupedShape,
-    members: &[Member],
-    grid: Grid,
-) -> Result<GroupedPush, DeclineReason> {
-    let (fingerprints, gids, groups) = assign_groups(members, shape.grouping.as_ref());
-
-    // The threshold. An empty resolution passes it (0 >= 0) and yields
-    // no statement and an empty answer — the same answer the sample fetch
-    // gives.
-    if fingerprints.len() < 2 * groups.len() {
-        return Err(DeclineReason::TooFewSeriesPerGroup);
-    }
-
-    Ok(GroupedPush {
-        op: shape.op,
-        selector: shape.selector,
-        metric_name: shape.metric_name.clone(),
-        fingerprints,
-        gids,
-        groups,
-        grid,
-        expr_pos: shape.expr_pos,
-        instant: shape.instant,
-    })
-}
-
-/// The group of every member, by [`pulsus_promql::group_key_of`] over the
-/// member's own labels and name: members in `(metric_name, fingerprint)`
-/// order, their gids in parallel, and each group's key indexed by gid.
-///
-/// That order is the one the unpushed route evaluates in — the multi-name
-/// fetch sorts its series by it, and a concrete name's series share their
-/// name, so for them it is ascending fingerprint (issue #579 part 2). The
-/// statements fold by a member's position in this list, never by its
-/// fingerprint: the run statement's NaN payload rule, and the
-/// shape-A statement's compensated `sum` and `avg`.
-#[allow(clippy::type_complexity)]
-fn assign_groups(
-    members: &[Member],
-    grouping: Option<&Grouping>,
-) -> (Vec<Fingerprint>, Vec<u32>, Vec<(Labels, Option<String>)>) {
-    let mut ordered: Vec<&Member> = members.iter().collect();
-    ordered.sort_unstable_by(|a, b| {
-        (a.metric_name.as_str(), a.fingerprint).cmp(&(b.metric_name.as_str(), b.fingerprint))
-    });
-
-    let mut groups: Vec<(Labels, Option<String>)> = Vec::new();
-    let mut seen: HashMap<(Labels, Option<String>), u32> = HashMap::new();
-    let mut fingerprints = Vec::with_capacity(ordered.len());
-    let mut gids = Vec::with_capacity(ordered.len());
-    for m in ordered {
-        let key = group_key_of(
-            &super::exec::to_promql_labels(&m.labels),
-            Some(&m.metric_name),
-            grouping,
-        );
-        let gid = match seen.get(&key) {
-            Some(g) => *g,
-            None => {
-                // The cast is safe under the ceiling asserted above.
-                let g = groups.len() as u32;
-                groups.push(key.clone());
-                seen.insert(key, g);
-                g
-            }
-        };
-        fingerprints.push(m.fingerprint);
-        gids.push(gid);
-    }
-    (fingerprints, gids, groups)
-}
-
-/// One output series before it is given a value type: the group's
-/// identity, and its points in ascending grid order.
-type FoldedSeries = (Labels, Option<String>, Vec<(i64, f64)>);
-
-/// One group's answer at one grid index, folded across runs.
-#[derive(Debug, Clone, Copy)]
-struct Cell {
-    seen: bool,
-    v: f64,
-    flags: u8,
-}
-
-const EMPTY_CELL: Cell = Cell {
-    seen: false,
-    v: 0.0,
-    flags: 0,
-};
-
-/// Folds every statement's partial runs into the query's answer.
-///
-/// `chunks` holds one entry per statement and the read sends one, so each
-/// cell takes at most one run; `fold_one` folds any number of entries, as
-/// the tests below do.
-///
-/// # It is CPU-bound, so it is cancellable and belongs off the reactor
-///
-/// The rows arrive already reduced, but reducing them further is not
-/// free: a run covers a stretch of grid points and is EXPANDED into them
-/// one cell at a time, so the work is the sum of the run widths, not the
-/// row count. The sample budget bounds the rows and the grid bounds a
-/// single run, so the worst case is (rows the budget admits) × (points
-/// the grid holds) cell writes — large enough that a client who walks
-/// away must not leave a runtime worker finishing it.
-///
-/// So this mirrors the ordinary evaluator exactly (issue #93, hardened by
-/// issue #101): the caller runs it on the blocking pool behind the shared
-/// `EvalGate`, and passes a [`CancelToken`] that the awaiting request
-/// frame sets when it is dropped. The checkpoint is **once per run** and
-/// **once per group**, never per cell: a run's expansion and a group's
-/// emit are each O(points), so one relaxed atomic load per iteration is
-/// not measurable against them, while a per-cell check would sit in the
-/// innermost loop.
-///
-/// Cancelling answers [`PromqlError::Cancelled`], which is the same
-/// variant the ordinary path raises and reaches the client as `503`
-/// `timeout` through the existing mapping — no new error and no new knob.
-pub fn fold(
-    push: &GroupedPush,
-    chunks: Vec<Vec<Run>>,
-    annotations: &mut Annotations,
-    cancel: &CancelToken,
-) -> Result<QueryValue, PromqlError> {
-    let points = push.grid.points as usize;
-    let mut cells: Vec<Option<Vec<Cell>>> = vec![None; push.groups.len()];
-    let mut any_histogram_member = false;
-
-    for chunk in &chunks {
-        for run in chunk {
-            // Once per run: the body below writes up to `points` cells.
-            if cancel.is_cancelled() {
-                return Err(PromqlError::Cancelled);
-            }
-            let Some(slot) = cells.get_mut(run.gid as usize) else {
-                // Unreachable: every fingerprint the statement reads is in
-                // the `transform` source array, so the `CAST(0,'UInt32')`
-                // default is never taken and every `gid` indexes `groups`.
-                continue;
-            };
-            let lo = run.gi_start as usize;
-            if lo >= points {
-                continue;
-            }
-            let hi = (run.gi_end as usize).min(points - 1);
-            if hi < lo {
-                continue;
-            }
-            any_histogram_member |= run.flags.is_some_and(|f| f & 2 != 0);
-            let row = slot.get_or_insert_with(|| vec![EMPTY_CELL; points]);
-            for cell in &mut row[lo..=hi] {
-                fold_one(push.op, cell, run);
-            }
+#[cfg(test)]
+impl LeafShape {
+    /// `sum <grouping>` over a plain metric `name`, at one step.
+    pub(super) fn for_test(grouping: Option<&Grouping>, name: Option<&str>) -> Self {
+        LeafShape {
+            op: OverGroup::Fold(RangeAggOp::Sum),
+            grouping: grouping.cloned(),
+            leaf: Leaf {
+                value: LeafValue::LastReading,
+                steps: ScalarSteps::NONE,
+                selector: 0,
+                metric_name: name.map(str::to_string),
+                range_ms: 300_000,
+                scale: None,
+                grid: Grid {
+                    start_ms: 0,
+                    step_ms: 1,
+                    points: 1,
+                    later_ms: Some(0),
+                    one_window: true,
+                },
+                arm: Arm::Raw,
+            },
+            noted_at: 0,
         }
-    }
-
-    // The reference raises this per ignored member and its annotation set
-    // de-duplicates, so once per query is the same set. `count`/`group`
-    // raise none.
-    if any_histogram_member && let Some(name) = push.op.ignored_in_aggregation_name() {
-        annotations.info_at(
-            push.expr_pos,
-            pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info(name),
-        );
-    }
-
-    let mut out: Vec<FoldedSeries> = Vec::new();
-    for (gid, (labels, name)) in push.groups.iter().enumerate() {
-        // Once per group: the body below walks `points` cells.
-        if cancel.is_cancelled() {
-            return Err(PromqlError::Cancelled);
-        }
-        let Some(row) = cells[gid].as_ref() else {
-            continue;
-        };
-        let mut pts: Vec<(i64, f64)> = Vec::new();
-        for (i, cell) in row.iter().enumerate() {
-            if !emits(push.op, cell) {
-                continue;
-            }
-            pts.push((push.grid.start_ms + i as i64 * push.grid.step_ms, cell.v));
-        }
-        if pts.is_empty() {
-            continue;
-        }
-        out.push((labels.clone(), name.clone(), pts));
-    }
-    // The evaluator's own output order for both shapes: `(labels,
-    // metric_name)`.
-    out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-
-    Ok(if push.instant {
-        QueryValue::Vector(
-            out.into_iter()
-                .map(|(labels, metric_name, pts)| InstantSample {
-                    labels,
-                    metric_name,
-                    // The members are a raw selector's samples, which keep
-                    // their name, so the group's OR of member verdicts is
-                    // false and the terminal cleanup is a no-op.
-                    drop_name: false,
-                    t_ms: pts[0].0,
-                    v: pts[0].1,
-                    h: None,
-                })
-                .collect(),
-        )
-    } else {
-        QueryValue::Matrix(
-            out.into_iter()
-                .map(|(labels, metric_name, pts)| RangeSeries {
-                    labels,
-                    metric_name,
-                    drop_name: false,
-                    points: pts
-                        .into_iter()
-                        .map(|(t_ms, v)| Point { t_ms, v, h: None })
-                        .collect(),
-                })
-                .collect(),
-        )
-    })
-}
-
-fn fold_one(op: GroupedOp, cell: &mut Cell, run: &Run) {
-    match op {
-        GroupedOp::Min | GroupedOp::Max => {
-            cell.flags |= run.flags.unwrap_or(0);
-            if !cell.seen {
-                cell.seen = true;
-                cell.v = run.agg;
-                return;
-            }
-            let replace = match op {
-                GroupedOp::Max => cell.v < run.agg,
-                _ => cell.v > run.agg,
-            };
-            if replace || cell.v.is_nan() {
-                cell.v = run.agg;
-            }
-        }
-        GroupedOp::Count => {
-            if !cell.seen {
-                cell.seen = true;
-                cell.v = 0.0;
-            }
-            cell.v += run.agg;
-        }
-        GroupedOp::Group => {
-            cell.seen = true;
-            cell.v = 1.0;
-        }
-    }
-}
-
-/// Whether a folded cell reaches the client.
-///
-/// `min`/`max` drop a group whose members at this grid index were all
-/// histograms — bit 0 clear — which is the reference's not-seen rule.
-/// `count`/`group` count a histogram member, so every covered cell is
-/// emitted.
-fn emits(op: GroupedOp, cell: &Cell) -> bool {
-    match op {
-        GroupedOp::Min | GroupedOp::Max => cell.seen && cell.flags & 1 != 0,
-        GroupedOp::Count | GroupedOp::Group => cell.seen,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::grouped_rows::RunsRow;
+    use super::super::stage::*;
     use super::*;
+    use pulsus_promql::QueryPlan;
 
-    use pulsus_promql::{DEFAULT_LOOKBACK_MS, parse};
-
-    fn cfg(grouped_push: bool) -> MetricsConfig {
-        MetricsConfig {
-            max_replica_delay_secs: 5,
-            skip_unavailable_shards: false,
-            db: "d".to_string(),
-            samples_table: "metric_samples".to_string(),
-            hist_samples_table: "metric_hist_samples".to_string(),
-            series_table: "metric_series".to_string(),
-            labels_table: "metric_labels".to_string(),
-            label_index_table: "metric_label_index".to_string(),
-            label_values_table: "metric_label_values".to_string(),
-            exemplars_table: "metric_exemplars".to_string(),
-            metadata_table: "metric_metadata".to_string(),
-            experimental_functions: true,
-            max_metric_fanout: 1_000,
-            max_cache_scan: 200_000,
-            cache_max_series: 50_000,
-            max_info_series: 100_000,
-            max_samples: 50_000_000,
-            distributed: false,
-            read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-            grouped_push,
-        }
+    /// Why a verdict reads its aggregate in.
+    fn refused(verdict: &Verdict) -> Option<NodeDecline> {
+        verdict.as_ref().err().map(|refused| refused.why)
     }
+
+    /// The nodes the database works out, whatever the arms: raw.
+    fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, push: bool) -> Vec<PushShape> {
+        node_verdicts(plan, params, push, &HashMap::new())
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect()
+    }
+
+    use pulsus_promql::{DEFAULT_LOOKBACK_MS, InstantSample, Labels, parse};
+    use std::collections::HashMap;
 
     fn params(start_ms: i64, end_ms: i64, step_ms: i64) -> PlanParams {
         PlanParams {
@@ -1473,31 +1397,69 @@ mod tests {
         params(1_782_907_200_000, 1_782_910_800_000, 15_000)
     }
 
-    /// The plan's one shape-B node, or `None` when it has none or more
-    /// than one.
-    fn shape(q: &str, p: PlanParams, on: bool) -> Option<GroupedShape> {
-        let plan = pulsus_promql::plan(&parse(q).expect("parse"), p).expect("plan");
-        let mut instant: Vec<GroupedShape> = pushed_nodes(&plan, &p, &cfg(on))
+    /// The plan's one node over a plain selector, or `None` when it has none
+    /// or more than one.
+    fn shape(query: &str, plan_params: PlanParams, on: bool) -> Option<LeafShape> {
+        let plan = pulsus_promql::plan(&parse(query).expect("parse"), plan_params).expect("plan");
+        let mut plain: Vec<LeafShape> = pushed_nodes(&plan, &plan_params, on)
             .into_iter()
-            .filter_map(|n| match n.kind {
-                PushKind::Instant(g) => Some(g),
-                PushKind::Range(_) | PushKind::Join(_) => None,
+            .filter_map(|node| match node.kind {
+                Stage::Fold(shape) if shape.leaf.value == LeafValue::LastReading => Some(shape),
+                Stage::Fold(_) | Stage::Join(_) => None,
             })
             .collect();
-        (instant.len() == 1).then(|| instant.remove(0))
+        (plain.len() == 1).then(|| plain.remove(0))
+    }
+
+    /// The one node of `offered`, an aggregate over one selector.
+    #[track_caller]
+    fn the_fold(mut offered: Vec<PushShape>, query: &str) -> LeafShape {
+        assert_eq!(offered.len(), 1, "{query}: {offered:?}");
+        match offered.remove(0).kind {
+            Stage::Fold(shape) => shape,
+            other => panic!("{query}: {other:?}"),
+        }
+    }
+
+    /// **T-P8a-7: facts go to their places and runs to their numbers.** The
+    /// least built time of the rows, each count apart, and no fact among the
+    /// runs.
+    #[test]
+    fn t_p8a_7_facts_and_runs_are_told_apart() {
+        let mut read = RangeRows::default();
+        for (sn, points) in [
+            (0, vec![(3, 120.), (4, 2.)]),
+            (2, vec![(0, 5.), (1, 5.), (2, 6.)]),
+            (0, vec![(3, 100.), (5, 7.)]),
+            (1, vec![(1, 9.)]),
+        ] {
+            let row = RunsRow { sn, points };
+            let class = runs_class(&row);
+            read.push_runs_as(row, class, 3);
+        }
+        assert_eq!(read.built, Some(100));
+        assert_eq!((read.histograms, read.hist_n), (2., 7.));
+        assert_eq!(read.places, [(2, 0..2), (1, 2..3)]);
+        let spans: Vec<_> = read
+            .spans
+            .iter()
+            .map(|run| (run.start, run.end, run.value))
+            .collect();
+        assert_eq!(spans, [(0, 1, 5.), (2, 2, 6.), (1, 1, 9.)]);
     }
 
     #[test]
     fn the_four_aggregations_over_a_plain_instant_selector_are_eligible() {
-        for (q, op) in [
-            ("max by (status) (m)", GroupedOp::Max),
-            ("min without (instance) (m)", GroupedOp::Min),
-            ("count(m)", GroupedOp::Count),
-            ("group by (status) (m)", GroupedOp::Group),
+        for (query, op) in [
+            ("max by (status) (m)", RangeAggOp::Max),
+            ("min without (instance) (m)", RangeAggOp::Min),
+            ("count(m)", RangeAggOp::Count),
+            ("group by (status) (m)", RangeAggOp::Group),
         ] {
-            let s = shape(q, range_params(), true).unwrap_or_else(|| panic!("{q} declined"));
-            assert_eq!(s.op, op, "{q}");
-            assert_eq!(s.metric_name.as_deref(), Some("m"), "{q}");
+            let pushed =
+                shape(query, range_params(), true).unwrap_or_else(|| panic!("{query} declined"));
+            assert_eq!(pushed.op, OverGroup::Fold(op), "{query}");
+            assert_eq!(pushed.leaf.metric_name.as_deref(), Some("m"), "{query}");
         }
     }
 
@@ -1505,35 +1467,29 @@ mod tests {
     /// makes every eligible query take today's route.
     #[test]
     fn the_flag_off_declines_every_query() {
-        for q in [
+        for query in [
             "max by (status) (m)",
             "min without (instance) (m)",
             "count(m)",
             "group by (status) (m)",
         ] {
-            assert!(shape(q, range_params(), false).is_none(), "{q}");
+            assert!(shape(query, range_params(), false).is_none(), "{query}");
         }
     }
 
     #[test]
     fn everything_out_of_scope_declines() {
-        for q in [
-            // not one of the four
-            "sum by (status) (m)",
-            "avg by (status) (m)",
-            "stddev by (status) (m)",
-            "stdvar by (status) (m)",
-            "topk(3, m)",
-            "quantile(0.5, m)",
+        for query in [
+            // not one the database computes
+            "limit_ratio(0.5, m)",
+            "quantile(2, m)",
             "count_values(\"v\", m)",
             // the child is not the selector
             "max by (status) (rate(m[5m]))",
             "max by (status) (max_over_time(m[5m]))",
-            "max by (status) (m * 2)",
             "max by (status) (abs(m))",
+            "max by (status) (abs(m) * 2)",
             // the selector is not plain
-            "max by (status) (m offset 5m)",
-            "max by (status) (m @ 1782907200)",
             "max_over_time(max by (status) (m)[5m:1m])",
             // a concrete name with another `__name__` matcher (issue #579
             // part 2 pushes a selector with no concrete name)
@@ -1542,32 +1498,461 @@ mod tests {
             "m",
             "max_over_time(m[5m])",
         ] {
-            assert!(shape(q, range_params(), true).is_none(), "{q} was eligible");
+            assert!(
+                shape(query, range_params(), true).is_none(),
+                "{query} was eligible"
+            );
         }
+    }
+
+    /// What a native histogram does to the aggregate `query`.
+    fn on_histogram(query: &str) -> OnHistogram {
+        over_one(query).on_histogram()
+    }
+
+    /// `rows` as the answer of `shape` over one series on `grid`.
+    fn runs_node(shape: &LeafShape, grid: Grid, rows: Vec<RunsRow>) -> PushedNode {
+        runs_answer(shape, grid, rows, &CancelToken::never()).expect("a node")
+    }
+
+    /// The same, for a request that `cancel` can end.
+    fn runs_answer(
+        shape: &LeafShape,
+        grid: Grid,
+        rows: Vec<RunsRow>,
+        cancel: &CancelToken,
+    ) -> Result<PushedNode, PromqlError> {
+        let mut numbering = super::super::series_table::Numbering::new(shape, 1);
+        numbering.meet(
+            "m",
+            pulsus_model::Fingerprint::from_raw(1),
+            [("g", "0")].into_iter(),
+        );
+        let push = RangePush {
+            grid,
+            series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
+            drop_name: shape.leaf.drops_name(),
+            left_out: shape.on_histogram().left_out(),
+            kept: None,
+        };
+        let mut read = RangeRows::default();
+        for row in rows {
+            let class = runs_class(&row);
+            read.push_runs_as(row, class, grid.points);
+        }
+        range_rows_node(&push, read, cancel)
+    }
+
+    /// The answer of the aggregate `query`, over one series of the group `0`,
+    /// from the points `sent`, on its own grid.
+    fn answered(
+        query: &str,
+        sent: Vec<(u32, Vec<(u32, f64)>)>,
+        cancel: &CancelToken,
+    ) -> Result<PushedNode, PromqlError> {
+        let shape = over_one(query);
+        let rows = sent.into_iter().map(|(sn, points)| RunsRow { sn, points });
+        runs_answer(&shape, shape.leaf.grid, rows.collect(), cancel)
+    }
+
+    /// **T-P8a2-8**: a cancelled request ends before its groups are named, or
+    /// between two of them.
+    #[test]
+    fn t_p8a2_8_a_cancelled_request_names_no_group() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ask =
+            |cancel: &CancelToken| answered("max by (g) (m)", vec![(1, vec![(0, 2.5)])], cancel);
+        let node = ask(&CancelToken::never()).expect("a node");
+        assert_eq!(node.vectors()[0][0].v, 2.5);
+        let left = std::sync::Arc::new(AtomicBool::new(true));
+        assert!(matches!(
+            ask(&CancelToken::new(left.clone())),
+            Err(PromqlError::Cancelled)
+        ));
+        left.store(false, Ordering::Relaxed);
+        let cancel = CancelToken::new(left.clone());
+        let named: Vec<u32> = until_cancelled(vec![1, 2, 3], &cancel)
+            .inspect(|number| left.store(*number == 2, Ordering::Relaxed))
+            .collect();
+        assert_eq!(named, [1, 2]);
+    }
+
+    /// **T-P8a2-6**: what a native histogram does to an aggregate is said in
+    /// one place, and the answer over a number and a histogram, its notes
+    /// with it, is the evaluator's; an aggregate it says nothing for is read
+    /// in, as one with a number applied or over a range function is.
+    #[test]
+    fn t_p8a2_6_a_histogram_does_what_the_evaluator_does() {
+        // `m` stands at 12 in `max by (g) (m)`.
+        let left_out = |aggregation| OnHistogram::LeftOut {
+            aggregation,
+            noted_at: 12,
+        };
+        for (op, agg_op, said) in [
+            ("max", AggOp::Max, left_out("max")),
+            ("min", AggOp::Min, left_out("min")),
+            ("count", AggOp::Count, OnHistogram::Counted),
+            ("group", AggOp::Group, OnHistogram::Counted),
+        ] {
+            let query = format!("{op} by (g) (m)");
+            assert_eq!(on_histogram(&query), said, "{query}");
+            for read_in in [format!("{op}(m * 2)"), format!("{op}(rate(m[5m]))")] {
+                assert_eq!(on_histogram(&read_in), OnHistogram::ReadIn, "{read_in}");
+            }
+            let shape = over_one(&query);
+            let sample = |histogram: Option<pulsus_model::FloatHistogram>| InstantSample {
+                labels: Labels::new([("g".to_string(), "0".to_string())]),
+                metric_name: Some("m".to_string()),
+                drop_name: false,
+                t_ms: shape.leaf.grid.start_ms,
+                v: if histogram.is_some() { 0.0 } else { 42.0 },
+                h: histogram.map(Box::new),
+            };
+            let mut want = Annotations::new();
+            let reference = pulsus_promql::eval::aggregation::aggregate(
+                agg_op,
+                &[sample(None), sample(Some(one_histogram()))],
+                shape.grouping.as_ref(),
+                None,
+                pulsus_promql::eval::aggregation::AggPos {
+                    expr_pos: shape.noted_at,
+                    param_pos: 0,
+                    self_pos: 0,
+                },
+                &mut want,
+            )
+            .expect("aggregate");
+            // What the database sends: the value at the step, and, where a
+            // histogram is left out, that one was.
+            let mut sent = vec![(1, vec![(0, reference[0].v)])];
+            let left_out = said != OnHistogram::Counted;
+            if left_out {
+                let told = shape.leaf.grid.points + super::super::render::stages::NODE_HISTOGRAMS;
+                sent.push((0, vec![(told, 1.)]));
+            }
+            let node = answered(&query, sent, &CancelToken::never()).expect("a node");
+            assert_eq!(node.vectors()[0], reference, "{query}");
+            assert_eq!(node.annotations.base_messages(), want.base_messages());
+            assert_eq!(want.base_messages().1.len(), usize::from(left_out));
+        }
+        for op in ["sum", "avg", "stddev", "stdvar"] {
+            assert_eq!(
+                on_histogram(&format!("{op}(m)")),
+                OnHistogram::ReadIn,
+                "{op}"
+            );
+        }
+        assert_eq!(on_histogram("quantile(0.9, m)"), OnHistogram::ReadIn);
+    }
+
+    /// **T-P8a2-6**, step P6b: members kept by their value leave a histogram
+    /// out; one kept by its place would be a member, so the evaluator answers.
+    /// The note, and the place it points at in the query, are the
+    /// evaluator's: the whole aggregate for `topk` and `bottomk`, its operand
+    /// for `max` beside them.
+    #[test]
+    fn t_p8a2_6_a_pick_does_what_the_evaluator_does_with_a_histogram() {
+        for (op, agg_op, keep) in [
+            ("topk", AggOp::Topk, Some(3.)),
+            ("bottomk", AggOp::Bottomk, Some(3.)),
+            ("limitk", AggOp::LimitK, Some(3.)),
+            ("max", AggOp::Max, None),
+        ] {
+            let query = match keep {
+                Some(keep) => format!("1 + {op}({keep}, m)"),
+                None => format!("1 + {op}(m)"),
+            };
+            let place = |text: &str| query.find(text).expect("in the query");
+            let mut want = Annotations::new();
+            pulsus_promql::eval::aggregation::aggregate(
+                agg_op,
+                &[InstantSample {
+                    labels: Labels::default(),
+                    metric_name: Some("m".to_string()),
+                    drop_name: false,
+                    t_ms: 1_000,
+                    v: 0.,
+                    h: Some(Box::new(one_histogram())),
+                }],
+                None,
+                keep,
+                pulsus_promql::eval::aggregation::AggPos {
+                    expr_pos: place("m)"),
+                    param_pos: 0,
+                    self_pos: place(op),
+                },
+                &mut want,
+            )
+            .expect("aggregate");
+            let mut got = Annotations::new();
+            if let Some((aggregation, at)) = on_histogram(&query).left_out() {
+                use pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info;
+                got.info_at(at, histogram_ignored_in_aggregation_info(aggregation));
+            }
+            let told = |notes: &Annotations| notes.as_strings(&query, 0, 0);
+            assert_eq!(told(&got), told(&want), "{query}");
+            assert_eq!(told(&want).1.len(), usize::from(op != "limitk"), "{query}");
+        }
+        for op in ["topk", "bottomk", "limitk"] {
+            for read_in in [format!("{op}(3, m * 2)"), format!("{op}(3, rate(m[5m]))")] {
+                assert_eq!(on_histogram(&read_in), OnHistogram::ReadIn, "{read_in}");
+            }
+        }
+    }
+
+    /// **T-P5a-1**: `sum` and `avg` over a plain selector are offered with
+    /// their op, over a range and at an instant.
+    #[test]
+    fn t_p5a_1_a_sum_and_an_average_over_a_selector_are_offered() {
+        for (query, op) in [
+            ("sum by (status) (m)", RangeAggOp::Sum),
+            ("sum(m)", RangeAggOp::Sum),
+            ("avg without (instance) (m)", RangeAggOp::Avg),
+            ("avg(m)", RangeAggOp::Avg),
+        ] {
+            for query_params in [range_params(), params(1_000, 1_000, 0)] {
+                let offered = shape(query, query_params, true)
+                    .unwrap_or_else(|| panic!("{query} was declined"));
+                assert_eq!(offered.op, OverGroup::Fold(op), "{query}");
+            }
+        }
+        // Not a plain selector: declined for that, as `max` is.
+        assert_declines(
+            &[
+                "histogram_count(sum(m))",
+                "sum({__name__=\"m\", __name__!~\"x\"})",
+            ],
+            NodeDecline::Selector,
+        );
+    }
+
+    /// The steps a node was offered with, as `op number`, `number op` when
+    /// the number is on the left, `bool` marked.
+    fn steps_text(steps: &ScalarSteps) -> String {
+        let written = steps.iter().map(|step| {
+            let op = format!("{:?}{}", step.op, if step.bool_modifier { "?" } else { "" });
+            if step.number_on_left {
+                format!("{:?} {op}", step.number)
+            } else {
+                format!("{op} {:?}", step.number)
+            }
+        });
+        written.collect::<Vec<_>>().join(", ")
+    }
+
+    /// **T-P5c-1**: the numbers inside an aggregate are read into the node's
+    /// steps, in the order they are applied, over a plain selector and over a
+    /// range function; the node's op is the fold whatever the aggregation;
+    /// what is not such a number declines, or is no candidate.
+    #[test]
+    fn t_p5c_1_the_numbers_inside_an_aggregate_are_its_steps() {
+        for (inside, want, drops_name) in [
+            ("X * 8", "Mul 8.0", true),
+            ("8 / X", "8.0 Div", true),
+            ("X / 1024 / 1024", "Div 1024.0, Div 1024.0", true),
+            ("X / (1024 * 1024)", "Div 1048576.0", true),
+            ("X / 2 ^ 30", "Div 1073741824.0", true),
+            ("2 - (X + 1) * 3", "Add 1.0, Mul 3.0, 2.0 Sub", true),
+            ("-X", "Mul -1.0", true),
+            ("X * -0", "Mul -0.0", true),
+            ("X > 0.01", "Gt 0.01", false),
+            ("0.01 < X", "0.01 Lt", false),
+            ("X != 0 < 5", "Ne 0.0, Lt 5.0", false),
+            ("X > bool 0.01", "Gt? 0.01", true),
+            ("(X > 1) * 8", "Gt 1.0, Mul 8.0", true),
+            ("X * 8 == Inf", "Mul 8.0, Eq inf", true),
+            ("X != NaN", "Ne NaN", false),
+        ] {
+            for (op, fold) in [
+                ("sum", RangeAggOp::Sum),
+                ("avg", RangeAggOp::Avg),
+                ("min", RangeAggOp::Min),
+                ("max", RangeAggOp::Max),
+                ("count", RangeAggOp::Count),
+                ("group", RangeAggOp::Group),
+                ("stddev", RangeAggOp::Stddev),
+                ("stdvar", RangeAggOp::Stdvar),
+                (
+                    "quantile",
+                    RangeAggOp::Quantile(Phi::of(0.9).expect("a quantile")),
+                ),
+            ] {
+                let param = if op == "quantile" { "0.9, " } else { "" };
+                let over = |leaf: &str| format!("{param}{}", inside.replace('X', leaf));
+                let query = format!("{op} by (status) ({})", over("m"));
+                for query_params in [range_params(), params(1_000, 1_000, 0)] {
+                    let offered = shape(&query, query_params, true)
+                        .unwrap_or_else(|| panic!("{query} was declined"));
+                    assert_eq!(offered.op, OverGroup::Fold(fold), "{query}");
+                    assert_eq!(steps_text(&offered.leaf.steps), want, "{query}");
+                    assert_eq!(offered.leaf.steps.drops_name(), drops_name, "{query}");
+                }
+                let query = format!("{op} by (status) ({})", over("rate(m[5m])"));
+                let range = the_fold(nodes(&query, range_params()), &query);
+                assert_eq!(
+                    (range.op, steps_text(&range.leaf.steps)),
+                    (OverGroup::Fold(fold), want.into())
+                );
+            }
+        }
+        // With no number a node is what it was.
+        let plain = shape("max(m)", range_params(), true).expect("eligible");
+        assert_eq!(
+            (plain.op, plain.leaf.steps),
+            (OverGroup::Fold(RangeAggOp::Max), ScalarSteps::NONE)
+        );
+
+        for (queries, want) in [
+            (
+                &[
+                    "sum(m % 2)",
+                    "count(2 ^ m)",
+                    "sum((m atan2 1) * 8)",
+                    "max(rate(m[5m]) % 2)",
+                ][..],
+                NodeDecline::Operator,
+            ),
+            (
+                &["quantile(2, m * 2)", "topk(0, m * 2)"],
+                NodeDecline::Aggregation,
+            ),
+            (
+                &["sum(mad_over_time(m[5m]) * 2)"],
+                NodeDecline::RangeFunction,
+            ),
+            (
+                &["sum by (__name__) (rate(m[5m]) * 8)"],
+                NodeDecline::NameGrouping,
+            ),
+        ] {
+            assert_declines(queries, want);
+        }
+        for (query, want) in [
+            ("sum(m * time())", NodeDecline::Parameter),
+            ("sum(m * scalar(n))", NodeDecline::Parameter),
+            ("sum(m * pi())", NodeDecline::Parameter),
+            ("sum(abs(m) * 2)", NodeDecline::Function),
+            ("sum(m * 8 * n * o)", NodeDecline::Operator),
+            ("sum(m * 8 / n % 2)", NodeDecline::Operator),
+        ] {
+            assert_eq!(
+                verdict_of_query(query, &[]).map(|_| ()),
+                Err(want),
+                "{query}"
+            );
+        }
+        // `step()` and its kind are numbers once the query is planned.
+        let experimental = PlanParams {
+            experimental_functions: true,
+            ..range_params()
+        };
+        let offered = shape("sum(m * step())", experimental, true).expect("eligible");
+        let step_secs = experimental.step_ms as f64 / 1000.0;
+        assert_eq!(
+            steps_text(&offered.leaf.steps),
+            format!("Mul {step_secs:?}")
+        );
+        // Outside the aggregate a number is the evaluator's.
+        let outside = shape("sum(m) * 8", range_params(), true).expect("eligible");
+        assert!(outside.leaf.steps.is_empty());
+    }
+
+    /// **T-P6a-1**: `stddev`, `stdvar` and `quantile` are offered with their
+    /// op over a plain selector, a range function and a join; `quantile` with
+    /// a constant parameter from 0 to 1, and with no other.
+    #[test]
+    fn t_p6a_1_a_deviation_and_a_quantile_are_offered() {
+        let quantile =
+            |number: f64| RangeAggOp::Quantile(Phi::of(number).expect("a number from 0 to 1"));
+        for (aggregate, op) in [
+            ("stddev", RangeAggOp::Stddev),
+            ("stdvar", RangeAggOp::Stdvar),
+            ("quantile 0.9, ", quantile(0.9)),
+            ("quantile 0, ", quantile(0.)),
+            ("quantile 1, ", quantile(1.)),
+            ("quantile 95 / 100, ", quantile(0.95)),
+            ("quantile (1 - 0.01), ", quantile(1. - 0.01)),
+            ("quantile 2 > bool 1, ", quantile(1.)),
+        ] {
+            let (name, param) = aggregate.split_once(' ').unwrap_or((aggregate, ""));
+            for grouping in ["", "by (job) ", "without (i) "] {
+                let query = |over: &str| format!("{name} {grouping}({param}{over})");
+                let plain = the_fold(nodes(&query("m"), range_params()), &query("m"));
+                assert_eq!(plain.op, OverGroup::Fold(op), "{}", query("m"));
+                for over in ["rate(m[5m])", "irate(m[5m])", "increase(m[5m])"] {
+                    let query = query(over);
+                    let range = the_fold(nodes(&query, params(1_000, 1_000, 0)), &query);
+                    assert_eq!(range.op, OverGroup::Fold(op), "{query}");
+                }
+                let joined = query("rate(m[5m]) / on (i) rate(n[5m])");
+                let join = join_of(&joined, &[]);
+                assert_eq!(join.op, OverGroup::Fold(op), "{joined}");
+            }
+        }
+        // The evaluator answers these: a number out of range without the
+        // members and with a warning, a histogram trim of two numbers with
+        // its error; the last three may change with the step.
+        for param in [
+            "2",
+            "1.0000000000000002",
+            "1 </ 2",
+            "-0.1",
+            "NaN",
+            "Inf",
+            "-Inf",
+            "scalar(x)",
+            "time()",
+            "1 / scalar(x)",
+        ] {
+            for over in ["m", "rate(m[5m])", "rate(m[5m]) + rate(n[5m])"] {
+                assert_declines(
+                    &[&format!("quantile by (job) ({param}, {over})")],
+                    NodeDecline::Aggregation,
+                );
+            }
+        }
+        // Declined for what they are over, as `sum` is.
+        assert_declines(
+            &[
+                "stddev({__name__=\"m\", __name__!~\"x\"})",
+                "quantile(0.9, rate({__name__=\"m\", __name__!~\"x\"}[5m]))",
+            ],
+            NodeDecline::Selector,
+        );
+        assert_declines(
+            &[
+                "stdvar(mad_over_time(m[5m]))",
+                "quantile(0.9, mad_over_time(m[5m]))",
+            ],
+            NodeDecline::RangeFunction,
+        );
+        assert_declines(
+            &["stddev by (__name__) (rate(m[5m]))"],
+            NodeDecline::NameGrouping,
+        );
     }
 
     /// An instant query is eligible and answers a one-point grid.
     #[test]
     fn an_instant_query_is_a_one_point_grid() {
-        let s = shape("max by (status) (m)", params(1_000, 1_000, 0), true).expect("eligible");
-        assert!(s.instant);
+        let pushed = shape("max by (status) (m)", params(1_000, 1_000, 0), true).expect("eligible");
         assert_eq!(
-            s.grid,
+            pushed.leaf.grid,
             Grid {
                 start_ms: 1_000,
                 step_ms: 1,
                 points: 1,
-                lookback_ms: DEFAULT_LOOKBACK_MS,
+                later_ms: Some(0),
+                one_window: true,
             }
         );
     }
 
     #[test]
     fn a_range_query_grid_counts_its_step_boundaries() {
-        let s = shape("max by (status) (m)", range_params(), true).expect("eligible");
-        assert!(!s.instant);
-        assert_eq!(s.grid.points, 241);
-        assert_eq!(s.grid.step_ms, 15_000);
+        let pushed = shape("max by (status) (m)", range_params(), true).expect("eligible");
+        assert_eq!(pushed.leaf.grid.points, 241);
+        assert_eq!(pushed.leaf.grid.step_ms, 15_000);
     }
 
     /// Criterion 8: the overflow boundary, at a request the API admits.
@@ -1592,291 +1977,88 @@ mod tests {
                 .and_then(|x| x.checked_add(step_ms)),
             Some(i64::MAX)
         );
-        let mut p = params(start_ms, end_ms, step_ms);
-        p.lookback_ms = lookback_ms;
-        assert_eq!(grid_of(&p), None, "the database's numerator wraps here");
+        let mut plan_params = params(start_ms, end_ms, step_ms);
+        plan_params.lookback_ms = lookback_ms;
+        assert_eq!(
+            data_grid(&plan_params, plan_params.lookback_ms),
+            None,
+            "the database's numerator wraps here"
+        );
 
-        let mut q = params(start_ms, end_ms - step_ms, step_ms);
-        q.lookback_ms = lookback_ms;
-        let grid = grid_of(&q).expect("one step lower, the numerator fits");
+        let mut lower_params = params(start_ms, end_ms - step_ms, step_ms);
+        lower_params.lookback_ms = lookback_ms;
+        let grid = data_grid(&lower_params, lower_params.lookback_ms)
+            .expect("one step lower, the numerator fits");
         assert_eq!(grid.points, 9_222);
     }
 
-    fn ls(pairs: &[(&str, &str)]) -> pulsus_model::LabelSet {
-        pulsus_model::LabelSet::from_verbatim(
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    /// The members of one concrete name, `m`, as `members_of` builds them.
-    fn resolution(pairs: &[(u128, &[(&str, &str)])]) -> Vec<Member> {
-        members_of(
-            &LabelledResolution::Series(
-                pairs
-                    .iter()
-                    .map(|(fp, l)| (Fingerprint::from_raw(*fp), ls(l)))
-                    .collect(),
-            ),
-            "m",
-        )
-        .expect("a fingerprint list")
-    }
-
-    fn shape_for(q: &str) -> GroupedShape {
-        shape(q, range_params(), true).expect("eligible")
-    }
-
-    #[test]
-    fn group_ids_follow_the_evaluators_own_group_key() {
-        let s = shape_for("max by (status) (m)");
-        let r = resolution(&[
-            (3, &[("status", "500"), ("instance", "c")]),
-            (1, &[("status", "200"), ("instance", "a")]),
-            (4, &[("status", "500"), ("instance", "d")]),
-            (2, &[("status", "200"), ("instance", "b")]),
-        ]);
-        let push = decide(&s, &r, s.grid).expect("pushed");
-        // Ascending fingerprints, gids assigned in that order.
-        assert_eq!(push.fingerprints, [1, 2, 3, 4].map(Fingerprint::from_raw));
-        assert_eq!(push.gids, vec![0, 0, 1, 1]);
-        assert_eq!(
-            push.groups,
-            vec![
-                (
-                    Labels::new([("status".to_string(), "200".to_string())]),
-                    None
-                ),
-                (
-                    Labels::new([("status".to_string(), "500".to_string())]),
-                    None
-                ),
-            ]
-        );
-    }
-
-    /// `without` and bare partition differently from `by`, and the
-    /// difference reaches the statement only through `gids`.
-    #[test]
-    fn without_and_bare_partition_by_their_own_rule() {
-        let r = resolution(&[
-            (1, &[("status", "200"), ("instance", "a")]),
-            (2, &[("status", "200"), ("instance", "a")]),
-            (3, &[("status", "500"), ("instance", "a")]),
-            (4, &[("status", "500"), ("instance", "a")]),
-        ]);
-        let bare = decide(&shape_for("count(m)"), &r, range_grid()).expect("pushed");
-        assert_eq!(bare.gids, vec![0, 0, 0, 0]);
-        assert_eq!(bare.groups.len(), 1);
-
-        let without =
-            decide(&shape_for("count without (status) (m)"), &r, range_grid()).expect("pushed");
-        assert_eq!(without.gids, vec![0, 0, 0, 0]);
-
-        let by = decide(&shape_for("count by (status) (m)"), &r, range_grid()).expect("pushed");
-        assert_eq!(by.gids, vec![0, 0, 1, 1]);
-    }
-
-    /// `by (__name__)` reads the selector's concrete metric name into the
-    /// group key's name channel, which is what the output's `__name__`
-    /// comes from.
-    #[test]
-    fn by_dunder_name_carries_the_metric_name_into_the_group_key() {
-        let s = shape_for("max by (__name__) (m)");
-        let r = resolution(&[(1, &[("a", "x")]), (2, &[("a", "y")])]);
-        let push = decide(&s, &r, s.grid).expect("pushed");
-        assert_eq!(
-            push.groups,
-            vec![(Labels::default(), Some("m".to_string()))]
-        );
-    }
-
     fn range_grid() -> Grid {
-        grid_of(&range_params()).expect("grid")
+        data_grid(&range_params(), DEFAULT_LOOKBACK_MS).expect("grid")
     }
 
+    /// **T-P4a-14 (b)**: a steps node is read by index with no cursor and
+    /// allocates exactly what cloning each step allocates; a spans node
+    /// gets one cursor.
     #[test]
-    fn a_sql_fallback_resolution_declines() {
-        let s = shape_for("max by (status) (m)");
-        let r = LabelledResolution::SqlFallback {
-            sql: "SELECT fingerprint FROM metric_series".to_string(),
-            reason: crate::FallbackReason::ColdCache,
-        };
-        assert_eq!(
-            members_of(&r, "m").and_then(|members| decide(&s, &members, s.grid)),
-            Err(DeclineReason::ResolutionNotFingerprints)
-        );
-    }
-
-    /// The threshold, at its boundary: four series in two groups is
-    /// exactly `2 * groups` and is taken; three in two is not.
-    #[test]
-    fn the_threshold_is_series_at_least_twice_groups() {
-        let s = shape_for("max by (status) (m)");
-        let four = resolution(&[
-            (1, &[("status", "200")]),
-            (2, &[("status", "200")]),
-            (3, &[("status", "500")]),
-            (4, &[("status", "500")]),
-        ]);
-        assert!(decide(&s, &four, s.grid).is_ok());
-        let three = resolution(&[
-            (1, &[("status", "200")]),
-            (2, &[("status", "200")]),
-            (3, &[("status", "500")]),
-        ]);
-        assert_eq!(
-            decide(&s, &three, s.grid),
-            Err(DeclineReason::TooFewSeriesPerGroup)
-        );
-    }
-
-    /// `max by (instance) (m)` over one series per instance is one group
-    /// per series — the case the threshold exists to decline.
-    #[test]
-    fn one_group_per_series_declines() {
-        let s = shape_for("max by (instance) (m)");
-        let r = resolution(&[
-            (1, &[("instance", "a")]),
-            (2, &[("instance", "b")]),
-            (3, &[("instance", "c")]),
-        ]);
-        assert_eq!(
-            decide(&s, &r, s.grid),
-            Err(DeclineReason::TooFewSeriesPerGroup)
-        );
-    }
-
-    /// An empty resolution passes the threshold and yields an empty push:
-    /// zero fingerprints, so no statement.
-    #[test]
-    fn an_empty_resolution_pushes_nothing_and_declines_nothing() {
-        let s = shape_for("max by (status) (m)");
-        let push = decide(&s, &resolution(&[]), s.grid).expect("pushed");
-        assert!(push.fingerprints.is_empty());
-        assert!(push.groups.is_empty());
-    }
-
-    /// [`fold`] with a token that never fires — every test below is
-    /// about the reduction, not about cancellation, and the one test
-    /// that IS about cancellation calls `fold` directly with a live one.
-    fn folded(
-        push: &GroupedPush,
-        chunks: Vec<Vec<Run>>,
-        annotations: &mut Annotations,
-    ) -> QueryValue {
-        fold(push, chunks, annotations, &CancelToken::never()).expect("the token never fires")
-    }
-
-    /// The fold's cancellation checkpoint is REACHED **at each of its two
-    /// positions independently** — and each case fails if only its own
-    /// checkpoint is removed.
-    ///
-    /// The two checkpoints guard different loops, and a case that merely
-    /// sets the flag and folds something ordinary cannot tell them apart:
-    /// with the per-run check deleted the expansion finishes and the
-    /// per-GROUP check answers the same `Cancelled`, so the test stays
-    /// green while the expansion — the large half of the work, and the
-    /// whole reason for the offload — has become uncancellable. Measured:
-    /// that is exactly what happened to the first version of this test.
-    ///
-    /// So each case is shaped so the OTHER checkpoint cannot be reached:
-    ///
-    /// ```text
-    ///   case            groups  runs   the other loop           removing
-    ///                                                           its own check
-    ///   per-run              0     1   emit walks 0 groups      -> Ok(empty)
-    ///   per-group            1     0   no run to check          -> Ok(empty)
-    /// ```
-    ///
-    /// **The zero-group and zero-run shapes are chosen to isolate a
-    /// checkpoint, not because a query produces them.** A zero-run fold
-    /// does ship — it is what a statement returning nothing folds to —
-    /// while a zero-group push does not; both are legal inputs to this
-    /// function, and what the case asserts is where the check sits.
-    #[test]
-    fn each_cancellation_checkpoint_is_reached_on_its_own() {
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let token = CancelToken::new(std::sync::Arc::clone(&flag));
-        let cases: [(&str, usize, Vec<Vec<Run>>); 2] = [
-            (
-                "the per-run checkpoint",
-                0,
-                vec![vec![run(0, 0, 2, 1.0, Some(1))]],
-            ),
-            ("the per-group checkpoint", 1, Vec::new()),
-        ];
-        for (what, groups, chunks) in cases {
-            let push = push_of(GroupedOp::Max, groups, 3, false);
-            let mut annos = Annotations::new();
-            match fold(&push, chunks.clone(), &mut annos, &token) {
-                Err(PromqlError::Cancelled) => {}
-                other => panic!("{what}: a live flag must stop the fold, got {other:?}"),
-            }
-            // The same input with the flag CLEAR answers normally, so the
-            // case above stopped on the token and not on its shape.
-            flag.store(false, std::sync::atomic::Ordering::Relaxed);
-            let mut annos = Annotations::new();
-            let v = fold(&push, chunks, &mut annos, &token)
-                .unwrap_or_else(|e| panic!("{what}: a clear flag must answer, got {e:?}"));
-            assert!(
-                matrix_bits(v).is_empty(),
-                "{what}: this shape answers an empty matrix when it is not cancelled"
-            );
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn t_p4a_14_a_steps_node_reads_as_before() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let steps: Vec<Vec<InstantSample>> = (0..361i64)
+            .map(|i| {
+                (0..20)
+                    .map(|group| InstantSample {
+                        labels: Labels::new([("g".to_string(), group.to_string())]),
+                        metric_name: None,
+                        drop_name: false,
+                        t_ms: 1_000 + 10 * i,
+                        v: (i * group) as f64,
+                        h: None,
+                    })
+                    .collect()
+            })
+            .collect();
+        alloc_meter::watch();
+        let mut want = Vec::new();
+        for step in &steps {
+            want.push(step.to_vec());
         }
-    }
-
-    /// And the checkpoints do not fire when the token is clear, on an
-    /// input that really does produce an answer — so the two isolating
-    /// shapes above have not quietly become the only thing covered.
-    #[test]
-    fn a_clear_token_folds_the_whole_answer() {
-        let push = push_of(GroupedOp::Max, 1, 3, false);
-        let mut annos = Annotations::new();
-        let v = fold(
-            &push,
-            vec![vec![run(0, 0, 2, 1.0, Some(1))]],
-            &mut annos,
-            &CancelToken::never(),
-        )
-        .expect("a token that never fires");
-        assert_eq!(
-            matrix_bits(v)[0].1.len(),
-            3,
-            "three points, one per grid index"
-        );
+        let clone_count = alloc_meter::count();
+        drop(want);
+        let clone_peak = alloc_meter::stop();
+        let node = PushedNode {
+            start_ms: 1_000,
+            step_ms: 10,
+            answer: pulsus_promql::NodeAnswer::Steps(steps),
+            annotations: Annotations::new(),
+        };
+        let mut cursors = pulsus_promql::NodeCursors::default();
+        alloc_meter::watch();
+        let mut got = Vec::new();
+        for i in 0..361i64 {
+            got.push(node.vector_at(1_000 + 10 * i, &mut cursors).expect("point"));
+        }
+        let read_count = alloc_meter::count();
+        drop(got);
+        let read_peak = alloc_meter::stop();
+        assert_eq!((read_count, read_peak), (clone_count, clone_peak));
+        assert!(cursors.is_empty(), "a steps node has no cursor");
+        let points = (0..10).map(|gi| (gi, 1.0)).collect();
+        let grid = Grid {
+            start_ms: 1_000,
+            step_ms: 10,
+            points: 10,
+            later_ms: Some(0),
+            one_window: false,
+        };
+        let spans = runs_node(&over_one("max(m)"), grid, vec![RunsRow { sn: 1, points }]);
+        for i in 0..10i64 {
+            spans
+                .vector_at(1_000 + 10 * i, &mut cursors)
+                .expect("point");
+        }
+        assert_eq!(cursors.len(), 1);
     }
 
     // ---------------------------------------------------------- the fold
-
-    fn push_of(op: GroupedOp, groups: usize, points: u32, instant: bool) -> GroupedPush {
-        GroupedPush {
-            op,
-            selector: 0,
-            metric_name: Some("m".to_string()),
-            fingerprints: Vec::new(),
-            gids: Vec::new(),
-            groups: (0..groups)
-                .map(|i| {
-                    (
-                        Labels::new([("g".to_string(), i.to_string())]),
-                        None::<String>,
-                    )
-                })
-                .collect(),
-            grid: Grid {
-                start_ms: 1_000,
-                step_ms: 10,
-                points,
-                lookback_ms: DEFAULT_LOOKBACK_MS,
-            },
-            expr_pos: 7,
-            instant,
-        }
-    }
 
     /// The one fixed histogram shape these tests need — a value, not a
     /// shape under test.
@@ -1899,272 +2081,26 @@ mod tests {
         }
     }
 
-    fn run(gid: u32, gi_start: u32, gi_end: u32, agg: f64, flags: Option<u8>) -> Run {
-        Run {
-            gid,
-            gi_start,
-            gi_end,
-            agg,
-            flags,
-        }
-    }
-
-    /// One matrix series' labels and its points, values as raw bit
-    /// patterns so NaN compares equal to NaN.
-    type MatrixBits = Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>;
-
-    fn matrix_bits(v: QueryValue) -> MatrixBits {
-        let QueryValue::Matrix(m) = v else {
-            panic!("expected a matrix, got {v:?}");
-        };
-        m.into_iter()
-            .map(|s| {
-                (
-                    s.labels.into_vec(),
-                    s.points
-                        .into_iter()
-                        .map(|p| (p.t_ms, p.v.to_bits()))
-                        .collect(),
-                )
-            })
-            .collect()
-    }
-
-    /// **The flags fold is bitwise.** One float-only group spanning two
-    /// chunks returns `flags = 1` from each; `1 | 1` keeps bit 0 set and
-    /// the group is emitted, where `1 + 1 = 2` reads as histogram-only
-    /// and drops it.
-    #[test]
-    fn two_float_only_chunks_of_one_group_keep_the_group() {
-        let push = push_of(GroupedOp::Max, 1, 1, false);
-        let mut annos = Annotations::new();
-        let v = folded(
-            &push,
-            vec![
-                vec![run(0, 0, 0, 500.0, Some(1))],
-                vec![run(0, 0, 0, 501.0, Some(1))],
-            ],
-            &mut annos,
-        );
-        assert_eq!(
-            matrix_bits(v),
-            vec![(
-                vec![("g".to_string(), "0".to_string())],
-                vec![(1_000, 501.0f64.to_bits())]
-            )]
-        );
-    }
-
-    /// The extremum fold is the reference's replacement rule: a NaN
-    /// member never displaces a number, whichever order the chunks
-    /// arrive in.
-    #[test]
-    fn a_nan_member_never_displaces_a_number() {
-        for chunks in [
-            vec![
-                vec![run(0, 0, 0, f64::NAN, Some(1))],
-                vec![run(0, 0, 0, 3.0, Some(1))],
-            ],
-            vec![
-                vec![run(0, 0, 0, 3.0, Some(1))],
-                vec![run(0, 0, 0, f64::NAN, Some(1))],
-            ],
-        ] {
-            let push = push_of(GroupedOp::Max, 1, 1, false);
-            let mut annos = Annotations::new();
-            assert_eq!(
-                matrix_bits(folded(&push, chunks, &mut annos))[0].1,
-                vec![(1_000, 3.0f64.to_bits())]
-            );
-        }
-    }
-
-    /// An all-NaN group answers the payload its LAST member in fold order
-    /// carried, which is the highest fingerprint — never a manufactured
-    /// NaN.
-    #[test]
-    fn an_all_nan_group_answers_its_last_members_payload() {
-        let first = f64::from_bits(0x7FF8_0000_0000_0001);
-        let last = f64::from_bits(0x7FF8_0000_0000_0002);
-        let push = push_of(GroupedOp::Max, 1, 1, false);
-        let mut annos = Annotations::new();
-        let v = folded(
-            &push,
-            vec![
-                vec![run(0, 0, 0, first, Some(1))],
-                vec![run(0, 0, 0, last, Some(1))],
-            ],
-            &mut annos,
-        );
-        assert_eq!(matrix_bits(v)[0].1, vec![(1_000, last.to_bits())]);
-    }
-
-    /// A group with no float member at a grid index is dropped under
-    /// `min`/`max` — the reference's not-seen rule — and the
-    /// ignored-histogram info is raised once.
-    #[test]
-    fn a_histogram_only_group_is_dropped_and_annotated_once() {
-        let push = push_of(GroupedOp::Max, 2, 1, false);
-        let mut annos = Annotations::new();
-        let v = folded(
-            &push,
-            vec![vec![
-                run(0, 0, 0, 42.0, Some(3)),
-                run(1, 0, 0, 0.0, Some(2)),
-            ]],
-            &mut annos,
-        );
-        assert_eq!(
-            matrix_bits(v),
-            vec![(
-                vec![("g".to_string(), "0".to_string())],
-                vec![(1_000, 42.0f64.to_bits())]
-            )]
-        );
-        let (warnings, infos) = annos.base_messages();
-        assert!(warnings.is_empty());
-        assert_eq!(
-            infos,
-            vec!["PromQL info: ignored histogram in max aggregation"]
-        );
-    }
-
-    /// `count` sums its chunks' partial counts; `group` answers 1
-    /// wherever any chunk covered the index; neither raises an
-    /// annotation for a histogram member, because neither ignores one.
-    #[test]
-    fn count_sums_its_chunks_and_group_answers_one() {
-        let push = push_of(GroupedOp::Count, 1, 1, false);
-        let mut annos = Annotations::new();
-        let v = folded(
-            &push,
-            vec![
-                vec![run(0, 0, 0, 500.0, None)],
-                vec![run(0, 0, 0, 1.0, None)],
-            ],
-            &mut annos,
-        );
-        assert_eq!(matrix_bits(v)[0].1, vec![(1_000, 501.0f64.to_bits())]);
-        assert_eq!(annos.base_messages(), (Vec::new(), Vec::new()));
-
-        let push = push_of(GroupedOp::Group, 1, 1, false);
-        let mut annos = Annotations::new();
-        let v = folded(&push, vec![vec![run(0, 0, 0, 1.0, None)]], &mut annos);
-        assert_eq!(matrix_bits(v)[0].1, vec![(1_000, 1.0f64.to_bits())]);
-    }
-
-    /// A run covers every grid index between its ends, and a group absent
-    /// from a stretch contributes no point there — the gap the unpushed
-    /// route produces by the lookback expiring.
-    #[test]
-    fn a_run_expands_to_its_grid_indices_and_a_gap_stays_a_gap() {
-        let push = push_of(GroupedOp::Max, 1, 5, false);
-        let mut annos = Annotations::new();
-        let v = folded(
-            &push,
-            vec![vec![run(0, 0, 1, 7.0, Some(1)), run(0, 3, 4, 9.0, Some(1))]],
-            &mut annos,
-        );
-        assert_eq!(
-            matrix_bits(v)[0].1,
-            vec![
-                (1_000, 7.0f64.to_bits()),
-                (1_010, 7.0f64.to_bits()),
-                (1_030, 9.0f64.to_bits()),
-                (1_040, 9.0f64.to_bits()),
-            ]
-        );
-    }
-
-    /// An instant query's answer is a vector stamped at the grid's one
-    /// point.
-    #[test]
-    fn an_instant_query_folds_to_a_vector() {
-        let mut push = push_of(GroupedOp::Max, 1, 1, true);
-        push.grid.step_ms = 1;
-        let mut annos = Annotations::new();
-        let QueryValue::Vector(v) =
-            folded(&push, vec![vec![run(0, 0, 0, 5.0, Some(1))]], &mut annos)
-        else {
-            panic!("expected a vector");
-        };
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].t_ms, 1_000);
-        assert_eq!(v[0].v.to_bits(), 5.0f64.to_bits());
-        assert!(!v[0].drop_name);
-    }
-
-    /// Our histogram-ignored annotation set is the one
-    /// `pulsus_promql::eval::aggregation::aggregate` produces for the
-    /// same shape — checked against that function rather than against a
-    /// sentence in this file.
-    #[test]
-    fn the_annotation_set_matches_the_evaluators_own() {
-        for (op, agg_op) in [
-            (GroupedOp::Max, AggOp::Max),
-            (GroupedOp::Min, AggOp::Min),
-            (GroupedOp::Count, AggOp::Count),
-            (GroupedOp::Group, AggOp::Group),
-        ] {
-            let vector = vec![
-                InstantSample {
-                    labels: Labels::new([("g".to_string(), "0".to_string())]),
-                    metric_name: Some("m".to_string()),
-                    drop_name: false,
-                    t_ms: 1_000,
-                    v: 42.0,
-                    h: None,
-                },
-                InstantSample {
-                    labels: Labels::new([("g".to_string(), "0".to_string())]),
-                    metric_name: Some("m".to_string()),
-                    drop_name: false,
-                    t_ms: 1_000,
-                    v: 0.0,
-                    h: Some(Box::new(one_histogram())),
-                },
-            ];
-            let mut reference = Annotations::new();
-            pulsus_promql::eval::aggregation::aggregate(
-                agg_op,
-                &vector,
-                None,
-                None,
-                pulsus_promql::eval::aggregation::AggPos {
-                    expr_pos: 7,
-                    param_pos: 0,
-                    self_pos: 0,
-                },
-                &mut reference,
-            )
-            .expect("aggregate");
-
-            let push = push_of(op, 1, 1, false);
-            let mut ours = Annotations::new();
-            // A group with a float member and a histogram member: flags
-            // bit 0 AND bit 1 for the extremum templates, no flags column
-            // at all for the counting ones.
-            let flags = matches!(op, GroupedOp::Min | GroupedOp::Max).then_some(3);
-            folded(&push, vec![vec![run(0, 0, 0, 42.0, flags)]], &mut ours);
-            assert_eq!(ours.base_messages(), reference.base_messages(), "{op:?}");
-        }
-    }
-
     // ------------------------------------------------------ issue #579
 
     const ISSUE_QUERY: &str = "sum by (mode) (rate(node_cpu_seconds_total[5m])) / on() \
                                group_left count(count by (cpu)(node_cpu_seconds_total)) * 100";
 
-    fn plan_of(q: &str, p: PlanParams) -> QueryPlan {
-        pulsus_promql::plan(&parse(q).expect("parse"), p).expect("plan")
+    fn plan_of(query: &str, plan_params: PlanParams) -> QueryPlan {
+        pulsus_promql::plan(&parse(query).expect("parse"), plan_params).expect("plan")
     }
 
-    fn nodes(q: &str, p: PlanParams) -> Vec<PushShape> {
-        pushed_nodes(&plan_of(q, p), &p, &cfg(true))
+    fn nodes(query: &str, plan_params: PlanParams) -> Vec<PushShape> {
+        pushed_nodes(&plan_of(query, plan_params), &plan_params, true)
     }
 
-    fn verdicts(q: &str, p: PlanParams) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
-        node_verdicts(&plan_of(q, p), &p, &cfg(true), &HashMap::new())
+    fn verdicts(query: &str, plan_params: PlanParams) -> Vec<Verdict> {
+        node_verdicts(
+            &plan_of(query, plan_params),
+            &plan_params,
+            true,
+            &HashMap::new(),
+        )
     }
 
     /// T5: the issue's query pushes two nodes — shape A at `sum`, shape B
@@ -2175,24 +2111,44 @@ mod tests {
         let got = nodes(ISSUE_QUERY, range_params());
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0].self_pos, 0, "sum is the first node in written order");
-        let PushKind::Range(a) = &got[0].kind else {
+        let Stage::Fold(range_shape) = &got[0].kind else {
             panic!("sum over rate is shape A: {got:?}");
         };
         assert_eq!(
-            (a.op, a.func, a.selector, a.range_ms),
-            (RangeAggOp::Sum, PushedRangeFn::Rate, 0, 300_000)
+            (
+                range_shape.op,
+                range_shape.leaf.value,
+                range_shape.leaf.selector,
+                range_shape.leaf.range_ms
+            ),
+            (
+                OverGroup::Fold(RangeAggOp::Sum),
+                LeafValue::Window(PushedRangeFn::Rate),
+                0,
+                300_000
+            )
         );
-        assert_eq!(a.metric_name.as_deref(), Some("node_cpu_seconds_total"));
-        assert_eq!(a.grid, range_grid());
+        assert_eq!(
+            range_shape.leaf.metric_name.as_deref(),
+            Some("node_cpu_seconds_total")
+        );
+        assert_eq!(range_shape.leaf.grid, range_grid());
         let inner = ISSUE_QUERY.find("count by (cpu)").expect("inner count");
         assert_eq!(got[1].self_pos, inner);
-        let PushKind::Instant(b) = &got[1].kind else {
+        let Stage::Fold(plain) = &got[1].kind else {
             panic!("the inner count is shape B: {got:?}");
         };
-        assert_eq!((b.op, b.selector), (GroupedOp::Count, 1));
+        assert_eq!(
+            (plain.op, plain.leaf.value, plain.leaf.selector),
+            (
+                OverGroup::Fold(RangeAggOp::Count),
+                LeafValue::LastReading,
+                1
+            )
+        );
     }
 
-    /// Every one of the five aggregations over every one of the three
+    /// Every one of the six aggregations over every one of the three
     /// functions, under every grouping form but `by (__name__)`, is shape A.
     #[test]
     fn every_covered_shape_is_a_range_node() {
@@ -2202,20 +2158,25 @@ mod tests {
             ("count", RangeAggOp::Count),
             ("min", RangeAggOp::Min),
             ("max", RangeAggOp::Max),
+            ("group", RangeAggOp::Group),
         ] {
-            for (f, func) in [
+            for (name, func) in [
                 ("rate", PushedRangeFn::Rate),
                 ("irate", PushedRangeFn::Irate),
                 ("increase", PushedRangeFn::Increase),
             ] {
                 for grouping in ["by (mode) ", "by (cpu) ", "without (cpu) ", ""] {
-                    let q = format!("{agg} {grouping}({f}(m[5m]))");
-                    let got = nodes(&q, range_params());
-                    assert_eq!(got.len(), 1, "{q}: {got:?}");
-                    let PushKind::Range(r) = &got[0].kind else {
-                        panic!("{q}: {got:?}");
+                    let query = format!("{agg} {grouping}({name}(m[5m]))");
+                    let got = nodes(&query, range_params());
+                    assert_eq!(got.len(), 1, "{query}: {got:?}");
+                    let Stage::Fold(range_shape) = &got[0].kind else {
+                        panic!("{query}: {got:?}");
                     };
-                    assert_eq!((r.op, r.func), (op, func), "{q}");
+                    assert_eq!(
+                        (range_shape.op, range_shape.leaf.value),
+                        (OverGroup::Fold(op), LeafValue::Window(func)),
+                        "{query}"
+                    );
                 }
             }
         }
@@ -2226,10 +2187,14 @@ mod tests {
     fn shape_b_is_pushed_at_any_node() {
         let got = nodes("max by (status) (m) + max by (status) (n)", range_params());
         assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got.iter().all(|n| matches!(
-            n.kind,
-            PushKind::Instant(GroupedShape {
-                op: GroupedOp::Max,
+        assert!(got.iter().all(|node| matches!(
+            node.kind,
+            Stage::Fold(LeafShape {
+                op: OverGroup::Fold(RangeAggOp::Max),
+                leaf: Leaf {
+                    value: LeafValue::LastReading,
+                    ..
+                },
                 ..
             })
         )));
@@ -2244,22 +2209,182 @@ mod tests {
     /// node inside one is pushed.
     #[test]
     fn nothing_inside_a_subquery_is_pushed() {
-        for q in [
+        for query in [
             "max_over_time(sum(rate(m[5m]))[10m:1m])",
             "max_over_time(max by (status) (m)[10m:1m])",
         ] {
-            assert!(nodes(q, range_params()).is_empty(), "{q}");
+            assert!(nodes(query, range_params()).is_empty(), "{query}");
+        }
+    }
+
+    /// The one pushed node of `query`, whatever its shape, and its sides'
+    /// grids.
+    fn shifted_grids(query: &str, plan_params: PlanParams) -> (Grid, Vec<Grid>) {
+        let mut found = nodes(query, plan_params);
+        assert_eq!(found.len(), 1, "{query}: {found:?}");
+        match found.remove(0).kind {
+            Stage::Fold(shape) => (shape.leaf.grid, vec![shape.leaf.grid]),
+            Stage::Join(join) => (join.grid(), join.sides().map(|side| side.grid).to_vec()),
+        }
+    }
+
+    /// **T-P7b-1** (issue #989 step P7b): a shifted selector's grid is in
+    /// data time: `offset` moves the start and keeps the step and the points;
+    /// `@` is one point, answered at every step of a range query and at the
+    /// one step of an instant query.
+    #[test]
+    fn t_p7b_1_a_shift_is_the_grids() {
+        const START: i64 = 1_782_907_200_000;
+        const AT: i64 = 1_782_900_000_000;
+        let range = range_params();
+        let instant = params(START, START, 0);
+        for (shift, request, want) in [
+            ("", range, (START, 15_000, 241, Some(0))),
+            (
+                " offset 1h",
+                range,
+                (START - 3_600_000, 15_000, 241, Some(3_600_000)),
+            ),
+            (" offset -7ms", range, (START + 7, 15_000, 241, Some(-7))),
+            (" @ 1782900000", range, (AT, 1, 1, None)),
+            (" @ 1782900000 offset 1m", range, (AT - 60_000, 1, 1, None)),
+            (" offset -1m @ 1782900000", range, (AT + 60_000, 1, 1, None)),
+            (" @ start()", range, (START, 1, 1, None)),
+            (" @ end()", range, (START + 3_600_000, 1, 1, None)),
+            (
+                " offset 1h",
+                instant,
+                (START - 3_600_000, 1, 1, Some(3_600_000)),
+            ),
+            (" @ 1782900000", instant, (AT, 1, 1, Some(START - AT))),
+            (
+                " @ end() offset 1m",
+                instant,
+                (START - 60_000, 1, 1, Some(60_000)),
+            ),
+        ] {
+            for query in [
+                format!("sum by (job) (m{shift})"),
+                format!("max(rate(m[5m]{shift}))"),
+                format!("sum(rate(m[5m]{shift}) / rate(n[5m]{shift}))"),
+                format!("stddev(m{shift})"),
+                format!("stdvar(rate(m[5m]{shift}))"),
+                format!("quantile(0.9, rate(m[5m]{shift}) / rate(n[5m]{shift}))"),
+            ] {
+                let (grid, sides) = shifted_grids(&query, request);
+                let got = (grid.start_ms, grid.step_ms, grid.points, grid.later_ms);
+                assert_eq!(got, want, "{query}");
+                assert!(sides.iter().all(|side| *side == grid), "{query}: {sides:?}");
+            }
+        }
+    }
+
+    /// **T-P7b-2**: a join's grid is its first side's that is not pinned,
+    /// and each side keeps its own.
+    #[test]
+    fn t_p7b_2_a_joins_grid_is_its_first_side_with_steps() {
+        let later = |query: &str| {
+            let (grid, sides) = shifted_grids(query, range_params());
+            let sides: Vec<_> = sides.iter().map(|side| side.later_ms).collect();
+            (grid.later_ms, sides)
+        };
+        for (lhs, rhs, want) in [
+            ("", " offset 1w", (Some(0), [Some(0), Some(604_800_000)])),
+            (
+                " offset 1w",
+                "",
+                (Some(604_800_000), [Some(604_800_000), Some(0)]),
+            ),
+            (" @ end()", " offset 1s", (Some(1_000), [None, Some(1_000)])),
+            (" offset 1s", " @ end()", (Some(1_000), [Some(1_000), None])),
+            (" @ start()", " @ end()", (None, [None, None])),
+        ] {
+            let query = format!("sum(rate(m[5m]{lhs}) / rate(n[5m]{rhs}))");
+            assert_eq!(later(&query), (want.0, want.1.to_vec()), "{query}");
+        }
+        let (grid, _) = shifted_grids(
+            "sum(rate(m[5m] @ start()) / rate(n[5m] @ end()))",
+            range_params(),
+        );
+        assert_eq!(
+            grid.start_ms,
+            range_params().start_ms,
+            "both pinned: the first"
+        );
+    }
+
+    /// **T-P7b-4**: a shift that takes a time past what the database's
+    /// arithmetic holds is declined, as an unshifted request's is.
+    #[test]
+    fn t_p7b_4_a_shift_past_the_arithmetic_is_declined() {
+        let far = params(i64::MIN + 1_000_000, i64::MIN + 2_000_000, 1_000);
+        let late = params(i64::MAX - 2_000_000, i64::MAX - 1_000_000, 1_000);
+        for (query, request) in [
+            ("sum(m offset 1h)", far),
+            ("sum(rate(m[5m] offset 1h))", far),
+            // The shift fits; the window's start does not.
+            ("sum(m offset 15m)", far),
+            ("sum(rate(m[5m] offset 15m))", far),
+            ("sum(rate(m[5m]) / rate(n[5m] offset 1h))", far),
+            ("sum(m offset -1h)", late),
+            ("sum(rate(m[5m] offset -1h) / rate(n[5m]))", late),
+        ] {
+            let told = verdicts(query, request);
+            assert!(
+                told.iter()
+                    .any(|verdict| refused(verdict) == Some(NodeDecline::GridOverflow)),
+                "{query}: {told:?}"
+            );
+        }
+    }
+
+    /// **T-P7b-5**: a shift does not make a subquery's selector one the
+    /// database reads.
+    #[test]
+    fn t_p7b_5_a_shifted_subquery_stays_here() {
+        for query in [
+            "max_over_time(sum(rate(m[5m] offset 1h))[10m:1m])",
+            "max_over_time(sum(m @ 1782907200)[10m:1m] offset 1h)",
+            "sum(rate(m[10m:1m] offset 1h))",
+            "sum(rate(m[10m:1m] @ 1782907200))",
+        ] {
+            assert!(nodes(query, range_params()).is_empty(), "{query}");
+        }
+    }
+
+    /// **T-P7b-12**: what still stays here with a shift says why, as it does
+    /// without one.
+    #[test]
+    fn t_p7b_12_a_shifted_decline_names_its_reason() {
+        for shift in ["", " offset 1h", " @ 1782907200"] {
+            for (query, want) in [
+                (
+                    format!("sum by (__name__) (rate(m[5m]{shift}))"),
+                    NodeDecline::NameGrouping,
+                ),
+                (
+                    format!("sum(rate(m[5m]{shift}) % rate(n[5m]))"),
+                    NodeDecline::Operator,
+                ),
+                (
+                    format!("sum(rate(m[5m]{shift}) + fill(0) rate(n[5m]))"),
+                    NodeDecline::Matching,
+                ),
+                (format!("quantile(2, m{shift})"), NodeDecline::Aggregation),
+            ] {
+                assert_declines(&[&query], want);
+            }
         }
     }
 
     fn assert_declines(cases: &[&str], want: NodeDecline) {
-        for q in cases {
-            let p = range_params();
-            assert!(nodes(q, p).is_empty(), "{q} was pushed");
-            let v = verdicts(q, p);
+        for query in cases {
+            let plan_params = range_params();
+            assert!(nodes(query, plan_params).is_empty(), "{query} was pushed");
+            let told = verdicts(query, plan_params);
             assert!(
-                v.iter().any(|(_, r)| *r == Err(want)),
-                "{q}: the verdicts {v:?} do not name {want:?}"
+                told.iter().any(|verdict| refused(verdict) == Some(want)),
+                "{query}: the verdicts {told:?} do not name {want:?}"
             );
         }
     }
@@ -2270,13 +2395,11 @@ mod tests {
     fn f1_other_aggregations_decline_and_name_it() {
         assert_declines(
             &[
-                "stddev by (mode) (rate(m[5m]))",
-                "stdvar by (mode) (rate(m[5m]))",
-                "quantile by (mode) (0.5, rate(m[5m]))",
-                "topk by (mode) (3, rate(m[5m]))",
-                "bottomk by (mode) (3, rate(m[5m]))",
-                "group by (mode) (rate(m[5m]))",
-                "sum by (mode) (m)",
+                "quantile by (mode) (2, rate(m[5m]))",
+                "limit_ratio by (mode) (0.5, rate(m[5m]))",
+                "topk by (mode) (0, rate(m[5m]))",
+                "quantile by (mode) (2, m)",
+                "limitk by (mode) (0, m)",
             ],
             NodeDecline::Aggregation,
         );
@@ -2288,14 +2411,237 @@ mod tests {
     fn f2_other_range_functions_decline_and_name_it() {
         assert_declines(
             &[
-                "sum by (mode) (delta(m[5m]))",
-                "sum by (mode) (max_over_time(m[5m]))",
-                "sum by (mode) (deriv(m[5m]))",
-                "sum by (mode) (resets(m[5m]))",
-                "sum by (mode) (quantile_over_time(0.5, m[5m]))",
+                "sum by (mode) (mad_over_time(m[5m]))",
+                "group by (mode) (first_over_time(m[5m]))",
+                "sum by (mode) (ts_of_max_over_time(m[5m]))",
+                "sum by (mode) (double_exponential_smoothing(m[5m], 0.5, 0.5))",
+                "sum by (mode) (quantile_over_time(scalar(n), m[5m]))",
+                "sum by (mode) (quantile_over_time(time(), m[5m]))",
+                "sum by (mode) (quantile_over_time(-0.1, m[5m]))",
+                "sum by (mode) (quantile_over_time(1.1, m[5m]))",
+                "sum by (mode) (quantile_over_time(NaN, m[5m]))",
+                "sum by (mode) (predict_linear(m[5m], scalar(n)))",
+                "sum by (mode) (predict_linear(m[5m], Inf))",
+                "sum by (mode) (predict_linear(m[5m], NaN))",
             ],
             NodeDecline::RangeFunction,
         );
+    }
+
+    /// **T-P7a-1** (issue #989 step P7a): the sixteen range functions
+    /// ClickHouse computes, each with its function and the number it is
+    /// given, alone and on either side of a join, over a range and at an
+    /// instant. The list is written here, not taken from the table.
+    #[test]
+    fn t_p7a_1_each_range_function_has_its_own() {
+        for (inside, name, number) in [
+            ("max_over_time(X)", "Max", None),
+            ("min_over_time(X)", "Min", None),
+            ("sum_over_time(X)", "Sum", None),
+            ("count_over_time(X)", "Count", None),
+            ("last_over_time(X)", "Last", None),
+            ("present_over_time(X)", "Present", None),
+            ("quantile_over_time(0.9, X)", "Quantile", Some(0.9)),
+            ("quantile_over_time(0, X)", "Quantile", Some(0.)),
+            ("quantile_over_time(95 / 100, X)", "Quantile", Some(0.95)),
+            ("changes(X)", "Changes", None),
+            ("resets(X)", "Resets", None),
+            ("idelta(X)", "InstantDelta", None),
+            ("avg_over_time(X)", "Avg", None),
+            ("stddev_over_time(X)", "Stddev", None),
+            ("stdvar_over_time(X)", "Stdvar", None),
+            ("delta(X)", "Delta", None),
+            ("deriv(X)", "Deriv", None),
+            (
+                "predict_linear(X, 4 * 3600)",
+                "PredictLinear",
+                Some(14_400.),
+            ),
+            ("predict_linear(X, -60)", "PredictLinear", Some(-60.)),
+        ] {
+            let grid = |func: PushedRangeFn| match func {
+                PushedRangeFn::Grid(call) => (call.func.name, call.parameter),
+                other => panic!("{inside}: {other:?}"),
+            };
+            let of = |range: &str| inside.replace('X', range);
+            for query_params in [range_params(), params(1_000_000, 1_000_000, 0)] {
+                for op in [
+                    "sum", "avg", "count", "min", "max", "group", "stddev", "stdvar", "quantile",
+                ] {
+                    let first = if op == "quantile" { "0.5, " } else { "" };
+                    let query = format!("{op} by (mode) ({first}{})", of("m[5m]"));
+                    let got = nodes(&query, query_params);
+                    let [
+                        PushShape {
+                            kind: Stage::Fold(range),
+                            ..
+                        },
+                    ] = &got[..]
+                    else {
+                        panic!("{query}: {got:?}");
+                    };
+                    let func = range.leaf.value.windowed().expect("a range function");
+                    assert_eq!(grid(func), (name, number), "{query}");
+                    assert_eq!(range.leaf.range_ms, 300_000, "{query}");
+                    let drops = range.leaf.drops_name();
+                    assert_eq!(drops, inside != "last_over_time(X)", "{query}");
+                }
+                for (query, side) in [
+                    (format!("sum({} / rate(n[5m]))", of("m[5m]")), 0),
+                    (format!("sum(rate(n[5m]) - {})", of("m[5m]")), 1),
+                ] {
+                    let got = nodes(&query, query_params);
+                    let [
+                        PushShape {
+                            kind: Stage::Join(join),
+                            ..
+                        },
+                    ] = &got[..]
+                    else {
+                        panic!("{query}: {got:?}");
+                    };
+                    assert_eq!(
+                        grid(
+                            join.sides()[side]
+                                .value
+                                .windowed()
+                                .expect("a range function")
+                        ),
+                        (name, number),
+                        "{query}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// **T-P7a-2**: what does not change with the function: an aggregation no
+    /// statement computes, a grouping by the name, and a range over a
+    /// subquery, each declined for its own reason.
+    #[test]
+    fn t_p7a_2_the_other_conditions_hold_for_each_range_function() {
+        assert_declines(
+            &[
+                "limit_ratio(0.5, max_over_time(m[5m]))",
+                "quantile(2, delta(m[5m]))",
+                "limitk(0, first_over_time(m[5m]) - rate(n[5m]))",
+            ],
+            NodeDecline::Aggregation,
+        );
+        // Two range functions are a candidate, whichever they are.
+        assert_declines(
+            &[
+                "sum(first_over_time(m[5m]) - rate(n[5m]))",
+                "sum(max_over_time(m[5m]) / mad_over_time(n[5m]))",
+            ],
+            NodeDecline::RangeFunction,
+        );
+        assert_declines(
+            &["max by (__name__) (last_over_time(m[5m]))"],
+            NodeDecline::NameGrouping,
+        );
+        assert_declines(
+            &[
+                "max(max_over_time(m[1h:1m]))",
+                "sum(max_over_time(m[5m:1m]) / rate(m[5m]))",
+            ],
+            NodeDecline::Selector,
+        );
+        // An operator beside it that no statement computes.
+        assert_declines(&["sum(max_over_time(m[5m]) % 2)"], NodeDecline::Operator);
+    }
+
+    /// **T-P7a-7**: `predict_linear`'s seconds run from the step asked, so
+    /// they are the longer by an `offset`, alone and in a join; `@` puts each
+    /// step at another distance, but for an instant, which has the one.
+    /// `delta` and a quantile are given the same under any.
+    #[test]
+    fn t_p7a_7_an_offset_is_added_to_the_seconds_ahead() {
+        let instant = params(1_000_000, 1_000_000, 0);
+        for (inside, query_params, want) in [
+            (
+                "predict_linear(m[5m] offset 1h, 60)",
+                range_params(),
+                Some(Some(3_660.)),
+            ),
+            (
+                "predict_linear(m[5m] offset -90s, 60)",
+                range_params(),
+                Some(Some(-30.)),
+            ),
+            ("predict_linear(m[5m] @ 900, 60)", range_params(), None),
+            ("predict_linear(m[5m] @ 900, 60)", instant, Some(Some(160.))),
+            (
+                "predict_linear(m[5m] @ 900 offset 1m, 60)",
+                instant,
+                Some(Some(220.)),
+            ),
+            ("delta(m[5m] offset 1h)", range_params(), Some(None)),
+            ("delta(m[5m] @ 900)", range_params(), Some(None)),
+            (
+                "quantile_over_time(0.9, m[5m] @ 900)",
+                range_params(),
+                Some(Some(0.9)),
+            ),
+        ] {
+            for query in [
+                format!("sum({inside})"),
+                format!("sum(rate(n[5m]) - {inside})"),
+            ] {
+                let given = match &nodes(&query, query_params)[..] {
+                    [] => None,
+                    [shape] => match &shape.kind {
+                        Stage::Fold(range) => range.leaf.value.windowed(),
+                        Stage::Join(join) => join.rhs.value.windowed(),
+                    },
+                    other => panic!("{query}: {other:?}"),
+                };
+                let given = given.map(|func| match func {
+                    PushedRangeFn::Grid(call) => call.parameter,
+                    other => panic!("{query}: {other:?}"),
+                });
+                assert_eq!(given, want, "{query}");
+                if want.is_none() {
+                    let told = verdicts(&query, query_params);
+                    let declined = |verdict: &super::super::stage::Verdict| {
+                        matches!(verdict,
+                        Err(refused) if refused.why == NodeDecline::RangeFunction)
+                    };
+                    assert!(told.iter().any(declined), "{told:?}");
+                }
+            }
+        }
+    }
+
+    /// **T-P7a-3**: the range functions whose value grows with their range
+    /// are scaled back to the one asked, as the evaluator scales them, and
+    /// no other.
+    #[test]
+    fn t_p7a_3_a_rounded_range_is_scaled_for_the_functions_that_grow_with_it() {
+        for (inside, scaled) in [
+            ("increase(m[2m15s])", true),
+            ("sum_over_time(m[2m15s])", true),
+            ("rate(m[2m15s])", false),
+            ("avg_over_time(m[2m15s])", false),
+            ("max_over_time(m[2m15s])", false),
+            ("last_over_time(m[2m15s])", false),
+            ("delta(m[2m15s])", false),
+        ] {
+            let mut plan = plan_of(&format!("sum({inside} + rate(n[2m15s]))"), range_params());
+            for sel in &mut plan.selectors {
+                sel.range_ms = Some(300_000);
+            }
+            let told = verdicts_at(&plan, &[]);
+            let Some(Ok(PushShape {
+                kind: Stage::Join(join),
+                ..
+            })) = told.first()
+            else {
+                panic!("{inside}: {told:?}");
+            };
+            let want = scaled.then_some(135_000f64 / 300_000f64);
+            assert_eq!(join.lhs.scale, want, "{inside}");
+        }
     }
 
     /// T5, F3: a selector that is not plain.
@@ -2303,12 +2649,9 @@ mod tests {
     fn f3_selectors_that_are_not_plain_decline_and_name_it() {
         assert_declines(
             &[
-                "sum by (mode) (rate(m[5m] offset 5m))",
-                "sum by (mode) (rate(m[5m] @ 1782907200))",
                 "sum by (mode) (rate(m[5m:1m]))",
                 "sum by (mode) (rate({__name__=\"m\", __name__!~\"x\"}[5m]))",
                 "histogram_count(sum by (mode) (rate(m[5m])))",
-                "max by (status) (m offset 5m)",
             ],
             NodeDecline::Selector,
         );
@@ -2333,204 +2676,33 @@ mod tests {
     #[test]
     fn f8_a_grid_that_would_overflow_declines_and_names_it() {
         let end_ms = i64::MAX - 5_000_000_000_000;
-        let p = params(end_ms - 10_000_000_000_000, end_ms, 10_000_000_000);
-        let q = "sum by (mode) (rate(m[200y]))";
-        assert!(nodes(q, p).is_empty(), "{q} was pushed");
+        let plan_params = params(end_ms - 10_000_000_000_000, end_ms, 10_000_000_000);
+        let query = "sum by (mode) (rate(m[200y]))";
+        assert!(nodes(query, plan_params).is_empty(), "{query} was pushed");
         assert!(
-            verdicts(q, p)
+            verdicts(query, plan_params)
                 .iter()
-                .any(|(_, r)| *r == Err(NodeDecline::GridOverflow)),
-            "{q}: {:?}",
-            verdicts(q, p)
+                .any(|verdict| refused(verdict) == Some(NodeDecline::GridOverflow)),
+            "{query}: {:?}",
+            verdicts(query, plan_params)
         );
         // The same grid with a range the arithmetic holds is pushed.
-        assert_eq!(nodes("sum by (mode) (rate(m[5m]))", p).len(), 1);
+        assert_eq!(nodes("sum by (mode) (rate(m[5m]))", plan_params).len(), 1);
     }
 
     /// The flag gates both shapes, and with it off there is no verdict to
     /// report either.
     #[test]
     fn the_flag_off_pushes_no_node_of_either_shape() {
-        let p = range_params();
-        let plan = plan_of(ISSUE_QUERY, p);
-        assert!(pushed_nodes(&plan, &p, &cfg(false)).is_empty());
-        assert!(node_verdicts(&plan, &p, &cfg(false), &HashMap::new()).is_empty());
+        let plan_params = range_params();
+        let plan = plan_of(ISSUE_QUERY, plan_params);
+        assert!(pushed_nodes(&plan, &plan_params, false).is_empty());
+        assert!(node_verdicts(&plan, &plan_params, false, &HashMap::new()).is_empty());
     }
 
-    fn range_shape_for(q: &str) -> RangeShape {
-        match nodes(q, range_params()).into_iter().next().map(|n| n.kind) {
-            Some(PushKind::Range(r)) => r,
-            other => panic!("{q} is not shape A: {other:?}"),
-        }
-    }
-
-    /// Issue #579 part 3: a shape-A node is pushed whatever the resolution
-    /// — the statement reads the selector's ID statement — and carries the
-    /// selector's name and grouping for it.
-    #[test]
-    fn a_range_node_is_pushed_without_a_member_list() {
-        let s = range_shape_for("sum by (mode) (rate(m[5m]))");
-        let push = decide_range(&s);
-        assert_eq!(push.metric_name.as_deref(), Some("m"));
-        assert_eq!(
-            push.grouping,
-            Some(Grouping {
-                without: false,
-                labels: vec!["mode".to_string()],
-            })
-        );
-        assert_eq!((push.op, push.func), (RangeAggOp::Sum, PushedRangeFn::Rate));
-        assert_eq!(push.range_ms, 300_000);
-        assert_eq!(push.grid, s.grid);
-    }
-
-    fn range_push(points: u32) -> RangePush {
-        RangePush {
-            op: RangeAggOp::Sum,
-            func: PushedRangeFn::Rate,
-            selector: 0,
-            metric_name: Some("m".to_string()),
-            grouping: None,
-            grid: Grid {
-                start_ms: 1_000,
-                step_ms: 10,
-                points,
-                lookback_ms: DEFAULT_LOOKBACK_MS,
-            },
-            range_ms: 300_000,
-        }
-    }
-
-    fn row(mode: &str, gi: u32, agg: f64) -> super::super::grouped_rows::RangeAggRow {
-        super::super::grouped_rows::RangeAggRow {
-            gid: vec![("mode".to_string(), mode.to_string())],
-            gi,
-            agg: Some(agg),
-        }
-    }
-
-    fn sentinel(agg: f64) -> super::super::grouped_rows::RangeAggRow {
-        super::super::grouped_rows::RangeAggRow {
-            gid: vec![(String::new(), String::new())],
-            gi: 0,
-            agg: Some(agg),
-        }
-    }
-
-    /// Rows are placed by `(gid, gi)`, never by position; the sentinel is
-    /// picked out by its key wherever it arrives; each step's vector is in
-    /// label order, carries the step's time and `drop_name`; and a chunk's
-    /// `gi` is offset by its first grid index.
-    #[test]
-    fn range_rows_are_placed_by_group_and_index() {
-        // "user" arrives first: the output order is the labels', not the
-        // rows'.
-        let push = range_push(4);
-        let chunks = vec![
-            (
-                0,
-                vec![
-                    sentinel(0.0),
-                    row("user", 1, 2.0),
-                    row("idle", 0, 3.0),
-                    row("user", 0, 1.0),
-                ],
-            ),
-            (2, vec![row("idle", 1, 5.0), sentinel(0.0)]),
-        ];
-        let RangeOutcome::Node(node) =
-            range_node(&push, chunks, true, &CancelToken::never()).expect("read")
-        else {
-            panic!("no histogram sample was counted");
-        };
-        assert_eq!((node.start_ms, node.step_ms), (1_000, 10));
-        let got: Vec<Vec<(String, i64, u64, bool)>> = node
-            .steps
-            .iter()
-            .map(|v| {
-                v.iter()
-                    .map(|s| {
-                        (
-                            s.labels.get("mode").unwrap_or("").to_string(),
-                            s.t_ms,
-                            s.v.to_bits(),
-                            s.drop_name,
-                        )
-                    })
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                vec![
-                    ("idle".to_string(), 1_000, 3.0f64.to_bits(), true),
-                    ("user".to_string(), 1_000, 1.0f64.to_bits(), true),
-                ],
-                vec![("user".to_string(), 1_010, 2.0f64.to_bits(), true)],
-                vec![],
-                vec![("idle".to_string(), 1_030, 5.0f64.to_bits(), true)],
-            ]
-        );
-    }
-
-    /// F6: any chunk's sentinel counting a histogram sample discards the
-    /// node's answer.
-    #[test]
-    fn a_sentinel_counting_histograms_discards_the_answer() {
-        let push = range_push(2);
-        let chunks = vec![
-            (0, vec![row("user", 0, 1.0), sentinel(0.0)]),
-            (1, vec![sentinel(20.0)]),
-        ];
-        match range_node(&push, chunks, true, &CancelToken::never()).expect("read") {
-            RangeOutcome::Histograms(n) => assert_eq!(n, 20),
-            RangeOutcome::Node(n) => panic!("histograms were counted, got {n:?}"),
-        }
-    }
-
-    /// A shape-B node's runs become one vector per grid index, with the
-    /// fold's annotations carried on the node.
-    #[test]
-    fn instant_runs_become_one_vector_per_index() {
-        let push = push_of(GroupedOp::Max, 2, 3, false);
-        let node = instant_node(
-            &push,
-            vec![vec![run(1, 0, 2, 7.0, Some(1)), run(0, 1, 1, 9.0, Some(3))]],
-            &CancelToken::never(),
-        )
-        .expect("fold");
-        let got: Vec<Vec<(String, i64, u64)>> = node
-            .steps
-            .iter()
-            .map(|v| {
-                v.iter()
-                    .map(|s| {
-                        (
-                            s.labels.get("g").unwrap_or("").to_string(),
-                            s.t_ms,
-                            s.v.to_bits(),
-                        )
-                    })
-                    .collect()
-            })
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                vec![("1".to_string(), 1_000, 7.0f64.to_bits())],
-                vec![
-                    ("0".to_string(), 1_010, 9.0f64.to_bits()),
-                    ("1".to_string(), 1_010, 7.0f64.to_bits()),
-                ],
-                vec![("1".to_string(), 1_020, 7.0f64.to_bits())],
-            ]
-        );
-        assert!(node.steps.iter().flatten().all(|s| !s.drop_name));
-        assert_eq!(
-            node.annotations.base_messages().1,
-            vec!["PromQL info: ignored histogram in max aggregation"]
-        );
+    /// The aggregate `query` over the one selector it has.
+    fn over_one(query: &str) -> LeafShape {
+        the_fold(nodes(query, range_params()), query)
     }
 
     // ------------------------------------------------ issue #579 part 2
@@ -2540,24 +2712,24 @@ mod tests {
     /// (__name__)` over a range function stays F4.
     #[test]
     fn multi_name_selectors_are_pushed() {
-        let p = range_params();
-        for q in [
+        let plan_params = range_params();
+        for query in [
             "count by (__name__) ({__name__=~\"a.+\"})",
             "count({job=\"x\"})",
         ] {
-            let got = nodes(q, p);
-            assert_eq!(got.len(), 1, "{q}: {got:?}");
+            let got = nodes(query, plan_params);
+            assert_eq!(got.len(), 1, "{query}: {got:?}");
             assert!(
-                matches!(got[0].kind, PushKind::Instant(_)),
-                "{q} is shape B: {got:?}"
+                matches!(&got[0].kind, Stage::Fold(shape) if shape.leaf.value == LeafValue::LastReading),
+                "{query} is shape B: {got:?}"
             );
         }
-        let q = "sum(rate({__name__=~\"a.+\"}[5m]))";
-        let got = nodes(q, p);
-        assert_eq!(got.len(), 1, "{q}: {got:?}");
+        let query = "sum(rate({__name__=~\"a.+\"}[5m]))";
+        let got = nodes(query, plan_params);
+        assert_eq!(got.len(), 1, "{query}: {got:?}");
         assert!(
-            matches!(got[0].kind, PushKind::Range(_)),
-            "{q} is shape A: {got:?}"
+            matches!(&got[0].kind, Stage::Fold(shape) if shape.leaf.value != LeafValue::LastReading),
+            "{query} is shape A: {got:?}"
         );
         assert_declines(
             &["count({__name__=\"up\", __name__!~\"x\"})"],
@@ -2566,63 +2738,6 @@ mod tests {
         assert_declines(
             &["sum by (__name__) (rate({__name__=~\"a.+\"}[5m]))"],
             NodeDecline::NameGrouping,
-        );
-    }
-
-    fn member(fp: u128, name: &str, pairs: &[(&str, &str)]) -> Member {
-        Member {
-            fingerprint: Fingerprint::from_raw(fp),
-            metric_name: name.to_string(),
-            labels: ls(pairs),
-        }
-    }
-
-    /// T6: a node's members are ordered by `(metric_name, fingerprint)`,
-    /// and `by (__name__)` keys each member by its own name.
-    #[test]
-    fn members_of_two_names_order_by_name_then_id() {
-        let members = vec![
-            member(1, "b", &[("k", "1")]),
-            member(2, "a", &[("k", "1")]),
-            member(3, "b", &[("k", "2")]),
-            member(4, "a", &[("k", "2")]),
-        ];
-        let by_name = match nodes("count by (__name__) ({__name__=~\"a|b\"})", range_params())
-            .into_iter()
-            .next()
-            .map(|n| n.kind)
-        {
-            Some(PushKind::Instant(g)) => g,
-            other => panic!("not shape B: {other:?}"),
-        };
-        let push = decide(&by_name, &members, by_name.grid).expect("pushed");
-        assert_eq!(push.fingerprints, [2, 4, 1, 3].map(Fingerprint::from_raw));
-        assert_eq!(push.gids, vec![0, 0, 1, 1]);
-        assert_eq!(
-            push.groups,
-            vec![
-                (Labels::default(), Some("a".to_string())),
-                (Labels::default(), Some("b".to_string())),
-            ]
-        );
-    }
-
-    /// The fan-out's groups become members carrying their own name.
-    #[test]
-    fn the_fan_outs_groups_become_named_members() {
-        let groups = vec![
-            crate::metrics::labels::MetricSeriesGroup {
-                metric_name: "a".to_string(),
-                series: vec![(Fingerprint::from_raw(9), ls(&[("k", "1")]))],
-            },
-            crate::metrics::labels::MetricSeriesGroup {
-                metric_name: "b".to_string(),
-                series: vec![(Fingerprint::from_raw(1), ls(&[("k", "2")]))],
-            },
-        ];
-        assert_eq!(
-            members_of_groups(&groups),
-            vec![member(9, "a", &[("k", "1")]), member(1, "b", &[("k", "2")])]
         );
     }
 
@@ -2637,25 +2752,25 @@ mod tests {
         })
     }
 
-    fn verdicts_at(
-        plan: &QueryPlan,
-        arms: &[(SelectorId, Arm)],
-    ) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
-        let p = range_params();
-        node_verdicts(plan, &p, &cfg(true), &arms.iter().cloned().collect())
+    fn verdicts_at(plan: &QueryPlan, arms: &[(SelectorId, Arm)]) -> Vec<Verdict> {
+        let plan_params = range_params();
+        node_verdicts(plan, &plan_params, true, &arms.iter().cloned().collect())
     }
 
-    /// The one verdict of `q`'s plan under `arms`.
-    fn verdict_of_query(q: &str, arms: &[(SelectorId, Arm)]) -> Result<PushShape, NodeDecline> {
-        let v = verdicts_at(&plan_of(q, range_params()), arms);
-        assert_eq!(v.len(), 1, "{q}: {v:?}");
-        v.into_iter().next().expect("one verdict").1
+    /// The one verdict of `query`'s plan under `arms`.
+    fn verdict_of_query(query: &str, arms: &[(SelectorId, Arm)]) -> Result<PushShape, NodeDecline> {
+        let told = verdicts_at(&plan_of(query, range_params()), arms);
+        assert_eq!(told.len(), 1, "{query}: {told:?}");
+        told.into_iter()
+            .next()
+            .expect("one verdict")
+            .map_err(|refused| refused.why)
     }
 
-    fn join_of(q: &str, arms: &[(SelectorId, Arm)]) -> JoinShape {
-        match verdict_of_query(q, arms).map(|n| n.kind) {
-            Ok(PushKind::Join(j)) => j,
-            other => panic!("{q} is not shape C: {other:?}"),
+    fn join_of(query: &str, arms: &[(SelectorId, Arm)]) -> JoinShape {
+        match verdict_of_query(query, arms).map(|n| n.kind) {
+            Ok(Stage::Join(join)) => *join,
+            other => panic!("{query} is not shape C: {other:?}"),
         }
     }
 
@@ -2664,32 +2779,46 @@ mod tests {
     /// and `ignoring()` is the default matching.
     #[test]
     fn a_vector_match_under_an_aggregate_is_shape_c() {
-        let j = join_of("sum by (instance) (rate(rx[5m]) + rate(tx[5m]))", &[]);
+        let join = join_of("sum by (instance) (rate(rx[5m]) + rate(tx[5m]))", &[]);
         assert_eq!(
-            (j.op, j.bin, j.bool_modifier),
-            (RangeAggOp::Sum, pulsus_promql::BinOp::Add, false)
+            (join.op, join.bin, join.bool_modifier),
+            (OverGroup::Fold(RangeAggOp::Sum), JoinOp::Add, false)
         );
         assert_eq!(
-            (j.lhs.selector, j.lhs.metric_name.as_str(), j.lhs.func),
-            (0, "rx", PushedRangeFn::Rate)
+            (
+                join.lhs.selector,
+                join.lhs.metric_name.as_deref(),
+                join.lhs.value
+            ),
+            (0, Some("rx"), LeafValue::Window(PushedRangeFn::Rate))
         );
         assert_eq!(
-            (j.rhs.selector, j.rhs.metric_name.as_str(), j.rhs.range_ms),
-            (1, "tx", 300_000)
+            (
+                join.rhs.selector,
+                join.rhs.metric_name.as_deref(),
+                join.rhs.range_ms
+            ),
+            (1, Some("tx"), 300_000)
         );
-        assert_eq!((j.lhs.arm.clone(), j.rhs.arm.clone()), (Arm::Raw, Arm::Raw));
-        assert_eq!(j.grid, range_grid());
-        let j = join_of(
+        assert_eq!(
+            (join.lhs.arm.clone(), join.rhs.arm.clone()),
+            (Arm::Raw, Arm::Raw)
+        );
+        assert_eq!(join.grid(), range_grid());
+        let join = join_of(
             "max without (device) (irate(rx[5m]) > bool increase(tx[5m]))",
             &[(1, level_arm(0, 60_000))],
         );
-        assert!(j.bool_modifier);
+        assert!(join.bool_modifier);
         assert_eq!(
-            (j.lhs.func, j.rhs.func),
-            (PushedRangeFn::Irate, PushedRangeFn::Increase)
+            (join.lhs.value, join.rhs.value),
+            (
+                LeafValue::Window(PushedRangeFn::Irate),
+                LeafValue::Window(PushedRangeFn::Increase)
+            )
         );
         assert_eq!(
-            (j.lhs.arm.clone(), j.rhs.arm.clone()),
+            (join.lhs.arm.clone(), join.rhs.arm.clone()),
             (Arm::Raw, level_arm(0, 60_000))
         );
         for op in ["+", "-", "*", "/", "==", "!=", ">", "<", ">=", "<="] {
@@ -2697,14 +2826,42 @@ mod tests {
                 if modifier == " bool" && !matches!(op, "==" | "!=" | ">" | "<" | ">=" | "<=") {
                     continue;
                 }
-                let q = format!("count(rate(rx[5m]) {op}{modifier} rate(tx[5m]))");
-                join_of(&q, &[]);
+                for agg in ["count", "group"] {
+                    let query = format!("{agg}(rate(rx[5m]) {op}{modifier} rate(tx[5m]))");
+                    join_of(&query, &[]);
+                }
             }
         }
         let shape = verdict_of_query("sum(rate(rx[5m]) + rate(tx[5m]))", &[]).expect("pushed");
-        assert_eq!(shape.selectors(), vec![0, 1]);
-        // A child that is not two range functions is not a candidate.
-        assert!(verdicts_at(&plan_of("sum(rate(rx[5m]) + 1)", range_params()), &[]).is_empty());
+        // Issue #989 step 4.2: the one membership rule, and the candidates'
+        // owner of each selector it names.
+        assert_eq!(shape.selector_ids().collect::<Vec<_>>(), vec![0, 1]);
+        let candidates = super::super::shape::Candidates::new(verdicts_at(
+            &plan_of("sum(rate(rx[5m]) + rate(tx[5m]))", range_params()),
+            &[],
+        ));
+        let node = candidates.owner(0).expect("the join owns its left side");
+        assert!(matches!(node.kind, Stage::Join(_)), "{node:?}");
+        assert!(
+            candidates.owner(1).is_some_and(|n| std::ptr::eq(n, node)),
+            "the join owns its right side"
+        );
+        let range = verdict_of_query("sum(rate(rx[5m]))", &[]).expect("pushed");
+        assert_eq!(range.selector_ids().collect::<Vec<_>>(), vec![0]);
+        let candidates = super::super::shape::Candidates::new(verdicts_at(
+            &plan_of("sum(rate(rx[5m]))", range_params()),
+            &[],
+        ));
+        assert!(
+            candidates.owner(0).is_some(),
+            "the range node owns its selector"
+        );
+        assert!(candidates.owner(1).is_none(), "nothing else is owned");
+        // A child that is not two range functions is read in.
+        assert_eq!(
+            verdict_of_query("sum(abs(rate(rx[5m])))", &[]).map(|_| ()),
+            Err(NodeDecline::Function)
+        );
     }
 
     /// T8: a rounded `increase` side carries the evaluator's `asked / read`
@@ -2715,29 +2872,26 @@ mod tests {
         for sel in &mut plan.selectors {
             sel.range_ms = Some(300_000);
         }
-        let v = verdicts_at(&plan, &[]);
-        let Some((
-            _,
-            Ok(PushShape {
-                kind: PushKind::Join(j),
-                ..
-            }),
-        )) = v.first()
+        let told = verdicts_at(&plan, &[]);
+        let Some(Ok(PushShape {
+            kind: Stage::Join(join),
+            ..
+        })) = told.first()
         else {
-            panic!("not shape C: {v:?}");
+            panic!("not shape C: {told:?}");
         };
-        assert_eq!(j.lhs.scale, Some(135_000f64 / 300_000f64));
-        assert_eq!(j.rhs.scale, None, "rate is never scaled");
-        let j = join_of("sum(increase(rx[5m]) + increase(tx[5m]))", &[]);
-        assert_eq!((j.lhs.scale, j.rhs.scale), (None, None));
+        assert_eq!(join.lhs.scale, Some(135_000f64 / 300_000f64));
+        assert_eq!(join.rhs.scale, None, "rate is never scaled");
+        let join = join_of("sum(increase(rx[5m]) + increase(tx[5m]))", &[]);
+        assert_eq!((join.lhs.scale, join.rhs.scale), (None, None));
     }
 
     fn assert_part4_declines(cases: &[&str], arms: &[(SelectorId, Arm)], want: NodeDecline) {
-        for q in cases {
+        for query in cases {
             assert_eq!(
-                verdict_of_query(q, arms).map(|n| n.kind),
+                verdict_of_query(query, arms).map(|n| n.kind),
                 Err(want),
-                "{q} under {arms:?}"
+                "{query} under {arms:?}"
             );
         }
     }
@@ -2748,22 +2902,21 @@ mod tests {
         // D1.
         assert_part4_declines(
             &[
-                "stddev(rate(rx[5m]) + rate(tx[5m]))",
-                "topk(3, rate(rx[5m]) + rate(tx[5m]))",
+                "quantile(2, rate(rx[5m]) + rate(tx[5m]))",
+                "limit_ratio(0.5, rate(rx[5m]) + rate(tx[5m]))",
             ],
             &[],
             NodeDecline::Aggregation,
         );
         // D2.
         assert_part4_declines(
-            &["sum(rate(rx[5m]) + delta(tx[5m]))"],
+            &["sum(rate(rx[5m]) + mad_over_time(tx[5m]))"],
             &[],
             NodeDecline::RangeFunction,
         );
         // D3: not plain, or no concrete name.
         assert_part4_declines(
             &[
-                "sum(rate(rx[5m] offset 1m) + rate(tx[5m]))",
                 "sum(rate(rx[5m]) + rate({__name__=~\"p_.x_total\"}[5m]))",
                 "sum(rate({job=\"x\"}[5m]) + rate(tx[5m]))",
             ],
@@ -2782,6 +2935,8 @@ mod tests {
                 "sum(rate(rx[5m]) % rate(tx[5m]))",
                 "sum(rate(rx[5m]) ^ rate(tx[5m]))",
                 "sum(rate(rx[5m]) atan2 rate(tx[5m]))",
+                "sum(rate(rx[5m]) </ rate(tx[5m]))",
+                "sum(rate(rx[5m]) >/ rate(tx[5m]))",
             ],
             &[],
             NodeDecline::Operator,
@@ -2794,12 +2949,58 @@ mod tests {
         );
         // D8: the database's grid arithmetic would wrap on either side.
         let end_ms = i64::MAX - 5_000_000_000_000;
-        let p = params(end_ms - 10_000_000_000_000, end_ms, 10_000_000_000);
-        let q = "sum(rate(rx[5m]) + rate(tx[200y]))";
-        let v = node_verdicts(&plan_of(q, p), &p, &cfg(true), &HashMap::new());
+        let plan_params = params(end_ms - 10_000_000_000_000, end_ms, 10_000_000_000);
+        let query = "sum(rate(rx[5m]) + rate(tx[200y]))";
+        let told = node_verdicts(
+            &plan_of(query, plan_params),
+            &plan_params,
+            true,
+            &HashMap::new(),
+        );
         assert!(
-            v.iter().any(|(_, r)| *r == Err(NodeDecline::GridOverflow)),
-            "{q}: {v:?}"
+            told.iter()
+                .any(|verdict| refused(verdict) == Some(NodeDecline::GridOverflow)),
+            "{query}: {told:?}"
+        );
+    }
+
+    /// Every PromQL operator, in a fixed list, maps to one join operator or
+    /// declines (`JoinOp::of`, the one owner of the pushed operator set).
+    #[test]
+    fn every_promql_operator_maps_to_one_join_op_or_declines() {
+        use pulsus_promql::BinOp;
+        let want = [
+            (BinOp::Add, Ok(JoinOp::Add)),
+            (BinOp::Sub, Ok(JoinOp::Sub)),
+            (BinOp::Mul, Ok(JoinOp::Mul)),
+            (BinOp::Div, Ok(JoinOp::Div)),
+            (BinOp::Mod, Err(NodeDecline::Operator)),
+            (BinOp::Pow, Err(NodeDecline::Operator)),
+            (BinOp::Atan2, Err(NodeDecline::Operator)),
+            (BinOp::Eq, Ok(JoinOp::Eq)),
+            (BinOp::Ne, Ok(JoinOp::Ne)),
+            (BinOp::Lt, Ok(JoinOp::Lt)),
+            (BinOp::Le, Ok(JoinOp::Le)),
+            (BinOp::Gt, Ok(JoinOp::Gt)),
+            (BinOp::Ge, Ok(JoinOp::Ge)),
+            (BinOp::TrimUpper, Err(NodeDecline::Operator)),
+            (BinOp::TrimLower, Err(NodeDecline::Operator)),
+        ];
+        let failures: Vec<String> = want
+            .iter()
+            .filter(|(bin, w)| JoinOp::of(*bin) != *w)
+            .map(|(bin, w)| format!("{bin:?}: {:?}, want {w:?}", JoinOp::of(*bin)))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A join operator is the size of the operator it replaces, so no shape
+    /// that holds one grows.
+    #[test]
+    fn join_op_is_the_size_of_bin_op() {
+        assert_eq!(
+            std::mem::size_of::<JoinOp>(),
+            std::mem::size_of::<pulsus_promql::BinOp>()
         );
     }
 
@@ -2809,14 +3010,14 @@ mod tests {
     fn a_finest_level_arm_is_pushed() {
         let fine = level_arm(0, 60_000);
         match verdict_of_query("sum(rate(rx[5m]))", &[(0, fine.clone())]).map(|n| n.kind) {
-            Ok(PushKind::Range(r)) => assert_eq!(r.arm, fine),
+            Ok(Stage::Fold(shape)) => assert_eq!(shape.leaf.arm, fine),
             other => panic!("not shape A: {other:?}"),
         }
-        let j = join_of(
+        let join = join_of(
             "sum(rate(rx[5m]) + rate(tx[5m]))",
             &[(0, fine.clone()), (1, fine.clone())],
         );
-        assert_eq!((j.lhs.arm, j.rhs.arm), (fine.clone(), fine));
+        assert_eq!((join.lhs.arm, join.rhs.arm), (fine.clone(), fine));
     }
 
     /// **U1 (issue #18 part 2a): every arm is pushable** — a 720 s level
@@ -2826,17 +3027,21 @@ mod tests {
     fn every_arm_is_pushable() {
         for arm in [level_arm(1, 720_000), level_arm(1, 60_000)] {
             match verdict_of_query("sum(rate(rx[1h]))", &[(0, arm.clone())]).map(|n| n.kind) {
-                Ok(PushKind::Range(r)) => assert_eq!(r.arm, arm, "shape A"),
+                Ok(Stage::Fold(shape)) => assert_eq!(shape.leaf.arm, arm, "shape A"),
                 other => panic!("sum(rate(rx[1h])) under {arm:?}: {other:?}"),
             }
             for side in [0, 1] {
-                let q = "sum(rate(rx[1h]) + rate(tx[1h]))";
-                match verdict_of_query(q, &[(side, arm.clone())]).map(|n| n.kind) {
-                    Ok(PushKind::Join(j)) => {
-                        let carried = if side == 0 { j.lhs.arm } else { j.rhs.arm };
-                        assert_eq!(carried, arm, "{q}, side {side}");
+                let query = "sum(rate(rx[1h]) + rate(tx[1h]))";
+                match verdict_of_query(query, &[(side, arm.clone())]).map(|n| n.kind) {
+                    Ok(Stage::Join(join)) => {
+                        let carried = if side == 0 {
+                            join.lhs.arm
+                        } else {
+                            join.rhs.arm
+                        };
+                        assert_eq!(carried, arm, "{query}, side {side}");
                     }
-                    other => panic!("{q} under {arm:?} on side {side}: {other:?}"),
+                    other => panic!("{query} under {arm:?} on side {side}: {other:?}"),
                 }
             }
         }
@@ -2888,17 +3093,17 @@ mod tests {
                 spec(false, &["__name__", "i"], Group::OneToOne),
             ),
         ];
-        for (q, want) in cases {
-            match verdict_of_query(q, &[]).map(|n| n.kind) {
-                Ok(PushKind::Join(j)) => assert_eq!(j.matching, Some(want), "{q}"),
-                other => panic!("{q}: {other:?}"),
+        for (query, want) in cases {
+            match verdict_of_query(query, &[]).map(|n| n.kind) {
+                Ok(Stage::Join(join)) => assert_eq!(join.matching, Some(want), "{query}"),
+                other => panic!("{query}: {other:?}"),
             }
         }
-        for q in [
+        for query in [
             "sum(rate(a[5m]) + rate(b[5m]))",
             "sum(rate(a[5m]) + ignoring () rate(b[5m]))",
         ] {
-            assert_eq!(join_of(q, &[]).matching, None, "{q}");
+            assert_eq!(join_of(query, &[]).matching, None, "{query}");
         }
         assert_eq!(
             verdict_of_query("sum(rate(a[5m]) + fill(0) rate(b[5m]))", &[]).map(|n| n.kind),
@@ -2908,92 +3113,6 @@ mod tests {
         assert_eq!(
             verdict_of_query("sum(rate(a[5m]) % on (i) rate(b[5m]))", &[]).map(|n| n.kind),
             Err(NodeDecline::Operator)
-        );
-    }
-
-    /// **U3 (issue #579 part 5): the match sentinel is its own key.**
-    #[test]
-    fn the_match_sentinel_is_its_own_key() {
-        let kv = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
-        assert!(is_match_sentinel(&kv("", "match")));
-        assert!(!is_match_sentinel(&kv("", "")));
-        assert!(!is_match_sentinel(&kv("role", "match")));
-    }
-
-    /// **U3 (issue #904 part 6): the statement's group keys become the
-    /// push's groups**, a `__name__` pair as the name channel, and each run
-    /// keeps its group id.
-    #[test]
-    fn mem_keys_become_groups() {
-        let shape = GroupedShape {
-            op: GroupedOp::Count,
-            selector: 0,
-            metric_name: None,
-            grouping: Some(Grouping {
-                without: false,
-                labels: vec!["__name__".to_string(), "k1".to_string()],
-            }),
-            grid: Grid {
-                start_ms: 1_000,
-                step_ms: 10,
-                points: 3,
-                lookback_ms: DEFAULT_LOOKBACK_MS,
-            },
-            expr_pos: 0,
-            instant: false,
-        };
-        let (push, runs) = push_from_mem(
-            &shape,
-            r#"[[["__name__","a"],["k1","x"]],[["k1","y"]]]"#,
-            vec![(0, 0, 2, 3.0, 0), (1, 1, 1, 1.0, 0)],
-        )
-        .expect("keys");
-        assert_eq!(
-            push.groups,
-            vec![
-                (
-                    Labels::new([("k1".to_string(), "x".to_string())]),
-                    Some("a".to_string())
-                ),
-                (Labels::new([("k1".to_string(), "y".to_string())]), None),
-            ]
-        );
-        assert_eq!(
-            runs.iter()
-                .map(|r| (r.gid, r.gi_start, r.gi_end, r.agg.to_bits(), r.flags))
-                .collect::<Vec<_>>(),
-            vec![
-                (0, 0, 2, 3.0f64.to_bits(), None),
-                (1, 1, 1, 1.0f64.to_bits(), None)
-            ]
-        );
-    }
-
-    /// **U4 (issue #904 part 6): the series sentinel is not a group.**
-    #[test]
-    fn the_series_sentinel_is_not_a_group() {
-        let push = range_push(1);
-        let series = super::super::grouped_rows::RangeAggRow {
-            gid: vec![(String::new(), "series".to_string())],
-            gi: 0,
-            agg: Some(7.0),
-        };
-        let RangeOutcome::Node(node) = range_node(
-            &push,
-            vec![(0, vec![series, row("user", 0, 2.0)])],
-            true,
-            &CancelToken::never(),
-        )
-        .expect("read") else {
-            panic!("no histogram sample was counted");
-        };
-        assert_eq!(node.steps.len(), 1);
-        assert_eq!(node.steps[0].len(), 1, "one group: {:?}", node.steps);
-        assert_eq!(node.steps[0][0].labels.get("mode"), Some("user"));
-        assert!(
-            node.steps.iter().flatten().all(|s| s.v != 7.0),
-            "{:?}",
-            node.steps
         );
     }
 }

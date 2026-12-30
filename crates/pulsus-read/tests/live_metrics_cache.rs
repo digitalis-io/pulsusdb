@@ -28,7 +28,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, Idempotency, QuerySettings, Row};
 use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, floor_to_activity_bucket};
-use pulsus_read::metrics::sql::{historical_resolution_query, historical_series_subquery};
+use pulsus_read::metrics::render::series::{
+    historical_resolution_query, historical_series_subquery,
+};
 use pulsus_read::{
     DataWindow, LabelCache, LabelCacheConfig, LabelMatcher, MatchOp, Resolution, SeriesResolver,
 };

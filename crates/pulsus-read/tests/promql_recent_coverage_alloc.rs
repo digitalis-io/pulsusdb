@@ -168,7 +168,7 @@ async fn one_series_of_an_18000_series_metric_is_answered_within_the_limit() {
     let engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(db, true),
+        engine_config(db),
     )
     .with_recent(Arc::clone(&route));
 
