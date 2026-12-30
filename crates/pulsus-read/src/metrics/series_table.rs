@@ -6,19 +6,31 @@ use std::collections::HashMap;
 
 use pulsus_model::Fingerprint;
 use pulsus_promql::{Grouping, KeptLabels, Labels, group_order};
+use xxhash_rust::xxh3::xxh3_128;
 
 use super::grouped::{LeafShape, by_name};
 use super::pair_table::{NumberedSide, PairTable, SideNumbering, SideRule};
 
 /// A leaf's series numbered from 1 in the order the evaluator adds them
 /// (name, then ID), and the group each is in, numbered from 1 in the order
-/// the evaluator answers them (labels).
+/// the evaluator answers them (labels); a pick's groups in any order.
 #[derive(Debug, PartialEq)]
 pub struct SeriesTable {
     pub ids: Vec<Fingerprint>,
     /// Each series' group.
     pub grouped: Vec<u32>,
+    /// The groups' labels, none for a pick.
     groups: Vec<GroupKey>,
+    /// For a pick, whose numbers are its series'.
+    results: Option<Box<Results>>,
+}
+
+/// Issue #989 step P6b: each series' labels and the place of its metric among
+/// `names`, in the order of their numbers.
+#[derive(Debug, PartialEq)]
+struct Results {
+    series: Vec<(GroupKey, u32)>,
+    names: Vec<String>,
 }
 
 /// One group's labels in a single allocation, in label order: a group that
@@ -33,14 +45,26 @@ impl std::borrow::Borrow<[u8]> for GroupKey {
 }
 
 impl GroupKey {
+    pub(super) fn of(key: &[u8]) -> Self {
+        GroupKey(key.into())
+    }
+
     /// A name or a value: its length, then its bytes.
     pub(super) fn put(out: &mut Vec<u8>, text: &str) {
         out.extend_from_slice(&(text.len() as u32).to_le_bytes());
         out.extend_from_slice(text.as_bytes());
     }
 
-    /// The number of `key` among those `seen`, from 0 as they are met.
-    pub(super) fn number(seen: &mut HashMap<GroupKey, u32>, key: &[u8]) -> u32 {
+    /// The number of `key` among those `seen`, from 0 as they are met. A pick
+    /// tells no group: the hash of its group's labels stands for them.
+    pub(super) fn number(seen: &mut HashMap<GroupKey, u32>, key: &[u8], picks: bool) -> u32 {
+        let hash;
+        let key = if picks {
+            hash = xxh3_128(key).to_le_bytes();
+            &hash[..]
+        } else {
+            key
+        };
         if let Some(number) = seen.get(key) {
             return *number;
         }
@@ -120,6 +144,10 @@ impl<'g> Wanted<'g> {
     /// The labels a lookup of the series has to return; `None` for none.
     pub fn looked_up(&self) -> Option<Cow<'g, Grouping>> {
         match self {
+            // Any of a pick's series can be kept.
+            Wanted::Group(shape) if shape.op.pick().is_some() => {
+                Some(Cow::Owned(Grouping::every_label()))
+            }
             Wanted::Group(shape) => shape.grouping.as_ref().map(Cow::Borrowed),
             Wanted::Side(rule) => Some(Cow::Owned(rule.looked_up())),
         }
@@ -225,7 +253,8 @@ impl NodeSeries {
     }
 
     /// The labels of the group numbered `number`, and its series' metric name
-    /// where the group keeps it, as no pair's does.
+    /// where the group keeps it, as no pair's does; for a pick, those of the
+    /// result kept.
     pub fn told(&self, number: u32) -> (Labels, Option<String>) {
         match self {
             NodeSeries::One(table) => table.told(number),
@@ -238,10 +267,22 @@ impl NodeSeries {
         matches!(self, NodeSeries::Pair(pair) if pair.too_many())
     }
 
-    /// Whether a lesser number is a group before in label order.
-    pub fn in_label_order(&self) -> bool {
-        !matches!(self, NodeSeries::Pair(pair) if pair.adds())
+    /// Whether a lesser number is answered before: a group's by its labels, a
+    /// pick's result by its series.
+    pub fn in_order(&self) -> bool {
+        !matches!(self, NodeSeries::Pair(pair) if pair.adds() && !pair.picks())
     }
+}
+
+/// A series of a [`Numbering`].
+struct Met {
+    id: Fingerprint,
+    /// Its metric's place among the names met.
+    name: u32,
+    /// Its group's place among those met.
+    group: u32,
+    /// Its own place, where its labels are for a pick.
+    at: u32,
 }
 
 /// A [`SeriesTable`] being made: series are met one at a time, in any order,
@@ -256,9 +297,11 @@ pub struct Numbering<'g> {
     seen: HashMap<GroupKey, u32>,
     /// The key of the series being met.
     key: Vec<u8>,
-    /// Each series' metric's place among those met, ID and group as met.
-    rows: Vec<(u32, Fingerprint, u32)>,
+    /// Each series as met.
+    rows: Vec<Met>,
     names: Vec<String>,
+    /// All labels of each series, as met, for a pick.
+    results: Option<Vec<GroupKey>>,
 }
 
 impl<'g> Numbering<'g> {
@@ -273,6 +316,7 @@ impl<'g> Numbering<'g> {
             key: Vec::new(),
             rows: Vec::with_capacity(series),
             names: Vec::new(),
+            results: shape.op.pick().map(|_| Vec::with_capacity(series)),
         }
     }
 
@@ -286,20 +330,35 @@ impl<'g> Numbering<'g> {
     ) {
         let name = self.one_name.unwrap_or(name);
         self.key.clear();
-        for (label, value) in labels.filter(|(label, _)| self.kept.keeps(label)) {
-            GroupKey::put(&mut self.key, label);
-            GroupKey::put(&mut self.key, value);
+        let mut every = Vec::new();
+        for (label, value) in labels {
+            if self.kept.keeps(label) {
+                GroupKey::put(&mut self.key, label);
+                GroupKey::put(&mut self.key, value);
+            }
+            if self.results.is_some() {
+                GroupKey::put(&mut every, label);
+                GroupKey::put(&mut every, value);
+            }
+        }
+        if let Some(results) = &mut self.results {
+            results.push(GroupKey(every.into()));
         }
         if self.keeps_name {
             GroupKey::put(&mut self.key, "");
             GroupKey::put(&mut self.key, name);
         }
-        let group = GroupKey::number(&mut self.seen, &self.key);
+        let group = GroupKey::number(&mut self.seen, &self.key, self.results.is_some());
         // A metric's series arrive together.
         if self.names.last().is_none_or(|last| last != name) {
             self.names.push(name.to_string());
         }
-        self.rows.push((self.names.len() as u32 - 1, id, group));
+        self.rows.push(Met {
+            id,
+            name: self.names.len() as u32 - 1,
+            group,
+            at: self.rows.len() as u32,
+        });
     }
 
     pub fn finish(self) -> SeriesTable {
@@ -307,19 +366,37 @@ impl<'g> Numbering<'g> {
             seen,
             mut rows,
             names,
+            results,
             ..
         } = self;
-        rows.sort_unstable_by(|a, b| (&names[a.0 as usize], a.1).cmp(&(&names[b.0 as usize], b.1)));
-        let mut groups: Vec<(GroupKey, u32)> = seen.into_iter().collect();
-        groups.sort_unstable_by(|(a, _), (b, _)| a.order(b));
-        let mut number = vec![0; groups.len()];
+        rows.sort_unstable_by(|left, right| {
+            let key = |met: &Met| (&names[met.name as usize], met.id);
+            key(left).cmp(&key(right))
+        });
+        // A pick's groups are numbered as met, and none is told.
+        let mut number: Vec<u32> = (1..=seen.len() as u32).collect();
+        let mut groups = Vec::new();
+        if results.is_none() {
+            groups.extend(seen);
+            groups.sort_unstable_by(|(a, _): &(GroupKey, u32), (b, _)| a.order(b));
+        } else {
+            drop(seen);
+        }
         for (at, (_, met)) in groups.iter().enumerate() {
             number[*met as usize] = at as u32 + 1;
         }
+        let results = results.map(|mut labels| {
+            let series = rows
+                .iter()
+                .map(|met| (std::mem::take(&mut labels[met.at as usize]), met.name));
+            let series = series.collect();
+            Box::new(Results { series, names })
+        });
         SeriesTable {
-            ids: rows.iter().map(|(_, id, _)| *id).collect(),
-            grouped: rows.iter().map(|(.., met)| number[*met as usize]).collect(),
+            ids: rows.iter().map(|met| met.id).collect(),
+            grouped: rows.iter().map(|met| number[met.group as usize]).collect(),
             groups: groups.into_iter().map(|(key, _)| key).collect(),
+            results,
         }
     }
 }
@@ -343,11 +420,15 @@ impl SeriesTable {
         .into_table(name.to_string())
     }
 
-    /// The labels of the group numbered `number`, and its series' metric name
-    /// where the group keeps it.
+    /// [`NodeSeries::told`].
     pub fn told(&self, number: u32) -> (Labels, Option<String>) {
-        let group = &self.groups[number as usize - 1];
-        (group.labels(), group.name().map(str::to_string))
+        let at = number as usize - 1;
+        let Some(results) = &self.results else {
+            let group = &self.groups[at];
+            return (group.labels(), group.name().map(str::to_string));
+        };
+        let (labels, name) = &results.series[at];
+        (labels.labels(), Some(results.names[*name as usize].clone()))
     }
 
     pub fn len(&self) -> usize {

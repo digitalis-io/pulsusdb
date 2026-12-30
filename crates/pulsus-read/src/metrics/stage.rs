@@ -65,8 +65,10 @@ impl PushShape {
 /// selector's arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeDecline {
-    /// An aggregation no statement computes, `quantile` with a number that
-    /// is not one from 0 to 1 at every step, or one over another aggregate.
+    /// An aggregation no statement computes, `quantile` with a number that is
+    /// not one from 0 to 1 at every step, `topk`, `bottomk` or `limitk` with
+    /// one that keeps no member or is not known beforehand, or an aggregate
+    /// over another.
     Aggregation,
     /// A range function the database does not compute, or not with the
     /// number it is given.
@@ -294,9 +296,10 @@ impl Stage {
                 ..
             } => {
                 let self_pos = *self_pos;
+                let noted_at = op.noted_at(*expr_pos, self_pos);
                 let stage = OverGroup::of(*op, param.as_deref())
                     .ok_or(NodeDecline::Aggregation)
-                    .and_then(|op| Self::over(op, expr, grouping.as_ref(), *expr_pos, asked));
+                    .and_then(|op| Self::over(op, expr, grouping.as_ref(), noted_at, asked));
                 Some(match stage {
                     Ok(kind) => Ok(PushShape { self_pos, kind }),
                     Err(why) => Err(Refused {
@@ -319,7 +322,7 @@ impl Stage {
         op: OverGroup,
         expr: &PlanExpr,
         grouping: Option<&Grouping>,
-        expr_pos: usize,
+        noted_at: usize,
         asked: &Asked<'_>,
     ) -> Result<Stage, NodeDecline> {
         let operand = Operand::of(expr);
@@ -348,7 +351,7 @@ impl Stage {
                 op,
                 grouping: grouping.cloned(),
                 leaf: leaf.ok_or(NodeDecline::GridOverflow)?,
-                noted_at: expr_pos,
+                noted_at,
             }));
         };
         let side = |expr| {

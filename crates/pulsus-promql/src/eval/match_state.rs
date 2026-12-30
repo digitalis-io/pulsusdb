@@ -11,7 +11,7 @@ use std::sync::Weak;
 use pulsus_model::FloatHistogram;
 
 use super::binop::{
-    MatchKey, drop_empty, duplicate_one_side, group_error, keep_own, name_kept, one_to_one_error,
+    MatchKey, drop_empty, duplicate_one_side, group_error, keep_own, one_to_one_error,
     reference_identity_key, vector_elem_binop_hist,
 };
 use super::ordinals::{AddressMap, NONE, Pairs, weak};
@@ -435,18 +435,9 @@ fn pair_value(
 
 /// A pair's name (`binop.rs:713-733`, `:751-755`).
 fn pair_name(ctx: &Ctx<'_>, ls: &InstantSample, rs: &InstantSample) -> Option<String> {
-    let immediate_drop = ctx.op.changes_metric_schema();
-    let mut name = match ctx.include {
-        None if immediate_drop || !name_kept(ctx.matching) => None,
-        Some(_) if immediate_drop => None,
-        _ => ls.metric_name.clone(),
-    };
-    if let Some(include) = ctx.include
-        && include.iter().any(|l| l == "__name__")
-    {
-        name = rs.metric_name.clone().filter(|name| result_has(name));
-    }
-    name
+    let matching = (ctx.matching.on, &ctx.matching.labels[..]);
+    let (many, one) = (ls.metric_name.as_deref(), rs.metric_name.as_deref());
+    crate::plan::pair_name(ctx.op, matching, ctx.include, many, one).map(str::to_string)
 }
 
 /// A one-to-one pair's labels from its signature's (`binop.rs:725`,

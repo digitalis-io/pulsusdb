@@ -480,6 +480,20 @@ pub enum AggOp {
     LimitRatio,
 }
 
+impl AggOp {
+    /// Where the note that this aggregation left a native histogram out
+    /// points: `topk` and `bottomk` at the aggregate itself, `whole`, the
+    /// others at what it is over, `operand`. The one definition, for the
+    /// evaluator and for an aggregate the database works out (issue #989 step
+    /// P6b).
+    pub fn noted_at(self, operand: usize, whole: usize) -> usize {
+        match self {
+            AggOp::Topk | AggOp::Bottomk => whole,
+            _ => operand,
+        }
+    }
+}
+
 /// M7-A5b-i: the five single-vector-argument native-histogram accessors
 /// (`histogram_fraction` takes two extra scalar args, so it is its own
 /// [`PlanExpr::HistogramFraction`] variant rather than a sixth
@@ -644,6 +658,27 @@ pub fn pair_keeps(copied: &[String], drops_metadata: bool, label: &str) -> bool 
 /// empty label is not an absent one. The one definition, as [`pair_keeps`].
 pub fn result_has(value: &str) -> bool {
     !value.is_empty()
+}
+
+/// The metric's name a matched pair's result has, of the "many" side's and
+/// the "one" side's: an operator that changes what is measured takes it away,
+/// one to one it stays where the matching keeps `__name__`, and `group_left
+/// (__name__)` copies the "one" side's. `copied` is `None` one to one. The one
+/// definition, as [`pair_keeps`] is of the labels (issue #989 step P6b).
+pub fn pair_name<'n>(
+    op: BinOp,
+    (on, labels): (bool, &[String]),
+    copied: Option<&[String]>,
+    many: Option<&'n str>,
+    one: Option<&'n str>,
+) -> Option<&'n str> {
+    let named = |labels: &[String]| labels.iter().any(|name| name == "__name__");
+    match copied {
+        Some(copied) if named(copied) => one.filter(|name| result_has(name)),
+        _ if op.changes_metric_schema() => None,
+        None if named(labels) != on => None,
+        _ => many,
+    }
 }
 
 /// Binary arithmetic/comparison operators. `Atan2` (issue #70, M6-07) is

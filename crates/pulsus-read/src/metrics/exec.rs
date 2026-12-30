@@ -5315,7 +5315,7 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
                 grid: node.shape.grid(),
                 drop_name: node.shape.drops_name(),
                 left_out: node.shape.left_out(),
-                kept: None,
+                kept: node.shape.members(),
                 series: node.series,
             },
             fallbacks: own_reads(node.sides),

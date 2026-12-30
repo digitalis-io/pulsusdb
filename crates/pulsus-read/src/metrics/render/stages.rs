@@ -5,13 +5,13 @@
 //! told apart by their `gi`.
 
 use super::super::grouped::{
-    BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, OverGroup, PushedRangeFn, RangeAggOp,
+    BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, OverGroup, Pick, PushedRangeFn, RangeAggOp,
     ScalarSteps,
 };
 use super::grouped::{
     self, RangeWindows, SideSql, Stepped, agg_with_fact, binary_value, built_point_sql,
-    grouped_value, level_steps, pick, range_agg_expression, range_window, range_windows, stepped,
-    values_in_order,
+    grouped_value, level_steps, pick, pick_expression, range_agg_expression, range_window,
+    range_windows, stepped, values_in_order,
 };
 use super::last::Tells;
 use super::names::{Col, SERIES_IDS, Set, TableName, member};
@@ -55,7 +55,7 @@ pub struct PairSql<'a> {
     /// Whether a group is two parts that add up.
     pub adds: bool,
     /// How far apart the numbers of a pick's results are, where each is two
-    /// series'.
+    /// series' ([`PairTable::apart`](super::super::pair_table::PairTable::apart)).
     pub apart: Option<u64>,
 }
 
@@ -92,6 +92,11 @@ impl BuiltLeaves {
 }
 
 impl<'a> FoldSql<'a> {
+    /// Whether a step's match can be wrong, and so is judged.
+    fn checked(&self) -> bool {
+        self.pair.as_ref().is_some_and(|pair| pair.checked)
+    }
+
     /// The reads the statement makes, in the order their series are numbered.
     pub(super) fn leaves(&self) -> impl Iterator<Item = &SideSql<'a>> {
         let second = self.pair.as_ref().and_then(|pair| pair.second.as_ref());
@@ -177,7 +182,7 @@ impl<'a> FoldSql<'a> {
 
     /// What number 0 holds past the grid's steps, over its rows there.
     fn facts(&self) -> Option<Facts> {
-        let histograms = self.pair.is_some() && self.leaves().any(tells_histograms);
+        let histograms = self.leaves().any(tells_histograms);
         match (self.least_built(), histograms) {
             (None, false) => None,
             (Some(value), false) => Some(Facts {
@@ -244,16 +249,21 @@ fn points_told(side: &SideSql<'_>) -> u32 {
 /// first where a leaf does not tell of its own, and nothing is read where
 /// there are any.
 pub fn fold_statement(fold: &FoldSql<'_>) -> String {
-    let OverGroup::Fold(op) = fold.op else {
-        return String::new();
-    };
-    let (rows, beside) = match (&fold.pair, fold.side.value) {
-        (None, LeafValue::LastReading) => last::rows(fold, op, &number(SERIES_IDS)),
-        (None, LeafValue::Window(_)) => (folded(&leaves(fold), fold, op, fold.facts()), None),
-        (Some(pair), _) => {
+    let (rows, beside) = match (&fold.pair, fold.side.value, fold.op) {
+        (None, LeafValue::LastReading, OverGroup::Fold(op)) => {
+            last::rows(fold, op, &number(SERIES_IDS))
+        }
+        (pair, _, op) => {
             let facts = fold.facts();
-            let rows = paired(&leaves(fold), pair, facts.as_ref());
-            (folded(&rows, fold, op, facts), None)
+            let mut rows = leaves(fold);
+            if let Some(pair) = pair {
+                rows = paired(&rows, pair, facts.as_ref());
+            }
+            let rows = match op {
+                OverGroup::Fold(op) => folded(&rows, fold, op, facts),
+                OverGroup::Pick(pick) => picked(&rows, fold, pick, facts),
+            };
+            (rows, None)
         }
     };
     match fold.counted().next() {
@@ -639,34 +649,87 @@ GROUP BY k, gi{having}
 /// each step at which a match is wrong, and no other step of the grid.
 fn folded(rows: &str, fold: &FoldSql<'_>, op: RangeAggOp, facts: Option<Facts>) -> String {
     let pair = fold.pair.as_ref();
-    let checked = pair.is_some_and(|pair| pair.checked);
+    let checked = fold.checked();
     let (value, kept) = grouped_value(fold.steps, facts.is_some());
-    let agg = if checked {
-        let wrong = "toFloat64(arrayReduce('groupBitOr', arrayMap(x -> toUInt8(x), vs)) = 3)";
-        let of_facts = match facts.is_some() {
-            true => format!("if({}, {wrong}, arrayMin(vs))", Facts::ON_A_STEP),
-            false => wrong.to_string(),
-        };
-        agg_with_fact(op, format_args!("if(g = 0, {of_facts}, agg0)"))
-    } else {
-        match &facts {
-            Some(facts) => agg_with_fact(op, pick("agg0", "arrayMin(vs)", facts.at)),
-            None => range_agg_expression(op),
-        }
+    let agg = match (
+        told_by_zero(checked, facts.is_some(), "arrayMin(vs)"),
+        &facts,
+    ) {
+        (Some(told), Some(facts)) if !checked => agg_with_fact(op, pick("agg0", &told, facts.at)),
+        (Some(told), _) => agg_with_fact(op, format_args!("if(g = 0, {told}, agg0)")),
+        (None, _) => range_agg_expression(op),
     };
-    let group = if pair.is_some_and(|pair| pair.adds) {
-        "if(sn = 0, 0, toUInt32(grouped[sn] + copied[os]))"
-    } else {
-        "grouped[sn]"
-    };
-    let left_out = if checked {
-        format!("\nWHERE g > 0 OR {} OR agg > 0", Facts::PAST)
-    } else {
-        String::new()
-    };
+    let left_out = quiet_left_out(checked, "g", "agg");
     let values = format!("{} AS vs", values_in_order(&value, "sn"));
-    let groups = by_step(group, "gi", &values, rows, &kept);
+    let groups = by_step(group_of(pair), "gi", &values, rows, &kept);
     sent(Points::Each, &agg, &groups, &left_out)
+}
+
+/// Over the bits its matches give under number 0: whether a step is one the
+/// evaluator gives an error for.
+const WRONG: &str = "toFloat64(arrayReduce('groupBitOr', arrayMap(x -> toUInt8(x), vs)) = 3)";
+
+/// What number 0 tells of a step, for a fold and for a pick: where a pair is
+/// `checked`, whether a match is wrong at a step of the grid; past the grid,
+/// or where nothing is checked, the `least` value of the facts it holds.
+fn told_by_zero(checked: bool, facts: bool, least: &str) -> Option<String> {
+    match (checked, facts) {
+        (true, true) => Some(format!("if({}, {WRONG}, {least})", Facts::ON_A_STEP)),
+        (true, false) => Some(WRONG.to_string()),
+        (false, true) => Some(least.to_string()),
+        (false, false) => None,
+    }
+}
+
+/// The line that leaves out the steps at which number 0 tells nothing: where
+/// a pair is `checked`, those of the grid with no wrong match.
+fn quiet_left_out(checked: bool, number: &str, told: &str) -> String {
+    match checked {
+        true => format!("\nWHERE {number} > 0 OR {} OR {told} > 0", Facts::PAST),
+        false => String::new(),
+    }
+}
+
+/// The number of the group a row is in.
+fn group_of(pair: Option<&PairSql<'_>>) -> &'static str {
+    match pair {
+        Some(pair) if pair.adds => "if(sn = 0, 0, toUInt32(grouped[sn] + copied[os]))",
+        _ => "grouped[sn]",
+    }
+}
+
+/// Issue #989 step P6b: the members kept, and what is sent: a kept result's
+/// row holds its points in step order. A result is told by the number of its
+/// "many" series and, where a copied label can change, of its "one" series
+/// too ([`PairTable::told`](super::super::pair_table::PairTable::told)).
+/// Number 0 is told as in a fold.
+fn picked(rows: &str, fold: &FoldSql<'_>, pick: Pick, facts: Option<Facts>) -> String {
+    let pair = fold.pair.as_ref();
+    let checked = fold.checked();
+    let (value, kept) = match fold.side.value.applies_numbers() {
+        true => ("v".into(), String::new()),
+        false => grouped_value(fold.steps, facts.is_some()),
+    };
+    let number = match pair.and_then(|pair| pair.apart) {
+        Some(apart) => format!("toUInt32(if(sn = 0, 0, sn * {apart} + os))"),
+        None => "toUInt32(sn)".to_string(),
+    };
+    // A pair has made one row of them.
+    let least = match (&facts, pair) {
+        (Some(facts), None) => format!(", {} AS least", facts.value),
+        (Some(_), Some(_)) => ", min(v) AS least".to_string(),
+        (None, _) => String::new(),
+    };
+    let kept_or_told = match told_by_zero(checked, facts.is_some(), "least") {
+        Some(told) => format!("if(g = 0, [(toUInt32(0), {told})], kept)"),
+        None => "kept".to_string(),
+    };
+    let left_out = quiet_left_out(checked, "p.1", "p.2");
+    let gathered = format!("groupArray({number}) AS ns, groupArray({value}) AS vs{least}");
+    let groups = by_step(group_of(pair), "gi", &gathered, rows, &kept);
+    let members = pick_expression(pick);
+    let worked = format!("gi,\n{members},\n  arrayJoin({kept_or_told}) AS p");
+    reply("p.1", &in_step_order("p.2"), &worked, &groups, &left_out)
 }
 
 /// The values of a group at a step, gathered: `group` tells a row's group,
@@ -696,7 +759,7 @@ pub(super) enum Points {
 /// in step order, but those `left_out` leaves out.
 pub(super) fn sent(points: Points, agg: &str, groups: &str, left_out: &str) -> String {
     let (sorted, step) = match points {
-        Points::Each => ("arraySort(groupArray((gi, agg)))".to_string(), "gi"),
+        Points::Each => (in_step_order("agg"), "gi"),
         Points::Stretches => (
             format!(
                 "arrayFlatten(arrayMap(p -> if(p.2 = p.1 + 1, [(p.1, p.3)], [(p.1, p.3), (toUInt32(p.2 - 1 + {HOLDS}), p.3)]), arraySort(groupArray((gi, till, agg)))))"
@@ -704,15 +767,32 @@ pub(super) fn sent(points: Points, agg: &str, groups: &str, left_out: &str) -> S
             "piece.1 AS gi, piece.2 AS till, piece.3 AS vs",
         ),
     };
+    reply(
+        "g",
+        &sorted,
+        &format!("g, {step},\n{agg}"),
+        groups,
+        left_out,
+    )
+}
+
+/// The points of a row, one a step, in step order.
+fn in_step_order(value: &str) -> String {
+    format!("arraySort(groupArray((gi, {value})))")
+}
+
+/// The one writer of what is sent, of a fold and of a pick: a row a `number`
+/// with its `points`, over what is `worked` out of the `groups`, but those
+/// `left_out` leaves out.
+fn reply(number: &str, points: &str, worked: &str, groups: &str, left_out: &str) -> String {
     format!(
-        "SELECT g AS sn, {sorted} AS points
+        "SELECT {number} AS sn, {points} AS points
 FROM (
-SELECT g, {step},
-{agg}
+SELECT {worked}
 FROM (
 {groups}
 )
 ){left_out}
-GROUP BY g"
+GROUP BY {number}"
     )
 }

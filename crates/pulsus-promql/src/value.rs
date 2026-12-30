@@ -453,6 +453,8 @@ pub struct SpanSeries {
     open: Option<(Labels, Option<String>, bool, u32)>,
     /// The grid's points.
     points: u32,
+    /// How many members of a group the database kept, where it did.
+    kept: Option<f64>,
 }
 
 impl SpanSeries {
@@ -517,7 +519,14 @@ impl SpanSeries {
             spans,
             open: None,
             points,
+            kept: None,
         }
+    }
+
+    /// The members of the groups, `kept` of each at a step where given, and
+    /// not the groups' own values (issue #989 step P6b).
+    pub fn keeping(self, kept: Option<f64>) -> Self {
+        SpanSeries { kept, ..self }
     }
 
     pub fn finish(mut self, points: u32) -> Self {
@@ -610,6 +619,15 @@ pub struct NodeCursors(std::collections::HashMap<*const PushedNode, NodeCursor>)
 const _: () = assert!(size_of::<NodeAnswer>() == size_of::<Vec<Vec<InstantSample>>>());
 
 impl PushedNode {
+    /// How many members of a group the database kept, where it did: the
+    /// evaluator puts them in its own order.
+    pub fn kept(&self) -> Option<f64> {
+        match &self.answer {
+            NodeAnswer::Spans(answer) => answer.kept,
+            NodeAnswer::Steps(_) => None,
+        }
+    }
+
     /// Every step's vector (a5 scratch: the tests' reader).
     pub fn vectors(&self) -> Vec<Vec<InstantSample>> {
         let mut cursors = NodeCursors::default();

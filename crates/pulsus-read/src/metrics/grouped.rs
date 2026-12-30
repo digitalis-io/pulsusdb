@@ -221,8 +221,11 @@ impl PickBy {
 impl Pick {
     /// `number` as the evaluator reads it; `None` where it answers nothing or
     /// an error without looking at a member.
-    fn of(_by: PickBy, _number: f64) -> Option<Self> {
-        None
+    fn of(by: PickBy, number: f64) -> Option<Self> {
+        (1. ..i64::MAX as f64).contains(&number).then_some(Pick {
+            by,
+            keep: number as u64,
+        })
     }
 }
 
@@ -459,6 +462,12 @@ impl LeafValue {
             LeafValue::Window(func) => Some(func),
         }
     }
+
+    /// Whether its leaf applies the aggregate's numbers, to each reading; the
+    /// others' rows are given them by the last stage.
+    pub fn applies_numbers(self) -> bool {
+        self.windowed().is_none()
+    }
 }
 
 /// Issue #989 step P8a2: what a native histogram among a leaf's readings does
@@ -495,6 +504,10 @@ impl OnHistogram {
         match op {
             OverGroup::Fold(RangeAggOp::Count | RangeAggOp::Group) => OnHistogram::Counted,
             OverGroup::Fold(op @ (RangeAggOp::Min | RangeAggOp::Max)) => left_out(op.name()),
+            OverGroup::Pick(Pick {
+                by: by @ (PickBy::Largest | PickBy::Smallest),
+                ..
+            }) => left_out(by.name()),
             OverGroup::Fold(_) | OverGroup::Pick(_) => OnHistogram::ReadIn,
         }
     }
@@ -634,6 +647,33 @@ impl JoinShape {
         } else {
             lhs
         }
+    }
+
+    /// Whether its matching is `on` its labels or ignores them; the default
+    /// matching ignores none.
+    pub fn matched_by(&self) -> (bool, &[String]) {
+        let spec = self.matching.as_ref();
+        spec.map_or((false, &[]), |spec| (spec.on, &spec.labels))
+    }
+
+    /// The place among [`Self::sides`] of the side a result keeps the series
+    /// of: the "many" one, the left of a one-to-one match.
+    pub fn many_at(&self) -> usize {
+        usize::from(self.matching.as_ref().is_some_and(MatchSpec::one_is_left))
+    }
+
+    /// The labels `group_left` or `group_right` copies, `None` one to one.
+    pub fn copied(&self) -> Option<&[String]> {
+        let copied = self.matching.as_ref().and_then(MatchSpec::grouping);
+        copied.map(Vec::as_slice)
+    }
+
+    /// The metric's name its results have, each side being one metric's.
+    pub fn result_name(&self) -> Option<String> {
+        let (matched_by, copied) = (self.matched_by(), self.copied());
+        let names = self.sides().map(|side| side.metric_name.as_deref());
+        let (many, one) = (names[self.many_at()], names[1 - self.many_at()]);
+        pulsus_promql::pair_name(self.operator, matched_by, copied, many, one).map(str::to_string)
     }
 
     /// Whether its results' names are no part of its answer.
@@ -1058,7 +1098,7 @@ pub fn range_rows_node(
         let (labels, name) = push.series.told(number);
         (labels, name, push.drop_name, place)
     });
-    let answer = if push.series.in_label_order() {
+    let answer = if push.series.in_order() {
         pulsus_promql::SpanSeries::of_runs(push.grid.points, spans, groups)
     } else {
         let mut groups: Vec<_> = groups.collect();
@@ -1073,7 +1113,7 @@ pub fn range_rows_node(
     Ok(PushedNode {
         start_ms,
         step_ms,
-        answer: pulsus_promql::NodeAnswer::Spans(Box::new(answer)),
+        answer: pulsus_promql::NodeAnswer::Spans(Box::new(answer.keeping(push.kept))),
         annotations,
     })
 }

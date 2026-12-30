@@ -176,6 +176,11 @@ impl<'n> FoldShape<'n> {
         }
     }
 
+    /// How many members of a group it keeps, where it does.
+    pub(super) fn members(self) -> Option<f64> {
+        self.op().pick().map(|pick| pick.keep as f64)
+    }
+
     /// The note a native histogram its rows tell of raises, and where.
     pub(super) fn left_out(self) -> Option<(&'static str, usize)> {
         self.on_histogram().left_out()
@@ -203,19 +208,16 @@ impl<'n> FoldShape<'n> {
         let (FoldShape::Pair(join), NodeSeries::Pair(pair)) = (self, series) else {
             return None;
         };
-        let matching = join.matching.as_ref();
         Some(PairSql {
             second,
             sides: join.sides().map(|side| &side.steps),
             steps: &join.steps,
             op: join.bin,
             bool_modifier: join.bool_modifier,
-            one_is_left: matching
-                .filter(|spec| spec.grouping().is_some())
-                .map(|spec| spec.one_is_left()),
+            one_is_left: join.copied().map(|_| join.many_at() == 1),
             checked: pair.checked,
             adds: pair.adds(),
-            apart: None,
+            apart: pair.apart(),
         })
     }
 }

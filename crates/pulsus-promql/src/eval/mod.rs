@@ -4572,6 +4572,25 @@ fn eval_step<N: Nodes>(
                         .borrow_mut()
                         .merge(node.annotations.clone());
                 }
+                // Issue #989 step P6b: the kept results of a pick, put in
+                // the order the evaluator gives them.
+                if let Some(kept) = node.kept() {
+                    let pos = aggregation::AggPos {
+                        expr_pos: *expr_pos,
+                        param_pos: param_pos.unwrap_or(0),
+                        self_pos: *self_pos,
+                    };
+                    let mut annos = caches.annotations.borrow_mut();
+                    return aggregation::aggregate(
+                        *op,
+                        &vector,
+                        grouping.as_ref(),
+                        Some(kept),
+                        pos,
+                        &mut annos,
+                    )
+                    .map(StepValue::Vector);
+                }
                 return Ok(StepValue::Vector(vector));
             }
             // Issue #964 part 2: the node keeps its groups from step to

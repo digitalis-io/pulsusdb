@@ -125,18 +125,16 @@ pub fn aggregate(
     pos: AggPos,
     annos: &mut Annotations,
 ) -> Result<Vec<InstantSample>, PromqlError> {
+    let noted_at = op.noted_at(pos.expr_pos, pos.self_pos);
     match op {
-        // Issue #128: topk/bottomk's ignored-histogram info carries the
-        // WHOLE aggregate expression's position (`e.PosRange`,
-        // engine.go:4036-4077).
         AggOp::Topk | AggOp::Bottomk => {
-            aggregate_topk(op, vector, grouping, param, pos.self_pos, annos)
+            aggregate_topk(op, vector, grouping, param, noted_at, annos)
         }
         AggOp::LimitK | AggOp::LimitRatio => aggregate_limit(op, vector, grouping, param),
         AggOp::Quantile => {
-            aggregate_quantile(vector, grouping, param, pos.param_pos, pos.expr_pos, annos)
+            aggregate_quantile(vector, grouping, param, pos.param_pos, noted_at, annos)
         }
-        _ => Ok(aggregate_reduce(op, vector, grouping, pos.expr_pos, annos)),
+        _ => Ok(aggregate_reduce(op, vector, grouping, noted_at, annos)),
     }
 }
 

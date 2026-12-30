@@ -23,8 +23,8 @@ use pulsus_promql::{Grouping, KeptLabels};
 use crate::logql::escape::ch_string;
 
 use super::super::grouped::{
-    Grid, GridCall, JoinOp, LeafValue, Parameter, Pick, PushedRangeFn, RangeAggOp, ScalarSteps,
-    WindowEnd,
+    Grid, GridCall, JoinOp, LeafValue, Parameter, Pick, PickBy, PushedRangeFn, RangeAggOp,
+    ScalarSteps, WindowEnd,
 };
 use super::names::{Col, Set, TableName, member};
 use super::stages::Facts;
@@ -510,8 +510,25 @@ pub(super) fn number_before_nan(op: RangeAggOp, members: Members) -> String {
 /// equal values by number, or by number alone. By value, the last one kept is
 /// found among the values alone, and only the members that reach it are put
 /// in that order: 25,010 series sorted whole take ClickHouse twice the CPU.
-pub fn pick_expression(_pick: Pick) -> String {
-    "  emptyArrayToSingle(arrayResize(arrayZip(ns, vs), 0)) AS kept".to_string()
+pub fn pick_expression(pick: Pick) -> String {
+    let keep = pick.keep;
+    // What a rising order puts first.
+    let rising = |value: &str| match pick.by {
+        PickBy::Largest => Some(format!("-{value}")),
+        PickBy::Smallest => Some(value.to_string()),
+        PickBy::First => None,
+    };
+    let (Some(of_value), Some(of_member)) = (rising("x"), rising("x.2")) else {
+        return format!(
+            "  arraySlice(arrayPartialSort(x -> x.1, {keep}, arrayZip(ns, vs)), 1, {keep}) AS kept"
+        );
+    };
+    let reaches = format!("isNaN(last) OR {of_value} <= last");
+    format!(
+        "  arrayPartialSort({keep}, arrayMap(x -> {of_value}, vs))[least({keep}, length(vs))] AS last,
+  arraySlice(arraySort(x -> (isNaN(x.2), if(isNaN(x.2), 0., {of_member}), x.1),
+    arrayZip(arrayFilter((n, x) -> {reaches}, ns, vs), arrayFilter(x -> {reaches}, vs))), 1, {keep}) AS kept"
+    )
 }
 
 /// The evaluator's Welford fold: `m` is the count, the mean and the sum of
@@ -971,7 +988,7 @@ pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::grouped::{BuiltLeaves, OnHistogram, OverGroup, PickBy, ScalarStep};
+    use super::super::super::grouped::{BuiltLeaves, OnHistogram, OverGroup, ScalarStep};
     use super::super::super::series::tests::metrics_product;
     use super::super::stages::{FoldSql, PairSql, fold_statement};
     use super::*;
