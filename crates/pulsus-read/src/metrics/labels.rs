@@ -286,7 +286,7 @@ pub enum MultiMetricResolution {
     Groups(MetricGroups),
     /// The cache is not authoritative for this window (cold / out-of-
     /// window / stale) or a matcher regex could not be evaluated
-    /// in-process — the caller surfaces a named error.
+    /// in-process — the caller asks the database instead.
     Unresolvable { reason: FallbackReason },
     /// More metric names matched than the configured fan-out cap
     /// (`ReaderConfig::promql_max_metric_fanout`, default 1000 — the #85

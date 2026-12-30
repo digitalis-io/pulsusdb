@@ -3446,9 +3446,9 @@ impl MetricsEngine {
     ///   under the fan-out cap, then ONE
     ///   [`super::sql::discovery_fetch_multi`] fetch — the request window
     ///   re-applied there, so the cache's wider residency window cannot
-    ///   leak into the response. A degraded cache is a named error, never
-    ///   an unbounded scan (`MultiMetricResolution` has no SQL-fallback
-    ///   variant).
+    ///   leak into the response. Where the cache cannot answer, a bounded
+    ///   probe reads the metric names first ([`DiscoveryQuery::Probe`],
+    ///   issue #96), never an unbounded scan.
     /// - **matcher-only / unfiltered** (`name_matchers` empty): the
     ///   existing unscoped [`super::sql::discovery_query`], byte-unchanged
     ///   and deliberately NOT routed through the fan-out cap —

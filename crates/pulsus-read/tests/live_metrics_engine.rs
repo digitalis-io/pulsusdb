@@ -2974,12 +2974,12 @@ async fn an_re2_rejected_matcher_regex_is_a_client_rejection_not_a_server_error(
 /// the exact configuration that used to answer in-process.
 ///
 /// The metric-absent case is asserted as a **differential against the
-/// degraded path**, not as an absolute rejection: ClickHouse compiles a
-/// matcher regex only when it actually evaluates `match()` on a row, so a
-/// selector naming a metric with no stored rows is answered `200` on the
-/// degraded `SqlFallback` path too (measured on 24.8.14.39). The contract
-/// this fix owes is that the warm cache never disagrees with the authority
-/// — which is what is pinned here.
+/// degraded path** and as a rejection on both: ClickHouse compiles a
+/// matcher regex only when it actually evaluates `match()`, so the series
+/// read tests each pattern once against a constant (issue #315), and a
+/// selector naming a metric with no stored rows is a `400` too. The warm
+/// cache never disagrees with the authority — which is what is pinned
+/// here.
 ///
 /// Control (the half that matters more — over-rejecting breaks valid
 /// queries): `a{bbb}c`, which RE2 accepts and the Rust crate rejects, must
