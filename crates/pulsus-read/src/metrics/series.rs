@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use futures::future::join_all;
 use pulsus_clickhouse::ChError;
-use pulsus_model::{Fingerprint, LabelSet, Tenant};
-use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
+use pulsus_model::{Fingerprint, LabelSet};
+use pulsus_promql::{SelectorId, SelectorSpec};
 
 use super::compiled::CompiledQuery;
 use super::exec::MetricsEngine;
@@ -43,10 +43,14 @@ enum Slot {
     /// A concrete name whose matchers cannot be evaluated: refused at its
     /// turn (`SeriesPlans::refused`).
     Refused,
-    /// No name and no `__name__` matcher: the label index, in SQL.
-    Index,
+    /// No name: looked up in SQL. With a `__name__` matcher, why the label
+    /// cache could not answer.
+    Index(Option<FallbackReason>),
     /// No name, some `__name__` matcher: the label cache's name walk.
     Cache,
+    /// The series a lookup found for a selector the label cache could not
+    /// answer.
+    LookedUp(MetricGroups),
     /// Taken by its read.
     Taken,
 }
@@ -228,7 +232,10 @@ impl SeriesPlans {
     fn reason(&self, id: SelectorId) -> Option<&FallbackReason> {
         match self.concrete(id) {
             Some(LabelledResolution::SqlFallback { reason, .. }) => Some(reason),
-            _ => None,
+            _ => match self.slots.get(id) {
+                Some(Slot::Index(why)) => why.as_ref(),
+                _ => None,
+            },
         }
     }
 }
@@ -381,6 +388,8 @@ pub(super) enum Taken<'s> {
     ByIndex(ByIndex),
     /// The label cache's groups.
     Groups(MetricGroups),
+    /// A lookup's, in place of the label cache's.
+    LookedUp(MetricGroups),
 }
 
 /// A name-less selector read through the label index: statement 1,
@@ -443,10 +452,11 @@ impl MetricsEngine {
                 .refused
                 .remove(&id)
                 .expect("a refused slot keeps its refusal")),
-            Some(Slot::Index) => Ok(Taken::ByIndex(ByIndex {
+            Some(Slot::Index(_)) => Ok(Taken::ByIndex(ByIndex {
                 ids_sql: super::render::series::nameless_ids_query(
                     cq.tenant(),
                     self.series_tables(),
+                    &sel.name_matchers,
                     &sel.matchers,
                     window,
                 ),
@@ -455,13 +465,14 @@ impl MetricsEngine {
                 numbered: series.numbered.remove(&id),
             })),
             Some(Slot::Cache) => self.cache_groups(cq, sel, window).map(Taken::Groups),
+            Some(Slot::LookedUp(groups)) => Ok(Taken::LookedUp(groups)),
             Some(Slot::Taken) | None => panic!("selector {id} is taken once, after the pass"),
         }
     }
 
-    /// Issue #85 (M6-08c): a selector with `__name__` matchers and no name
-    /// resolved from the name-keyed cache, capped by `max_metric_fanout`. A
-    /// degraded cache is a named error, never an unbounded scan.
+    /// Issue #85 (M6-08c): a selector with `__name__` matchers and no name,
+    /// resolved from the name-keyed cache, capped by `max_metric_fanout`.
+    /// Only for one the cache can answer ([`Slot::Cache`]).
     fn cache_groups(
         &self,
         cq: &CompiledQuery<'_>,
@@ -482,9 +493,8 @@ impl MetricsEngine {
         // passed every name matcher and some series passed every label
         // matcher, and both walks short-circuit on the first matcher that
         // cannot be evaluated. Every other outcome leaves a matcher
-        // unproven, and this path has no SQL fallback to learn the verdict
-        // from (#85): an uncompilable matcher is a 400 `bad_data` whatever
-        // the cache is doing.
+        // unproven, and no statement follows to learn the verdict from: an
+        // uncompilable matcher is a 400 `bad_data`.
         if !matches!(&resolution, MultiMetricResolution::Groups(g) if g.names_len() > 0)
             && let Some(detail) = super::re2_authority::first_invalid_regex_detail(&[
                 &sel.name_matchers,
@@ -503,14 +513,36 @@ impl MetricsEngine {
                 });
             }
         };
-        // Issue #82 (retroactive re-review, Finding 1): the info()
-        // cardinality cap, on the walk's own count, before any statement.
-        if sel.info_family
-            && let Some(reason) = self.limits().info_bound(groups.series_len() as u64)
-        {
-            return Err(ReadError::QueryTooBroad(reason));
-        }
+        self.info_bounded(sel, &groups)?;
         Ok(groups)
+    }
+
+    /// Issue #82 (retroactive re-review, Finding 1): the info() cardinality
+    /// cap, on the groups' own count, before any sample is read.
+    fn info_bounded(&self, sel: &SelectorSpec, groups: &MetricGroups) -> Result<(), ReadError> {
+        match self.limits().info_bound(groups.series_len() as u64) {
+            Some(reason) if sel.info_family => Err(ReadError::QueryTooBroad(reason)),
+            _ => Ok(()),
+        }
+    }
+
+    /// How a selector with `__name__` matchers and no name is found: from the
+    /// label cache, or, where that cannot answer, looked up as one with no
+    /// name is. The lookup says whether its regexes are valid.
+    fn cache_or_lookup(
+        &self,
+        cq: &CompiledQuery<'_>,
+        sel: &SelectorSpec,
+        window: DataWindow,
+    ) -> Slot {
+        let why = self.resolver.unanswerable_in(
+            self.access,
+            cq.tenant(),
+            &sel.name_matchers,
+            &sel.matchers,
+            window.as_of(cq.now_ms),
+        );
+        why.map_or(Slot::Cache, |why| Slot::Index(Some(why)))
     }
 
     /// Stage S, first call (issue #810, addendum r6): every concrete-name
@@ -519,26 +551,26 @@ impl MetricsEngine {
     /// Then the test hook.
     pub(super) async fn first_answers(
         &self,
-        tenant: &Tenant,
-        plan: &QueryPlan,
+        cq: &CompiledQuery<'_>,
         window_of: impl Fn(&SelectorSpec) -> DataWindow,
     ) -> SeriesPlans {
         let mut refused = HashMap::new();
-        let slots = plan
+        let slots = cq
+            .plan
             .selectors
             .iter()
             .enumerate()
             .map(
                 |(id, sel)| match route(sel.metric_name.as_deref(), &sel.name_matchers) {
-                    Route::Index => Slot::Index,
-                    Route::Cache => Slot::Cache,
+                    Route::Index => Slot::Index(None),
+                    Route::Cache => self.cache_or_lookup(cq, sel, window_of(sel)),
                     Route::Concrete(name) => {
                         // Resolved before the name test, as the read always
                         // was: the resolution registers a tenant the cache has
                         // not seen.
                         let naming = self.resolver.resolve_labelled_in(
                             self.access,
-                            tenant,
+                            cq.tenant(),
                             name,
                             &sel.matchers,
                             window_of(sel),
@@ -582,6 +614,24 @@ impl MetricsEngine {
         Ok(table.finish())
     }
 
+    /// `id`'s lookup found `found` series: told, or refused where the selector
+    /// has no name and they are too many.
+    fn found(
+        &self,
+        series: &SeriesPlans,
+        id: SelectorId,
+        found: usize,
+        explain: Option<&mut super::explain::Trace>,
+    ) -> Result<(), ReadError> {
+        if let Slot::Index(_) = series.slots[id] {
+            super::exec::within_cardinality(found as u64, self.limits().cache_max_series())?;
+        }
+        if let Some(trace) = explain {
+            trace.numbered(id, series.reason(id), found);
+        }
+        Ok(())
+    }
+
     /// Stage S, second call (today's `split_lookups`, issue #980 part 2):
     /// for each concrete-name selector the label cache
     /// cannot list (a `SqlFallback` resolution), statement 1 — the series'
@@ -608,20 +658,32 @@ impl MetricsEngine {
             // looked up whatever their number, but where the label cache lists
             // them.
             let wanted = candidates.wanted(id);
-            if let (Some(wanted), Some(Slot::Index)) = (wanted, series.slots.get(id)) {
+            if let Some(Slot::Index(why)) = series.slots.get(id)
+                && (wanted.is_some() || why.is_some())
+            {
                 let r_sql = super::render::series::nameless_resolution_query(
                     cq.tenant(),
                     self.series_tables(),
+                    &sel.name_matchers,
                     &sel.matchers,
                     window_of(sel),
                     self.limits().cache_max_series(),
                 );
-                let labels = wanted.looked_up();
-                let stmt = super::render::node_lookup(cq, &r_sql, true, labels.as_deref());
+                let (stmt, phase) = match wanted {
+                    Some(wanted) => {
+                        let labels = wanted.looked_up();
+                        let labels = labels.as_deref();
+                        (
+                            super::render::node_lookup(cq, &r_sql, true, labels),
+                            &mut node_lookups,
+                        )
+                    }
+                    None => (super::render::series_lookup(cq, r_sql), &mut lookups),
+                };
                 if let Some(trace) = explain.as_mut() {
                     trace.lookup(id, &stmt);
                 }
-                node_lookups.push((id, stmt));
+                phase.push((id, stmt));
                 continue;
             }
             let Some(LabelledResolution::SqlFallback { .. }) = series.concrete(id) else {
@@ -782,15 +844,7 @@ impl MetricsEngine {
         .await;
         for ((id, _), table) in node_lookups.into_iter().zip(tables) {
             let table = table?;
-            if let Slot::Index = series.slots[id] {
-                super::exec::within_cardinality(
-                    table.len() as u64,
-                    self.limits().cache_max_series(),
-                )?;
-            }
-            if let Some(trace) = explain.as_mut() {
-                trace.numbered(id, series.reason(id), table.len());
-            }
+            self.found(series, id, table.len(), explain.as_deref_mut())?;
             series.numbered.insert(id, table);
         }
         // An explain-only run stops at the lookups. A lookup that fails, or
@@ -807,6 +861,14 @@ impl MetricsEngine {
         }
         // What each found is judged once every lookup's statement is dropped.
         for (id, rows) in listed {
+            if let Slot::Index(_) = series.slots[id] {
+                let rows = rows?;
+                self.found(series, id, rows.len(), explain.as_deref_mut())?;
+                let groups = MetricGroups::of(rows);
+                self.info_bounded(&plan.selectors[id], &groups)?;
+                series.slots[id] = Slot::LookedUp(groups);
+                continue;
+            }
             let found = Found::of(rows);
             if let Some(trace) = explain.as_mut() {
                 let Some(LabelledResolution::SqlFallback { reason, .. }) = series.concrete(id)
@@ -830,7 +892,7 @@ impl MetricsEngine {
     /// compiled plan and route.
     pub(super) async fn series_for(
         &self,
-        tenant: &Tenant,
+        tenant: &pulsus_model::Tenant,
         expr: &pulsus_promql::parser::Expr,
         params: &super::exec::MetricQueryParams,
     ) -> Result<SeriesPlans, ReadError> {
@@ -841,10 +903,10 @@ impl MetricsEngine {
     /// from.
     pub(super) async fn series_for_plan(
         &self,
-        tenant: &Tenant,
+        tenant: &pulsus_model::Tenant,
         expr: &pulsus_promql::parser::Expr,
         params: &super::exec::MetricQueryParams,
-    ) -> Result<(QueryPlan, SeriesPlans), ReadError> {
+    ) -> Result<(pulsus_promql::QueryPlan, SeriesPlans), ReadError> {
         let whole = self.compile_whole(expr, params);
         let front = self.compile_front(
             tenant,
@@ -863,7 +925,7 @@ impl MetricsEngine {
         ));
         let window_of =
             |sel: &SelectorSpec| super::exec::series_window(&compiled, &candidates, sel);
-        let mut series = self.first_answers(tenant, plan, &window_of).await;
+        let mut series = self.first_answers(&compiled, &window_of).await;
         self.split(&compiled, &mut series, &candidates, &window_of, None)
             .await?;
         Ok((compiled.plan, series))
@@ -1211,8 +1273,10 @@ mod tests {
         }
         for (token, want) in [
             ("resolve_multi_metric_in(", 1),
+            ("unanswerable_in(", 1),
             ("concrete_name_matches(", 1),
             ("nameless_ids_query(", 1),
+            ("within_cardinality(", 1),
             ("MetricFanout {", 1),
             ("CacheScan {", 1),
             ("name_matchers.is_empty()", 1),

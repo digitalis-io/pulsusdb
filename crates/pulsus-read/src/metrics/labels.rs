@@ -26,6 +26,7 @@ use pulsus_model::{Fingerprint, LabelSet, Tenant};
 use pulsus_promql::re2_pattern_to_rust;
 use regex::Regex;
 
+use super::charge::within_cap;
 use super::matcher::{DataWindow, LabelMatcher, MatchOp};
 use super::promql_label_index::LabelIndex;
 use super::re2_authority::{first_matcher_requiring_re2_authority, pattern_requires_re2_authority};
@@ -224,13 +225,10 @@ pub struct MetricSeriesGroup {
 }
 
 /// [`LabelCache::resolve_multi_metric`]'s result (issue #85, M6-08c) —
-/// the name-less/regex-`__name__` selector resolution. Unlike
-/// [`Resolution`]/[`LabelledResolution`] there is **no SQL fallback
-/// variant**: the metric-scoped `historical_series_subquery` shape cannot
-/// express "every metric name matching these name matchers", so a
-/// degraded cache is a named, bounded failure — never an unbounded scan.
-/// Issue #989 step 3.3: a name-less resolution's groups and their series
-/// count, counted by the walk that built them.
+/// the name-less/regex-`__name__` selector resolution. There is no SQL
+/// fallback variant: a query looks up what the cache cannot answer before
+/// it asks for the walk (`cache_or_lookup`). Issue #989 step 3.3: the groups
+/// and their series count, counted by what built them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MetricGroups {
     groups: Vec<MetricSeriesGroup>,
@@ -238,6 +236,26 @@ pub struct MetricGroups {
 }
 
 impl MetricGroups {
+    /// The groups of a lookup's rows, which come each series once, by name and
+    /// then ID, as the walk's groups do.
+    pub(super) fn of(rows: Vec<super::rows::SeriesRow>) -> Self {
+        let series = rows.len();
+        let mut groups: Vec<MetricSeriesGroup> = Vec::new();
+        for row in rows {
+            let labels = crate::canonical_labels::parse_canonical_label_set(&row.labels);
+            match groups.last_mut() {
+                Some(group) if group.metric_name == row.metric_name => {
+                    group.series.push((row.fingerprint, labels));
+                }
+                _ => groups.push(MetricSeriesGroup {
+                    metric_name: row.metric_name,
+                    series: vec![(row.fingerprint, labels)],
+                }),
+            }
+        }
+        MetricGroups { groups, series }
+    }
+
     /// How many series the groups hold.
     pub fn series_len(&self) -> usize {
         self.series
@@ -268,7 +286,7 @@ pub enum MultiMetricResolution {
     Groups(MetricGroups),
     /// The cache is not authoritative for this window (cold / out-of-
     /// window / stale) or a matcher regex could not be evaluated
-    /// in-process — the caller surfaces a named error.
+    /// in-process — the caller asks the database instead.
     Unresolvable { reason: FallbackReason },
     /// More metric names matched than the configured fan-out cap
     /// (`ReaderConfig::promql_max_metric_fanout`, default 1000 — the #85
@@ -402,14 +420,57 @@ fn scan_budget_exhausted(examined: u64, scan_budget: u64) -> bool {
     examined > scan_budget
 }
 
-/// Pure matched-series cardinality decision (issue #133): `true` when a
-/// matched set exceeds `cache_max_series`. One decision point for the
-/// three guard sites (multi-metric total, fingerprint resolve, labelled
-/// resolve), provable at the max config-accepted cap
-/// (`pulsus_config::CACHE_MAX_SERIES_CEILING`) with synthetic counts.
-#[inline]
-fn match_exceeds_series_cap(count: usize, cap: u64) -> bool {
-    count as u64 > cap
+/// Why the label cache cannot answer for `window` and the regexes of
+/// `matcher_sets`, or `None` when it can: the one rule, whatever asks.
+fn cannot_answer(
+    snapshot: &LabelIndex,
+    config: &LabelCacheConfig,
+    matcher_sets: &[&[LabelMatcher]],
+    window: DataWindow,
+) -> Option<FallbackReason> {
+    if snapshot.generation == 0 {
+        return Some(FallbackReason::ColdCache);
+    }
+    if window.start_ms < snapshot.covered_from_ms {
+        return Some(FallbackReason::OutOfWindow);
+    }
+    let staleness_threshold_ms =
+        config.ttl.as_millis() as i64 * i64::from(config.staleness_multiplier);
+    let recency_edge_ms = snapshot
+        .sweep_time_ms
+        .saturating_add(staleness_threshold_ms);
+    if window.end_ms > recency_edge_ms {
+        let age_ms = window.end_ms.saturating_sub(snapshot.sweep_time_ms).max(0) as u64;
+        return Some(FallbackReason::StaleCache { age_ms });
+    }
+    let screened = matcher_sets
+        .iter()
+        .find_map(|matchers| first_matcher_requiring_re2_authority(matchers))?;
+    Some(FallbackReason::RegexUnsupported {
+        key: screened.key.clone(),
+    })
+}
+
+/// [`cannot_answer`], a miss counted under its reason.
+fn unanswerable(
+    snapshot: &LabelIndex,
+    metrics: &CacheMetrics,
+    config: &LabelCacheConfig,
+    matcher_sets: &[&[LabelMatcher]],
+    window: DataWindow,
+) -> Option<FallbackReason> {
+    let why = cannot_answer(snapshot, config, matcher_sets, window)?;
+    let missed = match why {
+        FallbackReason::ColdCache => &metrics.miss_cold_total,
+        FallbackReason::OutOfWindow => &metrics.miss_out_of_window_total,
+        FallbackReason::StaleCache { .. } => &metrics.miss_stale_total,
+        FallbackReason::OverCardinality { .. } => &metrics.miss_over_cardinality_total,
+        FallbackReason::RegexUnsupported { .. } | FallbackReason::RegexTooLarge { .. } => {
+            &metrics.miss_regex_unsupported_total
+        }
+    };
+    missed.fetch_add(1, Ordering::Relaxed);
+    Some(why)
 }
 
 #[allow(clippy::too_many_arguments)] // mirrors resolve_over/resolve_labelled_over's shape
@@ -424,41 +485,8 @@ pub(crate) fn resolve_multi_metric_over(
     fanout_cap: u64,
     scan_budget: u64,
 ) -> MultiMetricResolution {
-    if snapshot.generation == 0 {
-        metrics.miss_cold_total.fetch_add(1, Ordering::Relaxed);
-        return MultiMetricResolution::Unresolvable {
-            reason: FallbackReason::ColdCache,
-        };
-    }
-    if window.start_ms < snapshot.covered_from_ms {
-        metrics
-            .miss_out_of_window_total
-            .fetch_add(1, Ordering::Relaxed);
-        return MultiMetricResolution::Unresolvable {
-            reason: FallbackReason::OutOfWindow,
-        };
-    }
-    let staleness_threshold_ms =
-        config.ttl.as_millis() as i64 * i64::from(config.staleness_multiplier);
-    let recency_edge_ms = snapshot
-        .sweep_time_ms
-        .saturating_add(staleness_threshold_ms);
-    if window.end_ms > recency_edge_ms {
-        let age_ms = window.end_ms.saturating_sub(snapshot.sweep_time_ms).max(0) as u64;
-        metrics.miss_stale_total.fetch_add(1, Ordering::Relaxed);
-        return MultiMetricResolution::Unresolvable {
-            reason: FallbackReason::StaleCache { age_ms },
-        };
-    }
-
-    // Issue #309: the RE2-authority screen covers BOTH matcher sets — a
-    // `__name__` regex is compiled here exactly like a label regex. There is
-    // no SQL fallback on this path by design (#85), so an undecidable
-    // pattern is a named, loud failure rather than a silent empty result.
-    if let Some(reason) = re2_authority_fallback(name_matchers, metrics) {
-        return MultiMetricResolution::Unresolvable { reason };
-    }
-    if let Some(reason) = re2_authority_fallback(matchers, metrics) {
+    let sets = [name_matchers, matchers];
+    if let Some(reason) = unanswerable(snapshot, metrics, config, &sets, window) {
         return MultiMetricResolution::Unresolvable { reason };
     }
 
@@ -518,7 +546,7 @@ pub(crate) fn resolve_multi_metric_over(
             continue;
         }
         total_series += selected.len();
-        if match_exceeds_series_cap(total_series, config.cache_max_series) {
+        if !within_cap(total_series as u64, config.cache_max_series) {
             metrics
                 .miss_over_cardinality_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -772,30 +800,6 @@ fn sql_fallback_sql(
     )
 }
 
-/// Issue #309: the selector-level RE2-authority screen. Run **once per
-/// resolution, before the snapshot walk** — not per candidate series, and
-/// crucially not after the "metric name absent from the snapshot"
-/// short-circuit, which would otherwise answer an undecidable selector with
-/// an empty `200` without ever looking at a matcher. `Some` names the first
-/// matcher the storage engine's RE2 must adjudicate
-/// ([`super::re2_authority`]); the caller degrades to the SQL path, where
-/// issue #280's classifier turns an RE2 rejection into a 400.
-///
-/// Cost is one byte-scan per `Re`/`Nre` matcher per query — the hot
-/// per-series loop ([`matches`]) is untouched.
-fn re2_authority_fallback(
-    matchers: &[LabelMatcher],
-    metrics: &CacheMetrics,
-) -> Option<FallbackReason> {
-    let matcher = first_matcher_requiring_re2_authority(matchers)?;
-    metrics
-        .miss_regex_unsupported_total
-        .fetch_add(1, Ordering::Relaxed);
-    Some(FallbackReason::RegexUnsupported {
-        key: matcher.key.clone(),
-    })
-}
-
 fn sql_fallback(
     config: &LabelCacheConfig,
     tenant: &Tenant,
@@ -858,51 +862,7 @@ pub(crate) fn resolve_over(
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> Resolution {
-    if snapshot.generation == 0 {
-        metrics.miss_cold_total.fetch_add(1, Ordering::Relaxed);
-        return sql_fallback(
-            config,
-            tenant,
-            metric_name,
-            window,
-            matchers,
-            FallbackReason::ColdCache,
-        );
-    }
-
-    if window.start_ms < snapshot.covered_from_ms {
-        metrics
-            .miss_out_of_window_total
-            .fetch_add(1, Ordering::Relaxed);
-        return sql_fallback(
-            config,
-            tenant,
-            metric_name,
-            window,
-            matchers,
-            FallbackReason::OutOfWindow,
-        );
-    }
-
-    let staleness_threshold_ms =
-        config.ttl.as_millis() as i64 * i64::from(config.staleness_multiplier);
-    let recency_edge_ms = snapshot
-        .sweep_time_ms
-        .saturating_add(staleness_threshold_ms);
-    if window.end_ms > recency_edge_ms {
-        let age_ms = window.end_ms.saturating_sub(snapshot.sweep_time_ms).max(0) as u64;
-        metrics.miss_stale_total.fetch_add(1, Ordering::Relaxed);
-        return sql_fallback(
-            config,
-            tenant,
-            metric_name,
-            window,
-            matchers,
-            FallbackReason::StaleCache { age_ms },
-        );
-    }
-
-    if let Some(reason) = re2_authority_fallback(matchers, metrics) {
+    if let Some(reason) = unanswerable(snapshot, metrics, config, &[matchers], window) {
         return sql_fallback(config, tenant, metric_name, window, matchers, reason);
     }
 
@@ -920,7 +880,7 @@ pub(crate) fn resolve_over(
         .map(|&id| snapshot.fingerprint(id))
         .collect();
 
-    if match_exceeds_series_cap(matched.len(), config.cache_max_series) {
+    if !within_cap(matched.len() as u64, config.cache_max_series) {
         metrics
             .miss_over_cardinality_total
             .fetch_add(1, Ordering::Relaxed);
@@ -965,51 +925,7 @@ pub(crate) fn resolve_labelled_over(
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> LabelledResolution {
-    if snapshot.generation == 0 {
-        metrics.miss_cold_total.fetch_add(1, Ordering::Relaxed);
-        return labelled_sql_fallback(
-            config,
-            tenant,
-            metric_name,
-            window,
-            matchers,
-            FallbackReason::ColdCache,
-        );
-    }
-
-    if window.start_ms < snapshot.covered_from_ms {
-        metrics
-            .miss_out_of_window_total
-            .fetch_add(1, Ordering::Relaxed);
-        return labelled_sql_fallback(
-            config,
-            tenant,
-            metric_name,
-            window,
-            matchers,
-            FallbackReason::OutOfWindow,
-        );
-    }
-
-    let staleness_threshold_ms =
-        config.ttl.as_millis() as i64 * i64::from(config.staleness_multiplier);
-    let recency_edge_ms = snapshot
-        .sweep_time_ms
-        .saturating_add(staleness_threshold_ms);
-    if window.end_ms > recency_edge_ms {
-        let age_ms = window.end_ms.saturating_sub(snapshot.sweep_time_ms).max(0) as u64;
-        metrics.miss_stale_total.fetch_add(1, Ordering::Relaxed);
-        return labelled_sql_fallback(
-            config,
-            tenant,
-            metric_name,
-            window,
-            matchers,
-            FallbackReason::StaleCache { age_ms },
-        );
-    }
-
-    if let Some(reason) = re2_authority_fallback(matchers, metrics) {
+    if let Some(reason) = unanswerable(snapshot, metrics, config, &[matchers], window) {
         return labelled_sql_fallback(config, tenant, metric_name, window, matchers, reason);
     }
 
@@ -1022,7 +938,7 @@ pub(crate) fn resolve_labelled_over(
             return labelled_sql_fallback(config, tenant, metric_name, window, matchers, reason);
         }
     };
-    if match_exceeds_series_cap(selected.len(), config.cache_max_series) {
+    if !within_cap(selected.len() as u64, config.cache_max_series) {
         metrics
             .miss_over_cardinality_total
             .fetch_add(1, Ordering::Relaxed);
@@ -1780,7 +1696,7 @@ impl LabelCache {
 
     /// Issue #85 (M6-08c): resolves a name-less/regex-`__name__` selector
     /// over the name-keyed snapshot — see [`resolve_multi_metric_over`]
-    /// and [`MultiMetricResolution`] for the contract (no SQL fallback;
+    /// and [`MultiMetricResolution`] for the contract (no SQL fallback here;
     /// degraded caches and cap breaches are named outcomes). `fanout_cap`
     /// is `ReaderConfig::promql_max_metric_fanout`; `scan_budget` (issue
     /// #89) is `ReaderConfig::promql_max_cache_scan` — both threaded per
@@ -1932,6 +1848,23 @@ impl LabelCache {
         })
     }
 
+    /// Why [`Self::resolve_multi_metric_in`] cannot answer for `window` and
+    /// these matchers, asked before its walk.
+    pub(super) fn unanswerable_in(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        name_matchers: &[LabelMatcher],
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+    ) -> Option<FallbackReason> {
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, _, metrics| {
+            let sets = [name_matchers, matchers];
+            unanswerable(index, metrics, &self.config, &sets, window)
+        })
+    }
+
     /// Issue #980 part 2: how many resident series of `metric_name`
     /// `matchers` select, counted up to `limit + 1`, when the cache can
     /// judge a window ending at `window.end_ms`: the cache is built, the
@@ -2056,15 +1989,7 @@ impl LabelCache {
     ) -> Option<R> {
         let slot = self.slot(tenant, access);
         self.read_with(&slot, access, |index, patterns, _| {
-            if index.generation == 0 || window.start_ms < index.covered_from_ms {
-                return None;
-            }
-            let tolerance_ms =
-                self.config.ttl.as_millis() as i64 * i64::from(self.config.staleness_multiplier);
-            if window.end_ms > index.sweep_time_ms.saturating_add(tolerance_ms) {
-                return None;
-            }
-            if first_matcher_requiring_re2_authority(matchers).is_some() {
+            if cannot_answer(index, &self.config, &[matchers], window).is_some() {
                 return None;
             }
             let ids = index
@@ -2480,8 +2405,8 @@ mod tests {
     #[test]
     fn series_cap_still_trips_at_the_max_accepted_cache_max_series() {
         let cap = pulsus_config::CACHE_MAX_SERIES_CEILING;
-        assert!(match_exceeds_series_cap(cap as usize + 1, cap));
-        assert!(!match_exceeds_series_cap(cap as usize, cap));
+        assert!(!within_cap(cap + 1, cap));
+        assert!(within_cap(cap, cap));
     }
 
     fn labels(pairs: &[(&str, &str)]) -> LabelSet {

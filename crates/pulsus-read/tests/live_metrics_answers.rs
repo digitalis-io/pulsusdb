@@ -326,15 +326,15 @@ const GAP_LAST_ABSENT: i64 = GAP_LAST_MISSING;
 async fn seed(client: &ChClient, fx: &[FixtureSeries], bucket: i64) {
     let series: Vec<SeedSeriesRow> = fx
         .iter()
-        .map(|fixture_series| {
-            let map: BTreeMap<&str, &str> = fixture_series
+        .map(|series| {
+            let map: BTreeMap<&str, &str> = series
                 .labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             SeedSeriesRow {
-                metric_name: fixture_series.metric.to_string(),
-                fingerprint: u128::from(fixture_series.fp),
+                metric_name: series.metric.to_string(),
+                fingerprint: u128::from(series.fp),
                 unix_milli: bucket,
                 labels: serde_json::to_string(&map).expect("labels json"),
             }
@@ -342,13 +342,13 @@ async fn seed(client: &ChClient, fx: &[FixtureSeries], bucket: i64) {
         .collect();
     let samples: Vec<SeedSampleRow> = fx
         .iter()
-        .flat_map(|fixture_series| {
-            fixture_series
+        .flat_map(|series| {
+            series
                 .samples
                 .iter()
                 .map(move |(at_ms, bits)| SeedSampleRow {
                     org_id: String::new(),
-                    fingerprint: u128::from(fixture_series.fp),
+                    fingerprint: u128::from(series.fp),
                     unix_milli: *at_ms,
                     value: f64::from_bits(*bits),
                 })
@@ -362,28 +362,25 @@ async fn seed(client: &ChClient, fx: &[FixtureSeries], bucket: i64) {
     let cols = hist_columns();
     let hist: Vec<SeedHistRow> = fx
         .iter()
-        .flat_map(|fixture_series| {
+        .flat_map(|series| {
             let cols = cols.clone();
-            fixture_series
-                .hist_samples
-                .iter()
-                .map(move |at_ms| SeedHistRow {
-                    org_id: String::new(),
-                    fingerprint: u128::from(fixture_series.fp),
-                    unix_milli: *at_ms,
-                    schema: cols.schema,
-                    zero_threshold: cols.zero_threshold,
-                    zero_count: cols.zero_count,
-                    count: cols.count,
-                    sum: cols.sum,
-                    pos_span_offsets: cols.pos_span_offsets.clone(),
-                    pos_span_lengths: cols.pos_span_lengths.clone(),
-                    pos_bucket_deltas: cols.pos_bucket_deltas.clone(),
-                    neg_span_offsets: cols.neg_span_offsets.clone(),
-                    neg_span_lengths: cols.neg_span_lengths.clone(),
-                    neg_bucket_deltas: cols.neg_bucket_deltas.clone(),
-                    custom_values: cols.custom_values.clone(),
-                })
+            series.hist_samples.iter().map(move |at_ms| SeedHistRow {
+                org_id: String::new(),
+                fingerprint: u128::from(series.fp),
+                unix_milli: *at_ms,
+                schema: cols.schema,
+                zero_threshold: cols.zero_threshold,
+                zero_count: cols.zero_count,
+                count: cols.count,
+                sum: cols.sum,
+                pos_span_offsets: cols.pos_span_offsets.clone(),
+                pos_span_lengths: cols.pos_span_lengths.clone(),
+                pos_bucket_deltas: cols.pos_bucket_deltas.clone(),
+                neg_span_offsets: cols.neg_span_offsets.clone(),
+                neg_span_lengths: cols.neg_span_lengths.clone(),
+                neg_bucket_deltas: cols.neg_bucket_deltas.clone(),
+                custom_values: cols.custom_values.clone(),
+            })
         })
         .collect();
     if !hist.is_empty() {
@@ -408,8 +405,8 @@ enum Val {
 
 /// A histogram's every field as bits, in one canonical string — the same
 /// rendering on both sides, so this is a comparison form, not an oracle.
-fn render_hist(hist: &FloatHistogram) -> String {
-    let bits_of = |xs: &[f64]| {
+fn render_hist(histogram: &FloatHistogram) -> String {
+    let floats = |xs: &[f64]| {
         xs.iter()
             .map(|x| format!("{:#018x}", x.to_bits()))
             .collect::<Vec<_>>()
@@ -424,17 +421,17 @@ fn render_hist(hist: &FloatHistogram) -> String {
     format!(
         "hint={:?} schema={} zt={:#018x} zc={:#018x} count={:#018x} sum={:#018x} \
          ps=[{}] ns=[{}] pb=[{}] nb=[{}] cv=[{}]",
-        hist.counter_reset_hint,
-        hist.schema,
-        hist.zero_threshold.to_bits(),
-        hist.zero_count.to_bits(),
-        hist.count.to_bits(),
-        hist.sum.to_bits(),
-        sp(&hist.positive_spans),
-        sp(&hist.negative_spans),
-        bits_of(&hist.positive_buckets),
-        bits_of(&hist.negative_buckets),
-        bits_of(&hist.custom_values),
+        histogram.counter_reset_hint,
+        histogram.schema,
+        histogram.zero_threshold.to_bits(),
+        histogram.zero_count.to_bits(),
+        histogram.count.to_bits(),
+        histogram.sum.to_bits(),
+        sp(&histogram.positive_spans),
+        sp(&histogram.negative_spans),
+        floats(&histogram.positive_buckets),
+        floats(&histogram.negative_buckets),
+        floats(&histogram.custom_values),
     )
 }
 
@@ -462,8 +459,9 @@ fn answer_from_result(result: QueryResult) -> Answer {
                 .map(|s| (s.labels, Val::Float(s.value.to_bits())))
                 .collect(),
         ),
-        QueryResult::Matrix(m) => Answer::Matrix(
-            m.into_iter()
+        QueryResult::Matrix(matrix) => Answer::Matrix(
+            matrix
+                .into_iter()
                 .map(|series| {
                     (
                         series.labels,
@@ -476,19 +474,21 @@ fn answer_from_result(result: QueryResult) -> Answer {
                 })
                 .collect(),
         ),
-        QueryResult::VectorHist(v) => Answer::Vector(
-            v.into_iter()
-                .map(|sample| {
-                    let val = match &sample.value {
+        QueryResult::VectorHist(vector) => Answer::Vector(
+            vector
+                .into_iter()
+                .map(|series| {
+                    let val = match &series.value {
                         HistOrFloat::Float(f) => Val::Float(f.to_bits()),
                         HistOrFloat::Hist(h) => Val::Hist(render_hist(h)),
                     };
-                    (sample.labels, val)
+                    (series.labels, val)
                 })
                 .collect(),
         ),
-        QueryResult::MatrixHist(m) => Answer::Matrix(
-            m.into_iter()
+        QueryResult::MatrixHist(matrix) => Answer::Matrix(
+            matrix
+                .into_iter()
                 .map(|series| {
                     let points = series
                         .points
@@ -517,25 +517,27 @@ fn answer_from_result(result: QueryResult) -> Answer {
 fn answer_from_value(value: QueryValue) -> Answer {
     fn labels_of(labels: Labels, name: Option<String>) -> Vec<(String, String)> {
         let mut pairs = labels.into_vec();
-        if let Some(metric_name) = name {
-            pairs.push(("__name__".to_string(), metric_name));
+        if let Some(n) = name {
+            pairs.push(("__name__".to_string(), n));
         }
         pairs
     }
     match value {
-        QueryValue::Vector(v) => Answer::Vector(
-            v.into_iter()
-                .map(|sample| {
-                    let val = match &sample.h {
+        QueryValue::Vector(vector) => Answer::Vector(
+            vector
+                .into_iter()
+                .map(|series| {
+                    let val = match &series.h {
                         Some(h) => Val::Hist(render_hist(h)),
-                        None => Val::Float(sample.v.to_bits()),
+                        None => Val::Float(series.v.to_bits()),
                     };
-                    (labels_of(sample.labels, sample.metric_name), val)
+                    (labels_of(series.labels, series.metric_name), val)
                 })
                 .collect(),
         ),
-        QueryValue::Matrix(m) => Answer::Matrix(
-            m.into_iter()
+        QueryValue::Matrix(matrix) => Answer::Matrix(
+            matrix
+                .into_iter()
                 .map(|series| {
                     let points = series
                         .points
@@ -644,7 +646,7 @@ struct Harness {
     engine: MetricsEngine,
     cold_engine: MetricsEngine,
     fx: Vec<FixtureSeries>,
-    anchor_ms: i64,
+    t_end: i64,
 }
 
 /// `db` is already composed by `pulsus_testkit::test_db` at the call site,
@@ -661,9 +663,9 @@ async fn harness(db: &str) -> Harness {
     init_db(&bootstrap, &db).await;
     let client = ChClient::new(test_config(&db)).await.expect("connect");
     let now = now_ms();
-    let anchor_ms = (now / 60_000) * 60_000;
+    let t_end = (now / 60_000) * 60_000;
     let bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
-    let fx = fixture(anchor_ms);
+    let fx = fixture(t_end);
     seed(&client, &fx, bucket).await;
 
     let cache = Arc::new(LabelCache::new(
@@ -693,7 +695,7 @@ async fn harness(db: &str) -> Harness {
         engine,
         cold_engine,
         fx,
-        anchor_ms,
+        t_end,
     }
 }
 
@@ -716,13 +718,13 @@ impl Harness {
             .expect("query");
         answer_from_result(result)
     }
-    fn memory(&self, query: &str, params: &MetricQueryParams) -> Answer {
-        in_memory_answer(query, &self.fx, params)
+    fn memory(&self, query: &str, p: &MetricQueryParams) -> Answer {
+        in_memory_answer(query, &self.fx, p)
     }
     fn instant(&self) -> MetricQueryParams {
         MetricQueryParams {
-            start_ms: self.anchor_ms,
-            end_ms: self.anchor_ms,
+            start_ms: self.t_end,
+            end_ms: self.t_end,
             step_ms: 0,
             peer_view: None,
         }
@@ -763,19 +765,19 @@ fn the_fixture_is_the_size_the_plan_states() {
 #[tokio::test]
 async fn every_seeded_sample_arrives_with_its_exact_bits() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_samples")).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_samples")).await;
     let params = MetricQueryParams {
-        start_ms: built.anchor_ms - 60_000,
-        end_ms: built.anchor_ms,
+        start_ms: harness.t_end - 60_000,
+        end_ms: harness.t_end,
         step_ms: 30_000,
         peer_view: None,
     };
     let (t0, t1, t2) = (
-        built.anchor_ms - 60_000,
-        built.anchor_ms - 30_000,
-        built.anchor_ms,
+        harness.t_end - 60_000,
+        harness.t_end - 30_000,
+        harness.t_end,
     );
-    let got = built.read_path("http_requests_total", &params).await;
+    let got = harness.read_path("http_requests_total", &params).await;
     let want = Answer::Matrix(vec![
         (
             lbl(&[
@@ -830,65 +832,65 @@ async fn every_seeded_sample_arrives_with_its_exact_bits() {
         got, want,
         "every seeded sample must arrive with its exact bits"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn the_aggregations_answer_their_fixture_values_bit_for_bit() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_agg")).await;
-    let params = built.instant();
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_agg")).await;
+    let params = harness.instant();
     assert_eq!(
-        built
+        harness
             .read_path("max by (status) (http_requests_total)", &params)
             .await,
         vec_answer(&[(&[("status", "200")], 30.5), (&[("status", "500")], 0.3)]),
         "max by (status)"
     );
     assert_eq!(
-        built
+        harness
             .read_path("min by (status) (http_requests_total)", &params)
             .await,
         vec_answer(&[(&[("status", "200")], 3.0), (&[("status", "500")], -0.0)]),
         "min by (status)"
     );
     assert_eq!(
-        built
+        harness
             .read_path("sum by (status) (http_requests_total)", &params)
             .await,
         vec_answer(&[(&[("status", "200")], 33.5), (&[("status", "500")], 0.3)]),
         "sum by (status)"
     );
     assert_eq!(
-        built
+        harness
             .read_path("avg by (status) (http_requests_total)", &params)
             .await,
         vec_answer(&[(&[("status", "200")], 16.75), (&[("status", "500")], 0.15)]),
         "avg by (status)"
     );
     assert_eq!(
-        built
+        harness
             .read_path("count by (status) (http_requests_total)", &params)
             .await,
         vec_answer(&[(&[("status", "200")], 2.0), (&[("status", "500")], 2.0)]),
         "count by (status)"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn a_gap_longer_than_the_lookback_drops_the_series_for_exactly_its_grid_points() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_gap")).await;
-    let start = built.anchor_ms - HOUR_MS;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_gap")).await;
+    let start = harness.t_end - HOUR_MS;
     let params = MetricQueryParams {
         start_ms: start,
-        end_ms: built.anchor_ms,
+        end_ms: harness.t_end,
         step_ms: SCRAPE_MS,
         peer_view: None,
     };
     let query = "count by (status) (scrape_gap)";
-    let got = built.read_path(query, &params).await;
+    let got = harness.read_path(query, &params).await;
 
     // Every group is two series at every grid point, except `status="404"`,
     // which is one series for grid points 119..=139 and two elsewhere.
@@ -915,7 +917,7 @@ async fn a_gap_longer_than_the_lookback_drops_the_series_for_exactly_its_grid_po
     // millisecond moves the absent run from 119..=139 to 120..=140 and
     // leaves the count at 21. The positions are what pin the boundary.
     let reduced_at: Vec<i64> = match &got {
-        Answer::Matrix(m) => m
+        Answer::Matrix(matrix) => matrix
             .iter()
             .find(|(l, _)| l.iter().any(|(k, v)| k == "status" && v == "404"))
             .expect("a status=404 group")
@@ -951,10 +953,10 @@ async fn a_gap_longer_than_the_lookback_drops_the_series_for_exactly_its_grid_po
 
     assert_eq!(
         got,
-        built.memory(query, &params),
+        harness.memory(query, &params),
         "and the in-memory side must agree"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 /// The literal oracle for the two window-shaping modifiers. Both sides of
@@ -964,12 +966,12 @@ async fn a_gap_longer_than_the_lookback_drops_the_series_for_exactly_its_grid_po
 #[tokio::test]
 async fn offset_and_anchor_answer_the_instant_they_name() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db(
+    let harness = harness(&pulsus_testkit::test_db(
         "pulsus_read_it_answers_window_modifiers",
     ))
     .await;
-    let params = built.instant();
-    let at_s = (built.anchor_ms - 30_000) / 1000;
+    let params = harness.instant();
+    let at_s = (harness.t_end - 30_000) / 1000;
 
     // FIRST, because these are the assertions that resolve to one second.
     // `anchor_probe` carries three samples one SECOND apart around the
@@ -977,7 +979,7 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
     // direction changes the answer. The four assertions after them are
     // over the 30 s-spaced part of the fixture and resolve only to that.
     assert_eq!(
-        built
+        harness
             .read_path(&format!("max(anchor_probe @ {at_s})"), &params)
             .await,
         Answer::Vector(vec![(Vec::new(), Val::Float(102.0f64.to_bits()))]),
@@ -985,7 +987,7 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
          (101) or a second later (103)"
     );
     assert_eq!(
-        built
+        harness
             .read_path("max(anchor_probe offset 30s)", &params)
             .await,
         Answer::Vector(vec![(Vec::new(), Val::Float(102.0f64.to_bits()))]),
@@ -1006,7 +1008,7 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
     // it spans `(t-30s, t-29s]` and holds 103; one second early,
     // `(t-32s, t-31s]` and 101.
     assert_eq!(
-        built
+        harness
             .read_path(
                 &format!("sum_over_time(anchor_probe[1s] @ {at_s})"),
                 &params
@@ -1017,7 +1019,7 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
          never 103 (a second late) or 101 (a second early)"
     );
     assert_eq!(
-        built
+        harness
             .read_path("sum_over_time(anchor_probe[1s] offset 30s)", &params)
             .await,
         Answer::Vector(vec![(lbl(&[("a", "x")]), Val::Float(102.0f64.to_bits()))]),
@@ -1027,14 +1029,14 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
     // `offset 1m` evaluates at t-60s, where the four live series hold
     // 1, 10, 0.1 and -0.0.
     assert_eq!(
-        built
+        harness
             .read_path("max by (status) (http_requests_total offset 1m)", &params)
             .await,
         vec_answer(&[(&[("status", "200")], 10.0), (&[("status", "500")], 0.1)]),
         "offset 1m must answer from the samples at t-60s"
     );
     assert_eq!(
-        built
+        harness
             .read_path("min by (status) (http_requests_total offset 1m)", &params)
             .await,
         vec_answer(&[(&[("status", "200")], 1.0), (&[("status", "500")], -0.0)]),
@@ -1043,7 +1045,7 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
 
     // `@ (t-30s)` evaluates at t-30s, where they hold 2, 20, 0.2 and 0.0.
     assert_eq!(
-        built
+        harness
             .read_path(
                 &format!("max by (status) (http_requests_total @ {at_s})"),
                 &params
@@ -1053,7 +1055,7 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
         "the @ anchor must answer from the samples at t-30s, not at t"
     );
     assert_eq!(
-        built
+        harness
             .read_path(
                 &format!("min by (status) (http_requests_total @ {at_s})"),
                 &params
@@ -1063,15 +1065,15 @@ async fn offset_and_anchor_answer_the_instant_they_name() {
         "and its minimum is the positive zero seeded at t-30s"
     );
 
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn every_live_series_is_counted_and_the_silent_one_is_not() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_lookback")).await;
-    let params = built.instant();
-    let got = built
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_lookback")).await;
+    let params = harness.instant();
+    let got = harness
         .read_path("count by (status) (http_requests_total)", &params)
         .await;
     assert_eq!(
@@ -1079,27 +1081,27 @@ async fn every_live_series_is_counted_and_the_silent_one_is_not() {
         vec_answer(&[(&[("status", "200")], 2.0), (&[("status", "500")], 2.0)]),
         "two groups of two, and no status=404 group: its only sample is 10 minutes old"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn every_nan_member_is_delivered_and_counted() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db(
+    let harness = harness(&pulsus_testkit::test_db(
         "pulsus_read_it_answers_nan_delivered",
     ))
     .await;
-    let params = built.instant();
+    let params = harness.instant();
     // The read path's share of NaN handling is delivery: a NaN-valued
     // series must arrive and be counted like any other. Whether an
     // aggregation then SKIPS it is the evaluator's rule, covered by the
     // correctness corpus; it is anchored below, not proved here.
     assert_eq!(
-        built.read_path("count by (g) (gauge_nan)", &params).await,
+        harness.read_path("count by (g) (gauge_nan)", &params).await,
         vec_answer(&[(&[("g", "one")], 3.0), (&[("g", "two")], 2.0)]),
         "the NaN-valued series are delivered and counted; g=three is stale and absent"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 /// The shared-surface anchor: `min`/`max` skip a NaN member when the group
@@ -1109,11 +1111,11 @@ async fn every_nan_member_is_delivered_and_counted() {
 #[tokio::test]
 async fn min_and_max_skip_a_nan_member_when_the_group_has_a_number() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_nan_skip")).await;
-    let params = built.instant();
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_nan_skip")).await;
+    let params = harness.instant();
     let one = |answer: &Answer| -> u64 {
         match answer {
-            Answer::Vector(v) => v
+            Answer::Vector(vector) => vector
                 .iter()
                 .find(|(l, _)| l.iter().any(|(k, x)| k == "g" && x == "one"))
                 .map(|(_, v)| match v {
@@ -1125,16 +1127,16 @@ async fn min_and_max_skip_a_nan_member_when_the_group_has_a_number() {
         }
     };
     assert_eq!(
-        one(&built.read_path("max by (g) (gauge_nan)", &params).await),
+        one(&harness.read_path("max by (g) (gauge_nan)", &params).await),
         3.0f64.to_bits(),
         "max over a NaN, 3, 1 group is 3"
     );
     assert_eq!(
-        one(&built.read_path("min by (g) (gauge_nan)", &params).await),
+        one(&harness.read_path("min by (g) (gauge_nan)", &params).await),
         1.0f64.to_bits(),
         "min over a NaN, 3, 1 group is 1"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 /// Issue #551: `max` and `min` over a group whose float members are all
@@ -1158,11 +1160,11 @@ async fn min_and_max_skip_a_nan_member_when_the_group_has_a_number() {
 #[tokio::test]
 async fn an_all_nan_group_answers_the_nan_its_members_carried() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_nan_all")).await;
-    let params = built.instant();
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_nan_all")).await;
+    let params = harness.instant();
     let two = |answer: &Answer| -> u64 {
         match answer {
-            Answer::Vector(v) => v
+            Answer::Vector(vector) => vector
                 .iter()
                 .find(|(l, _)| l.iter().any(|(k, x)| k == "g" && x == "two"))
                 .map(|(_, v)| match v {
@@ -1173,7 +1175,7 @@ async fn an_all_nan_group_answers_the_nan_its_members_carried() {
             other => panic!("expected a vector, got {other:?}"),
         }
     };
-    let max = two(&built.read_path("max by (g) (gauge_nan)", &params).await);
+    let max = two(&harness.read_path("max by (g) (gauge_nan)", &params).await);
     assert_ne!(
         max, STALE_NAN_BITS,
         "max over an all-NaN group answered the reserved stale marker (issue #551)"
@@ -1182,7 +1184,7 @@ async fn an_all_nan_group_answers_the_nan_its_members_carried() {
         max, NAN_BITS,
         "max over an all-NaN group is the NaN its members carried (issue #551)"
     );
-    let min = two(&built.read_path("min by (g) (gauge_nan)", &params).await);
+    let min = two(&harness.read_path("min by (g) (gauge_nan)", &params).await);
     assert_ne!(
         min, STALE_NAN_BITS,
         "min over an all-NaN group answered the reserved stale marker (issue #551)"
@@ -1191,29 +1193,29 @@ async fn an_all_nan_group_answers_the_nan_its_members_carried() {
         min, NAN_BITS,
         "min over an all-NaN group is the NaN its members carried (issue #551)"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn the_stale_marker_removes_its_series_from_the_answer() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_stale")).await;
-    let params = built.instant();
-    let got = built.read_path("count by (g) (gauge_nan)", &params).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_stale")).await;
+    let params = harness.instant();
+    let got = harness.read_path("count by (g) (gauge_nan)", &params).await;
     assert_eq!(
         got,
         vec_answer(&[(&[("g", "one")], 3.0), (&[("g", "two")], 2.0)]),
         "g=three's most recent sample is the stale marker, so the group is absent"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn the_fetch_window_includes_a_sample_on_its_upper_bound() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_upper")).await;
-    let params = built.instant();
-    let got = built
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_upper")).await;
+    let params = harness.instant();
+    let got = harness
         .read_path(r#"edge_probe{edge="upper"}"#, &params)
         .await;
     assert_eq!(
@@ -1224,15 +1226,15 @@ async fn the_fetch_window_includes_a_sample_on_its_upper_bound() {
         )]),
         "the sample at exactly the window's upper bound must win over the one 1 ms earlier"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn a_sample_one_millisecond_inside_the_lower_bound_survives_the_fetch() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_lower")).await;
-    let params = built.instant();
-    let got = built.read_path("edge_probe", &params).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_lower")).await;
+    let params = harness.instant();
+    let got = harness.read_path("edge_probe", &params).await;
     assert_eq!(
         got,
         Answer::Vector(vec![
@@ -1247,15 +1249,15 @@ async fn a_sample_one_millisecond_inside_the_lower_bound_survives_the_fetch() {
         ]),
         "the sample at lower+1 ms must survive; the one exactly at lower must not appear"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn the_chunked_fingerprint_set_returns_every_series_in_fingerprint_order() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_chunks")).await;
-    let params = built.instant();
-    let got = built.read_path("chunked_total", &params).await;
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_chunks")).await;
+    let params = harness.instant();
+    let got = harness.read_path("chunked_total", &params).await;
     let want = Answer::Vector(
         (0..501u64)
             .map(|i| {
@@ -1270,25 +1272,25 @@ async fn the_chunked_fingerprint_set_returns_every_series_in_fingerprint_order()
         got, want,
         "501 fingerprints span two chunks; every series must come back, in fingerprint order"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn the_dual_read_merge_preserves_every_float_sample() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_dual")).await;
-    let params = built.instant();
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_dual")).await;
+    let params = harness.instant();
     assert_eq!(
-        built.read_path("max(dual_probe)", &params).await,
+        harness.read_path("max(dual_probe)", &params).await,
         Answer::Vector(vec![(Vec::new(), Val::Float(7.0f64.to_bits()))]),
         "the histogram member is ignored; the float maximum must survive the merge"
     );
     assert_eq!(
-        built.read_path("min(dual_probe)", &params).await,
+        harness.read_path("min(dual_probe)", &params).await,
         Answer::Vector(vec![(Vec::new(), Val::Float(5.0f64.to_bits()))]),
         "the histogram member is ignored; the float minimum must survive the merge"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 /// A selector that matches nothing — or matches series with nothing to
@@ -1347,16 +1349,13 @@ async fn the_dual_read_merge_preserves_every_float_sample() {
 /// test through its own query, and the sixth is the one query that
 /// survives all five markers.
 ///
-/// **A name-less selector is deliberately absent from the cold loop.**
-/// `{status="418"}` against a cold cache is `NamelessSelectorUnresolvable
-/// { reason: "ColdCache" }`, and that is correct: without the cache there
-/// is no way to enumerate the metric names such a selector could match.
-/// Asserting an empty vector there would be asserting a wrong answer.
+/// The cold loop asks by plain name only. A selector without one is looked
+/// up from a cold cache too; `live_metrics_nameless.rs` tests that.
 #[tokio::test]
 async fn an_unmatched_selector_is_an_empty_answer_not_an_error() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_empty")).await;
-    let params = built.instant();
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_empty")).await;
+    let params = harness.instant();
     // The three shapes a concrete-name selector can take, plus the two
     // name-channel shapes, against a WARM cache.
     for query in [
@@ -1377,7 +1376,7 @@ async fn an_unmatched_selector_is_an_empty_answer_not_an_error() {
         r#"http_requests_total{status="404"}"#,
     ] {
         assert_eq!(
-            built.read_path(query, &params).await,
+            harness.read_path(query, &params).await,
             Answer::Vector(Vec::new()),
             "warm: {query}"
         );
@@ -1394,21 +1393,21 @@ async fn an_unmatched_selector_is_an_empty_answer_not_an_error() {
         r#"http_requests_total{status="404"}"#,
     ] {
         assert_eq!(
-            built.read_path_cold(query, &params).await,
+            harness.read_path_cold(query, &params).await,
             Answer::Vector(Vec::new()),
             "cold: {query}"
         );
     }
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn two_series_sharing_a_label_set_reach_the_evaluator_as_two_series() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_dup")).await;
-    let params = built.instant();
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_dup")).await;
+    let params = harness.instant();
     let expr = parse("dup_labels").expect("parse");
-    let err = built
+    let err = harness
         .engine
         .query(&no_tenant(), &expr, &params)
         .await
@@ -1419,19 +1418,19 @@ async fn two_series_sharing_a_label_set_reach_the_evaluator_as_two_series() {
         "the read path must not collapse two fingerprints that share a label set"
     );
     assert_eq!(
-        built.read_path("count(dup_labels)", &params).await,
+        harness.read_path("count(dup_labels)", &params).await,
         Answer::Vector(vec![(Vec::new(), Val::Float(2.0f64.to_bits()))]),
         "and both must be counted"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn the_multi_metric_fan_out_answers_each_name_with_its_own_values() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_fanout")).await;
-    let params = built.instant();
-    let got = built
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_fanout")).await;
+    let params = harness.instant();
+    let got = harness
         .read_path(
             r#"{__name__=~"http_requests_total|http_request_errors_total",status="500"}"#,
             &params,
@@ -1476,11 +1475,11 @@ async fn the_multi_metric_fan_out_answers_each_name_with_its_own_values() {
     // round. `instance="c"` is the fan-out's dual-read member: its series
     // carries a histogram sample and a later float one, so the whole
     // fan-out takes the merge path.
-    let labels_of = |answer: &Answer| match answer {
+    let labels_of = |a: &Answer| match a {
         Answer::Vector(v) => v.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
         other => panic!("expected a vector, got {other:?}"),
     };
-    let values_of = |answer: &Answer| match answer {
+    let values_of = |a: &Answer| match a {
         Answer::Vector(v) => v.iter().map(|(_, x)| x.clone()).collect::<Vec<_>>(),
         other => panic!("expected a vector, got {other:?}"),
     };
@@ -1494,19 +1493,19 @@ async fn the_multi_metric_fan_out_answers_each_name_with_its_own_values() {
         values_of(&want),
         "the fan-out's values must survive the multi-metric merge"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn the_cold_cache_fallback_answers_exactly_what_the_warm_cache_does() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_cold")).await;
-    let params = built.instant();
+    let harness = harness(&pulsus_testkit::test_db("pulsus_read_it_answers_cold")).await;
+    let params = harness.instant();
     let want = vec_answer(&[(&[("status", "200")], 30.5), (&[("status", "500")], 0.3)]);
-    let warm = built
+    let warm = harness
         .read_path("max by (status) (http_requests_total)", &params)
         .await;
-    let cold = built
+    let cold = harness
         .read_path_cold("max by (status) (http_requests_total)", &params)
         .await;
     assert_eq!(warm, want, "warm cache");
@@ -1514,32 +1513,32 @@ async fn the_cold_cache_fallback_answers_exactly_what_the_warm_cache_does() {
         cold, want,
         "cold cache (the sub-query fetch shape) must answer identically"
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 #[tokio::test]
 async fn every_query_answers_the_same_through_the_read_path_and_in_memory() {
     skip_unless_live!();
-    let built = harness(&pulsus_testkit::test_db(
+    let harness = harness(&pulsus_testkit::test_db(
         "pulsus_read_it_answers_differential",
     ))
     .await;
-    let instant = built.instant();
+    let instant = harness.instant();
     let range = MetricQueryParams {
-        start_ms: built.anchor_ms - 60_000,
-        end_ms: built.anchor_ms,
+        start_ms: harness.t_end - 60_000,
+        end_ms: harness.t_end,
         step_ms: 30_000,
         peer_view: None,
     };
     let mut disagreements = Vec::new();
-    let queries = differential_queries(built.anchor_ms);
+    let queries = differential_queries(harness.t_end);
     for query in &queries {
         for (kind, params) in [("instant", &instant), ("range", &range)] {
-            let from_read = built.read_path(query, params).await;
-            let from_memory = built.memory(query, params);
-            if from_read != from_memory {
+            let read = harness.read_path(query, params).await;
+            let evaluated = harness.memory(query, params);
+            if read != evaluated {
                 disagreements.push(format!(
-                    "{query} ({kind}):\n  read path: {from_read:?}\n  in memory: {from_memory:?}"
+                    "{query} ({kind}):\n  read path: {read:?}\n  in memory: {evaluated:?}"
                 ));
             }
         }
@@ -1551,7 +1550,7 @@ async fn every_query_answers_the_same_through_the_read_path_and_in_memory() {
         queries.len() * 2,
         disagreements.join("\n")
     );
-    drop_database(&built.bootstrap, &built.db).await;
+    drop_database(&harness.bootstrap, &harness.db).await;
 }
 
 /// Issue #623: a series is two rows now — its activity in `metric_series`
