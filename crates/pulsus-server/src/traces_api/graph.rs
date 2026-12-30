@@ -145,16 +145,16 @@ fn render(graph: &ServiceGraph) -> Value {
     let edges: Vec<Value> = graph
         .edges
         .iter()
-        .map(|e| {
+        .map(|edge| {
             json!({
-                "client": e.client,
-                "server": e.server,
-                "connectionType": e.conn_type,
-                "calls": e.calls,
-                "failed": e.failed,
-                "p50Ns": quantile(&e.quantiles_ns, 0),
-                "p95Ns": quantile(&e.quantiles_ns, 1),
-                "p99Ns": quantile(&e.quantiles_ns, 2),
+                "client": edge.client,
+                "server": edge.server,
+                "connectionType": edge.conn_type,
+                "calls": edge.calls,
+                "failed": edge.failed,
+                "p50Ns": quantile(&edge.quantiles_ns, 0),
+                "p95Ns": quantile(&edge.quantiles_ns, 1),
+                "p99Ns": quantile(&edge.quantiles_ns, 2),
             })
         })
         .collect();

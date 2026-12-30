@@ -94,11 +94,11 @@ fn blank_comments_and_strings(src: &str) -> String {
     );
     let mut out = String::with_capacity(src.len());
     let mut chars = src.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
+    while let Some(current) = chars.next() {
+        match current {
             '/' if chars.peek() == Some(&'/') => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
+                for inner in chars.by_ref() {
+                    if inner == '\n' {
                         out.push('\n');
                         break;
                     }
@@ -106,12 +106,12 @@ fn blank_comments_and_strings(src: &str) -> String {
             }
             '"' => {
                 out.push('_');
-                while let Some(d) = chars.next() {
-                    if d == '\\' {
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
                         chars.next();
-                    } else if d == '"' {
+                    } else if inner == '"' {
                         break;
-                    } else if d == '\n' {
+                    } else if inner == '\n' {
                         out.push('\n');
                     }
                 }

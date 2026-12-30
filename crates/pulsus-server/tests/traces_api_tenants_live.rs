@@ -1055,9 +1055,9 @@ fn graph_reads(port: u16, from: i64, what: &str) -> Vec<String> {
     let mut failures = Vec::new();
     for tenant in [Some("a"), Some("b"), None] {
         for (id, step) in [("G1", ""), ("G2", "&step=5m")] {
-            let r = get(port, &format!("{path}{step}"), tenant);
-            if let Some(f) = witness(id, tenant, &r) {
-                failures.push(format!("{what}: {f}"));
+            let response = get(port, &format!("{path}{step}"), tenant);
+            if let Some(failure) = witness(id, tenant, &response) {
+                failures.push(format!("{what}: {failure}"));
             }
         }
     }

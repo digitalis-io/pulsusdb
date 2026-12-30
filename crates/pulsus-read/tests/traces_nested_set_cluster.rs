@@ -1275,11 +1275,11 @@ fn c1_edges() -> Vec<(String, String, u64)> {
 }
 
 /// C1 by five-minute steps (issue #870): `c1_edges`' calls, every one in
-/// the step starting at `l`, over a window of three steps.
-async fn assert_c1_steps(engine: &pulsus_read::TraceEngine, l: i64, what: &str) {
+/// the step starting at `step_start`, over a window of three steps.
+async fn assert_c1_steps(engine: &pulsus_read::TraceEngine, step_start: i64, what: &str) {
     let window = pulsus_read::GraphWindow {
-        start_ns: l - 5 * MINUTE,
-        end_ns: l + 10 * MINUTE,
+        start_ns: step_start - 5 * MINUTE,
+        end_ns: step_start + 10 * MINUTE,
     };
     let step = pulsus_read::GraphStep::from_ns(5 * MINUTE).expect("five minutes");
     let graph = engine
@@ -1295,7 +1295,7 @@ async fn assert_c1_steps(engine: &pulsus_read::TraceEngine, l: i64, what: &str) 
                 .map(|step| (edge.server.as_str(), step.start_ms, step.calls, step.failed))
         })
         .collect();
-    let start_ms = l / 1_000_000;
+    let start_ms = step_start / 1_000_000;
     let want = [("svc-y", 4), ("svc-x", 2), ("svc-z", 1)]
         .map(|(server, calls)| (server, start_ms, calls, 0));
     assert_eq!(got, want, "{what} by step");

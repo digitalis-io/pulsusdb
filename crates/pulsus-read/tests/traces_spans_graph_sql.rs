@@ -15,7 +15,7 @@ use pulsus_read::{
 /// 2023-11-14 23:33 .. +3h, crossing a UTC
 /// day, so the bucket bounds and the minute rounding are pinned on both
 /// sides of midnight.
-const W: GraphWindow = GraphWindow {
+const WINDOW: GraphWindow = GraphWindow {
     start_ns: 1_699_999_980_000_000_000,
     end_ns: 1_700_010_840_000_000_000,
 };
@@ -65,10 +65,21 @@ fn target_of(case: &Case) -> Option<GraphTarget> {
 fn sql_of(case: &Case) -> String {
     let target = target_of(case);
     let Some(minutes) = case.step_minutes else {
-        return spans_graph_sql(empty_term(), W, target.as_ref(), SERVICE_GRAPH_MAX_EDGES);
+        return spans_graph_sql(
+            empty_term(),
+            WINDOW,
+            target.as_ref(),
+            SERVICE_GRAPH_MAX_EDGES,
+        );
     };
     let step = GraphStep::from_ns(minutes * 60_000_000_000).expect("whole minutes");
-    spans_graph_steps_sql(empty_term(), W, step, target.as_ref(), step.edge_cap(W))
+    spans_graph_steps_sql(
+        empty_term(),
+        WINDOW,
+        step,
+        target.as_ref(),
+        step.edge_cap(WINDOW),
+    )
 }
 
 fn composite(case: &Case) -> String {

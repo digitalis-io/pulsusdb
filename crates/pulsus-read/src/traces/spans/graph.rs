@@ -112,31 +112,31 @@ impl GraphStep {
 const NS_PER_BUCKET: i64 = 300_000_000_000;
 
 /// `x` rounded up to a whole minute.
-fn ceil60(x: i64) -> i64 {
-    -((-x).div_euclid(NS_PER_MINUTE)) * NS_PER_MINUTE
+fn ceil60(at_ns: i64) -> i64 {
+    -((-at_ns).div_euclid(NS_PER_MINUTE)) * NS_PER_MINUTE
 }
 
 /// `x` rounded down to a whole minute.
-fn floor60(x: i64) -> i64 {
-    x.div_euclid(NS_PER_MINUTE) * NS_PER_MINUTE
+fn floor60(at_ns: i64) -> i64 {
+    at_ns.div_euclid(NS_PER_MINUTE) * NS_PER_MINUTE
 }
 
 /// The 5-minute bucket index `x` falls in, the span table's leading key.
-fn bucket(x: i64) -> i64 {
-    x.div_euclid(NS_PER_BUCKET)
+fn bucket(at_ns: i64) -> i64 {
+    at_ns.div_euclid(NS_PER_BUCKET)
 }
 
 /// The per-shard statement `I`: markers, totals and the raw regions, on
 /// `edges` and `spans` as written.
 fn per_shard(
     tenant: &TenantTerm,
-    w: GraphWindow,
+    window: GraphWindow,
     step: Option<GraphStep>,
     markers: &str,
     edges: &str,
     spans: &str,
 ) -> String {
-    let (s, e) = (w.start_ns, w.end_ns);
+    let (start_ns, end_ns) = (window.start_ns, window.end_ns);
     // A call is in the step its server span starts in.
     let step_column = |server_start_ns: &str| {
         step.map_or_else(String::new, |step| {
@@ -152,8 +152,8 @@ fn per_shard(
         \x20    ms[arrayFirstIndex(i -> i = length(ms) OR ms[i + 1] - ms[i] != 300, arrayEnumerate(ms))] AS last,\n\
         \x20    greatest({ceil_s}, toInt64(toUnixTimestamp(first)) * 1000000000 - 240000000000) AS A,\n\
         \x20    least({floor_e}, toInt64(toUnixTimestamp(last)) * 1000000000 + 60000000000) AS B,\n\
-        \x20    if(A < B, if(A > {s}, A + 60000000000, {s}), {e}) AS h1,\n\
-        \x20    if(A < B, if(B < {e}, B - 60000000000, {e}), {e}) AS t0\n\
+        \x20    if(A < B, if(A > {start_ns}, A + 60000000000, {start_ns}), {end_ns}) AS h1,\n\
+        \x20    if(A < B, if(B < {end_ns}, B - 60000000000, {end_ns}), {end_ns}) AS t0\n\
         SELECT client, server, conn_type, calls, failed, q{stored_step}\n\
         FROM {edges} FINAL\n\
         WHERE {tenant} AND conn_type IN ('rpc', 'messaging')\n\
@@ -169,9 +169,9 @@ fn per_shard(
         \x20            countIf(kind IN (3, 4)) AS nc,\n\
         \x20            groupArrayIf((span_id, service, status_code, duration_ns, kind, start_ns), kind IN (2, 5)) AS ss\n\
         \x20     FROM {spans}\n\
-        \x20     WHERE {tenant} AND ((start_ns >= {s} AND start_ns < h1\n\
+        \x20     WHERE {tenant} AND ((start_ns >= {start_ns} AND start_ns < h1\n\
         \x20             AND intDiv(start_ns, 300000000000) >= {bucket_s} AND intDiv(start_ns, 300000000000) <= intDiv(h1 - 1, 300000000000))\n\
-        \x20         OR (start_ns >= t0 AND start_ns < {e}\n\
+        \x20         OR (start_ns >= t0 AND start_ns < {end_ns}\n\
         \x20             AND intDiv(start_ns, 300000000000) >= intDiv(t0, 300000000000) AND intDiv(start_ns, 300000000000) <= {bucket_e}))\n\
         \x20       AND kind IN (2, 3, 4, 5)\n\
         \x20     GROUP BY trace_id, k\n\
@@ -180,10 +180,10 @@ fn per_shard(
         WHERE ((c.3 = 3 AND s.5 = 2) OR (c.3 = 4 AND s.5 = 5))\n\
         \x20 AND NOT (s.6 >= A AND s.6 < B AND c.4 >= A AND c.4 < B)\n\
         GROUP BY client, server, conn_type{step_key}",
-        ceil_s = ceil60(s),
-        floor_e = floor60(e),
-        bucket_s = bucket(s),
-        bucket_e = bucket(e - 1),
+        ceil_s = ceil60(start_ns),
+        floor_e = floor60(end_ns),
+        bucket_s = bucket(start_ns),
+        bucket_e = bucket(end_ns - 1),
     )
 }
 
@@ -225,7 +225,7 @@ fn cluster_markers(cluster: &str, edges: &str) -> String {
 /// own coverage from its own markers.
 pub fn spans_graph_sql(
     tenant: &TenantTerm,
-    w: GraphWindow,
+    window: GraphWindow,
     target: Option<&GraphTarget>,
     max_edges: u64,
 ) -> String {
@@ -233,7 +233,7 @@ pub fn spans_graph_sql(
         "SELECT client, server, conn_type, {MERGED}\n\
         FROM {src}\n\
         {busiest}",
-        src = source(tenant, w, None, target),
+        src = source(tenant, window, None, target),
         busiest = busiest("calls", max_edges),
     )
 }
@@ -244,7 +244,7 @@ pub fn spans_graph_sql(
 /// [`spans_graph_sql`]'s.
 pub fn spans_graph_steps_sql(
     tenant: &TenantTerm,
-    w: GraphWindow,
+    window: GraphWindow,
     step: GraphStep,
     target: Option<&GraphTarget>,
     max_edges: u64,
@@ -258,7 +258,7 @@ pub fn spans_graph_steps_sql(
         GROUP BY client, server, conn_type, step\n\
         )\n\
         {busiest}",
-        src = source(tenant, w, Some(step), target),
+        src = source(tenant, window, Some(step), target),
         busiest = busiest("sum(calls)", max_edges),
     )
 }
@@ -282,7 +282,7 @@ const MERGED: &str = "sum(calls) AS calls, sum(failed) AS failed,\n       \
 /// on one replica of every shard of `target`.
 fn source(
     tenant: &TenantTerm,
-    w: GraphWindow,
+    window: GraphWindow,
     step: Option<GraphStep>,
     target: Option<&GraphTarget>,
 ) -> String {
@@ -291,25 +291,25 @@ fn source(
             "(\n{}\n)",
             per_shard(
                 tenant,
-                w,
+                window,
                 step,
                 &local_markers("service_edges"),
                 "service_edges",
                 "spans"
             )
         ),
-        Some(t) => {
-            let cluster = escape_quoted(&t.cluster);
-            let edges = format!("{}.service_edges", t.database);
+        Some(target) => {
+            let cluster = escape_quoted(&target.cluster);
+            let edges = format!("{}.service_edges", target.database);
             format!(
                 "cluster('{cluster}', view(\n{}\n))",
                 per_shard(
                     tenant,
-                    w,
+                    window,
                     step,
                     &cluster_markers(&cluster, &edges),
                     &edges,
-                    &format!("{}.spans", t.database),
+                    &format!("{}.spans", target.database),
                 )
             )
         }
@@ -342,8 +342,8 @@ pub(crate) fn no_graph_target(
 }
 
 /// A single-quoted literal's body: backslash and quote escaped.
-fn escape_quoted(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
+fn escape_quoted(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 #[cfg(test)]

@@ -261,8 +261,8 @@ fn the_metrics_statement_golden_corpus_matches_its_committed_digest() {
 /// sorted path order.
 fn corpus_digest(names: &[&str]) -> u64 {
     let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |b: &[u8]| {
-        for byte in b {
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
             digest ^= u64::from(*byte);
             digest = digest.wrapping_mul(0x1000_0000_01b3);
         }
