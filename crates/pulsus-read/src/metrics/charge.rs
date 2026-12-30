@@ -14,8 +14,9 @@ use super::rollup::RoutedRow;
 use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
 use crate::logql::error::ReadError;
 
-/// Whether a reply of `series_n` series is accepted at `cap`: read where its
-/// histogram count is charged and where it is refused.
+/// Whether `series_n` series are accepted at `cap`: read where a reply's
+/// histogram count is charged, where a reply is refused, and where the label
+/// cache's walk stops.
 pub(super) fn within_cap(series_n: u64, cap: u64) -> bool {
     series_n <= cap
 }

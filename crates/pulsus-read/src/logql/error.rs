@@ -699,20 +699,11 @@ pub enum ReadError {
     #[error("query too broad: {0}")]
     QueryTooBroad(TooBroadReason),
 
-    /// Issue #85 (M6-08c): a name-less/regex-`__name__` PromQL selector
-    /// resolves exclusively through the warm in-process label cache (the
-    /// name-keyed `by_metric` map) — no metric-scoped SQL fallback shape
-    /// exists for "every metric name matching these matchers". When the
-    /// cache is not authoritative for the query's window (cold, stale,
-    /// out-of-window, over-cardinality, or an in-process-unevaluable
-    /// regex), the selector fails with this named error rather than
-    /// falling back to an unbounded scan. `reason` is the
-    /// [`crate::metrics::FallbackReason`]'s debug rendering.
-    #[error(
-        "name-less selector cannot be resolved: {reason} — a selector without a single \
-         concrete metric name requires the warm in-process label cache (no metric-scoped \
-         SQL fallback exists for it)"
-    )]
+    /// A PromQL selector without a single concrete metric name selects more
+    /// series than a request may, or its series could not be told: `reason`
+    /// is the [`crate::metrics::FallbackReason`]'s debug rendering, or says
+    /// what is missing from the reply.
+    #[error("name-less selector cannot be resolved: {reason}")]
     NamelessSelectorUnresolvable { reason: String },
 
     /// Issue #989 steps 6.3a and 6.4a: a compiler contract breached before

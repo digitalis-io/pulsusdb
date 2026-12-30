@@ -106,7 +106,7 @@ fn parse_bounds(pairs: &[(String, String)]) -> Result<(i64, i64), ParamError> {
 /// function's own doc comment) and, since issue #89, extracts a
 /// `__name__` regex/negative matcher into `DiscoveryFilter::name_matchers`
 /// rather than rejecting it: the outcome is now the read path's to decide
-/// (cache-resolved flat IN×IN fetch; a degraded cache is a named `422`).
+/// (cache-resolved flat IN×IN fetch; a degraded cache is a bounded probe).
 /// A non-vector-selector `match[]` value (e.g. `sum(up)`) remains
 /// `PromqlError::Unsupported` -> `422 execution`.
 fn parse_match_selectors(raw_matches: &[&str]) -> Result<Vec<DiscoveryFilter>, ApiError> {

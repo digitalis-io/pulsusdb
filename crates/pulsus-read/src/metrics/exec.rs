@@ -154,8 +154,8 @@ pub struct MetricsConfig {
     /// this to the degraded-cache probe fallback.
     pub max_cache_scan: u64,
     /// Issue #635 part 3: `reader.cache_max_series` — the most series one
-    /// selector with no metric name and no `__name__` matcher may resolve
-    /// to in SQL. Statement R reads `cache_max_series + 1` rows at most;
+    /// selector with no metric name may resolve to in SQL. Statement R
+    /// reads `cache_max_series + 1` rows at most;
     /// more than `cache_max_series` answers `NamelessSelectorUnresolvable`
     /// naming `OverCardinality`, the label cache's own error for the case.
     pub cache_max_series: u64,
@@ -1267,9 +1267,9 @@ impl MetricsEngine {
             match memory {
                 MemoryGate::Off | MemoryGate::NoSelector => {}
                 MemoryGate::Declined(outcome) => self.count_pre_slot(route, kind, outcome),
-                MemoryGate::Refused(e) => {
+                MemoryGate::Refused(error) => {
                     self.count_pre_slot(route, kind, super::promql_recent::Outcome::Error);
-                    return Err(e);
+                    return Err(error);
                 }
                 MemoryGate::Candidate(pre) => {
                     let ready = planned.expect("a candidate's plan");
@@ -1469,7 +1469,7 @@ impl MetricsEngine {
         // Stage S (design part 1 §4.1): each concrete-name selector's
         // series, over its read's own fetch window.
         let window_of = |sel: &SelectorSpec| series_window(cq, &candidates, sel);
-        let mut series = self.first_answers(cq.tenant(), plan, &window_of).await;
+        let mut series = self.first_answers(cq, &window_of).await;
         // Issue #980 part 2: the histogram scope is the misses', so a
         // looked-up selector's siblings are read, charged and refused as
         // before the lookup.
@@ -2459,8 +2459,8 @@ impl MetricsEngine {
             |row, class| {
                 match class {
                     // Neither charged nor kept: the count of series IDs.
-                    LabelledClass::IdCount(t) => {
-                        got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
+                    LabelledClass::IdCount(id_count) => {
+                        got.ids_seen = Some(u64::try_from(id_count).unwrap_or(0));
                     }
                     LabelledClass::Label => {
                         let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
@@ -3446,9 +3446,9 @@ impl MetricsEngine {
     ///   under the fan-out cap, then ONE
     ///   [`super::sql::discovery_fetch_multi`] fetch — the request window
     ///   re-applied there, so the cache's wider residency window cannot
-    ///   leak into the response. A degraded cache is a named error, never
-    ///   an unbounded scan (`MultiMetricResolution` has no SQL-fallback
-    ///   variant).
+    ///   leak into the response. Where the cache cannot answer, a bounded
+    ///   probe reads the metric names first ([`DiscoveryQuery::Probe`],
+    ///   issue #96), never an unbounded scan.
     /// - **matcher-only / unfiltered** (`name_matchers` empty): the
     ///   existing unscoped [`super::sql::discovery_query`], byte-unchanged
     ///   and deliberately NOT routed through the fan-out cap —
@@ -3592,8 +3592,8 @@ impl MetricsEngine {
     /// #96) — a bounded `SELECT DISTINCT metric_name` probe over
     /// `metric_series` whose sorted names feed the SAME flat fetch shape
     /// with label matchers in SQL. The cap-breach error mapping stays
-    /// identical to [`Self::resolve_multi`] (the query path keeps
-    /// its degraded `422`; only discovery falls back). A
+    /// identical to [`Self::resolve_multi`] (the query path has a
+    /// lookup of its own, [`Self::cache_or_lookup`]). A
     /// [`MultiMetricResolution::ScanBudgetExceeded`] breach (retroactive
     /// re-review) is a THIRD, distinct outcome: it maps to the same named
     /// `422` [`Self::resolve_multi`] uses, never the `Probe`
@@ -8497,10 +8497,10 @@ mod tests {
             h: None,
         }];
         match vector_to_query_result(vector) {
-            QueryResult::Vector(v) => {
-                assert_eq!(v.len(), 1);
-                assert_eq!(v[0].value, 3.0);
-                assert_eq!(v[0].labels, vec![("job".to_string(), "api".to_string())]);
+            QueryResult::Vector(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].value, 3.0);
+                assert_eq!(rows[0].labels, vec![("job".to_string(), "api".to_string())]);
             }
             other => panic!("expected Vector, got {other:?}"),
         }

@@ -912,11 +912,13 @@ mod split_lookup {
         let only = engine_over(&server, cache, metrics_config())
             .await
             .explain_only();
+        let from = server.requests().len();
         let expr = pulsus_promql::parse(query).expect("parses");
         let answer = only
             .query_explain_only(&tenant(None), &expr, params, None, false)
             .await
             .expect("lists");
+        assert_eq!(since(&server, from), Vec::<String>::new());
         (
             answer.statements.into_iter().map(|s| s.sql).collect(),
             answer.explain,
@@ -1108,49 +1110,574 @@ mod split_lookup {
         assert_eq!(sent, Vec::<String>::new());
     }
 
-    /// **T-988-2**: a label cache last read too long ago refuses a selector
-    /// matched on its name whose window ends at or after now, and answers one
-    /// that ended while the cache was fresh.
+    /// `query` over `params`, served over `cache` by a server that answers each
+    /// lookup in turn with so many series (`found`) of `m` and any read with
+    /// nothing: what was sent, and the explain or the refusal.
+    async fn looked_up(
+        cache: Arc<LabelCache>,
+        config: MetricsConfig,
+        query: &str,
+        params: &MetricQueryParams,
+        found: &[usize],
+    ) -> (Vec<String>, Result<crate::logql::PlanExplain, String>) {
+        let mut replies: Vec<Reply> = found
+            .iter()
+            .map(|series| series_rows(&n_series(*series)))
+            .collect();
+        replies.extend((0..2).map(|_| Reply::Empty(paired_header())));
+        let server = StubServer::start(Mode::Script(replies));
+        let engine = engine_over(&server, cache, config).await;
+        let from = server.requests().len();
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let answer = engine.query_explained(&tenant(None), &expr, params).await;
+        let answer = answer.map(|(_, _, explain)| explain);
+        (since(&server, from), answer.map_err(|e| e.to_string()))
+    }
+
+    /// The notes of the stages that say where the series came from.
+    fn found_by(explain: &crate::logql::PlanExplain) -> Vec<String> {
+        explain
+            .stages
+            .iter()
+            .filter(|stage| stage.name == "series_resolution")
+            .map(|stage| stage.note.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// What the label cache has counted: its hits, and its misses by reason.
+    fn counted(cache: &LabelCache) -> [(&'static str, u64); 6] {
+        let counted = cache.metrics();
+        [
+            ("hits", counted.hits_total),
+            ("cold", counted.miss_cold_total),
+            ("out_of_window", counted.miss_out_of_window_total),
+            ("stale", counted.miss_stale_total),
+            ("over", counted.miss_over_cardinality_total),
+            ("regex", counted.miss_regex_unsupported_total),
+        ]
+    }
+
+    /// `(name, count)` pairs as [`counted`] gives them, the others 0.
+    fn only(moved: &[(&'static str, u64)]) -> [(&'static str, u64); 6] {
+        ["hits", "cold", "out_of_window", "stale", "over", "regex"].map(|name| {
+            let count = moved.iter().find(|(of, _)| *of == name);
+            (name, count.map_or(0, |(_, count)| *count))
+        })
+    }
+
+    /// Whether `sql` is the lookup of a selector with no fixed name.
+    fn is_name_lookup(sql: &str) -> bool {
+        sql.starts_with("SELECT fingerprint, any(name)") && sql.contains("\nLIMIT 50001")
+    }
+
+    /// **T-988-2**: a label cache last read too long ago answers a selector
+    /// matched on its name whose window ended while the cache was fresh; the
+    /// preview of one whose window ends at or after now lists its lookup and
+    /// stops there. A preview counts nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn t_988_2_a_stale_cache_answers_only_what_it_knew() {
         let now = now();
         let read_at = now - tolerance() - HOUR;
         let tenant = tenant(None);
         let query = r#"{__name__=~"m",job="x"}"#;
-        for (params, answered) in [
-            (range(read_at - HOUR, read_at), true),
-            (range(read_at - HOUR, now), false),
-            (range(read_at - HOUR, now + tolerance() + HOUR), false),
+        let cache_server = StubServer::start(Mode::Code(60));
+        for (end, known) in [
+            (read_at, true),
+            (now, false),
+            (now + tolerance() + HOUR, false),
         ] {
-            let server = StubServer::start(Mode::Code(60));
-            let cache_server = StubServer::start(Mode::Code(60));
             let cache = cache_at(&cache_server, held(3), &tenant, read_at, cache_config()).await;
-            let only = engine_over(&server, cache, metrics_config())
-                .await
-                .explain_only();
-            let expr = pulsus_promql::parse(query).expect("parses");
-            let answer = only
-                .query_explain_only(&tenant, &expr, &params, None, false)
-                .await;
-            match answer {
-                Ok(answer) => {
-                    assert!(answered, "{params:?}");
-                    assert_eq!(answer.statements.len(), 1, "{params:?}");
+            let params = range(read_at - HOUR, end);
+            let (listed, explain) = listed_from(Arc::clone(&cache), query, &params).await;
+            assert_eq!(listed.len(), 1, "{listed:#?}");
+            assert_eq!(is_name_lookup(&listed[0]), !known, "{}", listed[0]);
+            assert_eq!(listed[0].contains(&held_lit(0)), known, "{}", listed[0]);
+            if !known {
+                assert_eq!(found_by(&explain), [""]);
+                assert_eq!(
+                    explain.undetermined,
+                    ["statements after these depend on their rows"]
+                );
+            }
+            assert_eq!(counted(&cache), only(&[]));
+        }
+    }
+
+    /// **T-988-5**: the same selector sent, its window ending at or after
+    /// now: looked up, the cache's age counted to now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_988_5_past_a_stale_cache_the_series_are_looked_up() {
+        let now = now();
+        let read_at = now - tolerance() - HOUR;
+        let query = r#"{__name__=~"m",job="x"}"#;
+        let cache_server = StubServer::start(Mode::Code(60));
+        for end in [now, now + tolerance() + HOUR] {
+            let tenant = tenant(None);
+            let cache = cache_at(&cache_server, held(3), &tenant, read_at, cache_config()).await;
+            let params = range(read_at - HOUR, end);
+            let (sent, explain) =
+                looked_up(Arc::clone(&cache), metrics_config(), query, &params, &[2]).await;
+            assert_eq!(sent.len(), 2, "{sent:#?}");
+            assert!(is_name_lookup(&sent[0]), "{}", sent[0]);
+            assert!(sent[1].contains(&lit(1)), "{}", sent[1]);
+            let notes = found_by(&explain.expect("answers"));
+            let [note] = &notes[..] else {
+                panic!("{notes:?}")
+            };
+            let age: i64 = note
+                .strip_prefix("StaleCache { age_ms: ")
+                .and_then(|rest| rest.strip_suffix(" }; label lookup: 2 series"))
+                .and_then(|digits| digits.parse().ok())
+                .unwrap_or_else(|| panic!("{note}"));
+            let since_read = now - read_at;
+            assert!((since_read..since_read + HOUR).contains(&age), "{note}");
+            assert_eq!(counted(&cache), only(&[("stale", 1)]));
+        }
+    }
+
+    /// **T-988-3**: a selector by a name regex that the label cache cannot
+    /// answer, for its start or for being cold, is looked up, then its samples
+    /// read by ID; past the series cap the lookup is all that is sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_988_3_what_the_cache_cannot_answer_is_looked_up() {
+        let now = now();
+        let query = r#"{__name__=~"m",job="x"}"#;
+        let cache_server = StubServer::start(Mode::Code(60));
+        for (residents, start, why) in [
+            (held(3), now - 26 * HOUR, "OutOfWindow"),
+            (None, now - HOUR, "ColdCache"),
+        ] {
+            let tenant = tenant(None);
+            let params = range(start, now);
+            let cache = cache_at(&cache_server, residents, &tenant, now, cache_config()).await;
+            let config = metrics_config();
+            let (sent, explain) =
+                looked_up(Arc::clone(&cache), config.clone(), query, &params, &[3]).await;
+            assert_eq!(sent.len(), 2, "{sent:#?}");
+            let [lookup, read] = &sent[..] else {
+                unreachable!()
+            };
+            assert!(
+                lookup.contains(r"(metric_name, '(?-s)^(?:m)$')"),
+                "{lookup}"
+            );
+            // In the ID set and in the labels' read: the name's own range.
+            assert_eq!(lookup.matches("metric_name IN ('m')").count(), 2);
+            assert!(lookup.contains(&format!("\nLIMIT {}", config.cache_max_series + 1)));
+            assert!((0..3).all(|series| read.contains(&lit(series))), "{read}");
+            assert!(!read.contains("metric_series"), "{read}");
+            let note = found_by(&explain.expect("answers"));
+            assert_eq!(note, [format!("{why}; label lookup: 3 series")]);
+            // One miss, not a hit.
+            let missed = match why {
+                "ColdCache" => "cold",
+                _ => "out_of_window",
+            };
+            assert_eq!(counted(&cache), only(&[(missed, 1)]));
+
+            // None found: nothing to read.
+            let (sent, explain) =
+                looked_up(Arc::clone(&cache), config.clone(), query, &params, &[0]).await;
+            assert_eq!(sent.len(), 1, "{sent:#?}");
+            let note = found_by(&explain.expect("answers"));
+            assert_eq!(note, [format!("{why}; label lookup: 0 series")]);
+
+            // One past the cap: refused before a sample is read.
+            let capped = MetricsConfig {
+                cache_max_series: 2,
+                ..config
+            };
+            let (sent, answer) = looked_up(cache, capped, query, &params, &[3]).await;
+            assert_eq!(sent.len(), 1, "{sent:#?}");
+            assert!(sent[0].contains("\nLIMIT 3"), "{}", sent[0]);
+            assert_eq!(
+                answer.expect_err("refused"),
+                "name-less selector cannot be resolved: OverCardinality { matched: 3, cap: 2 }"
+            );
+        }
+    }
+
+    /// **T-988-6**: of several selectors the cache cannot answer, each is
+    /// looked up and counted, all before any sample; one over the limit
+    /// refuses the query. One the cache can answer beside them is still read
+    /// from it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_988_6_several_selectors_are_each_looked_up() {
+        let now = now();
+        let cache_server = StubServer::start(Mode::Code(60));
+        let params = range(now - HOUR, now);
+        let two = r#"{__name__=~"m",job="x"} + {__name__=~"m",job="y"}"#;
+        let cold =
+            || async { cache_at(&cache_server, None, &tenant(None), now, cache_config()).await };
+
+        let cache = cold().await;
+        let (sent, explain) =
+            looked_up(Arc::clone(&cache), metrics_config(), two, &params, &[3, 3]).await;
+        let lookups = sent.iter().take_while(|sql| is_name_lookup(sql)).count();
+        assert_eq!((lookups, sent.len()), (2, 3), "{sent:#?}");
+        let note = "ColdCache; label lookup: 3 series";
+        assert_eq!(found_by(&explain.expect("answers")), [note, note]);
+        assert_eq!(counted(&cache), only(&[("cold", 2)]));
+
+        // The preview lists each once, with its stage, and counts neither.
+        let cache = cold().await;
+        let (listed, explain) = listed_from(Arc::clone(&cache), two, &params).await;
+        assert_eq!(listed.len(), 2, "{listed:#?}");
+        assert_eq!(found_by(&explain), ["", ""]);
+        for job in ["x", "y"] {
+            let of_job = |sql: &str| {
+                is_name_lookup(sql)
+                    && sql.contains(&format!("JSONExtractString(labels, 'job') = '{job}'"))
+            };
+            assert_eq!(listed.iter().filter(|sql| of_job(sql)).count(), 1);
+            let staged = explain.stages.iter().filter(|stage| of_job(&stage.sql));
+            assert_eq!(staged.count(), 1, "{explain:#?}");
+        }
+        assert_eq!(
+            explain.undetermined,
+            ["statements after these depend on their rows"]
+        );
+        assert_eq!(counted(&cache), only(&[]));
+
+        // One side within the cache, one before it.
+        let mixed = r#"{__name__=~"m",job="x"} + {__name__=~"m",job="x"} offset 2d"#;
+        let cache = cache_at(&cache_server, held(3), &tenant(None), now, cache_config()).await;
+        let (sent, explain) =
+            looked_up(Arc::clone(&cache), metrics_config(), mixed, &params, &[2]).await;
+        // The cache's side is told as today, the other by its lookup.
+        let explain = explain.expect("answers");
+        assert_eq!(
+            found_by(&explain),
+            ["OutOfWindow; label lookup: 2 series", ""]
+        );
+        let walked = |stage: &&crate::logql::explain::ExplainStage| {
+            stage
+                .sql
+                .starts_with("label cache: 3 matching series across 1 metric names")
+        };
+        assert_eq!(explain.stages.iter().filter(walked).count(), 1);
+        // The lookup, over its own two days, then one read for both.
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!(is_name_lookup(&sent[0]), "{sent:#?}");
+        let today = chrono::DateTime::from_timestamp_millis(now).expect("a time");
+        let today = today.format("%Y-%m-%d").to_string();
+        assert!(!sent[0].contains(&today), "{}", sent[0]);
+        assert!(sent[1].contains(&held_lit(0)), "{}", sent[1]);
+        assert!(sent[1].contains(&lit(0)), "{}", sent[1]);
+        assert_eq!(counted(&cache), only(&[("hits", 1), ("out_of_window", 1)]));
+        // 150 cached series of a plain name are listed, and read with the rest.
+        let held_now = r#"m{job="x"} + {__name__=~"m",job="x"} offset 2d"#;
+        let cache = cache_at(&cache_server, held(150), &tenant(None), now, cache_config()).await;
+        let (sent, explain) = looked_up(
+            Arc::clone(&cache),
+            metrics_config(),
+            held_now,
+            &params,
+            &[2],
+        )
+        .await;
+        explain.expect("answers");
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!(is_name_lookup(&sent[0]), "{sent:#?}");
+        assert!(sent[1].contains(&held_lit(149)), "{}", sent[1]);
+        assert!(sent[1].contains(&lit(1)), "{}", sent[1]);
+        assert_eq!(counted(&cache), only(&[("hits", 1), ("out_of_window", 1)]));
+        // Where the cache cannot answer for them, they are read by themselves,
+        // as before: one lookup, the matched name's.
+        let held_many = r#"m{job="x"} + {__name__=~"m",job="x"}"#;
+        let older = range(now - 26 * HOUR, now);
+        let cache = cache_at(&cache_server, held(150), &tenant(None), now, cache_config()).await;
+        let (listed, explain) = listed_from(Arc::clone(&cache), held_many, &older).await;
+        assert_eq!(listed.len(), 1, "{listed:#?}");
+        assert!(is_name_lookup(&listed[0]), "{}", listed[0]);
+        assert_eq!(found_by(&explain), [""]);
+        assert_eq!(counted(&cache), only(&[]));
+        let (sent, explain) = looked_up(
+            Arc::clone(&cache),
+            metrics_config(),
+            held_many,
+            &older,
+            &[2],
+        )
+        .await;
+        assert_eq!(sent.len(), 3, "{sent:#?}");
+        let lookups = sent.iter().filter(|sql| is_name_lookup(sql)).count();
+        assert_eq!((lookups, is_name_lookup(&sent[0])), (1, true), "{sent:#?}");
+        let mut notes = found_by(&explain.expect("answers"));
+        notes.sort();
+        let [looked, inside] = &notes[..] else {
+            panic!("{notes:?}")
+        };
+        assert_eq!(looked, "OutOfWindow; label lookup: 2 series");
+        assert_eq!(inside, "OutOfWindow; lookup inside: over 128 held");
+        assert_eq!(counted(&cache), only(&[("out_of_window", 2)]));
+        // Under an aggregate the database answers, they are looked up.
+        let summed = r#"sum(rate(m{job="x"}[5m])) + sum(rate({__name__=~"m",job="x"}[5m]))"#;
+        let (listed, _) = listed_from(Arc::clone(&cache), summed, &older).await;
+        assert_eq!(listed.len(), 2, "{listed:#?}");
+        assert!(
+            listed.iter().all(|sql| sql.contains(" AS key FROM (")),
+            "{listed:#?}"
+        );
+        // Before the cache's hours it cannot count them, so they are looked up.
+        let both_old = r#"m{job="x"} offset 2d + {__name__=~"m",job="x"} offset 2d"#;
+        let cache = cache_at(&cache_server, held(150), &tenant(None), now, cache_config()).await;
+        let (sent, explain) = looked_up(
+            Arc::clone(&cache),
+            metrics_config(),
+            both_old,
+            &params,
+            &[2, 2],
+        )
+        .await;
+        explain.expect("answers");
+        let lookups = sent.iter().filter(|sql| is_name_lookup(sql)).count();
+        assert_eq!((lookups, sent.len()), (1, 3), "{sent:#?}");
+        assert_eq!(counted(&cache), only(&[("out_of_window", 2)]));
+        // The plain name over its own 256 is read by itself, as before.
+        let beside = r#"m{job="y"} + {__name__=~"m",job="x"}"#;
+        let (sent, answer) =
+            looked_up(cold().await, metrics_config(), beside, &params, &[257, 257]).await;
+        assert_eq!(sent.len(), 4, "{sent:#?}");
+        let notes = found_by(&answer.expect("answers"));
+        assert!(
+            notes.contains(&"ColdCache; label lookup: 257 series".to_string()),
+            "{notes:?}"
+        );
+        // Names spelt out are the range of both reads of the labels.
+        let spelt = r#"{__name__=~"m|n",job="x"}"#;
+        let (listed, _) = listed_from(cold().await, spelt, &params).await;
+        for (text, times) in [
+            ("metric_name IN ('m', 'n')", 2),
+            ("(metric_name, '(?-s)^(?:m|n)$')", 2),
+        ] {
+            assert_eq!(listed[0].matches(text).count(), times, "{}", listed[0]);
+        }
+        // A pattern only the database can refuse is listed, not refused.
+        let rejected = r#"{__name__=~"m",job=~"[a--b]"}"#;
+        let (listed, _) = listed_from(cold().await, rejected, &params).await;
+        assert_eq!(listed.len(), 1, "{listed:#?}");
+        // One this process cannot judge is looked up whatever the range.
+        let unjudged = r#"{__name__=~"m",job=~"\\p{Greek}"}"#;
+        let cache = cache_at(&cache_server, held(3), &tenant(None), now, cache_config()).await;
+        let (sent, explain) = looked_up(
+            Arc::clone(&cache),
+            metrics_config(),
+            unjudged,
+            &params,
+            &[2],
+        )
+        .await;
+        explain.expect("answers");
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!(is_name_lookup(&sent[0]), "{}", sent[0]);
+        assert_eq!(counted(&cache), only(&[("regex", 1)]));
+    }
+
+    /// One side of a pair: what finds its series, and how many they are: none,
+    /// within the limit of 2, or over it.
+    #[derive(Clone, Copy)]
+    struct Side {
+        kind: &'static str,
+        name: &'static str,
+        /// `none` has no series, `few` 2, `many` 3, in the cache and in a lookup.
+        job: &'static str,
+        offset: &'static str,
+    }
+
+    /// Every side: a name fixed, matched or absent; within the cache or two
+    /// days before it, which for no name is all the same.
+    fn sides() -> Vec<Side> {
+        let mut out = Vec::new();
+        for (kind, name, offset) in [
+            ("plain hit", "m", ""),
+            ("plain miss", "m", " offset 2d"),
+            ("matched hit", r#"__name__=~"m","#, ""),
+            ("matched miss", r#"__name__=~"m","#, " offset 2d"),
+            ("no name", "", ""),
+        ] {
+            let jobs = match kind {
+                "no name" => ["none_i", "few_i", "many_i"],
+                _ => ["none", "few", "many"],
+            };
+            out.extend(jobs.map(|job| Side {
+                kind,
+                name,
+                job,
+                offset,
+            }));
+        }
+        out
+    }
+
+    /// **T-988-7**: every pair of two sides, each with no series, within the limit
+    /// on them or over it, read raw and under an aggregate the database answers: what is
+    /// sent and counted, how it ends, and what its preview lists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_988_7_every_pair_of_selectors() {
+        let now = now();
+        let params = range(now - HOUR, now);
+        let residents: Vec<Vec<(&'static str, String)>> = [("few", 2), ("many", 3)]
+            .iter()
+            .flat_map(|(job, series)| {
+                (0..*series).flat_map(move |one| {
+                    ["l", "r"].map(|side| {
+                        vec![
+                            ("job", job.to_string()),
+                            ("side", side.to_string()),
+                            ("i", format!("s{one}")),
+                        ]
+                    })
+                })
+            })
+            .collect();
+        let capped = super::super::labels::LabelCacheConfig {
+            cache_max_series: 2,
+            ..cache_config()
+        };
+        let config = MetricsConfig {
+            cache_max_series: 2,
+            ..metrics_config()
+        };
+        // A labelled read's label rows: no sample, the text in the tuple.
+        let label_rows = |series: usize| {
+            let mut out = Vec::new();
+            for (fp, labels) in n_series(series) {
+                out.push(2);
+                out.extend_from_slice(&fp.to_le_bytes());
+                out.extend_from_slice(&[0; 16]);
+                leb(&mut out, 1);
+                // The tuple's numbers (33 bytes), seven empty arrays, a hint.
+                out.extend_from_slice(&[0; 33 + 7 + 1]);
+                string(&mut out, &format!("{labels}\nm"));
+            }
+            Reply::Rows(labelled_header(), out)
+        };
+        let of = |series| series_rows(&n_series(series));
+        let is_lookup = |sql: &str| sql.starts_with("SELECT fingerprint, ");
+        let mut table = String::new();
+        for (form, open, close) in [("raw", "", ""), ("sum", "sum(rate(", "))")] {
+            let grouped = form == "sum";
+            let no_name = |series| match grouped {
+                true => of(series),
+                false => label_rows(series),
+            };
+            for left in sides() {
+                for right in sides() {
+                    let text = |side: Side, at: &str| {
+                        let Side {
+                            name, job, offset, ..
+                        } = side;
+                        let labels = format!(r#"job="{job}",side="{at}""#);
+                        let selector = match name {
+                            "m" => format!("m{{{labels}}}"),
+                            name => format!("{{{name}{labels}}}"),
+                        };
+                        let range = if grouped { "[5m]" } else { "" };
+                        format!("{open}{selector}{range}{offset}{close}")
+                    };
+                    let query = format!("{} + {}", text(left, "l"), text(right, "r"));
+                    let server = StubServer::start(Mode::Needles {
+                        routes: vec![
+                            (" AS grid_start", range_agg_header()),
+                            ("= 'many_i'", no_name(3)),
+                            ("= 'few_i'", no_name(2)),
+                            ("= 'none_i'", no_name(0)),
+                            // A read with its lookup inside.
+                            ("(SELECT toUInt8(2)", Reply::Empty(labelled_header())),
+                            ("= 'none'", of(0)),
+                            ("= 'many'", of(3)),
+                            ("= 'few'", of(2)),
+                        ],
+                        otherwise: Reply::Empty(paired_header()),
+                    });
+                    let cache_server = StubServer::start(Mode::Code(60));
+                    let cache = cache_at(
+                        &cache_server,
+                        Some(residents.clone()),
+                        &tenant(None),
+                        now,
+                        capped.clone(),
+                    )
+                    .await;
+                    let expr = pulsus_promql::parse(&query).expect("parses");
+                    let ended = |error: crate::ReadError| match error {
+                        crate::ReadError::NamelessSelectorUnresolvable { reason } => {
+                            reason.split(' ').next().unwrap_or_default().to_string()
+                        }
+                        other => format!("{other:?}"),
+                    };
+                    let count = |cache: &LabelCache| {
+                        let counted = cache.metrics();
+                        [
+                            counted.hits_total,
+                            counted.miss_out_of_window_total,
+                            counted.miss_over_cardinality_total,
+                        ]
+                    };
+
+                    let only = engine_over(&server, Arc::clone(&cache), config.clone())
+                        .await
+                        .explain_only();
+                    let from = server.requests().len();
+                    let preview = only
+                        .query_explain_only(&tenant(None), &expr, &params, None, false)
+                        .await;
+                    assert_eq!(since(&server, from), Vec::<String>::new(), "{query}");
+                    assert_eq!(count(&cache), [0; 3], "{query}");
+                    let preview = match preview {
+                        Ok(preview) => {
+                            let listed = preview.statements.iter();
+                            let lookups = listed.filter(|one| is_lookup(&one.sql)).count();
+                            let after = "statements after these depend on their rows";
+                            let more = preview.explain.undetermined.iter().any(|one| one == after);
+                            format!(
+                                "{lookups}+{}{}",
+                                preview.statements.len() - lookups,
+                                if more { ", more to come" } else { "" }
+                            )
+                        }
+                        Err(error) => ended(error),
+                    };
+
+                    let engine = engine_over(&server, Arc::clone(&cache), config.clone()).await;
+                    let from = server.requests().len();
+                    let answer = engine.query_explained(&tenant(None), &expr, &params).await;
+                    let sent = since(&server, from);
+                    let lookups = sent.iter().filter(|sql| is_lookup(sql)).count();
+                    // Every lookup is sent before any read.
+                    assert!(sent[..lookups].iter().all(|sql| is_lookup(sql)), "{query}");
+                    let status = answer.map_or_else(ended, |_| "answers".to_string());
+                    let [hits, out_of_window, over] = count(&cache);
+                    let limit = |side: Side| match side.job {
+                        "none" | "none_i" => "none",
+                        "few" | "few_i" => "within",
+                        _ => "over",
+                    };
+                    table.push_str(&format!(
+                        "{form}\t{}\t{}\t{}\t{}\t{status}\t{lookups}+{}\t{hits}\t{out_of_window}\t{over}\t{preview}\n",
+                        left.kind,
+                        limit(left),
+                        right.kind,
+                        limit(right),
+                        sent.len() - lookups,
+                    ));
                 }
-                Err(crate::ReadError::NamelessSelectorUnresolvable { reason }) => {
-                    assert!(!answered, "{params:?}: {reason}");
-                    // Counted to now, not to the window's end.
-                    let age: i64 = reason
-                        .strip_prefix("StaleCache { age_ms: ")
-                        .and_then(|rest| rest.strip_suffix(" }"))
-                        .and_then(|digits| digits.parse().ok())
-                        .unwrap_or_else(|| panic!("{reason}"));
-                    let since_read = now - read_at;
-                    assert!((since_read..since_read + HOUR).contains(&age), "{reason}");
-                }
-                Err(err) => panic!("{params:?}: {err:?}"),
             }
         }
+        let recorded = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/promql_compiler/p988_pairs.tsv"
+        );
+        if let Some(path) = std::env::var_os("PULSUS_WRITE_988") {
+            std::fs::write(path, &table).expect("writes");
+            return;
+        }
+        let recorded = std::fs::read_to_string(recorded).expect("the recorded table");
+        for (got, want) in table.lines().zip(recorded.lines()) {
+            assert_eq!(got, want);
+        }
+        assert_eq!(table.lines().count(), recorded.lines().count());
     }
 
     /// **T-P8b-11** (issue #989 step P8b): past now, each side of a pair is
@@ -4043,7 +4570,7 @@ mod split_lookup {
                     Ok(Taken::ByIndex(ByIndex { ids_sql, cap, .. })) => {
                         format!("index {cap} {}", ids_sql == S3_12_IDS)
                     }
-                    Ok(Taken::Groups(groups)) => {
+                    Ok(Taken::Groups(groups) | Taken::LookedUp(groups)) => {
                         let ids: Vec<(String, Vec<String>)> = groups
                             .groups()
                             .iter()
