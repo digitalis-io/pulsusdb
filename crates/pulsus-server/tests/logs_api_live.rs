@@ -4504,7 +4504,7 @@ async fn a_metric_query_ignores_limit_and_a_log_query_obeys_the_setting() {
         return;
     }
     let db = &pulsus_testkit::test_db("pulsus_logs_api_it_entries_limit");
-    let port = 31_214;
+    let port = 31_010;
     let (_guard, _client, base_ns) =
         setup_env(db, port, &[("PULSUS_LOGQL_MAX_ENTRIES_LIMIT", "3")]).await;
     let start = (base_ns - 600_000_000_000).to_string();
