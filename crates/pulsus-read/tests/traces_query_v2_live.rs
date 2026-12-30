@@ -13539,6 +13539,48 @@ async fn ranking_is_per_timestamp_with_zeros() {
     assert_eq!(got, want);
 }
 
+/// Issue #1095: a ranking no span reaches answers no series, as the same
+/// query without it does, on both routes; one some span reaches keeps its
+/// `0`s. Not a stored series each: an ungrouped quantile's index and an
+/// ungrouped histogram's bucket, whose `0` is also the fill's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ranking_no_span_reaches_is_empty() {
+    skip_unless_live!();
+    let (db, _client, l) = seed_metrics("ranking_empty", 0x22, fixture_k).await;
+    let engine = metrics_engine(&db, 1_000).await;
+    let one = "by(resource.service.name)";
+    let two = "by(resource.service.name, span:name)";
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for shape in [
+        format!("rate() {one}"),
+        format!("rate() {two}"),
+        format!("count_over_time() {one}"),
+        format!("count_over_time() {one} >= 0"),
+        format!("quantile_over_time(duration, .5, .9) {one}"),
+        format!("histogram_over_time(duration) {one}"),
+        format!("max_over_time(duration) {one}"),
+        "quantile_over_time(duration, .5, .9)".to_string(),
+        "histogram_over_time(duration)".to_string(),
+    ] {
+        for tail in ["topk(5)", "bottomk(5)"] {
+            let query = format!("{{ span:name = \"no-such-name\" }} | {shape} | {tail}");
+            for (route, answer) in [
+                ("range", range_answer(&engine, &query, l - 240, l).await),
+                ("instant", instant_answer(&engine, &query, l - 240, l).await),
+            ] {
+                let series = answer
+                    .map(|a| a.series.iter().map(series_name).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string());
+                got.push((route, query.clone(), series));
+                want.push((route, query.clone(), Ok(Vec::new())));
+            }
+        }
+    }
+    drop_db(&db).await;
+    assert_eq!(got, want);
+}
+
 /// An aggregate is sparse: its ranking sees only the occupied buckets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aggregate_ranks_occupied_buckets_only() {

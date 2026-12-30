@@ -4885,6 +4885,20 @@ async fn metrics_filters_compare_fields_and_compute() {
         minute_ms,
         owned(&[("accounting", 0.0), ("checkout", 0.0), ("frontend", 0.0)]),
     );
+    // Issue #1095: a ranking no span reaches answers no series.
+    for query in [
+        "{ span:name = \"no-such-name\" } | rate() by(resource.service.name) | topk(5)",
+        "{ span:name = \"no-such-name\" } | rate() by(resource.service.name, span:name) | bottomk(5)",
+    ] {
+        let res = metrics_range_q(port, query, base, query);
+        let body = String::from_utf8_lossy(&res.body);
+        let series = serde_json::from_slice::<serde_json::Value>(&res.body)
+            .map(|json| json["series"].clone())
+            .unwrap_or_default();
+        if (res.status, &series) != (200, &serde_json::json!([])) {
+            wrong.push(format!("no match: {query}: status {} {body}", res.status));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
