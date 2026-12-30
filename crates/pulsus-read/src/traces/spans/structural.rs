@@ -4,10 +4,11 @@
 //!
 //! A spanset holding a structural operator compiles to `M(s)`: whether a
 //! span `s` of the window is in the spanset's result, as the previous
-//! search engine's `eval_spanset` decided it per trace. Each relation
-//! reads the other side through a `(trace_id, …) IN (…)` subquery over the
-//! same window, so the result is a predicate on one span row and every
-//! search template serves it as its selector.
+//! search engine's `eval_spanset` decided it per trace. A spanset holding
+//! `>>` or `<<`, or many operators, is a [`Walk`]; in any other, each
+//! relation reads the other side through a `(trace_id, …) IN (…)` subquery
+//! over the same window. Either way the result is a predicate on one span
+//! row, and every search template serves it as its selector.
 //!
 //! Every relation, every `&&` and each climb reads only the rows `scope`
 //! keeps: a slice's candidates' keys (issue #602 part 2b), and the returned
@@ -18,7 +19,7 @@
 
 use pulsus_traceql::{BoolOp, FieldExpr, SpansetExpr, StructuralModifier, StructuralOp, Value};
 
-use super::climb::{Seed, climb_sql};
+use super::climb::{Operand, Walk};
 use super::predicate::{PredicateCtx, SpanPredicate, compile_span_predicate_in};
 use super::tracelevel::{CHILDREN, TraceLeaf};
 use crate::traces::PlanError;
@@ -74,7 +75,8 @@ pub struct MembershipSql {
 /// `M(spanset)` for a spanset holding a structural operator, over
 /// `spans_table` in `ctx`'s window, every subquery reading only the rows
 /// the condition `scope` keeps when one is given; a climb refuses a chain
-/// deeper than `max_depth` parent links.
+/// deeper than `max_depth` parent links. More than [`MAX_OPERATORS`] are
+/// refused.
 pub fn compile_membership_in(
     spanset: &SpansetExpr,
     ctx: &PredicateCtx<'_>,
@@ -82,6 +84,13 @@ pub fn compile_membership_in(
     max_depth: u32,
     scope: Option<&str>,
 ) -> Result<MembershipSql, PlanError> {
+    let count = operators(spanset);
+    if count > MAX_OPERATORS {
+        return Err(PlanError::TooManyOperators {
+            count,
+            cap: MAX_OPERATORS,
+        });
+    }
     let window = ctx.window;
     let mut membership = Membership {
         ctx,
@@ -118,6 +127,62 @@ pub fn compile_membership_in(
     })
 }
 
+/// The most filters that set tests may write for a spanset without a climb;
+/// with more it is walked. A set test holds the set tests of its sides, and
+/// ClickHouse reads a nesting of them in a time that doubles with each level,
+/// whatever the time limit or a kill says (issue #1094). A `>` or `<` writes
+/// each side once, so eleven of them still are set tests.
+const MAX_SET_FILTERS: usize = 12;
+
+/// What stands for a side of an operator where [`Membership::set_test`] is
+/// asked how often it writes that side: no condition holds these characters.
+const LEFT: &str = "\u{1}";
+const RIGHT: &str = "\u{2}";
+
+/// The most operators a search may join its spansets with: more reach
+/// ClickHouse's limits on a statement (issue #1094).
+pub const MAX_OPERATORS: usize = 16;
+
+/// The operators of `spanset`, the steps a walk of it takes; a `||` of
+/// filters is one filter.
+fn operators(spanset: &SpansetExpr) -> usize {
+    match spanset {
+        spanset if is_one_filter(spanset) => 0,
+        SpansetExpr::Filter(_) => 0,
+        SpansetExpr::Binary { lhs, rhs, .. } | SpansetExpr::Structural { lhs, rhs, .. } => {
+            1 + operators(lhs) + operators(rhs)
+        }
+    }
+}
+
+/// Whether `spanset` holds a climb (`>>`, `<<`) anywhere. As a predicate, a
+/// relation writes its operands more than once, and a climb is too long for
+/// that.
+fn holds_climb(spanset: &SpansetExpr) -> bool {
+    match spanset {
+        SpansetExpr::Filter(_) => false,
+        SpansetExpr::Binary { lhs, rhs, .. } => holds_climb(lhs) || holds_climb(rhs),
+        SpansetExpr::Structural { op, lhs, rhs, .. } => {
+            matches!(op, StructuralOp::Descendant | StructuralOp::Ancestor)
+                || holds_climb(lhs)
+                || holds_climb(rhs)
+        }
+    }
+}
+
+/// Whether `spanset` is decided on a span alone: filters under `||`.
+fn is_one_filter(spanset: &SpansetExpr) -> bool {
+    match spanset {
+        SpansetExpr::Filter(_) => true,
+        SpansetExpr::Binary {
+            op: BoolOp::Or,
+            lhs,
+            rhs,
+        } => is_one_filter(lhs) && is_one_filter(rhs),
+        SpansetExpr::Binary { .. } | SpansetExpr::Structural { .. } => false,
+    }
+}
+
 struct Membership<'a, 'b> {
     ctx: &'a PredicateCtx<'b>,
     spans_table: &'a str,
@@ -148,6 +213,35 @@ impl Membership<'_, '_> {
 
     fn member(&mut self, spanset: &SpansetExpr) -> Result<String, PlanError> {
         match spanset {
+            SpansetExpr::Structural {
+                op,
+                modifier: StructuralModifier::Negated,
+                lhs,
+                rhs,
+            } if self.is_walked(spanset) && is_one_filter(rhs) => {
+                // The candidates less the related ones, so a trace without a
+                // span of `lhs` is not walked.
+                let mut walk = Walk::default();
+                let left = self.walked(lhs, &mut walk)?;
+                let candidates = self.member(rhs)?;
+                let right = walk.filter(candidates.clone());
+                let related = walk.relate(
+                    *op,
+                    StructuralModifier::Plain,
+                    &left,
+                    &right,
+                    self.max_depth,
+                );
+                Ok(format!(
+                    "({candidates} AND NOT {})",
+                    walk.predicate(&related, self.spans_table, &self.read)
+                ))
+            }
+            spanset if self.is_walked(spanset) => {
+                let mut walk = Walk::default();
+                let result = self.walked(spanset, &mut walk)?;
+                Ok(walk.predicate(&result, self.spans_table, &self.read))
+            }
             SpansetExpr::Filter(f) => {
                 let body = f
                     .body
@@ -175,16 +269,76 @@ impl Membership<'_, '_> {
                 self.leaves.push(leaf.clone());
                 Ok(leaf)
             }
-            SpansetExpr::Binary { op, lhs, rhs } => {
+            SpansetExpr::Binary { lhs, rhs, .. } | SpansetExpr::Structural { lhs, rhs, .. } => {
                 let left = self.member(lhs)?;
                 let right = self.member(rhs)?;
+                Ok(self.set_test(spanset, &left, &right))
+            }
+        }
+    }
+
+    /// Whether `spanset` is evaluated by a [`Walk`], every operator of it a
+    /// step, and not by set tests. Either side of a `||` alone is a predicate
+    /// already, and a trace holding only the other's spans needs no walk.
+    fn is_walked(&self, spanset: &SpansetExpr) -> bool {
+        let split = matches!(spanset, SpansetExpr::Binary { op: BoolOp::Or, .. });
+        !split && (holds_climb(spanset) || self.set_filters(spanset) > MAX_SET_FILTERS)
+    }
+
+    /// The filters that set tests for `spanset` write, each as often as it
+    /// stands there; filters under `||` are one.
+    fn set_filters(&self, spanset: &SpansetExpr) -> usize {
+        match spanset {
+            spanset if is_one_filter(spanset) => 1,
+            SpansetExpr::Filter(_) => 1,
+            SpansetExpr::Binary { lhs, rhs, .. } | SpansetExpr::Structural { lhs, rhs, .. } => {
+                let written = self.set_test(spanset, LEFT, RIGHT);
+                let of = |mark: &str, side: &SpansetExpr| {
+                    let times = written.matches(mark).count();
+                    times.saturating_mul(self.set_filters(side))
+                };
+                of(LEFT, lhs).saturating_add(of(RIGHT, rhs))
+            }
+        }
+    }
+
+    /// The set test of the operator at the top of `spanset`, over the tests
+    /// of its sides.
+    fn set_test(&self, spanset: &SpansetExpr, left: &str, right: &str) -> String {
+        match spanset {
+            SpansetExpr::Filter(_) => unreachable!("a filter has no sides"),
+            SpansetExpr::Binary { op: BoolOp::Or, .. } => format!("({left} OR {right})"),
+            SpansetExpr::Binary {
+                op: BoolOp::And, ..
+            } => format!(
+                "(({left} OR {right}) AND trace_id IN ({}) AND trace_id IN ({}))",
+                self.over("trace_id", left, ""),
+                self.over("trace_id", right, "")
+            ),
+            SpansetExpr::Structural { op, modifier, .. } => {
+                let rhs_part = self.relation(*op, left);
+                match modifier {
+                    StructuralModifier::Plain => format!("({right} AND {rhs_part})"),
+                    StructuralModifier::Negated => format!("({right} AND NOT {rhs_part})"),
+                    StructuralModifier::Union => {
+                        let lhs_part = self.relation(mirror(*op), right);
+                        format!("(({right} AND {rhs_part}) OR ({left} AND {lhs_part}))")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds `spanset` to `walk`: its filters, and a step for each operator.
+    fn walked(&mut self, spanset: &SpansetExpr, walk: &mut Walk) -> Result<Operand, PlanError> {
+        match spanset {
+            spanset if is_one_filter(spanset) => Ok(walk.filter(self.member(spanset)?)),
+            SpansetExpr::Binary { op, lhs, rhs } => {
+                let left = self.walked(lhs, walk)?;
+                let right = self.walked(rhs, walk)?;
                 Ok(match op {
-                    BoolOp::Or => format!("({left} OR {right})"),
-                    BoolOp::And => format!(
-                        "(({left} OR {right}) AND trace_id IN ({}) AND trace_id IN ({}))",
-                        self.over("trace_id", &left, ""),
-                        self.over("trace_id", &right, "")
-                    ),
+                    BoolOp::And => walk.both(&left, &right),
+                    BoolOp::Or => walk.either(&left, &right),
                 })
             }
             SpansetExpr::Structural {
@@ -193,18 +347,11 @@ impl Membership<'_, '_> {
                 lhs,
                 rhs,
             } => {
-                let left = self.member(lhs)?;
-                let right = self.member(rhs)?;
-                let rhs_part = self.relation(*op, &left, &right)?;
-                Ok(match modifier {
-                    StructuralModifier::Plain => format!("({right} AND {rhs_part})"),
-                    StructuralModifier::Negated => format!("({right} AND NOT {rhs_part})"),
-                    StructuralModifier::Union => {
-                        let lhs_part = self.relation(mirror(*op), &right, &left)?;
-                        format!("(({right} AND {rhs_part}) OR ({left} AND {lhs_part}))")
-                    }
-                })
+                let left = self.walked(lhs, walk)?;
+                let right = self.walked(rhs, walk)?;
+                Ok(walk.relate(*op, *modifier, &left, &right, self.max_depth))
             }
+            SpansetExpr::Filter(_) => unreachable!("a filter is one filter"),
         }
     }
 
@@ -212,8 +359,8 @@ impl Membership<'_, '_> {
     /// search engine's `rel_children` / `rel_parents` / `rel_siblings`
     /// decided it with `seed` as the seed set — the candidate's own
     /// membership is the caller's.
-    fn relation(&mut self, op: StructuralOp, seed: &str, cand: &str) -> Result<String, PlanError> {
-        Ok(match op {
+    fn relation(&self, op: StructuralOp, seed: &str) -> String {
+        match op {
             // The candidate's parent is a seed span: not a root, not itself.
             StructuralOp::Child => format!(
                 "(parent_span_id != {ZERO} AND parent_span_id != span_id \
@@ -248,40 +395,22 @@ impl Membership<'_, '_> {
                     self.over("trace_id, parent_span_id", seed, &under)
                 )
             }
-            // The candidate's chain of parents reaches a seed span.
-            StructuralOp::Descendant => self.climb(Seed::Above, seed, cand),
-            // The candidate is on a seed span's chain of parents.
-            StructuralOp::Ancestor => self.climb(Seed::Below, seed, cand),
-        })
-    }
-}
-
-impl Membership<'_, '_> {
-    /// Whether the candidate has a `seed` span on `side` of it.
-    fn climb(&self, side: Seed, seed: &str, cand: &str) -> String {
-        format!(
-            "((trace_id, span_id) IN ({}))",
-            climb_sql(
-                side,
-                seed,
-                cand,
-                self.spans_table,
-                &self.read,
-                self.max_depth
-            )
-        )
+            StructuralOp::Descendant | StructuralOp::Ancestor => {
+                unreachable!("a climb is walked")
+            }
+        }
     }
 }
 
 /// The relation whose seed is the other side: the union's left-hand
 /// participants (`lhs_participants`).
-fn mirror(op: StructuralOp) -> StructuralOp {
+pub(super) fn mirror(op: StructuralOp) -> StructuralOp {
     match op {
         StructuralOp::Child => StructuralOp::Parent,
         StructuralOp::Parent => StructuralOp::Child,
+        StructuralOp::Sibling => StructuralOp::Sibling,
         StructuralOp::Descendant => StructuralOp::Ancestor,
         StructuralOp::Ancestor => StructuralOp::Descendant,
-        StructuralOp::Sibling => StructuralOp::Sibling,
     }
 }
 
