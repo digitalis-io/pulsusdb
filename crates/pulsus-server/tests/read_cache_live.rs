@@ -491,10 +491,10 @@ const LEVEL_VIEWS: [&str; 4] = [
 /// while a case runs.
 async fn stop_levels(db: &str) {
     let ch = client(db).await;
-    for v in LEVEL_VIEWS {
-        exec(&ch, &format!("SYSTEM WAIT VIEW {db}.{v}")).await;
-        exec(&ch, &format!("SYSTEM STOP VIEW {db}.{v}")).await;
-        let table = v.trim_end_matches("_mv");
+    for view in LEVEL_VIEWS {
+        exec(&ch, &format!("SYSTEM WAIT VIEW {db}.{view}")).await;
+        exec(&ch, &format!("SYSTEM STOP VIEW {db}.{view}")).await;
+        let table = view.trim_end_matches("_mv");
         exec(&ch, &format!("TRUNCATE TABLE {db}.{table}")).await;
     }
 }
@@ -1483,11 +1483,11 @@ async fn l24_a_forced_monotonicity_info_is_never_kept() {
     assert_eq!(second.cache(), "hit", "control");
     assert!(second.through().is_some(), "control: Through");
     let hb = rig.times.l1("histogram_quantile(0.9, rate(hb_bucket[5m]))");
-    for (n, q) in [hb, hb.shifted(MINUTE)].into_iter().enumerate() {
-        let resp = same(&rig.server_a, &rig.server_b, q, &format!("hb {n}"));
-        assert!(resp.body.contains("\"infos\""), "hb {n}: the info");
-        assert_eq!(resp.cache(), "bypass", "hb {n}");
-        assert!(resp.through().is_none(), "hb {n}: no Through");
+    for (shift, query) in [hb, hb.shifted(MINUTE)].into_iter().enumerate() {
+        let resp = same(&rig.server_a, &rig.server_b, query, &format!("hb {shift}"));
+        assert!(resp.body.contains("\"infos\""), "hb {shift}: the info");
+        assert_eq!(resp.cache(), "bypass", "hb {shift}");
+        assert!(resp.through().is_none(), "hb {shift}: no Through");
     }
 }
 
@@ -2463,8 +2463,8 @@ impl PollRig {
             .await
             .expect("today's statement")
             .iter()
-            .map(|r| {
-                let (level, watermark) = r.split_once(' ').expect("two fields");
+            .map(|row| {
+                let (level, watermark) = row.split_once(' ').expect("two fields");
                 (
                     level.parse().expect("level"),
                     watermark.parse().expect("watermark"),

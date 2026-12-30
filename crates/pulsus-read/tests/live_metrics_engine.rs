@@ -956,10 +956,13 @@ async fn count_by_service_routes_grouped_fetch_for_both_instant_and_range() {
         instant_explain.stages
     );
     match instant_result {
-        QueryResult::Vector(v) => {
-            assert_eq!(v.len(), 1);
-            assert_eq!(v[0].labels, vec![("service".to_string(), "a".to_string())]);
-            assert_eq!(v[0].value.to_bits(), 1.0f64.to_bits());
+        QueryResult::Vector(samples) => {
+            assert_eq!(samples.len(), 1);
+            assert_eq!(
+                samples[0].labels,
+                vec![("service".to_string(), "a".to_string())]
+            );
+            assert_eq!(samples[0].value.to_bits(), 1.0f64.to_bits());
         }
         other => panic!("expected Vector for the instant leg, got {other:?}"),
     }

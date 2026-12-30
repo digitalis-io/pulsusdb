@@ -85,12 +85,12 @@ pub(crate) fn first_invalid_regex_detail(matcher_sets: &[&[LabelMatcher]]) -> Op
         .iter()
         .flat_map(|ms| ms.iter())
         .filter(|m| matches!(m.op, MatchOp::Re | MatchOp::Nre))
-        .find_map(|m| {
-            let rewritten = re2_pattern_to_rust(&m.value);
+        .find_map(|matcher| {
+            let rewritten = re2_pattern_to_rust(&matcher.value);
             let err = regex::Regex::new(&format!("^(?:{rewritten})$")).err()?;
             Some(format!(
                 "^(?:{})$, error: {}",
-                m.value,
+                matcher.value,
                 rust_regex_reason(&err)
             ))
         })

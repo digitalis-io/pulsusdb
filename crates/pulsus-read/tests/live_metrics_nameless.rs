@@ -1184,10 +1184,10 @@ fn p6_expected(query: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
                 .collect(),
             // The histogram-only group has no float, so no value.
             "max_by_s" => (0..10u64)
-                .map(|s| {
+                .map(|series| {
                     (
-                        labels_of(&[("s", &s.to_string())]),
-                        p6_value(tenant, s, step),
+                        labels_of(&[("s", &series.to_string())]),
+                        p6_value(tenant, series, step),
                     )
                 })
                 .collect(),

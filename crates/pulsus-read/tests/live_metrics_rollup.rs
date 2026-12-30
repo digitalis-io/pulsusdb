@@ -8529,8 +8529,8 @@ async fn t8j_engine(
     comment: Option<&str>,
 ) -> MetricsEngine {
     let mut cfg = engine_config(built.db());
-    if let Some(b) = budget {
-        cfg.max_samples = b;
+    if let Some(max_samples) = budget {
+        cfg.max_samples = max_samples;
     }
     let built_engine = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
         .with_rollup_levels(Arc::clone(&built.slot))
@@ -9066,8 +9066,8 @@ async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64)
         if got != Ok(charge) {
             failures.push(format!("{query}: charged {got:?}, want {charge}"));
         }
-        if let Err(e) = charged(&capped(built, db, charge, None).await, query, pl).await {
-            failures.push(format!("{query}: at {charge}: {e}"));
+        if let Err(error) = charged(&capped(built, db, charge, None).await, query, pl).await {
+            failures.push(format!("{query}: at {charge}: {error}"));
         }
         match charged(&capped(built, db, charge - 1, None).await, query, pl).await {
             Err(e) if e.contains("MetricSamples") => {}

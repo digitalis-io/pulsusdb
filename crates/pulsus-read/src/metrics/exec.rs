@@ -1267,9 +1267,9 @@ impl MetricsEngine {
             match memory {
                 MemoryGate::Off | MemoryGate::NoSelector => {}
                 MemoryGate::Declined(outcome) => self.count_pre_slot(route, kind, outcome),
-                MemoryGate::Refused(e) => {
+                MemoryGate::Refused(error) => {
                     self.count_pre_slot(route, kind, super::promql_recent::Outcome::Error);
-                    return Err(e);
+                    return Err(error);
                 }
                 MemoryGate::Candidate(pre) => {
                     let ready = planned.expect("a candidate's plan");
@@ -2459,8 +2459,8 @@ impl MetricsEngine {
             |row, class| {
                 match class {
                     // Neither charged nor kept: the count of series IDs.
-                    LabelledClass::IdCount(t) => {
-                        got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
+                    LabelledClass::IdCount(id_count) => {
+                        got.ids_seen = Some(u64::try_from(id_count).unwrap_or(0));
                     }
                     LabelledClass::Label => {
                         let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
@@ -8497,10 +8497,10 @@ mod tests {
             h: None,
         }];
         match vector_to_query_result(vector) {
-            QueryResult::Vector(v) => {
-                assert_eq!(v.len(), 1);
-                assert_eq!(v[0].value, 3.0);
-                assert_eq!(v[0].labels, vec![("job".to_string(), "api".to_string())]);
+            QueryResult::Vector(rows) => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].value, 3.0);
+                assert_eq!(rows[0].labels, vec![("job".to_string(), "api".to_string())]);
             }
             other => panic!("expected Vector, got {other:?}"),
         }
