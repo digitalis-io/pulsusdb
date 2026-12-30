@@ -228,42 +228,43 @@ const PINNED_SPANS_SEARCH_CORPUS: u64 = 0xc035_b775_6b4a_eb53;
 /// twenty-three by issue #738, whose every read of a trace table leads its
 /// `WHERE` with the tenant's term; issue #764 added `explore_root_status`;
 /// on ClickHouse 26.11 `count_compared` meets the series cap and its
-/// comparison in one arithmetic predicate), each the
+/// comparison in one arithmetic predicate; `rate_by_service_topk` by issue
+/// #1095, whose ranked fill drops the rows of no series), each the
 /// range and instant forms of one request's statement, rendered by
 /// `crates/pulsus-read/src/traces/spans/metrics.rs`'s
 /// `plan_trace_metrics_routed`, under [`corpus_digest`]'s encoding.
-const PINNED_SPANS_METRICS_CORPUS: u64 = 0x9874_4778_0d83_a0b1;
+const PINNED_SPANS_METRICS_CORPUS: u64 = 0xfd17_26b0_ee36_e3fc;
 
 #[test]
 fn the_search_statement_golden_corpus_matches_its_committed_digest() {
-    let h = corpus_digest(&["traces_spans_search"]);
+    let digest = corpus_digest(&["traces_spans_search"]);
     assert_eq!(
-        h, PINNED_SPANS_SEARCH_CORPUS,
+        digest, PINNED_SPANS_SEARCH_CORPUS,
         "the 18 search statement goldens changed: `search_sql`'s output moved. If that was \
          deliberate, regenerate them, say which statement changed and why, and update \
-         PINNED_SPANS_SEARCH_CORPUS to {h:#x} in the same change"
+         PINNED_SPANS_SEARCH_CORPUS to {digest:#x} in the same change"
     );
 }
 
 #[test]
 fn the_metrics_statement_golden_corpus_matches_its_committed_digest() {
-    let h = corpus_digest(&["traces_spans_metrics"]);
+    let digest = corpus_digest(&["traces_spans_metrics"]);
     assert_eq!(
-        h, PINNED_SPANS_METRICS_CORPUS,
+        digest, PINNED_SPANS_METRICS_CORPUS,
         "the 24 metrics statement goldens changed: the metrics statement's output moved. If that \
          was deliberate, regenerate them, say which statement changed and why, and update \
-         PINNED_SPANS_METRICS_CORPUS to {h:#x} in the same change"
+         PINNED_SPANS_METRICS_CORPUS to {digest:#x} in the same change"
     );
 }
 
 /// The digest of the named corpora, in the order given, each entry in
 /// sorted path order.
 fn corpus_digest(names: &[&str]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |b: &[u8]| {
         for byte in b {
-            h ^= u64::from(*byte);
-            h = h.wrapping_mul(0x1000_0000_01b3);
+            digest ^= u64::from(*byte);
+            digest = digest.wrapping_mul(0x1000_0000_01b3);
         }
     };
     // One record per entry: KIND · len(path) · path · len(bytes) · bytes,
@@ -297,7 +298,7 @@ fn corpus_digest(names: &[&str]) -> u64 {
             feed(&content);
         }
     }
-    h
+    digest
 }
 
 // ADR 0008 D2 — **the check that enforces it lives in

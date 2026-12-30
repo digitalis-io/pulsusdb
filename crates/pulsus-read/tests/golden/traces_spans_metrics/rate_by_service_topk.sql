@@ -9,7 +9,7 @@ FROM (SELECT g, o, arraySort(groupArrayIf(((29856666 + p) * 60000, v), NOT none)
        row_number() OVER (PARTITION BY has ORDER BY p, g, o) - 1 AS x,
        countIf(has) OVER () AS T
 FROM (SELECT 0 AS none, g, o, p, v, ex FROM (SELECT g, o, p, v, ex, row_number() OVER (PARTITION BY p ORDER BY v DESC, g, o) AS r
-FROM (SELECT g, o, p, v, ex FROM (SELECT g, o, c.1 AS p, c.2 AS v, c.3 AS ex
+FROM (SELECT held, g, o, p, v, ex FROM (SELECT notEmpty(cells) AS held, g, o, c.1 AS p, c.2 AS v, c.3 AS ex
 FROM (SELECT g, o, groupArray((p, v, ex)) AS cells, throwIf(count() OVER () > 1000, 'metrics series cap') AS over
 FROM (SELECT arrayMap(x -> if(x.2 IN ('n', 'N'), ('', x.2), x), [if(service_type = 'string', (toString(service), 's'), if(((transform(resource_id, tupleElement((SELECT (groupArray(resource_id), groupArray((toString(attrs.`service%2Ename`), multiIf(dynamicType(attrs.`service%2Ename`) = 'Int64', 'i', dynamicType(attrs.`service%2Ename`) = 'Float64', 'd', dynamicType(attrs.`service%2Ename`) = 'Bool', 'b', dynamicType(attrs.`service%2Ename`) = 'String', 's', 'a')))) FROM resources WHERE org_id = '' AND day >= toDate(fromUnixTimestamp64Nano(1791399900000000001), 'UTC') AND day <= toDate(fromUnixTimestamp64Nano(1791410820000000000), 'UTC') AND dynamicType(attrs.`service%2Ename`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')) AS rk_87e43de65a15c0a3, 1), arrayEnumerate(tupleElement(rk_87e43de65a15c0a3, 1)), 0) AS ri_87e43de65a15c0a3) != 0), arrayElement(tupleElement(rk_87e43de65a15c0a3, 2), ri_87e43de65a15c0a3), ('', 'N')))]) AS g, toUInt64(0) AS o, intDiv(start_ns - 1, 60000000000) + 1 - 29856666 AS p, toFloat64(uniqExact(trace_id, start_ns, span_id, kind)) / 60 AS v, argMax((trace_id, start_ns, duration_ns), (duration_ns, span_id)) AS ex
 FROM spans
@@ -21,7 +21,8 @@ GROUP BY g, o, p)
 GROUP BY g, o)
 ARRAY JOIN cells AS c
 WHERE over = 0)
-ORDER BY g, o, p WITH FILL FROM 0 TO 182)) WHERE r <= 3))
+ORDER BY held, g, o, p WITH FILL FROM 0 TO 182)
+WHERE held = 1) WHERE r <= 3))
       GROUP BY g, o)
 WHERE length(points) > 0
 ORDER BY g, o
