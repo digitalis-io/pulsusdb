@@ -646,6 +646,7 @@ mod tests {
                 label_index: Some("metric_label_index"),
                 label_values: Some("metric_label_values"),
             },
+            &[],
             &[
                 matching("job", MatchOp::Eq, "api"),
                 matching("status", MatchOp::Re, "5.."),

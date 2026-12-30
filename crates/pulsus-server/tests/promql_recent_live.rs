@@ -514,19 +514,18 @@ struct Rig {
     db: live_db::ScopedDb,
 }
 
-/// A and Z over `db`, A with its own peer list plus `a_env`, Z with `z_env`;
-/// returns once A has been ready for 105 s.
+/// A and Z over `db`, A with its own peer list at `a_peer_port` plus
+/// `a_env`, Z with `z_env`; returns once A has been ready for 105 s.
 fn rig(
     db: live_db::ScopedDb,
     a_port: u16,
+    a_peer_port: u16,
     z_port: u16,
     a_env: &[(&str, &str)],
     z_env: &[(&str, &str)],
     wait_ms: i64,
 ) -> Rig {
-    // Below 32768, where the ports the kernel lends to outgoing connections
-    // start.
-    let own = self_only(a_port - 10_000);
+    let own = self_only(a_peer_port);
     let mut env: Vec<(&str, &str)> = own.iter().map(|(k, v)| (*k, v.as_str())).collect();
     env.extend_from_slice(a_env);
     let memory = Server::spawn(a_port, &db, &env);
@@ -667,9 +666,10 @@ fn load_f50(rig: &Rig, extra: &[FloatSeries]) -> i64 {
 async fn s1_an_instant_query_is_served_from_memory() {
     skip_unless_live!();
     let a_port: u16 = 31_930;
+    let a_peer_port: u16 = 31_011;
     let z_port: u16 = 31_931;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s1_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = load_f50(&rig, &[]);
     assert_pair(&rig, S1_QUERY, at, "", "served", Some(0), Some(1)).await;
     // Two plain readings paired, and the members kept: worked out in the
@@ -692,9 +692,10 @@ async fn s1_an_instant_query_is_served_from_memory() {
 async fn s1b_a_cutting_limit_cuts_the_same_series() {
     skip_unless_live!();
     let a_port: u16 = 31_932;
+    let a_peer_port: u16 = 31_012;
     let z_port: u16 = 31_933;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s1b_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = load_f50(&rig, &[]);
     let body = served(&rig, S1_QUERY, at, "&limit=2").await;
     assert_eq!(series_in(&body), 2, "{body}");
@@ -709,9 +710,10 @@ async fn s1b_a_cutting_limit_cuts_the_same_series() {
 async fn s2_a_sample_pushed_twice_counts_once() {
     skip_unless_live!();
     let a_port: u16 = 31_934;
+    let a_peer_port: u16 = 31_013;
     let z_port: u16 = 31_935;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s2_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = now_ms();
     for other in ["1", "2"] {
         push(
@@ -732,9 +734,10 @@ async fn s2_a_sample_pushed_twice_counts_once() {
 async fn s4_two_values_at_one_millisecond_are_two_samples() {
     skip_unless_live!();
     let a_port: u16 = 31_936;
+    let a_peer_port: u16 = 31_014;
     let z_port: u16 = 31_937;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s4_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = now_ms();
     for (value, other) in [(1.0, "1"), (2.0, "2")] {
         push(
@@ -755,9 +758,10 @@ async fn s4_two_values_at_one_millisecond_are_two_samples() {
 async fn s5_the_stale_marker_ends_the_series() {
     skip_unless_live!();
     let a_port: u16 = 31_938;
+    let a_peer_port: u16 = 31_015;
     let z_port: u16 = 31_939;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s5_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = now_ms();
     let stale: Vec<FloatSeries> = vec![(
         labels("stale_probe", &[("i", "0")]),
@@ -786,9 +790,10 @@ async fn s5_the_stale_marker_ends_the_series() {
 async fn s6_the_histogram_wins_at_one_millisecond() {
     skip_unless_live!();
     let a_port: u16 = 31_940;
+    let a_peer_port: u16 = 31_016;
     let z_port: u16 = 31_941;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s6_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = now_ms();
     push(
         rig.memory.port,
@@ -806,6 +811,7 @@ async fn s6_the_histogram_wins_at_one_millisecond() {
 async fn s12_a_query_a_level_serves_declines() {
     skip_unless_live!();
     let a_port: u16 = 31_942;
+    let a_peer_port: u16 = 31_017;
     let z_port: u16 = 31_943;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s12_it")).await;
     live_db::drop_db(db.name()).await;
@@ -825,7 +831,7 @@ async fn s12_a_query_a_level_serves_declines() {
             .await
             .expect("build the schema with one level");
     }
-    let rig = rig(db, a_port, z_port, &[], &[], 140_000);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], 140_000);
     stop_levels(&rig.db, &["metric_samples_60s_mv"]).await;
     // A whole minute: a level is read only where the window ends on its
     // bucket ends.
@@ -855,11 +861,13 @@ async fn s12_a_query_a_level_serves_declines() {
 async fn s13a_past_the_limit_after_gathering_is_refused() {
     skip_unless_live!();
     let a_port: u16 = 31_944;
+    let a_peer_port: u16 = 31_018;
     let z_port: u16 = 31_945;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s13a_it")).await;
     let rig = rig(
         db,
         a_port,
+        a_peer_port,
         z_port,
         &[
             ("PULSUS_RECENT_REQUEST_WARN_BYTES", "1"),
@@ -878,11 +886,13 @@ async fn s13a_past_the_limit_after_gathering_is_refused() {
 async fn s13f_a_result_past_the_threshold_is_served() {
     skip_unless_live!();
     let a_port: u16 = 31_946;
+    let a_peer_port: u16 = 31_019;
     let z_port: u16 = 31_947;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s13f_it")).await;
     let rig = rig(
         db,
         a_port,
+        a_peer_port,
         z_port,
         &[("PULSUS_RECENT_REQUEST_WARN_BYTES", "65536")],
         &[],
@@ -903,9 +913,10 @@ async fn s13f_a_result_past_the_threshold_is_served() {
 async fn s13g_the_default_limit_admits_the_query() {
     skip_unless_live!();
     let a_port: u16 = 31_948;
+    let a_peer_port: u16 = 31_020;
     let z_port: u16 = 31_949;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s13g_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = load_f50(&rig, &[]);
     served(&rig, S1_QUERY, at, "").await;
 }
@@ -917,11 +928,12 @@ async fn s13g_the_default_limit_admits_the_query() {
 async fn s14_the_memory_route_has_no_sample_budget() {
     skip_unless_live!();
     let a_port: u16 = 31_950;
+    let a_peer_port: u16 = 31_021;
     let z_port: u16 = 31_951;
     let y_port: u16 = 31_952;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s14_it")).await;
     let small = [("PULSUS_PROMQL_MAX_SAMPLES", "10")];
-    let rig = rig(db, a_port, z_port, &small, &small, WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &small, &small, WAIT_MS);
     let default = Server::spawn(y_port, &rig.db, &[]);
     let at = now_ms();
     push(rig.memory.port, &remote_write(&f50(at - 40_000, 8)));
@@ -947,11 +959,12 @@ async fn s14_the_memory_route_has_no_sample_budget() {
 async fn s15_a_subquery_or_info_is_served() {
     skip_unless_live!();
     let a_port: u16 = 31_953;
+    let a_peer_port: u16 = 31_022;
     let z_port: u16 = 31_954;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s15_it")).await;
     // `info()` is planned only with the experimental functions on.
     let exp = [("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS", "true")];
-    let rig = rig(db, a_port, z_port, &exp, &exp, WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &exp, &exp, WAIT_MS);
     let at = load_f50(&rig, &[]);
     served(&rig, "max_over_time(sum(m)[30s:5s])", at, "").await;
     served(&rig, "info(m)", at, "").await;
@@ -963,9 +976,10 @@ async fn s15_a_subquery_or_info_is_served() {
 async fn s16_a_window_before_the_start_bound_declines() {
     skip_unless_live!();
     let a_port: u16 = 31_955;
+    let a_peer_port: u16 = 31_023;
     let z_port: u16 = 31_956;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s16_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], 0);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], 0);
     let at = now_ms();
     push(rig.plain.port, &remote_write(&f50(at - 40_000, 8)));
     settle(&rig.memory, &rig.plain, 50);
@@ -1047,9 +1061,10 @@ async fn statement_count(db: &str, id: &str) -> usize {
 async fn sr_http_a_range_request_is_served_from_memory() {
     skip_unless_live!();
     let a_port: u16 = 31_962;
+    let a_peer_port: u16 = 31_024;
     let z_port: u16 = 31_963;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_srh_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let at = load_f50(&rig, &[]);
     let query = "sum by (job) (rate(m[20s]))";
     let before = rig.memory.range_outcomes();
@@ -1145,9 +1160,10 @@ async fn sr_http_a_range_request_is_served_from_memory() {
 async fn sr_kept_a_fully_kept_answer_counts_nothing() {
     skip_unless_live!();
     let a_port: u16 = 31_964;
+    let a_peer_port: u16 = 31_025;
     let z_port: u16 = 31_965;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_srk_it")).await;
-    let rig = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &[], &[], WAIT_MS);
     let t0 = load_f50(&rig, &[]);
     wait_until(t0 + 250_000);
     let first = rig.memory.query_range("m", t0 - 3_600_000, t0, 60, "", &[]);
@@ -1184,11 +1200,12 @@ async fn sr_kept_a_fully_kept_answer_counts_nothing() {
 async fn s14r_a_range_from_memory_has_no_sample_budget() {
     skip_unless_live!();
     let a_port: u16 = 31_966;
+    let a_peer_port: u16 = 31_026;
     let z_port: u16 = 31_967;
     let y_port: u16 = 31_968;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s14r_it")).await;
     let small = [("PULSUS_PROMQL_MAX_SAMPLES", "10")];
-    let rig = rig(db, a_port, z_port, &small, &small, WAIT_MS);
+    let rig = rig(db, a_port, a_peer_port, z_port, &small, &small, WAIT_MS);
     let default = Server::spawn(y_port, &rig.db, &[]);
     let at = now_ms();
     push(rig.memory.port, &remote_write(&f50(at - 40_000, 8)));

@@ -585,6 +585,26 @@ async fn engine_returns_exact_samples_across_shards_via_the_local_product_mode_f
         other => panic!("expected Vector, got {other:?}"),
     }
 
+    // Issue #988: by a regex that fits the one name, over both shards too.
+    let selected = r#"{__name__=~"cluster_fallback_pos.*",job="api"}"#;
+    for aggregate in ["sum by (job)", "count by (job)", "max by (job)"] {
+        let matched = format!("{aggregate} ({selected})");
+        let plain = format!("{aggregate} ({metric_name}{{job=\"api\"}})");
+        let [by_match, by_name] = [&matched, &plain].map(|query| {
+            let expr = parse(query).expect("parse");
+            let (engine, params) = (&engine, &params);
+            async move { engine.query_explained(&no_tenant(), &expr, params).await }
+        });
+        let (got, _, explain) = by_match.await.expect("answers");
+        assert_eq!(
+            stage(&explain, "series_resolution").note.as_deref(),
+            Some(format!("OutOfWindow; label lookup: {} series", fps.len()).as_str()),
+            "{matched}"
+        );
+        let (want, ..) = by_name.await.expect("answers");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{matched}");
+    }
+
     drop_database(&shard1_bootstrap, db).await;
 }
 

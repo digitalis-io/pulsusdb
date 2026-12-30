@@ -8529,8 +8529,8 @@ async fn t8j_engine(
     comment: Option<&str>,
 ) -> MetricsEngine {
     let mut cfg = engine_config(built.db());
-    if let Some(b) = budget {
-        cfg.max_samples = b;
+    if let Some(max_samples) = budget {
+        cfg.max_samples = max_samples;
     }
     let built_engine = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
         .with_rollup_levels(Arc::clone(&built.slot))
@@ -9066,8 +9066,8 @@ async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64)
         if got != Ok(charge) {
             failures.push(format!("{query}: charged {got:?}, want {charge}"));
         }
-        if let Err(e) = charged(&capped(built, db, charge, None).await, query, pl).await {
-            failures.push(format!("{query}: at {charge}: {e}"));
+        if let Err(error) = charged(&capped(built, db, charge, None).await, query, pl).await {
+            failures.push(format!("{query}: at {charge}: {error}"));
         }
         match charged(&capped(built, db, charge - 1, None).await, query, pl).await {
             Err(e) if e.contains("MetricSamples") => {}
@@ -9921,7 +9921,34 @@ async fn listed_reads_of_one_request_are_one_statement() {
             .await
             .with_eval_gate(Arc::clone(&gate))
             .with_split_probe(probe);
-        let answer = ask(&case_engine, &tenant, &k_q, &instant).await;
+        // With one permit, the test holds it until all three reads' groupings
+        // wait for it at once; grouped one after another on the request's
+        // task, no more than one ever would. Left to run, the first could
+        // give the permit back before the second asked.
+        let held = if permits == 1 {
+            Some(gate.acquire().await)
+        } else {
+            None
+        };
+        let release = async {
+            let mut most = 0;
+            if let Some(permit) = held {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while most < k_reads.len() as u64 && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    most = most.max(gate.snapshot().waiting);
+                }
+                drop(permit);
+            }
+            most
+        };
+        let (answer, waited) = tokio::join!(ask(&case_engine, &tenant, &k_q, &instant), release);
+        if permits == 1 && waited != k_reads.len() as u64 {
+            failures.push(format!(
+                "(k) gate 1: {waited} groupings waited for the permit at once, want {}",
+                k_reads.len()
+            ));
+        }
         let got: BTreeMap<String, u64> = by_labels(&answer)
             .into_iter()
             .map(|(key, v)| (key, v.to_bits()))
@@ -9949,13 +9976,6 @@ async fn listed_reads_of_one_request_are_one_statement() {
                 "(k) gate {permits}: {} statements, want 1 with `has(ids0,` and no `AS mask`",
                 sent.len()
             ));
-        }
-        // With one permit, the three reads' groupings ask for it at once,
-        // so at least one waits; grouped one after another on the request's
-        // task, none would.
-        let contended = gate.snapshot().contended_total;
-        if permits == 1 && contended == 0 {
-            failures.push("(k) gate 1: no grouping waited for the permit".to_string());
         }
         k_results.push(wire_bytes(&answer.result));
     }
@@ -12081,10 +12101,6 @@ async fn t_p6b_1_the_members_kept_are_the_evaluators() {
     ] {
         for (window, params) in &windows {
             let done = side_by_side(&queries, 4, async |query| {
-                // Only the label cache resolves a pattern of the name.
-                if name == "looked up" && query.contains("__name__=~") {
-                    return (3, None);
-                }
                 let expr = parse(query).expect("parse");
                 let (kept, evaluated) = futures::join!(
                     engine.query_explained(&org, &expr, params),
@@ -12140,8 +12156,7 @@ async fn t_p6b_1_the_members_kept_are_the_evaluators() {
                 match kind {
                     0 => answers += 1,
                     1 => errors += 1,
-                    2 => empty += 1,
-                    _ => {}
+                    _ => empty += 1,
                 }
                 failures.extend(failure);
             }

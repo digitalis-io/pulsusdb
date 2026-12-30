@@ -1,0 +1,450 @@
+raw	plain hit	none	plain hit	none	answers	0+0	2	0	0	0+0
+raw	plain hit	none	plain hit	within	answers	0+1	2	0	0	0+1
+raw	plain hit	none	plain hit	over	answers	1+1	1	0	1	1+0, more to come
+raw	plain hit	none	plain miss	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	none	plain miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	none	plain miss	over	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	none	matched hit	none	answers	0+0	2	0	0	0+0
+raw	plain hit	none	matched hit	within	answers	0+1	2	0	0	0+1
+raw	plain hit	none	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+raw	plain hit	none	matched miss	none	answers	1+0	1	1	0	1+0, more to come
+raw	plain hit	none	matched miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	none	matched miss	over	OverCardinality	1+0	1	1	0	1+0, more to come
+raw	plain hit	none	no name	none	answers	0+1	1	0	0	0+1
+raw	plain hit	none	no name	within	answers	0+1	1	0	0	0+1
+raw	plain hit	none	no name	over	OverCardinality	0+1	1	0	0	0+1
+raw	plain hit	within	plain hit	none	answers	0+1	2	0	0	0+1
+raw	plain hit	within	plain hit	within	answers	0+1	2	0	0	0+1
+raw	plain hit	within	plain hit	over	answers	1+1	1	0	1	1+0, more to come
+raw	plain hit	within	plain miss	none	answers	1+2	1	1	0	1+0, more to come
+raw	plain hit	within	plain miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	within	plain miss	over	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	within	matched hit	none	answers	0+1	2	0	0	0+1
+raw	plain hit	within	matched hit	within	answers	0+1	2	0	0	0+1
+raw	plain hit	within	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+raw	plain hit	within	matched miss	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	within	matched miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain hit	within	matched miss	over	OverCardinality	1+0	1	1	0	1+0, more to come
+raw	plain hit	within	no name	none	answers	0+2	1	0	0	0+2
+raw	plain hit	within	no name	within	answers	0+2	1	0	0	0+2
+raw	plain hit	within	no name	over	OverCardinality	0+2	1	0	0	0+2
+raw	plain hit	over	plain hit	none	answers	1+1	1	0	1	1+0, more to come
+raw	plain hit	over	plain hit	within	answers	1+1	1	0	1	1+0, more to come
+raw	plain hit	over	plain hit	over	answers	2+1	0	0	2	2+0, more to come
+raw	plain hit	over	plain miss	none	answers	2+2	0	1	1	2+0, more to come
+raw	plain hit	over	plain miss	within	answers	2+1	0	1	1	2+0, more to come
+raw	plain hit	over	plain miss	over	answers	2+1	0	1	1	2+0, more to come
+raw	plain hit	over	matched hit	none	answers	1+1	1	0	1	1+0, more to come
+raw	plain hit	over	matched hit	within	answers	1+1	1	0	1	1+0, more to come
+raw	plain hit	over	matched hit	over	OverCardinality	1+0	0	0	2	1+0, more to come
+raw	plain hit	over	matched miss	none	answers	2+1	0	1	1	2+0, more to come
+raw	plain hit	over	matched miss	within	answers	2+1	0	1	1	2+0, more to come
+raw	plain hit	over	matched miss	over	OverCardinality	2+0	0	1	1	2+0, more to come
+raw	plain hit	over	no name	none	answers	1+2	0	0	1	1+0, more to come
+raw	plain hit	over	no name	within	answers	1+2	0	0	1	1+0, more to come
+raw	plain hit	over	no name	over	OverCardinality	1+2	0	0	1	1+0, more to come
+raw	plain miss	none	plain hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	none	plain hit	within	answers	1+2	1	1	0	1+0, more to come
+raw	plain miss	none	plain hit	over	answers	2+2	0	1	1	2+0, more to come
+raw	plain miss	none	plain miss	none	answers	2+2	0	2	0	2+0, more to come
+raw	plain miss	none	plain miss	within	answers	2+2	0	2	0	2+0, more to come
+raw	plain miss	none	plain miss	over	answers	2+2	0	2	0	2+0, more to come
+raw	plain miss	none	matched hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	none	matched hit	within	answers	1+2	1	1	0	1+0, more to come
+raw	plain miss	none	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	plain miss	none	matched miss	none	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	none	matched miss	within	answers	2+2	0	2	0	2+0, more to come
+raw	plain miss	none	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	plain miss	none	no name	none	answers	1+2	0	1	0	1+0, more to come
+raw	plain miss	none	no name	within	answers	1+2	0	1	0	1+0, more to come
+raw	plain miss	none	no name	over	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	plain miss	within	plain hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	within	plain hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	within	plain hit	over	answers	2+1	0	1	1	2+0, more to come
+raw	plain miss	within	plain miss	none	answers	2+2	0	2	0	2+0, more to come
+raw	plain miss	within	plain miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	within	plain miss	over	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	within	matched hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	within	matched hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	within	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	plain miss	within	matched miss	none	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	within	matched miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	within	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	plain miss	within	no name	none	answers	1+2	0	1	0	1+0, more to come
+raw	plain miss	within	no name	within	answers	1+2	0	1	0	1+0, more to come
+raw	plain miss	within	no name	over	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	plain miss	over	plain hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	over	plain hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	over	plain hit	over	answers	2+1	0	1	1	2+0, more to come
+raw	plain miss	over	plain miss	none	answers	2+2	0	2	0	2+0, more to come
+raw	plain miss	over	plain miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	over	plain miss	over	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	over	matched hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	over	matched hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	plain miss	over	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	plain miss	over	matched miss	none	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	over	matched miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	plain miss	over	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	plain miss	over	no name	none	answers	1+2	0	1	0	1+0, more to come
+raw	plain miss	over	no name	within	answers	1+2	0	1	0	1+0, more to come
+raw	plain miss	over	no name	over	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	matched hit	none	plain hit	none	answers	0+0	2	0	0	0+0
+raw	matched hit	none	plain hit	within	answers	0+1	2	0	0	0+1
+raw	matched hit	none	plain hit	over	answers	1+1	1	0	1	1+0, more to come
+raw	matched hit	none	plain miss	none	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	none	plain miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	none	plain miss	over	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	none	matched hit	none	answers	0+0	2	0	0	0+0
+raw	matched hit	none	matched hit	within	answers	0+1	2	0	0	0+1
+raw	matched hit	none	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+raw	matched hit	none	matched miss	none	answers	1+0	1	1	0	1+0, more to come
+raw	matched hit	none	matched miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	none	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched hit	none	no name	none	answers	0+1	1	0	0	0+1
+raw	matched hit	none	no name	within	answers	0+1	1	0	0	0+1
+raw	matched hit	none	no name	over	OverCardinality	0+1	1	0	0	0+1
+raw	matched hit	within	plain hit	none	answers	0+1	2	0	0	0+1
+raw	matched hit	within	plain hit	within	answers	0+1	2	0	0	0+1
+raw	matched hit	within	plain hit	over	answers	1+1	1	0	1	1+0, more to come
+raw	matched hit	within	plain miss	none	answers	1+2	1	1	0	1+0, more to come
+raw	matched hit	within	plain miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	within	plain miss	over	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	within	matched hit	none	answers	0+1	2	0	0	0+1
+raw	matched hit	within	matched hit	within	answers	0+1	2	0	0	0+1
+raw	matched hit	within	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+raw	matched hit	within	matched miss	none	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	within	matched miss	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched hit	within	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched hit	within	no name	none	answers	0+2	1	0	0	0+2
+raw	matched hit	within	no name	within	answers	0+2	1	0	0	0+2
+raw	matched hit	within	no name	over	OverCardinality	0+2	1	0	0	0+2
+raw	matched hit	over	plain hit	none	OverCardinality	0+0	1	0	1	OverCardinality
+raw	matched hit	over	plain hit	within	OverCardinality	0+0	1	0	1	OverCardinality
+raw	matched hit	over	plain hit	over	OverCardinality	1+0	0	0	2	1+0, more to come
+raw	matched hit	over	plain miss	none	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	matched hit	over	plain miss	within	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	matched hit	over	plain miss	over	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	matched hit	over	matched hit	none	OverCardinality	0+0	0	0	1	OverCardinality
+raw	matched hit	over	matched hit	within	OverCardinality	0+0	0	0	1	OverCardinality
+raw	matched hit	over	matched hit	over	OverCardinality	0+0	0	0	1	OverCardinality
+raw	matched hit	over	matched miss	none	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	matched hit	over	matched miss	within	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	matched hit	over	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched hit	over	no name	none	OverCardinality	0+0	0	0	1	OverCardinality
+raw	matched hit	over	no name	within	OverCardinality	0+0	0	0	1	OverCardinality
+raw	matched hit	over	no name	over	OverCardinality	0+0	0	0	1	OverCardinality
+raw	matched miss	none	plain hit	none	answers	1+0	1	1	0	1+0, more to come
+raw	matched miss	none	plain hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched miss	none	plain hit	over	answers	2+1	0	1	1	2+0, more to come
+raw	matched miss	none	plain miss	none	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	none	plain miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	none	plain miss	over	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	none	matched hit	none	answers	1+0	1	1	0	1+0, more to come
+raw	matched miss	none	matched hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched miss	none	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	matched miss	none	matched miss	none	answers	2+0	0	2	0	2+0, more to come
+raw	matched miss	none	matched miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	none	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	none	no name	none	answers	1+1	0	1	0	1+0, more to come
+raw	matched miss	none	no name	within	answers	1+1	0	1	0	1+0, more to come
+raw	matched miss	none	no name	over	OverCardinality	1+1	0	1	0	1+0, more to come
+raw	matched miss	within	plain hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	matched miss	within	plain hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched miss	within	plain hit	over	answers	2+1	0	1	1	2+0, more to come
+raw	matched miss	within	plain miss	none	answers	2+2	0	2	0	2+0, more to come
+raw	matched miss	within	plain miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	within	plain miss	over	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	within	matched hit	none	answers	1+1	1	1	0	1+0, more to come
+raw	matched miss	within	matched hit	within	answers	1+1	1	1	0	1+0, more to come
+raw	matched miss	within	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+raw	matched miss	within	matched miss	none	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	within	matched miss	within	answers	2+1	0	2	0	2+0, more to come
+raw	matched miss	within	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	within	no name	none	answers	1+2	0	1	0	1+0, more to come
+raw	matched miss	within	no name	within	answers	1+2	0	1	0	1+0, more to come
+raw	matched miss	within	no name	over	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	matched miss	over	plain hit	none	OverCardinality	1+0	1	1	0	1+0, more to come
+raw	matched miss	over	plain hit	within	OverCardinality	1+0	1	1	0	1+0, more to come
+raw	matched miss	over	plain hit	over	OverCardinality	2+0	0	1	1	2+0, more to come
+raw	matched miss	over	plain miss	none	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	over	plain miss	within	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	over	plain miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	over	matched hit	none	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched miss	over	matched hit	within	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched miss	over	matched hit	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched miss	over	matched miss	none	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	over	matched miss	within	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	over	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+raw	matched miss	over	no name	none	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched miss	over	no name	within	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	matched miss	over	no name	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	no name	none	plain hit	none	answers	0+1	1	0	0	0+1
+raw	no name	none	plain hit	within	answers	0+2	1	0	0	0+2
+raw	no name	none	plain hit	over	answers	1+2	0	0	1	1+0, more to come
+raw	no name	none	plain miss	none	answers	1+2	0	1	0	1+0, more to come
+raw	no name	none	plain miss	within	answers	1+2	0	1	0	1+0, more to come
+raw	no name	none	plain miss	over	answers	1+2	0	1	0	1+0, more to come
+raw	no name	none	matched hit	none	answers	0+1	1	0	0	0+1
+raw	no name	none	matched hit	within	answers	0+2	1	0	0	0+2
+raw	no name	none	matched hit	over	OverCardinality	0+0	0	0	1	OverCardinality
+raw	no name	none	matched miss	none	answers	1+1	0	1	0	1+0, more to come
+raw	no name	none	matched miss	within	answers	1+2	0	1	0	1+0, more to come
+raw	no name	none	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	no name	none	no name	none	answers	0+2	0	0	0	0+2
+raw	no name	none	no name	within	answers	0+2	0	0	0	0+2
+raw	no name	none	no name	over	OverCardinality	0+2	0	0	0	0+2
+raw	no name	within	plain hit	none	answers	0+1	1	0	0	0+1
+raw	no name	within	plain hit	within	answers	0+2	1	0	0	0+2
+raw	no name	within	plain hit	over	answers	1+2	0	0	1	1+0, more to come
+raw	no name	within	plain miss	none	answers	1+2	0	1	0	1+0, more to come
+raw	no name	within	plain miss	within	answers	1+2	0	1	0	1+0, more to come
+raw	no name	within	plain miss	over	answers	1+2	0	1	0	1+0, more to come
+raw	no name	within	matched hit	none	answers	0+1	1	0	0	0+1
+raw	no name	within	matched hit	within	answers	0+2	1	0	0	0+2
+raw	no name	within	matched hit	over	OverCardinality	0+0	0	0	1	OverCardinality
+raw	no name	within	matched miss	none	answers	1+1	0	1	0	1+0, more to come
+raw	no name	within	matched miss	within	answers	1+2	0	1	0	1+0, more to come
+raw	no name	within	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	no name	within	no name	none	answers	0+2	0	0	0	0+2
+raw	no name	within	no name	within	answers	0+2	0	0	0	0+2
+raw	no name	within	no name	over	OverCardinality	0+2	0	0	0	0+2
+raw	no name	over	plain hit	none	OverCardinality	0+1	1	0	0	0+1
+raw	no name	over	plain hit	within	OverCardinality	0+2	1	0	0	0+2
+raw	no name	over	plain hit	over	OverCardinality	1+2	0	0	1	1+0, more to come
+raw	no name	over	plain miss	none	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	no name	over	plain miss	within	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	no name	over	plain miss	over	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	no name	over	matched hit	none	OverCardinality	0+1	1	0	0	0+1
+raw	no name	over	matched hit	within	OverCardinality	0+2	1	0	0	0+2
+raw	no name	over	matched hit	over	OverCardinality	0+0	0	0	1	OverCardinality
+raw	no name	over	matched miss	none	OverCardinality	1+1	0	1	0	1+0, more to come
+raw	no name	over	matched miss	within	OverCardinality	1+2	0	1	0	1+0, more to come
+raw	no name	over	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+raw	no name	over	no name	none	OverCardinality	0+2	0	0	0	0+2
+raw	no name	over	no name	within	OverCardinality	0+2	0	0	0	0+2
+raw	no name	over	no name	over	OverCardinality	0+2	0	0	0	0+2
+sum	plain hit	none	plain hit	none	answers	0+0	2	0	0	0+0
+sum	plain hit	none	plain hit	within	answers	0+1	2	0	0	0+1
+sum	plain hit	none	plain hit	over	answers	1+1	1	0	1	1+0, more to come
+sum	plain hit	none	plain miss	none	answers	1+0	1	1	0	1+0, more to come
+sum	plain hit	none	plain miss	within	answers	1+1	1	1	0	1+0, more to come
+sum	plain hit	none	plain miss	over	answers	1+1	1	1	0	1+0, more to come
+sum	plain hit	none	matched hit	none	answers	0+0	2	0	0	0+0
+sum	plain hit	none	matched hit	within	answers	0+1	2	0	0	0+1
+sum	plain hit	none	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+sum	plain hit	none	matched miss	none	answers	1+0	1	1	0	1+0, more to come
+sum	plain hit	none	matched miss	within	answers	1+1	1	1	0	1+0, more to come
+sum	plain hit	none	matched miss	over	OverCardinality	1+0	1	1	0	1+0, more to come
+sum	plain hit	none	no name	none	answers	1+0	1	0	0	1+0, more to come
+sum	plain hit	none	no name	within	answers	1+1	1	0	0	1+0, more to come
+sum	plain hit	none	no name	over	OverCardinality	1+0	1	0	0	1+0, more to come
+sum	plain hit	within	plain hit	none	answers	0+1	2	0	0	0+1
+sum	plain hit	within	plain hit	within	answers	0+2	2	0	0	0+2
+sum	plain hit	within	plain hit	over	answers	1+2	1	0	1	1+0, more to come
+sum	plain hit	within	plain miss	none	answers	1+1	1	1	0	1+0, more to come
+sum	plain hit	within	plain miss	within	answers	1+2	1	1	0	1+0, more to come
+sum	plain hit	within	plain miss	over	answers	1+2	1	1	0	1+0, more to come
+sum	plain hit	within	matched hit	none	answers	0+1	2	0	0	0+1
+sum	plain hit	within	matched hit	within	answers	0+2	2	0	0	0+2
+sum	plain hit	within	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+sum	plain hit	within	matched miss	none	answers	1+1	1	1	0	1+0, more to come
+sum	plain hit	within	matched miss	within	answers	1+2	1	1	0	1+0, more to come
+sum	plain hit	within	matched miss	over	OverCardinality	1+0	1	1	0	1+0, more to come
+sum	plain hit	within	no name	none	answers	1+1	1	0	0	1+0, more to come
+sum	plain hit	within	no name	within	answers	1+2	1	0	0	1+0, more to come
+sum	plain hit	within	no name	over	OverCardinality	1+0	1	0	0	1+0, more to come
+sum	plain hit	over	plain hit	none	answers	1+1	1	0	1	1+0, more to come
+sum	plain hit	over	plain hit	within	answers	1+2	1	0	1	1+0, more to come
+sum	plain hit	over	plain hit	over	answers	2+2	0	0	2	2+0, more to come
+sum	plain hit	over	plain miss	none	answers	2+1	0	1	1	2+0, more to come
+sum	plain hit	over	plain miss	within	answers	2+2	0	1	1	2+0, more to come
+sum	plain hit	over	plain miss	over	answers	2+2	0	1	1	2+0, more to come
+sum	plain hit	over	matched hit	none	answers	1+1	1	0	1	1+0, more to come
+sum	plain hit	over	matched hit	within	answers	1+2	1	0	1	1+0, more to come
+sum	plain hit	over	matched hit	over	OverCardinality	1+0	0	0	2	1+0, more to come
+sum	plain hit	over	matched miss	none	answers	2+1	0	1	1	2+0, more to come
+sum	plain hit	over	matched miss	within	answers	2+2	0	1	1	2+0, more to come
+sum	plain hit	over	matched miss	over	OverCardinality	2+0	0	1	1	2+0, more to come
+sum	plain hit	over	no name	none	answers	2+1	0	0	1	2+0, more to come
+sum	plain hit	over	no name	within	answers	2+2	0	0	1	2+0, more to come
+sum	plain hit	over	no name	over	OverCardinality	2+0	0	0	1	2+0, more to come
+sum	plain miss	none	plain hit	none	answers	1+0	1	1	0	1+0, more to come
+sum	plain miss	none	plain hit	within	answers	1+1	1	1	0	1+0, more to come
+sum	plain miss	none	plain hit	over	answers	2+1	0	1	1	2+0, more to come
+sum	plain miss	none	plain miss	none	answers	2+0	0	2	0	2+0, more to come
+sum	plain miss	none	plain miss	within	answers	2+1	0	2	0	2+0, more to come
+sum	plain miss	none	plain miss	over	answers	2+1	0	2	0	2+0, more to come
+sum	plain miss	none	matched hit	none	answers	1+0	1	1	0	1+0, more to come
+sum	plain miss	none	matched hit	within	answers	1+1	1	1	0	1+0, more to come
+sum	plain miss	none	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	plain miss	none	matched miss	none	answers	2+0	0	2	0	2+0, more to come
+sum	plain miss	none	matched miss	within	answers	2+1	0	2	0	2+0, more to come
+sum	plain miss	none	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	plain miss	none	no name	none	answers	2+0	0	1	0	2+0, more to come
+sum	plain miss	none	no name	within	answers	2+1	0	1	0	2+0, more to come
+sum	plain miss	none	no name	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	plain miss	within	plain hit	none	answers	1+1	1	1	0	1+0, more to come
+sum	plain miss	within	plain hit	within	answers	1+2	1	1	0	1+0, more to come
+sum	plain miss	within	plain hit	over	answers	2+2	0	1	1	2+0, more to come
+sum	plain miss	within	plain miss	none	answers	2+1	0	2	0	2+0, more to come
+sum	plain miss	within	plain miss	within	answers	2+2	0	2	0	2+0, more to come
+sum	plain miss	within	plain miss	over	answers	2+2	0	2	0	2+0, more to come
+sum	plain miss	within	matched hit	none	answers	1+1	1	1	0	1+0, more to come
+sum	plain miss	within	matched hit	within	answers	1+2	1	1	0	1+0, more to come
+sum	plain miss	within	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	plain miss	within	matched miss	none	answers	2+1	0	2	0	2+0, more to come
+sum	plain miss	within	matched miss	within	answers	2+2	0	2	0	2+0, more to come
+sum	plain miss	within	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	plain miss	within	no name	none	answers	2+1	0	1	0	2+0, more to come
+sum	plain miss	within	no name	within	answers	2+2	0	1	0	2+0, more to come
+sum	plain miss	within	no name	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	plain miss	over	plain hit	none	answers	1+1	1	1	0	1+0, more to come
+sum	plain miss	over	plain hit	within	answers	1+2	1	1	0	1+0, more to come
+sum	plain miss	over	plain hit	over	answers	2+2	0	1	1	2+0, more to come
+sum	plain miss	over	plain miss	none	answers	2+1	0	2	0	2+0, more to come
+sum	plain miss	over	plain miss	within	answers	2+2	0	2	0	2+0, more to come
+sum	plain miss	over	plain miss	over	answers	2+2	0	2	0	2+0, more to come
+sum	plain miss	over	matched hit	none	answers	1+1	1	1	0	1+0, more to come
+sum	plain miss	over	matched hit	within	answers	1+2	1	1	0	1+0, more to come
+sum	plain miss	over	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	plain miss	over	matched miss	none	answers	2+1	0	2	0	2+0, more to come
+sum	plain miss	over	matched miss	within	answers	2+2	0	2	0	2+0, more to come
+sum	plain miss	over	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	plain miss	over	no name	none	answers	2+1	0	1	0	2+0, more to come
+sum	plain miss	over	no name	within	answers	2+2	0	1	0	2+0, more to come
+sum	plain miss	over	no name	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	matched hit	none	plain hit	none	answers	0+0	2	0	0	0+0
+sum	matched hit	none	plain hit	within	answers	0+1	2	0	0	0+1
+sum	matched hit	none	plain hit	over	answers	1+1	1	0	1	1+0, more to come
+sum	matched hit	none	plain miss	none	answers	1+0	1	1	0	1+0, more to come
+sum	matched hit	none	plain miss	within	answers	1+1	1	1	0	1+0, more to come
+sum	matched hit	none	plain miss	over	answers	1+1	1	1	0	1+0, more to come
+sum	matched hit	none	matched hit	none	answers	0+0	2	0	0	0+0
+sum	matched hit	none	matched hit	within	answers	0+1	2	0	0	0+1
+sum	matched hit	none	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+sum	matched hit	none	matched miss	none	answers	1+0	1	1	0	1+0, more to come
+sum	matched hit	none	matched miss	within	answers	1+1	1	1	0	1+0, more to come
+sum	matched hit	none	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+sum	matched hit	none	no name	none	answers	1+0	1	0	0	1+0, more to come
+sum	matched hit	none	no name	within	answers	1+1	1	0	0	1+0, more to come
+sum	matched hit	none	no name	over	OverCardinality	1+0	0	0	0	1+0, more to come
+sum	matched hit	within	plain hit	none	answers	0+1	2	0	0	0+1
+sum	matched hit	within	plain hit	within	answers	0+2	2	0	0	0+2
+sum	matched hit	within	plain hit	over	answers	1+2	1	0	1	1+0, more to come
+sum	matched hit	within	plain miss	none	answers	1+1	1	1	0	1+0, more to come
+sum	matched hit	within	plain miss	within	answers	1+2	1	1	0	1+0, more to come
+sum	matched hit	within	plain miss	over	answers	1+2	1	1	0	1+0, more to come
+sum	matched hit	within	matched hit	none	answers	0+1	2	0	0	0+1
+sum	matched hit	within	matched hit	within	answers	0+2	2	0	0	0+2
+sum	matched hit	within	matched hit	over	OverCardinality	0+0	1	0	1	OverCardinality
+sum	matched hit	within	matched miss	none	answers	1+1	1	1	0	1+0, more to come
+sum	matched hit	within	matched miss	within	answers	1+2	1	1	0	1+0, more to come
+sum	matched hit	within	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+sum	matched hit	within	no name	none	answers	1+1	1	0	0	1+0, more to come
+sum	matched hit	within	no name	within	answers	1+2	1	0	0	1+0, more to come
+sum	matched hit	within	no name	over	OverCardinality	1+0	0	0	0	1+0, more to come
+sum	matched hit	over	plain hit	none	OverCardinality	0+0	1	0	1	OverCardinality
+sum	matched hit	over	plain hit	within	OverCardinality	0+0	1	0	1	OverCardinality
+sum	matched hit	over	plain hit	over	OverCardinality	1+0	0	0	2	1+0, more to come
+sum	matched hit	over	plain miss	none	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	matched hit	over	plain miss	within	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	matched hit	over	plain miss	over	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	matched hit	over	matched hit	none	OverCardinality	0+0	0	0	1	OverCardinality
+sum	matched hit	over	matched hit	within	OverCardinality	0+0	0	0	1	OverCardinality
+sum	matched hit	over	matched hit	over	OverCardinality	0+0	0	0	1	OverCardinality
+sum	matched hit	over	matched miss	none	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	matched hit	over	matched miss	within	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	matched hit	over	matched miss	over	OverCardinality	1+0	0	1	0	1+0, more to come
+sum	matched hit	over	no name	none	OverCardinality	1+0	0	0	1	1+0, more to come
+sum	matched hit	over	no name	within	OverCardinality	1+0	0	0	1	1+0, more to come
+sum	matched hit	over	no name	over	OverCardinality	1+0	0	0	0	1+0, more to come
+sum	matched miss	none	plain hit	none	answers	1+0	1	1	0	1+0, more to come
+sum	matched miss	none	plain hit	within	answers	1+1	1	1	0	1+0, more to come
+sum	matched miss	none	plain hit	over	answers	2+1	0	1	1	2+0, more to come
+sum	matched miss	none	plain miss	none	answers	2+0	0	2	0	2+0, more to come
+sum	matched miss	none	plain miss	within	answers	2+1	0	2	0	2+0, more to come
+sum	matched miss	none	plain miss	over	answers	2+1	0	2	0	2+0, more to come
+sum	matched miss	none	matched hit	none	answers	1+0	1	1	0	1+0, more to come
+sum	matched miss	none	matched hit	within	answers	1+1	1	1	0	1+0, more to come
+sum	matched miss	none	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	matched miss	none	matched miss	none	answers	2+0	0	2	0	2+0, more to come
+sum	matched miss	none	matched miss	within	answers	2+1	0	2	0	2+0, more to come
+sum	matched miss	none	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	none	no name	none	answers	2+0	0	1	0	2+0, more to come
+sum	matched miss	none	no name	within	answers	2+1	0	1	0	2+0, more to come
+sum	matched miss	none	no name	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	matched miss	within	plain hit	none	answers	1+1	1	1	0	1+0, more to come
+sum	matched miss	within	plain hit	within	answers	1+2	1	1	0	1+0, more to come
+sum	matched miss	within	plain hit	over	answers	2+2	0	1	1	2+0, more to come
+sum	matched miss	within	plain miss	none	answers	2+1	0	2	0	2+0, more to come
+sum	matched miss	within	plain miss	within	answers	2+2	0	2	0	2+0, more to come
+sum	matched miss	within	plain miss	over	answers	2+2	0	2	0	2+0, more to come
+sum	matched miss	within	matched hit	none	answers	1+1	1	1	0	1+0, more to come
+sum	matched miss	within	matched hit	within	answers	1+2	1	1	0	1+0, more to come
+sum	matched miss	within	matched hit	over	OverCardinality	1+0	0	1	1	1+0, more to come
+sum	matched miss	within	matched miss	none	answers	2+1	0	2	0	2+0, more to come
+sum	matched miss	within	matched miss	within	answers	2+2	0	2	0	2+0, more to come
+sum	matched miss	within	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	within	no name	none	answers	2+1	0	1	0	2+0, more to come
+sum	matched miss	within	no name	within	answers	2+2	0	1	0	2+0, more to come
+sum	matched miss	within	no name	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	matched miss	over	plain hit	none	OverCardinality	1+0	1	1	0	1+0, more to come
+sum	matched miss	over	plain hit	within	OverCardinality	1+0	1	1	0	1+0, more to come
+sum	matched miss	over	plain hit	over	OverCardinality	2+0	0	1	1	2+0, more to come
+sum	matched miss	over	plain miss	none	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	over	plain miss	within	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	over	plain miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	over	matched hit	none	OverCardinality	1+0	0	1	0	1+0, more to come
+sum	matched miss	over	matched hit	within	OverCardinality	1+0	0	1	0	1+0, more to come
+sum	matched miss	over	matched hit	over	OverCardinality	1+0	0	1	0	1+0, more to come
+sum	matched miss	over	matched miss	none	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	over	matched miss	within	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	over	matched miss	over	OverCardinality	2+0	0	2	0	2+0, more to come
+sum	matched miss	over	no name	none	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	matched miss	over	no name	within	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	matched miss	over	no name	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	none	plain hit	none	answers	1+0	1	0	0	1+0, more to come
+sum	no name	none	plain hit	within	answers	1+1	1	0	0	1+0, more to come
+sum	no name	none	plain hit	over	answers	2+1	0	0	1	2+0, more to come
+sum	no name	none	plain miss	none	answers	2+0	0	1	0	2+0, more to come
+sum	no name	none	plain miss	within	answers	2+1	0	1	0	2+0, more to come
+sum	no name	none	plain miss	over	answers	2+1	0	1	0	2+0, more to come
+sum	no name	none	matched hit	none	answers	1+0	1	0	0	1+0, more to come
+sum	no name	none	matched hit	within	answers	1+1	1	0	0	1+0, more to come
+sum	no name	none	matched hit	over	OverCardinality	1+0	0	0	1	1+0, more to come
+sum	no name	none	matched miss	none	answers	2+0	0	1	0	2+0, more to come
+sum	no name	none	matched miss	within	answers	2+1	0	1	0	2+0, more to come
+sum	no name	none	matched miss	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	none	no name	none	answers	2+0	0	0	0	2+0, more to come
+sum	no name	none	no name	within	answers	2+1	0	0	0	2+0, more to come
+sum	no name	none	no name	over	OverCardinality	2+0	0	0	0	2+0, more to come
+sum	no name	within	plain hit	none	answers	1+1	1	0	0	1+0, more to come
+sum	no name	within	plain hit	within	answers	1+2	1	0	0	1+0, more to come
+sum	no name	within	plain hit	over	answers	2+2	0	0	1	2+0, more to come
+sum	no name	within	plain miss	none	answers	2+1	0	1	0	2+0, more to come
+sum	no name	within	plain miss	within	answers	2+2	0	1	0	2+0, more to come
+sum	no name	within	plain miss	over	answers	2+2	0	1	0	2+0, more to come
+sum	no name	within	matched hit	none	answers	1+1	1	0	0	1+0, more to come
+sum	no name	within	matched hit	within	answers	1+2	1	0	0	1+0, more to come
+sum	no name	within	matched hit	over	OverCardinality	1+0	0	0	1	1+0, more to come
+sum	no name	within	matched miss	none	answers	2+1	0	1	0	2+0, more to come
+sum	no name	within	matched miss	within	answers	2+2	0	1	0	2+0, more to come
+sum	no name	within	matched miss	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	within	no name	none	answers	2+1	0	0	0	2+0, more to come
+sum	no name	within	no name	within	answers	2+2	0	0	0	2+0, more to come
+sum	no name	within	no name	over	OverCardinality	2+0	0	0	0	2+0, more to come
+sum	no name	over	plain hit	none	OverCardinality	1+0	1	0	0	1+0, more to come
+sum	no name	over	plain hit	within	OverCardinality	1+0	1	0	0	1+0, more to come
+sum	no name	over	plain hit	over	OverCardinality	2+0	0	0	1	2+0, more to come
+sum	no name	over	plain miss	none	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	over	plain miss	within	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	over	plain miss	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	over	matched hit	none	OverCardinality	1+0	0	0	0	1+0, more to come
+sum	no name	over	matched hit	within	OverCardinality	1+0	0	0	0	1+0, more to come
+sum	no name	over	matched hit	over	OverCardinality	1+0	0	0	0	1+0, more to come
+sum	no name	over	matched miss	none	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	over	matched miss	within	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	over	matched miss	over	OverCardinality	2+0	0	1	0	2+0, more to come
+sum	no name	over	no name	none	OverCardinality	2+0	0	0	0	2+0, more to come
+sum	no name	over	no name	within	OverCardinality	2+0	0	0	0	2+0, more to come
+sum	no name	over	no name	over	OverCardinality	2+0	0	0	0	2+0, more to come

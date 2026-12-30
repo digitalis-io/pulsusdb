@@ -956,10 +956,13 @@ async fn count_by_service_routes_grouped_fetch_for_both_instant_and_range() {
         instant_explain.stages
     );
     match instant_result {
-        QueryResult::Vector(v) => {
-            assert_eq!(v.len(), 1);
-            assert_eq!(v[0].labels, vec![("service".to_string(), "a".to_string())]);
-            assert_eq!(v[0].value.to_bits(), 1.0f64.to_bits());
+        QueryResult::Vector(samples) => {
+            assert_eq!(samples.len(), 1);
+            assert_eq!(
+                samples[0].labels,
+                vec![("service".to_string(), "a".to_string())]
+            );
+            assert_eq!(samples[0].value.to_bits(), 1.0f64.to_bits());
         }
         other => panic!("expected Vector for the instant leg, got {other:?}"),
     }
@@ -2971,12 +2974,12 @@ async fn an_re2_rejected_matcher_regex_is_a_client_rejection_not_a_server_error(
 /// the exact configuration that used to answer in-process.
 ///
 /// The metric-absent case is asserted as a **differential against the
-/// degraded path**, not as an absolute rejection: ClickHouse compiles a
-/// matcher regex only when it actually evaluates `match()` on a row, so a
-/// selector naming a metric with no stored rows is answered `200` on the
-/// degraded `SqlFallback` path too (measured on 24.8.14.39). The contract
-/// this fix owes is that the warm cache never disagrees with the authority
-/// — which is what is pinned here.
+/// degraded path** and as a rejection on both: ClickHouse compiles a
+/// matcher regex only when it actually evaluates `match()`, so the series
+/// read tests each pattern once against a constant (issue #315), and a
+/// selector naming a metric with no stored rows is a `400` too. The warm
+/// cache never disagrees with the authority — which is what is pinned
+/// here.
 ///
 /// Control (the half that matters more — over-rejecting breaks valid
 /// queries): `a{bbb}c`, which RE2 accepts and the Rust crate rejects, must
@@ -4003,8 +4006,8 @@ async fn dual_read_merges_and_decodes_histogram_samples_end_to_end() {
     drop_database(&bootstrap, db).await;
 }
 
-/// Issue #316: a name-less (`{__name__=~"…"}`) selector has **no SQL
-/// fallback** by design (issue #85), so an uncompilable matcher regex could
+/// Issue #316: a name-less (`{__name__=~"…"}`) selector had **no SQL
+/// fallback** (issue #85), so an uncompilable matcher regex could
 /// not reach #280's ClickHouse classifier — it surfaced as a `422
 /// execution` degraded-cache error, or, when the name matchers matched
 /// nothing so the label matchers were never compiled, as `200` with an
@@ -4015,9 +4018,8 @@ async fn dual_read_merges_and_decodes_histogram_samples_end_to_end() {
 /// answers — a name matcher that matches, one that matches nothing, and a
 /// window the cache cannot serve at all — plus the boundary this fix
 /// deliberately does not cross: a pattern that is merely *screened*
-/// (undecidable, not invalid) keeps its named `422`, because claiming
-/// `invalid regexp` for a pattern RE2 may well accept would be the
-/// over-rejection this engine avoids everywhere else.
+/// (undecidable in process) is looked up, and the database says whether it is
+/// valid, as for a concrete name (issue #988).
 #[tokio::test]
 async fn a_nameless_selector_with_an_uncompilable_matcher_is_bad_data_not_execution() {
     skip_unless_live!();
@@ -4196,21 +4198,30 @@ async fn a_nameless_selector_with_an_uncompilable_matcher_is_bad_data_not_execut
     );
 
     // Boundary: SCREENED is not INVALID. `\p{Alphabetic}` compiles here and
-    // only RE2 can say whether it is valid, so this path — which cannot ask
-    // — keeps its named `422` rather than inventing a rejection.
-    match engine
-        .query(
-            &no_tenant(),
-            &parse(r#"{__name__=~"up.*",job=~"\\p{Alphabetic}"}"#).expect("parse"),
-            &warm,
-        )
+    // only RE2 can say whether it is valid: the lookup asks, and it is not.
+    // `\p{Greek}` is.
+    let screened = |class: &str| {
+        parse(&format!(
+            r#"{{__name__=~"up.*",job=~"\\p{{{class}}}*api"}}"#
+        ))
+        .expect("parse")
+    };
+    let rejected = engine
+        .query(&no_tenant(), &screened("Alphabetic"), &warm)
+        .await;
+    assert!(
+        matches!(
+            &rejected,
+            Err(ReadError::Promql(
+                pulsus_promql::PromqlError::InvalidRegexMatcher { detail }
+            )) if detail.contains("invalid character class range")
+        ),
+        "a screened pattern the database rejects: {rejected:?}"
+    );
+    engine
+        .query(&no_tenant(), &screened("Greek"), &warm)
         .await
-    {
-        Err(ReadError::NamelessSelectorUnresolvable { reason }) => {
-            assert!(reason.contains("RegexUnsupported"), "got {reason:?}");
-        }
-        other => panic!("a screened pattern must stay a named 422, got {other:?}"),
-    }
+        .expect("a screened pattern the database accepts");
 
     // Controls: valid name-less selectors still answer.
     for selector in [r#"{__name__=~"up.*"}"#, r#"{__name__=~"up",job=~"ap.*"}"#] {

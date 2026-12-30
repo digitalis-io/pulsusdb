@@ -619,8 +619,8 @@ async fn multi_name_histograms_fall_back() {
 }
 
 /// T9: a multi-name node of one series a group is pushed (issue #989 step
-/// P4a-2, T-P4a-7): one resolution, its runs read, the same answer; a cold
-/// cache answers today's error.
+/// P4a-2, T-P4a-7): one resolution, its runs read, the same answer; from a
+/// cold cache as well, its series looked up (issue #988).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_name_declines_keep_todays_route() {
     skip_unless_live!();
@@ -662,8 +662,6 @@ async fn multi_name_declines_keep_todays_route() {
         ChClient::new(test_config(&db)).await.expect("connect"),
         cache_config(&db),
     ));
-    let expr = pulsus_promql::parser::parse(query).expect("parse");
-    let mut errors = Vec::new();
     for push in [true, false] {
         let engine = MetricsEngine::new(
             ChClient::new(test_config(&db)).await.expect("connect"),
@@ -671,16 +669,14 @@ async fn multi_name_declines_keep_todays_route() {
             engine_config(&db),
         );
         let engine = if push { engine } else { engine.without_push() };
-        errors.push(format!(
-            "{:?}",
-            engine.query(&no_tenant(), &expr, &params).await.err()
-        ));
+        let looked_up = Harness::run(&engine, query, &params).await;
+        assert_eq!(
+            looked_up.answer, pushed.answer,
+            "{query}: from a cold cache, pushed: {push}"
+        );
+        let statements = pushed_statements(&looked_up).len();
+        assert_eq!(statements > 0, push, "{query}: {:?}", looked_up.stages);
     }
-    assert!(errors[0] != "None", "a cold cache answers an error");
-    assert_eq!(
-        errors[0], errors[1],
-        "{query}: the cold-cache error differs"
-    );
     harness.finish().await;
 }
 
