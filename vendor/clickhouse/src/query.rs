@@ -42,8 +42,8 @@ pub const EXTERNAL_TABLES_QUERY_MAX: usize = 131_072;
 /// PulsusDB patch §8: whether a finished query fits a request with tables.
 /// The one comparison with [`EXTERNAL_TABLES_QUERY_MAX`]: a caller asks it
 /// when it chooses tables, and [`check_tables`] before it sends them.
-pub fn fits_with_external_tables(_query: &str) -> bool {
-    false
+pub fn fits_with_external_tables(query: &str) -> bool {
+    query.len() <= EXTERNAL_TABLES_QUERY_MAX
 }
 
 /// PulsusDB patch §8: the typed source of the [`Error::InvalidParams`] a
@@ -504,7 +504,7 @@ fn check_tables(query: &str, tables: &[ExternalTable]) -> Result<()> {
     if tables.is_empty() {
         return Ok(());
     }
-    if query.len() > EXTERNAL_TABLES_QUERY_MAX {
+    if !fits_with_external_tables(query) {
         return Err(Error::InvalidParams(Box::new(QueryTooLongForTables(
             query.len(),
         ))));

@@ -37,7 +37,7 @@ pub(crate) fn over_streams(
 }
 
 /// More than [`STREAM_TABLE_MIN`] streams, and a text that fits beside a
-/// table ([`pulsus_clickhouse::TABLE_QUERY_TEXT_MAX`]): the text names
+/// table ([`pulsus_clickhouse::fits_with_tables`]): the text names
 /// [`STREAM_TABLE`] and the set rides beside it. Otherwise the text lists
 /// the set, as before.
 pub(crate) fn try_over_streams<E>(
@@ -47,7 +47,7 @@ pub(crate) fn try_over_streams<E>(
     let lits = sql_literals(fingerprints);
     if fingerprints.len() > STREAM_TABLE_MIN {
         let sql = render(StreamSet::Table)?;
-        if sql.len() <= pulsus_clickhouse::TABLE_QUERY_TEXT_MAX {
+        if pulsus_clickhouse::fits_with_tables(&sql) {
             let data = bytes::Bytes::from(pulsus_model::FpSet(&lits).row_binary());
             return Ok(Statement {
                 sql,
