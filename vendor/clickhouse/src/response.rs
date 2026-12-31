@@ -116,7 +116,7 @@ async fn collect_response(
             .and_then(QuerySummary::from_header);
         let summary = QuerySummary::with_query_id(summary, query_id.as_deref()).map(Box::new); // More likely to be successful, start streaming.
         // It still can fail, but we'll handle it in `DetectDbException`.
-        // PulsusDB patch §10: the head is a part of the connection's buffer,
+        // PulsusDB patch §11: the head is a part of the connection's buffer,
         // up to 408 KiB, and may be the last to hold it.
         let body = pulsus_meter::outside(|| response.into_body());
         (
@@ -283,7 +283,7 @@ impl Stream for Chunks {
     type Item = Result<Chunk>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // PulsusDB patch §10: a request told to stop gets no next block; the
+        // PulsusDB patch §11: a request told to stop gets no next block; the
         // same signal woke whoever drops it.
         if pulsus_meter::stopped() {
             return Poll::Pending;
@@ -321,7 +321,7 @@ impl Stream for IncomingStream {
         loop {
             break match incoming.as_mut().poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                    // PulsusDB patch §10: the connection's task allocated them.
+                    // PulsusDB patch §11: the connection's task allocated them.
                     Ok(bytes) => Poll::Ready(Some(Ok(pulsus_meter::arrived(bytes)))),
                     Err(_frame) => continue,
                 },

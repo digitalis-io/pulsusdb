@@ -12233,7 +12233,8 @@ pub(crate) mod statement_tests {
 
     /// **T63a-4** (futures): the charged entries' futures are no larger than
     /// 6.2b's (e64aa37d, this toolchain, the test profile): a statement
-    /// borrowed inside one is kept in it to the end of its scope.
+    /// borrowed inside one is kept in it to the end of its scope. Issue #1120:
+    /// 128 bytes more, a client's cursor 64 larger in the 2 places each has.
     #[tokio::test]
     async fn t63a_4_the_entries_futures_do_not_grow() {
         use std::mem::size_of_val;
@@ -12269,8 +12270,8 @@ pub(crate) mod statement_tests {
         drop(lookup_future);
         eprintln!("T63a-4 futures: charged {charged_n}, each {each_n}, lookup {lookup_n}");
         assert!(
-            charged_n <= 1_528 && each_n <= 1_416 && lookup_n <= 1_440,
-            "charged {charged_n} (base 1,528), each {each_n} (base 1,416), lookup {lookup_n} (base 1,440)"
+            charged_n <= 1_656 && each_n <= 1_544 && lookup_n <= 1_568,
+            "charged {charged_n} (base 1,656), each {each_n} (base 1,544), lookup {lookup_n} (base 1,568)"
         );
     }
 

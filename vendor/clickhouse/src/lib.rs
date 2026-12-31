@@ -725,6 +725,33 @@ pub mod _priv {
         crate::query::multipart_body(query, tables)
     }
 
+    /// PulsusDB patch §10 (`PATCHES.md`): the row cursor's own reading of
+    /// rows, over a source the test controls and with no column header. No
+    /// production path calls it.
+    pub struct RowsOver<S> {
+        rows: crate::cursors::RowBuffer,
+        source: S,
+    }
+
+    impl<S> RowsOver<S>
+    where
+        S: FnMut(&mut std::task::Context<'_>) -> std::task::Poll<super::Result<Option<bytes::Bytes>>>,
+    {
+        pub fn new(source: S) -> Self {
+            Self {
+                rows: Default::default(),
+                source,
+            }
+        }
+
+        pub fn poll_next<R: crate::RowOwned + crate::RowRead>(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<super::Result<Option<R>>> {
+            self.rows.poll_row::<R>(cx, None, &mut self.source)
+        }
+    }
+
     /// Serializes one row to `RowBinary` with **no** column metadata and so
     /// no schema validation, for a test that asserts the exact bytes a
     /// value produces.
