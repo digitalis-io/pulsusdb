@@ -237,9 +237,9 @@ Out of this ledger's scope by design:
   not a gate downgrade.
 - **Direction:** **PulsusDB is now strictly TIGHTER than the reference on
   three of the four, and matches its intent on the fourth.** The bound is
-  a semi-join against the log rollup — `fingerprint IN (SELECT DISTINCT
+  a semi-join against the log rollup — `fingerprint IN (SELECT
   fingerprint FROM log_metrics_<res> WHERE bucket_ns >= <floor(start)> AND
-  bucket_ns <= <end>)` — whose lower edge is the rollup bucket
+  bucket_ns <= <end> GROUP BY fingerprint)` — whose lower edge is the rollup bucket
   **containing** `start`, because the MV stores `bucket_ns =
   intDiv(timestamp_ns, res) * res`. So ours over-includes by at most one
   rollup resolution (5s at the default `PULSUS_LOG_ROLLUP_RESOLUTION`) at
@@ -356,9 +356,9 @@ Both runs agree on the four things that decide the deferral:
    would take that scan from ~26M rows to ~2,000. Deferred per the issue
    #399 rulings; re-open against these tables, not against a projection.
 
-`DISTINCT` on the `(fingerprint, bucket_ns)` PK prefix is a streaming
-distinct (`Distinct (Preliminary DISTINCT)` in the measured plan), so the
-`IN` set is O(active streams), not O(streams × buckets).
+Since issue #1108 the subquery groups by `fingerprint`, so the `IN` set is
+O(active streams), not O(streams × buckets), and `by_time` can serve it. The
+figures above were measured with `SELECT DISTINCT`, before that projection.
 
 ### detected-cardinality-exact-not-estimated (issues #244, #261)
 

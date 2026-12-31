@@ -1146,17 +1146,17 @@ const DISCOVERY_RES_NS: u64 = 5_000_000_000;
 ///
 /// The activity read, unscoped — the `GLOBAL IN` subquery of every
 /// unscoped discovery statement, and `/series`' own unmatched statement.
-const ACTIVE_UNSCOPED: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
-     WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000";
+const ACTIVE_UNSCOPED: &str = "SELECT fingerprint FROM log_metrics_5s \
+     WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
 /// The activity read with `/series`' resolved list pushed inside it, so it
 /// reads primary-key point ranges rather than the whole bucket range.
-const ACTIVE_SCOPED_1: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
+const ACTIVE_SCOPED_1: &str = "SELECT fingerprint FROM log_metrics_5s \
      WHERE org_id = '' AND fingerprint IN ('7') AND bucket_ns >= 1751328000000000000 \
-     AND bucket_ns <= 1751331600000000000";
-const ACTIVE_SCOPED_3: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
+     AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
+const ACTIVE_SCOPED_3: &str = "SELECT fingerprint FROM log_metrics_5s \
      WHERE org_id = '' AND fingerprint IN ('101', '205', '4294967296') AND bucket_ns >= 1751328000000000000 \
-     AND bucket_ns <= 1751331600000000000";
+     AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
 /// A stage-1 statement, opaque to the discovery builders: they nest it
 /// verbatim.
@@ -1164,9 +1164,9 @@ const STAGE1: &str = "SELECT fingerprint\nFROM log_streams_idx\nWHERE org_id = '
 
 /// The activity read with that stage-1 statement nested inside it — scoped
 /// discovery's subquery.
-const ACTIVE_NESTED: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
+const ACTIVE_NESTED: &str = "SELECT fingerprint FROM log_metrics_5s \
      WHERE org_id = '' AND fingerprint GLOBAL IN (\nSELECT fingerprint\nFROM log_streams_idx\nWHERE org_id = '' AND key = 'app'\n) \
-     AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000";
+     AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
 /// The three whole-statement templates, one per discovery builder.
 /// `{MONTH}`, `{ACTIVE}` and `{UUID_LITERAL}` are substituted with
@@ -1210,19 +1210,26 @@ fn scope(stage1_sql: Option<&str>) -> sql::DiscoveryScope<'_> {
 #[test]
 fn the_discovery_statement_nests_the_activity_read() {
     let months = [month_literal(2026, 7)];
-    let t = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+    let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
     for (stage1, active) in [(None, ACTIVE_UNSCOPED), (Some(STAGE1), ACTIVE_NESTED)] {
         let sc = scope(stage1);
         assert_eq!(
-            sql::label_names(&t, "log_streams_idx", &months, &sc, LIMIT),
+            sql::label_names(&tenant, "log_streams_idx", &months, &sc, LIMIT),
             expected_stmt(STMT_LABEL_NAMES, "month = '2026-07-01'", active)
         );
         assert_eq!(
-            sql::label_values(&t, "log_streams_idx", &months, &literal("env"), &sc, LIMIT),
+            sql::label_values(
+                &tenant,
+                "log_streams_idx",
+                &months,
+                &literal("env"),
+                &sc,
+                LIMIT
+            ),
             expected_stmt(STMT_LABEL_VALUES, "month = '2026-07-01'", active)
         );
         assert_eq!(
-            sql::detected_labels(&t, "log_streams_idx", &months, &sc, LIMIT),
+            sql::detected_labels(&tenant, "log_streams_idx", &months, &sc, LIMIT),
             expected_stmt(STMT_DETECTED_LABELS, "month = '2026-07-01'", active)
         );
     }
@@ -1231,7 +1238,7 @@ fn the_discovery_statement_nests_the_activity_read() {
     let fps = active_list();
     assert_eq!(
         sql::active_fingerprints(
-            &t,
+            &tenant,
             "log_metrics_5s",
             sql::ActivityScope::All,
             DISCOVERY_WINDOW,
@@ -1241,7 +1248,7 @@ fn the_discovery_statement_nests_the_activity_read() {
     );
     assert_eq!(
         sql::active_fingerprints(
-            &t,
+            &tenant,
             "log_metrics_5s",
             sql::ActivityScope::Listed(pulsus_read::logql::sql::StreamSet::Listed(&fps)),
             DISCOVERY_WINDOW,
@@ -1251,7 +1258,7 @@ fn the_discovery_statement_nests_the_activity_read() {
     );
     assert_eq!(
         sql::active_fingerprints(
-            &t,
+            &tenant,
             "log_metrics_5s",
             sql::ActivityScope::Listed(pulsus_read::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(7).sql_literal()
@@ -1266,7 +1273,7 @@ fn the_discovery_statement_nests_the_activity_read() {
     // form.
     assert_eq!(
         sql::active_fingerprints(
-            &t,
+            &tenant,
             "log_metrics_5s",
             sql::ActivityScope::Listed(pulsus_read::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(7).sql_literal()

@@ -170,7 +170,7 @@ impl LogQlEngine {
     ///
     /// Sorted before returning so the stage-2 `fingerprint IN (...)` text
     /// (and therefore the explain trace) is deterministic, matching the
-    /// matched path's sorted union. `DISTINCT fingerprint` already makes
+    /// matched path's sorted union. `GROUP BY fingerprint` already makes
     /// the rows unique; the `dedup` is a cheap restatement of that
     /// invariant, not a second pass over duplicates.
     pub(super) async fn all_active_fingerprints(
@@ -195,7 +195,7 @@ impl LogQlEngine {
     /// adds narrowed resolution ([`LogQlEngine::resolve_streams`]).
     ///
     /// Sorted before returning so the rendered `fingerprint IN (...)` text —
-    /// and therefore the explain trace — is deterministic. `DISTINCT
+    /// and therefore the explain trace — is deterministic. `GROUP BY
     /// fingerprint` already makes the rows unique; the `dedup` is a cheap
     /// restatement of that invariant, not a second pass over duplicates.
     async fn run_activity_scan(&self, sql: &str) -> Result<Vec<Fingerprint>, ReadError> {

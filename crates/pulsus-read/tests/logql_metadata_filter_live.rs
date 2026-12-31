@@ -1703,16 +1703,16 @@ async fn a_discovery_request_is_one_statement_in_an_active_or_a_quiet_window() {
     seed(&client, &db, ts, &DISCOVERY_STREAMS, &DISCOVERY_SEEDS).await;
     let engine = full_engine(&db).await;
 
-    let r = engine.label_values_explained("env", None, bounds(ts)).await;
-    assert!(r.is_ok(), "{r:?}");
-    let (values, explain) = r.unwrap();
+    let answer = engine.label_values_explained("env", None, bounds(ts)).await;
+    assert!(answer.is_ok(), "{answer:?}");
+    let (values, explain) = answer.unwrap();
     assert_eq!(values.items.len(), 3, "the control window has activity");
     let stages: Vec<&str> = explain.stages.iter().map(|s| s.name).collect();
     assert_eq!(stages, vec!["label_values"]);
     assert!(
         explain.stages[0]
             .sql
-            .contains("GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s"),
+            .contains("GLOBAL IN (SELECT fingerprint FROM log_metrics_5s"),
         "{}",
         explain.stages[0].sql
     );
@@ -1722,9 +1722,9 @@ async fn a_discovery_request_is_one_statement_in_an_active_or_a_quiet_window() {
         start_ns: ts - 7_200_000_000_000,
         end_ns: ts - 3_600_000_000_000,
     };
-    let r = engine.label_values_explained("env", None, quiet).await;
-    assert!(r.is_ok(), "{r:?}");
-    let (values, explain) = r.unwrap();
+    let answer = engine.label_values_explained("env", None, quiet).await;
+    assert!(answer.is_ok(), "{answer:?}");
+    let (values, explain) = answer.unwrap();
     assert!(values.items.is_empty(), "{values:?}");
     let stages: Vec<&str> = explain.stages.iter().map(|s| s.name).collect();
     assert_eq!(stages, vec!["label_values"]);
