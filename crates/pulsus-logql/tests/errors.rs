@@ -891,3 +891,29 @@ fn a_word_argument_of_word_bytes_parses() {
         parse(&query).unwrap_or_else(|e| panic!("{query} should parse, got {e}"));
     }
 }
+
+// --- `compare(…)` (issue #873): rejected shapes ---
+
+#[test]
+fn a_malformed_compare_is_a_positional_error() {
+    for (query, want) in [
+        (
+            r#"compare({service="checkout"}[5m])"#,
+            "unexpected ')' at byte 32: expected ','",
+        ),
+        (
+            r#"compare({service="checkout"}[5m], level="error") by (region)"#,
+            "unexpected trailing input at byte 49",
+        ),
+        (
+            r#"compare({service="checkout"} | unwrap n | json [5m], level="error")"#,
+            "expected a label filter (only label filters may follow `unwrap`)",
+        ),
+    ] {
+        let error = match parse(query) {
+            Err(error) => error.to_string(),
+            Ok(expr) => panic!("{query}: expected a refusal, got {expr}"),
+        };
+        assert!(error.contains(want), "{query}: {error}");
+    }
+}

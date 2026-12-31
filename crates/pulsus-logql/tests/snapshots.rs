@@ -1875,3 +1875,57 @@ fn a_word_line_filter_parses_renders_and_round_trips() {
         assert_eq!(reparsed, expr, "{query}");
     }
 }
+
+/// Issue #873: `compare(<range>, <selection>)` parses wherever a metric may
+/// stand, `Display` writes it in one form, and that form reads back to the
+/// same tree.
+#[test]
+fn compare_parses_renders_and_round_trips() {
+    for (query, rendered) in [
+        (
+            r#"compare({a="x"}[10m], level="error")"#,
+            r#"compare({a="x"}[10m], level="error")"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], |= "bank timeout")"#,
+            r#"compare({a="x"}[10m], |= "bank timeout")"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], != word("bank") or ip("10.0.0.0/8"))"#,
+            r#"compare({a="x"}[10m], != word("bank") or ip("10.0.0.0/8"))"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], (level="error" or took > 1s) and addr=ip("10.0.0.0/8"))"#,
+            r#"compare({a="x"}[10m], (level="error" or took > 1s) and addr=ip("10.0.0.0/8"))"#,
+        ),
+        (
+            r#"COMPARE({a="x"}[10m], level="error")"#,
+            r#"compare({a="x"}[10m], level="error")"#,
+        ),
+        (
+            r#"compare({a="x"} |= "refused" | n > 1 [10m] offset 1h, level="error")"#,
+            r#"compare({a="x"} |= "refused" | n > 1[10m] offset 1h, level="error")"#,
+        ),
+        (
+            r#"topk(5, compare({a="x"}[10m], level="error"))"#,
+            r#"topk(5, compare({a="x"}[10m], level="error"))"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], level="error") > 0.5"#,
+            r#"compare({a="x"}[10m], level="error") > 0.5"#,
+        ),
+        (
+            r#"label_replace(compare({a="x"}[10m], level="error"), "b", "$1", "a", "(.*)")"#,
+            r#"label_replace(compare({a="x"}[10m], level="error"), "b", "$1", "a", "(.*)")"#,
+        ),
+    ] {
+        let expr = parse(query).unwrap_or_else(|e| panic!("expected {query:?} to parse, got {e}"));
+        assert!(
+            matches!(expr, pulsus_logql::Expr::Metric(_)),
+            "{query}: a metric query"
+        );
+        assert_eq!(expr.to_string(), rendered, "{query}");
+        let reparsed = parse(rendered).unwrap_or_else(|e| panic!("{rendered}: {e}"));
+        assert_eq!(reparsed, expr, "{rendered}");
+    }
+}

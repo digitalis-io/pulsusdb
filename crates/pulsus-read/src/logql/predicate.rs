@@ -3608,4 +3608,57 @@ mod tests {
             failures.join("\n")
         );
     }
+
+    /// Issue #873, T10: an `ip(…)` alternative renders the test
+    /// `ip::line_has_ip_in` makes: an address found in the line, of the
+    /// range's family, between its two ends.
+    #[test]
+    fn an_ip_line_filter_renders_the_addresses_found_in_the_line() {
+        let ip = |spec: &str| LineMatch::Ip(spec.to_string());
+        let filter = |op, head, or_matches| LineFilter {
+            op,
+            head,
+            or_matches,
+        };
+        let four = "arrayExists(found -> (isIPv4String(found) AND toIPv4OrDefault(found) BETWEEN \
+                    toIPv4('10.0.0.0') AND toIPv4('10.255.255.255')), \
+                    extractAll(body, '[0-9]{1,3}(?:[.][0-9]{1,3}){3}'))";
+        let six = "arrayExists(found -> (isIPv6String(found) AND toIPv6OrDefault(found) BETWEEN \
+                   toIPv6('2001:db8::') AND toIPv6('2001:db8:ffff:ffff:ffff:ffff:ffff:ffff')), \
+                   extractAll(body, '[A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,}'))";
+        let word = "hasToken(upperUTF8(lowerUTF8(body)), upperUTF8(lowerUTF8('bank')))";
+        for (line, want) in [
+            (
+                filter(LineFilterOp::Contains, ip("10.0.0.0/8"), vec![]),
+                four.to_string(),
+            ),
+            (
+                filter(LineFilterOp::Contains, ip("2001:db8::/32"), vec![]),
+                six.to_string(),
+            ),
+            (
+                filter(LineFilterOp::NotContains, ip("10.0.0.0/8"), vec![]),
+                format!("NOT ({four})"),
+            ),
+            (
+                filter(
+                    LineFilterOp::Contains,
+                    LineMatch::Words(vec!["bank".to_string()]),
+                    vec![ip("10.0.0.0/8")],
+                ),
+                format!("(({word}) OR ({four}))"),
+            ),
+        ] {
+            assert_eq!(
+                line_filter(&line).expect("a well-formed range").as_sql(),
+                want,
+                "{line}"
+            );
+        }
+        let refused = line_filter(&filter(LineFilterOp::Contains, ip("nope"), vec![]));
+        assert!(
+            matches!(refused, Err(PipelineError::BadIpFilter(_))),
+            "{refused:?}"
+        );
+    }
 }
