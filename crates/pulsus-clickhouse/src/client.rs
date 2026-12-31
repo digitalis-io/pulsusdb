@@ -61,7 +61,7 @@ enum InsertPhase {
     /// The pooled connection's checkout and the target's column-metadata
     /// read: none of the block has been sent, whether the phase ended in the
     /// server's own exception or in the client's deadline. Also a write whose
-    /// connection could not be made (issue #1107).
+    /// connection could not be made.
     BeforeSend,
     /// Writing the rows and ending the insert, whether the phase ended in the
     /// server's answer or in the client's deadline.
@@ -368,9 +368,10 @@ impl ChClient {
     /// block may have left the process: the server may have applied part of it,
     /// and a source table whose derived tables are maintained by materialized
     /// view can have committed its own block before a view on it throws. So
-    /// every failure from the write-or-end phase — retryable or not — is
-    /// [`ChError::InsertUncertain`], which a caller may resend only under
-    /// the same insert deduplication token, as the landing writer does
+    /// every failure from the write-or-end phase — retryable or not, but for
+    /// a connection that could not be made — is
+    /// [`ChError::InsertUncertain`], which a caller may resend only under the
+    /// same insert deduplication token, as the landing writer does
     /// (`pulsus-write`'s `writer/landing.rs`). Only a
     /// failure raised **before** the block was sent, which is the pooled
     /// connection's checkout, the target's column-metadata read and an insert
