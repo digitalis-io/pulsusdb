@@ -1276,7 +1276,7 @@ when we are asking it to slow down, so we keep `429`; recorded as
 - **The two reasons we are wider.** First, what an unscoped attribute MEANS:
   `.k` asks for "the attribute `k`, wherever this span carries it", and a span
   whose only `k` sits at instrumentation scope has a `k`. Second, our own tag
-  route already advertises five scopes (`docs/api.md:1104`), so a user who
+  route already advertises five scopes (`docs/api.md:1105`), so a user who
   discovers a key through the tag API and then filters on it unscoped would
   otherwise find nothing.
 
@@ -1393,7 +1393,7 @@ when we are asking it to slow down, so we keep `429`; recorded as
   `{"totalJobs":1}` into the "Raw response" cell. The **streaming** search
   path renders the pair as a progress gauge (`src/streaming.ts:289-320`),
   but PulsusDB mounts no streaming search route
-  (`crates/pulsus-server/src/traces_api/mod.rs:97-124`), so that reading is
+  (`crates/pulsus-server/src/traces_api/mod.rs:103-130`), so that reading is
   unreachable for us.
 
 - **What a consumer loses.** A client reading the pair as "shards
