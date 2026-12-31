@@ -2234,7 +2234,7 @@ never treat it as zero cost.
 
 **A third trap, and it is the one that decided an architectural question.** Our reader sends
 `max_block_size = 4096` on every search statement — `TRACE_SEARCH_MAX_BLOCK_ROWS: u64 = 4096`
-(`crates/pulsus-read/src/traces/exec.rs:107`), set in `search_settings` (`:1465`) and inherited by
+(`crates/pulsus-read/src/traces/exec.rs:107`), set in `search_settings` (`:1479`) and inherited by
 `generator_settings` (`:3267` @ 1cdb3e5e). ClickHouse 26.3.29.7's own default is **65,409**
 (`SELECT value, default FROM system.settings WHERE name = 'max_block_size'` prints `65409 65409`).
 A measurement taken at the server default is a measurement of a system we do not run, and the
@@ -2281,7 +2281,7 @@ So a re-take at the default **refuses a statement the shipped reader would run**
 metered column by anywhere between 0% and 48% on the same statement. Two competent
 measurements of §9.7's headline figure landed a factor of 4.7 apart for exactly this reason, and
 neither was wrong about what it measured. `search_settings_pin_the_layer_1_budget_contract`
-(`crates/pulsus-read/src/traces/exec.rs:2876`) is what keeps 4,096 shipped: it asserts that the
+(`crates/pulsus-read/src/traces/exec.rs:2899`) is what keeps 4,096 shipped: it asserts that the
 rendered search settings contain the substring `max_block_size` and the substring `4096` — as two
 independent substring checks, not bound to each other, so it would not catch a different value
 arriving beside a stray `4096`.
@@ -2405,7 +2405,7 @@ beside the figures they govern rather than once here, and this list is the index
 | `optimize_aggregation_in_order` | **1**, named on the rows that need it | it is what lets the span-ordered index stream the aggregation instead of holding a hash table over every span-group. On the current index order it buys nothing, because `(trace_id, span_id)` is not a prefix of that sorting key |
 | `max_memory_usage` | **536870912** | the shipped `reader.traceql_generator_max_memory_bytes` (`crates/pulsus-config/src/model.rs:698` @ 1cdb3e5e), applied by `generator_settings` (`exec.rs:3267` @ 1cdb3e5e) |
 | `max_bytes_before_external_group_by` | **0** | shipped: the generator throws rather than spilling (`exec.rs:3267` @ 1cdb3e5e) |
-| `max_rows_to_read` | **50000000** shipped, **200000000** in the raised-budget rows | `reader.traceql_scan_budget_rows` (`model.rs:693` @ 1cdb3e5e), carried with `read_overflow_mode = throw` by `search_settings` (`exec.rs:1460-1462`) |
+| `max_rows_to_read` | **50000000** shipped, **200000000** in the raised-budget rows | `reader.traceql_scan_budget_rows` (`model.rs:693` @ 1cdb3e5e), carried with `read_overflow_mode = throw` by `search_settings` (`exec.rs:1474-1476`) |
 | `min_bytes_for_wide_part` | **10485760** | pinned in the corpus recipe so the part format is reproducible; ClickHouse's own 26.3 default happens to be the same value, and neither trace `CREATE TABLE` pins it |
 
 **The rule this section follows: every metered figure carries its instrument beside the number.**
@@ -2439,7 +2439,7 @@ between two takes, is over statements and granules. Rows read and metered bytes 
 rather than checked, and they are outside it because they were measured to be, not because
 excluding them was convenient.**
 
-`search_settings_pin_the_layer_1_budget_contract` (`crates/pulsus-read/src/traces/exec.rs:2876`)
+`search_settings_pin_the_layer_1_budget_contract` (`crates/pulsus-read/src/traces/exec.rs:2899`)
 is what keeps 4,096 shipped, and it is worth knowing exactly how much it keeps: it asserts that the
 rendered search settings contain the substring `max_block_size` and the substring `4096`, as two
 independent checks that are not bound to each other. It would not catch a different block size
@@ -4056,7 +4056,7 @@ at line 11). The committed goldens below carry a join and **none is planned by t
 - `traces_spans_graph/clustered.sql` and `traces_spans_graph/single_node.sql`, one `ARRAY JOIN`
   line each, from `spans_graph_sql` (`crates/pulsus-read/src/traces/spans/graph.rs:226`), the
   service graph's statement since issue #599, called from
-  `crates/pulsus-read/src/traces/exec.rs:870` and nowhere else.
+  `crates/pulsus-read/src/traces/exec.rs:872` and nowhere else.
 - `traces_spans_graph/clustered_step_7m.sql` and `traces_spans_graph/single_node_step_7m.sql`, the
   same `ARRAY JOIN` line each, from `spans_graph_steps_sql`, the service graph's statement with a
   `step` (issue #870), in the same two files.
@@ -5552,8 +5552,8 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | occurrences those resolved pairs cover | 353 |
 | `(document, token)` pairs it cannot resolve | 190 |
 | occurrences those frozen pairs cover | 297 |
-| resolved rows anchored on a token the citing prose prints | 141 |
-| resolved rows anchored on a snapshot of the cited line | 117 |
+| resolved rows anchored on a token the citing prose prints | 142 |
+| resolved rows anchored on a snapshot of the cited line | 116 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
@@ -5571,7 +5571,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 353 occurrences, and cannot resolve 190 covering 297. Of the resolved rows, 141 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 353 occurrences, and cannot resolve 190 covering 297. Of the resolved rows, 142 are anchored on a token the citing prose prints and 116 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 

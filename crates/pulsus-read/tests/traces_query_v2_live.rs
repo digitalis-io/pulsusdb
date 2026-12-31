@@ -10008,7 +10008,239 @@ async fn a_transitive_operator_answers_as_today() {
         ("{ span.a = true } &>> ({ span.b = true } || { span.c = true })", "36 2 [61, 62]; 35 4 [51, 52, 53, 54]; 31 3 [01, 02, 03]"),
         ("{ span.a = true } >> { span.b = true } | count() > 1", "31 2 [02, 03]"),
         ("{ span.a = true } << { span.b = true } | select(span.c)", ""),
+        ("{ span.a = true } >> { span.b = true } >> { span.c = true }", "35 1 [53]"),
+        ("{ span.a = true } >> ({ span.b = true } >> { span.c = true })", "35 1 [53]"),
+        ("{ span.c = true } << ({ span.b = true } << { span.a = true })", "35 1 [51]"),
+        ("{ span.a = true } &>> { span.b = true } &>> { span.c = true }", "35 4 [51, 52, 53, 54]"),
+        ("{ span.a = true } !>> { span.b = true } !>> { span.c = true }", "35 2 [53, 54]"),
+        ("({ span.a = true } >> { span.b = true }) > { span.c = true }", "35 1 [53]"),
+        ("({ span.a = true } >> { span.d = true } || { span.a = true }) >> { span.b = true }", "36 1 [62]; 35 1 [52]; 31 2 [02, 03]"),
+        ("({ span.d = true } !>> { span.b = true }) >> { span.c = true }", "35 1 [53]"),
+        ("({ span.b = true } >> { span.a = true }) && { span.c = true }", ""),
     ]).await;
+}
+
+/// Two traces: `41`, a chain `01`–`06`, and the later `42`, a tree: `12` and
+/// `13` under the root `11`, `14` and `15` under `12`, `16` under `14`.
+fn chained_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
+    let spans = |trace: u8, second: i64, links: &[(u8, u8)]| -> Vec<Span> {
+        links
+            .iter()
+            .map(|(span, parent)| {
+                span_of(
+                    vec![trace; 16],
+                    span_id_bytes(*span),
+                    match parent {
+                        0 => Vec::new(),
+                        parent => span_id_bytes(*parent),
+                    },
+                    "op",
+                    2,
+                    base_ns + second * 1_000_000_000 + i64::from(*span),
+                    1_000_000,
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            })
+            .collect()
+    };
+    let chain = [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5)];
+    let tree = [
+        (0x11, 0),
+        (0x12, 0x11),
+        (0x13, 0x11),
+        (0x14, 0x12),
+        (0x15, 0x12),
+        (0x16, 0x14),
+    ];
+    vec![
+        by_body("frontend", spans(0x41, 1, &chain)),
+        by_body("frontend", spans(0x42, 2, &tree)),
+    ]
+}
+
+/// A chain of structural operators holding a `>>` or `<<` answers over a
+/// window of a minute, one statement, and of an hour, whose newest five
+/// minutes are a statement of their own (issue #1094).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_of_operators_answers_over_any_window() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_t1094_chain");
+    let (db, client) = seed(db, &chained_bodies(base_ns), 12, "t1094-chain").await;
+    let engine = engine_of(&db).await;
+    let mut wrong = Vec::new();
+    for (query, want) in [
+        ("((({ } >> { }) >> { }) >> { }) >> { }", "41 2 [05, 06]"),
+        ("((({ } << { }) << { }) << { }) << { }", "41 2 [01, 02]"),
+        (
+            "((({ } !>> { }) !>> { }) !>> { }) !>> { }",
+            "42 1 [11]; 41 1 [01]",
+        ),
+        (
+            "((({ } !<< { }) !<< { }) !<< { }) !<< { }",
+            "42 3 [13, 15, 16]; 41 1 [06]",
+        ),
+        (
+            "((({ } &>> { }) &>> { }) &>> { }) &>> { }",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        (
+            "((({ } &<< { }) &<< { }) &<< { }) &<< { }",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        (
+            "{ } >> ({ } >> ({ } >> ({ } >> { })))",
+            "42 5 [12, 13, 14, 15, 16]; 41 5 [02, 03, 04, 05, 06]",
+        ),
+        (
+            "{ } << ({ } << ({ } << ({ } << { })))",
+            "42 3 [11, 12, 14]; 41 5 [01, 02, 03, 04, 05]",
+        ),
+        (
+            "{ } !>> ({ } !>> ({ } !>> ({ } !>> { })))",
+            "42 1 [11]; 41 1 [01]",
+        ),
+        (
+            "{ } !<< ({ } !<< ({ } !<< ({ } !<< { })))",
+            "42 3 [13, 15, 16]; 41 1 [06]",
+        ),
+        (
+            "{ } &>> ({ } &>> ({ } &>> ({ } &>> { })))",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        (
+            "{ } &<< ({ } &<< ({ } &<< ({ } &<< { })))",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        ("({ } !>> { }) > { }", "42 2 [12, 13]; 41 1 [02]"),
+        (
+            "({ } !>> { }) !> { }",
+            "42 4 [11, 14, 15, 16]; 41 5 [01, 03, 04, 05, 06]",
+        ),
+        ("({ } !>> { }) &> { }", "42 3 [11, 12, 13]; 41 2 [01, 02]"),
+        ("({ } !<< { }) < { }", "42 3 [11, 12, 14]; 41 1 [05]"),
+        (
+            "({ } !<< { }) !< { }",
+            "42 3 [13, 15, 16]; 41 5 [01, 02, 03, 04, 06]",
+        ),
+        (
+            "({ } !<< { }) &< { }",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 2 [05, 06]",
+        ),
+        ("({ } !<< { }) ~ { }", "42 2 [12, 14]"),
+        (
+            "({ } !<< { }) !~ { }",
+            "42 4 [11, 13, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        ("({ } !<< { }) &~ { }", "42 4 [12, 13, 14, 15]"),
+        (
+            "({ } > { }) >> { }",
+            "42 3 [14, 15, 16]; 41 4 [03, 04, 05, 06]",
+        ),
+        ("({ } ~ { }) >> { }", "42 3 [14, 15, 16]"),
+        (
+            "({ } && { }) >> { }",
+            "42 5 [12, 13, 14, 15, 16]; 41 5 [02, 03, 04, 05, 06]",
+        ),
+        (
+            "((({ } >> { }) ~ { }) ~ { }) ~ { }",
+            "42 4 [12, 13, 14, 15]",
+        ),
+        (
+            "((({ } >> { }) !~ { }) !~ { }) !~ { }",
+            "42 2 [11, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        (
+            "((({ } >> { }) &~ { }) &~ { }) &~ { }",
+            "42 4 [12, 13, 14, 15]",
+        ),
+        (
+            "((({ } >> { }) &> { }) &> { }) &> { }",
+            "42 4 [12, 14, 15, 16]; 41 5 [02, 03, 04, 05, 06]",
+        ),
+        (
+            "((({ } >> { }) &< { }) &< { }) &< { }",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        (
+            "((({ } >> { }) && { }) && { }) && { }",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        ("((({ } << { }) ~ { }) ~ { }) ~ { }", "42 2 [13, 15]"),
+        (
+            "((({ } << { }) &> { }) &> { }) &> { }",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+        // Without a climb: set tests, then walks.
+        (
+            "{ } > { } > { }",
+            "42 3 [14, 15, 16]; 41 4 [03, 04, 05, 06]",
+        ),
+        ("({ } ~ { }) ~ { }", "42 4 [12, 13, 14, 15]"),
+        ("((({ } ~ { }) ~ { }) ~ { }) ~ { }", "42 4 [12, 13, 14, 15]"),
+        ("((({ } ~ { }) ~ { }) ~ { }) > { }", "42 3 [14, 15, 16]"),
+        (
+            "((({ } &~ { }) &~ { }) &~ { }) &~ { }",
+            "42 4 [12, 13, 14, 15]",
+        ),
+        (
+            "((({ } &> { }) &> { }) &> { }) && ({ } !~ { })",
+            "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]",
+        ),
+    ] {
+        for (minutes, statements) in [(1, 1), (60, 2)] {
+            let end_ns = base_ns + 60_000_000_000;
+            let window = (end_ns - minutes * 60_000_000_000, end_ns);
+            let plan = plan_of(&engine, &parse_query(query), window, 20, 20);
+            let sent_from = now_ns();
+            let routed = engine.search_routed(&plan).await.map(normalise_today);
+            let got = answer_of(&routed);
+            if got != want {
+                wrong.push(format!("{query}, {minutes} min: {got}, want {want}"));
+                continue;
+            }
+            let sent = settled_statements(&client, &db, sent_from).await.0;
+            if sent != statements {
+                wrong.push(format!(
+                    "{query}, {minutes} min: {sent} statements, want {statements}"
+                ));
+            }
+        }
+    }
+    drop_db(&db).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The longest walk allowed, 16 operators, of the operator with the longest
+/// step and with every filter different, is within ClickHouse's limits in
+/// both statements (issue #1094).
+///
+/// Never run this against a renderer that writes an operator's sides out more
+/// than once: the text would use up the machine's memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_longest_walk_answers_over_any_window() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_t1094_longest");
+    let (db, _client) = seed(db, &chained_bodies(base_ns), 12, "t1094-longest").await;
+    let engine = engine_of(&db).await;
+    let query = (0..17)
+        .map(|index| format!("{{ duration > {index}ns }}"))
+        .collect::<Vec<_>>()
+        .join(" &>> ");
+    let end_ns = base_ns + 60_000_000_000;
+    let mut answers = Vec::new();
+    for minutes in [1, 60] {
+        let window = (end_ns - minutes * 60_000_000_000, end_ns);
+        let plan = plan_of(&engine, &parse_query(&query), window, 20, 20);
+        answers.push(answer_of(&engine.search_routed(&plan).await));
+    }
+    drop_db(&db).await;
+    let want = "42 6 [11, 12, 13, 14, 15, 16]; 41 6 [01, 02, 03, 04, 05, 06]";
+    assert_eq!(answers, [want, want]);
 }
 
 /// A chain of `n` spans in trace `t`: the root is A (`frontend`), the
@@ -10209,6 +10441,22 @@ async fn t_a10_t_a11_a_climb_past_the_bound_answers_422() {
             DOWN,
             "Err(query too broad: a structural operator (>> or <<) found a chain of parent spans deeper than 64 links)",
         ),
+        // Issue #1094: the chain past the bound under another operator, in a
+        // trace that lacks its other side, and in one that holds it.
+        (
+            "ee04lacks",
+            chain_bodies(base_ns, 0xe4, 66, false),
+            66,
+            r#"({ resource.service.name = "frontend" } >> { resource.service.name = "payment" && status = error }) >> { resource.service.name = "none" }"#,
+            "",
+        ),
+        (
+            "ee04holds",
+            chain_bodies(base_ns, 0xe4, 66, false),
+            66,
+            r#"({ resource.service.name = "frontend" } >> { resource.service.name = "payment" && status = error }) >> { resource.service.name = "gateway" }"#,
+            "Err(query too broad: a structural operator (>> or <<) found a chain of parent spans deeper than 64 links)",
+        ),
         ("ee08", no_a, 66, DOWN, ""),
         ("ee09", decided, 66, DOWN, "e9 1 [42]"),
         ("ee10", ring, 4, DOWN, ""),
@@ -10258,8 +10506,7 @@ async fn t_a10_t_a11_a_climb_past_the_bound_answers_422() {
 
 /// `PULSUS_TRACEQL_MAX_DEPTH` counts parent links: at a bound of 2, a B
 /// span two links under an A span matches and one three links under
-/// answers `422`; at 1,001, past the server's default recursion depth of
-/// 1,000, the same at 1,001 and 1,002 links.
+/// answers `422`; at 1,001, the same at 1,001 and 1,002 links.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_configured_bound_counts_parent_links() {
     skip_unless_live!();
@@ -10281,15 +10528,7 @@ async fn a_configured_bound_counts_parent_links() {
         .await;
         let mut config = engine_config();
         config.max_depth = depth;
-        // The 1,001-link climbs take 40-47 s on an idle machine, close to the
-        // shared client's 60 s timeout, and one timed out under load. Those
-        // two cases get a longer client timeout; the depth stays past 1,000
-        // so the database's own recursion limit is still exercised.
-        let mut conn = client_config(&db);
-        if depth > 1_000 {
-            conn.query_timeout = StdDuration::from_secs(300);
-        }
-        let engine = pulsus_read::TraceEngine::new(ChClient::new(conn).await.expect("connect"), config, empty_tenant());
+        let engine = pulsus_read::TraceEngine::new(ChClient::new(client_config(&db)).await.expect("connect"), config, empty_tenant());
         let plan = plan_of(&engine, &parse_query(DOWN), (base_ns, base_ns + 60_000_000_000), 20, 20);
         let routed = answer_of(&engine.search_routed(&plan).await.map(normalise_today));
         if routed != want {
@@ -10318,6 +10557,8 @@ async fn a_refused_condition_under_a_climb_answers_as_today() {
     for query in [
         "{ !span.x } >> { span.b = true }",
         "{ span.a = true } << { !span.x }",
+        // No trace holds the text `x` with a `b` and a `c` (issue #1094).
+        "({ !span.x } !>> { span.b = true }) >> { span.c = true }",
     ] {
         let plan = plan_of(
             &engine,
@@ -10424,6 +10665,12 @@ async fn a_broad_climb_is_one_statement() {
             Ok(_) => settled_statements(&client, &db, t0).await.0,
             Err(_) => 0,
         };
+        // One climb reads the spans six times at most, whatever the depth:
+        // three times to pick the traces and three to fetch them.
+        let read = read_rows_since(&client, &db, t0).await;
+        if read > 6 * 140_000 {
+            wrong.push(format!("{query}: read {read} rows, want at most 840000"));
+        }
         if query.contains("pick") && answer_of(&routed) != "07 1 [e4]" {
             wrong.push(format!("{query}: {}, want 07 1 [e4]", answer_of(&routed)));
         }
@@ -10434,6 +10681,289 @@ async fn a_broad_climb_is_one_statement() {
     }
     drop_db(&db).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Two tenants store one trace id and the same span ids; in `other` the
+/// middle span is a root, so its climb meets no `a` span (issue #1094).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_climb_reads_its_own_tenant() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_t1094_tenant");
+    let (db, client) = seed(db, &climb_rule_bodies(base_ns), 25, "t1094-tenant").await;
+    for table in ["spans", "traces"] {
+        let parent = if table == "spans" {
+            ", toFixedString('', 8) AS parent_span_id"
+        } else {
+            ""
+        };
+        run_bounded(
+            &client,
+            format!("INSERT INTO {table} SELECT * REPLACE('other' AS org_id{parent}) FROM {table}"),
+        )
+        .await;
+    }
+    let mut wrong = Vec::new();
+    for (tenant, query, want) in [
+        (
+            None,
+            "{ span.a = true } >> { span.b = true }",
+            "36 1 [62]; 35 1 [52]; 31 2 [02, 03]",
+        ),
+        (None, "{ span.c = true } << { span.a = true }", "35 1 [51]"),
+        (Some("other"), "{ span.a = true } >> { span.b = true }", ""),
+        (Some("other"), "{ span.c = true } << { span.a = true }", ""),
+    ] {
+        let tenant = pulsus_model::Tenant::from_header(
+            tenant.map(http::HeaderValue::from_static).as_ref(),
+            false,
+        )
+        .expect("a tenant");
+        let engine = pulsus_read::TraceEngine::new(
+            ChClient::new(client_config(&db)).await.expect("connect"),
+            engine_config(),
+            tenant.clone(),
+        );
+        let plan = plan_of(
+            &engine,
+            &parse_query(query),
+            (base_ns, base_ns + 60_000_000_000),
+            20,
+            20,
+        );
+        let got = answer_of(&engine.search_routed(&plan).await.map(normalise_today));
+        if got != want {
+            wrong.push(format!("{tenant:?} {query}: {got}, want {want}"));
+        }
+    }
+    drop_db(&db).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Trace `3b`: spans stored twice under one id. `21` is a server under `10`
+/// and a client under `11`; `41` is a call's two halves, a server and a
+/// client, both under `10`.
+fn repeated_id_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
+    const SECOND_NS: i64 = 1_000_000_000;
+    let span = |id: u8, parent: u8, kind: i32, keys: &[&str]| {
+        span_of(
+            vec![0x3b; 16],
+            span_id_bytes(id),
+            if parent == 0 {
+                Vec::new()
+            } else {
+                span_id_bytes(parent)
+            },
+            "op",
+            kind,
+            base_ns + i64::from(id) * SECOND_NS / 10,
+            SECOND_NS / 10,
+            keys.iter().map(|key| kv(key, bool_value(true))).collect(),
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    vec![by_body(
+        "svc",
+        vec![
+            span(0x10, 0, 2, &["a"]),
+            span(0x11, 0, 2, &["c"]),
+            span(0x21, 0x10, 2, &[]),
+            span(0x21, 0x11, 3, &[]),
+            span(0x30, 0x21, 2, &["b"]),
+            span(0x41, 0x10, 2, &["d"]),
+            span(0x41, 0x10, 3, &[]),
+            span(0x42, 0x41, 2, &["e"]),
+        ],
+    )]
+}
+
+/// The climb follows one parent per span id, the larger. So do `>`, `<` and
+/// `~` in the same walk, where the halves of a call are one span; on a side
+/// of a top-level `||` that holds no climb, every stored span is its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_span_id_climbs_its_larger_parent() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    check_climbing(
+        "twoparents",
+        &repeated_id_bodies(base_ns),
+        8,
+        base_ns,
+        &[
+            ("{ span.c = true } >> { span.b = true }", "3b 1 [30]"),
+            ("{ span.b = true } << { span.c = true }", "3b 1 [11]"),
+            ("{ span.a = true } >> { span.b = true }", ""),
+            ("{ span.b = true } << { span.a = true }", ""),
+            ("{ span.a = true } >> { span.e = true }", "3b 1 [42]"),
+            ("{ span.d = true } >> { span.e = true }", "3b 1 [42]"),
+            ("{ span.e = true } << { span.a = true }", "3b 1 [10]"),
+            // No span has an error, so the right side adds nothing.
+            (
+                "({ kind = client } ~ { kind = server }) || ({ status = error } >> { })",
+                "3b 2 [21, 41]",
+            ),
+            ("{ } >> ({ kind = client } ~ { kind = server })", ""),
+            (
+                "({ span.a = true } > { kind = server }) || ({ status = error } >> { })",
+                "3b 2 [21, 41]",
+            ),
+            (
+                "{ } >> ({ span.a = true } > { kind = server })",
+                "3b 1 [41]",
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Of a call's two halves under one span id, a climb returns the one its
+/// filter matched: `21` and `41` are clients under a server, and their
+/// server halves have no client below them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_climb_returns_the_half_its_filter_matched() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let (db, _client) = seed(
+        pulsus_testkit::test_db("pulsus_read_it_t1094_halves"),
+        &repeated_id_bodies(base_ns),
+        8,
+        "t1094-halves",
+    )
+    .await;
+    let engine = engine_of(&db).await;
+    let plan = plan_of(
+        &engine,
+        &parse_query("{ kind = server } &>> { kind = client }"),
+        (base_ns, base_ns + 60_000_000_000),
+        20,
+        20,
+    );
+    let routed = engine.search_routed(&plan).await;
+    drop_db(&db).await;
+    assert_eq!(answer_of(&routed), "3b 4 [10, 11, 21, 41]");
+    assert_eq!(
+        selected_answer_of(&routed),
+        "3b [10 kind=server, 11 kind=server, 21 kind=client, 41 kind=client]"
+    );
+}
+
+/// In a walk a filter under an operator is evaluated on every span, so one
+/// that cannot be evaluated is a `400` though another side of a `||` keeps
+/// the span. A side of a top-level `||` without a climb skips it there, and
+/// so does a `||` of filters alone, which is one filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_condition_under_an_or_in_a_walk_answers_400() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let span = |id: u8, parent: Vec<u8>, attributes: Vec<KeyValue>| {
+        span_of(
+            vec![0x3d; 16],
+            span_id_bytes(id),
+            parent,
+            "op",
+            2,
+            base_ns + i64::from(id) * 1_000_000_000,
+            100_000_000,
+            attributes,
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let text = vec![kv("a", bool_value(true)), kv("x", str_value("s"))];
+    let child = vec![kv("d", bool_value(true))];
+    let (db, _client) = seed(
+        pulsus_testkit::test_db("pulsus_read_it_t1094_or"),
+        &[by_body(
+            "svc",
+            vec![span(1, Vec::new(), text), span(2, span_id_bytes(1), child)],
+        )],
+        2,
+        "t1094-or",
+    )
+    .await;
+    let engine = engine_of(&db).await;
+    let mut answers = Vec::new();
+    for query in [
+        "({ span.a = true } || ({ } > { !span.x })) >> { span.d = true }",
+        "({ span.a = true } || ({ } > { !span.x })) || ({ span.c = true } >> { })",
+        "({ span.a = true } || { !span.x }) >> { span.d = true }",
+    ] {
+        let plan = plan_of(
+            &engine,
+            &parse_query(query),
+            (base_ns, base_ns + 60_000_000_000),
+            20,
+            20,
+        );
+        let routed = engine.search_routed(&plan).await;
+        answers.push(match &routed {
+            Err(error) => format!("{error:?}"),
+            Ok(_) => answer_of(&routed),
+        });
+    }
+    drop_db(&db).await;
+    assert_eq!(
+        answers,
+        [
+            "PipelineInvalid { reason: \"expression (!span.x) expected a boolean\" }",
+            "3d 1 [01]",
+            "3d 1 [02]",
+        ]
+    );
+}
+
+/// A loop of 70 spans, more than the bound: a climb into it ends, and is
+/// not refused; its two ends answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_longer_than_the_bound_ends_the_climb() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    const SECOND_NS: i64 = 1_000_000_000;
+    let span = |id: u8, parent: u8, keys: &[&str]| {
+        span_of(
+            vec![0x3c; 16],
+            span_id_bytes(id),
+            if parent == 0 {
+                Vec::new()
+            } else {
+                span_id_bytes(parent)
+            },
+            "op",
+            2,
+            base_ns + i64::from(id) * SECOND_NS / 10,
+            SECOND_NS / 10,
+            keys.iter().map(|key| kv(key, bool_value(true))).collect(),
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let mut spans: Vec<Span> = (1..=70u8)
+        .map(|id| {
+            span(
+                id,
+                if id == 1 { 70 } else { id - 1 },
+                if id == 1 { &["a"] } else { &[] },
+            )
+        })
+        .collect();
+    spans.push(span(0x64, 70, &["b"]));
+    spans.push(span(0x65, 0, &["d"]));
+    check_climbing(
+        "longloop",
+        &[by_body("svc", spans)],
+        72,
+        base_ns,
+        &[
+            ("{ span.d = true } >> { span.b = true }", ""),
+            ("{ span.a = true } >> { span.b = true }", "3c 1 [64]"),
+            ("{ span.b = true } << { span.a = true }", "3c 1 [01]"),
+        ],
+    )
+    .await;
 }
 
 /// A two-span cycle beside a root, `81` on both sides and `82` on neither: today's walk
@@ -20040,13 +20570,9 @@ async fn a_retried_push_is_read_once() {
                 .find(|s| s.name == "search_statement")
                 .map(|s| s.sql.clone())
                 .unwrap_or_default();
-            for needle in [
-                "SELECT DISTINCT trace_id, span_id AS start",
-                "SELECT DISTINCT trace_id, span_id, parent_span_id FROM",
-            ] {
-                if !stmt.contains(needle) {
-                    wrong.push(format!("T20: the climb lacks {needle:?}"));
-                }
+            let once = "GROUP BY trace_id, span_id)";
+            if !stmt.contains(once) {
+                wrong.push(format!("T20: the climb lacks {once:?}"));
             }
             grouped_answer_of(&Ok(out))
         } else {
