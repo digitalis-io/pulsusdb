@@ -1012,6 +1012,37 @@ pub enum MetricExpr {
         src: String,
         regex: String,
     },
+    /// `compare(<logRangeExpr>, <selection>)` (issue #873). A leaf: it
+    /// holds a log range and a filter, and no metric expression. Boxed, so
+    /// that a [`MetricExpr`] keeps its size.
+    Compare(Box<CompareExpr>),
+}
+
+/// `compare(<logRangeExpr>, <selection>)` (issue #873): what the lines of
+/// `input` that `selection` picks have in common that the others have not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompareExpr {
+    pub input: LogRange,
+    pub selection: CompareSelection,
+}
+
+/// What picks a [`CompareExpr`]'s lines.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CompareSelection {
+    /// By a line's labels.
+    Labels(LabelFilterExpr),
+    /// By the line itself.
+    Line(LineFilter),
+}
+
+impl fmt::Display for CompareExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "compare({}, ", self.input)?;
+        match &self.selection {
+            CompareSelection::Labels(filter) => write!(f, "{filter})"),
+            CompareSelection::Line(filter) => write!(f, "{filter})"),
+        }
+    }
 }
 
 /// `variants(<metricExpr>, …) of (<logRangeExpr>)` (issue #221). Mirrors
@@ -1181,7 +1212,8 @@ impl Scc for MetricScc {
         match n {
             MeNode::Expr(MetricExpr::Range { .. })
             | MeNode::Expr(MetricExpr::Literal(_))
-            | MeNode::Expr(MetricExpr::VectorFn(_)) => None,
+            | MeNode::Expr(MetricExpr::VectorFn(_))
+            | MeNode::Expr(MetricExpr::Compare(_)) => None,
             MeNode::Expr(MetricExpr::Vector { inner, .. }) => match i {
                 0 => Some(MeRef::Expr(inner.peek())),
                 _ => None,
@@ -1249,6 +1281,7 @@ impl Scc for MetricScc {
                     },
                 ) => ao == bo && am == bm,
                 (MetricExpr::Variants(_), MetricExpr::Variants(_)) => true,
+                (MetricExpr::Compare(left), MetricExpr::Compare(right)) => left == right,
                 (
                     MetricExpr::LabelReplace {
                         dst: ad,
@@ -1271,7 +1304,8 @@ impl Scc for MetricScc {
                 | (MetricExpr::VectorFn(_), _)
                 | (MetricExpr::Binary { .. }, _)
                 | (MetricExpr::Variants(_), _)
-                | (MetricExpr::LabelReplace { .. }, _) => false,
+                | (MetricExpr::LabelReplace { .. }, _)
+                | (MetricExpr::Compare(_), _) => false,
             },
             (MeNode::Var(a), MeNode::Var(b)) => {
                 a.variants.len() == b.variants.len() && a.range == b.range
@@ -1342,6 +1376,9 @@ impl Scc for MetricScc {
                 src: src.clone(),
                 regex: regex.clone(),
             }),
+            MeNode::Expr(MetricExpr::Compare(compare)) => {
+                MeVal::Expr(MetricExpr::Compare(compare.clone()))
+            }
             MeNode::Var(v) => {
                 let n = v.variants.len();
                 let at = kids.len() - n;
@@ -1370,7 +1407,8 @@ impl Scc for MetricScc {
                 MetricExpr::Range { .. }
                 | MetricExpr::Literal(_)
                 | MetricExpr::VectorFn(_)
-                | MetricExpr::Variants(_) => {}
+                | MetricExpr::Variants(_)
+                | MetricExpr::Compare(_) => {}
                 MetricExpr::Vector {
                     grouping, param, ..
                 } => {
@@ -1402,7 +1440,10 @@ impl Scc for MetricScc {
     fn steal_children(s: &mut MeSlotNode<'_>, out: &mut ChunkStack<MeVal>) {
         match s {
             MeSlotNode::Expr(e) => match &mut **e {
-                MetricExpr::Range { .. } | MetricExpr::Literal(_) | MetricExpr::VectorFn(_) => {}
+                MetricExpr::Range { .. }
+                | MetricExpr::Literal(_)
+                | MetricExpr::VectorFn(_)
+                | MetricExpr::Compare(_) => {}
                 MetricExpr::Vector { inner, .. } => {
                     out.push(MeVal::Expr(inner.replace(me_placeholder())));
                 }
@@ -1560,6 +1601,11 @@ fn hash_scc<H: Hasher>(root: MeNode<'_>, state: &mut H) {
                 MetricExpr::VectorFn(raw) => {
                     mem::discriminant(e).hash(state);
                     raw.hash(state);
+                    Ok(Emit::Done)
+                }
+                MetricExpr::Compare(compare) => {
+                    mem::discriminant(e).hash(state);
+                    compare.hash(state);
                     Ok(Emit::Done)
                 }
                 MetricExpr::Vector {
@@ -1747,6 +1793,12 @@ fn debug_scc(root: MeNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             MetricExpr::VectorFn(raw) => {
                 walk::dbg_open_tuple(f, "VectorFn", alt, depth)?;
                 walk::dbg_own(f, raw, alt, depth + 1)?;
+                walk::dbg_close_tuple(f, alt, depth)?;
+                Ok(Emit::Done)
+            }
+            MetricExpr::Compare(compare) => {
+                walk::dbg_open_tuple(f, "Compare", alt, depth)?;
+                walk::dbg_own(f, compare, alt, depth + 1)?;
                 walk::dbg_close_tuple(f, alt, depth)?;
                 Ok(Emit::Done)
             }
@@ -2011,6 +2063,10 @@ fn display_scc(root: MeNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 }
                 MetricExpr::VectorFn(raw) => {
                     write!(f, "vector({raw})")?;
+                    Ok(Emit::Done)
+                }
+                MetricExpr::Compare(compare) => {
+                    write!(f, "{compare}")?;
                     Ok(Emit::Done)
                 }
                 MetricExpr::Vector {

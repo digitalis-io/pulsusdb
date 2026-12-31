@@ -1367,6 +1367,13 @@ fn the_compile_sites_are_enumerated_from_the_callers_of_the_compiler() {
     /// matrix position)`.
     const SITES: &[(&str, usize, usize, &str)] = &[
         (
+            "compare.rs",
+            2,
+            0,
+            "issue #873: a range whose stages are looked at first, `| logfmt` refused among \
+             them, and one label filter",
+        ),
+        (
             "detected.rs",
             2,
             0,

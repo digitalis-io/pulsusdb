@@ -230,6 +230,7 @@ use pulsus_model::FpLiteral;
 use super::escape::ch_like_contains;
 use super::escape::ch_regex_capture_checked;
 use super::escape::{ch_regex_anchored_checked, ch_regex_unanchored_checked, ch_string};
+use super::ip::IpMatcher;
 use super::pipeline::{JsonPathSeg, PipelineError};
 
 /// The four textual forms Go's `uuid.Parse` accepts (issue #170,
@@ -486,13 +487,68 @@ pub fn index_nre_branch(key: &str, pattern: &str) -> Result<CheckedFragment, Pip
 /// per-alternative predicate: `((a) OR (b) …)` for positive ops,
 /// `NOT ((a) OR (b) …)` for negative ops. A
 /// single-value filter is left un-wrapped so its pushed-down SQL is
-/// byte-identical to the pre-`or` output. Callers must gate on
-/// [`super::plan::is_pushable_line_filter`], which stays in `plan.rs`: this
-/// only ever sees literal/regex alternatives (`ip(…)` is served
-/// client-side).
+/// byte-identical to the pre-`or` output. An `ip(…)` alternative holds
+/// where an address of its range stands in the line ([`address_in_line`]).
+/// Only `compare(…)` (issue #873) sends one here: every other caller gates on
+/// [`super::plan::is_pushable_line_filter`], which stays in `plan.rs`, and
+/// serves the filter client-side.
 pub fn line_filter(lf: &LineFilter) -> Result<CheckedFragment, PipelineError> {
     let mut check_budget = LINE_FILTER_CHECK_BUDGET_BYTES;
     line_filter_within(lf, &mut check_budget)
+}
+
+/// A comparison of a line's label or field with a number, as SQL writes it.
+pub(crate) fn comparison_sql(op: CompareOp) -> &'static str {
+    match op {
+        CompareOp::Eq => "=",
+        CompareOp::Neq => "!=",
+        CompareOp::Gt => ">",
+        CompareOp::Gte => ">=",
+        CompareOp::Lt => "<",
+        CompareOp::Lte => "<=",
+    }
+}
+
+/// `<text> = 'v'`, `<text> != 'v'`, `match(<text>, '^(?:v)$')` or its
+/// opposite: a label matcher over `text`, an expression the caller wrote
+/// (issue #873). A pattern that does not compile is refused, as in
+/// [`index_nre_branch`].
+pub(crate) fn label_test(
+    text: &str,
+    op: MatchOp,
+    value: &str,
+) -> Result<CheckedFragment, PipelineError> {
+    Ok(CheckedFragment {
+        sql: match op {
+            MatchOp::Eq => format!("{text} = {}", ch_string(value)),
+            MatchOp::Neq => format!("{text} != {}", ch_string(value)),
+            MatchOp::Re => format!("match({text}, {})", ch_regex_anchored_checked(value)?),
+            MatchOp::Nre => format!("NOT match({text}, {})", ch_regex_anchored_checked(value)?),
+        },
+    })
+}
+
+/// Whether `text`, an expression the caller wrote, is an address in the
+/// matcher's range (issue #873). A text that is no address of the range's
+/// family is not, and is never read as one.
+pub(crate) fn address_test(text: &str, matcher: &IpMatcher) -> CheckedFragment {
+    let (family, start, end) = matcher.family_and_ends();
+    CheckedFragment {
+        sql: format!(
+            "(isIPv{family}String({text}) AND toIPv{family}OrDefault({text}) \
+             BETWEEN toIPv{family}('{start}') AND toIPv{family}('{end}'))"
+        ),
+    }
+}
+
+/// Whether an address of the matcher's range stands anywhere in the line, as
+/// [`super::ip::line_has_ip_in`] looks for one.
+fn address_in_line(matcher: &IpMatcher) -> String {
+    format!(
+        "arrayExists(found -> {}, extractAll(body, {}))",
+        address_test("found", matcher).as_sql(),
+        ch_string(matcher.candidates())
+    )
 }
 
 /// The bytes of lowered-literal check text one query's line filters may
@@ -519,9 +575,11 @@ pub(crate) fn line_filter_within(
     for (alt, check) in lf.alternatives().zip(checks) {
         let exact = match alt {
             LineMatch::Words(ws) => words_predicate(ws),
-            // `Ip` is never reached: callers gate on
-            // `is_pushable_line_filter`.
-            LineMatch::Text(value) | LineMatch::Ip(value) => match lf.op {
+            LineMatch::Ip(spec) => address_in_line(
+                &IpMatcher::parse(spec)
+                    .map_err(|error| PipelineError::BadIpFilter(error.to_string()))?,
+            ),
+            LineMatch::Text(value) => match lf.op {
                 LineFilterOp::Contains | LineFilterOp::NotContains => contains_predicate(value),
                 LineFilterOp::Regex | LineFilterOp::NotRegex => regex_predicate(value)?,
             },
@@ -1275,14 +1333,7 @@ pub fn parsed_numeric_filter(
     if let ParserStage::Json { extractions } = parser
         && !extractions.is_empty()
     {
-        let cmp = match op {
-            CompareOp::Eq => "=",
-            CompareOp::Neq => "!=",
-            CompareOp::Gt => ">",
-            CompareOp::Gte => ">=",
-            CompareOp::Lt => "<",
-            CompareOp::Lte => "<=",
-        };
+        let cmp = comparison_sql(op);
         let guard = metadata_non_empty_guard();
         let guard = guard.as_sql();
         let paths = json_target_paths(name, extractions)?;
@@ -1317,14 +1368,7 @@ pub fn parsed_numeric_filter(
     let key = ch_string(name);
     let guard = metadata_non_empty_guard();
     let guard = guard.as_sql();
-    let cmp = match op {
-        CompareOp::Eq => "=",
-        CompareOp::Neq => "!=",
-        CompareOp::Gt => ">",
-        CompareOp::Gte => ">=",
-        CompareOp::Lt => "<",
-        CompareOp::Lte => "<=",
-    };
+    let cmp = comparison_sql(op);
     Ok(CheckedFragment {
         sql: format!(
             "(JSONType(body, {key}) NOT IN ('Int64','UInt64','Double') OR \

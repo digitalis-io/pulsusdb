@@ -56,7 +56,7 @@ impl ScanLowerBound {
     /// are plain range predicates on the `ORDER BY` time column, so
     /// primary-key pruning is identical (`>=` at `i64::MIN` trivially
     /// covers every part, exactly like the saturated `>` did).
-    fn sql_op(self) -> &'static str {
+    pub(in crate::logql) fn sql_op(self) -> &'static str {
         match self {
             ScanLowerBound::Exclusive => ">",
             ScanLowerBound::Inclusive => ">=",
@@ -601,9 +601,9 @@ impl From<super::predicate::KeyReaderRefusal> for KeyStatementRefusal {
 ///
 /// **It is rendered into the statement text rather than sent as a
 /// connection setting**, so the EXPLAIN payload reports the query that
-/// executes. It belongs to [`metric_range_reduced`]: no other builder
-/// converts text to a float in SQL.
-const UNWRAP_PARSER_SETTING: &str = "precise_float_parsing = 1";
+/// executes. It belongs to the two builders that convert text to a float in
+/// SQL: [`metric_range_reduced`] and `compare(…)`'s (issue #873).
+pub(in crate::logql) const UNWRAP_PARSER_SETTING: &str = "precise_float_parsing = 1";
 
 /// Which physical table a metric read targets, and that table's
 /// bucket/aggregate column shape — the rollup-vs-raw routing decision

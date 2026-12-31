@@ -4266,10 +4266,10 @@ unexplained.
 
   **The escape is the PUSHDOWN, not the construct**, which the first
   version of this correction got wrong by writing "line filter" flat.
-  `VariantSpec::try_new` (`crates/pulsus-read/src/logql/plan.rs:3621`) does compile the variant's
+  `VariantSpec::try_new` (`crates/pulsus-read/src/logql/plan.rs:3656`) does compile the variant's
   discarded prefix, but `compile_stage` returns `Ok(None)` for a pushable
-  line filter (`pipeline.rs:1175-1180`) before it reaches `compile_regex_as_database` at
-  `:1200`; a pushable filter's regex is validated on the SQL-rendering
+  line filter (`pipeline.rs:1178-1183`) before it reaches `compile_regex_as_database` at
+  `:1203`; a pushable filter's regex is validated on the SQL-rendering
   path instead (`logql/escape.rs`'s `_checked` renderers), and a discarded
   prefix renders no SQL. Put the filter after a `line_format` and
   `seen_line_format` clears the pushdown, so the filter IS compiled and
@@ -4301,8 +4301,8 @@ unexplained.
 - **PulsusDB behaviour (the delta): a malformed query is a `400` in every
   window.** Nothing about our rejection depends on the dates asked for:
   `plan()` and `CompiledPipeline::compile` both run before any I/O
-  (`logql/exec/discovery.rs:88`, `:382`, `logql/exec/metric_routes.rs:245`,
-  `logql/exec/query.rs:144`, `logql/variants.rs:521`, propagated with `?` and surfaced by `logs_api/error.rs` as a 400), so an
+  (`logql/exec/discovery.rs:88`, `:382`, `logql/exec/metric_routes.rs:278`,
+  `logql/exec/query.rs:145`, `logql/variants.rs:521`, propagated with `?` and surfaced by `logs_api/error.rs` as a 400), so an
   invalid pipeline cannot reach a "no chunks, return empty" path in the
   first place.
 

@@ -2149,6 +2149,16 @@ jobs:
           PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
         run: cargo test -p pulsus-read --test live_logql_stream_table
 
+      # Issue #873: `compare(…)` over log lines split between the shards: the
+      # labels of each line against the reader's own, the answers of the case
+      # list for both tenants and in windows, one statement for each
+      # `compare`, and the same answer from one server and from two.
+      - name: Live LogQL compare (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+          PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
+        run: cargo test -p pulsus-read --test live_logql_compare
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

@@ -499,6 +499,15 @@ fn walk_metric(me: &MetricExpr, out: &mut BTreeSet<String>) {
         MeNode::Expr(MetricExpr::Variants(_)) => {
             out.insert("func.variants".to_string());
         }
+        // Ours, with no entry in the reference's registry (issue #873): what
+        // stands inside its range is recorded, and it itself is not.
+        MeNode::Expr(MetricExpr::Compare(compare)) => {
+            out.insert("range.duration_literal".to_string());
+            if compare.input.offset_ns.is_some() {
+                out.insert("range.offset".to_string());
+            }
+            walk_log(&compare.input.selector, out);
+        }
         MeNode::Expr(MetricExpr::LabelReplace { .. }) => {
             out.insert("func.label_replace".to_string());
             // The four arguments are string literals.

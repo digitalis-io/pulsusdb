@@ -4679,6 +4679,9 @@ pub(crate) mod tests {
                 pulsus_read::logql::MetricNode::Variants { .. } => {
                     panic!("no differential fixture declares variants (issue #221)")
                 }
+                pulsus_read::logql::MetricNode::Compare(_) => {
+                    panic!("no differential fixture declares compare (issue #873)")
+                }
                 // `label_replace(...)` (issue #276): the engine's exact
                 // post-fetch transform, so a future fixture case replays
                 // hermetically like every other combinator.

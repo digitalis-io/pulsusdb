@@ -388,6 +388,9 @@ mod tests {
                     window: window_from(p)?,
                 }),
                 MetricExpr::Variants(_) => build_variants_node(scc2_variants(metric_expr), p, ctx),
+                MetricExpr::Compare(compare) => Ok(MetricNode::Compare(Box::new(
+                    crate::logql::compare::plan_compare(compare, p, ctx)?,
+                ))),
                 // NOT part of the frozen `ae66648` body: `label_replace`
                 // (issue #276) postdates it, and the arm exists only so
                 // the exhaustive match compiles. It recurses like every

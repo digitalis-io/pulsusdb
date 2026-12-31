@@ -70,6 +70,7 @@ pub(super) fn kind_of(n: &MetricExpr) -> &'static str {
         MetricExpr::Binary { .. } => "Binary",
         MetricExpr::Variants(_) => "Variants",
         MetricExpr::LabelReplace { .. } => "LabelReplace",
+        MetricExpr::Compare(_) => "Compare",
     }
 }
 

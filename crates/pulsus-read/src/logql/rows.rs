@@ -290,6 +290,19 @@ pub struct MetricSumRow {
     pub n: u64,
 }
 
+/// One value of one label at one step of `compare(…)` (issue #873): how many
+/// of the chosen lines and how many of the others have it. Place 0 has the
+/// totals.
+#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct CompareRow {
+    pub place: i64,
+    pub label: String,
+    pub value: String,
+    pub gi: u64,
+    pub selected: u64,
+    pub others: u64,
+}
+
 /// A bucketed range-query partial (issue #507, W2): one
 /// `(fingerprint, grid point, structured_metadata)` group from
 /// [`crate::logql::sql::metric_range_bucketed`], which counts in the

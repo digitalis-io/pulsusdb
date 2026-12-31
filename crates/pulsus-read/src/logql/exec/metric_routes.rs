@@ -1,6 +1,39 @@
 use super::*;
 
 impl LogQlEngine {
+    /// `compare(…)` (issue #873): one statement, whose rows are folded into
+    /// the answer as they arrive. A window with no step sends none.
+    pub(super) async fn run_compare(
+        &self,
+        plan: &ComparePlan,
+        explain: Option<&mut PlanExplain>,
+    ) -> Result<QueryResult, ReadError> {
+        let mut fold = CompareFold::new(plan);
+        let statement = plan.statement(&self.tenant);
+        if let Some(explain) = explain {
+            explain.set_routing(plan.scan.routing.clone());
+            if let Some(sql) = &statement {
+                let reason = plan.scan.routing.reason.clone();
+                explain.push("metric_read", sql.clone(), Some(reason));
+            }
+        }
+        if let Some(sql) = &statement {
+            let mut rows = self
+                .query_stream::<CompareRow>(sql, &self.budget_settings())
+                .await?;
+            while let Some(row) = rows.next().await {
+                fold.push(row.map_err(|error| {
+                    map_read_error(
+                        error,
+                        self.config.scan_budget_bytes,
+                        self.config.read_max_memory_bytes,
+                    )
+                })?);
+            }
+        }
+        Ok(shift_emitted_points(fold.finish(), plan.scan.offset_ns))
+    }
+
     /// The fallback of either lowered range statement (issue #614, part 2):
     /// a rollup plan becomes the raw plan, reported with `cause` as its
     /// route, and reads the lines with the hydrated streams' services; any

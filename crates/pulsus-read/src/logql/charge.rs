@@ -3321,6 +3321,11 @@ mod tests {
             // counter — but the census is over the DIRECTORY, so leaving
             // it out would make the search cover less than the module.
             ("compile.rs", include_str!("compile.rs")),
+            ("compare.rs", include_str!("compare.rs")),
+            (
+                "pipeline/stage_sql.rs",
+                include_str!("pipeline/stage_sql.rs"),
+            ),
             // Issue #272: `MetricNode`'s drop oracle. A `plan_`-prefixed
             // sibling rather than `plan/drop_order.rs`, because a `plan/`
             // directory is swallowed by a common global gitignore rule

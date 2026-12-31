@@ -466,8 +466,9 @@ async fn send(client: &ChClient, sql: &str) {
 }
 
 async fn rows_of<R: pulsus_clickhouse::ChRow>(client: &ChClient, sql: &str) -> Vec<R> {
+    // The client reads a `?` as a place for an argument, and `??` as a `?`.
     let mut stream = client
-        .query_stream::<R>(sql, &QuerySettings::new())
+        .query_stream::<R>(&sql.replace('?', "??"), &QuerySettings::new())
         .await
         .unwrap_or_else(|error| panic!("{error}\nSQL:\n{sql}"));
     let mut out = Vec::new();

@@ -1783,9 +1783,10 @@ fn eval_scalar_node(node: &MetricNode) -> Result<QueryResult, ReadError> {
                 let inner = vals.pop().expect("post-order pushes inner");
                 apply_vector_aggs_ok(inner, aggs)
             }
-            MetricNode::Leaf(_) | MetricNode::Variants { .. } | MetricNode::LabelReplace { .. } => {
-                panic!("scalar-only trees expected")
-            }
+            MetricNode::Leaf(_)
+            | MetricNode::Variants { .. }
+            | MetricNode::LabelReplace { .. }
+            | MetricNode::Compare(_) => panic!("scalar-only trees expected"),
         };
         vals.push(v);
     }
@@ -3115,6 +3116,7 @@ fn eval_node(
                 let inner = vals.pop().expect("post-order pushes inner");
                 pulsus_read::logql::apply_label_replace(inner, spec)?
             }
+            MetricNode::Compare(_) => unreachable!("no golden here is counted by the database"),
         };
         vals.push(v);
     }

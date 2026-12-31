@@ -138,6 +138,7 @@ impl LogQlEngine {
             let before = explain.stages.len();
             let r = match n {
                 MetricNode::Leaf(mp) => self.run_metric_inner(mp, Some(explain)).await,
+                MetricNode::Compare(plan) => self.run_compare(plan, Some(explain)).await,
                 MetricNode::Variants {
                     scan,
                     variants,
@@ -203,6 +204,7 @@ impl LogQlEngine {
         for n in nodes {
             let v = match n {
                 MetricNode::Leaf(mp) => self.run_metric_inner(mp, explain.as_deref_mut()).await?,
+                MetricNode::Compare(plan) => self.run_compare(plan, explain.as_deref_mut()).await?,
                 MetricNode::Scalar(v) => QueryResult::Scalar(*v),
                 MetricNode::VectorLit { value, window } => materialize_vector_lit(*value, window)?,
                 MetricNode::VectorAgg { aggs, .. } => {

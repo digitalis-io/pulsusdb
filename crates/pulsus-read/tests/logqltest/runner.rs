@@ -1440,6 +1440,8 @@ pub fn eval_node(
                 let inner = vals.pop().expect("post-order pushes inner");
                 apply_label_replace(inner, spec).map_err(|e| e.to_string())?
             }
+            // Issue #873: the database counts, and there is none here.
+            MetricNode::Compare(_) => return Err("compare() needs a database".to_string()),
             // `variants(...) of (...)` (issue #221): the pure twin of the
             // live engine's fan-out — the SAME `VariantArena` +
             // `VariantsAggState`, so corpus cases exercise the identical

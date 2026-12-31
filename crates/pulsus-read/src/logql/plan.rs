@@ -23,6 +23,7 @@ use pulsus_logql::{
 };
 
 use super::charge::AggCaps;
+use super::compare::ComparePlan;
 use super::error::{ReadError, TooBroadReason};
 use super::params::{
     Direction, PlanCtx, QueryParams, QuerySpec, ValidatedDuration, validate_duration_ns,
@@ -540,6 +541,8 @@ pub enum MetricNode {
         spec: LabelReplaceSpec,
         inner: walk::Child<MetricNode>,
     },
+    /// `compare(…)`: a leaf with a read of its own.
+    Compare(Box<ComparePlan>),
 }
 
 impl MetricNode {
@@ -568,6 +571,8 @@ impl MetricNode {
             // A pure label transform: its leaves are its inner's, which
             // the walk reaches through the child slot.
             MetricNode::LabelReplace { .. } => {}
+            // It resolves its streams inside its own statement.
+            MetricNode::Compare(_) => {}
         });
     }
 
@@ -583,9 +588,10 @@ impl MetricNode {
     /// first series-producing node.
     pub fn produces_series(&self) -> bool {
         walk::find_preorder::<MetricNodeScc, ()>(self, |node| match node {
-            MetricNode::Leaf(_) | MetricNode::VectorLit { .. } | MetricNode::Variants { .. } => {
-                ControlFlow::Break(())
-            }
+            MetricNode::Leaf(_)
+            | MetricNode::VectorLit { .. }
+            | MetricNode::Variants { .. }
+            | MetricNode::Compare(_) => ControlFlow::Break(()),
             MetricNode::Scalar(_) => ControlFlow::Continue(walk::Step::Descend),
             MetricNode::Binary { .. }
             | MetricNode::VectorAgg { .. }
@@ -661,7 +667,8 @@ impl walk::Scc for MetricNodeScc {
             MetricNode::Leaf(_)
             | MetricNode::Scalar(_)
             | MetricNode::VectorLit { .. }
-            | MetricNode::Variants { .. } => None,
+            | MetricNode::Variants { .. }
+            | MetricNode::Compare(_) => None,
             MetricNode::Binary { lhs, rhs, .. } => match i {
                 0 => Some(lhs.peek()),
                 1 => Some(rhs.peek()),
@@ -725,13 +732,15 @@ impl walk::Scc for MetricNodeScc {
                 MetricNode::LabelReplace { spec: a, .. },
                 MetricNode::LabelReplace { spec: b, .. },
             ) => a == b,
+            (MetricNode::Compare(left), MetricNode::Compare(right)) => left == right,
             (MetricNode::Leaf(_), _)
             | (MetricNode::Scalar(_), _)
             | (MetricNode::VectorLit { .. }, _)
             | (MetricNode::Binary { .. }, _)
             | (MetricNode::VectorAgg { .. }, _)
             | (MetricNode::Variants { .. }, _)
-            | (MetricNode::LabelReplace { .. }, _) => false,
+            | (MetricNode::LabelReplace { .. }, _)
+            | (MetricNode::Compare(_), _) => false,
         }
     }
 
@@ -777,6 +786,7 @@ impl walk::Scc for MetricNodeScc {
                 spec: spec.clone(),
                 inner: walk::Child::new(drain_node(kids)),
             },
+            MetricNode::Compare(plan) => MetricNode::Compare(plan.clone()),
         }
     }
 
@@ -785,7 +795,8 @@ impl walk::Scc for MetricNodeScc {
             MetricNode::Leaf(_)
             | MetricNode::Scalar(_)
             | MetricNode::VectorLit { .. }
-            | MetricNode::Variants { .. } => {}
+            | MetricNode::Variants { .. }
+            | MetricNode::Compare(_) => {}
             MetricNode::Binary { matching, .. } => {
                 *matching = None;
             }
@@ -804,7 +815,8 @@ impl walk::Scc for MetricNodeScc {
             MetricNode::Leaf(_)
             | MetricNode::Scalar(_)
             | MetricNode::VectorLit { .. }
-            | MetricNode::Variants { .. } => {}
+            | MetricNode::Variants { .. }
+            | MetricNode::Compare(_) => {}
             MetricNode::Binary { lhs, rhs, .. } => {
                 // Right-to-left, so LIFO pop order is left-to-right.
                 out.push(rhs.replace(mn_placeholder()));
@@ -911,6 +923,12 @@ impl fmt::Debug for MetricNode {
             MetricNode::Leaf(mp) => {
                 walk::dbg_open_tuple(f, "Leaf", alt, level)?;
                 walk::dbg_own(f, mp, alt, level + 1)?;
+                walk::dbg_close_tuple(f, alt, level)?;
+                Ok(walk::Emit::Done)
+            }
+            MetricNode::Compare(plan) => {
+                walk::dbg_open_tuple(f, "Compare", alt, level)?;
+                walk::dbg_own(f, plan, alt, level + 1)?;
                 walk::dbg_close_tuple(f, alt, level)?;
                 Ok(walk::Emit::Done)
             }
@@ -1337,6 +1355,15 @@ fn emit_plan_ops(
                     }
                     Err(err) => ControlFlow::Break(err),
                 },
+                MetricExpr::Compare(compare) => {
+                    match super::compare::plan_compare(compare, params, ctx) {
+                        Ok(plan) => {
+                            ops.push(PlanOp::Node(MetricNode::Compare(Box::new(plan))));
+                            ControlFlow::Continue(walk::Step::Prune)
+                        }
+                        Err(err) => ControlFlow::Break(err),
+                    }
+                }
                 // `label_replace(...)` (issue #276): compile the regex
                 // here in the pre-order pass — the reference surfaces its
                 // parse-time regex error during validation, before the
@@ -1730,7 +1757,6 @@ fn has_unpushed_dropping_stage(pipeline: &[Stage]) -> bool {
 /// stage means the columnar store cannot express the aggregation and the
 /// pipeline evaluates in-engine over the raw scan.
 fn metric_pipeline_construct(pipeline: &[Stage]) -> Option<&'static str> {
-    use pulsus_logql::ParserStage;
     let lowered = metadata_filter_flags(pipeline);
     pipeline
         .iter()
@@ -1740,25 +1766,34 @@ fn metric_pipeline_construct(pipeline: &[Stage]) -> Option<&'static str> {
             // predicate; a non-pushable one (`ip(…)`/mixed-`or`) must force
             // in-engine client aggregation over the raw scan.
             Stage::LineFilter(lf) if is_pushable_line_filter(lf) => None,
-            Stage::LineFilter(_) => Some("ip line filter"),
-            Stage::Parser(ParserStage::Json { .. }) => Some("json"),
-            Stage::Parser(ParserStage::Logfmt { .. }) => Some("logfmt"),
-            Stage::Parser(ParserStage::Regexp(_)) => Some("regexp"),
-            Stage::Parser(ParserStage::Pattern(_)) => Some("pattern"),
             // Issue #544: a lowered structured-metadata label filter is served
             // by the statement's own predicate, exactly as a pushable line
             // filter is, so it names no beyond-line-filter construct and the
             // aggregation stays with the database.
             Stage::LabelFilter(_) if lowered[i] => None,
-            Stage::LabelFilter(_) => Some("label filter"),
-            Stage::LineFormat(_) => Some("line_format"),
-            Stage::LabelFormat(_) => Some("label_format"),
-            Stage::Unwrap(_) => Some("unwrap"),
-            Stage::Unpack => Some("unpack"),
-            Stage::Decolorize => Some("decolorize"),
-            Stage::Drop(_) => Some("drop"),
-            Stage::Keep(_) => Some("keep"),
+            stage => Some(stage_name(stage)),
         })
+}
+
+/// What a stage is called to the user. A line filter that is no
+/// `ip(…)` never comes this far.
+pub(in crate::logql) fn stage_name(stage: &Stage) -> &'static str {
+    use pulsus_logql::ParserStage;
+    match stage {
+        Stage::LineFilter(_) => "ip line filter",
+        Stage::Parser(ParserStage::Json { .. }) => "json",
+        Stage::Parser(ParserStage::Logfmt { .. }) => "logfmt",
+        Stage::Parser(ParserStage::Regexp(_)) => "regexp",
+        Stage::Parser(ParserStage::Pattern(_)) => "pattern",
+        Stage::LabelFilter(_) => "label filter",
+        Stage::LineFormat(_) => "line_format",
+        Stage::LabelFormat(_) => "label_format",
+        Stage::Unwrap(_) => "unwrap",
+        Stage::Unpack => "unpack",
+        Stage::Decolorize => "decolorize",
+        Stage::Drop(_) => "drop",
+        Stage::Keep(_) => "keep",
+    }
 }
 
 /// Whether every stage of `pipeline` leaves the count unchanged and reads
@@ -2722,7 +2757,7 @@ fn each_required_label(op: RangeAggOp, pipeline: &[Stage], each: &mut dyn FnMut(
 /// per-variant `[range]` windows, or the common pipeline). Both
 /// pre-existing call sites pass `false`, so every existing plan/SQL
 /// snapshot is byte-identical.
-fn metric_plan(
+pub(in crate::logql) fn metric_plan(
     metric_expr: &MetricExpr,
     params: &QueryParams,
     ctx: &PlanCtx<'_>,

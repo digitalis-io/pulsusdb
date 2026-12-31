@@ -320,6 +320,7 @@ fn post_order_is_children_before_parents_left_to_right() {
                 MetricNode::VectorAgg { .. } => "VectorAgg",
                 MetricNode::Variants { .. } => "Variants",
                 MetricNode::LabelReplace { .. } => "LabelReplace",
+                MetricNode::Compare(_) => "Compare",
             })
             .collect();
         let mut want = Vec::new();

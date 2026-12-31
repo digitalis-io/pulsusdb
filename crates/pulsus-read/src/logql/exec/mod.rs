@@ -17,10 +17,11 @@ use super::pipeline::{CompiledPipeline, ParentSum};
 use super::plan::{self, ClientAgg, ClientValue, MetricNode, MetricPlan, Plan, StreamsPlan};
 use super::predicate::{BucketGridRefusal, CheckedFragment, CheckedLiteral};
 use super::rows::{
-    DetectedLabelRow, FirstLineRow, LabelNameRow, LabelValueRow, LogStatsRow, MetricInstantRow,
-    MetricRangeBucketRow, MetricRangeJsonRow, MetricRangeLogfmtRow, MetricRangeRegexpRow,
-    MetricReducedRow, MetricScanRow, MetricScanRxRow, MetricSumRow, PatternFetchRow, SampleRow,
-    SampleRxRow, StreamMetaRow, StreamRow, TailSampleRow, TailSampleRxRow, VolumeRow,
+    CompareRow, DetectedLabelRow, FirstLineRow, LabelNameRow, LabelValueRow, LogStatsRow,
+    MetricInstantRow, MetricRangeBucketRow, MetricRangeJsonRow, MetricRangeLogfmtRow,
+    MetricRangeRegexpRow, MetricReducedRow, MetricScanRow, MetricScanRxRow, MetricSumRow,
+    PatternFetchRow, SampleRow, SampleRxRow, StreamMetaRow, StreamRow, TailSampleRow,
+    TailSampleRxRow, VolumeRow,
 };
 use futures::Stream;
 use futures::StreamExt;
@@ -36,6 +37,7 @@ use super::charge::{
     charge_group_bytes, charge_result_points, group_entry_bytes, map_entry_bytes,
 };
 use super::client_agg::check_surviving_error;
+use super::compare::{CompareFold, ComparePlan};
 use super::labels::render_series_labels;
 use super::sql::ScanProjection;
 use std::borrow::Cow;

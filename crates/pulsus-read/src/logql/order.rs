@@ -171,6 +171,12 @@ fn verdict(node: MeNode<'_>, kids: &[Verdict]) -> Verdict {
         // `apply_label_replace_capped` iterates `&mut items`
         // (`post_agg.rs:3226-3233`).
         MetricExpr::LabelReplace { .. } => kids[0],
+        // The widest difference first, label and value next: a total order
+        // that the statement gives and the answer keeps (issue #873).
+        MetricExpr::Compare(_) => Verdict {
+            produces_series: true,
+            sorted: true,
+        },
         MetricExpr::Variants(_) => Verdict {
             produces_series: true,
             sorted: false,

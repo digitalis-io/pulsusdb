@@ -159,14 +159,45 @@ impl IpMatcher {
             _ => false,
         }
     }
+
+    /// The family, 4 or 6, and the first and the last address of the range
+    /// (issue #873).
+    pub(crate) fn family_and_ends(&self) -> (u8, IpAddr, IpAddr) {
+        match self {
+            IpMatcher::V4 { start, end } => (
+                4,
+                Ipv4Addr::from(*start).into(),
+                Ipv4Addr::from(*end).into(),
+            ),
+            IpMatcher::V6 { start, end } => (
+                6,
+                Ipv6Addr::from(*start).into(),
+                Ipv6Addr::from(*end).into(),
+            ),
+        }
+    }
+
+    /// The pattern of what may be an address of this family in a line.
+    pub(crate) fn candidates(&self) -> &'static str {
+        match self {
+            IpMatcher::V4 { .. } => IPV4_CANDIDATES,
+            IpMatcher::V6 { .. } => IPV6_CANDIDATES,
+        }
+    }
 }
+
+/// What may be an IPv4 address in a line, for the reader and for the
+/// database (issue #873).
+const IPV4_CANDIDATES: &str = "[0-9]{1,3}(?:[.][0-9]{1,3}){3}";
+/// The same for IPv6.
+const IPV6_CANDIDATES: &str = "[A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,}";
 
 /// The IPv4 candidate extractor (`a.b.c.d` dotted quads). Each match is then
 /// validated by `std::net` — an out-of-range octet like `999.1.1.1` simply
 /// fails to parse and is skipped.
 fn ipv4_candidate_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}").expect("static ipv4 regex"))
+    RE.get_or_init(|| Regex::new(IPV4_CANDIDATES).expect("static ipv4 regex"))
 }
 
 /// A permissive IPv6 candidate extractor: a maximal (greedy) run of hex
@@ -185,9 +216,7 @@ fn ipv4_candidate_re() -> &'static Regex {
 /// at `]`, so the port never enters the candidate and only the host matches.
 fn ipv6_candidate_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"[A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,}").expect("static ipv6 regex")
-    })
+    RE.get_or_init(|| Regex::new(IPV6_CANDIDATES).expect("static ipv6 regex"))
 }
 
 /// Scans `line` for any address (of the matcher's family) that satisfies

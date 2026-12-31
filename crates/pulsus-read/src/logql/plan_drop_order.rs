@@ -52,6 +52,7 @@ fn kind_of(n: &MetricNode) -> &'static str {
         MetricNode::VectorAgg { .. } => "VectorAgg",
         MetricNode::Variants { .. } => "Variants",
         MetricNode::LabelReplace { .. } => "LabelReplace",
+        MetricNode::Compare(_) => "Compare",
     }
 }
 

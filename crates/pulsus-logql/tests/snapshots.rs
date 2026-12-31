@@ -1744,6 +1744,7 @@ fn metric_shape(root: &pulsus_logql::MetricExpr) -> Vec<String> {
             MeNode::Expr(MetricExpr::Binary { op, .. }) => format!("Binary({op})"),
             MeNode::Expr(MetricExpr::Variants(_)) => "Variants".to_string(),
             MeNode::Expr(MetricExpr::LabelReplace { dst, .. }) => format!("LabelReplace({dst})"),
+            MeNode::Expr(MetricExpr::Compare(_)) => "Compare".to_string(),
             MeNode::Var(v) => format!("VariantsExpr({})", v.variants.len()),
         });
     });
@@ -1896,7 +1897,7 @@ fn compare_parses_renders_and_round_trips() {
         ),
         (
             r#"compare({a="x"}[10m], (level="error" or took > 1s) and addr=ip("10.0.0.0/8"))"#,
-            r#"compare({a="x"}[10m], (level="error" or took > 1s) and addr=ip("10.0.0.0/8"))"#,
+            r#"compare({a="x"}[10m], (level="error" or took > 1s) and addr = ip("10.0.0.0/8"))"#,
         ),
         (
             r#"COMPARE({a="x"}[10m], level="error")"#,
