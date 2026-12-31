@@ -29,6 +29,7 @@ pub use promql_parser::parser::{
 /// [`crate::limits`] for why the check and the teardown are both
 /// iterative.
 pub fn parse(q: &str) -> Result<Expr, PromqlError> {
+    crate::limits::check_operators(q)?;
     let expr = promql_parser::parser::parse(q).map_err(PromqlError::Parse)?;
     let (depth, _capacity) = crate::limits::depth_and_capacity(&expr);
     if depth > crate::limits::MAX_EXPR_DEPTH {
@@ -70,13 +71,13 @@ mod tests {
     /// (instrumented, independent of this check) overflows at 9_000
     /// repetitions of this unit for fully VALID input (`-m-1`), and
     /// survives 8_000. This test pins that the whole path (parse →
-    /// eager reject) completes at 4_000 repetitions (~8k nested `Expr`
-    /// nodes — half the measured grammar bound). `!=` rather than `=~`
+    /// eager reject) completes at 900 repetitions, near
+    /// [`crate::MAX_EXPR_OPERATORS`]. `!=` rather than `=~`
     /// keeps the case fast (no per-matcher regex compilation) while
     /// still matching the empty string.
     #[test]
     fn deep_all_empty_matcher_input_is_rejected_and_destroyed_without_overflow() {
-        let input = "(".to_string() + &r#"-{x!="a"}-1"#.repeat(4_000) + ")";
+        let input = "(".to_string() + &r#"-{x!="a"}-1"#.repeat(900) + ")";
         let err = parse(&input).unwrap_err();
         assert!(
             err.to_string()
@@ -174,7 +175,7 @@ mod tests {
         let err = parse("abs(rate({}[5m]))").unwrap_err();
         assert!(err.to_string().contains("non-empty matcher"), "{err}");
 
-        let deep = "abs(".repeat(10_000) + "rate({}[5m])" + &")".repeat(10_000);
+        let deep = "abs(".repeat(1_900) + "rate({}[5m])" + &")".repeat(1_900);
         let err = parse(&deep).unwrap_err();
         assert!(err.to_string().contains("non-empty matcher"), "{err}");
     }

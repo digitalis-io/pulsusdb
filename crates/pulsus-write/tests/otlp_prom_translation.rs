@@ -2260,6 +2260,15 @@ const LEDGER_ROWS: &[LedgerRow] = &[
         required: &["bad_data", "40af9c2cdc0eda00f3622e867a27f6359f7295f3"],
     },
     LedgerRow {
+        id: "`promql-operator-count-cap`",
+        limit: "`2000`",
+        our_route: "`POST /api/v1/query`",
+        our_status: "`400`",
+        their_route: "`POST /api/v1/query`",
+        their_status: "`200`",
+        required: &["bad_data", "more than 2000 operators and brackets"],
+    },
+    LedgerRow {
         id: "`promql-tied-nan-extremum-member`",
         limit: "—",
         our_route: "`POST /api/v1/query`",

@@ -156,6 +156,7 @@ impl IntoResponse for ApiError {
 /// |---|---|---|
 /// | `PromqlError::Parse` (position **in** the message) | 400 | `bad_data` |
 /// | `PromqlError::ExprTooDeep` (issue #262, docs/benchmarks/metrics-differential-ledger.md) | 400 | `bad_data` |
+/// | `PromqlError::TooManyOperators` (same file) | 400 | `bad_data` |
 /// | `PromqlError::{Unsupported,BadMatching,HistogramBucket,InvalidParameter,LabelSet,ScalarOp,ExtendedHistogram}` | 422 | `execution` |
 /// | `ChError::Timeout` | 503 | `timeout` |
 /// | `ChError::Connect` | 503 | `unavailable` |
@@ -189,7 +190,10 @@ fn promql_error_parts(e: &PromqlError) -> (StatusCode, &'static str, String) {
         // `promql-expression-depth-cap`.
         PromqlError::Parse(_)
         | PromqlError::InvalidRegexMatcher { .. }
-        | PromqlError::ExprTooDeep { .. } => (StatusCode::BAD_REQUEST, "bad_data", e.to_string()),
+        | PromqlError::ExprTooDeep { .. }
+        | PromqlError::TooManyOperators { .. } => {
+            (StatusCode::BAD_REQUEST, "bad_data", e.to_string())
+        }
         // `InvalidParameter` (issue #67: an out-of-range
         // `double_exponential_smoothing` factor) maps like
         // `HistogramBucket`: a well-formed query whose evaluation is

@@ -82,15 +82,15 @@ fn the_divergence_row_is_present_and_carries_its_required_prose() {
 }
 
 /// The pointer left behind cannot rot: `docs/api.md` §3.5 must still exist,
-/// must still be non-empty (it keeps the residual measurements the ledger
-/// table cannot hold), and must name the file the row moved into.
+/// must still be non-empty (it states the operator limit), and must name the
+/// file the row moved into.
 #[test]
 fn api_md_section_3_5_points_at_the_ledger() {
     let api = api_md();
     let body = section_body(&api, API_SECTION);
     assert!(
         !body.trim().is_empty(),
-        "§3.5 must not be an empty section — it keeps the residual measurements"
+        "§3.5 must not be an empty section — it states the operator limit"
     );
     assert!(
         body.contains("metrics-differential-ledger.md"),

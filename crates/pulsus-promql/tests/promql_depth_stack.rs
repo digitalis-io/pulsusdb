@@ -46,7 +46,8 @@
 mod stackgate;
 
 use pulsus_promql::{
-    DEFAULT_LOOKBACK_MS, MAX_EXPR_DEPTH, PlanParams, PromqlError, SeriesData, evaluate, parse, plan,
+    DEFAULT_LOOKBACK_MS, MAX_EXPR_DEPTH, MAX_EXPR_OPERATORS, PlanParams, PromqlError, SeriesData,
+    evaluate, parse, plan,
 };
 
 /// The pinned stack every leg runs on.
@@ -82,6 +83,25 @@ const SHAPES: &[Shape] = &[
     ("cmp", cmp),
     ("onchain", onchain),
     ("gl", gl),
+];
+
+/// Durations with arithmetic, counted by [`MAX_EXPR_OPERATORS`]. Each
+/// builder takes the operators and brackets to produce.
+const DURATIONS: &[Shape] = &[
+    ("duration-sum", |operators| {
+        format!("a offset (1m{})", "+1m".repeat(operators - 1))
+    }),
+    ("duration-minus", |operators| {
+        format!("a offset ({}(1m+1m))", "-".repeat(operators - 3))
+    }),
+    ("duration-min", |operators| {
+        let calls = operators - 2;
+        format!(
+            "rate(a[{}1m{}])",
+            "min_of(1m,".repeat(calls),
+            ")".repeat(calls)
+        )
+    }),
 ];
 
 fn nest(depth: usize, open: &str, close: &str, leaf: &str) -> String {
@@ -175,6 +195,18 @@ fn plan_and_evaluate(expr: &pulsus_promql::parser::Expr) {
     }
 }
 
+/// Plans, prints and drops a query whose duration has arithmetic. Unlike
+/// [`plan_and_evaluate`] the plan must succeed.
+fn plan_duration(expr: &pulsus_promql::parser::Expr) {
+    let params = PlanParams {
+        experimental_functions: true,
+        ..instant_params()
+    };
+    let planned = plan(expr, params).expect("the duration must plan");
+    let _ = evaluate(&planned, &SeriesData::new());
+    assert!(!expr.to_string().is_empty());
+}
+
 /// The child entry point. One `#[test]`, dispatched by `CHILD_ENV`, so
 /// the parent can name-filter it exactly.
 #[test]
@@ -190,6 +222,7 @@ fn depth_stack_child() {
     let (raw_shape, leg) = mode.split_once(':').expect("mode is `<shape>:<leg>`");
     let (shape, build) = SHAPES
         .iter()
+        .chain(DURATIONS)
         .find(|(name, _)| *name == raw_shape)
         .map(|(name, build)| (*name, *build))
         .unwrap_or_else(|| panic!("unknown shape {raw_shape}"));
@@ -229,6 +262,19 @@ fn depth_stack_child() {
                 println!("{shape}: control at depth {CONTROL_DEPTH} did NOT overflow");
             });
         }
+        "duration-boundary" => {
+            stackgate::on_stack(S, move || {
+                match parse(&build(MAX_EXPR_OPERATORS + 1)) {
+                    Err(PromqlError::TooManyOperators { limit }) => {
+                        assert_eq!(limit, MAX_EXPR_OPERATORS, "{shape}");
+                    }
+                    other => panic!("{shape}: expected TooManyOperators, got {other:?}"),
+                }
+                let expr = parse(&build(MAX_EXPR_OPERATORS))
+                    .unwrap_or_else(|error| panic!("{shape} at the limit must parse: {error}"));
+                plan_duration(&expr);
+            });
+        }
         other => panic!("unknown leg {other}"),
     }
 }
@@ -252,5 +298,8 @@ fn every_measured_shape_survives_the_cap_and_overflows_well_past_it() {
     for (shape, _) in SHAPES {
         stackgate::assert_child_ok("depth_stack_child", &format!("{shape}:boundary"));
         stackgate::assert_child_overflowed("depth_stack_child", &format!("{shape}:control"));
+    }
+    for (shape, _) in DURATIONS {
+        stackgate::assert_child_ok("depth_stack_child", &format!("{shape}:duration-boundary"));
     }
 }
