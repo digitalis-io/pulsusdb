@@ -14,14 +14,28 @@ use bytes::{Buf, Bytes};
 use clickhouse_types::error::TypesError;
 use clickhouse_types::parse_rbwnat_columns_header;
 use polonius_the_crab::prelude::*;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
+use tokio::time::{Instant, Sleep};
 
-/// The bytes of rows not yet given (PulsusDB patch §10, `PATCHES.md`).
+/// The bytes of rows not yet given, and when to decode them (PulsusDB patch
+/// §10, `PATCHES.md`).
 #[derive(Default)]
 pub(crate) struct RowBuffer {
     bytes: BytesExt,
+    /// How many buffered bytes the last decode found too few for a row; 0
+    /// when none did.
+    tried: usize,
+    /// How long that decode took.
+    took: Duration,
+    /// Runs from the first time the source is idle while bytes not yet tried
+    /// are buffered, until they are tried.
+    pause: Option<Pin<Box<Sleep>>>,
+    /// An error of the source, held until the rows before it are given.
+    failed: Option<Error>,
 }
 
 impl RowBuffer {
@@ -34,11 +48,20 @@ impl RowBuffer {
         mut source: impl FnMut(&mut Context<'_>) -> Poll<Result<Option<Bytes>>>,
     ) -> Poll<Result<Option<T::Value<'_>>>> {
         let mut bytes = &mut self.bytes;
+        // Whether the source has no block to give now.
+        let mut idle = false;
 
         loop {
             polonius!(|bytes| -> Poll<Result<Option<T::Value<'polonius>>>> {
-                if bytes.remaining() > 0 {
+                let buffered = bytes.remaining();
+                if buffered > self.tried && (idle || buffered >= self.tried.saturating_mul(2)) {
                     let mut slice = bytes.slice();
+                    // Only a row being decoded again has a wait to end, and
+                    // only its decode is timed.
+                    let began = (self.tried > 0).then(|| {
+                        self.pause = None;
+                        Instant::now()
+                    });
                     let result = rowbinary::deserialize_row::<T::Value<'_>>(
                         &mut slice,
                         metadata,
@@ -46,10 +69,15 @@ impl RowBuffer {
 
                     match result {
                         Ok(value) => {
+                            self.tried = 0;
+                            self.took = Duration::ZERO;
                             bytes.set_remaining(slice.len());
                             polonius_return!(Poll::Ready(Ok(Some(value))))
                         }
-                        Err(Error::NotEnoughData) => {}
+                        Err(Error::NotEnoughData) => {
+                            self.tried = buffered;
+                            self.took = began.map_or(Duration::ZERO, |began| began.elapsed());
+                        }
                         Err(err) => {
                             tracing::debug!(error=?err, "error deserializing row");
                             polonius_return!(Poll::Ready(Err(err)))
@@ -58,13 +86,37 @@ impl RowBuffer {
                 }
             });
 
-            match ready!(source(cx)) {
-                Ok(Some(chunk)) => bytes.extend(chunk),
-                Err(error) => {
-                    tracing::debug!(?error, "error from raw cursor");
-                    return Poll::Ready(Err(error));
+            if let Some(error) = self.failed.take() {
+                tracing::debug!(?error, "error from raw cursor");
+                return Poll::Ready(Err(error));
+            }
+
+            match source(cx) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    bytes.extend(chunk);
+                    idle = false;
                 }
-                Ok(None) => {
+                Poll::Ready(Err(error)) => {
+                    self.failed = Some(error);
+                    idle = true;
+                }
+                // Bytes not yet tried may hold a row: try them before waiting
+                // or ending. While the source is only late, wait first as long
+                // as the last try took, so that a row which comes over many
+                // blocks is not decoded again after each of them. A block
+                // that comes meanwhile does not begin the wait again.
+                other if !idle && bytes.remaining() > self.tried => {
+                    if other.is_pending() && self.took > Duration::from_millis(1) {
+                        let took = self.took;
+                        let pause = self
+                            .pause
+                            .get_or_insert_with(|| Box::pin(tokio::time::sleep(took)));
+                        ready!(pause.as_mut().poll(cx));
+                    }
+                    idle = true;
+                }
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(None)) => {
                     return if bytes.remaining() > 0 {
                         // If some data is left, we have an incomplete row in the buffer.
                         // This is usually a schema mismatch on the client side.
