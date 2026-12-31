@@ -33,7 +33,7 @@
 //! per-chunk explain entries would be O(chunks) noise for no new
 //! information).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 
 use futures::future::{join, join_all};
@@ -3320,11 +3320,11 @@ impl MetricsEngine {
     /// AC: "the cache's bucket-granularity superset must not leak into
     /// /series results"). `filters` empty is Prometheus's own "no
     /// `match[]`" contract (docs/api.md §3.3) — every series in the
-    /// window, unfiltered; each element otherwise applies its own
-    /// window-bound read (statement 2, the window exact to the hour,
-    /// issue #623), concurrently (`join_all`, mirroring `query_inner`'s
-    /// fetch-concurrency contract), unioned and deduplicated by
-    /// `(metric_name, fingerprint)`.
+    /// window, unfiltered. Otherwise [`discovery_reads`] says which filters
+    /// share a window-bound read (statement 2, the window exact to the hour,
+    /// issue #623); the reads run concurrently (`join_all`, mirroring
+    /// `query_inner`'s fetch-concurrency contract), unioned and deduplicated
+    /// by `(metric_name, fingerprint)`.
     ///
     /// Issue #89: a filter carrying regex/negated `__name__` matchers
     /// instead routes through [`Self::discovery_sql_for`]'s cache-resolved
@@ -3344,10 +3344,24 @@ impl MetricsEngine {
         // (issue #96) rather than a named error.
         let mut fetch_sqls: Vec<BareText> = Vec::with_capacity(effective.len());
         let mut probe_specs: Vec<ProbeSpec> = Vec::new();
-        for filter in &effective {
+        for read in discovery_reads(effective) {
+            let filter = match read {
+                DiscoveryRead::Names { names, matchers } => {
+                    fetch_sqls.push(super::sql::discovery_fetch_by_names(
+                        tenant,
+                        &self.config.series_table,
+                        &self.config.labels_table,
+                        &names,
+                        &matchers,
+                        window,
+                    ));
+                    continue;
+                }
+                DiscoveryRead::Filter(filter) => filter,
+            };
             match self.discovery_query_for(
                 tenant,
-                filter,
+                &filter,
                 window,
                 DiscoveryProjection::SeriesLabels,
             )? {
@@ -4421,6 +4435,55 @@ fn effective_filters(filters: &[DiscoveryFilter]) -> Vec<DiscoveryFilter> {
     } else {
         filters.to_vec()
     }
+}
+
+/// What [`MetricsEngine::discovery_series`] reads by one statement.
+#[derive(Debug, PartialEq)]
+enum DiscoveryRead {
+    /// The series of two or more metric names under the same label matchers;
+    /// `names` sorted, each once.
+    Names {
+        names: Vec<String>,
+        matchers: Vec<super::matcher::LabelMatcher>,
+    },
+    /// One filter's series.
+    Filter(DiscoveryFilter),
+}
+
+/// The reads that answer `filters`. Those that give a metric name, no other
+/// `__name__` matcher and the same label matchers, in any order, share one, in
+/// the place of the first of them; every other filter has its own.
+fn discovery_reads(filters: Vec<DiscoveryFilter>) -> Vec<DiscoveryRead> {
+    let mut reads: Vec<(DiscoveryFilter, BTreeSet<String>)> = Vec::new();
+    let mut place_of: BTreeMap<BTreeSet<super::matcher::LabelMatcher>, usize> = BTreeMap::new();
+    for filter in filters {
+        let (Some(name), []) = (&filter.metric_name, filter.name_matchers.as_slice()) else {
+            reads.push((filter, BTreeSet::new()));
+            continue;
+        };
+        let name = name.clone();
+        // A set: the order they were written in does not matter.
+        let matchers: BTreeSet<_> = filter.matchers.iter().cloned().collect();
+        match place_of.get(&matchers) {
+            Some(&place) => {
+                reads[place].1.insert(name);
+            }
+            None => {
+                place_of.insert(matchers, reads.len());
+                reads.push((filter, BTreeSet::from([name])));
+            }
+        }
+    }
+    reads
+        .into_iter()
+        .map(|(filter, names)| match names.len() {
+            0 | 1 => DiscoveryRead::Filter(filter),
+            _ => DiscoveryRead::Names {
+                names: names.into_iter().collect(),
+                matchers: filter.matchers,
+            },
+        })
+        .collect()
 }
 
 enum DiscoveryQuery {

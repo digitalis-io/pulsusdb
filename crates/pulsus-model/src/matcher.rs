@@ -9,7 +9,7 @@
 //! metric-scoped model), never carried as a matcher.
 
 /// One label matcher's comparison operator (PromQL `=`, `!=`, `=~`, `!~`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MatchOp {
     Eq,
     Neq,
@@ -20,7 +20,7 @@ pub enum MatchOp {
 /// A single label matcher: `key <op> value`. `value` is a literal for
 /// [`MatchOp::Eq`]/[`MatchOp::Neq`], a regex pattern for
 /// [`MatchOp::Re`]/[`MatchOp::Nre`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LabelMatcher {
     pub key: String,
     pub op: MatchOp,
@@ -33,14 +33,14 @@ mod tests {
 
     #[test]
     fn label_matcher_carries_key_op_value_verbatim() {
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        assert_eq!(m.key, "job");
-        assert_eq!(m.op, MatchOp::Eq);
-        assert_eq!(m.value, "api");
+        assert_eq!(matcher.key, "job");
+        assert_eq!(matcher.op, MatchOp::Eq);
+        assert_eq!(matcher.value, "api");
     }
 
     #[test]
