@@ -799,7 +799,7 @@ async fn the_narrowed_statement_runs_only_past_the_point() {
     );
     let active = &past.stages[1].sql;
     assert!(
-        active.ends_with(&format!("bucket_ns <= {W_END_NS}"))
+        active.ends_with(&format!("bucket_ns <= {W_END_NS} GROUP BY fingerprint"))
             && active.contains("org_id = 't1025a'")
             && active.contains(&format!("bucket_ns >= {W_NS} AND bucket_ns <= {W_END_NS}"))
             && active.contains(&format!(

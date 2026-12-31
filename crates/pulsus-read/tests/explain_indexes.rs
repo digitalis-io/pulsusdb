@@ -116,6 +116,12 @@ struct ExplainRow {
 }
 
 async fn explain_raw(client: &ChClient, sql: &str) -> String {
+    explain_with(client, sql, &QuerySettings::new()).await
+}
+
+/// [`explain_raw`] under `settings`, for a plan that a setting the reader
+/// sends can change.
+async fn explain_with(client: &ChClient, sql: &str, settings: &QuerySettings) -> String {
     // The `clickhouse` crate's own query builder treats a bare `?` in SQL
     // text as an unbound bind-argument placeholder; a regex matcher's own
     // `(?:...)` anchoring syntax (`escape::ch_regex_anchored`) always
@@ -124,7 +130,7 @@ async fn explain_raw(client: &ChClient, sql: &str) -> String {
     // that wrapper, so it must apply the same fix.
     let full = format!("EXPLAIN indexes = 1 {sql}{EXPLAIN_LAYOUT}").replace('?', "??");
     let mut stream = client
-        .query_stream::<ExplainRow>(&full, &QuerySettings::new())
+        .query_stream::<ExplainRow>(&full, settings)
         .await
         .unwrap_or_else(|e| panic!("explain query failed: {e}\nSQL:\n{full}"));
     let mut out = String::new();
@@ -3884,6 +3890,11 @@ async fn a_window_inside_one_day_prunes_the_other_days_part() {
 /// granules of its window, not of the day. 600 streams, a rollup row every
 /// 30 s for a day, one merged part: the window holds 18,000 rows (3 granules
 /// of 8,192), the day 1,728,000 (211 granules).
+///
+/// Asked for the default tenant and for a named one, each with a day of its
+/// own, and under the settings the reader sends (issue #1108): the server
+/// picks the time-ordered projection by the statement, the tenant and those
+/// settings together.
 #[tokio::test]
 async fn an_unscoped_discovery_read_selects_only_its_windows_granules() {
     skip_unless_live!();
@@ -3892,37 +3903,48 @@ async fn an_unscoped_discovery_read_selects_only_its_windows_granules() {
     drop_database(&admin, db).await;
     run_init(&admin, &test_ctx(db)).await.expect("run_init");
     let day = now_ns().div_euclid(86_400_000_000_000) * 86_400_000_000_000 - 86_400_000_000_000;
-    for sql in [
-        format!(
-            "INSERT INTO {db}.log_metrics_5s (org_id, fingerprint, bucket_ns, count, bytes) \
-             SELECT '', toUInt128(cityHash64(number % 600)), {day} + intDiv(number, 600) * 30000000000, 1, 1 \
-             FROM numbers(600 * 2880)"
-        ),
-        format!("OPTIMIZE TABLE {db}.log_metrics_5s FINAL"),
-    ] {
-        admin
-            .execute(
-                &sql,
-                &QuerySettings::new(),
-                pulsus_clickhouse::Idempotency::Idempotent,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
-    }
+    let settings = pulsus_read::logql::read_query_settings(
+        50 * 1024 * 1024 * 1024,
+        8 * 1024 * 1024 * 1024,
+        false,
+    );
     let start_ns = day + 43_200_000_000_000;
     let end_ns = start_ns + 900_000_000_000 - 1;
-    let statement = sql::active_fingerprints(
-        &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
-        &format!("{db}.log_metrics_5s"),
-        sql::ActivityScope::All,
-        TimeWindow { start_ns, end_ns },
-        ROLLUP_RES_NS,
-    );
-    let raw = explain_raw(&admin, &statement).await;
-    let granules = last_granules(&raw);
+    let mut read = Vec::new();
+    for name in ["", "t1"] {
+        for sql in [
+            format!("TRUNCATE TABLE {db}.log_metrics_5s"),
+            format!(
+                "INSERT INTO {db}.log_metrics_5s (org_id, fingerprint, bucket_ns, count, bytes) \
+                 SELECT '{name}', toUInt128(cityHash64(number % 600)), {day} + intDiv(number, 600) * 30000000000, 1, 1 \
+                 FROM numbers(600 * 2880)"
+            ),
+            format!("OPTIMIZE TABLE {db}.log_metrics_5s FINAL"),
+        ] {
+            admin
+                .execute(
+                    &sql,
+                    &QuerySettings::new(),
+                    pulsus_clickhouse::Idempotency::Idempotent,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+        }
+        let header = (!name.is_empty()).then(|| http::HeaderValue::from_static(name));
+        let statement = sql::active_fingerprints(
+            &pulsus_model::Tenant::from_header(header.as_ref(), false).expect("a tenant"),
+            &format!("{db}.log_metrics_5s"),
+            sql::ActivityScope::All,
+            TimeWindow { start_ns, end_ns },
+            ROLLUP_RES_NS,
+        );
+        let raw = explain_with(&admin, &statement, &settings).await;
+        read.push((name, last_granules(&raw), raw));
+    }
     drop_database(&admin, db).await;
-    assert!(
-        matches!(granules, Some((1..=4, 211..))),
-        "granules {granules:?}\n{raw}"
-    );
+    let wide: Vec<_> = read
+        .iter()
+        .filter(|(_, granules, _)| !matches!(granules, Some((1..=4, 211..))))
+        .collect();
+    assert!(wide.is_empty(), "reads past its window: {wide:#?}");
 }
