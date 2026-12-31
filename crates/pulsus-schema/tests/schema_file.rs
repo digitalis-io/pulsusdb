@@ -3968,14 +3968,14 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             vec![],
             vec!["--mode", "single"],
             single(),
-            "16f57757e48d67bf7de89dc162ec14fe1db773546281548d51464cbbccb365d1",
+            "e61a2f0812622379889f3687f3320512f01fe34221119bd5fe672fa00e3a2b9d",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "d4fafde10582d4ae0138bf7b4d5fd4ed5feec9edf339bc91c27847400b7cadac",
+            "e68d135c45414078b09f1d34cb7b4a1af539a4ddc250b5791ced5ed4f7432492",
         ),
         (
             "clustered with a storage policy",
@@ -3985,7 +3985,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "dceacff382405d272b1bec4736f1f558d893c50fdf50920ab185a1b4d15d6590",
+            "ef00e8e0fe6f56fe7abd372a751de7a6e555e5dc4304eadb876f159df3c55f12",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {

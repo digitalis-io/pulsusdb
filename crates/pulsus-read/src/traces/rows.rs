@@ -73,6 +73,16 @@ impl From<GraphStepValues> for GraphStepTuple {
     }
 }
 
+/// One group of [`crate::traces::spans::error_origins::error_origins_sql`]
+/// (issue #871).
+#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct ErrorOriginsRow {
+    /// The group's values, in the order the request named them.
+    pub by: Vec<String>,
+    /// `(start in Unix milliseconds, origin, propagated)`, in time order.
+    pub steps: Vec<(i64, u64, u64)>,
+}
+
 /// The routing table's definition, the one column of
 /// [`crate::traces::spans::graph::graph_target_sql`] (issue #599).
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]

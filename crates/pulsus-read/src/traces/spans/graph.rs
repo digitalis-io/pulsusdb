@@ -100,7 +100,7 @@ impl GraphStep {
 
     /// The step's start, in Unix milliseconds, of the instant `at_ns`, an
     /// `Int64` expression in nanoseconds.
-    fn start_ms_sql(self, at_ns: &str) -> String {
+    pub(super) fn start_ms_sql(self, at_ns: &str) -> String {
         format!(
             "intDiv({at_ns}, {}) * {}",
             self.step_ns,
@@ -269,9 +269,21 @@ fn busiest(calls: &str, max_edges: u64) -> String {
     format!(
         "GROUP BY client, server, conn_type\n\
         ORDER BY {calls} DESC, client ASC, server ASC, conn_type ASC\n\
-        LIMIT {}",
-        max_edges + 1
+        {}",
+        capped_limit(max_edges)
     )
+}
+
+/// The most edges, or groups, an answer over `window` carries: with a step,
+/// as many as keep it within [`SERVICE_GRAPH_MAX_POINTS`].
+pub fn answer_cap(window: GraphWindow, step: Option<GraphStep>) -> u64 {
+    step.map_or(SERVICE_GRAPH_MAX_EDGES, |step| step.edge_cap(window))
+}
+
+/// The limit of a statement whose answer holds at most `cap` rows: one more,
+/// by which `TraceEngine::capped_rows` tells that there were more.
+pub(super) fn capped_limit(cap: u64) -> String {
+    format!("LIMIT {}", cap + 1)
 }
 
 /// The merged measures of one group of [`source`]'s rows.

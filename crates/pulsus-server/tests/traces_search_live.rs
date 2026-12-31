@@ -164,8 +164,8 @@ fn request_with_headers(
     stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
 
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in extra {
-        head.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     let body_bytes = match body {
         Some((content_type, bytes)) => {
@@ -195,8 +195,8 @@ fn request_with_headers(
         .ok()?;
     let headers: HashMap<String, String> = lines
         .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
         })
         .collect();
 
@@ -252,8 +252,8 @@ fn spawn_ready(port: u16, db: &str, extra_env: &[(&str, &str)]) -> ChildGuard {
             std::env::var("PULSUS_TEST_CH_HTTP_PORT").unwrap_or_else(|_| "19123".to_string()),
         )
         .env("CLICKHOUSE_DB", db);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
+    for (name, value) in extra_env {
+        cmd.env(name, value);
     }
     let guard = ChildGuard(cmd.spawn().expect("spawn pulsusdb"));
 
@@ -312,15 +312,15 @@ fn kv_double(key: &str, value: f64) -> KeyValue {
     }
 }
 
-fn tid(n: u8) -> [u8; 16] {
+fn tid(number: u8) -> [u8; 16] {
     let mut id = [0u8; 16];
-    id[15] = n;
+    id[15] = number;
     id
 }
 
-fn sid(n: u8) -> [u8; 8] {
+fn sid(number: u8) -> [u8; 8] {
     let mut id = [0u8; 8];
-    id[7] = n;
+    id[7] = number;
     id
 }
 
@@ -411,23 +411,23 @@ fn checkout_resource() -> Vec<KeyValue> {
 // ---------------------------------------------------------------------
 
 /// Minimal percent-encoding for `q=` values.
-fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
+fn enc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
 }
 
-fn search(port: u16, q: &str, start_s: i64, end_s: i64, extra: &str, ctx: &str) -> RawResponse {
+fn search(port: u16, query: &str, start_s: i64, end_s: i64, extra: &str, ctx: &str) -> RawResponse {
     let path = format!(
         "/api/traces/v1/search?q={}&start={start_s}&end={end_s}{extra}",
-        enc(q)
+        enc(query)
     );
     let res = get(port, &path, ctx);
     assert_eq!(
@@ -499,13 +499,13 @@ fn ids(ns: &[u8]) -> BTreeSet<String> {
     ns.iter().map(|n| hex(&tid(*n))).collect()
 }
 
-fn assert_set(port: u16, q: &str, start_s: i64, end_s: i64, expected: &[u8], ctx: &str) {
-    let res = search(port, q, start_s, end_s, "", ctx);
+fn assert_set(port: u16, query: &str, start_s: i64, end_s: i64, expected: &[u8], ctx: &str) {
+    let res = search(port, query, start_s, end_s, "", ctx);
     let json = res.json(ctx);
     assert_eq!(
         trace_set(&json),
         ids(expected),
-        "{ctx}: exact trace-ID set for {q}\nbody: {json}"
+        "{ctx}: exact trace-ID set for {query}\nbody: {json}"
     );
     assert_metrics_block(&json, "complete", ctx);
 }
@@ -780,13 +780,13 @@ async fn search_semantics_against_real_clickhouse() {
     ingest(
         port,
         (1..=5)
-            .map(|n| {
+            .map(|number| {
                 span(
                     tid(15),
-                    sid(n),
+                    sid(number),
                     None,
                     "many",
-                    ts(base, 29 + n as i64),
+                    ts(base, 29 + number as i64),
                     10 * MS,
                     vec![],
                 )
@@ -1080,9 +1080,12 @@ async fn search_semantics_against_real_clickhouse() {
     // `{"intValue":"1"}` — the arm this assertion used to demand.
     let mut group_values: Vec<String> = sets
         .iter()
-        .map(|s| {
-            assert_eq!(s["matched"], 1, "each retries group has one matched span");
-            s["attributes"][0]["value"]["intValue"]
+        .map(|span| {
+            assert_eq!(
+                span["matched"], 1,
+                "each retries group has one matched span"
+            );
+            span["attributes"][0]["value"]["intValue"]
                 .as_str()
                 .unwrap_or_else(|| panic!("group attr intValue, body {json}"))
                 .to_string()
@@ -1346,7 +1349,7 @@ async fn negation_demands_a_boolean_where_truthiness_tolerates_a_string() {
 
     // The string-valued `a` is the fixture that makes this test able to
     // fail at all.
-    for (n, name, attrs) in [
+    for (number, name, attrs) in [
         (1u8, "a-string", vec![kv_str("a", "hello"), kv_int("b", 1)]),
         (2u8, "a-true", vec![kv_bool("a", true), kv_int("b", 1)]),
         (3u8, "a-false", vec![kv_bool("a", false), kv_int("b", 1)]),
@@ -1354,11 +1357,11 @@ async fn negation_demands_a_boolean_where_truthiness_tolerates_a_string() {
         ingest(
             port,
             vec![span(
-                tid(n),
+                tid(number),
                 sid(1),
                 None,
                 name,
-                ts(base, n as i64),
+                ts(base, number as i64),
                 MS,
                 attrs,
             )],
@@ -1425,7 +1428,7 @@ async fn negation_demands_a_boolean_where_truthiness_tolerates_a_string() {
     // 4. Issue #351: the match sets, over spans whose booleans are the
     //    only values in play. Seeded here rather than above so cases 1-3
     //    keep the string-`a` fixture that makes them able to fail.
-    for (n, name, attrs) in [
+    for (number, name, attrs) in [
         (4u8, "cd-tt", vec![kv_bool("c", true), kv_bool("d", true)]),
         (5u8, "cd-ff", vec![kv_bool("c", false), kv_bool("d", false)]),
         (6u8, "cd-tf", vec![kv_bool("c", true), kv_bool("d", false)]),
@@ -1435,11 +1438,11 @@ async fn negation_demands_a_boolean_where_truthiness_tolerates_a_string() {
         ingest(
             port,
             vec![span(
-                tid(n),
+                tid(number),
                 sid(1),
                 None,
                 name,
-                ts(base, n as i64),
+                ts(base, number as i64),
                 MS,
                 attrs,
             )],
@@ -1447,7 +1450,7 @@ async fn negation_demands_a_boolean_where_truthiness_tolerates_a_string() {
             name,
         );
     }
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (
             "{ !.c = !.d }",
             BTreeSet::from([hex(&tid(4)), hex(&tid(5))]),
@@ -1459,11 +1462,11 @@ async fn negation_demands_a_boolean_where_truthiness_tolerates_a_string() {
             "mixed-negation-differing-booleans",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
+        let res = search(port, query, w0, w1, "", ctx);
         assert_eq!(
             trace_set(&res.json(ctx)),
             expected,
-            "{ctx}: {q} must match the reference's span set"
+            "{ctx}: {query} must match the reference's span set"
         );
     }
 
@@ -1512,24 +1515,24 @@ async fn event_and_link_comparisons_match_any_event_over_real_clickhouse() {
     let base = now_s() - 3_600;
     let (w0, w1) = (base, base + 600);
 
-    for (n, name, a, events) in [
+    for (number, name, attrs, events) in [
         (1u8, "ev-last", "evZ", vec!["evX", "evY", "evZ"]),
         (2u8, "ev-first", "evP", vec!["evP", "evQ", "evR"]),
         (3u8, "ev-mid", "evM", vec!["ev1", "evM", "ev2"]),
         (4u8, "ev-none", "evNope", vec!["ev7", "ev8"]),
         (5u8, "ev-empty", "evX", vec![]),
     ] {
-        let start = ts(base, n as i64);
-        let mut s = span(
-            tid(n),
+        let start = ts(base, number as i64);
+        let mut sent_span = span(
+            tid(number),
             sid(1),
             None,
             name,
             start,
             MS,
-            vec![kv_str("a", a), kv_str("linked", &hex(&sid(0xAA)))],
+            vec![kv_str("a", attrs), kv_str("linked", &hex(&sid(0xAA)))],
         );
-        s.events = events
+        sent_span.events = events
             .iter()
             .enumerate()
             .map(
@@ -1543,7 +1546,7 @@ async fn event_and_link_comparisons_match_any_event_over_real_clickhouse() {
             .collect();
         // Two links on every span, the SECOND of which is the one `.linked`
         // names — so a first-link reading would return nothing here.
-        s.links = [sid(0xBB), sid(0xAA)]
+        sent_span.links = [sid(0xBB), sid(0xAA)]
             .iter()
             .map(|target| opentelemetry_proto::tonic::trace::v1::span::Link {
                 trace_id: tid(0xEE).to_vec(),
@@ -1551,10 +1554,10 @@ async fn event_and_link_comparisons_match_any_event_over_real_clickhouse() {
                 ..Default::default()
             })
             .collect();
-        ingest(port, vec![s], checkout_resource(), name);
+        ingest(port, vec![sent_span], checkout_resource(), name);
     }
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         // ANY event matches — including the LAST (span 1) and the MIDDLE
         // (span 3), which the reference's field-vs-field path misses.
         (
@@ -1590,8 +1593,8 @@ async fn event_and_link_comparisons_match_any_event_over_real_clickhouse() {
             "any-link-eq",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
-        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {q}");
+        let res = search(port, query, w0, w1, "", ctx);
+        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {query}");
     }
 
     // The literal form is unchanged and still index-served — the control
@@ -1614,7 +1617,7 @@ async fn event_and_link_comparisons_match_any_event_over_real_clickhouse() {
     // matches evZ. `!~` against a literal is any-match too (issue #493):
     // span 1's evX does not match, so span 1 is kept, and span 5, which
     // has no events, matches neither.
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (
             r#"{ event:name =~ "evZ" }"#,
             BTreeSet::from([hex(&tid(1))]),
@@ -1626,8 +1629,8 @@ async fn event_and_link_comparisons_match_any_event_over_real_clickhouse() {
             "regex-any-match-keeps-a-span-with-another-event",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
-        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {q}");
+        let res = search(port, query, w0, w1, "", ctx);
+        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {query}");
     }
 
     // The database this spawn created, dropped on the way out as well as
@@ -1672,8 +1675,8 @@ async fn a_wide_event_set_is_answered_in_the_database() {
 
     // ONE span carrying 400 distinct event names.
     let start = ts(base, 1);
-    let mut s = span(tid(1), sid(1), None, "ev-bulk", start, MS, vec![]);
-    s.events = (0..400u32)
+    let mut sent_span = span(tid(1), sid(1), None, "ev-bulk", start, MS, vec![]);
+    sent_span.events = (0..400u32)
         .map(|i| opentelemetry_proto::tonic::trace::v1::span::Event {
             time_unix_nano: start + u64::from(i) + 1,
             name: format!("evt-{i:04}"),
@@ -1681,7 +1684,12 @@ async fn a_wide_event_set_is_answered_in_the_database() {
             dropped_attributes_count: 0,
         })
         .collect();
-    ingest(port, vec![s], checkout_resource(), "wide event span");
+    ingest(
+        port,
+        vec![sent_span],
+        checkout_resource(),
+        "wide event span",
+    );
 
     // The control FIRST: the same store and budget answer 200 when the
     // query does not read the event values.
@@ -1814,21 +1822,24 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
             .cloned()
             .unwrap_or_default()
             .iter()
-            .map(|a| {
-                let v = &a["value"];
+            .map(|attribute| {
+                let value = &attribute["value"];
                 let tagged = ["stringValue", "intValue", "doubleValue", "boolValue"]
                     .iter()
                     .find_map(|arm| {
-                        v.get(*arm).map(|x| {
-                            let text = x
+                        value.get(*arm).map(|found| {
+                            let text = found
                                 .as_str()
                                 .map(str::to_string)
-                                .unwrap_or_else(|| x.to_string());
+                                .unwrap_or_else(|| found.to_string());
                             format!("{arm}={text}")
                         })
                     })
-                    .unwrap_or_else(|| format!("<no arm> {v}"));
-                (a["key"].as_str().unwrap_or_default().to_string(), tagged)
+                    .unwrap_or_else(|| format!("<no arm> {value}"));
+                (
+                    attribute["key"].as_str().unwrap_or_default().to_string(),
+                    tagged,
+                )
             })
             .collect()
     }
@@ -1849,19 +1860,19 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
     ];
     let observed: Vec<bool> = name_cases
         .iter()
-        .map(|(q, _)| {
-            let json = search(port, q, w0, w1, "", q).json(q);
+        .map(|(query, _)| {
+            let json = search(port, query, w0, w1, "", query).json(query);
             let spans = spans_of(&json);
-            assert!(!spans.is_empty(), "{q}: must match at least one span");
+            assert!(!spans.is_empty(), "{query}: must match at least one span");
             let present: Vec<bool> = spans.iter().map(|s| s.get("name").is_some()).collect();
             assert!(
                 present.iter().all(|p| *p == present[0]),
-                "{q}: every matched span answers the same way; got {present:?}"
+                "{query}: every matched span answers the same way; got {present:?}"
             );
             // Neither of the two wrong bodies is ever acceptable.
             let raw = serde_json::to_string(&json).expect("serialise");
-            assert!(!raw.contains("\"name\":null"), "{q}: {raw}");
-            assert!(!raw.contains("\"name\":\"\""), "{q}: {raw}");
+            assert!(!raw.contains("\"name\":null"), "{query}: {raw}");
+            assert!(!raw.contains("\"name\":\"\""), "{query}: {raw}");
             present[0]
         })
         .collect();
@@ -1873,8 +1884,8 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
     );
 
     // ---- AC3: the rule is per SPAN, not per query ----------------------
-    let q = r#"{ name = "slow-op" || span.http.method = "GET" }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
+    let query = r#"{ name = "slow-op" || span.http.method = "GET" }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
     let slow = span_by_id(&json, &hex(&sid(21)));
     assert_eq!(
         slow.get("name").and_then(|v| v.as_str()),
@@ -1899,8 +1910,8 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
     // The positive control: the SAME span, the SAME key, under a condition
     // that does match it. Absence above is the disjunction's doing, not a
     // key that never projects.
-    let q = r#"{ span.http.method = "DELETE" }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
+    let query = r#"{ span.http.method = "DELETE" }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
     assert_eq!(
         attrs_of(&span_by_id(&json, &hex(&sid(21)))),
         vec![("http.method".to_string(), "stringValue=DELETE".to_string())],
@@ -1919,22 +1930,22 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
         r#"{} | select(span:id)"#,
         r#"{} | select(trace:id)"#,
     ];
-    for q in envelope {
-        let json = search(port, q, w0, w1, "", q).json(q);
-        for s in spans_of(&json) {
+    for query in envelope {
+        let json = search(port, query, w0, w1, "", query).json(query);
+        for found in spans_of(&json) {
             assert!(
-                s.get("attributes").is_none(),
-                "{q}: an envelope field must never become an attribute, span {s}"
+                found.get("attributes").is_none(),
+                "{query}: an envelope field must never become an attribute, span {found}"
             );
         }
     }
     // `name` in BOTH positions: it fills the response's own `name` field
     // and never an `attributes` entry.
-    for q in [r#"{ name = "GET /pay" }"#, r#"{} | select(name)"#] {
-        let json = search(port, q, w0, w1, "", q).json(q);
-        for s in spans_of(&json) {
-            assert!(s.get("name").is_some(), "{q}: {s}");
-            assert!(s.get("attributes").is_none(), "{q}: {s}");
+    for query in [r#"{ name = "GET /pay" }"#, r#"{} | select(name)"#] {
+        let json = search(port, query, w0, w1, "", query).json(query);
+        for found in spans_of(&json) {
+            assert!(found.get("name").is_some(), "{query}: {found}");
+            assert!(found.get("attributes").is_none(), "{query}: {found}");
         }
     }
     // `{} | select(span:id)` stays byte-identical to `{}` — the existing
@@ -1954,8 +1965,8 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
 
     // ---- the projection's own value classes, on the wire ---------------
     // The scope collision: two entries under ONE key, never de-duplicated.
-    let q = r#"{ span.foo = "S-span" && resource.foo = "R-resource" }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
+    let query = r#"{ span.foo = "S-span" && resource.foo = "R-resource" }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
     let mut pairs = attrs_of(&span_by_id(&json, &hex(&sid(1))));
     pairs.sort();
     assert_eq!(
@@ -1970,8 +1981,8 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
     // query's pattern. An implementation that reused the probe literal for
     // a regex probe would emit `GE.*|PO.*` on both spans and pass every
     // other case here.
-    let q = r#"{ span.http.method =~ "GE.*|PO.*" }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
+    let query = r#"{ span.http.method =~ "GE.*|PO.*" }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
     for (id, want) in [(sid(1), "GET"), (sid(2), "POST"), (sid(11), "GET")] {
         assert_eq!(
             attrs_of(&span_by_id(&json, &hex(&id))),
@@ -1980,28 +1991,28 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
         );
     }
     // An empty attribute VALUE is emitted; an empty NAME is omitted.
-    let q = r#"{ span.note = "" }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
-    let s = span_by_id(&json, &hex(&sid(1)));
+    let query = r#"{ span.note = "" }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
+    let found = span_by_id(&json, &hex(&sid(1)));
     assert_eq!(
-        attrs_of(&s),
+        attrs_of(&found),
         vec![("note".to_string(), "stringValue=".to_string())],
         "an empty value is a value, not an absence, body {json}"
     );
-    assert!(s.get("name").is_none(), "body {json}");
+    assert!(found.get("name").is_none(), "body {json}");
     // Issue #510: a numeric attribute renders in the arm the SENDER
     // STORED it as. It rendered `{"stringValue":"500"}` before, where the
     // reference sends `{"intValue":"500"}`.
-    let q = r#"{ span.http.status_code >= 500 }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
+    let query = r#"{ span.http.status_code >= 500 }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
     assert_eq!(
         attrs_of(&span_by_id(&json, &hex(&sid(1)))),
         vec![("http.status_code".to_string(), "intValue=500".to_string())],
         "body {json}"
     );
     // A condition and a `select()` of the SAME field dedupe to ONE entry.
-    let q = r#"{ span.http.method = "GET" } | select(span.http.method)"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
+    let query = r#"{ span.http.method = "GET" } | select(span.http.method)"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
     assert_eq!(
         attrs_of(&span_by_id(&json, &hex(&sid(1)))),
         vec![("http.method".to_string(), "stringValue=GET".to_string())],
@@ -2014,8 +2025,8 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
     // only this suite reads the rendered body.
     // `spss=10` because this matches all FOUR spans and the route's
     // default spans-per-spanset is 3.
-    let q = r#"{ span.http.method = span.http.method }"#;
-    let json = search(port, q, w0, w1, "&spss=10", q).json(q);
+    let query = r#"{ span.http.method = span.http.method }"#;
+    let json = search(port, query, w0, w1, "&spss=10", query).json(query);
     for (id, want) in [
         (sid(1), "GET"),
         (sid(2), "POST"),
@@ -2028,33 +2039,33 @@ async fn the_matched_span_projection_follows_the_reference_rule() {
             "a same-field comparison projects the compared field, body {json}"
         );
     }
-    let q = "{ name = name }";
-    let json = search(port, q, w0, w1, "&spss=10", q).json(q);
+    let query = "{ name = name }";
+    let json = search(port, query, w0, w1, "&spss=10", query).json(query);
     assert_eq!(
         spans_of(&json).len(),
         4,
-        "{q}: every span matches, body {json}"
+        "{query}: every span matches, body {json}"
     );
-    for s in spans_of(&json) {
+    for found in spans_of(&json) {
         assert!(
-            s.get("name").is_some(),
-            "{q}: `name` fills the response's own field, span {s}"
+            found.get("name").is_some(),
+            "{query}: `name` fills the response's own field, span {found}"
         );
         assert!(
-            s.get("attributes").is_none(),
-            "{q}: …and never an attributes entry, span {s}"
+            found.get("attributes").is_none(),
+            "{query}: …and never an attributes entry, span {found}"
         );
     }
     // The wave-2 gap, pinned as OUR behaviour so a later wave has a diff
     // to move: a negated attribute leaf projects nothing (the reference
     // emits the span's stored value; ledger row
     // `traceql-matched-span-negated-attribute-value-absent`).
-    let q = r#"{ span.http.method != "GET" }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
-    for s in spans_of(&json) {
+    let query = r#"{ span.http.method != "GET" }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
+    for found in spans_of(&json) {
         assert!(
-            s.get("attributes").is_none(),
-            "wave-2: a negated attribute leaf projects nothing, span {s}"
+            found.get("attributes").is_none(),
+            "wave-2: a negated attribute leaf projects nothing, span {found}"
         );
     }
 
@@ -2132,15 +2143,15 @@ async fn a_regex_leaf_loses_a_candidate_in_the_database_before_the_evaluator_see
         "seed #492 the ASCII-digit trace",
     );
 
-    let q = r#"{ name =~ "\\d" }"#;
-    let json = search(port, q, w0, w1, "", q).json(q);
+    let query = r#"{ name =~ "\\d" }"#;
+    let json = search(port, query, w0, w1, "", query).json(query);
     let traces = json["traces"].as_array().cloned().unwrap_or_default();
 
     // 1. one trace comes back.
     assert_eq!(
         traces.len(),
         1,
-        "{q}: exactly one trace, got {}",
+        "{query}: exactly one trace, got {}",
         serde_json::to_string(&json).unwrap_or_default()
     );
 
@@ -2148,10 +2159,10 @@ async fn a_regex_leaf_loses_a_candidate_in_the_database_before_the_evaluator_see
     //    merge break trips: with both spans in one trace the answer is 2.
     let matched = json["traces"][0]["spanSets"][0]["matched"]
         .as_u64()
-        .unwrap_or_else(|| panic!("{q}: no matched count in {json}"));
+        .unwrap_or_else(|| panic!("{query}: no matched count in {json}"));
     assert_eq!(
         matched, 1,
-        "{q}: the Unicode-digit span must be eliminated in the DATABASE, before the evaluator \
+        "{query}: the Unicode-digit span must be eliminated in the DATABASE, before the evaluator \
          can re-accept it; got matched={matched} in {json}"
     );
 
@@ -2159,7 +2170,7 @@ async fn a_regex_leaf_loses_a_candidate_in_the_database_before_the_evaluator_see
     assert_eq!(
         json["traces"][0]["traceID"].as_str(),
         Some(hex(&tid(2)).as_str()),
-        "{q}: the surviving trace is the ASCII one, in {json}"
+        "{query}: the surviving trace is the ASCII one, in {json}"
     );
     let spans = json["traces"][0]["spanSets"][0]["spans"]
         .as_array()
@@ -2172,12 +2183,12 @@ async fn a_regex_leaf_loses_a_candidate_in_the_database_before_the_evaluator_see
     assert_eq!(
         names,
         vec!["4"],
-        "{q}: the surviving span's identity, in {json}"
+        "{query}: the surviving span's identity, in {json}"
     );
     assert_eq!(
         spans[0]["spanID"].as_str(),
         Some(hex(&sid(2)).as_str()),
-        "{q}: the surviving span's id, in {json}"
+        "{query}: the surviving span's id, in {json}"
     );
 
     // The control that says the query is not simply matching nothing:
@@ -2229,8 +2240,8 @@ async fn the_traces_search_route_answers_the_explain_header() {
         "seed #492 explain corpus",
     );
 
-    let q = r#"{ resource.service.name = "explain-checkout" }"#;
-    let path = format!("/api/traces/v1/search?q={}&start={w0}&end={w1}", enc(q));
+    let query = r#"{ resource.service.name = "explain-checkout" }"#;
+    let path = format!("/api/traces/v1/search?q={}&start={w0}&end={w1}", enc(query));
 
     // Without the header: no `explain` key at all.
     let plain_raw = get(port, &path, "explain: no header");
@@ -2336,7 +2347,7 @@ async fn an_attribute_condition_tests_the_element_the_span_resolves_to() {
 
     // Traces 1-5 and 7 carry the `checkout` resource; trace 6 carries the
     // `k` at RESOURCE scope, which is the only way to put it there.
-    for (n, name, attrs) in [
+    for (number, name, attrs) in [
         (1u8, "no-k", vec![kv_str("other", "z")]),
         (2u8, "k-x", vec![kv_str("k", "x")]),
         (3u8, "k-x-then-y", vec![kv_str("k", "x"), kv_str("k", "y")]),
@@ -2344,8 +2355,16 @@ async fn an_attribute_condition_tests_the_element_the_span_resolves_to() {
         (5u8, "j-x", vec![kv_str("j", "x")]),
         (7u8, "k-y-j-x", vec![kv_str("k", "y"), kv_str("j", "x")]),
     ] {
-        let s = span(tid(n), sid(1), None, name, ts(base, n as i64), MS, attrs);
-        ingest(port, vec![s], checkout_resource(), name);
+        let sent_span = span(
+            tid(number),
+            sid(1),
+            None,
+            name,
+            ts(base, number as i64),
+            MS,
+            attrs,
+        );
+        ingest(port, vec![sent_span], checkout_resource(), name);
     }
     let s6 = span(tid(6), sid(1), None, "res-k-x", ts(base, 6), MS, vec![]);
     ingest(
@@ -2355,7 +2374,7 @@ async fn an_attribute_condition_tests_the_element_the_span_resolves_to() {
         "res-k-x",
     );
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (r#"{ span.k = "x" }"#, ids(&[2, 3]), "span-k-eq-x"),
         (r#"{ span.k != "x" }"#, ids(&[4, 7]), "span-k-neq-x"),
         (r#"{ .k = "x" }"#, ids(&[2, 3, 6]), "unscoped-k-eq-x"),
@@ -2367,9 +2386,9 @@ async fn an_attribute_condition_tests_the_element_the_span_resolves_to() {
             "span-k-re-x-or-j-eq-x",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
-        assert_eq!(res.status, 200, "{ctx}: {q} must answer 200");
-        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {q}");
+        let res = search(port, query, w0, w1, "", ctx);
+        assert_eq!(res.status, 200, "{ctx}: {query} must answer 200");
+        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {query}");
     }
 
     // Criterion 14 — **a span the probe did not match contributes no
@@ -2444,7 +2463,7 @@ async fn a_numeric_condition_tests_the_located_element_and_nothing_further() {
     let base = now_s() - 3_600;
     let (w0, w1) = (base, base + 600);
 
-    for (n, name, attrs) in [
+    for (number, name, attrs) in [
         (1u8, "port-string", vec![kv_str("port", "8080")]),
         (
             2u8,
@@ -2452,11 +2471,19 @@ async fn a_numeric_condition_tests_the_located_element_and_nothing_further() {
             vec![kv_str("m", "bad"), kv_int("m", 400)],
         ),
     ] {
-        let s = span(tid(n), sid(1), None, name, ts(base, n as i64), MS, attrs);
-        ingest(port, vec![s], checkout_resource(), name);
+        let sent_span = span(
+            tid(number),
+            sid(1),
+            None,
+            name,
+            ts(base, number as i64),
+            MS,
+            attrs,
+        );
+        ingest(port, vec![sent_span], checkout_resource(), name);
     }
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         // Issue #591 part 3, section 7: typed comparisons do not cross
         // types (R11, `docs/TraceQL/functional-requirements.md`), so a
         // number no longer matches the stored string "8080". This query
@@ -2481,9 +2508,9 @@ async fn a_numeric_condition_tests_the_located_element_and_nothing_further() {
             "the-located-element-is-the-first-one-the-sender-wrote",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
-        assert_eq!(res.status, 200, "{ctx}: {q} must answer 200");
-        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {q}");
+        let res = search(port, query, w0, w1, "", ctx);
+        assert_eq!(res.status, 200, "{ctx}: {query} must answer 200");
+        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {query}");
     }
 
     drop_db(db).await;
@@ -2586,9 +2613,9 @@ async fn an_event_or_link_condition_matches_any_element_in_both_directions() {
     // last. A locate-then-test arm on the event scope would answer
     // nothing at all here.
     for code in ["c1", "c2", "c3"] {
-        let q = format!(r#"{{ event.code = "{code}" }}"#);
+        let query = format!(r#"{{ event.code = "{code}" }}"#);
         let ctx = format!("event-code-eq-{code}");
-        let res = search(port, &q, w0, w1, "", &ctx);
+        let res = search(port, &query, w0, w1, "", &ctx);
         assert_eq!(
             trace_set(&res.json(&ctx)),
             ids(&[1]),
@@ -2596,9 +2623,9 @@ async fn an_event_or_link_condition_matches_any_element_in_both_directions() {
         );
     }
     for lk in ["l1", "l2"] {
-        let q = format!(r#"{{ link.lk = "{lk}" }}"#);
+        let query = format!(r#"{{ link.lk = "{lk}" }}"#);
         let ctx = format!("link-lk-eq-{lk}");
-        let res = search(port, &q, l0, l1, "", &ctx);
+        let res = search(port, &query, l0, l1, "", &ctx);
         assert_eq!(
             trace_set(&res.json(&ctx)),
             ids(&[4]),
@@ -2608,12 +2635,12 @@ async fn an_event_or_link_condition_matches_any_element_in_both_directions() {
 
     // The negated direction, as the reference answers it (issue #493): a
     // span with any event whose `code` differs, and no span without one.
-    for (q, ctx) in [
+    for (query, ctx) in [
         (r#"{ event.code != "c3" }"#, "event-code-neq-c3"),
         (r#"{ event.code != "zz" }"#, "event-code-neq-zz"),
         (r#"{ event.code !~ "c3" }"#, "event-code-nre-c3"),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
+        let res = search(port, query, w0, w1, "", ctx);
         assert_eq!(
             trace_set(&res.json(ctx)),
             ids(&[1]),
@@ -2656,13 +2683,13 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
     let (w0, w1) = (base, base + 600);
 
     // Six traces, one span each.
-    for n in 1..=6u8 {
-        let s = span(
-            tid(n),
+    for number in 1..=6u8 {
+        let sent_span = span(
+            tid(number),
             sid(1),
             None,
             "op",
-            ts(base, n as i64),
+            ts(base, number as i64),
             MS,
             vec![
                 kv_str("k", "x"),
@@ -2674,7 +2701,7 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
                 kv_int("retries", 3),
             ],
         );
-        ingest(port, vec![s], checkout_resource(), "counted");
+        ingest(port, vec![sent_span], checkout_resource(), "counted");
     }
 
     let admin = pulsus_clickhouse::ChClient::new(live_db::conn_config("default"))
@@ -2683,7 +2710,8 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
 
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug, Clone, Copy)]
     struct CountRow {
-        n: u64,
+        #[serde(rename = "n")]
+        count: u64,
     }
 
     async fn flush(admin: &pulsus_clickhouse::ChClient) {
@@ -2715,7 +2743,7 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
             .query_stream::<CountRow>(&sql, &pulsus_clickhouse::QuerySettings::new())
             .await
             .expect("count finished statements");
-        stream.next().await.expect("a row").expect("decode").n
+        stream.next().await.expect("a row").expect("decode").count
     }
 
     // The count, read across a one-second quiet period after the request
@@ -2730,9 +2758,9 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
         let mut readings: Vec<(Duration, u64)> = Vec::new();
         loop {
             flush(admin).await;
-            let n = finished_statements(admin, db, since_us).await;
+            let finished = finished_statements(admin, db, since_us).await;
             let at = opened.elapsed();
-            readings.push((at, n));
+            readings.push((at, finished));
             if at >= window {
                 break;
             }
@@ -2763,7 +2791,7 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
 
     // `(query, how many statements a build reading each condition, field
     // or argument on its own would send beyond the two)`.
-    for (q, extra) in [
+    for (query, extra) in [
         (r#"{ span.k = "x" }"#, 1usize),
         (r#"{ span.k = "x" && span.j = "x" }"#, 2usize),
         // Issue #558 criterion 10: no attribute CONDITION at all —
@@ -2777,7 +2805,7 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
     ] {
         // (b) the product's own census.
         let ctx = format!("explain-stages-plus-{extra}");
-        let path = format!("/api/traces/v1/search?q={}&start={w0}&end={w1}", enc(q));
+        let path = format!("/api/traces/v1/search?q={}&start={w0}&end={w1}", enc(query));
         let raw = request_with_headers(port, "GET", &path, None, &[("X-Pulsus-Explain", "1")])
             .unwrap_or_else(|| panic!("{ctx}: the explained request must be reachable"));
         assert_eq!(
@@ -2798,15 +2826,15 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
         assert_eq!(
             stages,
             vec!["search_slice".to_string(), "search_statement".to_string()],
-            "{ctx}: {q} must push the slice and the whole-window statement alone: {body}"
+            "{ctx}: {query} must push the slice and the whole-window statement alone: {body}"
         );
 
         // (c) what the database finished. The window opens just before
         // the request and the search runs UNEXPLAINED, so the explained
         // run above cannot contribute to it.
         let since = since_us();
-        let res = search(port, q, w0, w1, "", &ctx);
-        assert_eq!(res.status, 200, "{ctx}: {q} must answer 200");
+        let res = search(port, query, w0, w1, "", &ctx);
+        assert_eq!(res.status, 200, "{ctx}: {query} must answer 200");
         assert_eq!(
             trace_set(&res.json(&ctx)).len(),
             6,
@@ -2815,7 +2843,7 @@ async fn one_request_with_an_attribute_condition_sends_the_statement_alone() {
         assert_eq!(
             settled(&admin, db, since).await,
             2,
-            "{ctx}: {q} — the slice and the whole-window statement. A build reading each \
+            "{ctx}: {query} — the slice and the whole-window statement. A build reading each \
              condition, field or argument on its own would count {}",
             2 + extra
         );
@@ -2864,7 +2892,7 @@ async fn an_unscoped_condition_reaches_five_attribute_scopes_and_no_intrinsic_on
     let (w0, w1) = (base, base + 600);
     let start = ts(base, 1);
 
-    let mut s = span(
+    let mut sent_span = span(
         tid(1),
         sid(1),
         None,
@@ -2873,13 +2901,13 @@ async fn an_unscoped_condition_reaches_five_attribute_scopes_and_no_intrinsic_on
         MS,
         vec![kv_str("sonly", "s")],
     );
-    s.events = vec![opentelemetry_proto::tonic::trace::v1::span::Event {
+    sent_span.events = vec![opentelemetry_proto::tonic::trace::v1::span::Event {
         time_unix_nano: start + 1_000_000,
         name: "evQ".to_string(),
         attributes: vec![kv_str("code", "c3")],
         dropped_attributes_count: 0,
     }];
-    s.links = vec![opentelemetry_proto::tonic::trace::v1::span::Link {
+    sent_span.links = vec![opentelemetry_proto::tonic::trace::v1::span::Link {
         trace_id: tid(0xEE).to_vec(),
         span_id: sid(0xAA).to_vec(),
         attributes: vec![kv_str("lk", "l2")],
@@ -2903,7 +2931,7 @@ async fn an_unscoped_condition_reaches_five_attribute_scopes_and_no_intrinsic_on
                     attributes: vec![kv_str("ionly", "i")],
                     dropped_attributes_count: 0,
                 }),
-                spans: vec![s],
+                spans: vec![sent_span],
                 schema_url: String::new(),
             }],
             schema_url: String::new(),
@@ -2924,7 +2952,7 @@ async fn an_unscoped_condition_reaches_five_attribute_scopes_and_no_intrinsic_on
     );
     live_db::settle_pushed_spans(port, &pushed_keys(&req), "the five-scope ingest");
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (
             r#"{ .ronly = "r" }"#,
             ids(&[1]),
@@ -2960,9 +2988,9 @@ async fn an_unscoped_condition_reaches_five_attribute_scopes_and_no_intrinsic_on
             "the-intrinsic-form-of-the-same-value",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
-        assert_eq!(res.status, 200, "{ctx}: {q} must answer 200");
-        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {q}");
+        let res = search(port, query, w0, w1, "", ctx);
+        assert_eq!(res.status, 200, "{ctx}: {query} must answer 200");
+        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {query}");
     }
 
     drop_db(db).await;
@@ -2996,21 +3024,24 @@ fn tagged_attrs(span: &serde_json::Value) -> Vec<(String, String)> {
         .cloned()
         .unwrap_or_default()
         .iter()
-        .map(|a| {
-            let v = &a["value"];
+        .map(|attribute| {
+            let value = &attribute["value"];
             let tagged = ["stringValue", "intValue", "doubleValue", "boolValue"]
                 .iter()
                 .find_map(|arm| {
-                    v.get(*arm).map(|x| {
-                        let text = x
+                    value.get(*arm).map(|found| {
+                        let text = found
                             .as_str()
                             .map(str::to_string)
-                            .unwrap_or_else(|| x.to_string());
+                            .unwrap_or_else(|| found.to_string());
                         format!("{arm}={text}")
                     })
                 })
-                .unwrap_or_else(|| format!("<no arm> {v}"));
-            (a["key"].as_str().unwrap_or_default().to_string(), tagged)
+                .unwrap_or_else(|| format!("<no arm> {value}"));
+            (
+                attribute["key"].as_str().unwrap_or_default().to_string(),
+                tagged,
+            )
         })
         .collect()
 }
@@ -3060,7 +3091,7 @@ async fn a_repeated_attribute_key_resolves_to_one_element_value_and_kind() {
     let base = now_s() - 3_600;
     let (w0, w1) = (base, base + 600);
 
-    for (n, name, attrs) in [
+    for (number, name, attrs) in [
         (
             1u8,
             "dup-7-then-5",
@@ -3074,8 +3105,16 @@ async fn a_repeated_attribute_key_resolves_to_one_element_value_and_kind() {
         (4u8, "e-empty", vec![kv_str("e", "")]),
         (5u8, "no-attrs", vec![]),
     ] {
-        let s = span(tid(n), sid(1), None, name, ts(base, n as i64), MS, attrs);
-        ingest(port, vec![s], checkout_resource(), name);
+        let sent_span = span(
+            tid(number),
+            sid(1),
+            None,
+            name,
+            ts(base, number as i64),
+            MS,
+            attrs,
+        );
+        ingest(port, vec![sent_span], checkout_resource(), name);
     }
     // Trace 2 needs `k` at BOTH scopes, and a resource attribute is the
     // only way to put one there.
@@ -3108,15 +3147,15 @@ async fn a_repeated_attribute_key_resolves_to_one_element_value_and_kind() {
          not whichever row an aggregate reached: {json}"
     );
     // Every other trace carries no `dup` and renders no entry for it.
-    for n in [2u8, 3, 4, 5] {
-        let other = spans_of_trace(&json, &hex(&tid(n)), ctx);
+    for number in [2u8, 3, 4, 5] {
+        let other = spans_of_trace(&json, &hex(&tid(number)), ctx);
         assert!(
             !tagged_attrs(&other[0]).iter().any(|(k, _)| k == "dup"),
-            "{ctx}: trace {n} carries no dup, so it projects no dup entry: {json}"
+            "{ctx}: trace {number} carries no dup, so it projects no dup entry: {json}"
         );
     }
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (r#"{ } | avg(span.dup) > 6"#, ids(&[1]), "dup-avg-gt-6"),
         (
             r#"{ } | avg(span.dup) > 7"#,
@@ -3127,9 +3166,9 @@ async fn a_repeated_attribute_key_resolves_to_one_element_value_and_kind() {
         (r#"{ } | avg(span.n) > 0"#, BTreeSet::new(), "n-avg-gt-0"),
         (r#"{ } | select(span.e)"#, ids(&[1, 2, 3, 4, 5]), "e-select"),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
-        assert_eq!(res.status, 200, "{ctx}: {q} must answer 200");
-        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {q}");
+        let res = search(port, query, w0, w1, "", ctx);
+        assert_eq!(res.status, 200, "{ctx}: {query} must answer 200");
+        assert_eq!(trace_set(&res.json(ctx)), expected, "{ctx}: {query}");
     }
 
     let ctx = "dup-by";
@@ -3226,14 +3265,14 @@ async fn an_unscoped_value_read_skips_the_reserved_intrinsic_scopes() {
     let (w0, w1) = (base, base + 600);
     let start = ts(base, 1);
 
-    let mut s = span(tid(1), sid(1), None, "only-an-event", start, MS, vec![]);
-    s.events = vec![opentelemetry_proto::tonic::trace::v1::span::Event {
+    let mut sent_span = span(tid(1), sid(1), None, "only-an-event", start, MS, vec![]);
+    sent_span.events = vec![opentelemetry_proto::tonic::trace::v1::span::Event {
         time_unix_nano: start + 1_000_000,
         name: "evQ".to_string(),
         attributes: vec![],
         dropped_attributes_count: 0,
     }];
-    ingest(port, vec![s], checkout_resource(), "only-an-event");
+    ingest(port, vec![sent_span], checkout_resource(), "only-an-event");
 
     let ctx = "unscoped-name-value";
     let res = search(port, r#"{ } | select(.name)"#, w0, w1, "", ctx);
@@ -3289,7 +3328,7 @@ async fn a_mixed_projection_reads_every_field_from_its_own_element() {
     let base = now_s() - 3_600;
     let (w0, w1) = (base, base + 600);
 
-    let s = span(
+    let sent_span = span(
         tid(1),
         sid(1),
         None,
@@ -3307,17 +3346,17 @@ async fn a_mixed_projection_reads_every_field_from_its_own_element() {
     );
     ingest(
         port,
-        vec![s],
+        vec![sent_span],
         vec![kv_str("service.name", "checkout"), kv_str("c", "R")],
         "mixed",
     );
 
     let ctx = "mixed-projection";
-    let q = r#"{ } | select(span.a) | select(.c) | avg(span.b) > 1 | avg(span.d) > 1"#;
-    let res = search(port, q, w0, w1, "", ctx);
-    assert_eq!(res.status, 200, "{ctx}: {q}");
+    let query = r#"{ } | select(span.a) | select(.c) | avg(span.b) > 1 | avg(span.d) > 1"#;
+    let res = search(port, query, w0, w1, "", ctx);
+    assert_eq!(res.status, 200, "{ctx}: {query}");
     let json = res.json(ctx);
-    assert_eq!(trace_set(&json), ids(&[1]), "{ctx}: {q}");
+    assert_eq!(trace_set(&json), ids(&[1]), "{ctx}: {query}");
     let spans = spans_of_trace(&json, &hex(&tid(1)), ctx);
     let mut got = tagged_attrs(&spans[0]);
     got.sort();
@@ -3386,10 +3425,10 @@ async fn a_mixed_projection_reads_every_field_from_its_own_element() {
 /// Bucketing-independent on purpose: what these tests are about is WHICH
 /// spans matched, and a count that had to agree on a bucket axis as well
 /// would fail for two reasons at once.
-fn metrics_total(port: u16, q: &str, start_s: i64, end_s: i64, ctx: &str) -> f64 {
+fn metrics_total(port: u16, query: &str, start_s: i64, end_s: i64, ctx: &str) -> f64 {
     let path = format!(
         "/api/traces/v1/metrics/query_range?q={}&start={start_s}&end={end_s}&step=60",
-        enc(&format!("{q} | count_over_time()"))
+        enc(&format!("{query} | count_over_time()"))
     );
     let res = get(port, &path, ctx);
     assert_eq!(
@@ -3458,7 +3497,7 @@ async fn a_metrics_attribute_condition_tests_the_element_the_span_resolves_to() 
     let base = now_s() - 3_600;
     let (w0, w1) = (base, base + 600);
 
-    for (n, name, attrs) in [
+    for (number, name, attrs) in [
         (1u8, "no-k", vec![kv_str("other", "z")]),
         (2u8, "k-x", vec![kv_str("k", "x")]),
         (3u8, "k-x-then-y", vec![kv_str("k", "x"), kv_str("k", "y")]),
@@ -3471,8 +3510,16 @@ async fn a_metrics_attribute_condition_tests_the_element_the_span_resolves_to() 
         ),
         (8u8, "n-400", vec![kv_int("n", 400)]),
     ] {
-        let s = span(tid(n), sid(1), None, name, ts(base, n as i64), MS, attrs);
-        ingest(port, vec![s], checkout_resource(), name);
+        let sent_span = span(
+            tid(number),
+            sid(1),
+            None,
+            name,
+            ts(base, number as i64),
+            MS,
+            attrs,
+        );
+        ingest(port, vec![sent_span], checkout_resource(), name);
     }
     // Trace 6 carries `k` at RESOURCE scope, which is the only way to put
     // it there.
@@ -3484,7 +3531,7 @@ async fn a_metrics_attribute_condition_tests_the_element_the_span_resolves_to() 
         "res-k-x",
     );
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (r#"{ span.k = "x" }"#, ids(&[2, 3]), "span-k-eq-x"),
         (r#"{ span.k != "x" }"#, ids(&[4]), "span-k-neq-x"),
         (r#"{ .k = "x" }"#, ids(&[2, 3, 6]), "unscoped-k-eq-x"),
@@ -3494,18 +3541,18 @@ async fn a_metrics_attribute_condition_tests_the_element_the_span_resolves_to() 
         (r#"{ span.n != 400 }"#, BTreeSet::new(), "span-n-neq-400"),
         (r#"{ span.n = 0 }"#, BTreeSet::new(), "span-n-eq-0"),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
-        assert_eq!(res.status, 200, "{ctx}: {q} must answer 200 on search");
+        let res = search(port, query, w0, w1, "", ctx);
+        assert_eq!(res.status, 200, "{ctx}: {query} must answer 200 on search");
         assert_eq!(
             trace_set(&res.json(ctx)),
             expected,
-            "{ctx}: the SEARCH route's trace set for {q}"
+            "{ctx}: the SEARCH route's trace set for {query}"
         );
-        let total = metrics_total(port, q, w0, w1, ctx);
+        let total = metrics_total(port, query, w0, w1, ctx);
         assert_eq!(
             total,
             expected.len() as f64,
-            "{ctx}: the METRICS route counted {total} spans for {q} where the search route \
+            "{ctx}: the METRICS route counted {total} spans for {query} where the search route \
              returned {} traces — the two routes must answer one filter the same way",
             expected.len()
         );
@@ -3540,8 +3587,8 @@ async fn an_event_condition_matches_any_event_on_the_metrics_route_too() {
     let base = now_s() - 3_600;
     let (w0, w1) = (base, base + 600);
 
-    let mut s = span(tid(1), sid(1), None, "evented", ts(base, 1), MS, vec![]);
-    s.events = (1..=3)
+    let mut sent_span = span(tid(1), sid(1), None, "evented", ts(base, 1), MS, vec![]);
+    sent_span.events = (1..=3)
         .map(|i| opentelemetry_proto::tonic::trace::v1::span::Event {
             time_unix_nano: ts(base, 1) + i,
             name: format!("ev{i}"),
@@ -3549,9 +3596,9 @@ async fn an_event_condition_matches_any_event_on_the_metrics_route_too() {
             dropped_attributes_count: 0,
         })
         .collect();
-    ingest(port, vec![s], checkout_resource(), "evented");
+    ingest(port, vec![sent_span], checkout_resource(), "evented");
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (
             r#"{ event.exception.type = "E2" }"#,
             ids(&[1]),
@@ -3563,17 +3610,17 @@ async fn an_event_condition_matches_any_event_on_the_metrics_route_too() {
             "event-neq-E2",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
+        let res = search(port, query, w0, w1, "", ctx);
         assert_eq!(
             trace_set(&res.json(ctx)),
             expected,
-            "{ctx}: the SEARCH route's trace set for {q}"
+            "{ctx}: the SEARCH route's trace set for {query}"
         );
-        let total = metrics_total(port, q, w0, w1, ctx);
+        let total = metrics_total(port, query, w0, w1, ctx);
         assert_eq!(
             total,
             expected.len() as f64,
-            "{ctx}: the METRICS route counted {total} for {q} against the search route's {} \
+            "{ctx}: the METRICS route counted {total} for {query} against the search route's {} \
              traces",
             expected.len()
         );
@@ -3614,23 +3661,23 @@ async fn a_comparison_whose_outer_filter_is_an_attribute_condition_answers() {
 
     // Four spans, all `env=prod` so the outer filter admits them; two
     // carry `http.status_code=500`, which is the selection.
-    for (n, code) in [(1u8, "500"), (2u8, "500"), (3u8, "200"), (4u8, "200")] {
-        let s = span(
-            tid(n),
+    for (number, code) in [(1u8, "500"), (2u8, "500"), (3u8, "200"), (4u8, "200")] {
+        let sent_span = span(
+            tid(number),
             sid(1),
             None,
             "cmp",
-            ts(base, n as i64),
+            ts(base, number as i64),
             MS,
             vec![kv_str("env", "prod"), kv_str("http.status_code", code)],
         );
-        ingest(port, vec![s], checkout_resource(), "cmp");
+        ingest(port, vec![sent_span], checkout_resource(), "cmp");
     }
 
-    let q = r#"{ span.env = "prod" } | compare({ span.http.status_code = "500" })"#;
+    let query = r#"{ span.env = "prod" } | compare({ span.http.status_code = "500" })"#;
     let path = format!(
         "/api/traces/v1/metrics/query_range?q={}&start={w0}&end={w1}&step=60",
-        enc(q)
+        enc(query)
     );
     let ctx = "compare-outer-attr";
     let res = get(port, &path, ctx);
@@ -3656,16 +3703,16 @@ async fn a_comparison_whose_outer_filter_is_an_attribute_condition_answers() {
     let total_of = |meta: &str| -> f64 {
         series
             .iter()
-            .filter(|s| {
-                s["labels"].as_array().is_some_and(|labels| {
+            .filter(|series| {
+                series["labels"].as_array().is_some_and(|labels| {
                     labels.iter().any(|l| {
                         l["key"].as_str() == Some("__meta_type")
                             && l["value"]["stringValue"].as_str() == Some(meta)
                     })
                 })
             })
-            .filter(|s| {
-                s["labels"].as_array().is_some_and(|labels| {
+            .filter(|series| {
+                series["labels"].as_array().is_some_and(|labels| {
                     labels.iter().any(|l| {
                         l["key"].as_str() == Some("span.http.status_code")
                             && l["value"]["stringValue"].as_str() == Some("500")
@@ -3728,7 +3775,7 @@ async fn an_unscoped_key_resolves_to_the_span_scope_on_both_routes() {
     let base = now_s() - 3_600;
     let (w0, w1) = (base, base + 600);
 
-    let s = span(
+    let sent_span = span(
         tid(1),
         sid(1),
         None,
@@ -3739,12 +3786,12 @@ async fn an_unscoped_key_resolves_to_the_span_scope_on_both_routes() {
     );
     ingest(
         port,
-        vec![s],
+        vec![sent_span],
         vec![kv_str("service.name", "checkout"), kv_str("k", "x")],
         "both-scopes",
     );
 
-    for (q, expected, ctx) in [
+    for (query, expected, ctx) in [
         (r#"{ .k = "y" }"#, ids(&[1]), "unscoped-span-scope-wins"),
         (
             r#"{ .k = "x" }"#,
@@ -3761,17 +3808,17 @@ async fn an_unscoped_key_resolves_to_the_span_scope_on_both_routes() {
             "resource-scope-holds-x",
         ),
     ] {
-        let res = search(port, q, w0, w1, "", ctx);
+        let res = search(port, query, w0, w1, "", ctx);
         assert_eq!(
             trace_set(&res.json(ctx)),
             expected,
-            "{ctx}: the SEARCH route's trace set for {q}"
+            "{ctx}: the SEARCH route's trace set for {query}"
         );
-        let total = metrics_total(port, q, w0, w1, ctx);
+        let total = metrics_total(port, query, w0, w1, ctx);
         assert_eq!(
             total,
             expected.len() as f64,
-            "{ctx}: the METRICS route counted {total} for {q} against the search route's {} \
+            "{ctx}: the METRICS route counted {total} for {query} against the search route's {} \
              traces",
             expected.len()
         );
@@ -3796,14 +3843,14 @@ const NS: i64 = 1_000_000_000;
 /// A span of the issue #560 fixtures, with an explicit OTLP status code
 /// (`0` unset, `1` ok, `2` error).
 fn status_span(trace: u8, span_n: u8, start_ns: u64, code: i32) -> Span {
-    let mut s = span(tid(trace), sid(span_n), None, "op", start_ns, MS, vec![]);
+    let mut sent_span = span(tid(trace), sid(span_n), None, "op", start_ns, MS, vec![]);
     if code != 0 {
-        s.status = Some(opentelemetry_proto::tonic::trace::v1::Status {
+        sent_span.status = Some(opentelemetry_proto::tonic::trace::v1::Status {
             message: String::new(),
             code,
         });
     }
-    s
+    sent_span
 }
 
 /// A bucket-aligned second one hour back: the fixture's `BASE`.
@@ -3831,32 +3878,32 @@ fn recency_base_s() -> i64 {
 ///   12     S - 1 ns                           one nanosecond before it
 /// ```
 fn twelve_trace_fixture(base_s: i64) -> Vec<Span> {
-    let s = -600 * NS;
-    let e = 110 * NS;
+    let start = -600 * NS;
+    let end = 110 * NS;
     vec![
-        status_span(1, 1, ts_ns(base_s, s + 1), 0),
-        status_span(2, 1, ts_ns(base_s, e), 0),
+        status_span(1, 1, ts_ns(base_s, start + 1), 0),
+        status_span(2, 1, ts_ns(base_s, end), 0),
         status_span(3, 1, ts_ns(base_s, -1), 0),
         status_span(3, 2, ts_ns(base_s, 1), 0),
-        status_span(4, 1, ts_ns(base_s, s - NS), 0),
-        status_span(5, 1, ts_ns(base_s, e + 10 * NS), 0),
-        status_span(6, 1, ts_ns(base_s, s + 2 * NS), 2),
-        status_span(6, 2, ts_ns(base_s, s + 3 * NS), 1),
-        status_span(7, 1, ts_ns(base_s, s + 4 * NS), 0),
+        status_span(4, 1, ts_ns(base_s, start - NS), 0),
+        status_span(5, 1, ts_ns(base_s, end + 10 * NS), 0),
+        status_span(6, 1, ts_ns(base_s, start + 2 * NS), 2),
+        status_span(6, 2, ts_ns(base_s, start + 3 * NS), 1),
+        status_span(7, 1, ts_ns(base_s, start + 4 * NS), 0),
         status_span(8, 1, ts_ns(base_s, 50 * NS), 0),
         status_span(8, 2, ts_ns(base_s, 100 * NS), 0),
         status_span(9, 1, ts_ns(base_s, 60 * NS), 0),
         status_span(9, 2, ts_ns(base_s, 200 * NS), 0),
         status_span(10, 1, ts_ns(base_s, 70 * NS), 0),
-        status_span(11, 1, ts_ns(base_s, s), 0),
-        status_span(12, 1, ts_ns(base_s, s - 1), 0),
+        status_span(11, 1, ts_ns(base_s, start), 0),
+        status_span(12, 1, ts_ns(base_s, start - 1), 0),
     ]
 }
 
 /// One of the issue #560 queries: its window and the expected answer.
 struct RecencyCase {
     label: &'static str,
-    q: &'static str,
+    query: &'static str,
     start_s: i64,
     end_s: i64,
     /// The exact trace set; an order when `ordered`.
@@ -3866,46 +3913,46 @@ struct RecencyCase {
     metrics: Option<&'static str>,
 }
 
-fn check_recency_case(port: u16, c: &RecencyCase, wrong: &mut Vec<String>) {
+fn check_recency_case(port: u16, case: &RecencyCase, wrong: &mut Vec<String>) {
     let path = format!(
         "/api/traces/v1/search?q={}&start={}&end={}&limit=20",
-        enc(c.q),
-        c.start_s,
-        c.end_s
+        enc(case.query),
+        case.start_s,
+        case.end_s
     );
-    let res = get(port, &path, c.label);
+    let res = get(port, &path, case.label);
     if res.status != 200 {
         wrong.push(format!(
             "{}: status {}, body {:?}",
-            c.label,
+            case.label,
             res.status,
             String::from_utf8_lossy(&res.body)
         ));
         return;
     }
-    let json = res.json(c.label);
-    let expected: Vec<String> = c.traces.iter().map(|n| hex(&tid(*n))).collect();
-    if c.ordered {
+    let json = res.json(case.label);
+    let expected: Vec<String> = case.traces.iter().map(|n| hex(&tid(*n))).collect();
+    if case.ordered {
         let got = trace_order(&json);
         if got != expected {
             wrong.push(format!(
                 "{}: expected the order {expected:?}, got {got:?}",
-                c.label
+                case.label
             ));
         }
     } else {
         let got = trace_set(&json);
         let want: BTreeSet<String> = expected.into_iter().collect();
         if got != want {
-            wrong.push(format!("{}: expected {want:?}, got {got:?}", c.label));
+            wrong.push(format!("{}: expected {want:?}, got {got:?}", case.label));
         }
     }
-    if let Some(branch) = c.metrics
+    if let Some(branch) = case.metrics
         && json["metrics"] != metrics_shape(branch)
     {
         wrong.push(format!(
             "{}: metrics must be the committed {branch} block, got {}",
-            c.label, json["metrics"]
+            case.label, json["metrics"]
         ));
     }
 }
@@ -3929,21 +3976,21 @@ async fn the_empty_search_and_the_error_field_answer() {
         checkout_resource(),
         "seed the twelve-trace fixture",
     );
-    let (s, e) = (base - 600, base + 110);
+    let (start, end) = (base - 600, base + 110);
     let all = vec![1, 3, 6, 7, 8, 9, 10, 11];
     let cases = vec![
         RecencyCase {
             label: "Q1 {}",
-            q: "{}",
-            start_s: s,
-            end_s: e,
+            query: "{}",
+            start_s: start,
+            end_s: end,
             traces: vec![8, 10, 9, 3, 7, 6, 1, 11],
             ordered: true,
             metrics: Some("complete"),
         },
         RecencyCase {
             label: "Q2 {} inside one bucket",
-            q: "{}",
+            query: "{}",
             start_s: base + 60,
             end_s: base + 90,
             traces: vec![9, 10],
@@ -3952,34 +3999,34 @@ async fn the_empty_search_and_the_error_field_answer() {
         },
         RecencyCase {
             label: "Q3 { status = error }",
-            q: "{ status = error }",
-            start_s: s,
-            end_s: e,
+            query: "{ status = error }",
+            start_s: start,
+            end_s: end,
             traces: vec![6],
             ordered: false,
             metrics: Some("complete"),
         },
         RecencyCase {
             label: "Q4 { status != error }",
-            q: "{ status != error }",
-            start_s: s,
-            end_s: e,
+            query: "{ status != error }",
+            start_s: start,
+            end_s: end,
             traces: all.clone(),
             ordered: false,
             metrics: None,
         },
         RecencyCase {
             label: "Q5 { status = ok }",
-            q: "{ status = ok }",
-            start_s: s,
-            end_s: e,
+            query: "{ status = ok }",
+            start_s: start,
+            end_s: end,
             traces: vec![6],
             ordered: false,
             metrics: None,
         },
         RecencyCase {
             label: "Q6 {} before the epoch",
-            q: "{}",
+            query: "{}",
             start_s: -2_000,
             end_s: -1_000,
             traces: vec![],
@@ -3988,8 +4035,8 @@ async fn the_empty_search_and_the_error_field_answer() {
         },
     ];
     let mut wrong: Vec<String> = Vec::new();
-    for c in &cases {
-        check_recency_case(port, c, &mut wrong);
+    for case in &cases {
+        check_recency_case(port, case, &mut wrong);
     }
     // Q7: the rejection that must stay a rejection.
     let res = get(
@@ -4038,14 +4085,18 @@ async fn a_climb_past_the_configured_depth_answers_422() {
     ingest(
         port,
         (1..=4u8)
-            .map(|n| {
-                let parent = if n == 1 { None } else { Some(sid(n - 1)) };
+            .map(|number| {
+                let parent = if number == 1 {
+                    None
+                } else {
+                    Some(sid(number - 1))
+                };
                 span(
                     tid(0x59),
-                    sid(n),
+                    sid(number),
                     parent,
-                    names[usize::from(n - 1)],
-                    ts(base, i64::from(n)),
+                    names[usize::from(number - 1)],
+                    ts(base, i64::from(number)),
                     MS,
                     vec![],
                 )
@@ -4054,10 +4105,10 @@ async fn a_climb_past_the_configured_depth_answers_422() {
         checkout_resource(),
         "seed chain",
     );
-    let path = |q: &str| {
+    let path = |query: &str| {
         format!(
             "/api/traces/v1/search?q={}&start={}&end={}",
-            enc(q),
+            enc(query),
             base,
             base + 3_600
         )
@@ -4124,7 +4175,7 @@ async fn projected_durations_and_arrays_render_in_their_own_arms() {
     drop_db(db).await;
     let _guard = spawn_ready(port, db, &[]);
     let base = now_s() - 3_600;
-    let s = |v: &str| Value::StringValue(v.to_string());
+    let text = |text_value: &str| Value::StringValue(text_value.to_string());
     let start = ts(base, 10);
     let mut one = span(
         tid(0x61),
@@ -4134,9 +4185,9 @@ async fn projected_durations_and_arrays_render_in_their_own_arms() {
         start,
         100 * MS,
         vec![
-            kv_array("tags", vec![s("x"), s("y")]),
+            kv_array("tags", vec![text("x"), text("y")]),
             kv_array("nums", vec![Value::IntValue(1), Value::IntValue(2)]),
-            kv_array("one", vec![s("z")]),
+            kv_array("one", vec![text("z")]),
             kv_array("none", vec![]),
         ],
     );
@@ -4153,7 +4204,10 @@ async fn projected_durations_and_arrays_render_in_their_own_arms() {
         "arr",
         ts(base, 11),
         100 * MS,
-        vec![kv_array("tags", vec![s("x"), s("y")]), kv_str("one", "z")],
+        vec![
+            kv_array("tags", vec![text("x"), text("y")]),
+            kv_str("one", "z"),
+        ],
     );
     ingest(port, vec![one, two], checkout_resource(), "seed #601 spans");
 
@@ -4211,16 +4265,18 @@ async fn projected_durations_and_arrays_render_in_their_own_arms() {
         ),
     ];
     let mut wrong: Vec<String> = Vec::new();
-    for (q, span_hex, key, want) in cases {
-        let res = search(port, q, base, base + 600, "", q);
+    for (query, span_hex, key, want) in cases {
+        let res = search(port, query, base, base + 600, "", query);
         let json: serde_json::Value = serde_json::from_slice(&res.body).expect("a JSON body");
         let got = projected(&json, span_hex, key);
         if got != want {
-            wrong.push(format!("{q} span {span_hex} {key}: got {got}, want {want}"));
+            wrong.push(format!(
+                "{query} span {span_hex} {key}: got {got}, want {want}"
+            ));
         }
     }
-    let q = "{ name = \"arr\" } | by(span.tags)";
-    let res = search(port, q, base, base + 600, "", q);
+    let query = "{ name = \"arr\" } | by(span.tags)";
+    let res = search(port, query, base, base + 600, "", query);
     let json: serde_json::Value = serde_json::from_slice(&res.body).expect("a JSON body");
     let groups: Vec<serde_json::Value> = json["traces"][0]["spanSets"]
         .as_array()
@@ -4231,7 +4287,7 @@ async fn projected_durations_and_arrays_render_in_their_own_arms() {
     let want = vec![serde_json::json!([{"key": "by(span.tags)", "value": xy}])];
     if groups != want {
         wrong.push(format!(
-            "{q}: got {}, want {}",
+            "{query}: got {}, want {}",
             serde_json::Value::from(groups),
             serde_json::Value::from(want)
         ));
@@ -4295,10 +4351,10 @@ fn ok_json(port: u16, path: &str, ctx: &str) -> serde_json::Value {
 }
 
 /// The instant route's `series`, each `(labels, value)`, sorted.
-fn instant_series(port: u16, q: &str, window: &str, ctx: &str) -> Vec<String> {
+fn instant_series(port: u16, query: &str, window: &str, ctx: &str) -> Vec<String> {
     let json = ok_json(
         port,
-        &format!("/api/traces/v1/metrics/query?q={}&{window}", enc(q)),
+        &format!("/api/traces/v1/metrics/query?q={}&{window}", enc(query)),
         ctx,
     );
     let mut out: Vec<String> = json["series"]
@@ -4313,10 +4369,13 @@ fn instant_series(port: u16, q: &str, window: &str, ctx: &str) -> Vec<String> {
 
 /// The range route's `series`, each `(labels, samples)` with exemplars
 /// left out, sorted.
-fn range_series(port: u16, q: &str, window: &str, ctx: &str) -> Vec<String> {
+fn range_series(port: u16, query: &str, window: &str, ctx: &str) -> Vec<String> {
     let json = ok_json(
         port,
-        &format!("/api/traces/v1/metrics/query_range?q={}&{window}", enc(q)),
+        &format!(
+            "/api/traces/v1/metrics/query_range?q={}&{window}",
+            enc(query)
+        ),
         ctx,
     );
     let mut out: Vec<String> = json["series"]
@@ -4330,7 +4389,7 @@ fn range_series(port: u16, q: &str, window: &str, ctx: &str) -> Vec<String> {
 }
 
 /// P8: the instant route evaluates exactly `[start, end)` and reads no
-/// `step`. With `step=3600s` read, `start = t + 1 s` snapped back to `t`
+/// `step`. With `step=3600s` read, `start = hour + 1 s` snapped back to `hour`
 /// and counted the span there.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_instant_window_is_the_requested_window() {
@@ -4344,26 +4403,26 @@ async fn the_instant_window_is_the_requested_window() {
     let _guard = spawn_ready(port, db, &[]);
 
     // A whole hour, inside the suite's retention.
-    let t = (now_s() / 3_600 - 3) * 3_600;
-    let at = |s: i64| (s as u64) * 1_000_000_000;
+    let hour = (now_s() / 3_600 - 3) * 3_600;
+    let at = |second: i64| (second as u64) * 1_000_000_000;
     ingest(
         port,
         vec![
-            span(tid(1), sid(1), None, "early", at(t), MS, vec![]),
-            span(tid(2), sid(2), None, "late", at(t + 3_600), MS, vec![]),
+            span(tid(1), sid(1), None, "early", at(hour), MS, vec![]),
+            span(tid(2), sid(2), None, "late", at(hour + 3_600), MS, vec![]),
         ],
         checkout_resource(),
         "instant window",
     );
 
-    let q = "{} | count_over_time()";
+    let query = "{} | count_over_time()";
     let total = |start: i64, end: i64| -> f64 {
         let ctx = format!("instant [{start}, {end})");
         let json = ok_json(
             port,
             &format!(
                 "/api/traces/v1/metrics/query?q={}&start={start}&end={end}&step=3600s",
-                enc(q)
+                enc(query)
             ),
             &ctx,
         );
@@ -4375,9 +4434,9 @@ async fn the_instant_window_is_the_requested_window() {
             .sum()
     };
     let got = [
-        total(t + 1, t + 3_600),
-        total(t, t + 3_600),
-        total(t + 1, t + 3_601),
+        total(hour + 1, hour + 3_600),
+        total(hour, hour + 3_600),
+        total(hour + 1, hour + 3_601),
     ];
     drop_db(db).await;
     assert_eq!(
@@ -4408,13 +4467,13 @@ async fn no_windowed_read_returns_a_span_past_retention() {
     // otherwise, never skip.
     let (a_s, b_s) = loop {
         let now = now_s();
-        let (a, b) = (now - 86_400 - 30, now - 86_400 + 30);
-        if a.div_euclid(86_400) == b.div_euclid(86_400) {
-            break (a, b);
+        let (before, after) = (now - 86_400 - 30, now - 86_400 + 30);
+        if before.div_euclid(86_400) == after.div_euclid(86_400) {
+            break (before, after);
         }
         std::thread::sleep(Duration::from_secs(61 - (now % 60) as u64));
     };
-    let pair = |trace: u8, name: &str, at_s: i64, k: &str| -> (Span, Span) {
+    let pair = |trace: u8, name: &str, at_s: i64, key_value: &str| -> (Span, Span) {
         let start = (at_s as u64) * 1_000_000_000;
         let mut client = span(
             tid(trace),
@@ -4423,7 +4482,7 @@ async fn no_windowed_read_returns_a_span_past_retention() {
             name,
             start,
             10 * MS,
-            vec![kv_str("k", k)],
+            vec![kv_str("k", key_value)],
         );
         client.kind = 3;
         let mut server = span(
@@ -4433,9 +4492,16 @@ async fn no_windowed_read_returns_a_span_past_retention() {
             name,
             start + MS,
             5 * MS,
-            vec![kv_str("k", k)],
+            vec![kv_str("k", key_value)],
         );
         server.kind = 2;
+        // Both halves are errors, for the error-origins route (issue #871).
+        for half in [&mut client, &mut server] {
+            half.status = Some(opentelemetry_proto::tonic::trace::v1::Status {
+                code: 2,
+                message: String::new(),
+            });
+        }
         (client, server)
     };
     let (a_client, a_server) = pair(1, "A", a_s, "a");
@@ -4458,15 +4524,15 @@ async fn no_windowed_read_returns_a_span_past_retention() {
         wrong.push(format!("search: {traces:?}"));
     }
 
-    for f in [
+    for path in [
         "count_over_time()",
         "rate()",
         "quantile_over_time(duration, .5)",
         "histogram_over_time(duration)",
         "count_over_time() by(name)",
     ] {
-        let all = format!("{{}} | {f}");
-        let b_only = format!("{{ name = \"B\" }} | {f}");
+        let all = format!("{{}} | {path}");
+        let b_only = format!("{{ name = \"B\" }} | {path}");
         for (form, got, want) in [
             (
                 "range",
@@ -4484,16 +4550,16 @@ async fn no_windowed_read_returns_a_span_past_retention() {
             }
         }
     }
-    let q = "{} | compare({ name = \"B\" })";
+    let query = "{} | compare({ name = \"B\" })";
     for (form, series) in [
         (
             "range",
-            range_series(port, q, &format!("{window}&step=60s"), q),
+            range_series(port, query, &format!("{window}&step=60s"), query),
         ),
-        ("instant", instant_series(port, q, &window, q)),
+        ("instant", instant_series(port, query, &window, query)),
     ] {
         if series.is_empty() || series.iter().any(|s| s.contains("\"A\"")) {
-            wrong.push(format!("{form} {q}: {series:?}"));
+            wrong.push(format!("{form} {query}: {series:?}"));
         }
     }
 
@@ -4527,11 +4593,11 @@ async fn no_windowed_read_returns_a_span_past_retention() {
         .as_array()
         .unwrap_or_else(|| panic!("graph: edges, body {graph}"))
         .iter()
-        .map(|e| {
+        .map(|edge| {
             (
-                e["client"].as_str().unwrap_or("").to_string(),
-                e["server"].as_str().unwrap_or("").to_string(),
-                e["calls"].as_u64().unwrap_or(0),
+                edge["client"].as_str().unwrap_or("").to_string(),
+                edge["server"].as_str().unwrap_or("").to_string(),
+                edge["calls"].as_u64().unwrap_or(0),
             )
         })
         .collect();
@@ -4548,6 +4614,18 @@ async fn no_windowed_read_returns_a_span_past_retention() {
     let steps = edge["steps"].as_array().map_or(0, Vec::len);
     if (&edge["client"], &edge["steps"][0]["calls"], steps) != (&"c".into(), &1.into(), 1) {
         wrong.push(format!("stepped graph: {stepped}"));
+    }
+    let errors = ok_json(
+        port,
+        &format!("/api/traces/v1/error_origins?{window}"),
+        "error origins",
+    );
+    let one_failed_call = serde_json::json!({"groups": [
+        {"service": "s", "origin": 1, "propagated": 0},
+        {"service": "c", "origin": 0, "propagated": 1},
+    ], "truncated": false});
+    if errors != one_failed_call {
+        wrong.push(format!("error origins: {errors}"));
     }
 
     let fetch = get(

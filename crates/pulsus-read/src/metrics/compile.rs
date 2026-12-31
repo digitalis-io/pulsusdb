@@ -524,7 +524,7 @@ impl Owner {
 /// planner's own order.
 ///
 /// **ITERATIVE: one explicit worklist, and no function on this path calls
-/// itself** — the rule `crates/pulsus-promql/src/limits.rs:52-70` states
+/// itself** — the rule `crates/pulsus-promql/src/limits.rs:53-68` states
 /// for every walk over an accepted tree, whose depth may be
 /// [`pulsus_promql::MAX_EXPR_DEPTH`] = 250.
 ///

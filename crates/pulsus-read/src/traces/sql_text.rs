@@ -75,6 +75,18 @@ pub(crate) fn kind_code(value: SpanKindValue) -> i8 {
     }
 }
 
+/// Whether a span names a parent, as SQL: `parent` and `span` are its two
+/// ids as the statement writes them. A root's parent id is empty, and a span
+/// that names itself has none. Written without parentheses, as terms of an
+/// `AND`.
+pub(crate) fn names_a_parent(parent: &str, span: &str) -> String {
+    format!("{parent} != toFixedString('', 8) AND {parent} != {span}")
+}
+
+/// A span's kind, spelled as TraceQL spells it, from its `kind` column.
+pub(crate) const KIND_NAME: &str =
+    "['unspecified', 'internal', 'server', 'client', 'producer', 'consumer'][kind + 1]";
+
 /// Parses a TraceQL number literal (digit/dot strings by lexer
 /// construction) to a finite `f64` for `val_num` comparisons — re-rendered
 /// via Rust `Display` so the SQL fragment is deterministic and can never
@@ -247,6 +259,15 @@ mod tests {
             7,
             "the pre-check must actually fire on this list, or the relation above is the old \
              equality wearing a new name: {precheck_refused:?}"
+        );
+    }
+
+    /// Issue #871: the text the structural search has always sent.
+    #[test]
+    fn a_span_names_a_parent_that_is_neither_empty_nor_itself() {
+        assert_eq!(
+            names_a_parent("x.parent_span_id", "x.span_id"),
+            "x.parent_span_id != toFixedString('', 8) AND x.parent_span_id != x.span_id"
         );
     }
 
