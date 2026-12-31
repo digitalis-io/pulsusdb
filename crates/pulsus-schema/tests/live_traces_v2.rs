@@ -553,7 +553,7 @@ async fn every_target_table_column_carries_a_codec() {
             ),
         )
         .await,
-        80,
+        81,
         "the eight target tables' own column count (29 + 9 + 9 + 4 + 6 + 13 \
          + 6 + 4), so the codec check below has a non-empty domain. Issue #587 \
          added four columns to `spans`, two to `traces` and one to \
@@ -593,10 +593,11 @@ async fn every_target_table_column_carries_a_codec() {
 ///
 /// The column **type** is not pinned here — the per-table `(name, type)`
 /// cases above own that.
-const TARGET_TABLE_CODECS: [(&str, &str, &str); 80] = [
+const TARGET_TABLE_CODECS: [(&str, &str, &str); 81] = [
     ("error_spans", "org_id", ""),
     ("error_spans", "trace_id", "CODEC(ZSTD(1))"),
     ("error_spans", "span_id", "CODEC(ZSTD(1))"),
+    ("error_spans", "parent_span_id", "CODEC(ZSTD(1))"),
     ("error_spans", "start_ns", "CODEC(Delta(8), ZSTD(1))"),
     ("error_spans", "duration_ns", "CODEC(T64, ZSTD(1))"),
     ("error_spans", "end_ns", "CODEC(Delta(8), ZSTD(1))"),
@@ -1201,9 +1202,10 @@ const ATTRIBUTE_COLUMNS: [&str; 17] = [
 /// Every other text-capable column of the ten tables. `entity_refs`
 /// carries attribute **keys** that must exist in the resource's
 /// attributes, not attribute values.
-const OTHER_TEXT_COLUMNS: [&str; 66] = [
+const OTHER_TEXT_COLUMNS: [&str; 67] = [
     "error_spans.name",
     "error_spans.org_id",
+    "error_spans.parent_span_id",
     "error_spans.service",
     "error_spans.service_type",
     "error_spans.span_id",

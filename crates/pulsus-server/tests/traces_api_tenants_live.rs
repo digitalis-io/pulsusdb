@@ -42,6 +42,7 @@ const GRAPH_PORT: u16 = 31_894;
 const HEADER_PORT: u16 = 31_895;
 const PRECEDENCE_PORT: u16 = 31_896;
 const DEDUP_PORT: u16 = 31_897;
+const ERRORS_PORT: u16 = 31_898;
 
 const SECOND_NS: i64 = 1_000_000_000;
 const MINUTE_NS: i64 = 60 * SECOND_NS;
@@ -473,6 +474,7 @@ enum Kind {
     Range,
     Instant,
     Graph,
+    Errors,
 }
 
 /// `(id, kind, path)` for every request of §9.4, its window `[t0 − 60 s,
@@ -616,6 +618,11 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
             "G2",
             Kind::Graph,
             format!("/api/traces/v1/service_graph?{w}&step=1m"),
+        ),
+        (
+            "E1",
+            Kind::Errors,
+            format!("/api/traces/v1/error_origins?{w}"),
         ),
     ]);
     out
@@ -955,6 +962,15 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
             let want = graph_witness(tenant);
             (got != want).then(|| format!("{id} as {who}: edges {got:?}, want {want:?}"))
         }
+        // Only `a`'s root is an error (issue #871).
+        ("E1", _) => {
+            let want = if who == "a" {
+                r#"{"groups":[{"service":"checkout","origin":1,"propagated":0}],"truncated":false}"#
+            } else {
+                r#"{"groups":[],"truncated":false}"#
+            };
+            (r.body != want).then(|| format!("{id} as {who}: {}, want {want}", r.body))
+        }
         _ => fail("no witness".to_string()),
     }
 }
@@ -1256,6 +1272,7 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
             // omitted (docs/api.md §4.4).
             Kind::Instant => series(&json(&r.body)).values().all(|v| *v == 0.0),
             Kind::Graph => json(&r.body)["edges"].as_array().is_some_and(Vec::is_empty),
+            Kind::Errors => r.body == r#"{"groups":[],"truncated":false}"#,
         };
         if !empty {
             failures.push(format!("{id} {path}: {} {}", r.status, r.body));
@@ -1279,12 +1296,57 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
     }
 }
 
+/// Issue #871: `a` and `b` push one trace id with the same span ids; the
+/// child is an error for `a` alone. A parent is told apart by its own
+/// tenant's children.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_in_error_belongs_to_its_own_tenants_parent() {
+    skip_unless_live!();
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_trace_tenants_it_errors")).await;
+    let _server = spawn_ready(ERRORS_PORT, &db, false);
+    let t0 = t0_ns();
+    for (tenant, child_fails) in [("a", true), ("b", false)] {
+        let mut parent = sp(T1, C, None, "call", CLIENT, 1_000, 10, "/x");
+        parent.error = true;
+        let mut child = sp(T1, S, Some(C), "pay", SERVER, 1_001, 5, "/x");
+        child.error = child_fails;
+        let resources = [
+            ("checkout", "env", vec![parent]),
+            ("payments", "env", vec![child]),
+        ];
+        push(ERRORS_PORT, t0, Some(tenant), &resources, "errors");
+    }
+    let (start, end) = (t0 / SECOND_NS, t0 / SECOND_NS + 60);
+    let path = format!("/api/traces/v1/error_origins?start={start}&end={end}");
+    for (tenant, want) in [
+        (
+            Some("a"),
+            concat!(
+                r#"{"groups":[{"service":"payments","origin":1,"propagated":0},"#,
+                r#"{"service":"checkout","origin":0,"propagated":1}],"truncated":false}"#
+            ),
+        ),
+        (
+            Some("b"),
+            r#"{"groups":[{"service":"checkout","origin":1,"propagated":0}],"truncated":false}"#,
+        ),
+        (None, r#"{"groups":[],"truncated":false}"#),
+    ] {
+        let answer = get(ERRORS_PORT, &path, tenant);
+        assert_eq!(
+            (answer.status, answer.body.as_str()),
+            (200, want),
+            "{tenant:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // T-P
 // ---------------------------------------------------------------------
 
 /// **T-P (issue #738): an invalid tenant is refused before any parameter.**
-/// Each of the thirteen read handlers, sent `X-Scope-OrgID: a b` beside a
+/// Each of the fourteen read handlers, sent `X-Scope-OrgID: a b` beside a
 /// parameter it refuses, answers the header's `400`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_tenant_is_refused_before_any_parameter() {
@@ -1333,6 +1395,10 @@ async fn an_invalid_tenant_is_refused_before_any_parameter() {
         (
             "service_graph",
             "/api/traces/v1/service_graph?start=x".to_string(),
+        ),
+        (
+            "error_origins",
+            "/api/traces/v1/error_origins?start=x&by=x".to_string(),
         ),
     ];
     let headers = [("X-Scope-OrgID", &b"a b"[..])];

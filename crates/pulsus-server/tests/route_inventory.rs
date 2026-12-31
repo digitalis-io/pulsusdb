@@ -1125,7 +1125,7 @@ fn every_mounted_route_spec_has_a_surface_consistent_gate() {
             Surface::TracesTags => spec.gate == Gate::ReaderMode,
             // Issue #173: the service graph is a PulsusDB-native surface with
             // no Tempo-compat alias — ReaderMode only.
-            Surface::TracesGraph => spec.gate == Gate::ReaderMode,
+            Surface::TracesGraph | Surface::TracesErrorOrigins => spec.gate == Gate::ReaderMode,
             Surface::TracesTagsV1 | Surface::TracesTagsV2 | Surface::Echo => {
                 spec.gate == Gate::CompatAndReader
             }

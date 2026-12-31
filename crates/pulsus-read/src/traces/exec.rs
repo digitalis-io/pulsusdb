@@ -45,6 +45,7 @@ use super::metrics_plan::{MetricsCtx, TraceMetricsPlan};
 use super::metrics_result::{
     MetricExemplar, MetricLabel, MetricLabelValue, TraceMetricSeries, TraceMetricsResult,
 };
+use super::spans::error_origins::ErrorOriginsRequest;
 use super::spans::fetch as span_fetch;
 use super::spans::graph::{GraphStep, GraphWindow, SERVICE_GRAPH_MAX_EDGES};
 use super::spans::rows::{
@@ -53,7 +54,8 @@ use super::spans::rows::{
 };
 
 use super::rows::{
-    GraphEdgeRow, GraphStepsRow, GraphTargetRow, SpanNameRow, TagNameRow, TagValueRow,
+    ErrorOriginsRow, GraphEdgeRow, GraphStepsRow, GraphTargetRow, SpanNameRow, TagNameRow,
+    TagValueRow,
 };
 use super::spans::predicate::PredicateCtx;
 use super::spans::tags::{
@@ -328,6 +330,15 @@ pub struct SearchOutput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServiceGraph<Edge = GraphEdgeRow> {
     pub edges: Vec<Edge>,
+    pub truncated: bool,
+}
+
+/// [`TraceEngine::error_origins`]'s output (issue #871): at most
+/// [`ErrorOriginsRequest::group_cap`] groups, the most origins first;
+/// `truncated` is `true` iff more existed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorOrigins {
+    pub groups: Vec<ErrorOriginsRow>,
     pub truncated: bool,
 }
 
@@ -885,6 +896,18 @@ impl TraceEngine {
             super::spans::graph::spans_graph_steps_sql(&self.tenant, window, step, target, cap)
         })
         .await
+    }
+
+    /// Where errors start and where they are passed on (issue #871). Stub:
+    /// nothing is read yet.
+    pub async fn error_origins(
+        &self,
+        _request: &ErrorOriginsRequest,
+    ) -> Result<ErrorOrigins, ReadError> {
+        Ok(ErrorOrigins {
+            groups: vec![],
+            truncated: false,
+        })
     }
 
     /// Runs one service-graph statement and frames at most `cap` of its
@@ -1828,6 +1851,13 @@ fn statement_settings(config: &TraceReadConfig, keeps_final: bool) -> QuerySetti
         .set("max_bytes_in_set", 0u64)
 }
 
+/// The settings the error-origins statement runs under (issue #871). Stub:
+/// the service graph's.
+#[cfg(test)]
+fn error_origins_settings(config: &TraceReadConfig) -> QuerySettings {
+    graph_settings(config)
+}
+
 /// The Layer-1 settings the §4.5 service-graph query carries (issue #173):
 /// the full search budget set ([`search_settings`] — `max_rows_to_read =
 /// scan_budget_rows` throw bounds the join's scan + hash-table cost, plus
@@ -2740,6 +2770,20 @@ mod tests {
         assert!(clustered.contains("distributed_product_mode"));
         assert!(clustered.contains("local"));
         assert!(clustered.contains("optimize_skip_unused_shards"));
+    }
+
+    /// Issue #871: the parents' set is bounded by the memory ceiling and the
+    /// scan budget alone, and is built on each shard.
+    #[test]
+    fn the_error_origins_read_has_no_set_limit_and_a_shard_local_in() {
+        let mut clustered = cfg();
+        clustered.distributed = true;
+        let settings = error_origins_settings(&clustered);
+        assert_eq!(settings.get("max_rows_in_set"), Some("0"));
+        assert_eq!(settings.get("max_bytes_in_set"), Some("0"));
+        assert_eq!(settings.get("distributed_product_mode"), Some("local"));
+        let ceiling = cfg().read_max_memory_bytes.to_string();
+        assert_eq!(settings.get("max_memory_usage"), Some(ceiling.as_str()));
     }
 
     /// U4 (issue #599 part A2): the clustered graph read never runs the

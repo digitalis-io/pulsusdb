@@ -4855,7 +4855,7 @@ fn g1_window() -> WindowSql {
 /// renders through `compile_search`, its projection included: issue #591
 /// part 2 serves the off-row projections `resource_attribute` and
 /// `event_intrinsic` waited for, and adds the four after `instrumentation`.
-const SEARCH_GOLDENS: [(&str, &str, u32, u32); 18] = [
+const SEARCH_GOLDENS: [(&str, &str, u32, u32); 19] = [
     ("match_all", "{}", 20, 3),
     (
         "service",
@@ -4936,6 +4936,12 @@ const SEARCH_GOLDENS: [(&str, &str, u32, u32); 18] = [
     (
         "structural_child",
         r#"{ resource.service.name = "frontend" } > { status = error }"#,
+        20,
+        3,
+    ),
+    (
+        "structural_parent",
+        r#"{ status = error } < { status = error }"#,
         20,
         3,
     ),
@@ -6296,4 +6302,15 @@ fn empty_term() -> &'static pulsus_read::traces::tenant_scope::TenantTerm {
             pulsus_read::traces::tenant_scope::TenantTerm::of(&empty_tenant())
         });
     &TERM
+}
+
+/// Issue #871: a walk links a span to its parent by the one rule for a
+/// parent, in each of the search's two reads.
+#[test]
+fn a_climb_follows_named_parents_only() {
+    let served = compile_search_of("{ .a = 1 } >> { .b = 2 }").expect("served");
+    let sql = served.sql();
+    let link = "toUInt32(x.2 != toFixedString('', 8) AND x.2 != x.1)";
+    assert_eq!(sql.matches(link).count(), 2, "{link}\n{sql}");
+    assert_eq!(sql.matches(" AS hops").count(), 2, "{sql}");
 }

@@ -1366,6 +1366,13 @@ fn assert_success_envelope(spec: &RouteSpec, res: &RawResponse, ctx: &str) {
                 "{ctx}: exact empty-DB service-graph body"
             );
         }
+        (Surface::TracesErrorOrigins, _) => {
+            assert_eq!(
+                res.json(ctx),
+                serde_json::json!({ "groups": [], "truncated": false }),
+                "{ctx}: exact empty-DB error-origins body"
+            );
+        }
         (Surface::TracesTags, path) => {
             // Issue #58: success is the documented docs/api.md §4.3
             // native envelope; the mounting oracle is the exact body

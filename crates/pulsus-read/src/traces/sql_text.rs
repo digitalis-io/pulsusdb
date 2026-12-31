@@ -174,6 +174,12 @@ pub(crate) fn byte_cap_expr(col: &str) -> String {
     )
 }
 
+/// Whether a span names a parent, as SQL. Stub: no text yet.
+#[cfg(test)]
+pub(crate) fn names_a_parent(_parent: &str, _span: &str) -> String {
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +253,15 @@ mod tests {
             7,
             "the pre-check must actually fire on this list, or the relation above is the old \
              equality wearing a new name: {precheck_refused:?}"
+        );
+    }
+
+    /// Issue #871: the text the structural search has always sent.
+    #[test]
+    fn a_span_names_a_parent_that_is_neither_empty_nor_itself() {
+        assert_eq!(
+            names_a_parent("x.parent_span_id", "x.span_id"),
+            "x.parent_span_id != toFixedString('', 8) AND x.parent_span_id != x.span_id"
         );
     }
 

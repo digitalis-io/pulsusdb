@@ -4436,6 +4436,13 @@ async fn no_windowed_read_returns_a_span_past_retention() {
             vec![kv_str("k", k)],
         );
         server.kind = 2;
+        // Both halves are errors, for the error-origins route (issue #871).
+        for half in [&mut client, &mut server] {
+            half.status = Some(opentelemetry_proto::tonic::trace::v1::Status {
+                code: 2,
+                message: String::new(),
+            });
+        }
         (client, server)
     };
     let (a_client, a_server) = pair(1, "A", a_s, "a");
@@ -4548,6 +4555,18 @@ async fn no_windowed_read_returns_a_span_past_retention() {
     let steps = edge["steps"].as_array().map_or(0, Vec::len);
     if (&edge["client"], &edge["steps"][0]["calls"], steps) != (&"c".into(), &1.into(), 1) {
         wrong.push(format!("stepped graph: {stepped}"));
+    }
+    let errors = ok_json(
+        port,
+        &format!("/api/traces/v1/error_origins?{window}"),
+        "error origins",
+    );
+    let one_failed_call = serde_json::json!({"groups": [
+        {"service": "s", "origin": 1, "propagated": 0},
+        {"service": "c", "origin": 0, "propagated": 1},
+    ], "truncated": false});
+    if errors != one_failed_call {
+        wrong.push(format!("error origins: {errors}"));
     }
 
     let fetch = get(

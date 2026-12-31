@@ -237,6 +237,9 @@ pub enum Surface {
     /// service-graph HTTP endpoint) — it takes the §4 container because it
     /// is a §4 route, written by the same responder.
     TracesGraph,
+    /// `GET /api/traces/v1/error_origins` (issue #871, docs/api.md §4.6): an
+    /// empty database answers the empty envelope.
+    TracesErrorOrigins,
     /// `GET /api/traces/v1/tags` and `/api/traces/v1/tag/{tag}/values`
     /// (issue #58, docs/api.md §4.3) — success is the documented native
     /// envelope (`{"scopes":[...],"truncated":...}` /
@@ -1601,6 +1604,25 @@ const TRACES_GRAPH_CASES: &[CaseClass] = &[
     },
 ];
 
+// -- traces error origins (issue #871, docs/api.md §4.6) -----------------
+
+fn traces_error_origins_bad_by(req: &mut Req) {
+    req.query.push_str("&by=resource");
+}
+
+/// The service graph's window and step, and `by`.
+const TRACES_ERROR_ORIGINS_CASES: &[CaseClass] = &[
+    TRACES_GRAPH_CASES[0],
+    TRACES_GRAPH_CASES[1],
+    TRACES_GRAPH_CASES[2],
+    CaseClass {
+        name: "bad_by",
+        build: traces_error_origins_bad_by,
+        expect_status: 400,
+        expect: ExpectedError::PlainText(PlainTextWriter::TempoFrontendResponse),
+    },
+];
+
 // -- traces tags (issue #58, docs/api.md §4.3) --------------------------
 
 /// The non-trivial `q=` the values route's `base_query` carries —
@@ -2825,6 +2847,20 @@ static MANIFEST: &[RouteSpec] = &[
         success_status: 200,
         base_query: TRACES_GRAPH_BASE_QUERY,
         cases: TRACES_GRAPH_CASES,
+    },
+    // -- Traces error origins (ReaderMode, issue #871) --------------------
+    // As the service graph: PulsusDB-native, and an empty database answers
+    // `{"groups":[],"truncated":false}`.
+    RouteSpec {
+        path: "/api/traces/v1/error_origins",
+        methods: &[Method::Get],
+        surface: Surface::TracesErrorOrigins,
+        gate: Gate::ReaderMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 200,
+        base_query: TRACES_GRAPH_BASE_QUERY,
+        cases: TRACES_ERROR_ORIGINS_CASES,
     },
     // -- Tempo compat aliases (CompatAndReader, issue #61) ----------------
     // 14 routes, all GET, all mounted iff `PULSUS_COMPAT_ENDPOINTS=true`

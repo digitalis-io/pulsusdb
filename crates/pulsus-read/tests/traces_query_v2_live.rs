@@ -5719,7 +5719,7 @@ const CORPUS_S_NS: i64 = 10_800_000_000_000;
 
 /// The error-span table, from the spans, by `error_spans_mv`'s own `SELECT`
 /// (issue #601 part 4b).
-const ERROR_SPANS_FROM_SPANS: &str = "INSERT INTO error_spans SELECT org_id, trace_id, span_id, start_ns, \
+const ERROR_SPANS_FROM_SPANS: &str = "INSERT INTO error_spans SELECT org_id, trace_id, span_id, parent_span_id, start_ns, \
      duration_ns, end_ns, service, service_type, resource_id, name, kind, status_code, \
      status_message FROM spans WHERE status_code = 2";
 

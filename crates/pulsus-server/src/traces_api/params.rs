@@ -9,6 +9,8 @@
 
 use thiserror::Error;
 
+#[cfg(test)]
+use pulsus_read::ErrorGroup;
 use pulsus_read::traces::spans::tags::ATTR_SCOPES;
 use pulsus_read::{FetchWindow, GraphStep, GraphWindow};
 
@@ -728,6 +730,12 @@ pub(crate) enum GraphParamError {
         pulsus_read::go_duration_string(*minimum_ns)
     )]
     StepTooSmall { step_ns: i64, minimum_ns: i64 },
+    /// The error-origins route's `by` (issue #871).
+    #[cfg(test)]
+    #[error(
+        "invalid 'by' {0:?}: expected service, operation or kind, or several separated by commas, each once"
+    )]
+    InvalidBy(String),
 }
 
 /// The most steps a service-graph window may span (issue #870).
@@ -783,6 +791,12 @@ pub(crate) fn parse_graph_params(
         end_ns,
         step,
     })
+}
+
+/// The error-origins route's `by` (issue #871). Stub: names no group.
+#[cfg(test)]
+pub(crate) fn parse_error_groups(_raw: &str) -> Result<Vec<ErrorGroup>, GraphParamError> {
+    Ok(vec![])
 }
 
 /// The first nanosecond a windowed trace read returns (docs/api.md §4,
@@ -2174,6 +2188,38 @@ mod tests {
         let parsed = parse_graph_params("start=1700000000&end=1700003600", NOW_NS).unwrap();
         assert_eq!(parsed.start_ns, 1_700_000_000_000_000_000);
         assert_eq!(parsed.end_ns, 1_700_003_600_000_000_000);
+    }
+
+    /// Issue #871: `by` names each group once, in any order; absent or empty
+    /// it is the service.
+    #[test]
+    fn error_groups_are_named_once_in_any_order() {
+        use ErrorGroup::{Kind, Operation, Service};
+        for (raw, want) in [
+            ("start=1", vec![Service]),
+            ("by=", vec![Service]),
+            ("by=service", vec![Service]),
+            ("by=operation", vec![Operation]),
+            ("by=kind,service", vec![Kind, Service]),
+            (
+                "by=service%2C%20operation%2Ckind",
+                vec![Service, Operation, Kind],
+            ),
+        ] {
+            assert_eq!(parse_error_groups(raw).unwrap(), want, "{raw}");
+        }
+        for raw in [
+            "name",
+            "Service",
+            "service,",
+            "service,service",
+            "service;kind",
+        ] {
+            assert!(
+                matches!(parse_error_groups(&format!("by={raw}")), Err(GraphParamError::InvalidBy(sent)) if sent == raw),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

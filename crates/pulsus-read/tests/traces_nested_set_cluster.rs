@@ -1318,6 +1318,93 @@ async fn place_c1(shard1: &ChClient, shard2: &ChClient, base_ns: i64, again: boo
     .await;
 }
 
+/// Issue #871: forty failed calls placed by trace over both shards, each
+/// stored twice, are counted once each and told apart on the shard that
+/// holds them, whole and by step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_error_origins_answer_over_two_shards() {
+    skip_unless_live!();
+    let db = pulsus_testkit::test_db(&format!("pulsus_read_it_t871_cluster_{}", now_ns()));
+    let bootstrap = ChClient::new(shard1_config("default"))
+        .await
+        .expect("connect shard1");
+    run_init(&bootstrap, &cluster_ctx(&db))
+        .await
+        .expect("run_init");
+    let shard1 = ChClient::new(shard1_config(&db)).await.expect("shard1");
+    let shard2 = ChClient::new(shard2_config(&db)).await.expect("shard2");
+    let l = floor_to(now_ns() - 30 * MINUTE, BUCKET);
+    for copy in 0..2 {
+        exec(
+            &shard1,
+            &format!(
+                "INSERT INTO error_spans_dist (trace_id, span_id, parent_span_id, start_ns, duration_ns, \
+                 end_ns, service, service_type, name, kind, status_code, status_message) \
+                 SELECT sipHash128(number, 'errors'), \
+                        reinterpretAsFixedString(cityHash64(number, side)), \
+                        if(side = 1, reinterpretAsFixedString(cityHash64(number, toUInt8(0))), \
+                           toFixedString('', 8)), \
+                        {l} + toInt64(number) * 10000000000 + side AS st, 1000000, \
+                        toUInt64(st + 1000000), if(side = 0, 'checkout', 'payments'), 'string', \
+                        'op', if(side = 0, 3, 2), 2, '{copy}' \
+                 FROM numbers(40) ARRAY JOIN [toUInt8(0), toUInt8(1)] AS side \
+                 SETTINGS insert_distributed_sync = 1"
+            ),
+        )
+        .await;
+    }
+    for (name, shard) in [("shard 1", &shard1), ("shard 2", &shard2)] {
+        let held = count(shard, "SELECT uniqExact(trace_id) AS n FROM error_spans").await;
+        assert!((1..40).contains(&held), "{name} holds {held} of 40 traces");
+    }
+    let engine = pulsus_read::TraceEngine::new(
+        ChClient::new(shard1_config(&db)).await.expect("the engine"),
+        config(),
+        empty_tenant(),
+    );
+    let row = |service: &str, steps: &[(i64, u64, u64)]| pulsus_read::ErrorOriginsRow {
+        by: vec![service.to_string()],
+        steps: steps.to_vec(),
+    };
+    // Thirty calls start in the first five minutes and ten in the next.
+    let (zero, five) = (l / 1_000_000, (l + BUCKET) / 1_000_000);
+    for (step, want) in [
+        (
+            None,
+            [
+                row("payments", &[(0, 40, 0)]),
+                row("checkout", &[(0, 0, 40)]),
+            ],
+        ),
+        (
+            pulsus_read::GraphStep::from_ns(BUCKET),
+            [
+                row("payments", &[(zero, 30, 0), (five, 10, 0)]),
+                row("checkout", &[(zero, 0, 30), (five, 0, 10)]),
+            ],
+        ),
+    ] {
+        let found = engine
+            .error_origins(&pulsus_read::ErrorOriginsRequest {
+                window: pulsus_read::GraphWindow {
+                    start_ns: l,
+                    end_ns: l + 2 * BUCKET,
+                },
+                step,
+                by: vec![pulsus_read::ErrorGroup::Service],
+            })
+            .await
+            .expect("the error origins");
+        assert_eq!(found.groups, want, "{step:?}");
+        assert!(!found.truncated, "{step:?}");
+    }
+    exec(
+        &bootstrap,
+        &format!("DROP DATABASE IF EXISTS {db} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
+    )
+    .await;
+}
+
 /// `(client, server, calls)` of a graph, in order.
 fn calls_of(graph: &pulsus_read::ServiceGraph) -> Vec<(String, String, u64)> {
     graph

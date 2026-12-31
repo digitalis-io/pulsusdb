@@ -4412,7 +4412,7 @@ fn long_key_spans_sql(base_ns: i64) -> String {
 
 /// The error-span table, from the spans, by `error_spans_mv`'s own `SELECT`
 /// (issue #601 part 4b).
-const ERROR_SPANS_FROM_SPANS: &str = "INSERT INTO error_spans SELECT org_id, trace_id, span_id, start_ns, \
+const ERROR_SPANS_FROM_SPANS: &str = "INSERT INTO error_spans SELECT org_id, trace_id, span_id, parent_span_id, start_ns, \
      duration_ns, end_ns, service, service_type, resource_id, name, kind, status_code, \
      status_message FROM spans WHERE status_code = 2";
 
@@ -9463,4 +9463,571 @@ fn empty_term() -> &'static pulsus_read::traces::tenant_scope::TenantTerm {
             pulsus_read::traces::tenant_scope::TenantTerm::of(&empty_tenant())
         });
     &TERM
+}
+
+// ---------------------------------------------------------------------
+// Issue #871: where errors start and where they are passed on
+// ---------------------------------------------------------------------
+
+/// One span of an error-origins trace: service, operation, kind, id, parent
+/// id, start after the anchor in milliseconds, and whether it is an error.
+type ErrorSpan = (
+    &'static str,
+    &'static str,
+    SpanKind,
+    u8,
+    Option<u8>,
+    i64,
+    bool,
+);
+
+/// The spans of trace `number`, each under its own service.
+fn error_trace(number: u8, anchor: i64, spans: &[ErrorSpan]) -> Vec<(&'static str, Vec<Span>)> {
+    // The same span ids in every trace: a parent is found in its own trace.
+    let id_of = |id: u8| g_span_id(1, id, 0);
+    spans
+        .iter()
+        .map(|&(service, operation, kind, id, parent, start_ms, error)| {
+            let mut stored = g_span(
+                g_trace(1, 0, number),
+                id_of(id),
+                parent.map(id_of),
+                kind,
+                anchor + start_ms * MILLI,
+                MILLI,
+                error,
+                vec![],
+            );
+            stored.name = operation.to_string();
+            (service, vec![stored])
+        })
+        .collect()
+}
+
+/// The body of an error-origins request, which must be a `200`.
+fn error_origins_body(port: u16, query: &str, ctx: &str) -> String {
+    let answer = get(port, &format!("/api/traces/v1/error_origins?{query}"), ctx);
+    String::from_utf8(answer.body).unwrap_or_else(|e| panic!("{ctx}: {e}"))
+}
+
+/// The worked example of docs/api.md §4.6: a failure passed up through three
+/// services, one that is caught, one that is retried, and one whose child
+/// starts after the window's end.
+fn worked_example(port: u16, anchor: i64, ctx: &str) {
+    use SpanKind::{Client, Server};
+    const SECOND: i64 = 1_000;
+    let traces: [&[ErrorSpan]; 4] = [
+        &[
+            (
+                "frontend",
+                "GET /checkout",
+                Server,
+                1,
+                None,
+                10 * SECOND,
+                true,
+            ),
+            (
+                "checkout",
+                "place order",
+                Server,
+                2,
+                Some(1),
+                10 * SECOND + 5,
+                true,
+            ),
+            (
+                "checkout",
+                "POST /charge",
+                Client,
+                3,
+                Some(2),
+                10 * SECOND + 10,
+                true,
+            ),
+            (
+                "payments",
+                "charge",
+                Server,
+                4,
+                Some(3),
+                10 * SECOND + 15,
+                true,
+            ),
+        ],
+        &[
+            (
+                "checkout",
+                "place order",
+                Server,
+                2,
+                None,
+                360 * SECOND,
+                false,
+            ),
+            (
+                "payments",
+                "charge",
+                Server,
+                4,
+                Some(2),
+                360 * SECOND + 5,
+                true,
+            ),
+        ],
+        &[
+            (
+                "checkout",
+                "place order",
+                Server,
+                2,
+                None,
+                420 * SECOND,
+                false,
+            ),
+            (
+                "checkout",
+                "POST /charge",
+                Client,
+                3,
+                Some(2),
+                420 * SECOND + 5,
+                true,
+            ),
+            (
+                "payments",
+                "charge",
+                Server,
+                4,
+                Some(3),
+                420 * SECOND + 10,
+                true,
+            ),
+            (
+                "checkout",
+                "POST /charge",
+                Client,
+                5,
+                Some(2),
+                421 * SECOND,
+                false,
+            ),
+            (
+                "payments",
+                "charge",
+                Server,
+                6,
+                Some(5),
+                421 * SECOND + 5,
+                false,
+            ),
+        ],
+        &[
+            (
+                "checkout",
+                "place order",
+                Server,
+                2,
+                None,
+                1_015 * SECOND,
+                true,
+            ),
+            (
+                "payments",
+                "charge",
+                Server,
+                4,
+                Some(2),
+                1_024 * SECOND,
+                true,
+            ),
+        ],
+    ];
+    for (number, spans) in (0u8..).zip(traces) {
+        ingest_resources(port, error_trace(number, anchor, spans), ctx);
+    }
+}
+
+/// EO1 (issue #871): the worked example, whole, by operation, by kind and by
+/// step; pushed twice, the same; and one statement for each request, over
+/// the error-span table alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_are_counted_where_they_start_and_where_they_are_passed_on() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let port = 31_033;
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g871_e1")).await;
+    let _server = spawn_ready(port, &db);
+    let client = ch_data(&db).await;
+    let anchor = fixture_anchor();
+    let window = format!("start={anchor}&end={}", anchor + 17 * MINUTE);
+    let at = |minutes: i64| (anchor + minutes * MINUTE) / MILLI;
+    let by_step = format!(
+        concat!(
+            r#"{{"groups":[{{"service":"payments","steps":[{{"origin":1,"propagated":0,"startMs":{zero}}},"#,
+            r#"{{"origin":2,"propagated":0,"startMs":{five}}}]}},"#,
+            r#"{{"service":"checkout","steps":[{{"origin":0,"propagated":2,"startMs":{zero}}},"#,
+            r#"{{"origin":0,"propagated":1,"startMs":{five}}},{{"origin":0,"propagated":1,"startMs":{fifteen}}}]}},"#,
+            r#"{{"service":"frontend","steps":[{{"origin":0,"propagated":1,"startMs":{zero}}}]}}],"truncated":false}}"#
+        ),
+        zero = at(0),
+        five = at(5),
+        fifteen = at(15),
+    );
+    let whole = concat!(
+        r#"{"groups":[{"service":"payments","origin":3,"propagated":0},"#,
+        r#"{"service":"checkout","origin":0,"propagated":4},"#,
+        r#"{"service":"frontend","origin":0,"propagated":1}],"truncated":false}"#
+    );
+    let by_operation = concat!(
+        r#"{"groups":[{"service":"payments","operation":"charge","origin":3,"propagated":0},"#,
+        r#"{"service":"checkout","operation":"POST /charge","origin":0,"propagated":2},"#,
+        r#"{"service":"checkout","operation":"place order","origin":0,"propagated":2},"#,
+        r#"{"service":"frontend","operation":"GET /checkout","origin":0,"propagated":1}],"truncated":false}"#
+    );
+    let by_kind = concat!(
+        r#"{"groups":[{"kind":"server","service":"payments","origin":3,"propagated":0},"#,
+        r#"{"kind":"client","service":"checkout","origin":0,"propagated":2},"#,
+        r#"{"kind":"server","service":"checkout","origin":0,"propagated":2},"#,
+        r#"{"kind":"server","service":"frontend","origin":0,"propagated":1}],"truncated":false}"#
+    );
+    // The second push of the same spans is stored again, in parts of its own.
+    ch_exec(&client, "SYSTEM STOP MERGES error_spans").await;
+    for ctx in ["EO1", "EO1 pushed twice"] {
+        worked_example(port, anchor, ctx);
+        if ctx == "EO1 pushed twice" {
+            ch_exec(&client, "INSERT INTO error_spans SELECT * FROM error_spans").await;
+        }
+        for (query, want) in [
+            ("", whole),
+            ("&by=service", whole),
+            ("&by=service,operation", by_operation),
+            ("&by=kind,service", by_kind),
+            ("&step=5m", by_step.as_str()),
+        ] {
+            assert_eq!(
+                error_origins_body(port, &format!("{window}{query}"), ctx),
+                want,
+                "{ctx} {query}"
+            );
+        }
+    }
+    // The searches docs/api.md §4.6 gives for the spans themselves, over a
+    // window that holds every child.
+    for (query, want) in [
+        (
+            "{ status = error } !< { status = error } | select(name)",
+            vec!["charge"; 4],
+        ),
+        (
+            "{ status = error } < { status = error } | select(name)",
+            vec![
+                "GET /checkout",
+                "POST /charge",
+                "POST /charge",
+                "place order",
+                "place order",
+            ],
+        ),
+    ] {
+        let found = search_q(port, query, anchor, anchor + 22 * MINUTE, "", "EO1").json("EO1");
+        let traces = found["traces"].as_array().expect("EO1: traces");
+        let spans = |trace: &serde_json::Value| -> Vec<String> {
+            let spans = trace["spanSets"][0]["spans"]
+                .as_array()
+                .expect("EO1: spans");
+            let name = |span: &serde_json::Value| span["name"].as_str().map(str::to_string);
+            spans.iter().filter_map(name).collect()
+        };
+        let mut names: Vec<String> = traces.iter().flat_map(spans).collect();
+        names.sort();
+        assert_eq!(names, want, "EO1 {query}: {found}");
+    }
+    let answer = get(
+        port,
+        &format!("/api/traces/v1/error_origins?{window}&step=5m"),
+        "EO1",
+    );
+    let id = answer.headers["x-pulsus-query-id"].clone();
+    let sent = statements_of(&client, &id).await;
+    assert_eq!(sent.len(), 1, "EO1: one statement: {sent:?}");
+    let tables = sent[0].rsplit(" :: ").next().unwrap_or_default();
+    assert_eq!(tables, format!("{}.error_spans", &*db), "EO1: one table");
+}
+
+/// EO2 (issue #871): the shapes that are not a plain chain, each a trace of
+/// its own under its own service.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shapes_that_are_not_a_chain_have_their_stated_counts() {
+    use SpanKind::{Client, Consumer, Internal, Producer, Server};
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let port = 31_034;
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g871_e2")).await;
+    let _server = spawn_ready(port, &db);
+    let anchor = fixture_anchor();
+    // What each trace shows, its spans, and its service's two counts.
+    let cases: [(&[ErrorSpan], &str, u64, u64); 13] = [
+        // The span between two errors is not one.
+        (
+            &[
+                ("a", "o", Server, 1, None, 0, true),
+                ("a", "o", Internal, 2, Some(1), 1, false),
+                ("a", "o", Client, 3, Some(2), 2, true),
+            ],
+            "a",
+            2,
+            0,
+        ),
+        // The parent was never stored.
+        (&[("b", "o", Server, 2, Some(9), 0, true)], "b", 1, 0),
+        // Its own parent.
+        (&[("c", "o", Server, 1, Some(1), 0, true)], "c", 1, 0),
+        // Two spans that name each other.
+        (
+            &[
+                ("d", "o", Internal, 1, Some(2), 0, true),
+                ("d", "o", Internal, 2, Some(1), 1, true),
+            ],
+            "d",
+            0,
+            2,
+        ),
+        // Three failed attempts and the call that gave up.
+        (
+            &[
+                ("e", "o", Server, 1, None, 0, true),
+                ("e", "o", Client, 2, Some(1), 1, true),
+                ("e", "o", Client, 3, Some(1), 2, true),
+                ("e", "o", Client, 4, Some(1), 3, true),
+            ],
+            "e",
+            3,
+            1,
+        ),
+        // A message sent well and handled badly.
+        (
+            &[
+                ("f", "o", Producer, 1, None, 0, false),
+                ("f", "o", Consumer, 2, Some(1), 60_000, true),
+            ],
+            "f",
+            1,
+            0,
+        ),
+        // A message whose sender and handler both failed.
+        (
+            &[
+                ("g", "o", Producer, 1, None, 0, true),
+                ("g", "o", Consumer, 2, Some(1), 1, true),
+            ],
+            "g",
+            1,
+            1,
+        ),
+        // The child's clock is behind its parent's.
+        (
+            &[
+                ("h", "o", Client, 1, None, 1_000, true),
+                ("h", "o", Server, 2, Some(1), 990, true),
+            ],
+            "h",
+            1,
+            1,
+        ),
+        // The two halves of a call under one span id.
+        (
+            &[
+                ("i", "o", Client, 1, None, 0, true),
+                ("i", "o", Server, 1, None, 1, true),
+            ],
+            "i",
+            1,
+            1,
+        ),
+        // A child that starts just inside, and one just past, what is read
+        // after the window's end.
+        (
+            &[
+                ("j", "o", Server, 1, None, 599_000, true),
+                ("j", "o", Server, 2, Some(1), 899_999, true),
+                ("j", "o", Server, 3, None, 599_500, true),
+                ("j", "o", Server, 4, Some(3), 900_000, true),
+            ],
+            "j",
+            1,
+            1,
+        ),
+        // The parent in one five minutes and the child in the next.
+        (
+            &[
+                ("k", "o", Server, 1, None, 299_000, true),
+                ("k", "o", Server, 2, Some(1), 301_000, true),
+            ],
+            "k",
+            1,
+            1,
+        ),
+        // The child's clock is behind, and it starts in the five minutes
+        // before its parent's.
+        (
+            &[
+                ("l", "o", Client, 1, None, 300_010, true),
+                ("l", "o", Server, 2, Some(1), 299_990, true),
+            ],
+            "l",
+            1,
+            1,
+        ),
+        // The caller gave up on a call that its server finished well.
+        (
+            &[
+                ("m", "o", Client, 1, None, 0, true),
+                ("m", "o", Server, 2, Some(1), 1, false),
+            ],
+            "m",
+            1,
+            0,
+        ),
+    ];
+    for (number, (spans, ..)) in (0u8..).zip(&cases) {
+        ingest_resources(port, error_trace(number, anchor, spans), "EO2");
+    }
+    let window = format!("start={anchor}&end={}", anchor + 10 * MINUTE);
+    let json: serde_json::Value =
+        serde_json::from_str(&error_origins_body(port, &window, "EO2")).expect("EO2: JSON");
+    let mut got: Vec<(String, u64, u64)> = json["groups"]
+        .as_array()
+        .expect("EO2: groups")
+        .iter()
+        .map(|group| {
+            let count = |field: &str| group[field].as_u64().expect("a count");
+            let service = group["service"].as_str().expect("a service").to_string();
+            (service, count("origin"), count("propagated"))
+        })
+        .collect();
+    got.sort();
+    let want: Vec<(String, u64, u64)> = cases
+        .iter()
+        .map(|(_, service, origin, propagated)| (service.to_string(), *origin, *propagated))
+        .collect();
+    assert_eq!(got, want, "EO2");
+    // Asked for in two halves, the same spans count the same but for `l`.
+    let half = anchor + 5 * MINUTE;
+    let total = |window: String| -> (u64, u64) {
+        let json: serde_json::Value =
+            serde_json::from_str(&error_origins_body(port, &window, "EO2")).expect("EO2: JSON");
+        let sum = |field: &str| {
+            let groups = json["groups"].as_array().expect("EO2: groups");
+            groups
+                .iter()
+                .map(|group| group[field].as_u64().expect("a count"))
+                .sum()
+        };
+        (sum("origin"), sum("propagated"))
+    };
+    let first = total(format!("start={anchor}&end={half}"));
+    let second = total(format!("start={half}&end={}", anchor + 10 * MINUTE));
+    assert_eq!(
+        (first.0 + second.0, first.1 + second.1),
+        (16, 8),
+        "EO2: two halves: the parent of `l` is an origin in the second"
+    );
+    // A parent that arrives before its child is an origin until it comes.
+    let (parent, child) = (
+        ("x", "o", Client, 1, None, 0, true),
+        ("y", "o", Server, 2, Some(1), 1, true),
+    );
+    let by_service = format!("{window}&by=service");
+    for (span, wanted) in [
+        (parent, r#"{"service":"x","origin":1,"propagated":0}"#),
+        (child, r#"{"service":"x","origin":0,"propagated":1}"#),
+    ] {
+        ingest_resources(port, error_trace(99, anchor, &[span]), "EO2 late");
+        let body = error_origins_body(port, &by_service, "EO2 late");
+        assert!(body.contains(wanted), "EO2 late: {body}");
+    }
+}
+
+/// EO3 (issue #871): the caps and the two ceilings.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_error_origins_answer_is_capped_and_its_read_is_bounded() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let port = 31_035;
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g871_e3")).await;
+    let _server = spawn_ready(port, &db);
+    let client = ch_data(&db).await;
+    let day = floor_to(now_ns(), NS_PER_DAY) - NS_PER_DAY;
+    // Service `n` of 70 has one error a minute for the day's first `720 + n`
+    // minutes, under 1,001 operations in all.
+    ch_exec(
+        &client,
+        &format!(
+            "INSERT INTO error_spans (org_id, trace_id, span_id, parent_span_id, start_ns, duration_ns, \
+             end_ns, service, service_type, name, kind, status_code) \
+             SELECT '', reinterpretAsFixedString(toUInt128(number + 1)), \
+             reinterpretAsFixedString(toUInt64(number + 1)), toFixedString('', 8), \
+             {day} + (intDiv(number, 70) AS minute) * 60000000000 AS at, 1, toUInt64(at + 1), \
+             concat('svc-', leftPad(toString(number % 70 AS n), 2, '0')), 'string', \
+             concat('op-', leftPad(toString(number % 1001), 4, '0')), 2, 2 \
+             FROM numbers(100800) WHERE minute < 720 + n"
+        ),
+    )
+    .await;
+    let services = |json: &serde_json::Value| -> Vec<String> {
+        let groups = json["groups"].as_array().expect("EO3: groups");
+        let name =
+            |group: &serde_json::Value| group["service"].as_str().unwrap_or_default().to_string();
+        groups.iter().map(name).collect()
+    };
+    let end = day + NS_PER_DAY;
+    for (query, first, last, count, truncated) in [
+        // 1,440 steps: 69 groups of the 70.
+        ("&step=1m", "svc-69", "svc-01", 69, true),
+        // 288 steps: 347 groups would fit.
+        ("&step=5m", "svc-69", "svc-00", 70, false),
+        ("&by=operation", "", "", 1_000, true),
+    ] {
+        let ctx = format!("EO3 {query}");
+        let body = error_origins_body(port, &format!("start={day}&end={end}{query}"), &ctx);
+        let json: serde_json::Value = serde_json::from_str(&body).expect("EO3: JSON");
+        let listed = services(&json);
+        assert_eq!(
+            (
+                listed[0].as_str(),
+                listed[listed.len() - 1].as_str(),
+                listed.len()
+            ),
+            (first, last, count),
+            "{ctx}"
+        );
+        assert_eq!(json["truncated"], truncated, "{ctx}");
+    }
+    let tight_port = 31_036;
+    for (variable, value, named) in [
+        (
+            "PULSUS_TRACEQL_SCAN_BUDGET_ROWS",
+            "10000",
+            "trace scan budget of 10000 rows exceeded",
+        ),
+        (
+            "PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES",
+            "1048576",
+            "reader.traceql_read_max_memory_bytes",
+        ),
+    ] {
+        let _tight = spawn_ready_with_env(tight_port, &db, &[(variable, value)]);
+        let path = format!("/api/traces/v1/error_origins?start={day}&end={end}");
+        let answer = request(tight_port, "GET", &path, None, &[]).expect("EO3: reachable");
+        let body = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, 422, "EO3 {variable}: {body}");
+        assert!(body.contains(named), "EO3 {variable}: {body}");
+    }
 }
