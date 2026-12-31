@@ -901,8 +901,8 @@ async fn run_batch<R>(
         // Every `ChError` here other than `InsertUncertain` is pre-send:
         // `insert_parts_with` downgrades every failure from the send onward
         // to `InsertUncertain` whatever its class, and the only errors before
-        // it are the connection checkout's and the target's column-metadata
-        // read's.
+        // it are the connection checkout's, the target's column-metadata
+        // read's and a connection the insert could not make.
         let resendable = match sent {
             Ok(()) => {
                 commit_batch(ctx, members, first_admitted.elapsed()).await;
@@ -1216,10 +1216,10 @@ mod tests {
     #[test]
     fn two_minted_tokens_differ_and_are_version_7_uuids() {
         let mut rng = XorShift64::seeded();
-        let a = mint_landing_token(&mut rng);
-        let b = mint_landing_token(&mut rng);
-        assert_ne!(a, b, "two sealed blocks must not share a token");
-        for token in [&a, &b] {
+        let first = mint_landing_token(&mut rng);
+        let second = mint_landing_token(&mut rng);
+        assert_ne!(first, second, "two sealed blocks must not share a token");
+        for token in [&first, &second] {
             assert_eq!(token.len(), 36, "canonical hyphenated form: {token}");
             let bytes = token.as_bytes();
             assert_eq!(bytes[8], b'-');

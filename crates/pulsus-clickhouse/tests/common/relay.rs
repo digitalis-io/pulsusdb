@@ -33,12 +33,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl Relay {
     /// Forwards to `host:http_port`.
     pub fn start(host: &str, http_port: u16) -> Self {
-        let target = (host, http_port)
+        Self::start_at("127.0.0.1:0".parse().expect("an address"), host, http_port)
+    }
+
+    /// [`Self::start`], listening on `listen`: a relay dropped and started
+    /// again on its own address is a server that went away, refusing
+    /// connections, and came back.
+    pub fn start_at(listen: SocketAddr, host: &str, http_port: u16) -> Self {
+        let targets: Vec<SocketAddr> = (host, http_port)
             .to_socket_addrs()
             .expect("resolve the relay target")
-            .next()
-            .expect("the relay target has an address");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the relay");
+            .collect();
+        let listener = TcpListener::bind(listen).expect("bind the relay");
         let addr = listener.local_addr().expect("local_addr");
         listener.set_nonblocking(true).expect("nonblocking");
         let shared = Arc::new(Shared {
@@ -56,7 +62,7 @@ impl Relay {
                             let _ = client.shutdown(Shutdown::Both);
                             continue;
                         }
-                        let Ok(upstream) = TcpStream::connect(target) else {
+                        let Ok(upstream) = TcpStream::connect(&targets[..]) else {
                             let _ = client.shutdown(Shutdown::Both);
                             continue;
                         };

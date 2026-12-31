@@ -23,14 +23,11 @@
 //! would spend the budget on the shape of the precedence ladder rather
 //! than on user nesting.
 //!
-//! Known gap, PRE-EXISTING and unchanged here (it predates the Stage B
-//! collapse — `61dea2f` looped the arithmetic level uncharged in exactly
-//! the same way): a paren-free left-associative ARITHMETIC chain
-//! (`{ .a = 1+1+1+… }`) is bounded by neither counter, because the budget
-//! counts `&&`/`||` only. Its left spine is as long as the input, and
-//! `Display`/`Drop` walk it recursively. Widening the budget to cover it
-//! would narrow the accept surface, so it is recorded rather than
-//! quietly changed.
+//! Comparisons and arithmetic have limits of their own. The climb returns
+//! the most of each on any one path (`Chain`) and refuses more than
+//! `MAX_DEPTH` comparisons or [`crate::error::MAX_ARITHMETIC_CHAIN`]
+//! arithmetic operators; conditions side by side are different paths, so a
+//! filter of many keeps its limit.
 //!
 //! Grammar (plan v2 F1 / v3 F5):
 //!
@@ -81,7 +78,7 @@ use crate::ast::{
     StructuralOp, UNARY_BINDING_POWER, UnaryOp, Value,
 };
 use crate::duration;
-use crate::error::{MAX_DEPTH, TraceQlError};
+use crate::error::{MAX_ARITHMETIC_CHAIN, MAX_DEPTH, TraceQlError};
 use crate::lexer;
 use crate::token::{Span, Token, TokenKind};
 
@@ -432,7 +429,49 @@ fn parse_field_expr(
     depth: usize,
     binary_nodes: &mut usize,
 ) -> Result<FieldExpr, TraceQlError> {
-    parse_field_bp(cursor, depth, binary_nodes, 0)
+    Ok(parse_field_bp(cursor, depth, binary_nodes, 0)?.expr)
+}
+
+/// A parsed field expression, and how deep its operators go.
+struct Climbed {
+    expr: FieldExpr,
+    chain: Chain,
+}
+
+/// The most operators of each kind on any one path from an expression's
+/// root to a leaf.
+#[derive(Clone, Copy, Default)]
+struct Chain {
+    comparisons: usize,
+    arithmetic: usize,
+}
+
+impl Chain {
+    /// The chain of `self op right`, `span` being the operator's: the one
+    /// place either limit is applied. `&&`/`||` have their own budget
+    /// ([`charge_binary_node`]).
+    fn joined(self, right: Chain, op: FieldOp, span: Span) -> Result<Chain, TraceQlError> {
+        let mut chain = Chain {
+            comparisons: self.comparisons.max(right.comparisons),
+            arithmetic: self.arithmetic.max(right.arithmetic),
+        };
+        match op {
+            FieldOp::Bool(_) => {}
+            FieldOp::Cmp(_) => {
+                chain.comparisons += 1;
+                if chain.comparisons > MAX_DEPTH {
+                    return Err(TraceQlError::RecursionLimitExceeded { span });
+                }
+            }
+            FieldOp::Arith(_) => {
+                chain.arithmetic += 1;
+                if chain.arithmetic > MAX_ARITHMETIC_CHAIN {
+                    return Err(TraceQlError::ArithmeticChainTooLong { span });
+                }
+            }
+        }
+        Ok(chain)
+    }
 }
 
 /// Precedence climbing: parse a prefix/atom, then absorb every infix
@@ -442,13 +481,16 @@ fn parse_field_bp(
     depth: usize,
     binary_nodes: &mut usize,
     min_bp: u8,
-) -> Result<FieldExpr, TraceQlError> {
+) -> Result<Climbed, TraceQlError> {
     if depth >= MAX_DEPTH {
         return Err(TraceQlError::RecursionLimitExceeded {
             span: cursor.peek().span,
         });
     }
-    let mut lhs = parse_field_prefix(cursor, depth, binary_nodes)?;
+    let Climbed {
+        expr: mut lhs,
+        mut chain,
+    } = parse_field_prefix(cursor, depth, binary_nodes)?;
     while let Some(op) = field_op_of(&cursor.peek().kind) {
         let bp = op.binding_power();
         if bp < min_bp {
@@ -462,8 +504,9 @@ fn parse_field_bp(
         // `=` in each conjunct and reject a chain of ~32 comparisons that
         // parsed before. Widening a self-protection guard narrows the
         // accept surface.
+        let operator_span = cursor.peek().span;
         if matches!(op, FieldOp::Bool(_)) {
-            charge_binary_node(binary_nodes, cursor.peek().span)?;
+            charge_binary_node(binary_nodes, operator_span)?;
         }
         cursor.advance();
         // `= nil` / `!= nil` fold to `Exists` — ONLY after `=`/`!=` on a
@@ -494,13 +537,14 @@ fn parse_field_bp(
             (bp + 1, depth)
         };
         let rhs = parse_field_bp(cursor, rhs_depth, binary_nodes, next_bp)?;
+        chain = chain.joined(rhs.chain, op, operator_span)?;
         lhs = FieldExpr::Binary {
             op,
             lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
+            rhs: Box::new(rhs.expr),
         };
     }
-    Ok(lhs)
+    Ok(Climbed { expr: lhs, chain })
 }
 
 /// A prefix operator (`!`, `-`) or an atom.
@@ -508,7 +552,7 @@ fn parse_field_prefix(
     cursor: &mut Cursor<'_>,
     depth: usize,
     binary_nodes: &mut usize,
-) -> Result<FieldExpr, TraceQlError> {
+) -> Result<Climbed, TraceQlError> {
     let tok = cursor.peek().clone();
     let op = match tok.kind {
         TokenKind::Bang => UnaryOp::Not,
@@ -519,10 +563,13 @@ fn parse_field_prefix(
         return Err(TraceQlError::RecursionLimitExceeded { span: tok.span });
     }
     cursor.advance();
-    let expr = parse_field_bp(cursor, depth + 1, binary_nodes, UNARY_BINDING_POWER)?;
-    Ok(FieldExpr::Unary {
-        op,
-        expr: Box::new(expr),
+    let inner = parse_field_bp(cursor, depth + 1, binary_nodes, UNARY_BINDING_POWER)?;
+    Ok(Climbed {
+        expr: FieldExpr::Unary {
+            op,
+            expr: Box::new(inner.expr),
+        },
+        chain: inner.chain,
     })
 }
 
@@ -541,56 +588,59 @@ fn parse_field_atom(
     cursor: &mut Cursor<'_>,
     depth: usize,
     binary_nodes: &mut usize,
-) -> Result<FieldExpr, TraceQlError> {
+) -> Result<Climbed, TraceQlError> {
     let tok = cursor.peek().clone();
-    match &tok.kind {
+    let expr = match &tok.kind {
         TokenKind::LParen => {
             cursor.advance();
-            let expr = parse_field_expr(cursor, depth + 1, binary_nodes)?;
+            let inner = parse_field_bp(cursor, depth + 1, binary_nodes, 0)?;
             cursor.expect(&TokenKind::RParen, "')'")?;
-            Ok(expr)
+            return Ok(inner);
         }
-        TokenKind::String(v) => {
-            let v = v.clone();
+        TokenKind::String(text) => {
+            let text = text.clone();
             cursor.advance();
-            Ok(FieldExpr::Literal(Value::String(v)))
+            FieldExpr::Literal(Value::String(text))
         }
         TokenKind::Number(raw) => {
             let raw = raw.clone();
             cursor.advance();
-            Ok(FieldExpr::Literal(Value::Number(raw)))
+            FieldExpr::Literal(Value::Number(raw))
         }
         TokenKind::Duration(raw) => {
             let parsed = duration::parse_duration(raw, tok.span)?;
             cursor.advance();
-            Ok(FieldExpr::Literal(Value::Duration(parsed)))
+            FieldExpr::Literal(Value::Duration(parsed))
         }
         TokenKind::Ident(name) => {
             if let Some(value) = static_value_of(name) {
                 cursor.advance();
-                return Ok(FieldExpr::Literal(value));
+                FieldExpr::Literal(value)
+            } else {
+                FieldExpr::Field(parse_field(cursor)?.0)
             }
-            let (field, _) = parse_field(cursor)?;
-            Ok(FieldExpr::Field(field))
         }
-        TokenKind::Eof => Err(TraceQlError::UnexpectedEof {
-            expected: FIELD_ATOM_EXPECTED.to_string(),
-            span: tok.span,
-        }),
+        TokenKind::Eof => {
+            return Err(TraceQlError::UnexpectedEof {
+                expected: FIELD_ATOM_EXPECTED.to_string(),
+                span: tok.span,
+            });
+        }
+        // A field can also start with `.` or a scope token; defer to
+        // `parse_field`, which owns those spellings and their errors.
+        other if field_start(other) => FieldExpr::Field(parse_field(cursor)?.0),
         other => {
-            // A field can also start with `.` or a scope token; defer to
-            // `parse_field`, which owns those spellings and their errors.
-            if field_start(other) {
-                let (field, _) = parse_field(cursor)?;
-                return Ok(FieldExpr::Field(field));
-            }
-            Err(TraceQlError::UnexpectedToken {
+            return Err(TraceQlError::UnexpectedToken {
                 found: describe(other),
                 expected: FIELD_ATOM_EXPECTED.to_string(),
                 span: tok.span,
-            })
+            });
         }
-    }
+    };
+    Ok(Climbed {
+        expr,
+        chain: Chain::default(),
+    })
 }
 
 const FIELD_ATOM_EXPECTED: &str = "a field, a literal, or '('";
@@ -1883,6 +1933,65 @@ mod tests {
             ),
             "the boundary must not move outward either"
         );
+    }
+
+    /// Comparisons and arithmetic grow the tree by one node each, with or
+    /// without brackets, on either side: a path holds at most 64 and
+    /// 256 of them. The numbers and messages are written out, as they are in
+    /// the API document.
+    #[test]
+    fn a_path_holds_at_most_the_limit_of_comparisons_and_arithmetic() {
+        for (link, limit, message) in [
+            (" = .b", 64, "query nesting exceeds the 64 level limit"),
+            (
+                " + 1",
+                256,
+                "a chain of arithmetic exceeds the 256 operator limit",
+            ),
+        ] {
+            let plain = |count: usize| format!("{{ .a{} }}", link.repeat(count));
+            let bracketed = |count: usize| {
+                let inner = count / 2;
+                format!(
+                    "{{ (.a{}){} }}",
+                    link.repeat(inner),
+                    link.repeat(count - inner)
+                )
+            };
+            let on_the_right = |count: usize| {
+                let first = link.trim_end_matches(['.', 'b', '1']);
+                format!("{{ .c{first}(.a{}) }}", link.repeat(count - 1))
+            };
+            let negated = |count: usize| format!("{{ -(.a{}){link} }}", link.repeat(count - 1));
+            let texts: [(&str, &dyn Fn(usize) -> String); 4] = [
+                ("plain", &plain),
+                ("bracketed", &bracketed),
+                ("on the right", &on_the_right),
+                ("negated", &negated),
+            ];
+            for (name, text) in texts {
+                assert!(parse(&text(limit)).is_ok(), "{name}{link} at the limit");
+                let over = text(limit + 1);
+                let refused = parse(&over).expect_err(name);
+                assert_eq!(refused.to_string(), message, "{name}{link}");
+                // The operator that joins the longest path to the rest.
+                let at = if name == "on the right" {
+                    over.find(['=', '+'])
+                } else {
+                    over.rfind(['=', '+'])
+                };
+                assert_eq!(Some(refused.span().start), at, "{name}{link}");
+            }
+            // Neither `&&` nor the other kind adds to a path's count.
+            let joined = format!("{{ .a{} && .c = 1 }}", link.repeat(limit));
+            assert!(parse(&joined).is_ok(), "{link}: a join above the limit");
+            // A join keeps the counts below it.
+            let above = format!("{{ (.a{} && .c = 1){link} }}", link.repeat(limit));
+            let refused = parse(&above).expect_err("one more above the join");
+            assert_eq!(refused.to_string(), message, "{link}: above a join");
+        }
+        let both = format!("{{ .a{}{} }}", " + 1".repeat(256), " = .b".repeat(64));
+        assert!(parse(&both).is_ok(), "both limits on one path");
     }
 
     #[test]

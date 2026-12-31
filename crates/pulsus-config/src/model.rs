@@ -576,10 +576,10 @@ pub struct ReaderConfig {
     /// at config load.
     pub template_timezone: TemplateTimezone,
     pub traceql_scan_budget_rows: u64,
-    /// Issue #593 part 2: the most parent links one climb of the `>>` and
-    /// `<<` structural operators follows (`PULSUS_TRACEQL_MAX_DEPTH`). A
-    /// span with a parent left past it — a deeper chain — answers
-    /// `422 query_too_broad`; a cycle ends the climb.
+    /// Issue #593 part 2: the parent links past which the `>>` and `<<`
+    /// structural operators refuse a chain (`PULSUS_TRACEQL_MAX_DEPTH`). A
+    /// deeper chain answers `422 query_too_broad`, unless a `>>` finds its
+    /// match within the bound; a cycle is answered.
     pub traceql_max_depth: u32,
     /// Issue #478: the window a §4.3 tag-value read covers when the
     /// client sends no usable `start`/`end`.
@@ -1227,40 +1227,40 @@ mod tests {
 
     #[test]
     fn ch_server_entry_parses_host_port_and_zone() {
-        let e: ChServerEntry = "ch1:8123=az-a".parse().unwrap();
-        assert_eq!(e.host, "ch1");
-        assert_eq!(e.http_port, Some(8123));
-        assert_eq!(e.zone.as_deref(), Some("az-a"));
+        let entry: ChServerEntry = "ch1:8123=az-a".parse().unwrap();
+        assert_eq!(entry.host, "ch1");
+        assert_eq!(entry.http_port, Some(8123));
+        assert_eq!(entry.zone.as_deref(), Some("az-a"));
     }
 
     #[test]
     fn ch_server_entry_bare_host_has_no_port_or_zone() {
-        let e: ChServerEntry = "ch2".parse().unwrap();
-        assert_eq!(e.host, "ch2");
-        assert_eq!(e.http_port, None);
-        assert_eq!(e.zone, None);
+        let entry: ChServerEntry = "ch2".parse().unwrap();
+        assert_eq!(entry.host, "ch2");
+        assert_eq!(entry.http_port, None);
+        assert_eq!(entry.zone, None);
     }
 
     #[test]
     fn ch_server_entry_host_with_zone_only() {
-        let e: ChServerEntry = "ch3=az-b".parse().unwrap();
-        assert_eq!(e.host, "ch3");
-        assert_eq!(e.http_port, None);
-        assert_eq!(e.zone.as_deref(), Some("az-b"));
+        let entry: ChServerEntry = "ch3=az-b".parse().unwrap();
+        assert_eq!(entry.host, "ch3");
+        assert_eq!(entry.http_port, None);
+        assert_eq!(entry.zone.as_deref(), Some("az-b"));
     }
 
     #[test]
     fn ch_server_entry_host_with_port_only() {
-        let e: ChServerEntry = "ch4:9000".parse().unwrap();
-        assert_eq!(e.host, "ch4");
-        assert_eq!(e.http_port, Some(9000));
-        assert_eq!(e.zone, None);
+        let entry: ChServerEntry = "ch4:9000".parse().unwrap();
+        assert_eq!(entry.host, "ch4");
+        assert_eq!(entry.http_port, Some(9000));
+        assert_eq!(entry.zone, None);
     }
 
     #[test]
     fn ch_server_entry_empty_zone_is_none() {
-        let e: ChServerEntry = "ch5:8123=".parse().unwrap();
-        assert_eq!(e.zone, None);
+        let entry: ChServerEntry = "ch5:8123=".parse().unwrap();
+        assert_eq!(entry.zone, None);
     }
 
     #[test]

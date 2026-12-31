@@ -232,8 +232,8 @@ pub struct TraceReadConfig {
     /// [`TooBroadReason::TraceScanBudgetRows`]).
     pub scan_budget_rows: u64,
     /// `reader.traceql_max_depth` (`PULSUS_TRACEQL_MAX_DEPTH`, issue #593
-    /// part 2): the most parent links one climb of `>>` or `<<` follows.
-    /// A span with a parent left to follow past it answers `422`
+    /// part 2): the parent links past which `>>` and `<<` refuse a chain,
+    /// unless a `>>` finds its match within them, with a `422`
     /// ([`TooBroadReason::TraceStructuralDepth`]).
     pub max_depth: u32,
     /// `reader.traceql_max_series` (issue #182) — the metrics series cap;
@@ -355,14 +355,14 @@ pub fn graph_target_from_engine(engine_full: &str) -> Option<GraphTarget> {
     Some(GraphTarget { cluster, database })
 }
 
-/// The single-quoted literal `s` starts with, unescaped, and what follows
-/// it; `None` when `s` does not start with one or it is empty.
-fn quoted_argument(s: &str) -> Option<(String, &str)> {
-    let body = s.strip_prefix('\'')?;
+/// The single-quoted literal `text` starts with, unescaped, and what follows
+/// it; `None` when `text` does not start with one or it is empty.
+fn quoted_argument(text: &str) -> Option<(String, &str)> {
+    let body = text.strip_prefix('\'')?;
     let mut out = String::new();
     let mut chars = body.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match c {
+    while let Some((i, character)) = chars.next() {
+        match character {
             '\\' => out.push(chars.next()?.1),
             '\'' => {
                 if out.is_empty() {
@@ -510,12 +510,12 @@ pub struct TagValues {
     pub truncated: bool,
 }
 
-/// Charged before a search response's trace buffer is reserved at `n`
+/// Charged before a search response's trace buffer is reserved at `trace_count`
 /// entries: the buffer's slots and one entry's overhead (issue #591 part 3
 /// shared it between the previous search engine and the search statement's
 /// decode).
-pub(crate) fn output_reserve_bytes(n: usize) -> usize {
-    n * std::mem::size_of::<TraceSearchResult>() + RETAINED_ENTRY_OVERHEAD
+pub(crate) fn output_reserve_bytes(trace_count: usize) -> usize {
+    trace_count * std::mem::size_of::<TraceSearchResult>() + RETAINED_ENTRY_OVERHEAD
 }
 
 /// The Layer-2 retention counter: one per request, charged on every
@@ -584,17 +584,17 @@ impl ByteBudget {
 /// [`TooBroadReason::TraceMetricsSetRows`]; everything else delegates to
 /// the shared trace mapper ([`map_trace_read_error`]), which never maps
 /// 191 itself.
-fn map_trace_metrics_error(e: ChError, config: &TraceReadConfig) -> ReadError {
+fn map_trace_metrics_error(error: ChError, config: &TraceReadConfig) -> ReadError {
     if let ChError::Server {
         code: CODE_SET_SIZE_LIMIT_EXCEEDED,
         ..
-    } = &e
+    } = &error
     {
         return ReadError::QueryTooBroad(TooBroadReason::TraceMetricsSetRows {
             max_set_rows: TRACE_METRICS_MAX_SET_ROWS,
         });
     }
-    map_trace_read_error(e, config)
+    map_trace_read_error(error, config)
 }
 
 /// Maps a ClickHouse error on the **trace search** path, the (issue #58
@@ -619,8 +619,8 @@ fn map_trace_metrics_error(e: ChError, config: &TraceReadConfig) -> ReadError {
 /// a `throwIf` demand, is kept as it came, so the fork can tell its own
 /// demands from any other; everything else is [`map_trace_read_error`],
 /// as every trace read.
-fn map_search_statement_error(e: ChError, config: &TraceReadConfig) -> ReadError {
-    match e {
+fn map_search_statement_error(error: ChError, config: &TraceReadConfig) -> ReadError {
+    match error {
         // Issue #593 part 2: a climb with a parent link left after
         // `max_depth` links — a chain deeper than the bound.
         ChError::Server {
@@ -631,7 +631,7 @@ fn map_search_statement_error(e: ChError, config: &TraceReadConfig) -> ReadError
                 max_depth: u64::from(config.max_depth),
             })
         }
-        ChError::Server { code: 395, .. } => ReadError::Clickhouse(e),
+        ChError::Server { code: 395, .. } => ReadError::Clickhouse(error),
         other => map_trace_read_error(other, config),
     }
 }
@@ -651,10 +651,11 @@ fn search_row_bytes(row: &SearchTraceRow) -> usize {
 fn search_spans_bytes(spans: &[SearchSpanTuple]) -> usize {
     spans
         .iter()
-        .map(|s| {
+        .map(|span| {
             std::mem::size_of::<SearchSpanTuple>()
-                + s.service.len()
-                + s.projected
+                + span.service.len()
+                + span
+                    .projected
                     .iter()
                     .map(|p| std::mem::size_of::<SearchProjected>() + p.value.len() + p.kind.len())
                     .sum::<usize>()
@@ -673,19 +674,20 @@ fn search_grouped_row_bytes(row: &SearchGroupedRow) -> usize {
         + row
             .groups
             .iter()
-            .map(|g| {
+            .map(|group| {
                 std::mem::size_of::<SearchGroupTuple>()
-                    + g.attrs
+                    + group
+                        .attrs
                         .iter()
                         .map(|(v, t)| std::mem::size_of::<(String, String)>() + v.len() + t.len())
                         .sum::<usize>()
-                    + search_spans_bytes(&g.spans)
+                    + search_spans_bytes(&group.spans)
             })
             .sum::<usize>()
 }
 
-fn map_trace_read_error(e: ChError, config: &TraceReadConfig) -> ReadError {
-    if let ChError::Server { code, .. } = &e {
+fn map_trace_read_error(error: ChError, config: &TraceReadConfig) -> ReadError {
+    if let ChError::Server { code, .. } = &error {
         match *code {
             // Issue #398: the surface-wide memory ceiling
             // `search_settings`/`catalog_settings` carry.
@@ -714,7 +716,7 @@ fn map_trace_read_error(e: ChError, config: &TraceReadConfig) -> ReadError {
             _ => {}
         }
     }
-    ReadError::Clickhouse(e)
+    ReadError::Clickhouse(error)
 }
 
 pub struct TraceEngine {
@@ -790,11 +792,11 @@ impl TraceEngine {
         }
     }
 
-    /// Issue #914: keeps `e` when this engine's client withholds; nothing
+    /// Issue #914: keeps `explain` when this engine's client withholds; nothing
     /// otherwise.
-    fn keep(&self, e: &PlanExplain) {
+    fn keep(&self, explain: &PlanExplain) {
         if self.dispatch.withholding() {
-            *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+            *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(explain.clone());
         }
     }
 
@@ -1146,16 +1148,16 @@ impl TraceEngine {
         scope: Option<&str>,
         req: TagValuesRequest<'_>,
     ) -> Result<TagValues, ReadError> {
-        let w = req.window();
+        let window = req.window();
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: &self.config.spans_table,
             resources_table: &self.config.resources_table,
             indexed: &[],
             tenant: &self.tenant,
         };
-        let n = req.narrowing(&ctx);
-        if !n.has_body() {
+        let narrowing = req.narrowing(&ctx);
+        if !narrowing.has_body() {
             let key_literal = crate::logql::escape::ch_string(key);
             let scope_literal = scope.map(crate::logql::escape::ch_string);
             let sql = super::spans::tags::tag_values_sql(
@@ -1166,14 +1168,14 @@ impl TraceEngine {
                 TAG_VALUES_MAX + 1,
             );
             return self
-                .stream_tag_values(&sql, &catalog_settings(&self.config), &n)
+                .stream_tag_values(&sql, &catalog_settings(&self.config), &narrowing)
                 .await;
         }
         // Issue #601 parts 4b and 4c: a span- or resource-scoped key narrowed
         // by one service equality answers from its bucket catalogue over the
         // whole window, unless an interior bucket of a span key is
         // overflowed, when today's statement answers.
-        if let Some(service) = n.service_equality()
+        if let Some(service) = narrowing.service_equality()
             && let Some(values) = self.catalogue_values(scope, service, key, req).await?
         {
             return Ok(values);
@@ -1187,11 +1189,15 @@ impl TraceEngine {
             self.tag_read_rows,
             scope,
             key,
-            w,
-            &n,
+            window,
+            &narrowing,
         );
-        self.stream_tag_values(&sql, &tag_values_settings(&self.config, &n), &n)
-            .await
+        self.stream_tag_values(
+            &sql,
+            &tag_values_settings(&self.config, &narrowing),
+            &narrowing,
+        )
+        .await
     }
 
     /// Streams the §4.3 SPAN-NAME values read (issue #478 Part 1) —
@@ -1214,27 +1220,33 @@ impl TraceEngine {
         &self,
         req: TagValuesRequest<'_>,
     ) -> Result<TagValues, ReadError> {
-        let w = req.window();
+        let window = req.window();
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: &self.config.spans_table,
             resources_table: &self.config.resources_table,
             indexed: &[],
             tenant: &self.tenant,
         };
-        let n = req.narrowing(&ctx);
-        let sql = span_names_statement(&self.tenant, &self.config, self.tag_read_rows, w, &n);
-        let settings = span_names_settings(&self.config, &n);
+        let narrowing = req.narrowing(&ctx);
+        let sql = span_names_statement(
+            &self.tenant,
+            &self.config,
+            self.tag_read_rows,
+            window,
+            &narrowing,
+        );
+        let settings = span_names_settings(&self.config, &narrowing);
         let mut values = Vec::new();
         // Scoped stream: same lease/drain contract as list_tag_names.
         let mut stream = self
             .dispatch
             .query_stream::<SpanNameRow, _>(&sql, &settings, |e| {
-                tag_read_error(e, &n, &self.config)
+                tag_read_error(e, &narrowing, &self.config)
             })
             .await?;
         while let Some(row) = stream.next().await {
-            let row = row.map_err(|e| tag_read_error(e, &n, &self.config))?;
+            let row = row.map_err(|e| tag_read_error(e, &narrowing, &self.config))?;
             values.push(span_name_value(row.val));
         }
         let truncated = values.len() > TAG_VALUES_MAX;
@@ -1249,16 +1261,18 @@ impl TraceEngine {
         &self,
         sql: &str,
         settings: &QuerySettings,
-        n: &TagNarrowing,
+        narrowing: &TagNarrowing,
     ) -> Result<TagValues, ReadError> {
         let mut values = Vec::new();
         // Scoped stream: same lease/drain contract as list_tag_names.
         let mut stream = self
             .dispatch
-            .query_stream::<TagValueRow, _>(sql, settings, |e| tag_read_error(e, n, &self.config))
+            .query_stream::<TagValueRow, _>(sql, settings, |e| {
+                tag_read_error(e, narrowing, &self.config)
+            })
             .await?;
         while let Some(row) = stream.next().await {
-            let row = row.map_err(|e| tag_read_error(e, n, &self.config))?;
+            let row = row.map_err(|e| tag_read_error(e, narrowing, &self.config))?;
             values.push(TagValue {
                 val: row.val,
                 val_type: row.val_type,
@@ -1287,9 +1301,9 @@ impl TraceEngine {
         request: &super::spans::search::SearchRequest,
     ) -> Result<(SearchOutput, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("traces");
-        let r = self.search_routed_inner(request, Some(&mut explain)).await;
+        let answer = self.search_routed_inner(request, Some(&mut explain)).await;
         self.keep(&explain);
-        let output = r?;
+        let output = answer?;
         Ok((output, explain))
     }
 
@@ -1495,22 +1509,23 @@ fn tag_store_settings(config: &TraceReadConfig) -> QuerySettings {
 /// demand order when the narrowing carries a `!` demand.
 fn tag_values_settings(
     config: &TraceReadConfig,
-    n: &super::spans::tags::TagNarrowing,
+    narrowing: &super::spans::tags::TagNarrowing,
 ) -> QuerySettings {
-    keep_demand_order(tag_store_settings(config), narrowing_demands(n))
+    keep_demand_order(tag_store_settings(config), narrowing_demands(narrowing))
 }
 
 /// The settings of the span-name read: as [`tag_values_settings`].
 fn span_names_settings(
     config: &TraceReadConfig,
-    n: &super::spans::tags::TagNarrowing,
+    narrowing: &super::spans::tags::TagNarrowing,
 ) -> QuerySettings {
-    keep_demand_order(tag_store_settings(config), narrowing_demands(n))
+    keep_demand_order(tag_store_settings(config), narrowing_demands(narrowing))
 }
 
 /// Whether the narrowing's predicate carries a `!` demand.
-fn narrowing_demands(n: &super::spans::tags::TagNarrowing) -> bool {
-    n.predicate()
+fn narrowing_demands(narrowing: &super::spans::tags::TagNarrowing) -> bool {
+    narrowing
+        .predicate()
         .is_some_and(|p| !p.demand_messages().is_empty())
 }
 
@@ -1549,8 +1564,8 @@ fn tag_values_statement(
     ceiling: u64,
     scope: Option<&str>,
     key: &str,
-    w: WindowSql,
-    n: &TagNarrowing,
+    window: WindowSql,
+    narrowing: &TagNarrowing,
 ) -> String {
     let vs = ValueScope::from_attr_scope(scope);
     narrowed_values_sql(
@@ -1560,12 +1575,12 @@ fn tag_values_statement(
         &config.traces_table,
         vs,
         key,
-        w,
-        n,
+        window,
+        narrowing,
         cut_rows(
             ceiling,
             config.scan_budget_rows,
-            table_reads(TagShape::Values(vs), n),
+            table_reads(TagShape::Values(vs), narrowing),
         ),
         TAG_VALUES_MAX + 1,
     )
@@ -1577,19 +1592,19 @@ fn span_names_statement(
     tenant: &crate::traces::tenant_scope::TenantTerm,
     config: &TraceReadConfig,
     ceiling: u64,
-    w: WindowSql,
-    n: &TagNarrowing,
+    window: WindowSql,
+    narrowing: &TagNarrowing,
 ) -> String {
     name_values_sql(
         tenant,
         &config.spans_table,
         &config.traces_table,
-        w,
-        n,
+        window,
+        narrowing,
         cut_rows(
             ceiling,
             config.scan_budget_rows,
-            table_reads(TagShape::Names, n),
+            table_reads(TagShape::Names, narrowing),
         ),
         TAG_VALUES_MAX + 1,
     )
@@ -1599,17 +1614,20 @@ fn span_names_statement(
 /// predicate raised (`Code: 395` carrying one of its messages) is a `400`
 /// with that message, as on the search route; any other error as the
 /// trace read path maps it.
-fn tag_read_error(e: ChError, n: &TagNarrowing, config: &TraceReadConfig) -> ReadError {
-    if let ChError::Server { code: 395, message } = &e
-        && let Some(d) = n.predicate().and_then(|p| {
-            p.demand_messages()
+fn tag_read_error(error: ChError, narrowing: &TagNarrowing, config: &TraceReadConfig) -> ReadError {
+    if let ChError::Server { code: 395, message } = &error
+        && let Some(demand) = narrowing.predicate().and_then(|predicate| {
+            predicate
+                .demand_messages()
                 .iter()
                 .find(|d| message.contains(d.as_str()))
         })
     {
-        return ReadError::PipelineInvalid { reason: d.clone() };
+        return ReadError::PipelineInvalid {
+            reason: demand.clone(),
+        };
     }
-    map_trace_read_error(e, config)
+    map_trace_read_error(error, config)
 }
 
 /// The Layer-1 read budget the two §4.3 catalog reads carry (issue #58
@@ -1701,8 +1719,9 @@ fn fetch_settings(config: &TraceReadConfig) -> QuerySettings {
 /// row merged across days: a `spans` row's partition follows from its key,
 /// every `traces` read aggregates its rows, and a `resources` row is the
 /// same on every day it is seen.
-fn with_final(s: QuerySettings) -> QuerySettings {
-    s.set("final", 1)
+fn with_final(settings: QuerySettings) -> QuerySettings {
+    settings
+        .set("final", 1)
         .set("do_not_merge_across_partitions_select_final", 1)
 }
 
@@ -1861,15 +1880,19 @@ fn densify(series: &mut TraceMetricSeries, axis: super::metrics_plan::RangeAxis)
 /// A comparison's series are labelled `MetricLabel::str(<key>, <value>)`,
 /// so this is the inverse of that construction.
 fn series_label_value<'a>(series: &'a TraceMetricSeries, key: &str) -> Option<&'a str> {
-    series.labels.iter().find(|l| l.key == key).and_then(|l| {
-        match &l.value {
-            MetricLabelValue::Str(v) => Some(v.as_str()),
-            // A by-key group value is always rendered as a string; the
-            // numeric label forms belong to `p=` and `__bucket=`, which
-            // are never grouped shapes.
-            _ => None,
-        }
-    })
+    series
+        .labels
+        .iter()
+        .find(|l| l.key == key)
+        .and_then(|label| {
+            match &label.value {
+                MetricLabelValue::Str(v) => Some(v.as_str()),
+                // A by-key group value is always rendered as a string; the
+                // numeric label forms belong to `p=` and `__bucket=`, which
+                // are never grouped shapes.
+                _ => None,
+            }
+        })
 }
 
 /// Appends one exemplar per sampled span of a bucket row to `collected`,
@@ -1986,9 +2009,9 @@ fn frame_compare_rows(
                     labels: nil_label(SIDES[at]),
                     samples: population[at]
                         .iter()
-                        .map(|(&t, &n)| {
-                            let carried = of_key[at].get(&t).copied().unwrap_or(0);
-                            (t, n.saturating_sub(carried) as f64)
+                        .map(|(&time_ms, &count)| {
+                            let carried = of_key[at].get(&time_ms).copied().unwrap_or(0);
+                            (time_ms, count.saturating_sub(carried) as f64)
                         })
                         .collect(),
                     exemplars: Vec::new(),
@@ -2009,8 +2032,8 @@ fn frame_compare_rows(
     let Some(axis) = axis else {
         return Ok(result);
     };
-    for s in &mut result.series {
-        densify(s, axis);
+    for one_series in &mut result.series {
+        densify(one_series, axis);
     }
     if plan.exemplar_budget() == 0 || exemplars.is_empty() {
         return Ok(result);
@@ -2031,12 +2054,12 @@ fn frame_compare_rows(
         let Some(&i) = index.get(&(TOTALS[*at], key.as_str())) else {
             continue;
         };
-        for &(t, (trace_id, start_ns)) in ex {
+        for &(time_ms, (trace_id, start_ns)) in ex {
             push_bucket_exemplars(
                 &mut collected,
                 i,
                 &value_at[i],
-                t,
+                time_ms,
                 vec![(trace_id, start_ns)],
             );
             decimate_if_full(&mut collected);
@@ -2134,11 +2157,11 @@ fn thin_collected_exemplars(collected: &mut Vec<(usize, MetricExemplar)>, budget
 
 /// Lowercase hex of a 16-byte trace id (the `trace:id` exemplar label).
 fn hex16(bytes: &[u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+    let mut hex = String::with_capacity(32);
+    for byte in bytes {
+        hex.push_str(&format!("{byte:02x}"));
     }
-    s
+    hex
 }
 
 #[cfg(test)]
@@ -2209,8 +2232,8 @@ mod tests {
     #[test]
     fn the_exemplar_collection_stays_under_its_ceiling_and_stays_even() {
         let mut collected: Vec<(usize, MetricExemplar)> = Vec::new();
-        let n = EXEMPLAR_COLLECTION_CEILING * 9;
-        for i in 0..n {
+        let pushes = EXEMPLAR_COLLECTION_CEILING * 9;
+        for i in 0..pushes {
             collected.push((
                 0,
                 MetricExemplar {
@@ -2234,8 +2257,8 @@ mod tests {
         let last = collected.last().expect("survivors").1.timestamp_ms;
         assert_eq!(first, 0, "the head of the stream must survive");
         assert!(
-            last as usize > n - EXEMPLAR_COLLECTION_CEILING,
-            "the tail of the stream must survive, last was {last} of {n}"
+            last as usize > pushes - EXEMPLAR_COLLECTION_CEILING,
+            "the tail of the stream must survive, last was {last} of {pushes}"
         );
         // …and the final stride still lands on the budget.
         thin_collected_exemplars(&mut collected, 100);
@@ -2462,11 +2485,11 @@ mod tests {
 
     #[test]
     fn code_158_maps_to_the_trace_row_budget_on_the_trace_path() {
-        let e = ChError::Server {
+        let error = ChError::Server {
             code: 158,
             message: "Limit for rows to read exceeded".to_string(),
         };
-        match map_trace_read_error(e, &cfg()) {
+        match map_trace_read_error(error, &cfg()) {
             ReadError::QueryTooBroad(TooBroadReason::TraceScanBudgetRows { budget_rows }) => {
                 assert_eq!(budget_rows, 1_000);
             }
@@ -2476,11 +2499,11 @@ mod tests {
 
     #[test]
     fn code_307_maps_to_the_read_side_byte_budget() {
-        let e = ChError::Server {
+        let error = ChError::Server {
             code: 307,
             message: "Limit for bytes to read exceeded".to_string(),
         };
-        match map_trace_read_error(e, &cfg()) {
+        match map_trace_read_error(error, &cfg()) {
             ReadError::QueryTooBroad(TooBroadReason::ScanBudgetBytes { budget_bytes, .. }) => {
                 assert_eq!(budget_bytes, TRACE_READ_BYTES_BUDGET);
             }
@@ -2490,11 +2513,11 @@ mod tests {
 
     #[test]
     fn code_396_maps_to_the_result_side_byte_ceiling() {
-        let e = ChError::Server {
+        let error = ChError::Server {
             code: 396,
             message: "Limit for result exceeded".to_string(),
         };
-        match map_trace_read_error(e, &cfg()) {
+        match map_trace_read_error(error, &cfg()) {
             ReadError::QueryTooBroad(TooBroadReason::ScanBudgetBytes { budget_bytes, .. }) => {
                 assert_eq!(budget_bytes, TRACE_MAX_RESULT_BYTES);
             }
@@ -2561,11 +2584,11 @@ mod tests {
 
     #[test]
     fn code_191_maps_to_the_metrics_set_budget_on_the_metrics_path_only() {
-        let e = || ChError::Server {
+        let server_error = || ChError::Server {
             code: 191,
             message: "Limit for size of set exceeded".to_string(),
         };
-        match map_trace_metrics_error(e(), &cfg()) {
+        match map_trace_metrics_error(server_error(), &cfg()) {
             ReadError::QueryTooBroad(TooBroadReason::TraceMetricsSetRows { max_set_rows }) => {
                 assert_eq!(max_set_rows, TRACE_METRICS_MAX_SET_ROWS);
             }
@@ -2574,24 +2597,24 @@ mod tests {
         // The search-path mapper never maps 191 — the set limits are set
         // only on metrics queries, and the reasons stay unconflated.
         assert!(matches!(
-            map_trace_read_error(e(), &cfg()),
+            map_trace_read_error(server_error(), &cfg()),
             ReadError::Clickhouse(_)
         ));
     }
 
     #[test]
     fn the_metrics_mapper_delegates_everything_else_to_the_shared_mapper() {
-        let e = ChError::Server {
+        let error = ChError::Server {
             code: 158,
             message: "Limit for rows to read exceeded".to_string(),
         };
         assert!(matches!(
-            map_trace_metrics_error(e, &cfg()),
+            map_trace_metrics_error(error, &cfg()),
             ReadError::QueryTooBroad(TooBroadReason::TraceScanBudgetRows { budget_rows: 1_000 })
         ));
-        let t = ChError::Timeout("deadline".to_string());
+        let timeout = ChError::Timeout("deadline".to_string());
         assert!(matches!(
-            map_trace_metrics_error(t, &cfg()),
+            map_trace_metrics_error(timeout, &cfg()),
             ReadError::Clickhouse(_)
         ));
     }
@@ -2626,14 +2649,14 @@ mod tests {
     /// clustered, it keeps the local product mode the sets need.
     #[test]
     fn the_statement_builds_sets_under_the_memory_ceiling() {
-        let s = statement_settings(&cfg(), false);
-        assert_eq!(s.get("max_rows_in_set"), Some("0"));
-        assert_eq!(s.get("max_bytes_in_set"), Some("0"));
+        let settings = statement_settings(&cfg(), false);
+        assert_eq!(settings.get("max_rows_in_set"), Some("0"));
+        assert_eq!(settings.get("max_bytes_in_set"), Some("0"));
         assert_eq!(
-            s.get("max_memory_usage"),
+            settings.get("max_memory_usage"),
             Some(TEST_READ_MEM.to_string().as_str())
         );
-        assert_eq!(s.get("distributed_product_mode"), None);
+        assert_eq!(settings.get("distributed_product_mode"), None);
         let mut clustered = cfg();
         clustered.distributed = true;
         assert_eq!(
@@ -2670,7 +2693,7 @@ mod tests {
             indexed: &[],
             tenant: crate::traces::tenant_scope::empty_term(),
         };
-        for (q, want) in [
+        for (query, want) in [
             ("{ status = error } | count_over_time()", None),
             (
                 "{ status = error } | count_over_time() by(nestedSetParent)",
@@ -2678,17 +2701,17 @@ mod tests {
             ),
         ] {
             let routed = plan_trace_metrics_routed(
-                &pulsus_traceql::parse(q).expect("parses"),
+                &pulsus_traceql::parse(query).expect("parses"),
                 &params,
                 &ctx,
                 &tables,
             )
-            .unwrap_or_else(|e| panic!("{q}: {e}"));
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
             let stmt = routed.statement();
             assert_eq!(
                 statement_settings(&cfg(), stmt.keeps_final()).get("final"),
                 want,
-                "{q}"
+                "{query}"
             );
         }
     }
@@ -2755,9 +2778,9 @@ mod tests {
     /// target.
     #[test]
     fn the_graph_target_comes_from_the_distributed_definition() {
-        let target = |c: &str, d: &str| GraphTarget {
-            cluster: c.to_string(),
-            database: d.to_string(),
+        let target = |cluster: &str, database: &str| GraphTarget {
+            cluster: cluster.to_string(),
+            database: database.to_string(),
         };
         for (engine_full, want) in [
             (
@@ -2798,16 +2821,16 @@ mod tests {
     #[test]
     fn scan_budget_rows_pass_through_verbatim_at_the_accepted_min_and_ceiling() {
         for budget in [1u64, pulsus_config::TRACEQL_SCAN_BUDGET_ROWS_CEILING] {
-            let mut c = cfg();
-            c.scan_budget_rows = budget;
+            let mut config = cfg();
+            config.scan_budget_rows = budget;
             let expected = budget.to_string();
-            for s in [search_settings(&c), catalog_settings(&c)] {
+            for settings in [search_settings(&config), catalog_settings(&config)] {
                 assert_eq!(
-                    s.get("max_rows_to_read"),
+                    settings.get("max_rows_to_read"),
                     Some(expected.as_str()),
                     "the row budget must pass through verbatim"
                 );
-                assert_ne!(s.get("max_rows_to_read"), Some("0"));
+                assert_ne!(settings.get("max_rows_to_read"), Some("0"));
             }
         }
     }
@@ -2818,21 +2841,21 @@ mod tests {
 
     #[test]
     fn a_timeout_is_never_reinterpreted_as_a_budget_error() {
-        let e = ChError::Timeout("deadline".to_string());
+        let error = ChError::Timeout("deadline".to_string());
         assert!(matches!(
-            map_trace_read_error(e, &cfg()),
+            map_trace_read_error(error, &cfg()),
             ReadError::Clickhouse(_)
         ));
     }
 
     #[test]
     fn a_generic_server_error_passes_through_unmapped() {
-        let e = ChError::Server {
+        let error = ChError::Server {
             code: 62,
             message: "syntax error".to_string(),
         };
         assert!(matches!(
-            map_trace_read_error(e, &cfg()),
+            map_trace_read_error(error, &cfg()),
             ReadError::Clickhouse(_)
         ));
     }
@@ -2901,13 +2924,13 @@ mod tests {
     }
 
     fn tag_narrowing(
-        q: &str,
-        w: super::super::window_sql::WindowSql,
+        query: &str,
+        window: super::super::window_sql::WindowSql,
     ) -> super::super::spans::tags::TagNarrowing {
         super::super::spans::tags::narrowing_from_query(
-            q,
+            query,
             &super::super::spans::predicate::PredicateCtx {
-                window: w,
+                window,
                 spans_table: "spans",
                 resources_table: "resources",
                 indexed: &[],
@@ -2920,7 +2943,7 @@ mod tests {
     /// narrowing carries a `!` demand.
     #[test]
     fn the_narrowed_tag_reads_keep_demand_order_only_with_a_demand() {
-        let w = super::super::window_sql::WindowSql::start_closed_end_open(
+        let window = super::super::window_sql::WindowSql::start_closed_end_open(
             1_700_000_000_000_000_000,
             1_700_003_600_000_000_000,
         );
@@ -2928,14 +2951,14 @@ mod tests {
             "allow_reorder_prewhere_conditions",
             "short_circuit_function_evaluation_reorder_arguments",
         ];
-        for (q, want) in [("{ !span.x }", Some("0")), (r#"{span.a="x"}"#, None)] {
-            let n = tag_narrowing(q, w);
-            for (site, s) in [
-                ("tag values", tag_values_settings(&cfg(), &n)),
-                ("span names", span_names_settings(&cfg(), &n)),
+        for (query, want) in [("{ !span.x }", Some("0")), (r#"{span.a="x"}"#, None)] {
+            let narrowing = tag_narrowing(query, window);
+            for (site, settings) in [
+                ("tag values", tag_values_settings(&cfg(), &narrowing)),
+                ("span names", span_names_settings(&cfg(), &narrowing)),
             ] {
-                for k in keys {
-                    assert_eq!(s.get(k), want, "{site}, {q}: {k}");
+                for name in keys {
+                    assert_eq!(settings.get(name), want, "{site}, {query}: {name}");
                 }
             }
         }
@@ -2948,22 +2971,22 @@ mod tests {
     #[test]
     fn tag_store_settings_bound_rows_and_memory() {
         use crate::traces::spans::tags::{TagShape, ValueScope, cut_rows, table_reads};
-        for (k, want) in [
+        for (reads, want) in [
             (2, 10_000_000),
             (3, 8_333_333),
             (4, 6_250_000),
             (5, 5_000_000),
         ] {
-            assert_eq!(cut_rows(10_000_000, 50_000_000, k), want, "k = {k}");
+            assert_eq!(cut_rows(10_000_000, 50_000_000, reads), want, "k = {reads}");
         }
         assert_eq!(cut_rows(10_000_000, 1, 2), 1);
         assert_eq!(cut_rows(10_000, 50_000_000, 2), 10_000);
-        let w = super::super::window_sql::WindowSql::start_closed_end_open(
+        let window = super::super::window_sql::WindowSql::start_closed_end_open(
             1_700_000_000_000_000_000,
             1_700_003_600_000_000_000,
         );
-        let none = tag_narrowing(r#"{span.a="x"}"#, w);
-        let trace = tag_narrowing("{traceDuration > 1s}", w);
+        let none = tag_narrowing(r#"{span.a="x"}"#, window);
+        let trace = tag_narrowing("{traceDuration > 1s}", window);
         assert_eq!(table_reads(TagShape::Names, &none), 2);
         assert_eq!(table_reads(TagShape::Values(ValueScope::Span), &none), 2);
         assert_eq!(
@@ -2980,34 +3003,34 @@ mod tests {
             5
         );
         let config = cfg();
-        let s = tag_store_settings(&config);
+        let settings = tag_store_settings(&config);
         assert_eq!(
-            s.get("max_rows_to_read"),
+            settings.get("max_rows_to_read"),
             Some(config.scan_budget_rows.to_string().as_str())
         );
-        assert_eq!(s.get("read_overflow_mode"), Some("throw"));
-        assert_eq!(s.get("max_rows_in_distinct"), Some("10000"));
-        assert_eq!(s.get("distinct_overflow_mode"), Some("break"));
-        assert_eq!(s.get("max_threads"), Some("4"));
-        assert_eq!(s.get("distributed_product_mode"), None);
+        assert_eq!(settings.get("read_overflow_mode"), Some("throw"));
+        assert_eq!(settings.get("max_rows_in_distinct"), Some("10000"));
+        assert_eq!(settings.get("distinct_overflow_mode"), Some("break"));
+        assert_eq!(settings.get("max_threads"), Some("4"));
+        assert_eq!(settings.get("distributed_product_mode"), None);
     }
 
     /// U8 (issue #598 part 2a): the cut size the statement functions
     /// compute reaches the statement.
     #[test]
     fn the_cut_size_reaches_the_statement() {
-        let w = super::super::window_sql::WindowSql::start_closed_end_open(
+        let window = super::super::window_sql::WindowSql::start_closed_end_open(
             1_700_000_000_000_000_000,
             1_700_003_600_000_000_000,
         );
         let mut config = cfg();
         config.scan_budget_rows = 1_200_000;
         let ceiling = crate::traces::spans::tags::TAG_STORE_READ_ROWS;
-        let span_a = tag_narrowing(r#"{span.a="x"}"#, w);
-        let mixed = tag_narrowing(r#"{traceDuration > 1s && span.a="x"}"#, w);
+        let span_a = tag_narrowing(r#"{span.a="x"}"#, window);
+        let mixed = tag_narrowing(r#"{traceDuration > 1s && span.a="x"}"#, window);
         let cases = [
             (
-                span_names_statement(empty_term(), &config, ceiling, w, &span_a),
+                span_names_statement(empty_term(), &config, ceiling, window, &span_a),
                 "LIMIT 300000)) AS cut",
             ),
             (
@@ -3017,7 +3040,7 @@ mod tests {
                     ceiling,
                     None,
                     "http.route",
-                    w,
+                    window,
                     &span_a,
                 ),
                 "LIMIT 200000)) AS cut",
@@ -3029,7 +3052,7 @@ mod tests {
                     ceiling,
                     Some("span"),
                     "http.route",
-                    w,
+                    window,
                     &mixed,
                 ),
                 "LIMIT 150000)) AS cut",
@@ -3037,7 +3060,7 @@ mod tests {
         ];
         let mut wide = cfg();
         wide.scan_budget_rows = 50_000_000;
-        let last = span_names_statement(empty_term(), &wide, 10_000, w, &span_a);
+        let last = span_names_statement(empty_term(), &wide, 10_000, window, &span_a);
         for (sql, want) in cases.iter().chain([(last, "LIMIT 10000)) AS cut")].iter()) {
             assert!(sql.contains(want), "want {want}: {sql}");
             assert!(!sql.contains("LIMIT 10000000)"), "a fixed R: {sql}");
@@ -3125,7 +3148,7 @@ mod tests {
                     ("statement_settings", statement_settings(&config, false)),
                     ("graph_settings", graph_settings(&config)),
                 ];
-                for (builder, s) in &builders {
+                for (builder, settings) in &builders {
                     for name in pulsus_clickhouse::ANSWER_PIN_NAMES {
                         let want = if *builder == "tag_store_settings"
                             && name == "distinct_overflow_mode"
@@ -3135,7 +3158,7 @@ mod tests {
                             pins.get(name)
                         };
                         assert_eq!(
-                            s.get(name),
+                            settings.get(name),
                             want,
                             "{builder}, distributed {distributed}, skip {skip}: {name}"
                         );
@@ -3186,13 +3209,13 @@ mod tests {
             // The wrappers each read path calls: a search statement with
             // and without `final`, a metrics statement with and without a
             // `!` demand, and the narrowed tag reads with and without one.
-            for q in ["{ status = error }", "{ nestedSetParent > 0 }"] {
+            for query in ["{ status = error }", "{ nestedSetParent > 0 }"] {
                 let request = crate::traces::spans::search::SearchRequest {
                     start_ns: 1_700_000_000_000_000_000,
                     end_ns: 1_700_003_600_000_000_000,
                     limit: 20,
                     spss: 3,
-                    query: pulsus_traceql::parse(q).expect("parses"),
+                    query: pulsus_traceql::parse(query).expect("parses"),
                 };
                 let stmt = crate::traces::spans::search::plan_statement_sliced(
                     crate::traces::tenant_scope::empty_term(),
@@ -3204,11 +3227,14 @@ mod tests {
                     &[],
                     None,
                 )
-                .unwrap_or_else(|e| panic!("{q}: {e}"));
-                let s = super::newest_first::search_statement_settings(&config, &stmt);
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+                let settings = super::newest_first::search_statement_settings(&config, &stmt);
                 builders.push((
-                    format!("search statement {q}, final {:?}", s.get("final")),
-                    s,
+                    format!(
+                        "search statement {query}, final {:?}",
+                        settings.get("final")
+                    ),
+                    settings,
                 ));
             }
             let demand = ["expression (!span.x) expected a boolean".to_string()];
@@ -3227,18 +3253,24 @@ mod tests {
                     ));
                 }
             }
-            let w = super::super::window_sql::WindowSql::start_closed_end_open(
+            let window = super::super::window_sql::WindowSql::start_closed_end_open(
                 1_700_000_000_000_000_000,
                 1_700_003_600_000_000_000,
             );
-            for q in ["{ !span.x }", r#"{span.a="x"}"#] {
-                let n = tag_narrowing(q, w);
-                builders.push((format!("tag values {q}"), tag_values_settings(&config, &n)));
-                builders.push((format!("span names {q}"), span_names_settings(&config, &n)));
+            for query in ["{ !span.x }", r#"{span.a="x"}"#] {
+                let narrowing = tag_narrowing(query, window);
+                builders.push((
+                    format!("tag values {query}"),
+                    tag_values_settings(&config, &narrowing),
+                ));
+                builders.push((
+                    format!("span names {query}"),
+                    span_names_settings(&config, &narrowing),
+                ));
             }
-            for (builder, s) in &builders {
+            for (builder, settings) in &builders {
                 assert_eq!(
-                    s.get("optimize_empty_string_comparisons"),
+                    settings.get("optimize_empty_string_comparisons"),
                     Some("0"),
                     "{builder}, distributed {distributed}"
                 );
@@ -3341,30 +3373,30 @@ mod tests {
     #[test]
     fn trace_catalog_settings_carry_the_memory_ceiling() {
         for bytes in [1u64, pulsus_config::TRACEQL_READ_MAX_MEMORY_BYTES_CEILING] {
-            let mut c = cfg();
-            c.read_max_memory_bytes = bytes;
+            let mut config = cfg();
+            config.read_max_memory_bytes = bytes;
             let expected = bytes.to_string();
-            for (name, s) in [
-                ("search_settings", search_settings(&c)),
-                ("catalog_settings", catalog_settings(&c)),
+            for (name, settings) in [
+                ("search_settings", search_settings(&config)),
+                ("catalog_settings", catalog_settings(&config)),
                 // `fetch_by_id`'s settings object, by construction.
-                ("fetch_by_id (point read)", catalog_settings(&c)),
-                ("metrics_settings", metrics_settings(&c)),
-                ("statement_settings", statement_settings(&c, false)),
-                ("graph_settings", graph_settings(&c)),
+                ("fetch_by_id (point read)", catalog_settings(&config)),
+                ("metrics_settings", metrics_settings(&config)),
+                ("statement_settings", statement_settings(&config, false)),
+                ("graph_settings", graph_settings(&config)),
             ] {
                 assert_eq!(
-                    s.get("max_memory_usage"),
+                    settings.get("max_memory_usage"),
                     Some(expected.as_str()),
                     "{name} must carry the surface-wide memory ceiling verbatim"
                 );
                 assert_ne!(
-                    s.get("max_memory_usage"),
+                    settings.get("max_memory_usage"),
                     Some("0"),
                     "{name} must never send ClickHouse's unlimited sentinel"
                 );
                 assert_eq!(
-                    s.get("max_bytes_before_external_group_by"),
+                    settings.get("max_bytes_before_external_group_by"),
                     Some("0"),
                     "{name} must throw rather than spill"
                 );
@@ -3426,9 +3458,9 @@ mod tests {
         }
     }
 
-    fn tag_ctx(w: WindowSql) -> PredicateCtx<'static> {
+    fn tag_ctx(window: WindowSql) -> PredicateCtx<'static> {
         PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
@@ -3461,16 +3493,16 @@ mod tests {
     /// request type has no error path for it to take.
     #[test]
     fn an_unlowerable_q_leaves_the_request_unnarrowed() {
-        for q in ["{span.http.status_code=", "garbage", "{}", ""] {
+        for query in ["{span.http.status_code=", "garbage", "{}", ""] {
             let req = TagValuesRequest {
-                q: Some(q),
+                q: Some(query),
                 start_ns: 0,
                 end_ns: 0,
                 floor_ns: i64::MIN,
             };
             assert!(
                 !req.narrowing(&tag_ctx(req.window())).has_body(),
-                "{q:?} must not narrow"
+                "{query:?} must not narrow"
             );
         }
         let req = TagValuesRequest {
@@ -3494,7 +3526,7 @@ mod tests {
         use crate::metrics::stub_server::{Mode, Reply, StubServer};
         use pulsus_clickhouse::ChError;
 
-        const T: i64 = 1_765_000_000_000_000_000;
+        const AT_NS: i64 = 1_765_000_000_000_000_000;
         const HOUR: i64 = 3_600_000_000_000;
 
         /// A withholding engine over `config`, and the stub's arrivals
@@ -3506,17 +3538,17 @@ mod tests {
             (engine, stub.arrived())
         }
 
-        fn not_sent<T: std::fmt::Debug>(what: &str, r: &Result<T, ReadError>) {
+        fn not_sent<T: std::fmt::Debug>(what: &str, result: &Result<T, ReadError>) {
             assert!(
-                matches!(r, Err(ReadError::Clickhouse(ChError::NotSent))),
-                "{what}: {r:?}"
+                matches!(result, Err(ReadError::Clickhouse(ChError::NotSent))),
+                "{what}: {result:?}"
             );
         }
 
         fn window() -> GraphWindow {
             GraphWindow {
-                start_ns: T - HOUR,
-                end_ns: T,
+                start_ns: AT_NS - HOUR,
+                end_ns: AT_NS,
             }
         }
 
@@ -3535,8 +3567,8 @@ mod tests {
             )
             .await;
             let engine = engine.with_graph_target_cache(cache.clone());
-            let r = engine.service_graph(window()).await;
-            not_sent("U1", &r);
+            let answer = engine.service_graph(window()).await;
+            not_sent("U1", &answer);
             let run = engine.take_explain_only();
             assert_eq!(run.statements.len(), 1, "U1: {run:?}");
             assert_eq!(
@@ -3566,8 +3598,8 @@ mod tests {
             )
             .await;
             let engine = engine.with_graph_target_cache(cache);
-            let r = engine.service_graph(window()).await;
-            not_sent("U2", &r);
+            let answer = engine.service_graph(window()).await;
+            not_sent("U2", &answer);
             let run = engine.take_explain_only();
             assert_eq!(run.statements.len(), 1, "U2: {run:?}");
             assert_eq!(
@@ -3592,8 +3624,8 @@ mod tests {
             let (engine, a0) = withholding(&stub, cfg()).await;
             let step = GraphStep::from_ns(60_000_000_000).expect("a minute");
             let day = GraphWindow {
-                start_ns: T - 24 * HOUR,
-                end_ns: T,
+                start_ns: AT_NS - 24 * HOUR,
+                end_ns: AT_NS,
             };
             let answer = engine.service_graph_steps(day, step).await;
             not_sent("U2s", &answer);
@@ -3619,10 +3651,10 @@ mod tests {
         async fn u3_a_trace_fetchs_first_statement_is_a_lead() {
             let stub = StubServer::start(Mode::Code(60));
             let (engine, a0) = withholding(&stub, cfg()).await;
-            let r = engine
+            let answer = engine
                 .fetch_by_id("0123456789abcdef0123456789abcdef", None)
                 .await;
-            not_sent("U3", &r);
+            not_sent("U3", &answer);
             let run = engine.take_explain_only();
             assert_eq!(run.statements.len(), 1, "U3: {run:?}");
             assert!(run.lead, "U3");
@@ -3648,8 +3680,8 @@ mod tests {
             let request = crate::traces::spans::search::plan_search_request(
                 &query,
                 &crate::traces::spans::search::SearchParams {
-                    start_ns: T - HOUR,
-                    end_ns: T,
+                    start_ns: AT_NS - HOUR,
+                    end_ns: AT_NS,
                     limit: 20,
                     spss: 3,
                 },
@@ -3657,14 +3689,14 @@ mod tests {
                 config.max_depth,
             )
             .expect("plans");
-            let r = engine.search_routed_explained(&request).await;
-            not_sent("U4", &r);
+            let answer = engine.search_routed_explained(&request).await;
+            not_sent("U4", &answer);
             let run = engine.take_explain_only();
             assert_eq!(run.statements.len(), 1, "U4: {run:?}");
-            let e = run.explain.as_ref().expect("U4: the explain is kept");
-            assert_eq!(e.stages.len(), 1, "U4: {e:?}");
-            assert_eq!(e.stages[0].name, "search_slice", "U4");
-            assert_eq!(e.stages[0].sql, run.statements[0].sql, "U4");
+            let explain = run.explain.as_ref().expect("U4: the explain is kept");
+            assert_eq!(explain.stages.len(), 1, "U4: {explain:?}");
+            assert_eq!(explain.stages[0].name, "search_slice", "U4");
+            assert_eq!(explain.stages[0].sql, run.statements[0].sql, "U4");
             assert!(run.lead, "U4");
             assert_eq!(stub.arrived(), a0, "U4: nothing reached the server");
         }
@@ -3680,8 +3712,8 @@ mod tests {
             let config = cfg();
             let max = crate::querytext::MAX_QUERY_TEXT_BYTES as usize;
             let plan = |pad: usize| {
-                let q = format!(r#"{{resource.service.name="{}"}}"#, "x".repeat(pad));
-                let query = pulsus_traceql::parse(&q).expect("parses");
+                let text = format!(r#"{{resource.service.name="{}"}}"#, "x".repeat(pad));
+                let query = pulsus_traceql::parse(&text).expect("parses");
                 let tables = crate::traces::spans::metrics::StatementTables {
                     spans: &config.spans_table,
                     error_spans: &config.error_spans_table,
@@ -3693,8 +3725,8 @@ mod tests {
                 crate::traces::spans::search::plan_search_request(
                     &query,
                     &crate::traces::spans::search::SearchParams {
-                        start_ns: T - HOUR,
-                        end_ns: T,
+                        start_ns: AT_NS - HOUR,
+                        end_ns: AT_NS,
                         limit: 20,
                         spss: 3,
                     },
@@ -3728,8 +3760,8 @@ mod tests {
                  whole {whole}, slice {slice}, limit {max}"
             );
             let request = plan(lo);
-            let r = engine.search_routed_explained(&request).await;
-            not_sent("U9", &r);
+            let answer = engine.search_routed_explained(&request).await;
+            not_sent("U9", &answer);
             let run = engine.take_explain_only();
             assert_eq!(
                 run.statements.len(),
@@ -3737,8 +3769,8 @@ mod tests {
                 "U9: {} statements",
                 run.statements.len()
             );
-            let e = run.explain.as_ref().expect("U9: the explain is kept");
-            let names: Vec<&str> = e.stages.iter().map(|st| st.name).collect();
+            let explain = run.explain.as_ref().expect("U9: the explain is kept");
+            let names: Vec<&str> = explain.stages.iter().map(|st| st.name).collect();
             assert_eq!(names, ["search_statement"], "U9: no slice stage");
             let whole = engine.search_statement(&request, None).expect("whole");
             assert!(
@@ -3746,7 +3778,7 @@ mod tests {
                 "U9: the listed statement is the whole-window statement"
             );
             assert!(
-                e.stages[0].sql == whole.sql(),
+                explain.stages[0].sql == whole.sql(),
                 "U9: the stage carries the whole-window statement"
             );
             assert!(!run.lead, "U9: the whole-window statement is the last");
@@ -3754,7 +3786,7 @@ mod tests {
         }
 
         /// A search request for `{resource.service.name="api"}` over
-        /// `T - window_ns .. T`, planned for `tenant`.
+        /// `AT_NS - window_ns .. AT_NS`, planned for `tenant`.
         fn api_search(
             tenant: &crate::traces::tenant_scope::TenantTerm,
             window_ns: i64,
@@ -3772,8 +3804,8 @@ mod tests {
             crate::traces::spans::search::plan_search_request(
                 &query,
                 &crate::traces::spans::search::SearchParams {
-                    start_ns: T - window_ns,
-                    end_ns: T,
+                    start_ns: AT_NS - window_ns,
+                    end_ns: AT_NS,
                     limit: 20,
                     spss: 3,
                 },
@@ -3868,8 +3900,11 @@ mod tests {
             let engine = TraceEngine::new(client, cfg(), tenant);
             let request = api_search(&engine.tenant, 24 * HOUR);
             let calls0 = engine.dispatch.calls();
-            let r = engine.search_routed(&request).await;
-            assert!(r.is_err(), "U12: the second slice is answered an error");
+            let answer = engine.search_routed(&request).await;
+            assert!(
+                answer.is_err(),
+                "U12: the second slice is answered an error"
+            );
             assert_eq!(
                 engine.dispatch.calls() - calls0,
                 4,
@@ -3885,10 +3920,10 @@ mod tests {
             let (engine, a0) = withholding(&stub, cfg()).await;
             engine.dispatch.refuse_tenant_scope();
             let request = api_search(&engine.tenant, HOUR);
-            let r = engine.search_routed_explained(&request).await;
+            let answer = engine.search_routed_explained(&request).await;
             assert!(
-                matches!(r, Err(ReadError::Clickhouse(ChError::Decode(_)))),
-                "U11: refused for its tenant scope: {r:?}"
+                matches!(answer, Err(ReadError::Clickhouse(ChError::Decode(_)))),
+                "U11: refused for its tenant scope: {answer:?}"
             );
             let run = engine.take_explain_only();
             assert!(run.statements.is_empty(), "U11: {run:?}");
@@ -3907,8 +3942,8 @@ mod tests {
         async fn u5_tag_names_is_one_final_statement() {
             let stub = StubServer::start(Mode::Code(60));
             let (engine, a0) = withholding(&stub, cfg()).await;
-            let r = engine.list_tag_names(None, 0).await;
-            not_sent("U5", &r);
+            let answer = engine.list_tag_names(None, 0).await;
+            not_sent("U5", &answer);
             let run = engine.take_explain_only();
             assert_eq!(run.statements.len(), 1, "U5: {run:?}");
             assert!(run.explain.is_none(), "U5");

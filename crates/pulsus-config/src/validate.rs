@@ -35,10 +35,10 @@ pub enum IndexedScope {
 /// its scope and its key. The key is one or more segments of ASCII
 /// letters, digits, `_` and `-`, joined by single dots.
 pub fn parse_indexed_attribute(item: &str) -> Result<(IndexedScope, String), String> {
-    let (scope, key) = if let Some(k) = item.strip_prefix("span.") {
-        (IndexedScope::Span, k)
-    } else if let Some(k) = item.strip_prefix("event.") {
-        (IndexedScope::Event, k)
+    let (scope, key) = if let Some(key) = item.strip_prefix("span.") {
+        (IndexedScope::Span, key)
+    } else if let Some(key) = item.strip_prefix("event.") {
+        (IndexedScope::Event, key)
     } else if item.starts_with("resource.") {
         return Err("a resource attribute is read through resource_id, which the span table already indexes".to_string());
     } else {
@@ -268,7 +268,7 @@ pub const BATCH_BYTES_CEILING: u64 = 16 * 1024 * 1024 * 1024;
 /// 1000x the default of 200 ms.
 pub const BATCH_MS_CEILING: u64 = 200_000;
 
-/// `writer.ingest_queue_bytes` — the 503 backpressure admission bound
+/// `writer.ingest_queue_bytes` — the 429 backpressure admission bound
 /// (`previous + total_bytes > queue_bytes_limit`). A huge limit defeats
 /// the memory backpressure guard before physical exhaustion. 1024x the
 /// 256 MiB default.
@@ -898,13 +898,22 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     positive_bytes("writer.ingest_queue_bytes", cfg.writer.ingest_queue_bytes)?;
-    // Issue #133: a huge queue limit defeats the 503 backpressure guard.
+    // Issue #133: a huge queue limit defeats the 429 backpressure guard.
     if cfg.writer.ingest_queue_bytes.0 > INGEST_QUEUE_BYTES_CEILING {
         return Err(ceiling_err(
             "writer.ingest_queue_bytes",
             INGEST_QUEUE_BYTES_CEILING,
             1,
             "the ingest backpressure guard",
+        ));
+    }
+    // Issue #1107: a push takes in up to `batch_bytes`; one larger than the
+    // whole queue would be answered "busy" on every try, however empty it is.
+    if cfg.writer.ingest_queue_bytes.0 < cfg.writer.batch_bytes.0 {
+        return Err(value_err(
+            "writer.ingest_queue_bytes",
+            "must be at least writer.batch_bytes",
+            ">= writer.batch_bytes",
         ));
     }
     // Issue #494: both ends matter, so these are range checks rather than
@@ -1654,7 +1663,10 @@ mod tests {
     fn batch_bytes_ceiling_rejects_absurd_and_accepts_the_max() {
         assert_ceiling_boundary(
             "writer.batch_bytes",
-            |c, v| c.writer.batch_bytes = ByteSize(v),
+            |c, v| {
+                c.writer.batch_bytes = ByteSize(v);
+                c.writer.ingest_queue_bytes = ByteSize(INGEST_QUEUE_BYTES_CEILING);
+            },
             u64::MAX,
             BATCH_BYTES_CEILING,
         );
@@ -2010,6 +2022,23 @@ mod tests {
             assert!(validate(&cfg).is_ok(), "{ok} bytes must be accepted");
         }
         assert!(validate(&Config::default()).is_ok());
+    }
+
+    /// Issue #1107: a push of the largest accepted size must fit an empty
+    /// queue, or it is answered "busy" for ever.
+    #[test]
+    fn an_ingest_queue_smaller_than_the_largest_push_is_refused() {
+        let mut config = Config::default();
+        config.writer.batch_bytes = ByteSize(1000);
+        config.writer.ingest_queue_bytes = ByteSize(999);
+        match validate(&config) {
+            Err(ConfigError::Value { field, .. }) => {
+                assert_eq!(field, "writer.ingest_queue_bytes");
+            }
+            other => panic!("a queue below one push must be refused, got {other:?}"),
+        }
+        config.writer.ingest_queue_bytes = ByteSize(1000);
+        assert!(validate(&config).is_ok());
     }
 
     #[test]

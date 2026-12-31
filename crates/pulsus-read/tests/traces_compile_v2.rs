@@ -135,11 +135,12 @@ fn fetch_statement() -> String {
 }
 
 fn tag_values_statement() -> String {
-    let w = pulsus_read::traces::window_sql::WindowSql::start_closed_end_open(START_NS, END_NS);
+    let window =
+        pulsus_read::traces::window_sql::WindowSql::start_closed_end_open(START_NS, END_NS);
     let narrowing_with_one_term: TagNarrowing = narrowing_from_query(
         r#"{span.a="x"}"#,
         &pulsus_read::traces::spans::predicate::PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
@@ -150,7 +151,7 @@ fn tag_values_statement() -> String {
         empty_term(),
         "spans",
         "traces",
-        w,
+        window,
         &narrowing_with_one_term,
         10_000,
         TAG_VALUES_MAX + 1,
@@ -380,9 +381,9 @@ fn ordered_ops() -> Vec<ComparisonOp> {
 
 #[test]
 fn the_four_ordered_operators_are_a_complement() {
-    for (i, a) in ALL_OPS.iter().enumerate() {
-        for b in &ALL_OPS[i + 1..] {
-            assert_ne!(a, b, "ALL_OPS lists an operator twice");
+    for (i, operator) in ALL_OPS.iter().enumerate() {
+        for later in &ALL_OPS[i + 1..] {
+            assert_ne!(operator, later, "ALL_OPS lists an operator twice");
         }
     }
     let not_ordered: Vec<ComparisonOp> = ALL_OPS
@@ -513,18 +514,18 @@ fn injection_attempt_in_an_attr_value_is_neutralized() {
 
 #[test]
 fn t_c3_the_span_tables_three_window_clauses() {
-    let w = t_b1_window();
+    let window = t_b1_window();
     assert_eq!(
-        w.span_time_clause(),
+        window.span_time_clause(),
         "start_ns >= 1790094846486853636 AND start_ns < 1790094846486853637"
     );
     assert_eq!(
-        w.span_bucket_clause(),
+        window.span_bucket_clause(),
         "intDiv(start_ns, 300000000000) BETWEEN intDiv(1790094846486853636, 300000000000) AND \
          intDiv(1790094846486853636, 300000000000)"
     );
     assert_eq!(
-        w.span_day_clause(),
+        window.span_day_clause(),
         "toDate(fromUnixTimestamp64Nano(start_ns), 'UTC') >= toDate('2026-09-22') AND \
          toDate(fromUnixTimestamp64Nano(start_ns), 'UTC') <= toDate('2026-09-22')"
     );
@@ -792,7 +793,7 @@ fn t_c6_the_fixed_refusals_keep_their_messages() {
 }
 
 /// `T-C6b`: the two carved-out fields' refusal matrix, as a CROSS PRODUCT
-/// rather than a list of queries — `docs/api.md:1109` says of them that
+/// rather than a list of queries — `docs/api.md:1117` says of them that
 /// "any ordered comparison at those fields stay `400`", and a list is how
 /// an earlier draft used `>` twice and `<` not at all.
 #[test]
@@ -934,9 +935,9 @@ fn ctx() -> PredicateCtx<'static> {
 }
 
 /// `R(p)` — section 3.1's resource subquery, from `W`'s own day bound.
-fn r_of(p: &str) -> String {
+fn r_of(condition: &str) -> String {
     format!(
-        "resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {} AND ({p}))",
+        "resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {} AND ({condition}))",
         t_b1_window().resources_day_clause()
     )
 }
@@ -1023,10 +1024,10 @@ fn cross_cells() -> Vec<Option<(ComparisonOp, Value)>> {
 #[test]
 fn t_c12_a_resource_leaf_is_the_span_leaf_inside_the_subquery() {
     let mut seen = 0usize;
-    for c in cross_cells() {
+    for case in cross_cells() {
         let (span, resource) = cell(
             AttrScope::Resource,
-            c.as_ref().map(|(op, v)| (*op, v)),
+            case.as_ref().map(|(op, v)| (*op, v)),
             true,
         );
         seen += 1;
@@ -1037,7 +1038,7 @@ fn t_c12_a_resource_leaf_is_the_span_leaf_inside_the_subquery() {
             }),
             Err(e) => Err(e),
         };
-        assert_eq!(resource, want, "{c:?}");
+        assert_eq!(resource, want, "{case:?}");
     }
     assert_eq!(seen, ALL_OPS.len() * 4 + 1);
 
@@ -1067,15 +1068,15 @@ fn t_c12_a_resource_leaf_is_the_span_leaf_inside_the_subquery() {
 #[test]
 fn t_c13_an_instrumentation_leaf_is_the_span_leaf_on_scope_attrs() {
     let mut seen = 0usize;
-    for c in cross_cells() {
+    for case in cross_cells() {
         let (span, scope) = cell(
             AttrScope::Instrumentation,
-            c.as_ref().map(|(op, v)| (*op, v)),
+            case.as_ref().map(|(op, v)| (*op, v)),
             false,
         );
         seen += 1;
         let want = span.map(|l| l.replace("attrs.`", "scope_attrs.`"));
-        assert_eq!(scope, want, "{c:?}");
+        assert_eq!(scope, want, "{case:?}");
     }
     assert_eq!(seen, ALL_OPS.len() * 4 + 1);
 
@@ -1115,57 +1116,57 @@ fn t_c14_the_service_name_reads_the_span_row_gated_on_its_type() {
     let leaf = |op: ComparisonOp, v: Value| {
         compile_span_leaf_in(&svc, op, &v, &ctx()).map(|p| p.sql().to_string())
     };
-    let s = |t: &str| Value::String(t.to_string());
-    let n = |t: &str| Value::Number(t.to_string());
+    let string = |t: &str| Value::String(t.to_string());
+    let number = |t: &str| Value::Number(t.to_string());
 
     // Issue #493: the span row where it holds a string, the resource row
     // otherwise, each a disjunct of its own.
-    let p = "attrs.`service%2Ename`";
-    let sa = format!("{p}.:`Array(Nullable(String))`");
-    let ba = format!("{p}.:`Array(Nullable(Bool))`");
+    let path = "attrs.`service%2Ename`";
+    let sa = format!("{path}.:`Array(Nullable(String))`");
+    let ba = format!("{path}.:`Array(Nullable(Bool))`");
     // Every operator, `!=` and `!~` included, holds on a value of the
     // literal's type, any element (issue #493): no half is negated.
     let any_s = |cond: &str| format!("arrayExists(ae -> coalesce({cond}, false), {sa})");
-    let eq_svc = format!("(coalesce({p}.:String = 'svc', false) OR has({sa}, 'svc'))");
+    let eq_svc = format!("(coalesce({path}.:String = 'svc', false) OR has({sa}, 'svc'))");
     let re_sv = format!(
-        "(coalesce(match({p}.:String, '^(?:sv.*)$'), false) OR {})",
+        "(coalesce(match({path}.:String, '^(?:sv.*)$'), false) OR {})",
         any_s("match(ae, '^(?:sv.*)$')")
     );
     assert_eq!(
-        leaf(ComparisonOp::Eq, s("svc")),
+        leaf(ComparisonOp::Eq, string("svc")),
         Ok(svc_split("service = 'svc'", &r_of(&eq_svc)))
     );
     assert_eq!(
-        leaf(ComparisonOp::Neq, s("svc")),
+        leaf(ComparisonOp::Neq, string("svc")),
         Ok(svc_split(
             "service != 'svc'",
             &r_of(&format!(
-                "(coalesce({p}.:String != 'svc', false) OR {})",
+                "(coalesce({path}.:String != 'svc', false) OR {})",
                 any_s("ae != 'svc'")
             ))
         ))
     );
     assert_eq!(
-        leaf(ComparisonOp::Re, s("sv.*")),
+        leaf(ComparisonOp::Re, string("sv.*")),
         Ok(svc_split("match(service, '^(?:sv.*)$')", &r_of(&re_sv)))
     );
     assert_eq!(
-        leaf(ComparisonOp::Nre, s("sv.*")),
+        leaf(ComparisonOp::Nre, string("sv.*")),
         Ok(svc_split(
             "NOT match(service, '^(?:sv.*)$')",
             &r_of(&format!(
-                "(coalesce(NOT match({p}.:String, '^(?:sv.*)$'), false) OR {})",
+                "(coalesce(NOT match({path}.:String, '^(?:sv.*)$'), false) OR {})",
                 any_s("NOT match(ae, '^(?:sv.*)$')")
             ))
         ))
     );
     for op in ordered_ops() {
         assert_eq!(
-            leaf(op, s("svc")),
+            leaf(op, string("svc")),
             Ok(svc_split(
                 &format!("service {op} 'svc'"),
                 &r_of(&format!(
-                    "(coalesce({p}.:String {op} 'svc', false) OR {})",
+                    "(coalesce({path}.:String {op} 'svc', false) OR {})",
                     any_s(&format!("ae {op} 'svc'"))
                 ))
             )),
@@ -1180,15 +1181,15 @@ fn t_c14_the_service_name_reads_the_span_row_gated_on_its_type() {
         .chain(ordered_ops())
     {
         assert_eq!(
-            leaf(op, n("5")),
+            leaf(op, number("5")),
             Ok(svc_split(
                 "false",
-                &r_of(&numeric_pair_at(p, &op.to_string(), "5"))
+                &r_of(&numeric_pair_at(path, &op.to_string(), "5"))
             )),
             "{op}"
         );
     }
-    let eq_true = format!("(coalesce({p}.:Bool = true, false) OR has({ba}, true))");
+    let eq_true = format!("(coalesce({path}.:Bool = true, false) OR has({ba}, true))");
     assert_eq!(
         leaf(ComparisonOp::Eq, Value::Bool(true)),
         Ok(svc_split("false", &r_of(&eq_true)))
@@ -1198,14 +1199,14 @@ fn t_c14_the_service_name_reads_the_span_row_gated_on_its_type() {
         Ok(svc_split(
             "false",
             &r_of(&format!(
-                "(coalesce({p}.:Bool != true, false) OR \
+                "(coalesce({path}.:Bool != true, false) OR \
                  arrayExists(ae -> coalesce(ae != true, false), {ba}))"
             ))
         ))
     );
     for op in [ComparisonOp::Re, ComparisonOp::Nre] {
         assert_eq!(
-            leaf(op, n("5")),
+            leaf(op, number("5")),
             Err(PlanError::TypeMismatch(
                 "resource.service.name requires a string value".to_string()
             )),
@@ -1224,13 +1225,13 @@ fn t_c14_the_service_name_reads_the_span_row_gated_on_its_type() {
         rendered_in(r#"{ resource.service.name }"#),
         svc_split(
             "false",
-            &r_of(&format!("coalesce({p}.:Bool = true, false)"))
+            &r_of(&format!("coalesce({path}.:Bool = true, false)"))
         )
     );
     let present = format!(
         "(service_type = 'string' OR {})",
         r_of(&format!(
-            "dynamicType({p}) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')"
+            "dynamicType({path}) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')"
         ))
     );
     assert_eq!(rendered_in(r#"{ resource.service.name != nil }"#), present);
@@ -1270,26 +1271,27 @@ fn t_c15_a_resource_leaf_carries_its_window_inline() {
         PlanError::UnsupportedField(RESOURCE_NEEDS_WINDOW.to_string())
     );
     // The same window composes.
-    let p = compile_span_predicate_in(
+    let predicate = compile_span_predicate_in(
         &filter_body(r#"{ resource.k8s.pod.name = "payment-a" }"#),
         &ctx(),
     )
     .expect("compiles");
     assert!(
-        span_membership_sql(empty_term(), "spans", t_b1_window(), &p).contains("resource_id IN")
+        span_membership_sql(empty_term(), "spans", t_b1_window(), &predicate)
+            .contains("resource_id IN")
     );
 }
 
 #[test]
 #[should_panic(expected = "different window")]
 fn t_c15_a_resource_predicate_refuses_another_window() {
-    let p = compile_span_predicate_in(
+    let predicate = compile_span_predicate_in(
         &filter_body(r#"{ resource.k8s.pod.name = "payment-a" }"#),
         &ctx(),
     )
     .expect("compiles");
     let other = WindowSql::start_closed_end_open(T_B1_START, T_B1_END + 1);
-    let _ = span_membership_sql(empty_term(), "spans", other, &p);
+    let _ = span_membership_sql(empty_term(), "spans", other, &predicate);
 }
 
 // ---------------------------------------------------------------------
@@ -1300,22 +1302,22 @@ fn t_c15_a_resource_predicate_refuses_another_window() {
 /// parse tree's and SQL's own `AND`-before-`OR` never applies.
 #[test]
 fn t_c16_the_operators_keep_the_parse_trees_grouping() {
-    let a = rendered(r#"{ span.a = 1 }"#);
-    let b = rendered(r#"{ span.b = 2 }"#);
-    let c = rendered(r#"{ span.c = 3 }"#);
+    let first = rendered(r#"{ span.a = 1 }"#);
+    let second = rendered(r#"{ span.b = 2 }"#);
+    let third = rendered(r#"{ span.c = 3 }"#);
     assert_eq!(
         rendered(r#"{ span.a = 1 && span.b = 2 }"#),
-        format!("({a}) AND ({b})")
+        format!("({first}) AND ({second})")
     );
     assert_eq!(
         rendered(r#"{ span.a = 1 || span.b = 2 }"#),
-        format!("({a}) OR ({b})")
+        format!("({first}) OR ({second})")
     );
     assert_eq!(
         rendered(r#"{ span.a = 1 || span.b = 2 && span.c = 3 }"#),
-        format!("(({a}) OR ({b})) AND ({c})")
+        format!("(({first}) OR ({second})) AND ({third})")
     );
-    assert_eq!(rendered(r#"{ !(span.a = 1) }"#), format!("NOT ({a})"));
+    assert_eq!(rendered(r#"{ !(span.a = 1) }"#), format!("NOT ({first})"));
 }
 
 /// `T-C17`: `!=` at resource scope is the span leaf inside the subquery,
@@ -1346,10 +1348,10 @@ fn demand(path: &str, field: &str) -> String {
 /// one `plus`, which does not short-circuit.
 #[test]
 fn t_c18_not_over_a_bare_field_demands_a_boolean() {
-    let k = "attrs.`k`";
-    let dk = demand(k, "span.k");
-    let t_false = format!("coalesce({k}.:Bool = false, false)");
-    let t_true = format!("coalesce({k}.:Bool = true, false)");
+    let path = "attrs.`k`";
+    let dk = demand(path, "span.k");
+    let t_false = format!("coalesce({path}.:Bool = false, false)");
+    let t_true = format!("coalesce({path}.:Bool = true, false)");
 
     assert_eq!(
         rendered(r#"{ !span.k }"#),
@@ -1411,14 +1413,14 @@ fn t_c18_not_over_a_bare_field_demands_a_boolean() {
         format!("({dk} + toUInt8((true) OR ({t_false}))) = 1")
     );
     // One `throwIf` per distinct demand, in pre-order.
-    let (a, b) = ("attrs.`a`", "attrs.`b`");
+    let (first, second) = ("attrs.`a`", "attrs.`b`");
     assert_eq!(
         rendered(r#"{ !span.a && !span.b }"#),
         format!(
-            "({} + {} + toUInt8((coalesce({a}.:Bool = false, false)) AND \
-             (coalesce({b}.:Bool = false, false)))) = 1",
-            demand(a, "span.a"),
-            demand(b, "span.b")
+            "({} + {} + toUInt8((coalesce({first}.:Bool = false, false)) AND \
+             (coalesce({second}.:Bool = false, false)))) = 1",
+            demand(first, "span.a"),
+            demand(second, "span.b")
         )
     );
     assert_eq!(
@@ -1486,10 +1488,10 @@ const READS: [(&str, &str); 8] = [
 ];
 
 /// This test's own rewrite of the span leaf `span_text` (key `k`) into the
-/// element condition over `e` (`events` or `links`): replace each
+/// element condition over `array` (`events` or `links`): replace each
 /// ``attrs.`k`<suffix>`` with its variable, list the variables in
 /// first-use order, and wrap in `arrayExists`.
-fn element_of(e: &str, span_text: &str) -> String {
+fn element_of(array: &str, span_text: &str) -> String {
     let positive = span_text;
     let needle = "attrs.`k`";
     let mut body = String::new();
@@ -1519,7 +1521,7 @@ fn element_of(e: &str, span_text: &str) -> String {
     };
     let arrays: Vec<String> = vars
         .iter()
-        .map(|(suffix, _)| format!("{e}.attrs.`k`{suffix}"))
+        .map(|(suffix, _)| format!("{array}.attrs.`k`{suffix}"))
         .collect();
     format!("arrayExists({args} -> {body}, {})", arrays.join(", "))
 }
@@ -1535,11 +1537,15 @@ fn element_of(e: &str, span_text: &str) -> String {
 #[test]
 fn t_c20_an_event_or_link_leaf_is_any_match_over_the_typed_array() {
     let mut seen = 0usize;
-    for (scope, e) in [(AttrScope::Event, "events"), (AttrScope::Link, "links")] {
-        for c in cross_cells() {
-            let (span, element) = cell(scope, c.as_ref().map(|(op, v)| (*op, v)), false);
+    for (scope, array) in [(AttrScope::Event, "events"), (AttrScope::Link, "links")] {
+        for case in cross_cells() {
+            let (span, element) = cell(scope, case.as_ref().map(|(op, v)| (*op, v)), false);
             seen += 1;
-            assert_eq!(element, span.map(|l| element_of(e, &l)), "{scope} {c:?}");
+            assert_eq!(
+                element,
+                span.map(|l| element_of(array, &l)),
+                "{scope} {case:?}"
+            );
         }
     }
     assert_eq!(seen, 2 * (ALL_OPS.len() * 4 + 1));
@@ -1657,40 +1663,42 @@ fn service_x_string(cell: &Option<(ComparisonOp, Value)>) -> String {
 fn t_c21_the_unscoped_chain_is_built_from_each_scopes_own_text() {
     let mut seen = 0usize;
     for key in ["k", "service.name"] {
-        for c in cross_cells() {
+        for case in cross_cells() {
             seen += 1;
-            let got = chain_cell_text(scoped(AttrScope::Unscoped, key), &c);
-            let x_span = chain_cell_text(scoped(AttrScope::Span, key), &c);
+            let got = chain_cell_text(scoped(AttrScope::Unscoped, key), &case);
+            let x_span = chain_cell_text(scoped(AttrScope::Span, key), &case);
             let want = x_span.map(|x_span| {
                 let mut args: Vec<String> = Vec::new();
                 for scope in CHAIN {
-                    let (p, x) = if scope == AttrScope::Resource && key == "service.name" {
-                        (service_present_resource(), service_x_resource(&c))
-                    } else {
-                        let x = chain_cell_text(scoped(scope, key), &c).unwrap_or_else(|e| {
-                            panic!("{scope}{key} refuses where span.{key} compiles: {e}")
-                        });
-                        (presence_text(scope, key), x)
-                    };
-                    args.push(p);
-                    args.push(x);
+                    let (presence, compared) =
+                        if scope == AttrScope::Resource && key == "service.name" {
+                            (service_present_resource(), service_x_resource(&case))
+                        } else {
+                            let compared = chain_cell_text(scoped(scope, key), &case)
+                                .unwrap_or_else(|e| {
+                                    panic!("{scope}{key} refuses where span.{key} compiles: {e}")
+                                });
+                            (presence_text(scope, key), compared)
+                        };
+                    args.push(presence);
+                    args.push(compared);
                 }
                 assert!(!x_span.starts_with("NOT "), "{x_span}");
                 format!("multiIf({}, false)", args.join(", "))
             });
-            assert_eq!(got, want, ".{key} {c:?}");
+            assert_eq!(got, want, ".{key} {case:?}");
         }
     }
     assert_eq!(seen, 2 * (ALL_OPS.len() * 4 + 1));
 
-    let d = t_b1_window().resources_day_clause();
+    let day_clause = t_b1_window().resources_day_clause();
     // Section 5.3's text for `!= "v"`: any element of a string value
     // differing (issue #493), and `false` for a span lacking the key.
     let held = "IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')";
-    let c_at = |p: &str| {
+    let c_at = |path: &str| {
         format!(
-            "(coalesce({p}.:String != 'v', false) OR \
-             arrayExists(ae -> coalesce(ae != 'v', false), {p}.:`Array(Nullable(String))`))"
+            "(coalesce({path}.:String != 'v', false) OR \
+             arrayExists(ae -> coalesce(ae != 'v', false), {path}.:`Array(Nullable(String))`))"
         )
     };
     let c_span = c_at("attrs.`k`");
@@ -1698,7 +1706,7 @@ fn t_c21_the_unscoped_chain_is_built_from_each_scopes_own_text() {
         rendered_in(r#"{ .k != "v" }"#),
         format!(
             "multiIf((dynamicType(attrs.`k`) {held}), {c_span}, \
-             resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {d} AND \
+             resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {day_clause} AND \
              (dynamicType(attrs.`k`) {held})), {}, \
              arrayExists(d -> dynamicType(d) {held}, events.attrs.`k`), {}, \
              arrayExists(d -> dynamicType(d) {held}, links.attrs.`k`), {}, \
@@ -1860,24 +1868,24 @@ fn t_c22_the_event_and_link_intrinsics_are_any_match_over_their_arrays() {
 /// out, not compiled, so a change to the compiled presence moves only the
 /// compiled side of an assertion. `T-C24` freezes the same five texts.
 fn presence_fixed(scope: AttrScope, key: &str) -> String {
-    let k = key.replace('.', "%2E");
+    let encoded = key.replace('.', "%2E");
     match scope {
         AttrScope::Span => format!(
-            "(dynamicType(attrs.`{k}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'))"
+            "(dynamicType(attrs.`{encoded}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'))"
         ),
         AttrScope::Resource => r_of(&format!(
-            "dynamicType(attrs.`{k}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')"
+            "dynamicType(attrs.`{encoded}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')"
         )),
         AttrScope::Event => {
             format!(
-                "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'), events.attrs.`{k}`)"
+                "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'), events.attrs.`{encoded}`)"
             )
         }
         AttrScope::Link => format!(
-            "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'), links.attrs.`{k}`)"
+            "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'), links.attrs.`{encoded}`)"
         ),
         AttrScope::Instrumentation => format!(
-            "(dynamicType(scope_attrs.`{k}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'))"
+            "(dynamicType(scope_attrs.`{encoded}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'))"
         ),
         AttrScope::Unscoped => panic!("the chain has no presence of its own"),
     }
@@ -1885,8 +1893,8 @@ fn presence_fixed(scope: AttrScope, key: &str) -> String {
 
 /// `!<e>.key`'s match, `want` false: part 2's any element, or with `all`
 /// part 3d's decision 7 — the key held and no element `true`.
-fn not_element_match(e: &str, key: &str, all: bool) -> String {
-    let path = format!("{e}.attrs.`{}`", key.replace('.', "%2E"));
+fn not_element_match(array: &str, key: &str, all: bool) -> String {
+    let path = format!("{array}.attrs.`{}`", key.replace('.', "%2E"));
     if all {
         format!(
             "(arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'), {path}) AND NOT arrayExists(b -> \
@@ -1898,19 +1906,19 @@ fn not_element_match(e: &str, key: &str, all: bool) -> String {
 }
 
 /// `!<e>.key`'s demand condition: some element holds a non-boolean.
-fn not_element_demand(e: &str, key: &str) -> String {
+fn not_element_demand(array: &str, key: &str) -> String {
     format!(
-        "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))') AND dynamicType(d) != 'Bool', {e}.attrs.`{}`)",
+        "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))') AND dynamicType(d) != 'Bool', {array}.attrs.`{}`)",
         key.replace('.', "%2E")
     )
 }
 
 /// `{ !<e>.key }` in full, `want` false, `all` as [`not_element_match`].
-fn not_element_text(e: &str, scope: AttrScope, key: &str, all: bool) -> String {
+fn not_element_text(array: &str, scope: AttrScope, key: &str, all: bool) -> String {
     format!(
         "(throwIf({}, 'expression (!{scope}{key}) expected a boolean') + toUInt8({})) = 1",
-        not_element_demand(e, key),
-        not_element_match(e, key, all)
+        not_element_demand(array, key),
+        not_element_match(array, key, all)
     )
 }
 
@@ -1922,20 +1930,22 @@ fn not_chain_text(key: &str, all: bool) -> String {
     assert!(!key.contains('.'), "service.name's chain is T-C23's own");
     let t_span = format!("coalesce(attrs.`{key}`.:Bool = false, false)");
     let t_in = format!("coalesce(scope_attrs.`{key}`.:Bool = false, false)");
-    let p = |scope: AttrScope| presence_fixed(scope, key);
-    let t = format!(
+    let presence = |scope: AttrScope| presence_fixed(scope, key);
+    let text = format!(
         "multiIf({}, {t_span}, {}, {}, {}, {}, {}, {}, {}, {t_in}, false)",
-        p(AttrScope::Span),
-        p(AttrScope::Resource),
+        presence(AttrScope::Span),
+        presence(AttrScope::Resource),
         r_of(&t_span),
-        p(AttrScope::Event),
+        presence(AttrScope::Event),
         not_element_match("events", key, all),
-        p(AttrScope::Link),
+        presence(AttrScope::Link),
         not_element_match("links", key, all),
-        p(AttrScope::Instrumentation),
+        presence(AttrScope::Instrumentation),
     );
-    let c = not_chain_demand(key);
-    format!("(throwIf({c}, 'expression (!.{key}) expected a boolean') + toUInt8({t})) = 1")
+    let condition = not_chain_demand(key);
+    format!(
+        "(throwIf({condition}, 'expression (!.{key}) expected a boolean') + toUInt8({text})) = 1"
+    )
 }
 
 /// `!.key`'s demand condition in [`ctx`]: each scope's, chosen by the
@@ -1947,17 +1957,17 @@ fn not_chain_demand(key: &str) -> String {
     let c_in = format!(
         "dynamicType(scope_attrs.`{key}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))') AND dynamicType(scope_attrs.`{key}`) != 'Bool'"
     );
-    let p = |scope: AttrScope| presence_fixed(scope, key);
+    let presence = |scope: AttrScope| presence_fixed(scope, key);
     format!(
         "multiIf({}, {c_span}, {}, {}, {}, {}, {}, {}, {}, {c_in}, false)",
-        p(AttrScope::Span),
-        p(AttrScope::Resource),
+        presence(AttrScope::Span),
+        presence(AttrScope::Resource),
         r_of(&c_span),
-        p(AttrScope::Event),
+        presence(AttrScope::Event),
         not_element_demand("events", key),
-        p(AttrScope::Link),
+        presence(AttrScope::Link),
         not_element_demand("links", key),
-        p(AttrScope::Instrumentation),
+        presence(AttrScope::Instrumentation),
     )
 }
 
@@ -1969,12 +1979,12 @@ fn not_chain_demand(key: &str) -> String {
 /// `event.`/`link.`, and a `multiIf` over the scopes for `.`.
 #[test]
 fn t_c23_not_over_an_event_link_or_unscoped_field_demands_a_boolean() {
-    let elem = |e: &str| {
+    let elem = |array: &str| {
         (
-            format!("arrayExists(b -> coalesce(b = false, false), {e}.attrs.`k`.:Bool)"),
+            format!("arrayExists(b -> coalesce(b = false, false), {array}.attrs.`k`.:Bool)"),
             format!(
                 "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))') AND dynamicType(d) != 'Bool', \
-                 {e}.attrs.`k`)"
+                 {array}.attrs.`k`)"
             ),
         )
     };
@@ -1999,14 +2009,14 @@ fn t_c23_not_over_an_event_link_or_unscoped_field_demands_a_boolean() {
     let ps = |scope: AttrScope| presence_text(scope, "service.name");
     let span_path = "attrs.`service%2Ename`";
     let in_path = "scope_attrs.`service%2Ename`";
-    let elem_s = |e: &str| {
+    let elem_s = |array: &str| {
         (
             format!(
-                "arrayExists(b -> coalesce(b = false, false), {e}.attrs.`service%2Ename`.:Bool)"
+                "arrayExists(b -> coalesce(b = false, false), {array}.attrs.`service%2Ename`.:Bool)"
             ),
             format!(
                 "arrayExists(d -> dynamicType(d) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))') AND dynamicType(d) != 'Bool', \
-                 {e}.attrs.`service%2Ename`)"
+                 {array}.attrs.`service%2Ename`)"
             ),
         )
     };
@@ -2076,13 +2086,13 @@ fn t_c23_not_over_an_event_link_or_unscoped_field_demands_a_boolean() {
 /// needs the window, and `event.` does not.
 #[test]
 fn t_c24_the_chain_needs_the_window_and_the_element_scopes_do_not() {
-    let d = t_b1_window().resources_day_clause();
+    let day_clause = t_b1_window().resources_day_clause();
     let r_present = format!(
-        "resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {d} AND \
+        "resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {day_clause} AND \
          (dynamicType(attrs.`k`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')))"
     );
     let r_true = format!(
-        "resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {d} AND \
+        "resource_id IN (SELECT resource_id FROM resources WHERE org_id = '' AND {day_clause} AND \
          (coalesce(attrs.`k`.:Bool = true, false)))"
     );
     assert_eq!(
@@ -2115,10 +2125,10 @@ fn t_c24_the_chain_needs_the_window_and_the_element_scopes_do_not() {
         rendered(r#"{ event.k = 1 }"#),
         element_of("events", &numeric_pair_at("attrs.`k`", "=", "1"))
     );
-    let p = compile_span_predicate(&filter_body(r#"{ event.k = 1 }"#)).expect("compiles");
+    let predicate = compile_span_predicate(&filter_body(r#"{ event.k = 1 }"#)).expect("compiles");
     // No resource subquery, so no window is carried: another window composes.
     let other = WindowSql::start_closed_end_open(T_B1_START, T_B1_END + 1);
-    assert!(span_membership_sql(empty_term(), "spans", other, &p).contains("arrayExists"));
+    assert!(span_membership_sql(empty_term(), "spans", other, &predicate).contains("arrayExists"));
 }
 
 // =====================================================================
@@ -2159,8 +2169,8 @@ fn ff_symbol(op: ComparisonOp) -> &'static str {
 
 /// This test's own copy of the integer-against-float rule: the integer
 /// side is compared exactly, as written.
-fn ff_mixed_int(e: &str) -> String {
-    e.to_string()
+fn ff_mixed_int(text: &str) -> String {
+    text.to_string()
 }
 
 /// One operand of the part-3a design's section 3.1, with the part-3b
@@ -2247,10 +2257,10 @@ fn q_of(path: &str) -> String {
 /// `V(k)` — section 5.1: `Q(k)` once under its alias, the text read back as
 /// the type it names.
 fn v_of(path: &str) -> String {
-    let q = q_of(path);
+    let query = q_of(path);
     let rq = format!(
         "rq_{:016x}",
-        q.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        query.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
         })
     );
@@ -2269,7 +2279,7 @@ fn v_of(path: &str) -> String {
     })
     .join(", ");
     format!(
-        "arrayElement(arrayMap(rv -> multiIf({arms}, NULL), [arrayElement(tupleElement({q} AS {rq}, 2), \
+        "arrayElement(arrayMap(rv -> multiIf({arms}, NULL), [arrayElement(tupleElement({query} AS {rq}, 2), \
          transform(resource_id, tupleElement({rq}, 1), arrayEnumerate(tupleElement({rq}, 1)), 0))]), 1)"
     )
 }
@@ -2305,18 +2315,18 @@ fn ff_resource(key: &str) -> FfOperand {
 
 /// An attribute operand's eight typed reads at `root`.
 fn ff_attr(scope: AttrScope, root: &str, key: &str) -> FfOperand {
-    let p = format!("{root}.`{key}`");
+    let path = format!("{root}.`{key}`");
     FfOperand {
         field: scoped(scope, key),
         arms: vec![
-            ("s", format!("{p}.:String")),
-            ("i", format!("{p}.:Int64")),
-            ("f", format!("{p}.:Float64")),
-            ("b", format!("{p}.:Bool")),
-            ("sa", format!("{p}.:`Array(Nullable(String))`")),
-            ("ia", format!("{p}.:`Array(Nullable(Int64))`")),
-            ("fa", format!("{p}.:`Array(Nullable(Float64))`")),
-            ("ba", format!("{p}.:`Array(Nullable(Bool))`")),
+            ("s", format!("{path}.:String")),
+            ("i", format!("{path}.:Int64")),
+            ("f", format!("{path}.:Float64")),
+            ("b", format!("{path}.:Bool")),
+            ("sa", format!("{path}.:`Array(Nullable(String))`")),
+            ("ia", format!("{path}.:`Array(Nullable(Int64))`")),
+            ("fa", format!("{path}.:`Array(Nullable(Float64))`")),
+            ("ba", format!("{path}.:`Array(Nullable(Bool))`")),
         ],
         nullable: true,
         needs_ctx: false,
@@ -2392,20 +2402,22 @@ const FF_ARRAY_PAIRS: [(&str, &str, bool); 6] = [
 
 /// The two sides of one pair with the integer side of a mixed pair
 /// passed through [`ff_mixed_int`].
-fn ff_mixed(lc: &str, rc: &str, l: &str, r: &str) -> (String, String) {
+fn ff_mixed(lc: &str, rc: &str, left: &str, right: &str) -> (String, String) {
     match (lc, rc) {
-        ("i", "f") => (ff_mixed_int(l), r.to_string()),
-        ("f", "i") => (l.to_string(), ff_mixed_int(r)),
-        _ => (l.to_string(), r.to_string()),
+        ("i", "f") => (ff_mixed_int(left), right.to_string()),
+        ("f", "i") => (left.to_string(), ff_mixed_int(right)),
+        _ => (left.to_string(), right.to_string()),
     }
 }
 
-fn ff_array_term(op: ComparisonOp, l: &str, r: &str, array: &str) -> String {
+fn ff_array_term(op: ComparisonOp, left: &str, right: &str, array: &str) -> String {
     if op == ComparisonOp::Neq {
-        format!("(notEmpty({array}) AND arrayAll(x -> coalesce({l} != {r}, false), {array}))")
+        format!(
+            "(notEmpty({array}) AND arrayAll(x -> coalesce({left} != {right}, false), {array}))"
+        )
     } else {
         format!(
-            "arrayExists(x -> coalesce({l} {} {r}, false), {array})",
+            "arrayExists(x -> coalesce({left} {} {right}, false), {array})",
             ff_symbol(op)
         )
     }
@@ -2425,74 +2437,80 @@ fn ff_gated(term: String, gl: Option<String>, gr: Option<String>) -> String {
 /// The text section 3.2 gives `L op R`, built from this file's own copy of
 /// the rules, with the part-3b design's gates (5.4) and binding (5.3): the
 /// left operand reads `r1`, the right `r2`.
-fn ff_expected(l: &FfOperand, op: ComparisonOp, r: &FfOperand) -> String {
-    let Some(body) = ff_body(l, op, r) else {
+fn ff_expected(left: &FfOperand, op: ComparisonOp, right: &FfOperand) -> String {
+    let Some(body) = ff_body(left, op, right) else {
         return "false".to_string();
     };
-    match (l.bind, r.bind) {
+    match (left.bind, right.bind) {
         (false, false) => body,
-        (true, false) => format!("arrayExists(r1 -> {body}, [{}])", l.bound_value()),
-        (false, true) => format!("arrayExists(r2 -> {body}, [{}])", r.bound_value()),
+        (true, false) => format!("arrayExists(r1 -> {body}, [{}])", left.bound_value()),
+        (false, true) => format!("arrayExists(r2 -> {body}, [{}])", right.bound_value()),
         (true, true) => format!(
             "arrayExists((r1, r2) -> {body}, [{}], [{}])",
-            l.bound_value(),
-            r.bound_value()
+            left.bound_value(),
+            right.bound_value()
         ),
     }
 }
 
 /// [`ff_expected`]'s terms, ORed and unbound; `None` when there is no
 /// term. Part 3d's section 5.2 reuses it for an element against a scalar.
-fn ff_body(l: &FfOperand, op: ComparisonOp, r: &FfOperand) -> Option<String> {
+fn ff_body(left: &FfOperand, op: ComparisonOp, right: &FfOperand) -> Option<String> {
     let sym = ff_symbol(op);
     let ordered = op_is_ordered(op);
-    let coalesced = l.nullable || r.nullable;
+    let coalesced = left.nullable || right.nullable;
     let (lv, rv) = ("r1", "r2");
     let mut terms = Vec::new();
     for (lc, rc, ordered_ok) in FF_SCALAR_PAIRS {
         if ordered && !ordered_ok {
             continue;
         }
-        let (Some(a), Some(b)) = (l.arm(lc, lv), r.arm(rc, rv)) else {
+        let (Some(left_arm), Some(right_arm)) = (left.arm(lc, lv), right.arm(rc, rv)) else {
             continue;
         };
-        let (a, b) = ff_mixed(lc, rc, &a, &b);
-        let c = format!("{a} {sym} {b}");
+        let (left_text, right_text) = ff_mixed(lc, rc, &left_arm, &right_arm);
+        let comparison = format!("{left_text} {sym} {right_text}");
         let term = if coalesced {
-            format!("coalesce({c}, false)")
+            format!("coalesce({comparison}, false)")
         } else {
-            c
+            comparison
         };
-        terms.push(ff_gated(term, l.gate(lc, false), r.gate(rc, false)));
+        terms.push(ff_gated(term, left.gate(lc, false), right.gate(rc, false)));
     }
     // The array on the right: the left's scalar against each element.
-    for (c, e, ordered_ok) in FF_ARRAY_PAIRS {
+    for (scalar_class, element_class, ordered_ok) in FF_ARRAY_PAIRS {
         if ordered && !ordered_ok {
             continue;
         }
-        let (Some(scalar), Some(array)) = (l.arm(c, lv), r.arm(&format!("{e}a"), rv)) else {
+        let (Some(scalar), Some(array)) = (
+            left.arm(scalar_class, lv),
+            right.arm(&format!("{element_class}a"), rv),
+        ) else {
             continue;
         };
-        let (a, b) = ff_mixed(c, e, &scalar, "x");
+        let (left_text, right_text) = ff_mixed(scalar_class, element_class, &scalar, "x");
         terms.push(ff_gated(
-            ff_array_term(op, &a, &b, &array),
-            l.gate(c, false),
-            r.gate(e, true),
+            ff_array_term(op, &left_text, &right_text, &array),
+            left.gate(scalar_class, false),
+            right.gate(element_class, true),
         ));
     }
     // The array on the left: each element against the right's scalar.
-    for (c, e, ordered_ok) in FF_ARRAY_PAIRS {
+    for (scalar_class, element_class, ordered_ok) in FF_ARRAY_PAIRS {
         if ordered && !ordered_ok {
             continue;
         }
-        let (Some(array), Some(scalar)) = (l.arm(&format!("{e}a"), lv), r.arm(c, rv)) else {
+        let (Some(array), Some(scalar)) = (
+            left.arm(&format!("{element_class}a"), lv),
+            right.arm(scalar_class, rv),
+        ) else {
             continue;
         };
-        let (a, b) = ff_mixed(e, c, "x", &scalar);
+        let (left_text, right_text) = ff_mixed(element_class, scalar_class, "x", &scalar);
         terms.push(ff_gated(
-            ff_array_term(op, &a, &b, &array),
-            l.gate(e, true),
-            r.gate(c, false),
+            ff_array_term(op, &left_text, &right_text, &array),
+            left.gate(element_class, true),
+            right.gate(scalar_class, false),
         ));
     }
     if terms.is_empty() {
@@ -2511,19 +2529,19 @@ fn t_c25_field_against_field_is_the_generated_cross_product() {
     let operands = ff_operands();
     assert_eq!(operands.len(), 14);
     let mut cells = 0usize;
-    for l in &operands {
-        for r in &operands {
+    for left in &operands {
+        for right in &operands {
             for op in FF_OPS {
                 cells += 1;
-                let expr = field_compare_expr(&l.field, op, &r.field);
-                let want = ff_expected(l, op, r);
-                let label = format!("{} {op} {}", l.field, r.field);
+                let expr = field_compare_expr(&left.field, op, &right.field);
+                let want = ff_expected(left, op, right);
+                let label = format!("{} {op} {}", left.field, right.field);
                 let got = compile_span_predicate_in(&expr, &ctx())
                     .unwrap_or_else(|e| panic!("{label} must compile in a context: {e}"));
                 assert_eq!(got.sql(), want, "{label}");
                 assert!(got.demand_messages().is_empty(), "{label}: no demand");
                 let bare = compile_span_predicate(&expr).map(|p| p.sql().to_string());
-                if l.needs_ctx || r.needs_ctx {
+                if left.needs_ctx || right.needs_ctx {
                     assert_eq!(
                         bare,
                         Err(PlanError::UnsupportedField(
@@ -2556,7 +2574,7 @@ fn t_c26_the_measured_field_against_field_texts() {
     );
     // The part-3b design's section 5.7, with `Q`, `V` and `G` spelled out
     // from `ctx()`.
-    let k = "attrs.`k`";
+    let path = "attrs.`k`";
     // Issue #493: `resource.service.name` binds the resource value; its
     // string arm reads the span row when it holds a string, its other arms
     // the resource row, gated as `resource.k`'s.
@@ -2586,9 +2604,9 @@ fn t_c26_the_measured_field_against_field_texts() {
             "arrayExists(r1 -> (if({}, coalesce(dynamicElement(r1, 'String') < name, false), \
              false) OR if({}, arrayExists(x -> coalesce(x < name, false), dynamicElement(r1, \
              'Array(Nullable(String))')), false)), [{}])",
-            g_of(k, "String"),
-            g_of(k, "Array(Nullable(String))"),
-            v_of(k)
+            g_of(path, "String"),
+            g_of(path, "Array(Nullable(String))"),
+            v_of(path)
         )
     );
     assert_eq!(
@@ -2670,15 +2688,15 @@ fn t_c27_the_field_against_field_refusals() {
             "{intrinsic} as an operand needs the request window: compile it with \
              compile_span_predicate_in (issue #594)"
         ));
-        let f = Field::Intrinsic(intrinsic);
-        for e in [
-            field_compare_expr(&f, ComparisonOp::Eq, &span_a),
-            field_compare_expr(&span_a, ComparisonOp::Eq, &f),
+        let field = Field::Intrinsic(intrinsic);
+        for expr in [
+            field_compare_expr(&field, ComparisonOp::Eq, &span_a),
+            field_compare_expr(&span_a, ComparisonOp::Eq, &field),
         ] {
-            assert_eq!(refused_bare(&e), want, "{e} with no context");
+            assert_eq!(refused_bare(&expr), want, "{expr} with no context");
             assert!(
-                compile_span_predicate_in(&e, &ctx()).is_ok(),
-                "{e} in a context"
+                compile_span_predicate_in(&expr, &ctx()).is_ok(),
+                "{expr} in a context"
             );
         }
     }
@@ -2692,14 +2710,18 @@ fn t_c27_the_field_against_field_refusals() {
          compile_span_predicate_in (issue #594)"
             .to_string(),
     );
-    for e in [
+    for expr in [
         field_compare_expr(&event_k, ComparisonOp::Eq, &nested_left),
         field_compare_expr(&nested_left, ComparisonOp::Eq, &event_k),
     ] {
-        assert_eq!(refused_bare(&e), nested_refusal, "{e} with no context");
+        assert_eq!(
+            refused_bare(&expr),
+            nested_refusal,
+            "{expr} with no context"
+        );
         assert!(
-            compile_span_predicate_in(&e, &ctx()).is_ok(),
-            "{e} in a context"
+            compile_span_predicate_in(&expr, &ctx()).is_ok(),
+            "{expr} in a context"
         );
     }
 
@@ -2725,10 +2747,10 @@ fn t_c27_the_field_against_field_refusals() {
 #[test]
 #[should_panic(expected = "different window")]
 fn t_c28_a_resource_operand_refuses_another_window() {
-    let p = compile_span_predicate_in(&filter_body(r#"{ resource.a = span.b }"#), &ctx())
+    let predicate = compile_span_predicate_in(&filter_body(r#"{ resource.a = span.b }"#), &ctx())
         .expect("compiles");
     let other = WindowSql::start_closed_end_open(T_B1_START, T_B1_END + 1);
-    let _ = span_membership_sql(empty_term(), "spans", other, &p);
+    let _ = span_membership_sql(empty_term(), "spans", other, &predicate);
 }
 
 // =====================================================================
@@ -2749,9 +2771,9 @@ struct Ax {
 
 /// A span or instrumentation attribute leaf at `root`.
 fn ax_attr(root: &str, key: &str) -> Ax {
-    let p = format!("{root}.`{key}`");
+    let path = format!("{root}.`{key}`");
     Ax {
-        text: format!("tuple(toInt256({p}.:Int64), {p}.:Float64)"),
+        text: format!("tuple(toInt256({path}.:Int64), {path}.:Float64)"),
         dur: false,
     }
 }
@@ -2792,39 +2814,39 @@ fn ax_resource(key: &str) -> Ax {
 }
 
 /// `NEG(x)`.
-fn ax_neg_int(x: &str) -> String {
-    format!("if({x} != 0 AND negate({x}) = {x}, NULL, negate({x}))")
+fn ax_neg_int(text: &str) -> String {
+    format!("if({text} != 0 AND negate({text}) = {text}, NULL, negate({text}))")
 }
 
 /// A binary node, `op` one of `+ - * / % ^`.
-fn ax_bin(op: &str, l: &Ax, r: &Ax) -> Ax {
+fn ax_bin(op: &str, left: &Ax, right: &Ax) -> Ax {
     let (l1, l2) = ("tupleElement(pl, 1)", "tupleElement(pl, 2)");
     let (r1, r2) = ("tupleElement(pr, 1)", "tupleElement(pr, 2)");
     let fl = format!("coalesce({l2}, toFloat64({l1}))");
     let fr = format!("coalesce({r2}, toFloat64({r1}))");
-    let h = format!("{l2} IS NULL AND {r2} IS NULL");
-    let dur = l.dur || r.dur;
-    let (i, f) = match op {
+    let both_null = format!("{l2} IS NULL AND {r2} IS NULL");
+    let dur = left.dur || right.dur;
+    let (i, float_text) = match op {
         "+" => (
             format!(
                 "if(({l1} > 0 AND {r1} > 0 AND {l1} + {r1} <= 0) OR ({l1} < 0 AND {r1} < 0 AND \
                  {l1} + {r1} >= 0), NULL, {l1} + {r1})"
             ),
-            format!("if({h}, NULL, {fl} + {fr})"),
+            format!("if({both_null}, NULL, {fl} + {fr})"),
         ),
         "-" => (
             format!(
                 "if(({l1} >= 0 AND {r1} < 0 AND {l1} - {r1} < 0) OR ({l1} < 0 AND {r1} > 0 AND \
                  {l1} - {r1} >= 0), NULL, {l1} - {r1})"
             ),
-            format!("if({h}, NULL, {fl} - {fr})"),
+            format!("if({both_null}, NULL, {fl} - {fr})"),
         ),
         "*" => (
             format!(
                 "if(abs(toFloat64({l1} * {r1}) - toFloat64({l1}) * toFloat64({r1})) <= 1e-6 * \
                  abs(toFloat64({l1}) * toFloat64({r1})), {l1} * {r1}, NULL)"
             ),
-            format!("if({h}, NULL, {fl} * {fr})"),
+            format!("if({both_null}, NULL, {fl} * {fr})"),
         ),
         "/" if dur => (AX_NI.to_string(), format!("{fl} / {fr}")),
         "/" => (
@@ -2833,14 +2855,14 @@ fn ax_bin(op: &str, l: &Ax, r: &Ax) -> Ax {
                  1, {r1})))",
                 ax_neg_int(l1)
             ),
-            format!("if({h}, NULL, {fl} / {fr})"),
+            format!("if({both_null}, NULL, {fl} / {fr})"),
         ),
         "%" => (
             format!(
                 "multiIf({r1} = 0, NULL, {r1} = -1, {l1} * 0, {l1} % if({r1} = 0 OR {r1} = -1, \
                  1, {r1}))"
             ),
-            format!("if({h}, NULL, {fl} % {fr})"),
+            format!("if({both_null}, NULL, {fl} % {fr})"),
         ),
         "^" => {
             let pf = format!("pow(toFloat64({l1}), toFloat64({r1}))");
@@ -2857,15 +2879,15 @@ fn ax_bin(op: &str, l: &Ax, r: &Ax) -> Ax {
                      NULL), arrayElement(arrayMap(pq -> if(isFinite({pf}) AND \
                      abs(toFloat64(pq) - {pf}) <= 1e-6 * abs({pf}), pq, NULL), [{fold}]), 1)))"
                 ),
-                format!("if({h} AND coalesce({r1} >= 0, false), NULL, pow({fl}, {fr}))"),
+                format!("if({both_null} AND coalesce({r1} >= 0, false), NULL, pow({fl}, {fr}))"),
             )
         }
         other => panic!("not an arithmetic operator: {other}"),
     };
     Ax {
         text: format!(
-            "arrayElement(arrayMap((pl, pr) -> tuple({i}, {f}), [{}], [{}]), 1)",
-            l.text, r.text
+            "arrayElement(arrayMap((pl, pr) -> tuple({i}, {float_text}), [{}], [{}]), 1)",
+            left.text, right.text
         ),
         dur,
     }
@@ -2906,14 +2928,14 @@ fn t_c29_arithmetic_is_the_generated_cross_product() {
             for op in AX_OPS {
                 cells += 1;
                 let query = format!("{{ {lq} {op} {rq} > 3 }}");
-                let p = compile_span_predicate(&filter_body(&query))
+                let predicate = compile_span_predicate(&filter_body(&query))
                     .unwrap_or_else(|e| panic!("{query} must compile: {e}"));
                 assert_eq!(
-                    p.sql(),
+                    predicate.sql(),
                     ax_compare_left(&ax_bin(op, la, ra), ">", "3"),
                     "{query}"
                 );
-                assert!(p.demand_messages().is_empty(), "{query}: no demand");
+                assert!(predicate.demand_messages().is_empty(), "{query}: no demand");
             }
         }
     }
@@ -2941,18 +2963,18 @@ fn t_c30_the_measured_arithmetic_texts() {
          'Nullable(Float64)'))], [tuple(toInt256(1000000), CAST(NULL, \
          'Nullable(Float64)'))]), 1)])"
     );
-    let (a, b) = (ax_attr("attrs", "a"), ax_attr("attrs", "b"));
+    let (first, second) = (ax_attr("attrs", "a"), ax_attr("attrs", "b"));
     assert_eq!(
         rendered(r#"{ span.a / span.b = -3 }"#),
-        ax_compare_left(&ax_bin("/", &a, &b), "=", "-3")
+        ax_compare_left(&ax_bin("/", &first, &second), "=", "-3")
     );
     assert_eq!(
         rendered(r#"{ span.a ^ 2 > 8 }"#),
-        ax_compare_left(&ax_bin("^", &a, &ax_int("2", false)), ">", "8")
+        ax_compare_left(&ax_bin("^", &first, &ax_int("2", false)), ">", "8")
     );
     assert_eq!(
         rendered_in(r#"{ span.a * resource.r > 7 }"#),
-        ax_compare_left(&ax_bin("*", &a, &ax_resource("r")), ">", "7")
+        ax_compare_left(&ax_bin("*", &first, &ax_resource("r")), ">", "7")
     );
     assert_eq!(
         rendered(r#"{ !span.f = span.g }"#),
@@ -3047,28 +3069,28 @@ fn t_c32_the_order_of_the_rules_and_the_cap() {
     );
 }
 
-/// Part 1's numeric pair over `n`.
-fn numeric_pair_text(op: &str, n: &str) -> String {
-    numeric_pair_at("attrs.`a`", op, n)
+/// Part 1's numeric pair over `number`.
+fn numeric_pair_text(op: &str, number: &str) -> String {
+    numeric_pair_at("attrs.`a`", op, number)
 }
 
-/// `numeric_pair`'s text at path `p` (issue #493): the two scalar arms,
+/// `numeric_pair`'s text at path `path` (issue #493): the two scalar arms,
 /// then `has` over the two arrays for `=` and any element for the others.
-fn numeric_pair_at(p: &str, op: &str, n: &str) -> String {
+fn numeric_pair_at(path: &str, op: &str, number: &str) -> String {
     let (ia, fa) = (
-        format!("{p}.:`Array(Nullable(Int64))`"),
-        format!("{p}.:`Array(Nullable(Float64))`"),
+        format!("{path}.:`Array(Nullable(Int64))`"),
+        format!("{path}.:`Array(Nullable(Float64))`"),
     );
-    let arrays = if op == "=" && !n.starts_with("toInt256") {
-        format!("has({ia}, {n}) OR has({fa}, {n})")
+    let arrays = if op == "=" && !number.starts_with("toInt256") {
+        format!("has({ia}, {number}) OR has({fa}, {number})")
     } else {
         format!(
-            "arrayExists(ae -> coalesce(ae {op} {n}, false), {ia}) OR \
-             arrayExists(ae -> coalesce(ae {op} {n}, false), {fa})"
+            "arrayExists(ae -> coalesce(ae {op} {number}, false), {ia}) OR \
+             arrayExists(ae -> coalesce(ae {op} {number}, false), {fa})"
         )
     };
     format!(
-        "(coalesce({p}.:Int64 {op} {n}, false) OR coalesce({p}.:Float64 {op} {n}, false) OR {arrays})"
+        "(coalesce({path}.:Int64 {op} {number}, false) OR coalesce({path}.:Float64 {op} {number}, false) OR {arrays})"
     )
 }
 
@@ -3148,7 +3170,7 @@ fn t_c33_literal_pairs_and_the_integer_boundaries() {
     ] {
         assert_eq!(rendered(query), text, "{query}");
     }
-    for (query, op, n) in [
+    for (query, op, number) in [
         (
             r#"{ span.a = 340282366920938463463374607431768211455 }"#,
             "=",
@@ -3176,7 +3198,7 @@ fn t_c33_literal_pairs_and_the_integer_boundaries() {
         ),
         (r#"{ span.a = -1 }"#, "=", "-1"),
     ] {
-        assert_eq!(rendered(query), numeric_pair_text(op, n), "{query}");
+        assert_eq!(rendered(query), numeric_pair_text(op, number), "{query}");
     }
     for (query, literal) in [
         (
@@ -3305,21 +3327,21 @@ fn set_operands() -> Vec<SetSpec> {
     ]
 }
 
-/// `C(k)`, section 5.4, for the chain at position `n`: every scope's value
+/// `C(k)`, section 5.4, for the chain at position `position`: every scope's value
 /// tagged with its scope, the elements of the first scope holding `k` kept.
-fn chain_c(key: &str, n: usize) -> String {
-    chain_c_over(key, &format!("r{n}"))
+fn chain_c(key: &str, position: usize) -> String {
+    chain_c_over(key, &format!("r{position}"))
 }
 
 /// [`chain_c`] reading its resource value from the variable `rv`: part
 /// 3e binds a chain occurrence's value to `cr<k>`.
 fn chain_c_over(key: &str, rv: &str) -> String {
-    let k = key.replace('.', "%2E");
+    let encoded = key.replace('.', "%2E");
     let (span, ev, lk, sc) = (
-        format!("attrs.`{k}`"),
-        format!("events.attrs.`{k}`"),
-        format!("links.attrs.`{k}`"),
-        format!("scope_attrs.`{k}`"),
+        format!("attrs.`{encoded}`"),
+        format!("events.attrs.`{encoded}`"),
+        format!("links.attrs.`{encoded}`"),
+        format!("scope_attrs.`{encoded}`"),
     );
     let (pr, values, rt) = if key == "service.name" {
         (
@@ -3356,10 +3378,10 @@ fn chain_c_over(key: &str, rv: &str) -> String {
 fn dynamic_lists(src: &str) -> Vec<(&'static str, String)> {
     ELEMENT_TYPES
         .iter()
-        .map(|(class, t)| {
+        .map(|(class, type_name)| {
             (
                 *class,
-                format!("arrayMap(d -> dynamicElement(d, '{t}'), arrayFilter(d -> dynamicType(d) = '{t}', {src}))"),
+                format!("arrayMap(d -> dynamicElement(d, '{type_name}'), arrayFilter(d -> dynamicType(d) = '{type_name}', {src}))"),
             )
         })
         .collect()
@@ -3370,8 +3392,8 @@ impl SetSpec {
         matches!(self.kind, SetKind::Chain(_))
     }
 
-    /// `S`, section 5.1, at position `n`.
-    fn array(&self, n: usize) -> String {
+    /// `S`, section 5.1, at position `position`.
+    fn array(&self, position: usize) -> String {
         match self.kind {
             SetKind::Attr(root, key) => {
                 format!(
@@ -3384,7 +3406,7 @@ impl SetSpec {
             }
             SetKind::LinkSpanId => "arrayMap(h -> lower(hex(h)), links.span_id)".to_string(),
             SetKind::LinkTraceId => "arrayMap(h -> lower(hex(h)), links.trace_id)".to_string(),
-            SetKind::Chain(_) => format!("c{n}"),
+            SetKind::Chain(_) => format!("c{position}"),
         }
     }
 
@@ -3393,15 +3415,15 @@ impl SetSpec {
     }
 
     /// The element `e<n>` as a 3c operand: its arms by class.
-    fn element(&self, n: usize) -> FfOperand {
-        let e = format!("e{n}");
+    fn element(&self, position: usize) -> FfOperand {
+        let name = format!("e{position}");
         let arms = match self.kind {
             SetKind::Attr(..) | SetKind::Chain(_) => ELEMENT_TYPES
                 .iter()
-                .map(|(class, t)| (*class, format!("dynamicElement({e}, '{t}')")))
+                .map(|(class, t)| (*class, format!("dynamicElement({name}, '{t}')")))
                 .collect(),
-            SetKind::EventName | SetKind::LinkSpanId | SetKind::LinkTraceId => vec![("s", e)],
-            SetKind::TimeSinceStart => vec![("i", e)],
+            SetKind::EventName | SetKind::LinkSpanId | SetKind::LinkTraceId => vec![("s", name)],
+            SetKind::TimeSinceStart => vec![("i", name)],
         };
         FfOperand {
             field: self.field.clone(),
@@ -3415,7 +3437,7 @@ impl SetSpec {
     }
 
     /// `|S|`, section 5.3.
-    fn count(&self, n: usize) -> String {
+    fn count(&self, position: usize) -> String {
         match self.kind {
             SetKind::Attr(root, key) => {
                 format!(
@@ -3426,52 +3448,52 @@ impl SetSpec {
             SetKind::TimeSinceStart => "length(events.time_ns)".to_string(),
             SetKind::LinkSpanId => "length(links.span_id)".to_string(),
             SetKind::LinkTraceId => "length(links.trace_id)".to_string(),
-            SetKind::Chain(_) => format!("length(c{n})"),
+            SetKind::Chain(_) => format!("length(c{position})"),
         }
     }
 
     /// `S_c` for every class the set has, section 5.3.
-    fn lists(&self, n: usize) -> Vec<(&'static str, String)> {
+    fn lists(&self, position: usize) -> Vec<(&'static str, String)> {
         match self.kind {
             SetKind::Attr(root, key) => dynamic_lists(&format!("{root}.`{key}`")),
-            SetKind::Chain(_) => dynamic_lists(&format!("c{n}")),
+            SetKind::Chain(_) => dynamic_lists(&format!("c{position}")),
             SetKind::EventName | SetKind::LinkSpanId | SetKind::LinkTraceId => {
-                vec![("s", self.array(n))]
+                vec![("s", self.array(position))]
             }
-            SetKind::TimeSinceStart => vec![("i", self.array(n))],
+            SetKind::TimeSinceStart => vec![("i", self.array(position))],
         }
     }
 
     /// A chain's presence; an event, link or intrinsic set has none.
-    fn presence(&self, n: usize) -> Option<String> {
+    fn presence(&self, position: usize) -> Option<String> {
         match self.kind {
-            SetKind::Chain(_) => Some(format!("notEmpty(c{n})")),
+            SetKind::Chain(_) => Some(format!("notEmpty(c{position})")),
             _ => None,
         }
     }
 
     /// The chain's own variable and `C(k)`.
-    fn chain(&self, n: usize) -> Option<(String, String)> {
+    fn chain(&self, position: usize) -> Option<(String, String)> {
         match self.kind {
-            SetKind::Chain(key) => Some((format!("c{n}"), chain_c(key, n))),
+            SetKind::Chain(key) => Some((format!("c{position}"), chain_c(key, position))),
             _ => None,
         }
     }
 
     /// The resource value the chain reads, bound to `r<n>`.
-    fn bind(&self, n: usize) -> Option<(String, String)> {
+    fn bind(&self, position: usize) -> Option<(String, String)> {
         match self.kind {
             // `service.name` is read from the span row alone (D2).
             SetKind::Chain("service.name") => None,
-            SetKind::Chain(key) => Some((format!("r{n}"), v_of(&ff_resource_path(key)))),
+            SetKind::Chain(key) => Some((format!("r{position}"), v_of(&ff_resource_path(key)))),
             _ => None,
         }
     }
 }
 
-/// A scalar's presence, section 5.1, at position `n`.
-fn ff_presence(s: &FfOperand, n: usize) -> Option<String> {
-    match &s.field {
+/// A scalar's presence, section 5.1, at position `position`.
+fn ff_presence(scalar: &FfOperand, position: usize) -> Option<String> {
+    match &scalar.field {
         Field::Attribute {
             scope: AttrScope::Span,
             key,
@@ -3488,13 +3510,13 @@ fn ff_presence(s: &FfOperand, n: usize) -> Option<String> {
             scope: AttrScope::Resource,
             key,
         } if key == "service.name" => Some(format!(
-            "(service_type = 'string' OR dynamicType(r{n}) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'))"
+            "(service_type = 'string' OR dynamicType(r{position}) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))'))"
         )),
         Field::Attribute {
             scope: AttrScope::Resource,
             ..
         } => Some(format!(
-            "dynamicType(r{n}) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')"
+            "dynamicType(r{position}) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')"
         )),
         Field::Intrinsic(_) => None,
         other => panic!("{other} is not one of 3c's scalars"),
@@ -3533,19 +3555,24 @@ impl Side<'_> {
         }
     }
 
-    fn bind(&self, n: usize) -> Option<(String, String)> {
+    fn bind(&self, position: usize) -> Option<(String, String)> {
         match self {
-            Side::Scalar(s) if s.bind => Some((format!("r{n}"), s.bound_value())),
+            Side::Scalar(s) if s.bind => Some((format!("r{position}"), s.bound_value())),
             Side::Scalar(_) => None,
-            Side::Set(s) => s.bind(n),
+            Side::Set(s) => s.bind(position),
         }
     }
 }
 
-/// Section 5.2: one set against a scalar, the set at position `n`.
-fn element_expected(set: &SetSpec, n: usize, op: ComparisonOp, scalar: &FfOperand) -> String {
-    let element = set.element(n);
-    let body = if n == 1 {
+/// Section 5.2: one set against a scalar, the set at position `position`.
+fn element_expected(
+    set: &SetSpec,
+    position: usize,
+    op: ComparisonOp,
+    scalar: &FfOperand,
+) -> String {
+    let element = set.element(position);
+    let body = if position == 1 {
         ff_body(&element, op, scalar)
     } else {
         ff_body(scalar, op, &element)
@@ -3557,20 +3584,20 @@ fn element_expected(set: &SetSpec, n: usize, op: ComparisonOp, scalar: &FfOperan
         None if op == ComparisonOp::Neq => "false".to_string(),
         None => return "false".to_string(),
     };
-    let (e, array) = (format!("e{n}"), set.array(n));
+    let (element_name, array) = (format!("e{position}"), set.array(position));
     if op != ComparisonOp::Neq {
-        return format!("arrayExists({e} -> {body}, {array})");
+        return format!("arrayExists({element_name} -> {body}, {array})");
     }
-    let scalar_presence = ff_presence(scalar, 3 - n);
-    let presences: Vec<String> = if n == 1 {
-        [set.presence(n), scalar_presence]
+    let scalar_presence = ff_presence(scalar, 3 - position);
+    let presences: Vec<String> = if position == 1 {
+        [set.presence(position), scalar_presence]
     } else {
-        [scalar_presence, set.presence(n)]
+        [scalar_presence, set.presence(position)]
     }
     .into_iter()
     .flatten()
     .collect();
-    let all = format!("arrayAll({e} -> {body}, {array})");
+    let all = format!("arrayAll({element_name} -> {body}, {array})");
     if presences.is_empty() {
         all
     } else {
@@ -3579,22 +3606,22 @@ fn element_expected(set: &SetSpec, n: usize, op: ComparisonOp, scalar: &FfOperan
 }
 
 /// Section 5.3: two sets, by their class lists.
-fn class_lists_expected(l: &SetSpec, op: ComparisonOp, r: &SetSpec) -> String {
-    let (ll, rl) = (l.lists(1), r.lists(2));
+fn class_lists_expected(left: &SetSpec, op: ComparisonOp, right: &SetSpec) -> String {
+    let (ll, rl) = (left.lists(1), right.lists(2));
     let get = |lists: &[(&str, String)], class: &str| {
         lists
             .iter()
             .find(|(c, _)| *c == class)
             .map(|(_, t)| t.clone())
     };
-    let nullable = l.nullable() || r.nullable();
+    let nullable = left.nullable() || right.nullable();
     let sym = ff_symbol(op);
-    let cmp = |lc: &str, rc: &str, a: &str, b: &str| {
-        let (a, b) = ff_mixed(lc, rc, a, b);
+    let cmp = |lc: &str, rc: &str, left_text: &str, right_text: &str| {
+        let (left_text, right_text) = ff_mixed(lc, rc, left_text, right_text);
         if nullable {
-            format!("coalesce({a} {sym} {b}, false)")
+            format!("coalesce({left_text} {sym} {right_text}, false)")
         } else {
-            format!("({a} {sym} {b})")
+            format!("({left_text} {sym} {right_text})")
         }
     };
     let neq = op == ComparisonOp::Neq;
@@ -3620,44 +3647,50 @@ fn class_lists_expected(l: &SetSpec, op: ComparisonOp, r: &SetSpec) -> String {
         });
     }
     // The array on the right.
-    for (c, e, ordered_ok) in FF_ARRAY_PAIRS {
+    for (scalar_class, element_class, ordered_ok) in FF_ARRAY_PAIRS {
         if ordered && !ordered_ok {
             continue;
         }
-        let (Some(lt), Some(rt)) = (get(&ll, c), get(&rl, &format!("{e}a"))) else {
+        let (Some(lt), Some(rt)) = (
+            get(&ll, scalar_class),
+            get(&rl, &format!("{element_class}a")),
+        ) else {
             continue;
         };
         terms.push(if neq {
             format!(
                 "arraySum(p -> arrayCount(q -> (notEmpty(q) AND arrayAll(x -> {}, q)), {rt}), \
                  {lt})",
-                cmp(c, e, "p", "x")
+                cmp(scalar_class, element_class, "p", "x")
             )
         } else {
             format!(
                 "arrayExists(x -> arrayExists(w -> arrayExists(y -> {}, w), {rt}), {lt})",
-                cmp(c, e, "x", "y")
+                cmp(scalar_class, element_class, "x", "y")
             )
         });
     }
     // The array on the left.
-    for (c, e, ordered_ok) in FF_ARRAY_PAIRS {
+    for (scalar_class, element_class, ordered_ok) in FF_ARRAY_PAIRS {
         if ordered && !ordered_ok {
             continue;
         }
-        let (Some(lt), Some(rt)) = (get(&ll, &format!("{e}a")), get(&rl, c)) else {
+        let (Some(lt), Some(rt)) = (
+            get(&ll, &format!("{element_class}a")),
+            get(&rl, scalar_class),
+        ) else {
             continue;
         };
         terms.push(if neq {
             format!(
                 "arraySum(p -> arrayCount(q -> (notEmpty(p) AND arrayAll(x -> {}, p)), {rt}), \
                  {lt})",
-                cmp(e, c, "x", "q")
+                cmp(element_class, scalar_class, "x", "q")
             )
         } else {
             format!(
                 "arrayExists(u -> arrayExists(x -> arrayExists(y -> {}, {rt}), u), {lt})",
-                cmp(e, c, "x", "y")
+                cmp(element_class, scalar_class, "x", "y")
             )
         });
     }
@@ -3675,10 +3708,10 @@ fn class_lists_expected(l: &SetSpec, op: ComparisonOp, r: &SetSpec) -> String {
     let pred = format!(
         "(({}) = {} * {})",
         terms.join(" + "),
-        l.count(1),
-        r.count(2)
+        left.count(1),
+        right.count(2)
     );
-    let presences: Vec<String> = [l.presence(1), r.presence(2)]
+    let presences: Vec<String> = [left.presence(1), right.presence(2)]
         .into_iter()
         .flatten()
         .collect();
@@ -3692,8 +3725,8 @@ fn class_lists_expected(l: &SetSpec, op: ComparisonOp, r: &SetSpec) -> String {
 /// The text part 3d gives `L op R`, at least one side a set: section 5.2
 /// or 5.3, then 5.5's binding — the chains, left outermost, inside the
 /// resource values.
-fn set_pair_expected(l: Side<'_>, op: ComparisonOp, r: Side<'_>) -> String {
-    let pred = match (l, r) {
+fn set_pair_expected(left: Side<'_>, op: ComparisonOp, right: Side<'_>) -> String {
+    let pred = match (left, right) {
         (Side::Set(a), Side::Set(b)) => class_lists_expected(a, op, b),
         (Side::Set(a), Side::Scalar(s)) => element_expected(a, 1, op, s),
         (Side::Scalar(s), Side::Set(b)) => element_expected(b, 2, op, s),
@@ -3703,14 +3736,17 @@ fn set_pair_expected(l: Side<'_>, op: ComparisonOp, r: Side<'_>) -> String {
         return pred;
     }
     let mut text = pred;
-    for (side, n) in [(r, 2), (l, 1)] {
-        if let Side::Set(s) = side
-            && let Some((c, chain)) = s.chain(n)
+    for (side, position) in [(right, 2), (left, 1)] {
+        if let Side::Set(set) = side
+            && let Some((chain_name, chain)) = set.chain(position)
         {
-            text = format!("arrayExists({c} -> {text}, [{chain}])");
+            text = format!("arrayExists({chain_name} -> {text}, [{chain}])");
         }
     }
-    let binds: Vec<(String, String)> = [l.bind(1), r.bind(2)].into_iter().flatten().collect();
+    let binds: Vec<(String, String)> = [left.bind(1), right.bind(2)]
+        .into_iter()
+        .flatten()
+        .collect();
     match binds.as_slice() {
         [] => text,
         [(v, value)] => format!("arrayExists({v} -> {text}, [{value}])"),
@@ -3737,22 +3773,22 @@ fn t_c34_set_operands_are_the_generated_cross_product() {
         .chain(sets.iter().map(Side::Set))
         .collect();
     let mut cells = 0usize;
-    for l in &sides {
-        for r in &sides {
-            if !l.is_set() && !r.is_set() {
+    for left in &sides {
+        for right in &sides {
+            if !left.is_set() && !right.is_set() {
                 continue;
             }
             for op in FF_OPS {
                 cells += 1;
-                let expr = field_compare_expr(l.field(), op, r.field());
-                let want = set_pair_expected(*l, op, *r);
-                let label = format!("{} {op} {}", l.field(), r.field());
+                let expr = field_compare_expr(left.field(), op, right.field());
+                let want = set_pair_expected(*left, op, *right);
+                let label = format!("{} {op} {}", left.field(), right.field());
                 let got = compile_span_predicate_in(&expr, &ctx())
                     .unwrap_or_else(|e| panic!("{label} must compile in a context: {e}"));
                 assert_eq!(got.sql(), want, "{label}");
                 assert!(got.demand_messages().is_empty(), "{label}: no demand");
                 let bare = compile_span_predicate(&expr).map(|p| p.sql().to_string());
-                match l.needs_window().or_else(|| r.needs_window()) {
+                match left.needs_window().or_else(|| right.needs_window()) {
                     Some(refusal) => assert_eq!(bare, Err(refusal), "{label} with no context"),
                     None => assert_eq!(bare, Ok(want), "{label} with no context"),
                 }
@@ -3863,10 +3899,10 @@ fn t_c36_the_set_operand_refusals() {
 #[test]
 #[should_panic(expected = "different window")]
 fn t_c37_a_chain_operand_refuses_another_window() {
-    let p =
+    let predicate =
         compile_span_predicate_in(&filter_body(r#"{ .a = span.b }"#), &ctx()).expect("compiles");
     let other = WindowSql::start_closed_end_open(T_B1_START, T_B1_END + 1);
-    let _ = span_membership_sql(empty_term(), "spans", other, &p);
+    let _ = span_membership_sql(empty_term(), "spans", other, &predicate);
 }
 
 /// `T-C38`'s leaf cells: what `compile_span_leaf_in` answered for each of
@@ -3887,8 +3923,8 @@ fn outcome(got: Result<String, PlanError>) -> String {
 fn t_c38_leaf(operand: &str, leaf: &str) -> String {
     let mut found = T_C38_LEAVES.lines().filter_map(|line| {
         let mut cols = line.splitn(3, '\t');
-        let (o, l, rest) = (cols.next()?, cols.next()?, cols.next()?);
-        (o == operand && l == leaf).then(|| rest.to_string())
+        let (operand_cell, leaf_cell, rest) = (cols.next()?, cols.next()?, cols.next()?);
+        (operand_cell == operand && leaf_cell == leaf).then(|| rest.to_string())
     });
     let one = found
         .next()
@@ -3959,9 +3995,9 @@ fn t_c38_every_compile_path_for_every_set_operand() {
     let span_a = ff_attr(AttrScope::Span, "attrs", "a");
     let mut cells = 0usize;
     for set in &sets {
-        let f = set.field.to_string();
+        let field_text = set.field.to_string();
         // Section 9.1's `G`: `event:name`, or `link:spanID` opposite it.
-        let g = if matches!(set.kind, SetKind::EventName) {
+        let other = if matches!(set.kind, SetKind::EventName) {
             &sets[4]
         } else {
             &sets[2]
@@ -3969,29 +4005,29 @@ fn t_c38_every_compile_path_for_every_set_operand() {
         for (template, shape) in &rows {
             cells += 1;
             let query = template
-                .replace("{F}", &f)
-                .replace("{G}", &g.field.to_string());
+                .replace("{F}", &field_text)
+                .replace("{G}", &other.field.to_string());
             let got = outcome(
                 compile_span_predicate_in(&filter_body(&query), &ctx())
                     .map(|p| p.sql().to_string()),
             );
             let bool_err = || {
                 Err(PlanError::TypeMismatch(format!(
-                    "expression (!{f}) expected a boolean"
+                    "expression (!{field_text}) expected a boolean"
                 )))
             };
             let want = match shape {
-                Shape::Leaf(leaf) => t_c38_leaf(&f, leaf),
+                Shape::Leaf(leaf) => t_c38_leaf(&field_text, leaf),
                 Shape::Not { all } => outcome(match (set.kind, &set.field) {
                     (SetKind::Attr(root, key), Field::Attribute { scope, .. }) => {
-                        let e = root.trim_end_matches(".attrs");
-                        Ok(not_element_text(e, *scope, key, *all))
+                        let array = root.trim_end_matches(".attrs");
+                        Ok(not_element_text(array, *scope, key, *all))
                     }
                     (SetKind::Chain(key), _) => Ok(not_chain_text(key, *all)),
                     _ => bool_err(),
                 }),
                 Shape::False => outcome(Ok("false".to_string())),
-                Shape::Expr(shape) => outcome(ex_expected(*shape, set, g, ComparisonOp::Eq)),
+                Shape::Expr(shape) => outcome(ex_expected(*shape, set, other, ComparisonOp::Eq)),
                 Shape::Exists { negated } => outcome(match set.kind {
                     SetKind::Attr(root, key) => {
                         let present = format!(
@@ -4019,7 +4055,7 @@ fn t_c38_every_compile_path_for_every_set_operand() {
                     // "at least one element"; `= nil` is the validator's
                     // refusal, in its words.
                     _ if *negated => Err(PlanError::TypeMismatch(format!(
-                        "{f} = nil is not valid: intrinsics cannot be nil"
+                        "{field_text} = nil is not valid: intrinsics cannot be nil"
                     ))),
                     SetKind::EventName => Ok("arrayExists(n -> true, events.name)".to_string()),
                     SetKind::TimeSinceStart => {
@@ -4035,7 +4071,7 @@ fn t_c38_every_compile_path_for_every_set_operand() {
                     let text = if template.starts_with("{ span.a") {
                         set_pair_expected(Side::Scalar(&span_a), ComparisonOp::Eq, me)
                     } else if template.contains("{G}") {
-                        set_pair_expected(me, ComparisonOp::Eq, Side::Set(g))
+                        set_pair_expected(me, ComparisonOp::Eq, Side::Set(other))
                     } else {
                         set_pair_expected(me, ComparisonOp::Eq, Side::Scalar(&span_a))
                     };
@@ -4106,6 +4142,8 @@ struct ExFrame {
     scalars: Vec<String>,
     /// The arithmetic sides' `a<n>` and their tuples.
     a_binds: Vec<(String, String)>,
+    /// A condition read in two terms.
+    conditions: Vec<(String, String)>,
     /// `!F`'s demands, `(condition, message)`.
     demands: Vec<(String, String)>,
 }
@@ -4118,48 +4156,48 @@ fn ax_no_number() -> Ax {
     }
 }
 
-/// Unary minus over `x`: part 3c's node.
-fn ax_neg(x: &Ax) -> Ax {
+/// Unary minus over `operand`: part 3c's node.
+fn ax_neg(operand: &Ax) -> Ax {
     Ax {
         text: format!(
             "arrayElement(arrayMap(pl -> tuple({}, negate(tupleElement(pl, 2))), [{}]), 1)",
             ax_neg_int("tupleElement(pl, 1)"),
-            x.text
+            operand.text
         ),
-        dur: x.dur,
+        dur: operand.dur,
     }
 }
 
 impl ExFrame {
     /// Registers `set` as the next occurrence and returns its number.
     fn occurrence(&mut self, set: &SetSpec, negated: bool) -> usize {
-        let k = self.occurrences.len() + 1;
+        let occurrence = self.occurrences.len() + 1;
         let chain = match set.kind {
             SetKind::Chain(key) => Some((
-                format!("c{k}"),
-                chain_c_over(key, &format!("cr{k}")),
+                format!("c{occurrence}"),
+                chain_c_over(key, &format!("cr{occurrence}")),
                 v_of(&ff_resource_path(key)),
             )),
             _ => None,
         };
         self.occurrences.push(ExOcc {
-            var: format!("e{k}"),
-            array: set.array(k),
+            var: format!("e{occurrence}"),
+            array: set.array(occurrence),
             chain,
             negated,
         });
-        k
+        occurrence
     }
 
     /// A lone set field side: part 3d's element arms over `e<k>`.
     fn set_side(&mut self, set: &SetSpec) -> FfOperand {
-        let k = self.occurrence(set, false);
-        set.element(k)
+        let occurrence = self.occurrence(set, false);
+        set.element(occurrence)
     }
 
     /// `!F` as a side (section 5.3), `F` an attribute or chain set.
     fn not_side(&mut self, set: &SetSpec) -> FfOperand {
-        let k = self.occurrence(set, true);
+        let occurrence = self.occurrence(set, true);
         let (condition, label) = match (set.kind, &set.field) {
             (SetKind::Attr(root, key), Field::Attribute { scope, .. }) => (
                 not_element_demand(root.trim_end_matches(".attrs"), key),
@@ -4174,7 +4212,7 @@ impl ExFrame {
         ));
         FfOperand {
             field: set.field.clone(),
-            arms: vec![("b", format!("(NOT dynamicElement(e{k}, 'Bool'))"))],
+            arms: vec![("b", format!("(NOT dynamicElement(e{occurrence}, 'Bool'))"))],
             nullable: true,
             needs_ctx: false,
             types: None,
@@ -4185,17 +4223,17 @@ impl ExFrame {
 
     /// A set leaf inside arithmetic (section 5.2).
     fn set_leaf(&mut self, set: &SetSpec) -> Ax {
-        let k = self.occurrence(set, false);
+        let occurrence = self.occurrence(set, false);
         match set.kind {
             SetKind::Attr(..) | SetKind::Chain(_) => Ax {
                 text: format!(
-                    "tuple(toInt256(dynamicElement(e{k}, 'Int64')), dynamicElement(e{k}, \
+                    "tuple(toInt256(dynamicElement(e{occurrence}, 'Int64')), dynamicElement(e{occurrence}, \
                      'Float64'))"
                 ),
                 dur: false,
             },
             SetKind::TimeSinceStart => Ax {
-                text: format!("tuple(toInt256(e{k}), {AX_NF})"),
+                text: format!("tuple(toInt256(e{occurrence}), {AX_NF})"),
                 dur: true,
             },
             SetKind::EventName | SetKind::LinkSpanId | SetKind::LinkTraceId => ax_no_number(),
@@ -4208,15 +4246,15 @@ impl ExFrame {
             .push(format!("dynamicType(attrs.`{key}`) IN ('String', 'Int64', 'Float64', 'Bool', 'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', 'Array(Nullable(Bool))')"));
     }
 
-    /// An arithmetic side `n`: its tuple bound to `a<n>`.
-    fn arith_side(&mut self, n: usize, ax: Ax) -> FfOperand {
-        let a = format!("a{n}");
-        self.a_binds.push((a.clone(), ax.text));
+    /// An arithmetic side at `position`: its tuple bound to `a<position>`.
+    fn arith_side(&mut self, position: usize, ax: Ax) -> FfOperand {
+        let name = format!("a{position}");
+        self.a_binds.push((name.clone(), ax.text));
         FfOperand {
             field: attr("unused"),
             arms: vec![
-                ("i", format!("tupleElement({a}, 1)")),
-                ("f", format!("tupleElement({a}, 2)")),
+                ("i", format!("tupleElement({name}, 1)")),
+                ("f", format!("tupleElement({name}, 2)")),
             ],
             nullable: true,
             needs_ctx: false,
@@ -4227,9 +4265,9 @@ impl ExFrame {
     }
 
     /// Section 5.4's build over the two sides' arms.
-    fn build(&self, l: &FfOperand, op: ComparisonOp, r: &FfOperand) -> String {
+    fn build(&self, left: &FfOperand, op: ComparisonOp, right: &FfOperand) -> String {
         let neq = op == ComparisonOp::Neq;
-        let text = match ff_body(l, op, r) {
+        let text = match ff_body(left, op, right) {
             Some(body) => Some(body),
             None if neq => Some("false".to_string()),
             None => None,
@@ -4253,25 +4291,26 @@ impl ExFrame {
         let mut text = ex_bind(&self.a_binds, body);
         // 2. each occurrence, last first.
         for occ in self.occurrences.iter().rev() {
-            let f = if neq { "arrayAll" } else { "arrayExists" };
-            text = format!("{f}({} -> {text}, {})", occ.var, occ.array);
+            let each = if neq { "arrayAll" } else { "arrayExists" };
+            text = format!("{each}({} -> {text}, {})", occ.var, occ.array);
         }
         // 3. `!=`: the presences — the scalar leaves, then the chains, then
         //    the `!F` sets — each text once.
         if neq {
             let mut presences: Vec<String> = Vec::new();
-            let chains = self
-                .occurrences
-                .iter()
-                .filter_map(|o| o.chain.as_ref().map(|(c, _, _)| format!("notEmpty({c})")));
+            let chains = self.occurrences.iter().filter_map(|occ| {
+                occ.chain
+                    .as_ref()
+                    .map(|(var, _, _)| format!("notEmpty({var})"))
+            });
             let negated = self
                 .occurrences
                 .iter()
-                .filter(|o| o.negated)
-                .map(|o| format!("notEmpty({})", o.array));
-            for p in self.scalars.iter().cloned().chain(chains).chain(negated) {
-                if !presences.contains(&p) {
-                    presences.push(p);
+                .filter(|occ| occ.negated)
+                .map(|occ| format!("notEmpty({})", occ.array));
+            for presence in self.scalars.iter().cloned().chain(chains).chain(negated) {
+                if !presences.contains(&presence) {
+                    presences.push(presence);
                 }
             }
             if !presences.is_empty() {
@@ -4280,22 +4319,18 @@ impl ExFrame {
         }
         // 4. each chain, last first.
         for occ in self.occurrences.iter().rev() {
-            if let Some((c, chain, _)) = &occ.chain {
-                text = format!("arrayExists({c} -> {text}, [{chain}])");
+            if let Some((var, chain, _)) = &occ.chain {
+                text = format!("arrayExists({var} -> {text}, [{chain}])");
             }
         }
         // 5. the chains' resource values (no lone resource field here).
-        let cr: Vec<(String, String)> = self
-            .occurrences
-            .iter()
-            .enumerate()
-            .filter_map(|(i, o)| {
-                o.chain
-                    .as_ref()
-                    .map(|(_, _, v)| (format!("cr{}", i + 1), v.clone()))
-            })
-            .collect();
-        ex_bind(&cr, text)
+        let chains = self.occurrences.iter().enumerate().filter_map(|(i, occ)| {
+            occ.chain
+                .as_ref()
+                .map(|(_, _, value)| (format!("cr{}", i + 1), value.clone()))
+        });
+        let bound: Vec<(String, String)> = self.conditions.iter().cloned().chain(chains).collect();
+        ex_bind(&bound, text)
     }
 }
 
@@ -4346,20 +4381,20 @@ enum ExShape {
 }
 
 impl ExShape {
-    fn query(self, f: &str, g: &str, op: ComparisonOp) -> String {
+    fn query(self, field: &str, other: &str, op: ComparisonOp) -> String {
         let op = ff_symbol(op);
         match self {
-            ExShape::PlusOneVsSpanA => format!("{{ {f} + 1 {op} span.a }}"),
-            ExShape::SpanAVsTimesTwo => format!("{{ span.a {op} {f} * 2 }}"),
-            ExShape::NegVsZero => format!("{{ -{f} {op} 0 }}"),
-            ExShape::VsBool => format!("{{ {f} {op} (span.b = 1) }}"),
-            ExShape::NotVsSpanA => format!("{{ !{f} {op} span.a }}"),
-            ExShape::PlusG => format!("{{ {f} + {g} {op} 1 }}"),
-            ExShape::VsPow => format!("{{ {f} {op} 2.0 ^ 0.5 }}"),
-            ExShape::PlusOneVsTwo => format!("{{ {f} + 1 {op} 2 }}"),
-            ExShape::VsSpanBPlusOne => format!("{{ {f} {op} span.b + 1 }}"),
-            ExShape::NotVsSpanB => format!("{{ !{f} {op} span.b }}"),
-            ExShape::SpanBVsNot => format!("{{ span.b {op} !{f} }}"),
+            ExShape::PlusOneVsSpanA => format!("{{ {field} + 1 {op} span.a }}"),
+            ExShape::SpanAVsTimesTwo => format!("{{ span.a {op} {field} * 2 }}"),
+            ExShape::NegVsZero => format!("{{ -{field} {op} 0 }}"),
+            ExShape::VsBool => format!("{{ {field} {op} (span.b = 1) }}"),
+            ExShape::NotVsSpanA => format!("{{ !{field} {op} span.a }}"),
+            ExShape::PlusG => format!("{{ {field} + {other} {op} 1 }}"),
+            ExShape::VsPow => format!("{{ {field} {op} 2.0 ^ 0.5 }}"),
+            ExShape::PlusOneVsTwo => format!("{{ {field} + 1 {op} 2 }}"),
+            ExShape::VsSpanBPlusOne => format!("{{ {field} {op} span.b + 1 }}"),
+            ExShape::NotVsSpanB => format!("{{ !{field} {op} span.b }}"),
+            ExShape::SpanBVsNot => format!("{{ span.b {op} !{field} }}"),
         }
     }
 }
@@ -4375,10 +4410,10 @@ fn ex_literal(digits: &str) -> FfOperand {
 fn ex_expected(
     shape: ExShape,
     set: &SetSpec,
-    g: &SetSpec,
+    other_set: &SetSpec,
     op: ComparisonOp,
 ) -> Result<String, PlanError> {
-    let mut fr = ExFrame::default();
+    let mut frame = ExFrame::default();
     let intrinsic_not = || {
         Err(PlanError::TypeMismatch(format!(
             "expression (!{}) expected a boolean",
@@ -4386,77 +4421,89 @@ fn ex_expected(
         )))
     };
     let is_attr_or_chain = matches!(set.kind, SetKind::Attr(..) | SetKind::Chain(_));
-    let (l, r) = match shape {
+    let (left, right) = match shape {
         ExShape::PlusOneVsSpanA => {
-            let leaf = fr.set_leaf(set);
-            let l = fr.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false)));
-            fr.span_attr("a");
-            (l, ff_attr(AttrScope::Span, "attrs", "a"))
+            let leaf = frame.set_leaf(set);
+            let left = frame.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false)));
+            frame.span_attr("a");
+            (left, ff_attr(AttrScope::Span, "attrs", "a"))
         }
         ExShape::SpanAVsTimesTwo => {
-            fr.span_attr("a");
-            let leaf = fr.set_leaf(set);
-            let r = fr.arith_side(2, ax_bin("*", &leaf, &ax_int("2", false)));
-            (ff_attr(AttrScope::Span, "attrs", "a"), r)
+            frame.span_attr("a");
+            let leaf = frame.set_leaf(set);
+            let right = frame.arith_side(2, ax_bin("*", &leaf, &ax_int("2", false)));
+            (ff_attr(AttrScope::Span, "attrs", "a"), right)
         }
         ExShape::NegVsZero => {
-            let leaf = fr.set_leaf(set);
-            (fr.arith_side(1, ax_neg(&leaf)), ex_literal("0"))
+            let leaf = frame.set_leaf(set);
+            (frame.arith_side(1, ax_neg(&leaf)), ex_literal("0"))
         }
         ExShape::VsBool => {
-            let l = fr.set_side(set);
-            let b = &format!("({})", numeric_pair_at("attrs.`b`", "=", "1"));
-            (l, ff_intrinsic(Intrinsic::Name, "b", b))
+            let left = frame.set_side(set);
+            // Opposite an attribute's elements the condition is read twice
+            // and so bound; an intrinsic's hold no boolean at all.
+            let condition = format!("({})", numeric_pair_at("attrs.`b`", "=", "1"));
+            let arm = if is_attr_or_chain {
+                frame.conditions.push(("b2".to_string(), condition));
+                "b2".to_string()
+            } else {
+                condition
+            };
+            (left, ff_intrinsic(Intrinsic::Name, "b", &arm))
         }
         ExShape::NotVsSpanA => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            let l = fr.not_side(set);
-            fr.span_attr("a");
-            (l, ff_attr(AttrScope::Span, "attrs", "a"))
+            let left = frame.not_side(set);
+            frame.span_attr("a");
+            (left, ff_attr(AttrScope::Span, "attrs", "a"))
         }
         ExShape::PlusG => {
-            let a = fr.set_leaf(set);
-            let b = fr.set_leaf(g);
-            (fr.arith_side(1, ax_bin("+", &a, &b)), ex_literal("1"))
+            let first = frame.set_leaf(set);
+            let second = frame.set_leaf(other_set);
+            (
+                frame.arith_side(1, ax_bin("+", &first, &second)),
+                ex_literal("1"),
+            )
         }
         ExShape::VsPow => {
-            let l = fr.set_side(set);
-            let r = fr.arith_side(2, ax_bin("^", &ax_float("2"), &ax_float("0.5")));
-            (l, r)
+            let left = frame.set_side(set);
+            let right = frame.arith_side(2, ax_bin("^", &ax_float("2"), &ax_float("0.5")));
+            (left, right)
         }
         ExShape::PlusOneVsTwo => {
-            let leaf = fr.set_leaf(set);
+            let leaf = frame.set_leaf(set);
             (
-                fr.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false))),
+                frame.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false))),
                 ex_literal("2"),
             )
         }
         ExShape::VsSpanBPlusOne => {
-            let l = fr.set_side(set);
-            fr.span_attr("b");
-            let r = fr.arith_side(2, ax_bin("+", &ax_attr("attrs", "b"), &ax_int("1", false)));
-            (l, r)
+            let left = frame.set_side(set);
+            frame.span_attr("b");
+            let right =
+                frame.arith_side(2, ax_bin("+", &ax_attr("attrs", "b"), &ax_int("1", false)));
+            (left, right)
         }
         ExShape::NotVsSpanB => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            let l = fr.not_side(set);
-            fr.span_attr("b");
-            (l, ff_attr(AttrScope::Span, "attrs", "b"))
+            let left = frame.not_side(set);
+            frame.span_attr("b");
+            (left, ff_attr(AttrScope::Span, "attrs", "b"))
         }
         ExShape::SpanBVsNot => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            fr.span_attr("b");
-            let r = fr.not_side(set);
-            (ff_attr(AttrScope::Span, "attrs", "b"), r)
+            frame.span_attr("b");
+            let right = frame.not_side(set);
+            (ff_attr(AttrScope::Span, "attrs", "b"), right)
         }
     };
-    Ok(fr.build(&l, op, &r))
+    Ok(frame.build(&left, op, &right))
 }
 
 /// `T-C40`'s six shapes.
@@ -4486,14 +4533,14 @@ fn t_c40_set_operands_in_expressions_are_the_generated_cross_product() {
     let sets = set_operands();
     let mut cells = 0usize;
     for set in &sets {
-        let g = second_set(&sets, set);
+        let other = second_set(&sets, set);
         for shape in T_C40_SHAPES {
             for op in FF_OPS {
                 cells += 1;
-                let query = shape.query(&set.field.to_string(), &g.field.to_string(), op);
+                let query = shape.query(&set.field.to_string(), &other.field.to_string(), op);
                 let got = compile_span_predicate_in(&filter_body(&query), &ctx())
                     .map(|p| p.sql().to_string());
-                assert_eq!(got, ex_expected(shape, set, g, op), "{query}");
+                assert_eq!(got, ex_expected(shape, set, other, op), "{query}");
             }
         }
     }
@@ -4645,11 +4692,11 @@ fn t_c42_the_limits_and_the_refusals_that_remain() {
     let sets = set_operands();
     let mut queries: Vec<String> = Vec::new();
     for set in &sets {
-        let f = set.field.to_string();
-        let g = second_set(&sets, set).field.to_string();
+        let field = set.field.to_string();
+        let other = second_set(&sets, set).field.to_string();
         for shape in T_C40_SHAPES {
             for op in FF_OPS {
-                queries.push(shape.query(&f, &g, op));
+                queries.push(shape.query(&field, &other, op));
             }
         }
         for template in [
@@ -4661,7 +4708,7 @@ fn t_c42_the_limits_and_the_refusals_that_remain() {
             "{ span.b = !{F} }",
             "{ {F} = (span.b = 1) }",
         ] {
-            queries.push(template.replace("{F}", &f));
+            queries.push(template.replace("{F}", &field));
         }
     }
     assert_eq!(queries.len(), 7 * (36 + 7));
@@ -4787,13 +4834,13 @@ fn search_predicate(
 /// server-side.
 #[test]
 fn t_b4_the_search_statement_carries_the_bucket_bound() {
-    let p = search_predicate("{}", &ctx());
+    let predicate = search_predicate("{}", &ctx());
     let sql = search_sql(
         empty_term(),
         "spans",
         "traces",
         t_b1_window(),
-        &SearchFilter::One(p),
+        &SearchFilter::One(predicate),
         &Projection::none(),
         20,
         3,
@@ -4910,9 +4957,9 @@ fn search_golden_dir() -> std::path::PathBuf {
 
 /// One golden's text: two comment lines, then the one statement.
 fn search_golden(stem: &str, query: &str, limit: u32, spss: u32) -> String {
-    let w = g1_window();
+    let window = g1_window();
     let ctx = PredicateCtx {
-        window: w,
+        window,
         spans_table: "spans",
         resources_table: "resources",
         indexed: &[],
@@ -4978,14 +5025,14 @@ fn regenerate_search_statement_goldens() {
 fn search_sql_rejects_another_windows_predicate() {
     // `resource.k` reads the resource table, so the predicate carries its
     // window; `resource.service.name = "x"` reads the span row and would not.
-    let p = search_predicate(r#"{ resource.k = "x" }"#, &ctx());
+    let predicate = search_predicate(r#"{ resource.k = "x" }"#, &ctx());
     let other = WindowSql::start_closed_end_open(T_B1_START, T_B1_END + 1);
     let _ = search_sql(
         empty_term(),
         "spans",
         "traces",
         other,
-        &SearchFilter::One(p),
+        &SearchFilter::One(predicate),
         &Projection::none(),
         20,
         3,
@@ -5289,25 +5336,43 @@ fn a_float_sum_folds_in_span_order() {
 #[test]
 fn one_per_trace_read_serves_every_leaf() {
     let count = |sql: &str, needle: &str| sql.matches(needle).count();
-    let s = compile_search_of(
+    let statement = compile_search_of(
         r#"{ trace:rootService = "a" && trace:duration > 1h } | { rootName != "b" }"#,
     )
     .expect("served");
-    let sql = s.sql();
+    let sql = statement.sql();
     assert_eq!(count(sql, "FROM traces"), 2, "{sql}");
     let defs: Vec<&str> = sql
         .match_indices(" AS tl_")
         .map(|(i, _)| &sql[i + 4..i + 39])
         .collect();
     assert_eq!(defs.len(), 3, "{sql}");
-    for d in &defs {
-        assert_eq!(count(sql, &format!(" AS {d}")), 1, "{d} defined once");
+    for definition in &defs {
+        assert_eq!(
+            count(sql, &format!(" AS {definition}")),
+            1,
+            "{definition} defined once"
+        );
     }
-    let s = compile_search_of(r#"{ span:childCount > 2 }"#).expect("served");
-    assert_eq!(count(s.sql(), "FROM traces"), 2, "{}", s.sql());
-    assert!(s.sql().contains("per_trace.1"), "{}", s.sql());
-    let s = compile_search_of(r#"{ name = "a" }"#).expect("served");
-    assert_eq!(count(s.sql(), "FROM traces"), 1, "{}", s.sql());
+    let statement = compile_search_of(r#"{ span:childCount > 2 }"#).expect("served");
+    assert_eq!(
+        count(statement.sql(), "FROM traces"),
+        2,
+        "{}",
+        statement.sql()
+    );
+    assert!(
+        statement.sql().contains("per_trace.1"),
+        "{}",
+        statement.sql()
+    );
+    let statement = compile_search_of(r#"{ name = "a" }"#).expect("served");
+    assert_eq!(
+        count(statement.sql(), "FROM traces"),
+        1,
+        "{}",
+        statement.sql()
+    );
 }
 
 /// Issue #594 part 2 (`T-A21`): a `nestedSetParent` comparison that holds
@@ -5322,8 +5387,8 @@ fn a_root_comparison_reads_no_numbering() {
         "{ nestedSetParent <= -0.5 }",
         "{ 0 > nestedSetParent }",
     ] {
-        let s = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
-        let sql = s.sql();
+        let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let sql = statement.sql();
         assert!(
             sql.contains("parent_span_id = toFixedString('', 8)")
                 && !sql.contains("arrayFold")
@@ -5337,8 +5402,8 @@ fn a_root_comparison_reads_no_numbering() {
         "{ nestedSetLeft > 5 }",
         "{ nestedSetLeft > 2 && nestedSetParent < 0 }",
     ] {
-        let s = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
-        let sql = s.sql();
+        let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let sql = statement.sql();
         for needle in [
             "WITH trace_keys AS nested_keys ",
             "WITH detail_keys AS nested_keys ",
@@ -5350,15 +5415,22 @@ fn a_root_comparison_reads_no_numbering() {
         }
     }
     // The numbering groups traces in blocks of 256 (section 4.1).
-    let s = compile_search_of("{ nestedSetLeft > 5 }").expect("served");
+    let statement = compile_search_of("{ nestedSetLeft > 5 }").expect("served");
     assert_eq!(
-        s.sql().matches("SETTINGS max_block_size = 256").count(),
+        statement
+            .sql()
+            .matches("SETTINGS max_block_size = 256")
+            .count(),
         4,
         "{}",
-        s.sql()
+        statement.sql()
     );
-    let s = compile_search_of(r#"{ name = "a" }"#).expect("served");
-    assert!(!s.sql().contains("nested_keys"), "{}", s.sql());
+    let statement = compile_search_of(r#"{ name = "a" }"#).expect("served");
+    assert!(
+        !statement.sql().contains("nested_keys"),
+        "{}",
+        statement.sql()
+    );
     // Issue #594 part 4: in every other statement, and twice, each read
     // binds its own traces' numbering.
     for query in [
@@ -5369,8 +5441,8 @@ fn a_root_comparison_reads_no_numbering() {
         "{ nestedSetLeft > 0 } | count() > 1",
         "{ nestedSetLeft > 1 && nestedSetRight < 6 }",
     ] {
-        let s = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
-        let sql = s.sql();
+        let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let sql = statement.sql();
         for needle in [
             "WITH trace_keys AS nested_keys ",
             "WITH detail_keys AS nested_keys ",
@@ -5384,7 +5456,7 @@ fn a_root_comparison_reads_no_numbering() {
     // A sliced statement numbers the traces that reach its slice.
     let parsed = pulsus_traceql::parse("{ nestedSetLeft > 5 }").expect("parses");
     let slice = WindowSql::start_closed_end_open(T_B1_END - 300_000_000_000, T_B1_END);
-    let s = pulsus_read::traces::spans::search::compile_search_sliced(
+    let statement = pulsus_read::traces::spans::search::compile_search_sliced(
         &parsed,
         &ctx(),
         "spans",
@@ -5396,11 +5468,11 @@ fn a_root_comparison_reads_no_numbering() {
     )
     .expect("served");
     assert!(
-        s.sql().contains(
+        statement.sql().contains(
             "AND last_start_ns >= 1790094546486853637 AND start_ns <= 1790094846486853636))) AS trace_keys"
         ),
         "{}",
-        s.sql()
+        statement.sql()
     );
 }
 
@@ -5423,22 +5495,22 @@ fn a_filter_hints_only_what_its_body_requires() {
     ];
     // The index expressions, written out here rather than taken from the
     // code under test: a span key's every string, and an event key's.
-    let span_expr = |p: &str| {
+    let span_expr = |path: &str| {
         format!(
-            "arrayMap(x -> ifNull(x, ''), arrayConcat(attrs.`{p}`.:`Array(Nullable(String))`, [attrs.`{p}`.:String]))"
+            "arrayMap(x -> ifNull(x, ''), arrayConcat(attrs.`{path}`.:`Array(Nullable(String))`, [attrs.`{path}`.:String]))"
         )
     };
-    let event_expr = |p: &str| {
+    let event_expr = |path: &str| {
         format!(
-            "arrayMap(x -> ifNull(x, ''), arrayConcat(events.attrs.`{p}`.:String, arrayFlatten(events.attrs.`{p}`.:`Array(Nullable(String))`)))"
+            "arrayMap(x -> ifNull(x, ''), arrayConcat(events.attrs.`{path}`.:String, arrayFlatten(events.attrs.`{path}`.:`Array(Nullable(String))`)))"
         )
     };
-    let w = pulsus_read::traces::window_sql::WindowSql::start_closed_end_open(
+    let window = pulsus_read::traces::window_sql::WindowSql::start_closed_end_open(
         1_000_000_000_000,
         2_000_000_000_000,
     );
     let ctx = pulsus_read::traces::spans::predicate::PredicateCtx {
-        window: w,
+        window,
         spans_table: "spans",
         resources_table: "resources",
         indexed: &indexed,
@@ -5446,7 +5518,7 @@ fn a_filter_hints_only_what_its_body_requires() {
     };
     let req = |v: &str| format!("indexHint(has({}, '{v}'))", span_expr("app%2Erequest%2Eid"));
     let mut wrong = Vec::new();
-    for (q, want) in [
+    for (query, want) in [
         (r#"{ span.app.request.id = "r1" }"#, vec![req("r1")]),
         (r#"{ "r1" = span.app.request.id }"#, vec![req("r1")]),
         (
@@ -5487,28 +5559,28 @@ fn a_filter_hints_only_what_its_body_requires() {
         ),
     ] {
         let st = pulsus_read::traces::spans::search::compile_search(
-            &pulsus_traceql::parse(q).unwrap(),
+            &pulsus_traceql::parse(query).unwrap(),
             &ctx,
             "spans",
             "traces",
             20,
             3,
         )
-        .unwrap_or_else(|e| panic!("{q}: {e}"));
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
         let sql = st.sql();
         let mut got: Vec<String> = Vec::new();
         let mut rest = sql;
         while let Some(i) = rest.find("indexHint(") {
             let tail = &rest[i..];
             let end = tail.find(")) AND ").map(|j| j + 2).unwrap_or(tail.len());
-            let h = tail[..end].to_string();
-            if !got.contains(&h) {
-                got.push(h);
+            let hint = tail[..end].to_string();
+            if !got.contains(&hint) {
+                got.push(hint);
             }
             rest = &tail[end..];
         }
         if got != want {
-            wrong.push(format!("{q}\n  got  {got:?}\n  want {want:?}"));
+            wrong.push(format!("{query}\n  got  {got:?}\n  want {want:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -5521,10 +5593,10 @@ fn a_filter_hints_only_what_its_body_requires() {
 #[test]
 fn a_trace_value_reads_the_traces_its_top_k_reads() {
     let count = |sql: &str, needle: &str| sql.matches(needle).count();
-    let p =
+    let predicate =
         compile_span_predicate(&filter_body("{ duration = trace:duration }")).expect("compiles");
     assert_eq!(
-        p.sql(),
+        predicate.sql(),
         "(coalesce(duration_ns = transform(trace_id, tv_duration.1, tv_duration.2, \
          CAST(NULL, 'Nullable(Int64)')), false))"
     );
@@ -5566,18 +5638,28 @@ fn a_trace_value_reads_the_traces_its_top_k_reads() {
         "{}",
         sliced.sql()
     );
-    let s = compile_search_of("{ name = trace:rootName && trace:rootService != name }")
+    let statement = compile_search_of("{ name = trace:rootName && trace:rootService != name }")
         .expect("served");
-    for (needle, n) in [
+    for (needle, count_wanted) in [
         (" AS tv_root_name,", 1),
         (" AS tv_root_service,", 1),
         ("tv_duration", 0),
     ] {
-        assert_eq!(count(s.sql(), needle), n, "{needle}: {}", s.sql());
+        assert_eq!(
+            count(statement.sql(), needle),
+            count_wanted,
+            "{needle}: {}",
+            statement.sql()
+        );
     }
     for query in ["{ trace:duration > 1s }", r#"{ name = "a" }"#] {
-        let s = compile_search_of(query).expect("served");
-        assert_eq!(count(s.sql(), "tv_"), 0, "{query}: {}", s.sql());
+        let statement = compile_search_of(query).expect("served");
+        assert_eq!(
+            count(statement.sql(), "tv_"),
+            0,
+            "{query}: {}",
+            statement.sql()
+        );
     }
     for (query, values, keys, numbering) in [
         ("{ } | by(trace:rootService)", 1, 0, 0),
@@ -5585,8 +5667,8 @@ fn a_trace_value_reads_the_traces_its_top_k_reads() {
         ("{ } | by(nestedSetLeft)", 1, 1, 1),
         ("{ } | by(name)", 0, 0, 0),
     ] {
-        let s = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
-        let sql = s.sql();
+        let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let sql = statement.sql();
         assert_eq!(
             (
                 count(sql, ") AS group_values"),
@@ -5609,57 +5691,67 @@ fn a_trace_value_reads_the_traces_its_top_k_reads() {
 #[test]
 fn a_count_or_number_operand_joins_the_read_spans() {
     let count = |sql: &str, needle: &str| sql.matches(needle).count();
-    let text = |q: &str| {
-        compile_span_predicate_in(&filter_body(q), &ctx())
-            .unwrap_or_else(|e| panic!("{q}: {e:?}"))
+    let text = |query: &str| {
+        compile_span_predicate_in(&filter_body(query), &ctx())
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"))
             .sql()
             .to_string()
     };
     let keys = "(intDiv(start_ns, 300000000000), trace_id) IN (SELECT arrayJoin(nested_keys))";
-    let c = text("{ span:childCount + 1 > 2 }");
+    let child_text = text("{ span:childCount + 1 > 2 }");
     assert!(
-        c.starts_with(&format!(
+        child_text.starts_with(&format!(
             "(trace_id, span_id) IN (SELECT trace_id, span_id FROM spans LEFT JOIN (SELECT \
              trace_id, parent_span_id AS span_id, count() AS pv_children FROM spans WHERE org_id = '' AND {keys} \
              AND parent_span_id != toFixedString('', 8) GROUP BY trace_id, parent_span_id) AS \
              pv_c USING (trace_id, span_id) WHERE org_id = '' AND {keys} AND ("
-        )) && count(&c, "pv_n") == 0,
-        "{c}"
+        )) && count(&child_text, "pv_n") == 0,
+        "{child_text}"
     );
-    let n = text("{ nestedSetLeft = nestedSetParent + 1 }");
+    let number_text = text("{ nestedSetLeft = nestedSetParent + 1 }");
     assert_eq!(
         (
-            count(&n, ") AS pv_n USING (trace_id, span_id)"),
-            count(&n, "max_block_size = 256"),
-            count(&n, "pv_c")
+            count(&number_text, ") AS pv_n USING (trace_id, span_id)"),
+            count(&number_text, "max_block_size = 256"),
+            count(&number_text, "pv_c")
         ),
         (1, 1, 0),
-        "{n}"
+        "{number_text}"
     );
-    let b = text("{ span:childCount = nestedSetLeft }");
-    assert_eq!(
-        (count(&b, ") AS pv_n USING"), count(&b, ") AS pv_c USING")),
-        (1, 1),
-        "{b}"
-    );
-    let f = text("{ span:childCount > 1 + 1 }");
-    assert!(
-        f.contains("HAVING uniqExact(span_id, start_ns, kind) > 2") && !f.contains("pv_"),
-        "{f}"
-    );
-    let s = compile_search_of("{ } | select(nestedSetLeft)").expect("served");
+    let both_text = text("{ span:childCount = nestedSetLeft }");
     assert_eq!(
         (
-            count(s.sql(), " AS detail_keys,"),
-            count(s.sql(), " AS nested_values"),
-            count(s.sql(), "nested_keys")
+            count(&both_text, ") AS pv_n USING"),
+            count(&both_text, ") AS pv_c USING")
+        ),
+        (1, 1),
+        "{both_text}"
+    );
+    let having_text = text("{ span:childCount > 1 + 1 }");
+    assert!(
+        having_text.contains("HAVING uniqExact(span_id, start_ns, kind) > 2")
+            && !having_text.contains("pv_"),
+        "{having_text}"
+    );
+    let statement = compile_search_of("{ } | select(nestedSetLeft)").expect("served");
+    assert_eq!(
+        (
+            count(statement.sql(), " AS detail_keys,"),
+            count(statement.sql(), " AS nested_values"),
+            count(statement.sql(), "nested_keys")
         ),
         (1, 1, 0),
         "{}",
-        s.sql()
+        statement.sql()
     );
-    let s = compile_search_of("{ } | select(trace:duration, span:childCount)").expect("served");
-    assert_eq!(count(s.sql(), "nested_values"), 0, "{}", s.sql());
+    let statement =
+        compile_search_of("{ } | select(trace:duration, span:childCount)").expect("served");
+    assert_eq!(
+        count(statement.sql(), "nested_values"),
+        0,
+        "{}",
+        statement.sql()
+    );
 }
 
 // =====================================================================
@@ -5833,31 +5925,209 @@ fn a_structural_statement_nests_its_reads() {
         ("{ nestedSetLeft > 0 }", true),
         (r#"{ .a = 1 }"#, false),
     ] {
-        let s = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e}"));
-        if s.nests_reads() != want {
+        let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        if statement.nests_reads() != want {
             wrong.push(format!(
                 "{query}: nests_reads {}, want {want}",
-                s.nests_reads()
+                statement.nests_reads()
             ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Issue #1094: no form of `>>` or `<<` sends a recursive statement, and
+/// each half of the statement groups the traces' spans once, in small blocks.
+#[test]
+fn a_climb_is_not_recursive() {
+    let mut wrong = Vec::new();
+    for query in [
+        "{ .a = 1 } >> { .b = 2 }",
+        "{ .a = 1 } !>> { .b = 2 }",
+        "{ .a = 1 } &>> { .b = 2 }",
+        "{ .a = 1 } << { .b = 2 }",
+        "{ .a = 1 } !<< { .b = 2 }",
+        "{ .a = 1 } &<< { .b = 2 }",
+        "{ .a = 1 } &>> { .b = 2 } &<< { .c = 3 } ~ { .d = 4 }",
+    ] {
+        let statement = compile_search_of(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        // Once in the top-K and once in the detail.
+        let small_blocks = statement
+            .sql()
+            .matches("GROUP BY trace_id\n            SETTINGS max_block_size = 256")
+            .count();
+        let got = (statement.sql().contains("RECURSIVE"), small_blocks);
+        let want = (false, 2);
+        if got != want {
+            wrong.push(format!(
+                "{query}: (recursive, small-block groupings) {got:?}, want {want:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue #1094: for each place a filter stands in the search, one walk writes
+/// it at most ten times in a statement, whatever the operators, their number
+/// and their nesting: once for the newest slice's candidates, once for the
+/// value the answer shows, and, in each half, where the traces are chosen,
+/// where the spans are flagged, where the rows are kept and, under a leading
+/// `!`, as the rows it takes from.
+#[test]
+fn a_chain_writes_each_filter_a_fixed_number_of_times() {
+    let slice = WindowSql::start_closed_end_open(T_B1_END - 300_000_000_000, T_B1_END);
+    let filter = |index: usize| format!("{{ name = \"op{index}\" }}");
+    let mut wrong = Vec::new();
+    for op in [
+        ">>", "<<", "!>>", "!<<", "&>>", "&<<", ">", "<", "!>", "!<", "&>", "&<", "~", "!~", "&~",
+        "&&", "||",
+    ] {
+        let first = filter(0);
+        let on_the_left = (1..4).fold(first.clone(), |chain, index| {
+            format!("({chain}) {op} {}", filter(index))
+        });
+        let on_the_right = (1..4).fold(first, |chain, index| {
+            format!("{} {op} ({chain})", filter(index))
+        });
+        for spanset in [
+            format!("({on_the_left}) >> {}", filter(4)),
+            format!("{} >> ({on_the_right})", filter(4)),
+            format!("({} >> {on_the_left})", filter(4)),
+            format!("({on_the_right}) {op} ({} << {})", filter(4), filter(5)),
+        ] {
+            let query = pulsus_traceql::parse(&spanset).expect("parses");
+            let statement = pulsus_read::traces::spans::search::compile_search_sliced(
+                &query,
+                &ctx(),
+                "spans",
+                "traces",
+                20,
+                3,
+                64,
+                Some(slice),
+            )
+            .expect("served");
+            for index in 0..6 {
+                let text = format!("name = 'op{index}'");
+                let written = statement.sql().matches(&text).count();
+                if written > 10 {
+                    wrong.push(format!("{spanset}: {text} {written} times"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue #1094: a search without `>>` or `<<` is set tests while these write
+/// at most 12 filters, and one walk beyond, each side of a `||` at the top
+/// for itself. The search holds at most 16 operators, and a `||` of filters
+/// is one filter.
+///
+/// Never run this against a renderer that writes an operator's sides out more
+/// than once per operator, as before the walk of a whole condition: the
+/// chains of 16 and 17 would use up the machine's memory while their text is
+/// built.
+#[test]
+fn a_condition_of_many_operators_is_walked_and_of_more_than_sixteen_refused() {
+    let chain = |op: &str, operators: usize| vec!["{ .a = 7 }"; operators + 1].join(op);
+    let count = |query: &str, text: &str| {
+        let statement = compile_search_of(query).expect("served");
+        statement.sql().matches(text).count()
+    };
+    let mut wrong = Vec::new();
+    // The longest chain of each operator that is set tests.
+    for (op, longest) in [
+        (" > ", 11),
+        (" < ", 11),
+        (" ~ ", 1),
+        (" !> ", 11),
+        (" !< ", 11),
+        (" !~ ", 1),
+        (" &> ", 2),
+        (" &< ", 2),
+        (" &~ ", 1),
+        (" >> ", 0),
+    ] {
+        for (operators, walks) in [(longest, 0), (longest + 1, 2), (16, 2)] {
+            let got = count(&chain(op, operators), "AS linked");
+            if got != walks {
+                wrong.push(format!("{operators} {op}: {got} walks, want {walks}"));
+            }
+        }
+    }
+    for (query, walks) in [
+        (format!("({}) && {{ .b = 1 }}", chain(" > ", 4)), 0),
+        (format!("({}) && {{ .b = 1 }}", chain(" > ", 5)), 2),
+        (format!("{} || {}", chain(" ~ ", 7), chain(" ~ ", 8)), 4),
+        (format!("({}) > {{ }}", chain(" || ", 40)), 0),
+        (
+            "(({ .a = 1 } > { .b = 1 }) || { .c = 1 }) ~ { .d = 1 }".to_string(),
+            0,
+        ),
+        (
+            "(({ .a = 1 } > { .b = 1 } > { .c = 1 }) || { .d = 1 }) ~ { .e = 1 }".to_string(),
+            2,
+        ),
+    ] {
+        let got = count(&query, "AS linked");
+        if got != walks {
+            wrong.push(format!("{query}: {got} walks, want {walks}"));
+        }
+    }
+    for query in [
+        chain(" > ", 17),
+        chain(" >> ", 17),
+        format!("({}) && {{ .b = 1 }}", chain(" ~ ", 16)),
+        format!("{} || {}", chain(" !> ", 8), chain(" ~ ", 8)),
+    ] {
+        let refused = compile_search_of(&query).err();
+        if refused != Some(PlanError::TooManyOperators { count: 17, cap: 16 }) {
+            wrong.push(format!("{query}: {refused:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue #1094: a filter used again in a chain is the walk's same array, and
+/// the 17 filters a walk can hold each have a bit of their own.
+#[test]
+fn a_walk_holds_each_filter_once() {
+    let again = compile_search_of("{ .a = 1 } >> { .a = 1 } ~ { .a = 1 }").expect("served");
+    let arrays = |name: &str| again.sql().matches(&format!("nodes) AS {name},")).count();
+    assert_eq!((arrays("f1"), arrays("f2")), (2, 0), "{}", again.sql());
+
+    // Never run this case against a renderer that writes an operator's sides
+    // out more than once: its text would use up the machine's memory. There
+    // the assertion above fails first, so keep it first.
+    let most: Vec<String> = (0..17).map(|index| format!("{{ .a = {index} }}")).collect();
+    let most = compile_search_of(&most.join(" >> ")).expect("served");
+    for index in 0..17 {
+        let flag = format!("> 0, {}, 0) AS f{}", 1_u64 << index, index + 1);
+        assert!(
+            most.sql().contains(&format!("{flag},")) || most.sql().contains(&format!("{flag}\n")),
+            "{flag}"
+        );
+    }
+}
+
 /// Issue #602 part 2b: sliced, every read inside a structural membership
-/// is keyed on the slice's candidates; whole, each reads the window.
+/// is keyed on the slice's candidates; whole, the top-K's read the window.
+/// The detail's read the returned traces alone (issue #1094).
 #[test]
 fn a_sliced_structural_statement_reads_only_its_candidates() {
     let unscoped = "FROM spans WHERE org_id = '' AND start_ns >= ";
-    let scoped = "FROM spans WHERE org_id = '' AND (intDiv(start_ns, 300000000000), trace_id) IN \
+    let scoped = "FROM spans WHERE org_id = '' AND (intDiv(start_ns, 300000000000), trace_id) IN\n\
                   (SELECT arrayJoin(arrayConcat(arrayFlatten(arrayMap((t, ks) -> arrayMap(k -> (k, t), ks), \
                   cand.1, cand.2)), cand_keys)))";
+    let scoped_returned = format!("{scoped} AND trace_id IN (SELECT arrayJoin(top.1)) AND ");
+    let returned = "FROM spans WHERE org_id = '' AND trace_id IN (SELECT arrayJoin(top.1)) AND ";
     let slice = WindowSql::start_closed_end_open(T_B1_END - 300_000_000_000, T_B1_END);
     let mut wrong = Vec::new();
     for (query, reads) in [
         (r#"{ .a = 1 } > { .b = 2 }"#, 1),
         (r#"{ .a = 1 } ~ { .b = 2 }"#, 2),
-        (r#"{ .a = 1 } >> { .b = 2 }"#, 1),
+        (r#"{ .a = 1 } >> { .b = 2 }"#, 2),
         (r#"({ .a = 1 } > { .b = 2 }) && { .c = 3 }"#, 4),
     ] {
         let parsed = pulsus_traceql::parse(query).expect("parses");
@@ -5878,14 +6148,16 @@ fn a_sliced_structural_statement_reads_only_its_candidates() {
         let got = (
             sliced.sql().matches(scoped).count(),
             sliced.sql().matches(unscoped).count(),
+            sliced.sql().matches(&scoped_returned).count(),
             whole.sql().matches(scoped).count(),
             whole.sql().matches(unscoped).count(),
+            whole.sql().matches(returned).count(),
         );
-        if got != (2 * reads, 0, 0, 2 * reads) {
+        let want = (2 * reads, 0, reads, 0, reads, reads);
+        if got != want {
             wrong.push(format!(
-                "{query}: (sliced scoped, sliced window, whole scoped, whole window) {got:?}, \
-                 want {:?}",
-                (2 * reads, 0, 0, 2 * reads)
+                "{query}: (sliced scoped, sliced window, sliced returned, whole scoped, \
+                 whole window, whole returned) {got:?}, want {want:?}"
             ));
         }
     }
@@ -6031,4 +6303,145 @@ fn empty_term() -> &'static pulsus_read::traces::tenant_scope::TenantTerm {
             pulsus_read::traces::tenant_scope::TenantTerm::of(&empty_tenant())
         });
     &TERM
+}
+
+/// The statements a filter reaches, each holding its predicate.
+fn statements_of(filter: &str) -> [(&'static str, String); 4] {
+    let search = |text: &str| {
+        let query = pulsus_traceql::parse(text).expect("the search parses");
+        compile_search(&query, &ctx(), "spans", "traces", 20, 3)
+            .unwrap_or_else(|error| panic!("{text} must compile: {error}"))
+            .sql()
+            .to_string()
+    };
+    let metrics = {
+        let query =
+            pulsus_traceql::parse(&format!("{{ {filter} }} | rate()")).expect("metrics parse");
+        let routed = plan_trace_metrics_routed(
+            &query,
+            &MetricsParams {
+                start_ns: START_NS,
+                end_ns: END_NS,
+                step_ms: STEP_MS,
+                exemplars: None,
+                floor_ns: i64::MIN,
+            },
+            &MetricsCtx {
+                scan_budget_rows: 1_000_000_000,
+                max_series: 1_000,
+                distributed: false,
+                skip_unavailable_shards: false,
+            },
+            &TABLES,
+        )
+        .expect("the metrics query plans");
+        routed.statement().range_sql().to_string()
+    };
+    let narrowing = narrowing_from_query(&format!("{{ {filter} }}"), &ctx());
+    let tag_values = name_values_sql(
+        empty_term(),
+        "spans",
+        "traces",
+        t_b1_window(),
+        &narrowing,
+        10_000,
+        TAG_VALUES_MAX + 1,
+    );
+    [
+        ("search", search(&format!("{{ {filter} }}"))),
+        ("by", search(&format!("{{ }} | by({filter})"))),
+        ("metrics", metrics),
+        ("tag values", tag_values),
+    ]
+}
+
+/// A condition compared with an attribute, again and again, is written once
+/// per level: every level adds the same text.
+#[test]
+fn a_condition_compared_with_attributes_grows_by_one_text_per_level() {
+    let attributes = [
+        "span.k",
+        "resource.k",
+        "resource.service.name",
+        "event.k",
+        "link.k",
+        ".k",
+        "instrumentation.k",
+    ];
+    let mut wrong = Vec::new();
+    for attribute in attributes {
+        for (shape, before, after) in [
+            ("equal", "", format!(" = {attribute}")),
+            ("different", "", format!(" != {attribute}")),
+            ("attribute first", attribute, " = ".to_string()),
+        ] {
+            let nested = |levels: usize| {
+                (0..levels).fold("span.a = true".to_string(), |inner, _| {
+                    if before.is_empty() {
+                        format!("({inner}){after}")
+                    } else {
+                        format!("{before}{after}({inner})")
+                    }
+                })
+            };
+            let sizes = [2, 4, 6].map(|levels| statements_of(&nested(levels)));
+            let [twos, fours, sixes] = &sizes;
+            for (((place, two), (_, four)), (_, six)) in twos.iter().zip(fours).zip(sixes) {
+                let [two, four, six] = [two, four, six].map(|text| text.len());
+                if six - four > four - two + 16 {
+                    wrong.push(format!("{place} {attribute} {shape}: {two}, {four}, {six}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} grow:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Only a comparison that reads the condition in two terms binds it: every
+/// other one writes it in place, as before.
+#[test]
+fn a_condition_is_bound_only_where_it_is_read_twice() {
+    let condition = "coalesce(attrs.`a`.:Int64 = 1, false)";
+    for (query, times, bound) in [
+        ("{ (span.a = 1) = true }", 1, false),
+        ("{ (span.a = 1) = (span.b = 1) }", 1, false),
+        ("{ (span.a = 1) = (!span.b) }", 1, false),
+        ("{ !(span.a = 1) }", 1, false),
+        ("{ (span.a = 1) = span.b }", 1, true),
+        ("{ span.b != (span.a = 1) }", 1, true),
+        ("{ (span.a = 1) = event.b }", 1, true),
+        // No boolean is ordered, so no term reads it.
+        ("{ (span.a = 1) < span.b }", 0, false),
+    ] {
+        let text = rendered_in(query);
+        assert_eq!(text.matches(condition).count(), times, "{query}: {text}");
+        let variable = ["arrayExists(b1 -> ", "arrayExists(b2 -> "];
+        assert_eq!(
+            variable.iter().any(|head| text.contains(head)),
+            bound,
+            "{query}: {text}"
+        );
+    }
+}
+
+/// A structural operator's filters bind the condition too, in a set test
+/// (`>`) and in a walk (`>>`): wherever such a filter stands, the condition
+/// stands once.
+#[test]
+fn a_structural_filter_writes_a_compared_condition_once() {
+    let condition = "coalesce(attrs.`a`.:Int64 = 1, false)";
+    for (operator, walked) in [(">", false), (">>", true)] {
+        let query = format!("{{ (span.a = 1) = span.b }} {operator} {{ span.c = 1 }}");
+        let statement = compile_search_of(&query).expect("served");
+        let text = statement.sql();
+        assert_eq!(text.contains("AS linked"), walked, "{operator}: {text}");
+        let bound = text.matches("arrayExists(b1 -> ").count();
+        assert!(bound > 0, "{operator}: {text}");
+        assert_eq!(text.matches(condition).count(), bound, "{operator}: {text}");
+    }
 }

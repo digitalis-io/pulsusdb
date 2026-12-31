@@ -48,7 +48,7 @@
 //! block's cost, not its rows' alone, and a push with no rows makes no block
 //! and is charged for none. Every ending but a commit spools the block — it is
 //! the push's only copy — reports the claim its fate, and answers a waiting
-//! sync caller `500`.
+//! sync caller `500`, or `503` on the OTLP routes.
 //!
 //! **The shutdown boundary is `writer::drain`'s**, whole. This module asks the
 //! boundary for nothing but an admission pass; the loop that asks it for an
@@ -629,8 +629,8 @@ impl LogWriter {
         );
 
         let mut claim = ClaimTicket::new(self.shared.dedup.clone(), true);
-        if let Some(g) = guard.as_ref() {
-            claim.push(g.key());
+        if let Some(held) = guard.as_ref() {
+            claim.push(held.key());
         }
         note_target(&mut guard, true);
 
