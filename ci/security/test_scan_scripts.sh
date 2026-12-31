@@ -58,4 +58,34 @@ for t in $tools; do
   if [ "$rc" = 1 ] && grep -q "planted failure in $t" "$tmp/log" && grep -q "::error::" "$tmp/log" && [ -z "$missing" ]; then echo "ok   $t fails: exit 1, every other output written"
   else echo "FAIL $t: exit $rc, missing: ${missing:-none}"; tail -5 "$tmp/log"; bad=1; fi
 done
+# the full scan's self-test against a stand-in scanner: it passes whatever id the vulnerability data gives
+# the planted module's other findings (an advisory's id changes when it gains an alias), and fails on a
+# scanner that does not find the planted one, or does not apply the accepted file as written
+mkdir -p "$tmp/scanner"
+cat > "$tmp/scanner/syft" <<'STUB'
+#!/usr/bin/env python3
+import os, sys
+planted = "x/text v0.3.7" in open(sys.argv[1].removeprefix("dir:") + "/go.mod").read()
+for name in (a.split("=", 1)[1] for a in sys.argv if "-json=" in a):
+    os.makedirs(os.path.dirname(name), exist_ok=True); open(name, "w").write("planted" if planted else "clean")
+STUB
+cat > "$tmp/scanner/grype" <<'STUB'
+#!/usr/bin/env python3
+import json, os, sys
+mode, args = os.environ["SCANNER"], sys.argv
+accepted = open(args[args.index("-c") + 1]).read()
+ids = ["GHSA-69ch-w2m2-3vjp", "GHSA-new-name-0001", "GO-2026-6629"]
+if open(args[1].removeprefix("sbom:")).read() != "planted": ids = []
+elif mode == "misses-planted": ids = ids[1:]
+if mode == "accepts-all-on-one" and "vulnerability:" in accepted: ids = []
+if mode != "ignores-accepted": ids = [i for i in ids if f'"{i}"' not in accepted]
+json.dump({"matches": [{"vulnerability": {"id": i, "severity": "High", "fix": {"state": "fixed", "versions": ["9"]}},
+                        "artifact": {"name": "golang.org/x/text", "version": "v0.3.7"}} for i in ids]}, open(args[args.index("--file") + 1], "w"))
+STUB
+chmod +x "$tmp/scanner/"*
+for case in renamed-finding:0 misses-planted:1 ignores-accepted:1 accepts-all-on-one:1; do
+  SCANNER="${case%:*}" PATH="$tmp/scanner:$PATH" "$repo/ci/security/self_test_full.sh" > "$tmp/log" 2>&1; rc=$?
+  if [ "$rc" = "${case#*:}" ]; then echo "ok   self-test, scanner ${case%:*}: exit $rc"
+  else echo "FAIL self-test, scanner ${case%:*}: exit $rc, wanted ${case#*:}"; cat "$tmp/log"; bad=1; fi
+done
 rm -rf "$tmp"; exit $bad
