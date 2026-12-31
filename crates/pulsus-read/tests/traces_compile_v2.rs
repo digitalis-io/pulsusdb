@@ -4255,25 +4255,26 @@ impl ExFrame {
         let mut text = ex_bind(&self.a_binds, body);
         // 2. each occurrence, last first.
         for occ in self.occurrences.iter().rev() {
-            let f = if neq { "arrayAll" } else { "arrayExists" };
-            text = format!("{f}({} -> {text}, {})", occ.var, occ.array);
+            let each = if neq { "arrayAll" } else { "arrayExists" };
+            text = format!("{each}({} -> {text}, {})", occ.var, occ.array);
         }
         // 3. `!=`: the presences — the scalar leaves, then the chains, then
         //    the `!F` sets — each text once.
         if neq {
             let mut presences: Vec<String> = Vec::new();
-            let chains = self
-                .occurrences
-                .iter()
-                .filter_map(|o| o.chain.as_ref().map(|(c, _, _)| format!("notEmpty({c})")));
+            let chains = self.occurrences.iter().filter_map(|occ| {
+                occ.chain
+                    .as_ref()
+                    .map(|(var, _, _)| format!("notEmpty({var})"))
+            });
             let negated = self
                 .occurrences
                 .iter()
-                .filter(|o| o.negated)
-                .map(|o| format!("notEmpty({})", o.array));
-            for p in self.scalars.iter().cloned().chain(chains).chain(negated) {
-                if !presences.contains(&p) {
-                    presences.push(p);
+                .filter(|occ| occ.negated)
+                .map(|occ| format!("notEmpty({})", occ.array));
+            for presence in self.scalars.iter().cloned().chain(chains).chain(negated) {
+                if !presences.contains(&presence) {
+                    presences.push(presence);
                 }
             }
             if !presences.is_empty() {
@@ -4282,15 +4283,15 @@ impl ExFrame {
         }
         // 4. each chain, last first.
         for occ in self.occurrences.iter().rev() {
-            if let Some((c, chain, _)) = &occ.chain {
-                text = format!("arrayExists({c} -> {text}, [{chain}])");
+            if let Some((var, chain, _)) = &occ.chain {
+                text = format!("arrayExists({var} -> {text}, [{chain}])");
             }
         }
         // 5. the chains' resource values (no lone resource field here).
-        let chains = self.occurrences.iter().enumerate().filter_map(|(i, o)| {
-            o.chain
+        let chains = self.occurrences.iter().enumerate().filter_map(|(i, occ)| {
+            occ.chain
                 .as_ref()
-                .map(|(_, _, v)| (format!("cr{}", i + 1), v.clone()))
+                .map(|(_, _, value)| (format!("cr{}", i + 1), value.clone()))
         });
         let bound: Vec<(String, String)> = self.conditions.iter().cloned().chain(chains).collect();
         ex_bind(&bound, text)
@@ -4373,10 +4374,10 @@ fn ex_literal(digits: &str) -> FfOperand {
 fn ex_expected(
     shape: ExShape,
     set: &SetSpec,
-    g: &SetSpec,
+    other_set: &SetSpec,
     op: ComparisonOp,
 ) -> Result<String, PlanError> {
-    let mut fr = ExFrame::default();
+    let mut frame = ExFrame::default();
     let intrinsic_not = || {
         Err(PlanError::TypeMismatch(format!(
             "expression (!{}) expected a boolean",
@@ -4384,30 +4385,30 @@ fn ex_expected(
         )))
     };
     let is_attr_or_chain = matches!(set.kind, SetKind::Attr(..) | SetKind::Chain(_));
-    let (l, r) = match shape {
+    let (left, right) = match shape {
         ExShape::PlusOneVsSpanA => {
-            let leaf = fr.set_leaf(set);
-            let l = fr.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false)));
-            fr.span_attr("a");
-            (l, ff_attr(AttrScope::Span, "attrs", "a"))
+            let leaf = frame.set_leaf(set);
+            let left = frame.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false)));
+            frame.span_attr("a");
+            (left, ff_attr(AttrScope::Span, "attrs", "a"))
         }
         ExShape::SpanAVsTimesTwo => {
-            fr.span_attr("a");
-            let leaf = fr.set_leaf(set);
-            let r = fr.arith_side(2, ax_bin("*", &leaf, &ax_int("2", false)));
-            (ff_attr(AttrScope::Span, "attrs", "a"), r)
+            frame.span_attr("a");
+            let leaf = frame.set_leaf(set);
+            let right = frame.arith_side(2, ax_bin("*", &leaf, &ax_int("2", false)));
+            (ff_attr(AttrScope::Span, "attrs", "a"), right)
         }
         ExShape::NegVsZero => {
-            let leaf = fr.set_leaf(set);
-            (fr.arith_side(1, ax_neg(&leaf)), ex_literal("0"))
+            let leaf = frame.set_leaf(set);
+            (frame.arith_side(1, ax_neg(&leaf)), ex_literal("0"))
         }
         ExShape::VsBool => {
-            let left = fr.set_side(set);
+            let left = frame.set_side(set);
             // Opposite an attribute's elements the condition is read twice
             // and so bound; an intrinsic's hold no boolean at all.
             let condition = format!("({})", numeric_pair_at("attrs.`b`", "=", "1"));
             let arm = if is_attr_or_chain {
-                fr.conditions.push(("b2".to_string(), condition));
+                frame.conditions.push(("b2".to_string(), condition));
                 "b2".to_string()
             } else {
                 condition
@@ -4418,51 +4419,55 @@ fn ex_expected(
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            let l = fr.not_side(set);
-            fr.span_attr("a");
-            (l, ff_attr(AttrScope::Span, "attrs", "a"))
+            let left = frame.not_side(set);
+            frame.span_attr("a");
+            (left, ff_attr(AttrScope::Span, "attrs", "a"))
         }
         ExShape::PlusG => {
-            let a = fr.set_leaf(set);
-            let b = fr.set_leaf(g);
-            (fr.arith_side(1, ax_bin("+", &a, &b)), ex_literal("1"))
+            let first = frame.set_leaf(set);
+            let second = frame.set_leaf(other_set);
+            (
+                frame.arith_side(1, ax_bin("+", &first, &second)),
+                ex_literal("1"),
+            )
         }
         ExShape::VsPow => {
-            let l = fr.set_side(set);
-            let r = fr.arith_side(2, ax_bin("^", &ax_float("2"), &ax_float("0.5")));
-            (l, r)
+            let left = frame.set_side(set);
+            let right = frame.arith_side(2, ax_bin("^", &ax_float("2"), &ax_float("0.5")));
+            (left, right)
         }
         ExShape::PlusOneVsTwo => {
-            let leaf = fr.set_leaf(set);
+            let leaf = frame.set_leaf(set);
             (
-                fr.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false))),
+                frame.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false))),
                 ex_literal("2"),
             )
         }
         ExShape::VsSpanBPlusOne => {
-            let l = fr.set_side(set);
-            fr.span_attr("b");
-            let r = fr.arith_side(2, ax_bin("+", &ax_attr("attrs", "b"), &ax_int("1", false)));
-            (l, r)
+            let left = frame.set_side(set);
+            frame.span_attr("b");
+            let right =
+                frame.arith_side(2, ax_bin("+", &ax_attr("attrs", "b"), &ax_int("1", false)));
+            (left, right)
         }
         ExShape::NotVsSpanB => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            let l = fr.not_side(set);
-            fr.span_attr("b");
-            (l, ff_attr(AttrScope::Span, "attrs", "b"))
+            let left = frame.not_side(set);
+            frame.span_attr("b");
+            (left, ff_attr(AttrScope::Span, "attrs", "b"))
         }
         ExShape::SpanBVsNot => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            fr.span_attr("b");
-            let r = fr.not_side(set);
-            (ff_attr(AttrScope::Span, "attrs", "b"), r)
+            frame.span_attr("b");
+            let right = frame.not_side(set);
+            (ff_attr(AttrScope::Span, "attrs", "b"), right)
         }
     };
-    Ok(fr.build(&l, op, &r))
+    Ok(frame.build(&left, op, &right))
 }
 
 /// `T-C40`'s six shapes.

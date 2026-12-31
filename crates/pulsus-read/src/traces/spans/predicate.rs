@@ -1406,10 +1406,10 @@ impl<'a> Compiler<'a> {
                 "a field-against-field comparison does not support regex operators".to_string(),
             ));
         }
-        if let (FieldExpr::Field(l), FieldExpr::Field(r)) = (lhs, rhs)
-            && (is_set_field(l) || is_set_field(r))
+        if let (FieldExpr::Field(left_field), FieldExpr::Field(right_field)) = (lhs, rhs)
+            && (is_set_field(left_field) || is_set_field(right_field))
         {
-            return self.set_compare(l, op, r);
+            return self.set_compare(left_field, op, right_field);
         }
         self.refuse_deferred(lhs, false)?;
         self.refuse_deferred(rhs, false)?;
@@ -1423,9 +1423,10 @@ impl<'a> Compiler<'a> {
         }
         if regex {
             return match (lhs, rhs) {
-                (FieldExpr::Literal(Value::String(l)), FieldExpr::Literal(Value::String(r))) => {
-                    string_column_text(&escape::ch_string(l), op, r)
-                }
+                (
+                    FieldExpr::Literal(Value::String(value)),
+                    FieldExpr::Literal(Value::String(pattern)),
+                ) => string_column_text(&escape::ch_string(value), op, pattern),
                 (FieldExpr::Literal(_), _) | (_, FieldExpr::Literal(_)) => {
                     Err(PlanError::TypeMismatch(
                         "a regex operator against a static operand is not supported".to_string(),
@@ -1437,23 +1438,23 @@ impl<'a> Compiler<'a> {
             };
         }
         let mut fields = 0usize;
-        let Some(mut l) = self.side_arms(lhs, 1, &mut fields)? else {
+        let Some(mut left_arms) = self.side_arms(lhs, 1, &mut fields)? else {
             return Ok("false".to_string());
         };
-        let Some(mut r) = self.side_arms(rhs, 2, &mut fields)? else {
+        let Some(mut right_arms) = self.side_arms(rhs, 2, &mut fields)? else {
             return Ok("false".to_string());
         };
-        let terms = chosen_terms(&l, op, &r);
-        l.place_condition(&terms, |term| term.left);
-        r.place_condition(&terms, |term| term.right);
-        let body = write_terms(&terms, &l, op, &r);
+        let terms = chosen_terms(&left_arms, op, &right_arms);
+        left_arms.place_condition(&terms, |term| term.left);
+        right_arms.place_condition(&terms, |term| term.right);
+        let body = write_terms(&terms, &left_arms, op, &right_arms);
         if !self.occurrences.is_empty() {
-            return Ok(self.occurrence_build(op, &l, &r, body));
+            return Ok(self.occurrence_build(op, &left_arms, &right_arms, body));
         }
         if body == "false" {
             return Ok(body);
         }
-        Ok(bind_values(&l.binds, &r.binds, body))
+        Ok(bind_values(&left_arms.binds, &right_arms.binds, body))
     }
 
     /// The part-3e design's section 5.4: `body` inside the arithmetic
@@ -1653,13 +1654,13 @@ impl<'a> Compiler<'a> {
     /// One side's arms (the part-3c design's section 5.2), or `None` when
     /// the side has no value on any span, so the comparison is `false`.
     ///
-    /// `n` is the side, 1 left and 2 right, which names an arithmetic
+    /// `position` is the side, 1 left and 2 right, which names an arithmetic
     /// side's variable `a<n>`; `fields` counts the field operands outside
     /// arithmetic so far, which names a resource operand's `r<n>`.
     fn side_arms(
         &mut self,
         side: &FieldExpr,
-        n: usize,
+        position: usize,
         fields: &mut usize,
     ) -> Result<Option<Arms>, PlanError> {
         match side {
@@ -1686,10 +1687,10 @@ impl<'a> Compiler<'a> {
                 let Some(tuple) = self.arith_tuple(side)? else {
                     return Ok(None);
                 };
-                let var = format!("a{n}");
+                let var = format!("a{position}");
                 Ok(Some(Arms {
-                    i: Some(format!("tupleElement({var}, 1)")),
-                    f: Some(format!("tupleElement({var}, 2)")),
+                    integer: Some(format!("tupleElement({var}, 1)")),
+                    float: Some(format!("tupleElement({var}, 2)")),
                     nullable: true,
                     binds: vec![(var, tuple.text)],
                     ..Arms::default()
@@ -1717,7 +1718,7 @@ impl<'a> Compiler<'a> {
                 // span lacking the operand compares as `false`.
                 let text = self.render_expr(side)?;
                 Ok(Some(Arms {
-                    b: Some(format!("b{n}")),
+                    boolean: Some(format!("b{position}")),
                     condition: Some(format!("({text})")),
                     ..Arms::default()
                 }))
@@ -1750,7 +1751,7 @@ impl<'a> Compiler<'a> {
                     attr_path(root, key)
                 )));
                 Arms {
-                    b: Some(format!(
+                    boolean: Some(format!(
                         "(NOT {}{})",
                         attr_path(root, key),
                         Read::Bool.suffix()
@@ -1763,7 +1764,7 @@ impl<'a> Compiler<'a> {
                 let q = self.resource_read(key)?;
                 self.note_presence(Some(service_or(key, format!("dynamicType({var}) {HELD}"))));
                 Arms {
-                    b: Some(format!("(NOT dynamicElement({var}, 'Bool'))")),
+                    boolean: Some(format!("(NOT dynamicElement({var}, 'Bool'))")),
                     nullable: true,
                     types: Some(format!("tupleElement({q}, 3)")),
                     binds: vec![(var, resource_value(&q))],
@@ -1773,7 +1774,7 @@ impl<'a> Compiler<'a> {
             AttrScope::Event | AttrScope::Link | AttrScope::Unscoped => {
                 let set = self.register_occurrence(field, true)?;
                 Arms {
-                    b: Some(format!("(NOT dynamicElement({}, 'Bool'))", set.var)),
+                    boolean: Some(format!("(NOT dynamicElement({}, 'Bool'))", set.var)),
                     nullable: true,
                     ..Arms::default()
                 }
@@ -2126,7 +2127,7 @@ impl<'a> Compiler<'a> {
                         let q = self.resource_read(key)?;
                         let arms = Arms::resource(&var, &q);
                         Ok(Arms {
-                            s: Some(format!(
+                            string: Some(format!(
                                 "if({SERVICE_IS_STRING}, CAST(service, 'String'), dynamicElement({var}, 'String'))"
                             )),
                             s_on_span_row: true,
@@ -2145,7 +2146,7 @@ impl<'a> Compiler<'a> {
             Field::Intrinsic(intrinsic) => *intrinsic,
         };
         let string = |expr: String| Arms {
-            s: Some(expr),
+            string: Some(expr),
             ..Arms::default()
         };
         let hex = |column: IdColumn| string(format!("lower(hex({}))", column.name));
@@ -2158,7 +2159,7 @@ impl<'a> Compiler<'a> {
             Intrinsic::InstrumentationName => Ok(string("scope_name".to_string())),
             Intrinsic::InstrumentationVersion => Ok(string("scope_version".to_string())),
             Intrinsic::Duration => Ok(Arms {
-                i: Some("duration_ns".to_string()),
+                integer: Some("duration_ns".to_string()),
                 ..Arms::default()
             }),
             Intrinsic::Status => Ok(Arms {
@@ -2176,17 +2177,17 @@ impl<'a> Compiler<'a> {
                 unreachable!("every set operand is classified before operand_arms")
             }
             Intrinsic::TraceDuration => Ok(Arms {
-                i: Some(self.trace_value(TraceValue::Duration)),
+                integer: Some(self.trace_value(TraceValue::Duration)),
                 nullable: true,
                 ..Arms::default()
             }),
             Intrinsic::RootName => Ok(Arms {
-                s: Some(self.trace_value(TraceValue::RootName)),
+                string: Some(self.trace_value(TraceValue::RootName)),
                 nullable: true,
                 ..Arms::default()
             }),
             Intrinsic::RootServiceName => Ok(Arms {
-                s: Some(self.trace_value(TraceValue::RootService)),
+                string: Some(self.trace_value(TraceValue::RootService)),
                 nullable: true,
                 ..Arms::default()
             }),
@@ -2194,7 +2195,7 @@ impl<'a> Compiler<'a> {
             | Intrinsic::NestedSetLeft
             | Intrinsic::NestedSetRight
             | Intrinsic::ChildCount => Ok(Arms {
-                i: Some(self.span_value(intrinsic)?.to_string()),
+                integer: Some(self.span_value(intrinsic)?.to_string()),
                 ..Arms::default()
             }),
         }
@@ -2280,8 +2281,8 @@ impl<'a> Compiler<'a> {
         };
         let intrinsic_set = |array: &str, count: &str, read: Read| {
             let element = Arms {
-                s: (read == Read::Str).then(|| var.clone()),
-                i: (read == Read::Int).then(|| var.clone()),
+                string: (read == Read::Str).then(|| var.clone()),
+                integer: (read == Read::Int).then(|| var.clone()),
                 ..Arms::default()
             };
             Some(SetOperand {
@@ -2637,10 +2638,10 @@ impl Class {
 /// from the span row and so is not gated.
 #[derive(Debug, Default)]
 struct Arms {
-    s: Option<String>,
-    i: Option<String>,
-    f: Option<String>,
-    b: Option<String>,
+    string: Option<String>,
+    integer: Option<String>,
+    float: Option<String>,
+    boolean: Option<String>,
     st: Option<String>,
     kd: Option<String>,
     sa: Option<String>,
@@ -2652,7 +2653,7 @@ struct Arms {
     s_on_span_row: bool,
     binds: Vec<(String, String)>,
     /// A boolean-valued side's text, until [`Arms::place_condition`] puts
-    /// it where it belongs; `b` is then its variable.
+    /// it where it belongs; `boolean` is then its variable.
     condition: Option<String>,
 }
 
@@ -2663,10 +2664,10 @@ impl Arms {
         let path = attr_path(root, key);
         let read = |r: Read| Some(format!("{path}{}", r.suffix()));
         Arms {
-            s: read(Read::Str),
-            i: read(Read::Int),
-            f: read(Read::Float),
-            b: read(Read::Bool),
+            string: read(Read::Str),
+            integer: read(Read::Int),
+            float: read(Read::Float),
+            boolean: read(Read::Bool),
             st: None,
             kd: None,
             sa: read(Read::StrArray),
@@ -2681,17 +2682,17 @@ impl Arms {
         }
     }
 
-    /// A resource attribute whose lookup is `q` (`Q(k)`): every class read
+    /// A resource attribute read through `lookup` (`Q(k)`): every class read
     /// from the value bound to `var`, which is the value at the span's own
     /// `resource_id` — `NULL` when the span's resource row is not among
-    /// `q`'s, so every arm is `NULL` then.
-    fn resource(var: &str, q: &str) -> Arms {
+    /// `lookup`'s, so every arm is `NULL` then.
+    fn resource(var: &str, lookup: &str) -> Arms {
         let read = |r: Read| Some(format!("dynamicElement({var}, '{}')", r.type_name()));
         Arms {
-            s: read(Read::Str),
-            i: read(Read::Int),
-            f: read(Read::Float),
-            b: read(Read::Bool),
+            string: read(Read::Str),
+            integer: read(Read::Int),
+            float: read(Read::Float),
+            boolean: read(Read::Bool),
             st: None,
             kd: None,
             sa: read(Read::StrArray),
@@ -2699,9 +2700,9 @@ impl Arms {
             fa: read(Read::FloatArray),
             ba: read(Read::BoolArray),
             nullable: true,
-            types: Some(format!("tupleElement({q}, 3)")),
+            types: Some(format!("tupleElement({lookup}, 3)")),
             s_on_span_row: false,
-            binds: vec![(var.to_string(), resource_value(q))],
+            binds: vec![(var.to_string(), resource_value(lookup))],
             condition: None,
         }
     }
@@ -2738,9 +2739,10 @@ impl Arms {
             .filter(|term| side(term) == Arm::Scalar(Class::Bool))
             .count();
         if reads < 2 {
-            self.b = Some(text);
+            self.boolean = Some(text);
         } else {
-            self.binds.extend(self.b.clone().map(|var| (var, text)));
+            self.binds
+                .extend(self.boolean.clone().map(|var| (var, text)));
         }
     }
 
@@ -2760,10 +2762,10 @@ impl Arms {
 
     fn scalar(&self, class: Class) -> Option<&str> {
         match class {
-            Class::Str => self.s.as_deref(),
-            Class::Int => self.i.as_deref(),
-            Class::Float => self.f.as_deref(),
-            Class::Bool => self.b.as_deref(),
+            Class::Str => self.string.as_deref(),
+            Class::Int => self.integer.as_deref(),
+            Class::Float => self.float.as_deref(),
+            Class::Bool => self.boolean.as_deref(),
             Class::Status => self.st.as_deref(),
             Class::Kind => self.kd.as_deref(),
         }
@@ -2915,8 +2917,13 @@ fn gated(term: String, left: Option<String>, right: Option<String>) -> String {
 /// changes an answer — it is false only when no resource row holds that
 /// type, where the term is false anyway — but it is a constant, so the
 /// engine folds every term no resource row can satisfy.
-fn field_terms(l: &Arms, op: ComparisonOp, r: &Arms) -> String {
-    write_terms(&chosen_terms(l, op, r), l, op, r)
+fn field_terms(left_arms: &Arms, op: ComparisonOp, right_arms: &Arms) -> String {
+    write_terms(
+        &chosen_terms(left_arms, op, right_arms),
+        left_arms,
+        op,
+        right_arms,
+    )
 }
 
 /// What a term reads of one side: its value of a class, or the elements of
@@ -2942,10 +2949,10 @@ struct Term {
     right: Arm,
 }
 
-/// The terms of `l op r`: values against values, then the array on the
+/// The terms of a comparison: values against values, then the array on the
 /// right, then the array on the left. The one place terms are chosen;
 /// [`write_terms`] writes these and [`Arms::place_condition`] counts them.
-fn chosen_terms(l: &Arms, op: ComparisonOp, r: &Arms) -> Vec<Term> {
+fn chosen_terms(left_arms: &Arms, op: ComparisonOp, right_arms: &Arms) -> Vec<Term> {
     let ordered = !matches!(op, ComparisonOp::Eq | ComparisonOp::Neq);
     let scalars = SCALAR_PAIRS.map(|(left, right)| (Arm::Scalar(left), Arm::Scalar(right)));
     let right_arrays =
@@ -2958,19 +2965,21 @@ fn chosen_terms(l: &Arms, op: ComparisonOp, r: &Arms) -> Vec<Term> {
         .filter(|(left, right)| {
             !ordered || (left.class().is_ordered() && right.class().is_ordered())
         })
-        .filter(|(left, right)| l.read(*left).is_some() && r.read(*right).is_some())
+        .filter(|(left, right)| {
+            left_arms.read(*left).is_some() && right_arms.read(*right).is_some()
+        })
         .map(|(left, right)| Term { left, right })
         .collect()
 }
 
 /// `terms` as SQL, ORed, or `false` when there is none.
-fn write_terms(terms: &[Term], l: &Arms, op: ComparisonOp, r: &Arms) -> String {
+fn write_terms(terms: &[Term], left_arms: &Arms, op: ComparisonOp, right_arms: &Arms) -> String {
     let sym = sql_op(op).expect("the caller has already excluded the regex operators");
-    let coalesced = l.nullable || r.nullable;
+    let coalesced = left_arms.nullable || right_arms.nullable;
     let written: Vec<String> = terms
         .iter()
         .filter_map(|term| {
-            let (left, right) = (l.read(term.left)?, r.read(term.right)?);
+            let (left, right) = (left_arms.read(term.left)?, right_arms.read(term.right)?);
             let (left_class, right_class) = (term.left.class(), term.right.class());
             let text = match (term.left, term.right) {
                 (Arm::Scalar(_), Arm::Scalar(_)) => {
@@ -3000,7 +3009,11 @@ fn write_terms(terms: &[Term], l: &Arms, op: ComparisonOp, r: &Arms) -> String {
                     left,
                 ),
             };
-            Some(gated(text, l.arm_gate(term.left), r.arm_gate(term.right)))
+            Some(gated(
+                text,
+                left_arms.arm_gate(term.left),
+                right_arms.arm_gate(term.right),
+            ))
         })
         .collect();
     if written.is_empty() {
@@ -3199,10 +3212,10 @@ impl SetOperand {
 fn element_arms(var: &str) -> Arms {
     let read = |r: Read| Some(format!("dynamicElement({var}, '{}')", r.type_name()));
     Arms {
-        s: read(Read::Str),
-        i: read(Read::Int),
-        f: read(Read::Float),
-        b: read(Read::Bool),
+        string: read(Read::Str),
+        integer: read(Read::Int),
+        float: read(Read::Float),
+        boolean: read(Read::Bool),
         st: None,
         kd: None,
         sa: read(Read::StrArray),
@@ -3593,15 +3606,15 @@ impl Folded {
     fn constant_arms(self) -> Option<Arms> {
         match self {
             Folded::Int(v) | Folded::Dur(v) => Some(Arms {
-                i: Some(int_text(v)),
+                integer: Some(int_text(v)),
                 ..Arms::default()
             }),
             Folded::U128(v) => Some(Arms {
-                i: Some(u128_text(v)),
+                integer: Some(u128_text(v)),
                 ..Arms::default()
             }),
             Folded::Float(x) => Some(Arms {
-                f: Some(float_text(x)),
+                float: Some(float_text(x)),
                 ..Arms::default()
             }),
             Folded::Undefined | Folded::No => None,
@@ -3795,13 +3808,13 @@ fn literal_arms(value: &Value) -> Result<Arms, PlanError> {
         Value::Duration(d) => Folded::Dur(i128::from(d.as_nanos())),
         Value::String(s) => {
             return Ok(Arms {
-                s: Some(escape::ch_string(s)),
+                string: Some(escape::ch_string(s)),
                 ..Arms::default()
             });
         }
         Value::Bool(b) => {
             return Ok(Arms {
-                b: Some(b.to_string()),
+                boolean: Some(b.to_string()),
                 ..Arms::default()
             });
         }

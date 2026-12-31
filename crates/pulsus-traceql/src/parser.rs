@@ -597,10 +597,10 @@ fn parse_field_atom(
             cursor.expect(&TokenKind::RParen, "')'")?;
             return Ok(inner);
         }
-        TokenKind::String(v) => {
-            let v = v.clone();
+        TokenKind::String(text) => {
+            let text = text.clone();
             cursor.advance();
-            FieldExpr::Literal(Value::String(v))
+            FieldExpr::Literal(Value::String(text))
         }
         TokenKind::Number(raw) => {
             let raw = raw.clone();
