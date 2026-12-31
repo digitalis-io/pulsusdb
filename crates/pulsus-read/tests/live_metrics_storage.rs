@@ -1297,6 +1297,115 @@ async fn an_old_series_is_not_discovered_in_a_short_window() {
     drop_database(&bootstrap, &db).await;
 }
 
+/// `/series`, `/labels` and `/label/pod/values` for several metric names at
+/// once: each name's series in the window under its own matchers, once, and
+/// no other tenant's.
+#[tokio::test]
+async fn several_names_asked_at_once_answer_with_the_series_of_each() {
+    skip_unless_live!();
+    let (bootstrap, db, client) = fresh(pulsus_testkit::test_db(
+        "pulsus_read_it_metrics_storage_several_names",
+    ))
+    .await;
+    let now = now_ms();
+    let current = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+    let then = current - 20 * ACTIVITY_BUCKET_MS;
+    let pod =
+        |job: &str, name: &str| sorted(&[("job", job.to_string()), ("pod", name.to_string())]);
+    let rows: Vec<MetricLandingRow> = [
+        ("", "m_a", pod("x", "p1"), current),
+        ("", "m_a", pod("y", "p2"), current),
+        ("", "m_b", pod("x", "p1"), current),
+        ("", "m_b", pod("y", "p3"), current),
+        ("", "m_b", pod("x", "p4"), then),
+        ("", "m_c", pod("x", "p5"), current),
+        ("t2", "m_a", pod("x", "p6"), current),
+        ("t2", "m_b", pod("x", "p1"), current),
+    ]
+    .iter()
+    .map(|(org, name, labels, hour)| {
+        let mut row = series_row(now, name, raw(sid(name, labels)), *hour, labels, 0);
+        row.org_id = org.to_string().into();
+        row
+    })
+    .collect();
+    client
+        .insert_block("metric_landing", &rows)
+        .await
+        .expect("seed metric_landing");
+    let engine = MetricsEngine::new(
+        ChClient::new(test_config(&db)).await.expect("connect"),
+        Arc::new(LabelCache::new(
+            ChClient::new(test_config(&db)).await.expect("connect"),
+            cache_config(&db),
+        )),
+        engine_config(&db),
+    );
+    let window = DataWindow {
+        start_ms: now - 10 * 60_000,
+        end_ms: now,
+    };
+    let of = |name: &str, job: Option<&str>| DiscoveryFilter {
+        metric_name: Some(name.to_string()),
+        name_matchers: Vec::new(),
+        matchers: job
+            .map(|value| LabelMatcher {
+                key: "job".to_string(),
+                op: MatchOp::Eq,
+                value: value.to_string(),
+            })
+            .into_iter()
+            .collect(),
+    };
+    let every = [of("m_b", None), of("m_a", None), of("m_none", None)];
+    let mixed = [of("m_b", Some("x")), of("m_a", None), of("m_a", Some("x"))];
+    let t2 = pulsus_model::Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
+        .expect("a tenant");
+    let cases = [
+        (
+            "every",
+            no_tenant(),
+            &every,
+            "m_a/p1 m_a/p2 m_b/p1 m_b/p3",
+            "p1 p2 p3",
+        ),
+        (
+            "mixed",
+            no_tenant(),
+            &mixed,
+            "m_a/p1 m_a/p2 m_b/p1",
+            "p1 p2",
+        ),
+        ("t2", t2, &every, "m_a/p6 m_b/p1", "p1 p6"),
+    ];
+    for (what, tenant, filters, want_series, want_pods) in cases {
+        let series = engine
+            .series(&tenant, filters, window)
+            .await
+            .expect("/series");
+        let value = |labels: &[(String, String)], key: &str| {
+            let found = labels.iter().find(|(label, _)| label == key);
+            found.expect("the label").1.clone()
+        };
+        let got: Vec<String> = series
+            .iter()
+            .map(|labels| format!("{}/{}", value(labels, "__name__"), value(labels, "pod")))
+            .collect();
+        assert_eq!(got.join(" "), want_series, "/series {what}");
+        assert_eq!(
+            engine
+                .label_names(&tenant, filters, window)
+                .await
+                .expect("/labels"),
+            ["__name__", "job", "pod"],
+            "/labels {what}"
+        );
+        let pods = engine.label_values(&tenant, "pod", filters, window).await;
+        assert_eq!(pods.expect("values").join(" "), want_pods, "pods {what}");
+    }
+    drop_database(&bootstrap, &db).await;
+}
+
 /// The series active in hours `[first, last]` (each an hour's start) by the
 /// form of the activity table that held one row per series per hour:
 /// `e4c1dc3b`'s bucket-floored bound.

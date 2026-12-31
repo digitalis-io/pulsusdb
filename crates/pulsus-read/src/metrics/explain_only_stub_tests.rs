@@ -237,6 +237,119 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
     assert!(server.arrived() > a1, "the ordinary run sends");
 }
 
+/// The filters of a request's `match[]` parameters.
+fn match_filters(selectors: &[&str]) -> Vec<super::matcher::DiscoveryFilter> {
+    selectors.iter().flat_map(|text| filters(text)).collect()
+}
+
+/// The conditions each statement of a run puts on the metric name and the
+/// labels, in the order written. A statement that names a metric writes them
+/// twice, on the labels it reads and on the series it reads them for; one
+/// that names none asks the label index, once.
+fn conditions_asked(run: &crate::logql::WithheldRun) -> Vec<String> {
+    let asked = |part: &str| {
+        let conditions: Vec<&str> = part
+            .lines()
+            .filter_map(|line| {
+                let on_the_series = line.trim().strip_prefix("AND ").filter(|condition| {
+                    condition.starts_with("metric_name ")
+                        || condition.starts_with("JSONExtractString(")
+                });
+                on_the_series.or_else(|| {
+                    let (_, indexed) = line.split_once("FROM metric_label_index WHERE ")?;
+                    indexed.strip_prefix("org_id = '' AND ")
+                })
+            })
+            .collect();
+        conditions.join(" AND ")
+    };
+    run.statements
+        .iter()
+        .map(|statement| {
+            let (labels, series) = statement
+                .sql
+                .split_once("AND fingerprint IN (")
+                .expect("the labels are read for the series found");
+            let found = asked(series);
+            let names_a_metric = found.starts_with("metric_name ");
+            let on_the_labels = if names_a_metric { found.as_str() } else { "" };
+            assert_eq!(asked(labels), on_the_labels, "{}", statement.sql);
+            found
+        })
+        .collect()
+}
+
+/// Metric names asked for under the same label matchers are one statement.
+/// Its label conditions are those of the first of them, as written there.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_under_the_same_matchers_are_one_statement() {
+    use super::matcher::DataWindow;
+    let server = StubServer::start(Mode::Code(60));
+    let cache_server = StubServer::start(Mode::Code(60));
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let window = DataWindow {
+        start_ms: NOW_MS - 3_600_000,
+        end_ms: NOW_MS,
+    };
+    let only = engine(&server, &cache_server).await.explain_only();
+    const JOB: &str = "JSONExtractString(labels, 'job') = 'x'";
+    const ZONE: &str = "JSONExtractString(labels, 'zone') = 'y'";
+    /// The `match[]` values, and the conditions of each statement.
+    type Case = (&'static [&'static str], &'static [&'static [&'static str]]);
+    let cases: [Case; 7] = [
+        (
+            &[r#"a{zone="y",job="x"}"#, r#"b{job="x",zone="y",job="x"}"#],
+            &[&["metric_name IN ('a', 'b')", ZONE, JOB]],
+        ),
+        (
+            &["b", "a", "c", "a"],
+            &[&["metric_name IN ('a', 'b', 'c')"]],
+        ),
+        (&["a", "a"], &[&["metric_name = 'a'"]]),
+        (
+            &[r#"a{job="x"}"#, "b", r#"c{job="x"}"#, "d"],
+            &[
+                &["metric_name IN ('a', 'c')", JOB],
+                &["metric_name IN ('b', 'd')"],
+            ],
+        ),
+        (
+            &["a", r#"a{job="x"}"#],
+            &[&["metric_name = 'a'"], &["metric_name = 'a'", JOB]],
+        ),
+        (
+            &["a", r#"{job="x"}"#, "b"],
+            &[
+                &["metric_name IN ('a', 'b')"],
+                &["key = 'job' AND value = 'x'"],
+            ],
+        ),
+        (
+            &["a", r#"{__name__="b",__name__!="c"}"#, "d"],
+            &[
+                &["metric_name IN ('a', 'd')"],
+                &["metric_name = 'b'", "metric_name != 'c'"],
+            ],
+        ),
+    ];
+    for (selectors, want) in cases {
+        let want: Vec<String> = want.iter().map(|asked| asked.join(" AND ")).collect();
+        let _ = only
+            .series(&tenant, &match_filters(selectors), window)
+            .await;
+        let run = only.take_explain_only();
+        assert_eq!(conditions_asked(&run), want, "/series {selectors:?}");
+    }
+    let asked = match_filters(&["a", "b", "c"]);
+    let want = ["metric_name IN ('a', 'b', 'c')"];
+    let _ = only.label_names(&tenant, &asked, window).await;
+    let run = only.take_explain_only();
+    assert_eq!(conditions_asked(&run), want, "/labels");
+    let _ = only.label_values(&tenant, "job", &asked, window).await;
+    let run = only.take_explain_only();
+    assert_eq!(conditions_asked(&run), want, "the values of job");
+}
+
 // -- issue #980 part 2: a selector the label cache cannot list -------------
 
 mod split_lookup {
