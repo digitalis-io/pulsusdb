@@ -23237,6 +23237,195 @@ async fn a_negated_key_over_a_string_raises_the_filters_demand() {
     }
 }
 
+/// The spans of issue #1094's compared conditions: spans 1 to 8, each the
+/// root of a trace of its own, `a` true on the first six, and `b` as below
+/// on the span, its resource, one event, one link and its scope.
+fn compared_condition_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
+    let flags = |values: &[bool]| AnyValue {
+        value: Some(any_value::Value::ArrayValue(ArrayValue {
+            values: values.iter().map(|value| bool_value(*value)).collect(),
+        })),
+    };
+    let stored = [
+        Some(bool_value(true)),
+        Some(bool_value(false)),
+        Some(flags(&[false, true])),
+        Some(flags(&[])),
+        Some(str_value("x")),
+        None,
+        Some(bool_value(false)),
+        Some(flags(&[true, true])),
+    ];
+    let bodies = (1u8..).zip(stored).map(|(number, value)| {
+        let held: Vec<KeyValue> = value.into_iter().map(|value| kv("b", value)).collect();
+        let mut attributes = held.clone();
+        if number <= 6 {
+            attributes.push(kv("a", bool_value(true)));
+        }
+        let start_ns = base_ns + i64::from(number) * 1_000_000_000;
+        let mut resource = held.clone();
+        resource.push(kv("service.name", str_value("svc")));
+        one_span_request(
+            resource,
+            scope_named("scope", "1", held.clone()),
+            span_of(
+                vec![number; 16],
+                span_id_bytes(number),
+                Vec::new(),
+                "op",
+                2,
+                start_ns,
+                100_000_000,
+                attributes,
+                0,
+                vec![event_of(start_ns, "event", held.clone())],
+                vec![link_of(vec![0xee; 16], vec![0xee; 8], held)],
+            ),
+        )
+    });
+    bodies.collect()
+}
+
+/// Every span each query returns, by its last id byte in hex and in id
+/// order, against the bytes wanted.
+async fn wrong_spans(
+    label: &str,
+    bodies: &[ExportTraceServiceRequest],
+    spans: u64,
+    base_ns: i64,
+    cases: &[(String, &str)],
+) -> Vec<String> {
+    let (db, _client) = seed(
+        pulsus_testkit::test_db(&format!("pulsus_read_it_t1094_{label}")),
+        bodies,
+        spans,
+        &format!("t1094-{label}"),
+    )
+    .await;
+    let engine = engine_of(&db).await;
+    let mut wrong = Vec::new();
+    for (query, want) in cases {
+        let plan = plan_of(
+            &engine,
+            &parse_query(query),
+            (base_ns, base_ns + 60_000_000_000),
+            20,
+            20,
+        );
+        let got = match engine.search_routed(&plan).await {
+            Ok(output) => {
+                let mut ids: Vec<String> = output
+                    .traces
+                    .iter()
+                    .flat_map(|trace| &trace.spans)
+                    .map(|span| format!("{:02x}", span.span_id[7]))
+                    .collect();
+                ids.sort();
+                ids.join(" ")
+            }
+            Err(error) => format!("Err({error:.200})"),
+        };
+        if got != *want {
+            wrong.push(format!("{query:.200}\n  want: {want}\n  got:  {got}"));
+        }
+    }
+    drop_db(&db).await;
+    wrong
+}
+
+/// `span.a = true` compared `levels` times with `span.b`.
+fn compared_with_b(levels: usize) -> String {
+    format!("{{ span.a = true{} }}", " = span.b".repeat(levels))
+}
+
+/// A condition compared with an attribute holds where the attribute's
+/// boolean, or a boolean of its list, equals it; `!=` where none does. The
+/// expected spans are read off the values stored (issue #1094).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_compared_with_an_attribute_answers_by_the_values_held() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let mut cases = vec![
+        (compared_with_b(2), "01 02 03"),
+        (compared_with_b(3), "01 03 07"),
+    ];
+    for (attribute, different) in [
+        ("span.b", "02 08"),
+        ("resource.b", "02 08"),
+        // `!=` holds over no elements, so also on a span without `b`.
+        ("event.b", "02 06 08"),
+        ("link.b", "02 06 08"),
+        (".b", "02 08"),
+        ("instrumentation.b", "02 08"),
+    ] {
+        for (operator, want) in [("=", "01 03 07"), ("!=", different)] {
+            cases.push((
+                format!("{{ (span.a = true) {operator} {attribute} }}"),
+                want,
+            ));
+            cases.push((
+                format!("{{ {attribute} {operator} (span.a = true) }}"),
+                want,
+            ));
+        }
+    }
+    let bodies = compared_condition_bodies(base_ns);
+    let wrong = wrong_spans("compared", &bodies, 8, base_ns, &cases).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same over many levels: an even number answers as two do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_compared_many_times_answers_by_the_values_held() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let cases = [12, 24].map(|levels| (compared_with_b(levels), "01 02 03"));
+    let bodies = compared_condition_bodies(base_ns);
+    let wrong = wrong_spans("levels", &bodies, 8, base_ns, &cases).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A nested-set condition compared with an attribute's booleans: a root's
+/// left number is 1, so the condition holds on spans 1 to 8 and not on the
+/// child `c9` (issue #1094).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nested_set_condition_is_compared_with_an_attribute() {
+    skip_unless_live!();
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let mut bodies = compared_condition_bodies(base_ns);
+    let ninth = |id: u8, parent: Vec<u8>, attributes: Vec<KeyValue>| {
+        span_of(
+            vec![9; 16],
+            span_id_bytes(id),
+            parent,
+            "op",
+            2,
+            base_ns + 9_000_000_000,
+            100_000_000,
+            attributes,
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    bodies.push(request(
+        "svc",
+        "pod",
+        vec![
+            ninth(9, Vec::new(), Vec::new()),
+            ninth(0xc9, span_id_bytes(9), vec![kv("b", bool_value(false))]),
+        ],
+    ));
+    let cases = [
+        ("{ span.b = (nestedSetLeft = 1) }", "01 03 08 c9"),
+        ("{ (nestedSetLeft = 1) = span.b }", "01 03 08 c9"),
+        ("{ span.b != (nestedSetLeft = 1) }", "02 07"),
+    ]
+    .map(|(query, want)| (query.to_string(), want));
+    let wrong = wrong_spans("nested", &bodies, 10, base_ns, &cases).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The empty tenant (issue #738): every fixture here is pushed with no
 /// `X-Scope-OrgID`.
 #[allow(dead_code)]

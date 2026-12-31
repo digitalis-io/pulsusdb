@@ -13,6 +13,10 @@ use crate::token::Span;
 /// Exceeding it is a parse error, never a stack overflow.
 pub(crate) const MAX_DEPTH: usize = 64;
 
+/// The most arithmetic operators on one path through a field expression.
+/// Longer than [`MAX_DEPTH`]: a constant sum folds and may be long.
+pub(crate) const MAX_ARITHMETIC_CHAIN: usize = 256;
+
 /// Errors from `pulsus-traceql`'s lexer and parser.
 #[derive(Debug, Error)]
 pub enum TraceQlError {
@@ -67,9 +71,15 @@ pub enum TraceQlError {
     #[error("unterminated string starting at byte {}", .span.start)]
     UnterminatedString { span: Span },
 
-    /// Nested expressions exceeded [`MAX_DEPTH`] levels.
+    /// Nested expressions, or comparisons of comparisons, exceeded
+    /// [`MAX_DEPTH`] levels.
     #[error("query nesting exceeds the {MAX_DEPTH} level limit")]
     RecursionLimitExceeded { span: Span },
+
+    /// More than [`MAX_ARITHMETIC_CHAIN`] arithmetic operators follow one
+    /// another in one expression.
+    #[error("a chain of arithmetic exceeds the {MAX_ARITHMETIC_CHAIN} operator limit")]
+    ArithmeticChainTooLong { span: Span },
 
     /// The full expression parsed successfully but did not consume the
     /// whole input.
@@ -90,6 +100,7 @@ impl TraceQlError {
             | TraceQlError::FractionalNanoseconds { span, .. }
             | TraceQlError::UnterminatedString { span }
             | TraceQlError::RecursionLimitExceeded { span }
+            | TraceQlError::ArithmeticChainTooLong { span }
             | TraceQlError::TrailingInput { span } => *span,
         }
     }
@@ -206,6 +217,7 @@ mod tests {
             },
             TraceQlError::UnterminatedString { span: span() },
             TraceQlError::RecursionLimitExceeded { span: span() },
+            TraceQlError::ArithmeticChainTooLong { span: span() },
             TraceQlError::TrailingInput { span: span() },
         ];
         for case in cases {

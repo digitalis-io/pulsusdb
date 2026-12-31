@@ -5552,8 +5552,8 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | occurrences those resolved pairs cover | 353 |
 | `(document, token)` pairs it cannot resolve | 190 |
 | occurrences those frozen pairs cover | 297 |
-| resolved rows anchored on a token the citing prose prints | 142 |
-| resolved rows anchored on a snapshot of the cited line | 116 |
+| resolved rows anchored on a token the citing prose prints | 140 |
+| resolved rows anchored on a snapshot of the cited line | 118 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
@@ -5571,7 +5571,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 353 occurrences, and cannot resolve 190 covering 297. Of the resolved rows, 142 are anchored on a token the citing prose prints and 116 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 353 occurrences, and cannot resolve 190 covering 297. Of the resolved rows, 140 are anchored on a token the citing prose prints and 118 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 

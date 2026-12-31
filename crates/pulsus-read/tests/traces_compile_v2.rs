@@ -4142,6 +4142,8 @@ struct ExFrame {
     scalars: Vec<String>,
     /// The arithmetic sides' `a<n>` and their tuples.
     a_binds: Vec<(String, String)>,
+    /// A condition read in two terms.
+    conditions: Vec<(String, String)>,
     /// `!F`'s demands, `(condition, message)`.
     demands: Vec<(String, String)>,
 }
@@ -4289,22 +4291,23 @@ impl ExFrame {
         let mut text = ex_bind(&self.a_binds, body);
         // 2. each occurrence, last first.
         for occ in self.occurrences.iter().rev() {
-            let function = if neq { "arrayAll" } else { "arrayExists" };
-            text = format!("{function}({} -> {text}, {})", occ.var, occ.array);
+            let each = if neq { "arrayAll" } else { "arrayExists" };
+            text = format!("{each}({} -> {text}, {})", occ.var, occ.array);
         }
         // 3. `!=`: the presences — the scalar leaves, then the chains, then
         //    the `!F` sets — each text once.
         if neq {
             let mut presences: Vec<String> = Vec::new();
-            let chains = self
-                .occurrences
-                .iter()
-                .filter_map(|o| o.chain.as_ref().map(|(c, _, _)| format!("notEmpty({c})")));
+            let chains = self.occurrences.iter().filter_map(|occ| {
+                occ.chain
+                    .as_ref()
+                    .map(|(var, _, _)| format!("notEmpty({var})"))
+            });
             let negated = self
                 .occurrences
                 .iter()
-                .filter(|o| o.negated)
-                .map(|o| format!("notEmpty({})", o.array));
+                .filter(|occ| occ.negated)
+                .map(|occ| format!("notEmpty({})", occ.array));
             for presence in self.scalars.iter().cloned().chain(chains).chain(negated) {
                 if !presences.contains(&presence) {
                     presences.push(presence);
@@ -4316,23 +4319,18 @@ impl ExFrame {
         }
         // 4. each chain, last first.
         for occ in self.occurrences.iter().rev() {
-            if let Some((c, chain, _)) = &occ.chain {
-                text = format!("arrayExists({c} -> {text}, [{chain}])");
+            if let Some((var, chain, _)) = &occ.chain {
+                text = format!("arrayExists({var} -> {text}, [{chain}])");
             }
         }
         // 5. the chains' resource values (no lone resource field here).
-        let cr: Vec<(String, String)> = self
-            .occurrences
-            .iter()
-            .enumerate()
-            .filter_map(|(i, occurrence)| {
-                occurrence
-                    .chain
-                    .as_ref()
-                    .map(|(_, _, v)| (format!("cr{}", i + 1), v.clone()))
-            })
-            .collect();
-        ex_bind(&cr, text)
+        let chains = self.occurrences.iter().enumerate().filter_map(|(i, occ)| {
+            occ.chain
+                .as_ref()
+                .map(|(_, _, value)| (format!("cr{}", i + 1), value.clone()))
+        });
+        let bound: Vec<(String, String)> = self.conditions.iter().cloned().chain(chains).collect();
+        ex_bind(&bound, text)
     }
 }
 
@@ -4412,10 +4410,10 @@ fn ex_literal(digits: &str) -> FfOperand {
 fn ex_expected(
     shape: ExShape,
     set: &SetSpec,
-    other: &SetSpec,
+    other_set: &SetSpec,
     op: ComparisonOp,
 ) -> Result<String, PlanError> {
-    let mut fr = ExFrame::default();
+    let mut frame = ExFrame::default();
     let intrinsic_not = || {
         Err(PlanError::TypeMismatch(format!(
             "expression (!{}) expected a boolean",
@@ -4425,78 +4423,87 @@ fn ex_expected(
     let is_attr_or_chain = matches!(set.kind, SetKind::Attr(..) | SetKind::Chain(_));
     let (left, right) = match shape {
         ExShape::PlusOneVsSpanA => {
-            let leaf = fr.set_leaf(set);
-            let left = fr.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false)));
-            fr.span_attr("a");
+            let leaf = frame.set_leaf(set);
+            let left = frame.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false)));
+            frame.span_attr("a");
             (left, ff_attr(AttrScope::Span, "attrs", "a"))
         }
         ExShape::SpanAVsTimesTwo => {
-            fr.span_attr("a");
-            let leaf = fr.set_leaf(set);
-            let right = fr.arith_side(2, ax_bin("*", &leaf, &ax_int("2", false)));
+            frame.span_attr("a");
+            let leaf = frame.set_leaf(set);
+            let right = frame.arith_side(2, ax_bin("*", &leaf, &ax_int("2", false)));
             (ff_attr(AttrScope::Span, "attrs", "a"), right)
         }
         ExShape::NegVsZero => {
-            let leaf = fr.set_leaf(set);
-            (fr.arith_side(1, ax_neg(&leaf)), ex_literal("0"))
+            let leaf = frame.set_leaf(set);
+            (frame.arith_side(1, ax_neg(&leaf)), ex_literal("0"))
         }
         ExShape::VsBool => {
-            let left = fr.set_side(set);
-            let comparison = &format!("({})", numeric_pair_at("attrs.`b`", "=", "1"));
-            (left, ff_intrinsic(Intrinsic::Name, "b", comparison))
+            let left = frame.set_side(set);
+            // Opposite an attribute's elements the condition is read twice
+            // and so bound; an intrinsic's hold no boolean at all.
+            let condition = format!("({})", numeric_pair_at("attrs.`b`", "=", "1"));
+            let arm = if is_attr_or_chain {
+                frame.conditions.push(("b2".to_string(), condition));
+                "b2".to_string()
+            } else {
+                condition
+            };
+            (left, ff_intrinsic(Intrinsic::Name, "b", &arm))
         }
         ExShape::NotVsSpanA => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            let left = fr.not_side(set);
-            fr.span_attr("a");
+            let left = frame.not_side(set);
+            frame.span_attr("a");
             (left, ff_attr(AttrScope::Span, "attrs", "a"))
         }
         ExShape::PlusG => {
-            let left = fr.set_leaf(set);
-            let right = fr.set_leaf(other);
+            let first = frame.set_leaf(set);
+            let second = frame.set_leaf(other_set);
             (
-                fr.arith_side(1, ax_bin("+", &left, &right)),
+                frame.arith_side(1, ax_bin("+", &first, &second)),
                 ex_literal("1"),
             )
         }
         ExShape::VsPow => {
-            let left = fr.set_side(set);
-            let right = fr.arith_side(2, ax_bin("^", &ax_float("2"), &ax_float("0.5")));
+            let left = frame.set_side(set);
+            let right = frame.arith_side(2, ax_bin("^", &ax_float("2"), &ax_float("0.5")));
             (left, right)
         }
         ExShape::PlusOneVsTwo => {
-            let leaf = fr.set_leaf(set);
+            let leaf = frame.set_leaf(set);
             (
-                fr.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false))),
+                frame.arith_side(1, ax_bin("+", &leaf, &ax_int("1", false))),
                 ex_literal("2"),
             )
         }
         ExShape::VsSpanBPlusOne => {
-            let left = fr.set_side(set);
-            fr.span_attr("b");
-            let right = fr.arith_side(2, ax_bin("+", &ax_attr("attrs", "b"), &ax_int("1", false)));
+            let left = frame.set_side(set);
+            frame.span_attr("b");
+            let right =
+                frame.arith_side(2, ax_bin("+", &ax_attr("attrs", "b"), &ax_int("1", false)));
             (left, right)
         }
         ExShape::NotVsSpanB => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            let left = fr.not_side(set);
-            fr.span_attr("b");
+            let left = frame.not_side(set);
+            frame.span_attr("b");
             (left, ff_attr(AttrScope::Span, "attrs", "b"))
         }
         ExShape::SpanBVsNot => {
             if !is_attr_or_chain {
                 return intrinsic_not();
             }
-            fr.span_attr("b");
-            let right = fr.not_side(set);
+            frame.span_attr("b");
+            let right = frame.not_side(set);
             (ff_attr(AttrScope::Span, "attrs", "b"), right)
         }
     };
-    Ok(fr.build(&left, op, &right))
+    Ok(frame.build(&left, op, &right))
 }
 
 /// `T-C40`'s six shapes.
@@ -6296,4 +6303,145 @@ fn empty_term() -> &'static pulsus_read::traces::tenant_scope::TenantTerm {
             pulsus_read::traces::tenant_scope::TenantTerm::of(&empty_tenant())
         });
     &TERM
+}
+
+/// The statements a filter reaches, each holding its predicate.
+fn statements_of(filter: &str) -> [(&'static str, String); 4] {
+    let search = |text: &str| {
+        let query = pulsus_traceql::parse(text).expect("the search parses");
+        compile_search(&query, &ctx(), "spans", "traces", 20, 3)
+            .unwrap_or_else(|error| panic!("{text} must compile: {error}"))
+            .sql()
+            .to_string()
+    };
+    let metrics = {
+        let query =
+            pulsus_traceql::parse(&format!("{{ {filter} }} | rate()")).expect("metrics parse");
+        let routed = plan_trace_metrics_routed(
+            &query,
+            &MetricsParams {
+                start_ns: START_NS,
+                end_ns: END_NS,
+                step_ms: STEP_MS,
+                exemplars: None,
+                floor_ns: i64::MIN,
+            },
+            &MetricsCtx {
+                scan_budget_rows: 1_000_000_000,
+                max_series: 1_000,
+                distributed: false,
+                skip_unavailable_shards: false,
+            },
+            &TABLES,
+        )
+        .expect("the metrics query plans");
+        routed.statement().range_sql().to_string()
+    };
+    let narrowing = narrowing_from_query(&format!("{{ {filter} }}"), &ctx());
+    let tag_values = name_values_sql(
+        empty_term(),
+        "spans",
+        "traces",
+        t_b1_window(),
+        &narrowing,
+        10_000,
+        TAG_VALUES_MAX + 1,
+    );
+    [
+        ("search", search(&format!("{{ {filter} }}"))),
+        ("by", search(&format!("{{ }} | by({filter})"))),
+        ("metrics", metrics),
+        ("tag values", tag_values),
+    ]
+}
+
+/// A condition compared with an attribute, again and again, is written once
+/// per level: every level adds the same text.
+#[test]
+fn a_condition_compared_with_attributes_grows_by_one_text_per_level() {
+    let attributes = [
+        "span.k",
+        "resource.k",
+        "resource.service.name",
+        "event.k",
+        "link.k",
+        ".k",
+        "instrumentation.k",
+    ];
+    let mut wrong = Vec::new();
+    for attribute in attributes {
+        for (shape, before, after) in [
+            ("equal", "", format!(" = {attribute}")),
+            ("different", "", format!(" != {attribute}")),
+            ("attribute first", attribute, " = ".to_string()),
+        ] {
+            let nested = |levels: usize| {
+                (0..levels).fold("span.a = true".to_string(), |inner, _| {
+                    if before.is_empty() {
+                        format!("({inner}){after}")
+                    } else {
+                        format!("{before}{after}({inner})")
+                    }
+                })
+            };
+            let sizes = [2, 4, 6].map(|levels| statements_of(&nested(levels)));
+            let [twos, fours, sixes] = &sizes;
+            for (((place, two), (_, four)), (_, six)) in twos.iter().zip(fours).zip(sixes) {
+                let [two, four, six] = [two, four, six].map(|text| text.len());
+                if six - four > four - two + 16 {
+                    wrong.push(format!("{place} {attribute} {shape}: {two}, {four}, {six}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} grow:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Only a comparison that reads the condition in two terms binds it: every
+/// other one writes it in place, as before.
+#[test]
+fn a_condition_is_bound_only_where_it_is_read_twice() {
+    let condition = "coalesce(attrs.`a`.:Int64 = 1, false)";
+    for (query, times, bound) in [
+        ("{ (span.a = 1) = true }", 1, false),
+        ("{ (span.a = 1) = (span.b = 1) }", 1, false),
+        ("{ (span.a = 1) = (!span.b) }", 1, false),
+        ("{ !(span.a = 1) }", 1, false),
+        ("{ (span.a = 1) = span.b }", 1, true),
+        ("{ span.b != (span.a = 1) }", 1, true),
+        ("{ (span.a = 1) = event.b }", 1, true),
+        // No boolean is ordered, so no term reads it.
+        ("{ (span.a = 1) < span.b }", 0, false),
+    ] {
+        let text = rendered_in(query);
+        assert_eq!(text.matches(condition).count(), times, "{query}: {text}");
+        let variable = ["arrayExists(b1 -> ", "arrayExists(b2 -> "];
+        assert_eq!(
+            variable.iter().any(|head| text.contains(head)),
+            bound,
+            "{query}: {text}"
+        );
+    }
+}
+
+/// A structural operator's filters bind the condition too, in a set test
+/// (`>`) and in a walk (`>>`): wherever such a filter stands, the condition
+/// stands once.
+#[test]
+fn a_structural_filter_writes_a_compared_condition_once() {
+    let condition = "coalesce(attrs.`a`.:Int64 = 1, false)";
+    for (operator, walked) in [(">", false), (">>", true)] {
+        let query = format!("{{ (span.a = 1) = span.b }} {operator} {{ span.c = 1 }}");
+        let statement = compile_search_of(&query).expect("served");
+        let text = statement.sql();
+        assert_eq!(text.contains("AS linked"), walked, "{operator}: {text}");
+        let bound = text.matches("arrayExists(b1 -> ").count();
+        assert!(bound > 0, "{operator}: {text}");
+        assert_eq!(text.matches(condition).count(), bound, "{operator}: {text}");
+    }
 }
