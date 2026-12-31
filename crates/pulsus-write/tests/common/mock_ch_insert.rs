@@ -43,7 +43,8 @@ use pulsus_clickhouse::{ChConnConfig, ChProto, Row};
 /// client's own schema check passes.
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct OneCol {
-    pub v: u64,
+    #[serde(rename = "v")]
+    pub value: u64,
 }
 
 /// What the mock answers the `INSERT` request with.
@@ -59,6 +60,8 @@ pub enum InsertAnswer {
     /// until the mock stops: the insert request stays pending, so the
     /// client's own deadline fires with the block already transmitted.
     Stall,
+    /// Read the whole request, then close the connection without an answer.
+    Close,
 }
 
 /// What the mock answers `DESCRIBE TABLE` with.
@@ -76,12 +79,12 @@ pub enum DescribeAnswer {
 }
 
 /// LEB128, which is what RowBinary uses for string lengths.
-fn varint(mut n: usize) -> Vec<u8> {
+fn varint(mut value: usize) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
-        let byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
             out.push(byte);
             return out;
         }
@@ -128,6 +131,8 @@ fn describe_block() -> Vec<u8> {
 pub struct Seen {
     pub target: String,
     pub body: String,
+    /// The body was read to its proper end.
+    pub complete: bool,
 }
 
 impl Seen {
@@ -284,7 +289,7 @@ fn serve_one(
     if chunked {
         // Read until the terminating zero-length chunk: an insert body is
         // streamed, so there is no `Content-Length` to count against.
-        while !buf[head_end..].ends_with(b"0\r\n\r\n") {
+        while !buf[head_end..].ends_with(b"\r\n0\r\n\r\n") {
             match sock.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
@@ -300,6 +305,11 @@ fn serve_one(
             }
         }
     }
+    let complete = if chunked {
+        buf[head_end..].ends_with(b"\r\n0\r\n\r\n")
+    } else {
+        buf.len() >= head_end + content_length
+    };
     let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
     // The insert's statement arrives in the query string, not the body, when
     // the client streams the block; read whichever of the two carries it.
@@ -313,6 +323,7 @@ fn serve_one(
     seen.lock().expect("mock mutex poisoned").push(Seen {
         target: target.clone(),
         body: statement.clone(),
+        complete,
     });
 
     if statement == "SELECT 1" {
@@ -347,6 +358,7 @@ fn serve_one(
         }
         InsertAnswer::Exception { code, text } => write_exception(&mut sock, code, text),
         InsertAnswer::Stall => stall_until_stopped(stop),
+        InsertAnswer::Close => {}
     }
     let _ = sock.flush();
 }
