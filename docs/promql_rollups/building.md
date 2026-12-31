@@ -375,7 +375,7 @@ The server accepted `EVERY 12 MINUTE OFFSET 240 SECOND`, `EVERY 2 HOUR OFFSET 30
 | a missed or failed run | the next starts from the same watermark. The first level catches up at most 5 periods of samples per run, the others 10 buckets. An empty window still writes its run row, so the watermark moves |
 | never older than landing | a first-level run starts no earlier than `now − H × 3600 s + 720 s`. A stop longer than landing holds leaves a hole in the run rows: no value from the level there (`reading.md` §3) |
 | the first run on a database already holding samples | the first level starts one period back and writes a run row from there. Earlier history has no run row: no value from the level there (`reading.md` §3). A coarser level builds from the level below, back to that level's oldest run row |
-| settle 150 s | `received_ms` is stamped at admission, and the insert may commit up to the landing budget, 120 s, later (`WriterRuntime::landing_budget`, `docs/ingest-one-source-table.md:429-433`). A sample later than that stays in raw only |
+| settle 150 s | `received_ms` is stamped at admission, and the insert may commit up to the landing budget, 120 s, later (`WriterRuntime::landing_budget`, `docs/ingest-one-source-table.md:430-434`). A sample later than that stays in raw only |
 | lookback 120 s | the first level reads two minutes before its window for each series' previous sample; a series with none there takes it from the level's own table, up to a day back (§3.1) |
 
 ### 3.4 A run reads only its window

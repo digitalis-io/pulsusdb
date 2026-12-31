@@ -192,10 +192,8 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
 
     // The generic per-request deadline. `/ready`/`/metrics` never pass
     // through this stack at all (amendment F2), so its timeout response —
-    // `503` + the PromQL error envelope on the twelve mounted `/api/v1/*`
-    // query routes, the bare `408` everywhere else (issue #471 M2,
-    // `middleware::deadline_class`) — can never race the readiness `503`
-    // contract.
+    // chosen by the path (`middleware::deadline_class`, issue #471 M2) — can
+    // never race the readiness `503` contract.
     authed = authed.layer(middleware::timeout_layer(config));
 
     if let Some(auth) = middleware::auth_layer(config) {

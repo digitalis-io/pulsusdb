@@ -81,8 +81,8 @@ struct ProtoAny {
     value: Vec<u8>,
 }
 
-/// The gRPC code for a handler's HTTP status (docs/api.md §1.1). `500` and
-/// `503` are `UNAVAILABLE`, which the collector's exporter retries; `401`
+/// The gRPC code for a handler's HTTP status (docs/api.md §1.1). `503` is
+/// `UNAVAILABLE`, which the collector's exporter retries; `401`
 /// is answered by the authentication layer before the shim runs, as a
 /// trailers-only `UNAUTHENTICATED` ([`unauthenticated_response`]).
 pub(crate) fn grpc_code(status: StatusCode) -> i32 {
@@ -91,7 +91,7 @@ pub(crate) fn grpc_code(status: StatusCode) -> i32 {
         400 | 413 => 3,
         401 => UNAUTHENTICATED,
         429 => RESOURCE_EXHAUSTED,
-        500 | 503 => 14,
+        503 => 14,
         _ => INTERNAL,
     }
 }
@@ -150,11 +150,11 @@ impl Unframing {
             match chunk {
                 Some(Ok(chunk)) if chunk.is_empty() => {}
                 Some(Ok(chunk)) => {
-                    let n = chunk.len() as u64;
-                    if n > self.remaining {
+                    let length = chunk.len() as u64;
+                    if length > self.remaining {
                         return Some(Err(self.fail(EXTRA_MESSAGE)));
                     }
-                    self.remaining -= n;
+                    self.remaining -= length;
                     return Some(Ok(chunk));
                 }
                 Some(Err(e)) => {
@@ -322,11 +322,11 @@ fn trailers_only(code: i32, message: &str) -> Response {
 pub(crate) fn encode_message(message: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(message.len());
-    for &b in message.as_bytes() {
-        if (0x20..=0x7E).contains(&b) && b != b'%' {
-            out.push(char::from(b));
+    for &byte in message.as_bytes() {
+        if (0x20..=0x7E).contains(&byte) && byte != b'%' {
+            out.push(char::from(byte));
         } else {
-            let _ = write!(out, "%{b:02X}");
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out
@@ -402,13 +402,13 @@ mod tests {
             .iter()
             .map(|s| grpc_code(StatusCode::from_u16(*s).unwrap()))
             .collect();
-        assert_eq!(codes, [0, 0, 3, 16, 3, 13, 8, 14, 14]);
+        assert_eq!(codes, [0, 0, 3, 16, 3, 13, 8, 13, 14]);
     }
 
     #[tokio::test]
     async fn transient_failures_get_codes_the_exporter_retries() {
         let code = |s: u16| grpc_code(StatusCode::from_u16(s).unwrap());
-        assert!(EXPORTER_RETRIES.contains(&code(500)), "500");
+        assert!(!EXPORTER_RETRIES.contains(&code(500)), "500");
         assert!(EXPORTER_RETRIES.contains(&code(503)), "503");
         let deadline = code_of(&deadline_response());
         assert!(
@@ -452,7 +452,7 @@ mod tests {
     async fn a_flush_failure_is_unavailable() {
         let message = "insert failed and the batch was spooled to poison: x";
         let res = unary(grpc_headers(), body_of(&[&[0, 0, 0, 0, 0]]), |_, _| async {
-            answer(500, "application/x-protobuf", rpc_status(13, message))
+            answer(503, "application/x-protobuf", rpc_status(14, message))
         })
         .await;
         assert_eq!(code_of(&res), Some(14));
@@ -468,9 +468,9 @@ mod tests {
                 match axum::body::to_bytes(body, usize::MAX).await {
                     Ok(_) => answer(200, "application/x-protobuf", vec![]),
                     Err(e) => answer(
-                        500,
+                        503,
                         "application/x-protobuf",
-                        rpc_status(13, &e.to_string()),
+                        rpc_status(14, &e.to_string()),
                     ),
                 }
             },
@@ -494,9 +494,9 @@ mod tests {
                 match axum::body::to_bytes(body, usize::MAX).await {
                     Ok(_) => answer(200, "application/x-protobuf", vec![]),
                     Err(e) => answer(
-                        500,
+                        503,
                         "application/x-protobuf",
-                        rpc_status(13, &e.to_string()),
+                        rpc_status(14, &e.to_string()),
                     ),
                 }
             },

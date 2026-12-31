@@ -450,9 +450,10 @@ async fn prom_request_deadline_answers_503_with_the_error_envelope() {
     );
 
     // -----------------------------------------------------------------
-    // The negative half: the two kinds of excluded path keep the
-    // byte-identical bare `408`. `/api/v1/write` is the one that would
-    // catch a bare prefix test, and it is not optional.
+    // The negative half: the two kinds of excluded path answer bare, a push
+    // `503` (issue #1107) and another query surface `408`. `/api/v1/write`
+    // is the one that would catch a bare prefix test, and it is not
+    // optional.
     //
     // **Why these assert presence and absence rather than an exact header
     // set**, unlike the hermetic twin in `middleware.rs`. A response off a
@@ -493,16 +494,16 @@ async fn prom_request_deadline_answers_503_with_the_error_envelope() {
         &rw,
     )
     .expect("stalled /api/v1/write");
-    assert_eq!(status, 408, "{headers}\n{body}");
+    assert_eq!(status, 503, "{headers}\n{body}");
     assert!(
         headers.to_ascii_lowercase().contains("content-length: 0"),
         "{headers}"
     );
     assert!(
         !headers.to_ascii_lowercase().contains("content-type:"),
-        "the bare 408 carries no Content-Type: {headers}"
+        "the bare 503 carries no Content-Type: {headers}"
     );
-    assert!(body.is_empty(), "the bare 408 has an empty body: {body:?}");
+    assert!(body.is_empty(), "the bare 503 has an empty body: {body:?}");
 
     let (status, headers, body) =
         get(port, "/api/logs/v1/labels").expect("stalled /api/logs/v1/labels");
