@@ -94,7 +94,7 @@ const PROTOBUF_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application
 /// Hand-rolled minimal `google.rpc.Status` (architect plan amendment 2):
 /// just `code`/`message` at their real `google.rpc.Status` field tags (1,
 /// 2) — no `details`, which this receiver never needs. The whole-request
-/// error body for every failure class this handler returns (400/429/500).
+/// error body for every failure class this handler returns (400/429/503).
 // `::prost::Message`'s derive macro generates its own `Debug` impl (the
 // generated OTLP message types below follow the same pattern), so `Debug`
 // is not in this derive list.
@@ -1152,8 +1152,8 @@ pub(super) fn is_async(headers: &HeaderMap) -> bool {
 /// the inner per-encoding decompressed cap (in [`decode_request`]) — e.g.
 /// an incompressible payload just over 64 MiB on the wire. A frame read
 /// failure (e.g. the client disconnects mid-upload) is not attributable to
-/// the payload's shape, so it maps to `BodyRead` (500/13), not an oversize/
-/// malformed-payload class.
+/// the payload's shape, so it maps to `BodyRead`, a failure that may pass,
+/// not an oversize/malformed-payload class.
 pub(super) async fn read_capped_body(
     mut body: Body,
     cap: usize,
@@ -1296,8 +1296,18 @@ fn classify(err: &LogsIngestError) -> (StatusCode, i32) {
     }
 }
 
+/// [`classify`] for the four OTLP routes, HTTP and gRPC alike: a failure the
+/// push did not cause may pass, and OTLP clients resend after `503`, not
+/// `500` (issue #1107).
+fn classify_otlp(err: &LogsIngestError) -> (StatusCode, i32) {
+    match classify(err) {
+        (StatusCode::INTERNAL_SERVER_ERROR, _) => (StatusCode::SERVICE_UNAVAILABLE, 14),
+        refusal => refusal,
+    }
+}
+
 fn error_response(err: LogsIngestError) -> Response {
-    let (status, code) = classify(&err);
+    let (status, code) = classify_otlp(&err);
     status_response(status, code, err.to_string())
 }
 

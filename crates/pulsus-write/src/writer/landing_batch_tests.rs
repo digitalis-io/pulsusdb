@@ -2006,7 +2006,7 @@ async fn u12_the_worker_matches_the_reference_model() {
 // ---------------------------------------------------------------------------
 
 /// **R6.** A batch that ends without a commit runs the context's failure hook
-/// before any member is answered, so a client that resends after its `500`
+/// before any member is answered, so a client that resends a failed push
 /// is admitted against the emptied registration caches. The hook blocks a
 /// runtime thread while the case looks at the waiter, hence two workers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

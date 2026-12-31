@@ -81,8 +81,8 @@ struct ProtoAny {
     value: Vec<u8>,
 }
 
-/// The gRPC code for a handler's HTTP status (docs/api.md §1.1). `500` and
-/// `503` are `UNAVAILABLE`, which the collector's exporter retries; `401`
+/// The gRPC code for a handler's HTTP status (docs/api.md §1.1). `503` is
+/// `UNAVAILABLE`, which the collector's exporter retries; `401`
 /// is answered by the authentication layer before the shim runs, as a
 /// trailers-only `UNAUTHENTICATED` ([`unauthenticated_response`]).
 pub(crate) fn grpc_code(status: StatusCode) -> i32 {
@@ -91,7 +91,7 @@ pub(crate) fn grpc_code(status: StatusCode) -> i32 {
         400 | 413 => 3,
         401 => UNAUTHENTICATED,
         429 => RESOURCE_EXHAUSTED,
-        500 | 503 => 14,
+        503 => 14,
         _ => INTERNAL,
     }
 }

@@ -52,16 +52,36 @@ struct StringRow {
 /// The boundary is the first `write`, not the server's answer: from there the
 /// request is open and the vendored client flushes on its own buffer
 /// threshold, so nothing here can tell whether bytes left the process. A
-/// failure at or after it may have committed; one before it provably did not.
+/// failure at or after it may have committed, unless its cause is a
+/// connection that was never made ([`InsertPhase::of_send`]); one before it
+/// provably did not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsertPhase {
     /// The pooled connection's checkout and the target's column-metadata
     /// read: none of the block has been sent, whether the phase ended in the
-    /// server's own exception or in the client's deadline.
+    /// server's own exception or in the client's deadline. Also a write whose
+    /// connection could not be made (issue #1107).
     BeforeSend,
     /// Writing the rows and ending the insert, whether the phase ended in the
     /// server's answer or in the client's deadline.
     MayHaveSent,
+}
+
+impl InsertPhase {
+    /// The phase of a failed write or end. No connection was made: nothing
+    /// was sent. Anything else may have been.
+    fn of_send(failure: &clickhouse::error::Error) -> Self {
+        match failure {
+            clickhouse::error::Error::Network(inner)
+                if inner
+                    .downcast_ref::<hyper_util::client::legacy::Error>()
+                    .is_some_and(|cause| cause.is_connect()) =>
+            {
+                InsertPhase::BeforeSend
+            }
+            _ => InsertPhase::MayHaveSent,
+        }
+    }
 }
 
 /// Issue #914: one statement a withholding client built and did not send:
@@ -352,9 +372,9 @@ impl ChClient {
     /// the same insert deduplication token, as the landing writer does
     /// (`pulsus-write`'s `writer/landing.rs`). Only a
     /// failure raised **before** the block was sent, which is the pooled
-    /// connection's checkout and the target's column-metadata read, is genuine
-    /// pre-commit poison and keeps its precise class: nothing was committed,
-    /// so it is not uncertain, merely wrong, and the caller may release
+    /// connection's checkout, the target's column-metadata read and an insert
+    /// whose connection could not be made, keeps its precise class: nothing
+    /// was committed, so it is not uncertain, and the caller may release
     /// whatever it was holding for a retry.
     ///
     /// Where the phase itself is not knowable it over-reports, and it never
@@ -454,7 +474,8 @@ impl ChClient {
         // Phase two, write and end: from the first `write` the request is open
         // and the client flushes on its own buffer threshold, so anything from
         // here on may already be on the wire — every ending is `MayHaveSent`,
-        // the deadline included.
+        // the deadline included, but for a connection that was never made
+        // (`InsertPhase::of_send`).
         let result = match acquired {
             Err(pair) => Err(pair),
             Ok(mut insert) => {
@@ -466,7 +487,9 @@ impl ChClient {
                 };
                 match tokio::time::timeout_at(deadline, send).await {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err((InsertPhase::MayHaveSent, ChError::from(e))),
+                    Ok(Err(failure)) => {
+                        Err((InsertPhase::of_send(&failure), ChError::from(failure)))
+                    }
                     Err(_elapsed) => Err((InsertPhase::MayHaveSent, timed_out())),
                 }
             }

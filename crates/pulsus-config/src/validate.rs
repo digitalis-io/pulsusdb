@@ -268,7 +268,7 @@ pub const BATCH_BYTES_CEILING: u64 = 16 * 1024 * 1024 * 1024;
 /// 1000x the default of 200 ms.
 pub const BATCH_MS_CEILING: u64 = 200_000;
 
-/// `writer.ingest_queue_bytes` — the 503 backpressure admission bound
+/// `writer.ingest_queue_bytes` — the 429 backpressure admission bound
 /// (`previous + total_bytes > queue_bytes_limit`). A huge limit defeats
 /// the memory backpressure guard before physical exhaustion. 1024x the
 /// 256 MiB default.
@@ -898,13 +898,22 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     positive_bytes("writer.ingest_queue_bytes", cfg.writer.ingest_queue_bytes)?;
-    // Issue #133: a huge queue limit defeats the 503 backpressure guard.
+    // Issue #133: a huge queue limit defeats the 429 backpressure guard.
     if cfg.writer.ingest_queue_bytes.0 > INGEST_QUEUE_BYTES_CEILING {
         return Err(ceiling_err(
             "writer.ingest_queue_bytes",
             INGEST_QUEUE_BYTES_CEILING,
             1,
             "the ingest backpressure guard",
+        ));
+    }
+    // Issue #1107: a push takes in up to `batch_bytes`; one larger than the
+    // whole queue would be answered "busy" on every try, however empty it is.
+    if cfg.writer.ingest_queue_bytes.0 < cfg.writer.batch_bytes.0 {
+        return Err(value_err(
+            "writer.ingest_queue_bytes",
+            "must be at least writer.batch_bytes",
+            ">= writer.batch_bytes",
         ));
     }
     // Issue #494: both ends matter, so these are range checks rather than

@@ -51,15 +51,29 @@ pub(crate) fn cors_layer(config: &Config) -> Result<CorsLayer, ServeError> {
     Ok(layer)
 }
 
-/// Paths under `/api/v1/` that KEEP the bare `408` (issue #471 M2). Read
-/// by [`deadline_class`] and by `tests/deadline_partition.rs`, which
+/// The HTTP push routes, whose deadline is a bare `503` (issue #1107):
+/// clients resend a push after `503` and most drop it after `408`. Read by
+/// [`deadline_class`] and by `tests/deadline_partition.rs`, which
 /// source-scans this constant and cross-checks it against the route
 /// manifest in both directions.
 ///
-/// Exactly one entry, and it is the reason the rule cannot be a bare
-/// prefix test: `/api/v1/write` is remote-write **ingest**, not a query
-/// surface, and a query-shaped JSON error envelope would be wrong on it.
-pub(crate) const DEADLINE_PUSH_PATHS: &[&str] = &["/api/v1/write"];
+/// `/api/v1/write` is why `/api/v1/` cannot be a bare prefix test (issue
+/// #471 M2): it is remote-write **ingest**, not a query surface, and a
+/// query-shaped JSON error envelope would be wrong on it.
+pub(crate) const DEADLINE_PUSH_PATHS: &[&str] = &[
+    "/v1/logs",
+    "/v1/metrics",
+    "/v1/traces",
+    "/v1development/profiles",
+    "/api/v1/write",
+    "/loki/api/v1/push",
+    "/api/v2/spans",
+    "/tempo/spans",
+    "/push.v1.PusherService/Push",
+    "/ingest",
+    "/pyroscope/ingest",
+    "/api/profiles/v1/ingest",
+];
 
 /// Issue #821: the profiles Connect paths, named one by one (#823 adds
 /// `SelectMergeStacktraces`'s two, #824 `SelectSeries`'s two, #827
@@ -172,7 +186,8 @@ pub(crate) enum DeadlineClass {
     /// (`tower-http-0.6.11/src/timeout/service.rs:144-146`:
     /// `Response::new(B::default())` plus a status, nothing else).
     Bare,
-    /// A push route's answer (issue #1107).
+    /// The bare `503` of the push routes (issue #1107): status only, as
+    /// [`Self::Bare`] is.
     Push,
     /// `504` + the Connect `deadline_exceeded` body (issue #821): the
     /// reference's answer on the profiles Connect paths.
@@ -190,13 +205,20 @@ pub(crate) enum DeadlineClass {
     ProfilesHttp,
 }
 
+/// A response with `status`, no headers and an empty body.
+fn status_only(status: StatusCode) -> Response<Body> {
+    let mut res = Response::new(Body::default());
+    *res.status_mut() = status;
+    res
+}
+
 /// Total over the `/api/v1/` prefix by construction (issue #471 M2): a
 /// query route added later cannot land on the wrong side, and the only way
-/// to get the bare answer under that prefix is to be named in
+/// to get a bare answer under that prefix is to be named in
 /// [`DEADLINE_PUSH_PATHS`]. Everything outside `/api/v1/` other than the
-/// paths named in [`DEADLINE_GRPC_PATHS`], [`DEADLINE_CONNECT_PATHS`] and
-/// [`DEADLINE_PROFILES_HTTP_PATHS`] — the LogQL and
-/// TraceQL surfaces and their compat aliases, the OTLP receivers, the ops
+/// paths named in [`DEADLINE_PUSH_PATHS`], [`DEADLINE_GRPC_PATHS`],
+/// [`DEADLINE_CONNECT_PATHS`] and [`DEADLINE_PROFILES_HTTP_PATHS`] — the
+/// LogQL and TraceQL query surfaces and their compat aliases, the ops
 /// routes — is [`DeadlineClass::Bare`] by construction; those surfaces
 /// write bare `text/plain` error bodies by decision (issue #264) and must
 /// stay byte-identical.
@@ -219,7 +241,10 @@ pub(crate) fn deadline_class(path: &str) -> DeadlineClass {
     {
         return DeadlineClass::ProfilesHttp;
     }
-    if path.starts_with("/api/v1/") && !DEADLINE_PUSH_PATHS.contains(&path) {
+    if DEADLINE_PUSH_PATHS.contains(&path) {
+        return DeadlineClass::Push;
+    }
+    if path.starts_with("/api/v1/") {
         DeadlineClass::PromApiEnvelope
     } else {
         DeadlineClass::Bare
@@ -237,9 +262,10 @@ pub(crate) fn deadline_class(path: &str) -> DeadlineClass {
 /// [`RequestDeadlineLayer`]. The third-party layer answered every path a
 /// bare `408` with an empty body and no `Content-Type`, which falls outside
 /// the status set a client parses a body for, so a slow query rendered as
-/// an error box with nothing in it. The replacement answers the PromQL
-/// query surface `503` + the JSON envelope and keeps the byte-identical
-/// bare `408` everywhere else — a **path test**, not a router-structural
+/// an error box with nothing in it. The replacement answers by path
+/// ([`deadline_class`]): the PromQL query surface `503` + the JSON envelope,
+/// a push a bare `503`, the LogQL and TraceQL query surfaces the
+/// byte-identical bare `408` — a **path test**, not a router-structural
 /// change: applying a layer to `prom_api::router()` alone would leave this
 /// one still wrapping those routes at the same duration, so two deadlines
 /// would race and the observed status would be nondeterministic.
@@ -353,11 +379,8 @@ where
                             crate::profiles_api::connect::http_deadline_response()
                         }
                         DeadlineClass::Grpc => crate::grpc::deadline_response(),
-                        DeadlineClass::Bare | DeadlineClass::Push => {
-                            let mut res = Response::new(Body::default());
-                            *res.status_mut() = StatusCode::REQUEST_TIMEOUT;
-                            res
-                        }
+                        DeadlineClass::Bare => status_only(StatusCode::REQUEST_TIMEOUT),
+                        DeadlineClass::Push => status_only(StatusCode::SERVICE_UNAVAILABLE),
                     }));
                 }
                 call.as_mut().poll(cx)

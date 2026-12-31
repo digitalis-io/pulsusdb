@@ -901,8 +901,8 @@ async fn run_batch<R>(
         // Every `ChError` here other than `InsertUncertain` is pre-send:
         // `insert_parts_with` downgrades every failure from the send onward
         // to `InsertUncertain` whatever its class, and the only errors before
-        // it are the connection checkout's and the target's column-metadata
-        // read's.
+        // it are the connection checkout's, the target's column-metadata
+        // read's and a connection the insert could not make.
         let resendable = match sent {
             Ok(()) => {
                 commit_batch(ctx, members, first_admitted.elapsed()).await;
