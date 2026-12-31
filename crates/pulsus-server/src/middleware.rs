@@ -59,7 +59,7 @@ pub(crate) fn cors_layer(config: &Config) -> Result<CorsLayer, ServeError> {
 /// Exactly one entry, and it is the reason the rule cannot be a bare
 /// prefix test: `/api/v1/write` is remote-write **ingest**, not a query
 /// surface, and a query-shaped JSON error envelope would be wrong on it.
-pub(crate) const DEADLINE_BARE_PATHS: &[&str] = &["/api/v1/write"];
+pub(crate) const DEADLINE_PUSH_PATHS: &[&str] = &["/api/v1/write"];
 
 /// Issue #821: the profiles Connect paths, named one by one (#823 adds
 /// `SelectMergeStacktraces`'s two, #824 `SelectSeries`'s two, #827
@@ -172,6 +172,8 @@ pub(crate) enum DeadlineClass {
     /// (`tower-http-0.6.11/src/timeout/service.rs:144-146`:
     /// `Response::new(B::default())` plus a status, nothing else).
     Bare,
+    /// A push route's answer (issue #1107).
+    Push,
     /// `504` + the Connect `deadline_exceeded` body (issue #821): the
     /// reference's answer on the profiles Connect paths.
     Connect,
@@ -191,7 +193,7 @@ pub(crate) enum DeadlineClass {
 /// Total over the `/api/v1/` prefix by construction (issue #471 M2): a
 /// query route added later cannot land on the wrong side, and the only way
 /// to get the bare answer under that prefix is to be named in
-/// [`DEADLINE_BARE_PATHS`]. Everything outside `/api/v1/` other than the
+/// [`DEADLINE_PUSH_PATHS`]. Everything outside `/api/v1/` other than the
 /// paths named in [`DEADLINE_GRPC_PATHS`], [`DEADLINE_CONNECT_PATHS`] and
 /// [`DEADLINE_PROFILES_HTTP_PATHS`] — the LogQL and
 /// TraceQL surfaces and their compat aliases, the OTLP receivers, the ops
@@ -199,7 +201,7 @@ pub(crate) enum DeadlineClass {
 /// write bare `text/plain` error bodies by decision (issue #264) and must
 /// stay byte-identical.
 ///
-/// Cheap: one `starts_with` plus at most `DEADLINE_BARE_PATHS.len()`
+/// Cheap: one `starts_with` plus at most `DEADLINE_PUSH_PATHS.len()`
 /// string compares, no allocation.
 pub(crate) fn deadline_class(path: &str) -> DeadlineClass {
     if DEADLINE_GRPC_PATHS.contains(&path) {
@@ -217,7 +219,7 @@ pub(crate) fn deadline_class(path: &str) -> DeadlineClass {
     {
         return DeadlineClass::ProfilesHttp;
     }
-    if path.starts_with("/api/v1/") && !DEADLINE_BARE_PATHS.contains(&path) {
+    if path.starts_with("/api/v1/") && !DEADLINE_PUSH_PATHS.contains(&path) {
         DeadlineClass::PromApiEnvelope
     } else {
         DeadlineClass::Bare
@@ -351,7 +353,7 @@ where
                             crate::profiles_api::connect::http_deadline_response()
                         }
                         DeadlineClass::Grpc => crate::grpc::deadline_response(),
-                        DeadlineClass::Bare => {
+                        DeadlineClass::Bare | DeadlineClass::Push => {
                             let mut res = Response::new(Body::default());
                             *res.status_mut() = StatusCode::REQUEST_TIMEOUT;
                             res
@@ -658,8 +660,8 @@ mod tests {
     }
 
     /// Issue #471 M2, criterion 4. The partition over concrete paths — the
-    /// twelve mounted PromQL query routes get the envelope, and everything
-    /// else, inside the prefix and out, keeps the bare `408`.
+    /// twelve mounted PromQL query routes get the envelope, the push routes
+    /// a bare `503`, and the other query surfaces keep the bare `408`.
     #[test]
     fn deadline_class_partitions_every_mounted_api_v1_path() {
         for path in [
@@ -682,16 +684,14 @@ mod tests {
                 "{path} must get the PromQL error envelope"
             );
         }
+        // `/api/v1/write` is the case a bare prefix test would get wrong.
+        for path in DEADLINE_PUSH_PATHS {
+            assert_eq!(deadline_class(path), DeadlineClass::Push, "{path}");
+        }
         for path in [
-            // Inside the prefix, excluded by name — the case a bare prefix
-            // test would get wrong.
-            "/api/v1/write",
             "/api/logs/v1/labels",
             "/loki/api/v1/labels",
             "/api/traces/v1/traces/x",
-            "/v1/logs",
-            "/v1/metrics",
-            "/v1/traces",
             "/config",
             "/buildinfo",
             "/ready",
@@ -708,8 +708,7 @@ mod tests {
     /// C6 (issue #821, #823, #824, #827, #825, #828, #829, #830, #831, #832):
     /// the thirty-six Connect paths and the four unimplemented services'
     /// methods answer a deadline as a Connect error, the seventeen `GET`
-    /// paths (`{name}` as `env`) as the reference's HTTP handlers do; the
-    /// profiles ingest path keeps the bare `408`.
+    /// paths (`{name}` as `env`) as the reference's HTTP handlers do.
     #[test]
     fn c6_the_profiles_query_paths_answer_a_connect_deadline() {
         for path in [
@@ -777,10 +776,6 @@ mod tests {
         ] {
             assert_eq!(deadline_class(path), DeadlineClass::ProfilesHttp, "{path}");
         }
-        assert_eq!(
-            deadline_class("/api/profiles/v1/ingest"),
-            DeadlineClass::Bare
-        );
     }
 
     /// Issue #821 review note 1: the class names the Connect paths
@@ -1050,9 +1045,12 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&body), envelope, "{path}");
         }
 
-        for (method, path) in [("POST", "/api/v1/write"), ("GET", "/api/logs/v1/labels")] {
+        for (method, path, want) in [
+            ("POST", "/api/v1/write", StatusCode::SERVICE_UNAVAILABLE),
+            ("GET", "/api/logs/v1/labels", StatusCode::REQUEST_TIMEOUT),
+        ] {
             let res = drive(&cfg, method, path).await;
-            assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT, "{path}");
+            assert_eq!(res.status(), want, "{path}");
             // Byte-identical to what the pre-#471 `tower_http` layer
             // produced through the same router: the layer itself sets no
             // headers (`Response::new(B::default())` plus a status), and
@@ -1066,12 +1064,12 @@ mod tests {
                     .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap().to_string()))
                     .collect::<Vec<_>>(),
                 vec![("content-length".to_string(), "0".to_string())],
-                "{path}: the bare 408's header set"
+                "{path}: the bare answer's header set"
             );
             let body = axum::body::to_bytes(res.into_body(), usize::MAX)
                 .await
                 .unwrap();
-            assert!(body.is_empty(), "{path}: the bare 408 has an empty body");
+            assert!(body.is_empty(), "{path}: a bare answer has an empty body");
         }
     }
 

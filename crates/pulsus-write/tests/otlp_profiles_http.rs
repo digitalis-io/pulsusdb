@@ -18,7 +18,8 @@ use opentelemetry_proto::tonic::profiles::v1development::{
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use pulsus_model::Tenant;
 use pulsus_write::{
-    AdmitRefusal, FlushWait, ParsedProfileLanding, ProfileSink, PushHeaders, ingest_otlp_profiles,
+    AdmitRefusal, FlushWait, LogsIngestError, ParsedProfileLanding, ProfileSink, PushHeaders,
+    ingest_otlp_profiles,
 };
 
 const VERSION: &str = "otlp-profiles-development-version";
@@ -44,6 +45,8 @@ struct Call {
 #[derive(Default)]
 struct Mock {
     refusal: Option<AdmitRefusal>,
+    /// The insert fails after admission.
+    flush_fails: bool,
     calls: Mutex<Vec<Call>>,
 }
 
@@ -93,6 +96,9 @@ impl ProfileSink for Mock {
         self.record(tenant, landing, true);
         match self.refusal {
             Some(r) => Err(r),
+            None if self.flush_fails => Ok(FlushWait::new(async {
+                Err(LogsIngestError::FlushFailed("writer shut down".to_string()))
+            })),
             None => Ok(FlushWait::new(async { Ok(()) })),
         }
     }
@@ -687,6 +693,22 @@ async fn t8_backpressure() {
     let a = send(&mock, &[], r_bytes()).await;
     assert_eq!(a.status, StatusCode::TOO_MANY_REQUESTS, "{:?}", a.text());
     assert_eq!(a.status_body().0, 8);
+}
+
+/// Issue #1107: a failed insert answers `503`, code 14.
+#[tokio::test]
+async fn a_failed_insert_is_503() {
+    let mock = Mock {
+        flush_fails: true,
+        ..Mock::default()
+    };
+    let answer = send(&mock, &[], r_bytes()).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.header("retry-after"), None);
+    assert_eq!(
+        answer.status_body(),
+        (14, "flush did not complete: writer shut down".to_string())
+    );
 }
 
 /// **T9.** The body cap, on the body as read and as decompressed: `413` in

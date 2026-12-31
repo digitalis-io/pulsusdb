@@ -1654,7 +1654,10 @@ mod tests {
     fn batch_bytes_ceiling_rejects_absurd_and_accepts_the_max() {
         assert_ceiling_boundary(
             "writer.batch_bytes",
-            |c, v| c.writer.batch_bytes = ByteSize(v),
+            |c, v| {
+                c.writer.batch_bytes = ByteSize(v);
+                c.writer.ingest_queue_bytes = ByteSize(INGEST_QUEUE_BYTES_CEILING);
+            },
             u64::MAX,
             BATCH_BYTES_CEILING,
         );
@@ -2010,6 +2013,23 @@ mod tests {
             assert!(validate(&cfg).is_ok(), "{ok} bytes must be accepted");
         }
         assert!(validate(&Config::default()).is_ok());
+    }
+
+    /// Issue #1107: a push of the largest accepted size must fit an empty
+    /// queue, or it is answered "busy" for ever.
+    #[test]
+    fn an_ingest_queue_smaller_than_the_largest_push_is_refused() {
+        let mut config = Config::default();
+        config.writer.batch_bytes = ByteSize(1000);
+        config.writer.ingest_queue_bytes = ByteSize(999);
+        match validate(&config) {
+            Err(ConfigError::Value { field, .. }) => {
+                assert_eq!(field, "writer.ingest_queue_bytes");
+            }
+            other => panic!("a queue below one push must be refused, got {other:?}"),
+        }
+        config.writer.ingest_queue_bytes = ByteSize(1000);
+        assert!(validate(&config).is_ok());
     }
 
     #[test]

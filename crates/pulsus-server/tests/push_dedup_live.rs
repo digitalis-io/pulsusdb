@@ -80,8 +80,11 @@
 
 #[path = "support/live_db.rs"]
 mod live_db;
+#[path = "../../pulsus-clickhouse/tests/common/relay.rs"]
+mod relay;
 
 use live_db::ScopedDb;
+use relay::Relay;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -119,6 +122,7 @@ const BUDGET_PORT: u16 = 31_635;
 const MECHANISM_OFF_PORT: u16 = 31_636;
 const DESCRIPTOR_RACE_PORT: u16 = 31_638;
 const REREGISTER_PORT: u16 = 31_639;
+const AWAY_PORT: u16 = 31_641;
 
 /// `2026-01-15T00:00:00Z` in nanoseconds — `T mod 5s == 0` and
 /// `T mod 10s == 0`, so L1's two entries share one rollup bucket and one
@@ -1113,6 +1117,102 @@ async fn a_concurrent_descriptor_race_leaves_one_visible_row() {
          would duplicate, never the one a repeat would correct",
     )
     .await;
+}
+
+// ---------------------------------------------------------------------
+// Issue #1107: a push made while ClickHouse is away is kept by its client
+// ---------------------------------------------------------------------
+
+/// `n` log lines, points or spans of `service`, as OTLP/JSON.
+fn otlp_bodies(service: &str, at_ns: i64) -> [(&'static str, String); 3] {
+    let resource = format!(
+        r#""resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"{service}"}}}}]}}"#
+    );
+    [
+        (
+            "/v1/logs",
+            format!(
+                r#"{{"resourceLogs":[{{{resource},"scopeLogs":[{{"logRecords":[{{"timeUnixNano":"{at_ns}","body":{{"stringValue":"one"}}}},{{"timeUnixNano":"{at_ns}","body":{{"stringValue":"two"}}}}]}}]}}]}}"#
+            ),
+        ),
+        (
+            "/v1/metrics",
+            format!(
+                r#"{{"resourceMetrics":[{{{resource},"scopeMetrics":[{{"metrics":[{{"name":"away_{service}","gauge":{{"dataPoints":[{{"timeUnixNano":"{at_ns}","asDouble":7}}]}}}}]}}]}}]}}"#
+            ),
+        ),
+        (
+            "/v1/traces",
+            format!(
+                r#"{{"resourceSpans":[{{{resource},"scopeSpans":[{{"spans":[{{"traceId":"00000000000000000000000000001107","spanId":"0000000000001107","name":"{service}","kind":2,"startTimeUnixNano":"{at_ns}","endTimeUnixNano":"{at_ns}"}}]}}]}}]}}"#
+            ),
+        ),
+    ]
+}
+
+/// ClickHouse refuses connections, each OTLP push is answered `503`, and the
+/// same push sent again once it is back is stored once. Logs go first: they
+/// are the push that finds the server gone.
+#[tokio::test]
+async fn an_otlp_push_made_while_clickhouse_is_away_is_stored_once_when_sent_again() {
+    if !should_run() {
+        eprintln!("skipping: PULSUS_TEST_CLICKHOUSE is not set");
+        return;
+    }
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("a1107_away")).await;
+    let front = Relay::start(&live_db::ch_host(), live_db::ch_http_port());
+    let address = front.addr;
+    let front_text = address.port().to_string();
+    let _server = spawn_ready(
+        AWAY_PORT,
+        &db,
+        &[
+            ("CLICKHOUSE_SERVER", "127.0.0.1"),
+            ("CLICKHOUSE_HTTP_PORT", &front_text),
+        ],
+    );
+    let push = |path: &str, body: &str| {
+        http_request_with(
+            AWAY_PORT,
+            "POST",
+            path,
+            Some("application/json"),
+            &[],
+            body.as_bytes(),
+        )
+        .expect("push reachable")
+        .status
+    };
+    let at_ns = epoch_ms() * 1_000_000;
+    for (path, body) in otlp_bodies("before", at_ns) {
+        assert_eq!(push(path, &body), 200, "{path} before");
+    }
+
+    drop(front);
+    let bodies = otlp_bodies("during", at_ns);
+    for (path, body) in &bodies {
+        assert_eq!(push(path, body), 503, "{path} while away");
+    }
+    let _front = Relay::start_at(address, &live_db::ch_host(), live_db::ch_http_port());
+    for (path, body) in &bodies {
+        assert_eq!(push(path, body), 200, "{path} sent again");
+    }
+
+    let client = client_for(db.name()).await;
+    for (sql, want) in [
+        (
+            "SELECT count() AS n FROM log_samples WHERE service = 'during'",
+            2,
+        ),
+        (
+            "SELECT count() AS n FROM metric_samples WHERE value = 7 AND fingerprint IN \
+             (SELECT fingerprint FROM metric_series WHERE metric_name = 'away_during')",
+            1,
+        ),
+        ("SELECT count() AS n FROM spans WHERE name = 'during'", 1),
+    ] {
+        assert_eq!(settle_scalar(&client, sql, want).await, want, "{sql}");
+    }
 }
 
 // ---------------------------------------------------------------------

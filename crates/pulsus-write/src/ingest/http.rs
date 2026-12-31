@@ -2116,13 +2116,36 @@ mod tests {
         assert!(!pushes[0].declared_retry);
     }
 
+    /// Issue #1107: the body stops arriving part way.
     #[tokio::test]
-    async fn flush_failure_returns_500_with_status_code_13() {
+    async fn an_unreadable_body_returns_503_with_status_code_14() {
+        let sink = MockSink::new(Outcome::Admit);
+        let frames = futures::stream::iter([
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"\n")),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/logs")
+            .body(Body::from_stream(frames))
+            .unwrap();
+        let res = router(sink.clone()).oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
+        let status = decode_status_body(res).await;
+        assert_eq!(status.code, 14);
+        assert!(sink.pushes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn flush_failure_returns_503_with_status_code_14_and_no_retry_after() {
         let sink = MockSink::new(Outcome::FlushFails);
         let res = post_body(router(sink), valid_request_body(), &[]).await;
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
         let status = decode_status_body(res).await;
-        assert_eq!(status.code, 13);
+        assert_eq!(status.code, 14);
+        assert_eq!(status.message, "flush did not complete: writer shut down");
     }
 
     /// Builds a valid, `identity`-encoded `ExportLogsServiceRequest` whose
@@ -2565,12 +2588,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_flush_failure_returns_500_with_status_code_13() {
+    async fn metrics_flush_failure_returns_503_with_status_code_14_and_no_retry_after() {
         let sink = MockMetricSink::new(Outcome::FlushFails);
         let res = post_metrics_body(metrics_router(sink), valid_metrics_request_body(), &[]).await;
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
         let status = decode_status_body(res).await;
-        assert_eq!(status.code, 13);
+        assert_eq!(status.code, 14);
+        assert_eq!(status.message, "flush did not complete: writer shut down");
     }
 
     /// Issue #62, at the route level: a body well inside the 64 MiB cap
@@ -3185,12 +3210,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn traces_flush_failure_returns_500_with_status_code_13() {
+    async fn traces_flush_failure_returns_503_with_status_code_14_and_no_retry_after() {
         let sink = MockTraceSink::new(Outcome::FlushFails);
         let res = post_traces_body(traces_router(sink), valid_traces_request_body(), &[]).await;
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
         let status = decode_status_body(res).await;
-        assert_eq!(status.code, 13);
+        assert_eq!(status.code, 14);
+        assert_eq!(status.message, "flush did not complete: writer shut down");
     }
 
     #[tokio::test]

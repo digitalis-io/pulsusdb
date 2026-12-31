@@ -340,7 +340,7 @@ pub fn blank_spans(text: String, spans: &[(usize, usize)]) -> String {
 /// the workspace root), read out of the source rather than re-declared by a
 /// test. Comments are blanked first by the shared lexer, so a
 /// commented-out entry cannot be counted. Read by `deadline_partition.rs`
-/// (`DEADLINE_BARE_PATHS`) and `route_inventory.rs` (`ROUTE_TEMPLATES`,
+/// (`DEADLINE_PUSH_PATHS`) and `route_inventory.rs` (`ROUTE_TEMPLATES`,
 /// issue #838).
 pub fn const_str_slice(file: &str, name: &str) -> BTreeSet<String> {
     let file = workspace_root().join(file);

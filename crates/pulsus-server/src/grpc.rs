@@ -402,13 +402,13 @@ mod tests {
             .iter()
             .map(|s| grpc_code(StatusCode::from_u16(*s).unwrap()))
             .collect();
-        assert_eq!(codes, [0, 0, 3, 16, 3, 13, 8, 14, 14]);
+        assert_eq!(codes, [0, 0, 3, 16, 3, 13, 8, 13, 14]);
     }
 
     #[tokio::test]
     async fn transient_failures_get_codes_the_exporter_retries() {
         let code = |s: u16| grpc_code(StatusCode::from_u16(s).unwrap());
-        assert!(EXPORTER_RETRIES.contains(&code(500)), "500");
+        assert!(!EXPORTER_RETRIES.contains(&code(500)), "500");
         assert!(EXPORTER_RETRIES.contains(&code(503)), "503");
         let deadline = code_of(&deadline_response());
         assert!(
@@ -452,7 +452,7 @@ mod tests {
     async fn a_flush_failure_is_unavailable() {
         let message = "insert failed and the batch was spooled to poison: x";
         let res = unary(grpc_headers(), body_of(&[&[0, 0, 0, 0, 0]]), |_, _| async {
-            answer(500, "application/x-protobuf", rpc_status(13, message))
+            answer(503, "application/x-protobuf", rpc_status(14, message))
         })
         .await;
         assert_eq!(code_of(&res), Some(14));
@@ -468,9 +468,9 @@ mod tests {
                 match axum::body::to_bytes(body, usize::MAX).await {
                     Ok(_) => answer(200, "application/x-protobuf", vec![]),
                     Err(e) => answer(
-                        500,
+                        503,
                         "application/x-protobuf",
-                        rpc_status(13, &e.to_string()),
+                        rpc_status(14, &e.to_string()),
                     ),
                 }
             },
@@ -494,9 +494,9 @@ mod tests {
                 match axum::body::to_bytes(body, usize::MAX).await {
                     Ok(_) => answer(200, "application/x-protobuf", vec![]),
                     Err(e) => answer(
-                        500,
+                        503,
                         "application/x-protobuf",
-                        rpc_status(13, &e.to_string()),
+                        rpc_status(14, &e.to_string()),
                     ),
                 }
             },

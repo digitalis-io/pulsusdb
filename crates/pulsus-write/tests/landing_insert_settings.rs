@@ -201,6 +201,33 @@ async fn a_server_exception_after_the_block_was_sent_is_uncertain() {
     );
 }
 
+/// Issue #1107: the server read the whole insert and closed the connection
+/// without an answer, so the block may be stored.
+#[tokio::test]
+async fn an_insert_read_whole_and_never_answered_is_uncertain() {
+    for rows in [1, 200_000] {
+        let mock = MockChInsert::start(DescribeAnswer::Ok, InsertAnswer::Close);
+        let client = ChClient::new(mock.conn_config())
+            .await
+            .expect("connect to the mock");
+        let block: Vec<OneCol> = (0..rows).map(|v| OneCol { v }).collect();
+        let err = client
+            .insert_block_with("t", &block, &landing_settings())
+            .await
+            .expect_err("the insert is never answered");
+        assert!(
+            matches!(err, ChError::InsertUncertain(_)),
+            "{rows} rows: {err:?}"
+        );
+        let inserts = mock
+            .requests()
+            .iter()
+            .filter(|r| r.complete && r.body.starts_with("INSERT INTO"))
+            .count();
+        assert_eq!(inserts, 1, "{rows} rows: the insert was read once");
+    }
+}
+
 /// **A RETRYABLE failure proven to precede transmission keeps its own
 /// class.** The vendored client fetches the target's column metadata before
 /// it opens the insert request, so an exception there is answered with none
@@ -297,6 +324,36 @@ async fn a_client_deadline_during_the_metadata_read_is_a_pre_send_failure() {
         "no insert was ever opened: {:?}",
         mock.requests()
     );
+}
+
+/// Issue #1107: the server is away and the target's columns are already
+/// known, so the first thing sent would be the insert itself. Its connection
+/// is refused, so nothing was sent.
+#[tokio::test]
+async fn an_insert_whose_connection_is_refused_was_never_sent() {
+    // One row fits the client's 256 KiB buffer; 200,000 rows of 8 bytes are
+    // sent in several pieces, and the failure meets one of them. Each size
+    // has its own client: a client that has failed once checks the
+    // connection before the next insert.
+    for rows in [1, 200_000] {
+        let mock = MockChInsert::start(DescribeAnswer::Ok, InsertAnswer::Ok);
+        let client = ChClient::new(mock.conn_config())
+            .await
+            .expect("connect to the mock");
+        client
+            .insert_block_with("t", &[OneCol { v: 7 }], &landing_settings())
+            .await
+            .expect("the first insert is stored");
+        drop(mock);
+
+        let block: Vec<OneCol> = (0..rows).map(|v| OneCol { v }).collect();
+        let err = client
+            .insert_block_with("t", &block, &landing_settings())
+            .await
+            .expect_err("nothing listens any more");
+        assert!(matches!(err, ChError::Io(_)), "{rows} rows: {err:?}");
+        assert!(err.is_retryable(), "{rows} rows: {err:?}");
+    }
 }
 
 /// **The same deadline firing once the insert request is open IS

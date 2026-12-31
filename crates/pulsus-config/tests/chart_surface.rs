@@ -573,7 +573,17 @@ fn with_value(
 /// parsed and validated, with the server's message when it refuses.
 fn server_verdict(path: &str, v: &serde_norway::Value) -> Result<(), String> {
     let doc = with_value(&serde_norway::Value::Mapping(Default::default()), path, v);
-    let cfg = serde_norway::from_value::<Config>(doc).map_err(|e| e.to_string())?;
+    let mut cfg = serde_norway::from_value::<Config>(doc).map_err(|e| e.to_string())?;
+    // The queue must hold the largest push (issue #1107), and a schema cannot
+    // compare two keys: whichever is probed, the other is set to allow it.
+    match path {
+        "writer.batch_bytes" => {
+            cfg.writer.ingest_queue_bytes =
+                pulsus_config::ByteSize(pulsus_config::INGEST_QUEUE_BYTES_CEILING);
+        }
+        "writer.ingest_queue_bytes" => cfg.writer.batch_bytes = pulsus_config::ByteSize(1),
+        _ => {}
+    }
     pulsus_config::validate(&cfg).map_err(|e| e.to_string())
 }
 
