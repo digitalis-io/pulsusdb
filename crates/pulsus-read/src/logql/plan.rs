@@ -6992,15 +6992,35 @@ mod tests {
             "{}",
             got[0].fragment.as_sql()
         );
-        // A duration literal is converted by our unit parser, not by
-        // re-reading the text: `250ms` is 0.25 seconds.
-        let sp = streams_sp(r#"{service_name="a"} | json | took > 250ms"#);
+        // A size literal is converted by our unit parser, not by
+        // re-reading the text.
+        let sp = streams_sp(r#"{service_name="a"} | json | took > 5KB"#);
         let got = compile_parsed_label_filters(&sp.pipeline);
         assert_eq!(got.len(), 1);
         assert!(
-            got[0].fragment.as_sql().contains("> 0.25 OR"),
+            got[0].fragment.as_sql().contains("> 5000.0 OR"),
             "{}",
             got[0].fragment.as_sql()
+        );
+        // A duration is not served: a JSON number has no
+        // unit, and the evaluator keeps such a line with its error.
+        assert_eq!(
+            parsed_count(r#"{service_name="a"} | json | took > 250ms"#),
+            0
+        );
+    }
+
+    /// A negative threshold is the same statement as a
+    /// positive one, with another number.
+    #[test]
+    fn a_negative_threshold_reaches_the_statement() {
+        let sp = streams_sp(r#"{app="freezer"} | json | temperature < -5"#);
+        let got = compile_parsed_label_filters(&sp.pipeline);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].fragment.as_sql(),
+            "(JSONType(body, 'temperature') NOT IN ('Int64','UInt64','Double') OR \
+             JSONExtractFloat(body, 'temperature') < -5.0 OR structured_metadata != '')"
         );
     }
 

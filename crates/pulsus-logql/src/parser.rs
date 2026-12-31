@@ -1738,7 +1738,9 @@ fn parse_grouping(cursor: &mut Cursor<'_>) -> Result<Grouping, LogQlError> {
 #[cfg(test)]
 mod tests {
     use super::{MAX_QUERY_SPAN_HOURS, MAX_QUERY_SPAN_NS};
+    use crate::ast::{BinOp, CompareOp, Expr, LabelFilterExpr, MetricExpr, NumericLiteral, Stage};
     use crate::error::LogQlError;
+    use crate::walk::Child;
 
     /// [`is_kw`] compares `name` case-insensitively against a `want` that
     /// must already be lowercase — a mixed-case `want` would silently
@@ -1785,6 +1787,108 @@ mod tests {
             "keyword literals must be lowercase (is_kw folds the INPUT, not the expectation):\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// Issue #1116: a label filter's number may carry a sign, and its
+    /// duration a minus written directly against it.
+    #[test]
+    fn a_label_filter_takes_a_signed_number() {
+        let number = |raw: &str| NumericLiteral::Number(raw.to_string());
+        let duration = |raw: &str| NumericLiteral::DurationOrBytes(raw.to_string());
+        let mut cases: Vec<(String, CompareOp, NumericLiteral)> = [
+            ("==", CompareOp::Eq),
+            ("=", CompareOp::Eq),
+            ("!=", CompareOp::Neq),
+            (">", CompareOp::Gt),
+            (">=", CompareOp::Gte),
+            ("<", CompareOp::Lt),
+            ("<=", CompareOp::Lte),
+        ]
+        .into_iter()
+        .map(|(written, op)| (format!("{written} -5"), op, number("-5")))
+        .collect();
+        for (written, literal) in [
+            ("< -5.5", number("-5.5")),
+            ("< +5", number("5")),
+            ("< - 5", number("-5")),
+            ("<-5", number("-5")),
+            ("< -5s", duration("-5s")),
+            ("< -1m30s", duration("-1m30s")),
+        ] {
+            cases.push((written.to_string(), CompareOp::Lt, literal));
+        }
+        for (written, want_op, want_literal) in cases {
+            let query = format!(r#"{{app="freezer"}} | json | temperature {written}"#);
+            let parsed = crate::parse(&query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            let Expr::Log(log) = &parsed else {
+                panic!("{query}: not a log query")
+            };
+            let Some(Stage::LabelFilter(LabelFilterExpr::Compare { op, rhs, .. })) =
+                log.pipeline.last()
+            else {
+                panic!("{query}: no comparison")
+            };
+            assert_eq!((op, rhs), (&want_op, &want_literal), "{query}");
+            let rendered = parsed.to_string();
+            let again =
+                crate::parse(&rendered).unwrap_or_else(|error| panic!("{rendered}: {error}"));
+            assert_eq!(again, parsed, "{rendered}");
+        }
+    }
+
+    /// Issue #1116: the same sign on a bare number of a metric query, which
+    /// may also be the first thing written.
+    #[test]
+    fn a_metric_query_takes_a_signed_number() {
+        let count = r#"count_over_time({app="freezer"}[1h])"#;
+        let literal = |raw: &str| MetricExpr::Literal(raw.to_string());
+        let parsed_count = || match crate::parse(count) {
+            Ok(Expr::Metric(metric)) => metric,
+            other => panic!("{count}: {other:?}"),
+        };
+        for (query, want_op, want_left, want_right) in [
+            (format!("{count} * -1"), BinOp::Mul, None, Some("-1")),
+            (format!("-1 * {count}"), BinOp::Mul, Some("-1"), None),
+            (format!("{count} < -5"), BinOp::Lt, None, Some("-5")),
+            (format!("{count} + +5"), BinOp::Add, None, Some("5")),
+            ("5 - -3".to_string(), BinOp::Sub, Some("5"), Some("-3")),
+            // No sign here: the minus is the operator.
+            (format!("{count} -5"), BinOp::Sub, None, Some("5")),
+        ] {
+            let operand = |raw: Option<&str>| Child::new(raw.map_or_else(parsed_count, literal));
+            let parsed = crate::parse(&query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            let want = Expr::Metric(MetricExpr::Binary {
+                op: want_op,
+                modifier: Default::default(),
+                lhs: operand(want_left),
+                rhs: operand(want_right),
+            });
+            assert_eq!(parsed, want, "{query}");
+            let rendered = parsed.to_string();
+            let again =
+                crate::parse(&rendered).unwrap_or_else(|error| panic!("{rendered}: {error}"));
+            assert_eq!(again, parsed, "{rendered}");
+        }
+        let alone = crate::parse("-5").unwrap_or_else(|error| panic!("-5: {error}"));
+        assert_eq!(alone, Expr::Metric(literal("-5")));
+    }
+
+    /// Issue #1116: where a sign has no meaning it stays refused.
+    #[test]
+    fn a_sign_stays_refused_where_the_reference_refuses_it() {
+        for query in [
+            r#"{app="freezer"} | json | delay < - 5s"#,
+            r#"{app="freezer"} | json | delay < +5s"#,
+            r#"{app="freezer"} | json | temperature < --5"#,
+            r#"{app="freezer"} | json | temperature < -(5)"#,
+            "vector(-1)",
+            r#"-sum(count_over_time({app="freezer"}[1h]))"#,
+        ] {
+            assert!(
+                matches!(crate::parse(query), Err(LogQlError::UnexpectedToken { .. })),
+                "{query}"
+            );
+        }
     }
 
     /// **The 5-year rule on both duration literals** (issue #343, owner

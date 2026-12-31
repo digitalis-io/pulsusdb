@@ -986,15 +986,16 @@ fn the_config_delta_file_list_matches_the_corpus_headers() {
 /// unreachable, and its `eval_fail` rows land under `our-error-text`. And
 /// it moves the `b23_json_raw_read.test` rows whose
 /// line is not a JSON text from permitted to `pinned-divergence`.
-const TOTAL_DIRECTIVES: usize = 1_817;
+const TOTAL_DIRECTIVES: usize = 1_829;
 
 /// What the provenance markers ALLOW a replay to compare. Named
 /// `REPLAYABLE` until the live leg existed, which was wrong: most of
 /// these cannot be reached at all. See the module docs.
 /// Issue #624 moved the `rate_counter` rows of `b3_metric_range.test`,
 /// `b11_rate_divisor.test` and `b6_combinations.test` from permitted to
-/// `pinned-divergence`.
-const PROVENANCE_PERMITS: usize = 1_301;
+/// `pinned-divergence`. Issue #1116 added captured rows to
+/// `b1_parsers_filters.test`, `b3_metric_range.test` and `b5_binops.test`.
+const PROVENANCE_PERMITS: usize = 1_313;
 
 /// What the live leg can PHYSICALLY compare today. The gap to
 /// `PROVENANCE_PERMITS` is enumerated by
@@ -1041,7 +1042,7 @@ const PROVENANCE_PERMITS: usize = 1_301;
 /// states no quantity in prose, by
 /// `check_f_marked_regions_state_no_corpus_count` — and lives in
 /// `PROVENANCE.md`'s issue #388 section instead.
-const REACHABLE: usize = 324;
+const REACHABLE: usize = 329;
 
 /// Issue #406 moved `differential_metric_reducers.test`'s `eval_ordered`
 /// rows off that file's `ported(...)` default onto
@@ -1078,7 +1079,7 @@ not a capture claim (ported)=23, our-error-text (eval_fail)=175, pinned-divergen
 /// `b3_metric_range.test`, `b11_rate_divisor.test` and
 /// `b6_combinations.test`, all metric queries, out of this gap.
 const UNREACHABLE_BY_REASON: &str = "absolute-timestamp (template corpus)=689, \
-metric query (slice: streams only)=277, range/matrix eval (slice: instant only)=11";
+metric query (slice: streams only)=284, range/matrix eval (slice: instant only)=11";
 // corpus-counts: end (replay-coverage-constants)
 
 /// **How far back the reference will still SERVE a pushed entry** —
@@ -1173,8 +1174,8 @@ const MIN_GAP_SECS: u64 = 20;
 /// added `b27_logfmt_token_scan.test`'s and `b28_reserved_names.test`'s
 /// streams cases, single-entry cases each costing `MIN_GAP_SECS`, and
 /// removed the `b23_json_raw_read.test` rows that became divergences.
-/// Against [`PLACEMENT_BUDGET_SECS`] that is now 7365/9400 s, i.e.
-/// 78.4% occupied.
+/// Against [`PLACEMENT_BUDGET_SECS`] that is now 7478/9400 s, i.e.
+/// 79.6% occupied.
 ///
 /// **What it replaces, and why the unit changed.** The retired
 /// `MAX_REACHABLE_ROWS` was a ROW ceiling,
@@ -1183,7 +1184,7 @@ const MIN_GAP_SECS: u64 = 20;
 /// scarce resource: seconds were, and a fixed slot billed 146 zero-span
 /// cases at the widest case's rate. Counting the seconds directly is
 /// what turned thirteen rows over a ceiling into 38% of a budget free.
-const PLACED_SPAN_SECS: u64 = 7_365;
+const PLACED_SPAN_SECS: u64 = 7_478;
 
 /// What the measured horizon holds once the run's own wall clock and one
 /// trailing gap are set aside — the same shape as the retired
@@ -1215,7 +1216,7 @@ const REMAINING_SECS: u64 = PLACEMENT_BUDGET_SECS - PLACED_SPAN_SECS;
 /// The free budget expressed in the cheapest row there is, because that
 /// is the question a corpus author actually asks. A zero-span row costs
 /// [`MIN_GAP_SECS`] and nothing else, so the free budget buys
-/// 101 more zero-span rows; a wide row costs twice its own span
+/// 96 more zero-span rows; a wide row costs twice its own span
 /// and buys fewer.
 ///
 /// The retired `REMAINING_SLOTS` doc said, of the fixed-slot scheme:

@@ -2024,7 +2024,7 @@ fn check_f_quoted_template_corpus_counts_match_the_corpus() {
 /// `b11_rate_divisor.test` and `b6_combinations.test` off their files'
 /// `captured` default onto `divergence(rate-counter-window-anchored)`:
 /// their values are derived from that ledger entry's arithmetic.
-const CAPTURED: usize = 1_655;
+const CAPTURED: usize = 1_667;
 /// Issue #343 added `b19_offset.test`: hand-derived from the semantics
 /// measured on that issue, over a fixture authored here rather than taken
 /// from the container, so they are `derived` and not `captured`. Its
@@ -2063,8 +2063,10 @@ const PORTED: usize = 26;
 /// #277 by `b21_variant_series_cap.test`'s, issue #400's second stage by
 /// `b25_re2_reject_parity.test`'s, and issue #388 by the rows of
 /// `b25_pattern_expr_reject.test` and `b26_json_expr.test`, and issue #507
-/// by `b27_logfmt_token_scan.test` and `b28_reserved_names.test`.
-const TOTAL: usize = 1_817;
+/// by `b27_logfmt_token_scan.test` and `b28_reserved_names.test`, and issue
+/// #1116 by signed-number rows in `b1_parsers_filters.test`,
+/// `b3_metric_range.test` and `b5_binops.test`.
+const TOTAL: usize = 1_829;
 // corpus-counts: end (provenance-corpus-constants)
 
 // ---------------------------------------------------------------------

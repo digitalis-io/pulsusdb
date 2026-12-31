@@ -8931,6 +8931,65 @@ mod tests {
         }
     }
 
+    /// Issue #1116: a duration literal and a label's value convert to the
+    /// same bits, so a filter finds the value it is written with.
+    #[test]
+    fn a_duration_filter_finds_its_own_value() {
+        let mut differ = Vec::new();
+        for unit in ["us", "ms", "s", "m"] {
+            for number in 1..1000 {
+                for sign in ["", "-"] {
+                    let text = format!("{sign}{number}{unit}");
+                    let literal = match classify_numeric_literal(&NumericLiteral::DurationOrBytes(
+                        text.clone(),
+                    )) {
+                        Ok((UnitKind::Duration, seconds)) => Some(seconds.to_bits()),
+                        _ => None,
+                    };
+                    let value = convert_label_value(UnitKind::Duration, &text).map(f64::to_bits);
+                    if literal.is_none() || literal != value {
+                        differ.push(text);
+                    }
+                }
+            }
+        }
+        assert!(
+            differ.is_empty(),
+            "{} durations, {} of them without a sign: {:?}",
+            differ.len(),
+            differ.iter().filter(|text| !text.starts_with('-')).count(),
+            &differ[..differ.len().min(12)]
+        );
+        // A day or a week is written in a query only, and without a sign.
+        for (text, seconds) in [("1d", 86_400.0), ("1w", 604_800.0)] {
+            let literal = NumericLiteral::DurationOrBytes(text.to_string());
+            assert!(
+                matches!(classify_numeric_literal(&literal), Ok((UnitKind::Duration, got)) if got == seconds),
+                "{text}"
+            );
+            let signed = NumericLiteral::DurationOrBytes(format!("-{text}"));
+            assert!(classify_numeric_literal(&signed).is_err(), "-{text}");
+        }
+    }
+
+    /// Issue #1116: a size takes no sign. The query parses, and its
+    /// compilation names the literal.
+    #[test]
+    fn a_negative_size_is_refused_by_name() {
+        let query = r#"{app="freezer"} | json | size < -5KB"#;
+        let parsed = pulsus_logql::parse(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        let pulsus_logql::Expr::Log(log) = parsed else {
+            panic!("{query}: not a log query")
+        };
+        let error = CompiledPipeline::compile(&log.pipeline).expect_err("a refusal");
+        assert!(
+            error
+                .to_string()
+                .contains(r#"literal "-5KB" is neither a duration nor a bytes quantity"#),
+            "{error}"
+        );
+    }
+
     #[test]
     fn bytes_value_folds_unicode_suffix_like_go_to_lower() {
         // #226 v5 Finding A: Go `strings.ToLower` folds the Kelvin sign

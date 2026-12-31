@@ -217,6 +217,68 @@ eval instant at 60s {service_name="lf-mbge"} | logfmt | size >= 1MB
 clear
 
 # =====================================================================
+# signed numbers, and a duration equal to itself (issue #1116)
+# =====================================================================
+
+# --- a negative integer; the unreadable line keeps its error -----------
+load
+  {env="prod", service_name="neg-int"}
+  0s  {"temperature":-10}
+  1s  {"temperature":-5}
+  2s  {"temperature":5}
+  3s  {"temperature":"n/a"}
+
+eval instant at 60s {service_name="neg-int"} | json | temperature < -5
+  {env="prod", service_name="neg-int", temperature="-10"}  0s  {"temperature":-10}
+  {__error__="LabelFilterErr", __error_details__="strconv.ParseFloat: parsing \"n/a\": invalid syntax", env="prod", service_name="neg-int", temperature="n/a"}  3s  {"temperature":"n/a"}
+
+clear
+
+# --- a negative decimal (boundary is inclusive) ------------------------
+load
+  {env="prod", service_name="neg-dec"}
+  0s  {"drift":-10.5}
+  1s  {"drift":-5.5}
+  2s  {"drift":5.5}
+  3s  {"drift":"n/a"}
+
+eval instant at 60s {service_name="neg-dec"} | json | drift >= -5.5
+  {drift="-5.5", env="prod", service_name="neg-dec"}  1s  {"drift":-5.5}
+  {drift="5.5", env="prod", service_name="neg-dec"}  2s  {"drift":5.5}
+  {__error__="LabelFilterErr", __error_details__="strconv.ParseFloat: parsing \"n/a\": invalid syntax", drift="n/a", env="prod", service_name="neg-dec"}  3s  {"drift":"n/a"}
+
+clear
+
+# --- a negative duration -----------------------------------------------
+load
+  {env="prod", service_name="neg-dur"}
+  0s  {"delay":"-10s"}
+  1s  {"delay":"-5s"}
+  2s  {"delay":"5s"}
+  3s  {"delay":"n/a"}
+
+eval instant at 60s {service_name="neg-dur"} | json | delay < -5s
+  {delay="-10s", env="prod", service_name="neg-dur"}  0s  {"delay":"-10s"}
+  {__error__="LabelFilterErr", __error_details__="time: invalid duration \"n/a\"", delay="n/a", env="prod", service_name="neg-dur"}  3s  {"delay":"n/a"}
+
+clear
+
+# --- a duration finds its own value, with and without a sign -----------
+load
+  {env="prod", service_name="dur-self"}
+  0s  {"delay":"9ms"}
+  1s  {"delay":"-9ms"}
+  2s  {"delay":"10ms"}
+
+eval instant at 60s {service_name="dur-self"} | json | delay == 9ms
+  {delay="9ms", env="prod", service_name="dur-self"}  0s  {"delay":"9ms"}
+
+eval instant at 60s {service_name="dur-self"} | json | delay == -9ms
+  {delay="-9ms", env="prod", service_name="dur-self"}  1s  {"delay":"-9ms"}
+
+clear
+
+# =====================================================================
 # regexp parser (named captures)
 # =====================================================================
 

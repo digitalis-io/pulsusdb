@@ -13090,6 +13090,111 @@ async fn a_filter_after_a_targeted_parser_returns_what_the_evaluator_returns() {
     drop_db_624(&admin, &db).await;
 }
 
+/// **Issue #1116: a duration filter keeps a plain JSON number, and a
+/// negative threshold is judged in the database.** The lines are stored
+/// without metadata, the one case in which the statement's condition can
+/// remove a row. `{"delay":1}` has no unit, so the line comes back with its
+/// error whatever the comparison.
+#[tokio::test]
+async fn a_duration_filter_keeps_a_plain_number() {
+    skip_unless_live!();
+    let (admin, db) = fresh_db_624(pulsus_testkit::test_db(&format!(
+        "pulsus_read_it_qlg_1116_{}",
+        uuid::Uuid::new_v4().simple()
+    )))
+    .await;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let sec = 1_000_000_000i64;
+    let fingerprint = 9700u64;
+    let labels = r#"{"app":"freezer","service_name":"freezer"}"#;
+    land_stream_624(&admin, &db, base_ns, fingerprint, "freezer", labels).await;
+    let stored = [
+        r#"{"delay":1}"#,
+        r#"{"delay":10}"#,
+        r#"{"delay":"9ms"}"#,
+        r#"{"temperature":-10}"#,
+        r#"{"temperature":-5}"#,
+        r#"{"temperature":5}"#,
+    ];
+    for (index, line) in stored.iter().enumerate() {
+        // A read leaves out its own start, so no line is there.
+        let at_ns = base_ns + (index as i64 + 1) * sec;
+        land_line_624(&admin, &db, fingerprint, "freezer", at_ns, line, "").await;
+    }
+    let params = QueryParams {
+        spec: QuerySpec::Range {
+            start_ns: base_ns,
+            end_ns: base_ns + 120 * sec,
+            step_ns: 60_000_000_000,
+        },
+        limit: 100,
+        direction: Direction::Forward,
+    };
+    let unreadable = [(0, true), (1, true)];
+    // The filter, the lines it answers with the error or without, its condition.
+    type Case<'a> = (&'a str, &'a [(usize, bool)], Option<&'a str>);
+    let cases: [Case<'_>; 4] = [
+        ("delay > 5s", &unreadable, None),
+        ("delay < -5s", &unreadable, None),
+        ("delay == 9ms", &[(0, true), (1, true), (2, false)], None),
+        (
+            "temperature < -5",
+            &[(3, false)],
+            Some("JSONExtractFloat(body, 'temperature') < -5.0"),
+        ),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    let mut comments: Vec<String> = Vec::new();
+    for (filter, want, _) in &cases {
+        let comment = format!("c1116-{}", uuid::Uuid::new_v4().simple());
+        comments.push(comment.clone());
+        let query = format!(r#"{{app="freezer"}} | json | {filter}"#);
+        let expr = match parse(&query) {
+            Ok(expr) => expr,
+            Err(error) => {
+                wrong.push(format!("{query}: {error}"));
+                continue;
+            }
+        };
+        let engine = LogQlEngine::new(
+            data_client(&db).await,
+            engine_config(&db, 64 * 1024 * 1024),
+            pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+        )
+        .with_query_log_comment(comment);
+        let items = match engine.query(&expr, &params).await {
+            Ok((QueryResult::Streams { items, .. }, _)) => items,
+            other => panic!("{query}: {:?}", other.map(|_| ())),
+        };
+        let mut got: Vec<(usize, bool)> = items
+            .iter()
+            .flat_map(|item| {
+                let failed = item.labels_json.contains(r#""__error__":"LabelFilterErr""#);
+                item.entries.iter().map(move |(_, body)| {
+                    let index = stored.iter().position(|line| line == body);
+                    (index.expect("a stored line"), failed)
+                })
+            })
+            .collect();
+        got.sort_unstable();
+        if got != *want {
+            wrong.push(format!("{query}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let logged = logged_624(&admin, &comments).await;
+    for ((filter, _, condition), comment) in cases.iter().zip(&comments) {
+        let statements = logged.get(comment).cloned().unwrap_or_default();
+        assert!(!statements.is_empty(), "{filter}: no statement logged");
+        let has = |text: &str| statements.iter().any(|row| row.query.contains(text));
+        match condition {
+            Some(text) => assert!(has(text), "{filter}: no statement holds {text}"),
+            None => assert!(!has("JSONExtractFloat"), "{filter}: a condition was sent"),
+        }
+    }
+    drop_db_624(&admin, &db).await;
+}
+
 // ---------------------------------------------------------------------
 // Issue #624, parts 4 and 5: the `| unwrap` reducers, and instant queries
 // with a pipeline, in the database.
