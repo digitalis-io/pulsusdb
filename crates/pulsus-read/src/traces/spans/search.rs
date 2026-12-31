@@ -246,13 +246,21 @@ const CANDIDATES: &str = r"(SELECT (groupArray(trace_id), groupArray(keys))
             GROUP BY trace_id)) AS cand_keys,
      ";
 
+/// The traces the statement returns, as the detail read's relations read them.
+const TOP_TRACES: &str = "trace_id IN (SELECT arrayJoin(top.1))";
+
 /// The candidates' keys: their slice buckets and their window buckets.
 const KEYS_CANDIDATES: &str = "(SELECT arrayJoin(arrayConcat(arrayFlatten(arrayMap((t, ks) -> arrayMap(k -> (k, t), ks), cand.1, cand.2)), cand_keys)))";
+
+/// The condition that reads the `(bucket, trace_id)` pairs of `keys` alone.
+fn keyed_on(keys: &str) -> String {
+    format!("(intDiv(start_ns, 300000000000), trace_id) IN\n{keys}")
+}
 
 /// Fills `template`'s `{name}` placeholders in ONE pass over the template:
 /// a value is never scanned again, so a client's string literal spelled
 /// like a placeholder — `{limit}` inside a predicate — stays as written.
-fn fill(template: &str, values: &[(&str, &str)]) -> String {
+pub(super) fn fill(template: &str, values: &[(&str, &str)]) -> String {
     let by_name: HashMap<&str, &str> = values.iter().copied().collect();
     let mut out = String::with_capacity(template.len() * 2);
     let mut rest = template;
@@ -289,11 +297,14 @@ pub enum SearchFilter {
     /// A spanset holding a structural operator (issue #602 part 2b):
     /// `leaves`, the OR of its filters, picks a slice's candidates, the
     /// traces with a span they keep in the slice; `member` is its
-    /// membership, every relation reading the candidates' keys when sliced
-    /// and the window when not.
+    /// membership for the top read, every relation reading the candidates'
+    /// keys when sliced and the window when not.
     Structural {
         leaves: String,
         member: SpanPredicate,
+        /// The membership for the detail read, its relations reading the
+        /// returned traces alone (issue #1094).
+        returned: SpanPredicate,
     },
     /// A selector, `One`, `Tree` or `Structural`, then the `|` stages
     /// [`super::fold`] folds (issue #602 part 2a).
@@ -365,14 +376,14 @@ fn holds_and_guards(
         }
         SpansetExpr::Binary { op, lhs, rhs } => {
             let mut inner: Vec<Option<String>> = Vec::new();
-            let l = holds_and_guards(lhs, next, &mut inner);
-            let r = holds_and_guards(rhs, next, &mut inner);
+            let left = holds_and_guards(lhs, next, &mut inner);
+            let right = holds_and_guards(rhs, next, &mut inner);
             let joined = match op {
-                BoolOp::And => format!("({l} AND {r})"),
-                BoolOp::Or => format!("({l} OR {r})"),
+                BoolOp::And => format!("({left} AND {right})"),
+                BoolOp::Or => format!("({left} OR {right})"),
             };
-            for g in inner {
-                guards.push(match (op, g) {
+            for guard in inner {
+                guards.push(match (op, guard) {
                     (BoolOp::And, Some(g)) => Some(format!("{joined} AND {g}")),
                     (BoolOp::And, None) => Some(joined.clone()),
                     (BoolOp::Or, g) => g,
@@ -398,15 +409,15 @@ pub fn compile_search_filter(
     filters_of(spanset, &mut filters)?;
     let predicates: Vec<SpanPredicate> = filters
         .iter()
-        .map(|f| {
-            let body = body_of(f);
-            let p = compile_span_predicate_in(&body, ctx)?;
-            Ok(p.with_hints(&super::attr_index::index_hints(&body, ctx.indexed)))
+        .map(|filter| {
+            let body = body_of(filter);
+            let predicate = compile_span_predicate_in(&body, ctx)?;
+            Ok(predicate.with_hints(&super::attr_index::index_hints(&body, ctx.indexed)))
         })
         .collect::<Result<_, PlanError>>()?;
     if let (SpansetExpr::Filter(_), [_]) = (spanset, predicates.as_slice()) {
-        let p = predicates.into_iter().next().expect("one filter");
-        return Ok(SearchFilter::One(p));
+        let predicate = predicates.into_iter().next().expect("one filter");
+        return Ok(SearchFilter::One(predicate));
     }
     let mut next = 0;
     let mut guards = Vec::new();
@@ -420,7 +431,7 @@ pub fn compile_search_filter(
 
 /// The search statement (`sql-schema.md` §5.2, ungrouped, its top-K over
 /// the whole window; [`search_sql_at`] reads a slice): the newest `limit`
-/// traces with a span `f` keeps, their matched spans capped at `spss`,
+/// traces with a span `filter` keeps, their matched spans capped at `spss`,
 /// each carrying `proj`'s values, and their roots. `limit` and `spss` are
 /// the request's, already validated positive by the caller. Issue it with
 /// `final = 1` when [`keeps_final`] says so, and without it otherwise: its
@@ -439,8 +450,8 @@ pub fn search_sql(
     tenant: &TenantTerm,
     spans_table: &str,
     traces_table: &str,
-    w: WindowSql,
-    f: &SearchFilter,
+    window: WindowSql,
+    filter: &SearchFilter,
     proj: &Projection,
     limit: u32,
     spss: u32,
@@ -449,9 +460,9 @@ pub fn search_sql(
         tenant,
         spans_table,
         traces_table,
-        w,
+        window,
         None,
-        f,
+        filter,
         proj,
         limit,
         spss,
@@ -459,27 +470,27 @@ pub fn search_sql(
 }
 
 /// [`search_sql`], a [`SearchFilter::One`]'s top-K reading `slice`, the
-/// newest part of `w`, when one is given (issue #595).
+/// newest part of `window`, when one is given (issue #595).
 #[allow(clippy::too_many_arguments)]
 pub fn search_sql_at(
     tenant: &TenantTerm,
     spans_table: &str,
     traces_table: &str,
-    w: WindowSql,
+    window: WindowSql,
     slice: Option<WindowSql>,
-    f: &SearchFilter,
+    filter: &SearchFilter,
     proj: &Projection,
     limit: u32,
     spss: u32,
 ) -> String {
-    let keeps = keeps_final(f, proj);
+    let keeps = keeps_final(filter, proj);
     search_sql_kept(
         tenant,
         spans_table,
         traces_table,
-        w,
+        window,
         slice,
-        f,
+        filter,
         proj,
         limit,
         spss,
@@ -491,17 +502,17 @@ pub fn search_sql_at(
 /// reads the nested-set numbering — a predicate does, the projection does
 /// or a `by()` key is a numbered intrinsic. Every other statement keeps one
 /// row per span identity itself, [`super::distinct_spans`].
-pub fn keeps_final(f: &SearchFilter, proj: &Projection) -> bool {
-    let keyed = match f {
-        SearchFilter::Pipeline { fold, .. } => fold.keys.iter().any(|k| {
-            k.sql
+pub fn keeps_final(filter: &SearchFilter, proj: &Projection) -> bool {
+    let keyed = match filter {
+        SearchFilter::Pipeline { fold, .. } => fold.keys.iter().any(|key| {
+            key.sql
                 .values
                 .iter()
                 .any(|v| matches!(v, KeyValues::Numbered(_)))
         }),
         _ => false,
     };
-    f.predicates().iter().any(|p| p.reads_numbering()) || proj.reads_numbers() || keyed
+    filter.predicates().iter().any(|p| p.reads_numbering()) || proj.reads_numbers() || keyed
 }
 
 /// [`search_sql_at`], `keeps` deciding whether the span reads are left to
@@ -511,17 +522,17 @@ fn search_sql_kept(
     tenant: &TenantTerm,
     spans_table: &str,
     traces_table: &str,
-    w: WindowSql,
+    window: WindowSql,
     slice: Option<WindowSql>,
-    f: &SearchFilter,
+    filter: &SearchFilter,
     proj: &Projection,
     limit: u32,
     spss: u32,
     keeps: bool,
 ) -> String {
-    for p in f.predicates() {
+    for predicate in filter.predicates() {
         assert!(
-            p.composes_with(w),
+            predicate.composes_with(window),
             "search_sql: the predicate was compiled for a different window"
         );
     }
@@ -535,30 +546,36 @@ fn search_sql_kept(
         ],
     );
     let (time, bucket, day) = (
-        w.span_time_clause(),
-        w.span_bucket_clause(),
-        w.span_day_clause(),
+        window.span_time_clause(),
+        window.span_bucket_clause(),
+        window.span_day_clause(),
     );
     let (limit_text, spss_text, projection) = (limit.to_string(), spss.to_string(), proj.sql());
     // Issue #594 part 1: one per-trace scalar for every filter's leaves.
-    let predicates = f.predicates();
+    let predicates = filter.predicates();
     let trace_leaves: Vec<&TraceLeaf> = predicates.iter().flat_map(|p| p.trace_leaves()).collect();
     let child_counts = predicates.iter().any(|p| p.reads_child_counts());
     // Issue #594 part 2: the numbering, scoped per read.
     let numbered = predicates.iter().any(|p| p.reads_numbering());
-    let top_w = slice.unwrap_or(w);
-    let mut scalars = per_trace_sql(tenant, &trace_leaves, child_counts, w, traces_table);
+    let top_w = slice.unwrap_or(window);
+    let mut scalars = per_trace_sql(tenant, &trace_leaves, child_counts, window, traces_table);
     // Issue #594 part 3: the per-trace values read as operands, over the
     // traces reaching the part of the window the top-K reads.
     let mut values: Vec<TraceValue> = Vec::new();
-    for v in predicates.iter().flat_map(|p| p.trace_values()) {
-        if !values.contains(v) {
-            values.push(*v);
+    for value in predicates.iter().flat_map(|p| p.trace_values()) {
+        if !values.contains(value) {
+            values.push(*value);
         }
     }
-    scalars.push_str(&trace_values_sql(tenant, &values, top_w, w, traces_table));
+    scalars.push_str(&trace_values_sql(
+        tenant,
+        &values,
+        top_w,
+        window,
+        traces_table,
+    ));
     if numbered {
-        scalars.push_str(&keys_sql(tenant, top_w, w, traces_table));
+        scalars.push_str(&keys_sql(tenant, top_w, window, traces_table));
     }
     let (scope_top, scope_detail, after_top) = if numbered {
         (SCOPE_TOP, SCOPE_DETAIL, after_top_sql(tenant, spans_table))
@@ -566,7 +583,7 @@ fn search_sql_kept(
         (
             "",
             "",
-            returned_numbers_sql(tenant, spans_table, traces_table, w),
+            returned_numbers_sql(tenant, spans_table, traces_table, window),
         )
     } else {
         ("", "", String::new())
@@ -586,9 +603,9 @@ fn search_sql_kept(
         ("trace_read", &trace_read),
         ("traces", traces_table),
     ];
-    match f {
+    match filter {
         SearchFilter::One(p) => {
-            let top = slice.unwrap_or(w);
+            let top = slice.unwrap_or(window);
             let (top_time, top_bucket, top_day) = (
                 top.span_time_clause(),
                 top.span_bucket_clause(),
@@ -601,9 +618,9 @@ fn search_sql_kept(
                         WINDOW_KEYS,
                         &[
                             ("tenant", tenant.as_str()),
-                            ("within", &w.bucket_within("k")),
+                            ("within", &window.bucket_within("k")),
                             ("traces", traces_table),
-                            ("days", &w.per_trace_day_clause()),
+                            ("days", &window.per_trace_day_clause()),
                         ],
                     ),
                     KEYS_SLICED,
@@ -648,7 +665,7 @@ fn search_sql_kept(
             let tree = matches!(**selector, SearchFilter::Tree { .. });
             let structural = matches!(**selector, SearchFilter::Structural { .. });
             let candidate = tree || structural || fold.filters_traces();
-            let top = slice.unwrap_or(w);
+            let top = slice.unwrap_or(window);
             let (top_time, top_bucket, top_day) = (
                 top.span_time_clause(),
                 top.span_bucket_clause(),
@@ -659,22 +676,22 @@ fn search_sql_kept(
                 SearchFilter::Tree {
                     filters, guards, ..
                 } => {
-                    let n = filters.len();
-                    let flags: Vec<String> = (1..=n)
+                    let count = filters.len();
+                    let flags: Vec<String> = (1..=count)
                         .map(|i| format!("({}) AS f{i}", filters[i - 1].sql()))
                         .collect();
                     let any_sql: Vec<String> =
                         filters.iter().map(|p| format!("({})", p.sql())).collect();
-                    let counts: Vec<String> = (1..=n)
+                    let counts: Vec<String> = (1..=count)
                         .map(|i| format!("max(f{i}) OVER (PARTITION BY trace_id) AS c{i}"))
                         .collect();
-                    let member: Vec<String> = (1..=n)
+                    let member: Vec<String> = (1..=count)
                         .map(|i| match &guards[i - 1] {
                             None => format!("f{i}"),
                             Some(g) => format!("(f{i} AND {g})"),
                         })
                         .collect();
-                    let names: String = (1..=n).map(|i| format!(", f{i}")).collect();
+                    let names: String = (1..=count).map(|i| format!(", f{i}")).collect();
                     (
                         any_sql.join(" OR "),
                         format!(", {}", flags.join(", ")),
@@ -700,7 +717,12 @@ fn search_sql_kept(
             // keeping one row per span identity computes every named column,
             // and a tree's flags, inside the wrap, and the fold reads them
             // by name.
+            let detail_sel = match &**selector {
+                SearchFilter::Structural { returned, .. } => returned.sql(),
+                _ => &sel,
+            };
             let base = |is_top: bool, keys_cond: &str| -> Src {
+                let sel = if is_top { sel.as_str() } else { detail_sel };
                 let scope = if is_top { scope_top } else { scope_detail };
                 let read = format!(
                     "{spans_table}\nWHERE {tenant} AND {keys_cond}{time}\n  AND {bucket}\n  AND {day}\n  AND ({sel})"
@@ -775,13 +797,13 @@ fn search_sql_kept(
                         ("top_bucket", &top_bucket),
                         ("top_day", &top_day),
                         ("predicate", &cand_sel),
-                        ("within", &w.bucket_within("k")),
+                        ("within", &window.bucket_within("k")),
                         ("traces", traces_table),
-                        ("days", &w.per_trace_day_clause()),
+                        ("days", &window.per_trace_day_clause()),
                     ],
                 );
                 fold.render(
-                    base(true, &format!("(intDiv(start_ns, 300000000000), trace_id) IN\n{KEYS_CANDIDATES}\n  AND ")),
+                    base(true, &format!("{}\n  AND ", keyed_on(KEYS_CANDIDATES))),
                     true,
                     limit,
                     spss,
@@ -797,24 +819,24 @@ fn search_sql_kept(
             } else {
                 format!(
                     "(SELECT trace_id FROM {traces_table} WHERE {tenant} AND {} AND last_start_ns >= {} AND start_ns <= {})",
-                    w.per_trace_day_clause(),
+                    window.per_trace_day_clause(),
                     top.first_included_ns(),
                     top.last_included_ns()
                 )
             };
-            for (j, k) in fold.keys.iter().enumerate() {
+            for (j, key) in fold.keys.iter().enumerate() {
                 if !fold.top_reads_lookup(j) {
                     continue;
                 }
-                for (n, v) in k.sql.values.iter().enumerate() {
+                for (value_index, value) in key.sql.values.iter().enumerate() {
                     let text = group_values_sql(
                         tenant,
-                        *v,
-                        w,
+                        *value,
+                        window,
                         spans_table,
                         traces_table,
                         KeyNames { top: true, key: j },
-                        n,
+                        value_index,
                     )
                     .replace("(SELECT arrayJoin(top.1))", &top_set);
                     candidates.push_str(text.trim_start_matches(",\n     "));
@@ -827,9 +849,9 @@ fn search_sql_kept(
                         WINDOW_KEYS,
                         &[
                             ("tenant", tenant.as_str()),
-                            ("within", &w.bucket_within("k")),
+                            ("within", &window.bucket_within("k")),
                             ("traces", traces_table),
-                            ("days", &w.per_trace_day_clause()),
+                            ("days", &window.per_trace_day_clause()),
                         ],
                     ),
                     KEYS_SLICED,
@@ -837,24 +859,21 @@ fn search_sql_kept(
                 _ => (String::new(), KEYS_WHOLE),
             };
             let mut group_values = String::new();
-            for (j, k) in fold.keys.iter().enumerate() {
-                for (n, v) in k.sql.values.iter().enumerate() {
+            for (j, key) in fold.keys.iter().enumerate() {
+                for (value_index, value) in key.sql.values.iter().enumerate() {
                     group_values.push_str(&group_values_sql(
                         tenant,
-                        *v,
-                        w,
+                        *value,
+                        window,
                         spans_table,
                         traces_table,
                         KeyNames { top: false, key: j },
-                        n,
+                        value_index,
                     ));
                 }
             }
             let detail = fold.render(
-                base(
-                    false,
-                    &format!("(intDiv(start_ns, 300000000000), trace_id) IN\n{keys}\n  AND "),
-                ),
+                base(false, &format!("{}\n  AND ", keyed_on(keys))),
                 false,
                 limit,
                 spss,
@@ -890,10 +909,6 @@ pub struct SearchStatement {
     projection: Projection,
     demands: Vec<String>,
     grouping: Option<Grouping>,
-    /// `Some(max_depth)` when the statement climbs (`>>`, `<<`, issue
-    /// #593 part 2): it is issued with `max_recursive_cte_evaluation_depth
-    /// = max_depth + 1`.
-    climb_depth: Option<u32>,
     /// Whether a predicate reads the nested-set numbering (issue #594 part
     /// 2).
     numbered: bool,
@@ -926,11 +941,6 @@ pub struct Grouping {
 impl SearchStatement {
     pub fn sql(&self) -> &str {
         &self.sql
-    }
-
-    /// The climb bound the statement carries, when it climbs.
-    pub fn climb_depth(&self) -> Option<u32> {
-        self.climb_depth
     }
 
     /// Whether a predicate reads the nested-set numbering (issue #594 part
@@ -1010,10 +1020,10 @@ fn pipeline_of<'a>(query: &'a Query, ctx: &PredicateCtx<'_>) -> Result<Pipeline<
                 let Some(body) = f.body.as_ref() else {
                     continue;
                 };
-                let p = compile_span_predicate_in(body, ctx)?;
+                let predicate = compile_span_predicate_in(body, ctx)?;
                 out.bodies.push(body);
                 out.fold.stages.push(Stage::Filter(out.fold.filters.len()));
-                out.fold.filters.push(p);
+                out.fold.filters.push(predicate);
             }
             PipelineStage::Filter(expr) => {
                 return Err(PlanError::TypeMismatch(format!(
@@ -1029,10 +1039,13 @@ fn pipeline_of<'a>(query: &'a Query, ctx: &PredicateCtx<'_>) -> Result<Pipeline<
                     KeyNames { top: true, key: j },
                 );
                 let FieldExpr::Field(field) = key else {
-                    let k = super::by_key::expression_key(key, ctx, detail)?;
+                    let compiled = super::by_key::expression_key(key, ctx, detail)?;
                     let top_sql = super::by_key::expression_key(key, ctx, top)?.sql;
                     out.fold.stages.push(Stage::By(j));
-                    out.fold.keys.push(Key { top_sql, ..k });
+                    out.fold.keys.push(Key {
+                        top_sql,
+                        ..compiled
+                    });
                     continue;
                 };
                 let (Some(sql), Some(top_sql)) = (
@@ -1160,7 +1173,7 @@ fn agg_of(
 /// part 2), an `AggDouble` as its raw bits, a duration as Go's duration
 /// text.
 pub(crate) fn aggregate_value(text: &str, value_type: &str) -> Result<GroupValue, String> {
-    let f = || {
+    let number = || {
         text.parse::<f64>()
             .map_err(|e| format!("aggregate {text:?}: {e}"))
     };
@@ -1170,12 +1183,12 @@ pub(crate) fn aggregate_value(text: &str, value_type: &str) -> Result<GroupValue
             text.parse()
                 .map_err(|e| format!("aggregate {text:?}: {e}"))?,
         ),
-        "AggDouble" => GroupValue::Double(f()?.to_bits()),
+        "AggDouble" => GroupValue::Double(number()?.to_bits()),
         "DurationI" => GroupValue::Str(crate::traces::values::go_duration_string(
             text.parse()
                 .map_err(|e| format!("duration {text:?}: {e}"))?,
         )),
-        "DurationF" => GroupValue::Str(crate::traces::values::go_duration_string(f()? as i64)),
+        "DurationF" => GroupValue::Str(crate::traces::values::go_duration_string(number()? as i64)),
         other => return Err(format!("an aggregate value of type {other} is not decoded")),
     })
 }
@@ -1244,22 +1257,28 @@ pub fn compile_search_sliced(
     let structural = super::structural::holds_structural(&query.spanset);
     // Issue #593: a spanset holding a structural operator is one
     // membership predicate. Issue #602 part 2b: sliced, its relations read
-    // the slice's candidates' keys alone.
-    let mut climb_depth = None;
+    // the slice's candidates' keys alone. Issue #1094: the detail read's
+    // read the returned traces alone.
     let selector = if structural {
-        let m = super::structural::compile_membership_in(
-            &query.spanset,
-            ctx,
-            spans_table,
-            max_depth,
-            slice.map(|_| KEYS_CANDIDATES),
-        )?;
-        if m.climbs {
-            climb_depth = Some(max_depth);
-        }
+        let candidates = slice.map(|_| keyed_on(KEYS_CANDIDATES));
+        let returned = match &candidates {
+            Some(keys) => format!("{keys} AND {TOP_TRACES}"),
+            None => TOP_TRACES.to_string(),
+        };
+        let member = |scope: Option<&str>| {
+            super::structural::compile_membership_in(
+                &query.spanset,
+                ctx,
+                spans_table,
+                max_depth,
+                scope,
+            )
+        };
+        let top = member(candidates.as_deref())?;
         SearchFilter::Structural {
-            leaves: m.leaves,
-            member: m.predicate,
+            leaves: top.leaves,
+            member: top.predicate,
+            returned: member(Some(&returned))?.predicate,
         }
     } else {
         compile_search_filter(&query.spanset, ctx)?
@@ -1292,10 +1311,10 @@ pub fn compile_search_sliced(
     bodies.extend(later.iter().copied());
     let projection = Projection::of_filters(&bodies, &selected, ctx)?;
     let mut demands: Vec<String> = Vec::new();
-    for p in filter.predicates() {
-        for m in p.demand_messages() {
-            if !demands.contains(m) {
-                demands.push(m.clone());
+    for predicate in filter.predicates() {
+        for message in predicate.demand_messages() {
+            if !demands.contains(message) {
+                demands.push(message.clone());
             }
         }
     }
@@ -1345,7 +1364,6 @@ pub fn compile_search_sliced(
         projection,
         demands,
         grouping,
-        climb_depth,
         numbered: numbered > 0,
         structural,
         climbing_only: super::structural::only_climbing_relations(&query.spanset),
@@ -1377,10 +1395,10 @@ fn every_leaf_false(expr: &FieldExpr) -> Option<bool> {
             lhs,
             rhs,
         } => {
-            let (l, r) = (every_leaf_false(lhs)?, every_leaf_false(rhs)?);
+            let (left, right) = (every_leaf_false(lhs)?, every_leaf_false(rhs)?);
             Some(match op {
-                BoolOp::And => l && r,
-                BoolOp::Or => l || r,
+                BoolOp::And => left && right,
+                BoolOp::Or => left || right,
             })
         }
         FieldExpr::Unary {
@@ -1406,7 +1424,7 @@ fn trace_comparison(expr: &FieldExpr) -> Option<(Intrinsic, ComparisonOp, &Value
     else {
         return None;
     };
-    let trace_level = |f: &FieldExpr| match f {
+    let trace_level = |operand: &FieldExpr| match operand {
         FieldExpr::Field(Field::Intrinsic(
             i @ (Intrinsic::TraceDuration | Intrinsic::RootName | Intrinsic::RootServiceName),
         )) => Some(*i),
@@ -1432,10 +1450,10 @@ fn trace_having(expr: &FieldExpr) -> Result<String, PlanError> {
             lhs,
             rhs,
         } => {
-            let (l, r) = (trace_having(lhs)?, trace_having(rhs)?);
+            let (left, right) = (trace_having(lhs)?, trace_having(rhs)?);
             Ok(match op {
-                BoolOp::And => format!("({l}) AND ({r})"),
-                BoolOp::Or => format!("({l}) OR ({r})"),
+                BoolOp::And => format!("({left}) AND ({right})"),
+                BoolOp::Or => format!("({left}) OR ({right})"),
             })
         }
         FieldExpr::Unary {
@@ -1443,15 +1461,15 @@ fn trace_having(expr: &FieldExpr) -> Result<String, PlanError> {
             expr,
         } => Ok(format!("NOT ({})", trace_having(expr)?)),
         _ => {
-            let (i, op, v) = trace_comparison(expr).ok_or_else(|| {
+            let (i, op, literal) = trace_comparison(expr).ok_or_else(|| {
                 PlanError::TypeMismatch(format!("{expr} is not a trace-level comparison"))
             })?;
-            Ok(trace_leaf(i, op, v)?.1.cond)
+            Ok(trace_leaf(i, op, literal)?.1.cond)
         }
     }
 }
 
-/// The trace-level statement ([`SEARCH_TRACE_LEVEL`]) over `w` for the
+/// The trace-level statement ([`SEARCH_TRACE_LEVEL`]) over `window` for the
 /// admitted filter `expr`, its detail read keeping one row per span
 /// identity.
 #[allow(clippy::too_many_arguments)]
@@ -1459,7 +1477,7 @@ fn trace_level_sql(
     tenant: &TenantTerm,
     spans_table: &str,
     traces_table: &str,
-    w: WindowSql,
+    window: WindowSql,
     expr: &FieldExpr,
     proj: &Projection,
     limit: u32,
@@ -1467,9 +1485,9 @@ fn trace_level_sql(
 ) -> Result<String, PlanError> {
     let having = trace_having(expr)?;
     let (time, bucket, day) = (
-        w.span_time_clause(),
-        w.span_bucket_clause(),
-        w.span_day_clause(),
+        window.span_time_clause(),
+        window.span_bucket_clause(),
+        window.span_day_clause(),
     );
     let detail = fill(
         DETAIL_FROM,
@@ -1493,8 +1511,8 @@ fn trace_level_sql(
         ],
     );
     let (first, last) = (
-        w.first_included_ns().to_string(),
-        w.last_included_ns().to_string(),
+        window.first_included_ns().to_string(),
+        window.last_included_ns().to_string(),
     );
     let (limit, spss, projection) = (limit.to_string(), spss.to_string(), proj.sql());
     Ok(fill(
@@ -1504,12 +1522,12 @@ fn trace_level_sql(
             ("root_service", &ceiling_sql("r.4")),
             ("root_name", &ceiling_sql("r.5")),
             ("traces", traces_table),
-            ("days", &w.per_trace_day_clause()),
+            ("days", &window.per_trace_day_clause()),
             ("first", &first),
             ("last", &last),
             ("having", &having),
             ("spans", spans_table),
-            ("within", &w.bucket_within("k")),
+            ("within", &window.bucket_within("k")),
             ("time", &time),
             ("bucket", &bucket),
             ("day", &day),
@@ -1640,15 +1658,15 @@ pub(crate) fn decode_search_charged(
     for row in rows {
         budget.charge(match_reserve_bytes(row.spans.len()))?;
         let mut spans = Vec::with_capacity(row.spans.len());
-        for s in row.spans {
+        for span in row.spans {
             budget.charge(summary_reserve_bytes(capacity))?;
             let mut attributes = Vec::with_capacity(capacity);
-            let name = proj.decode_charged(&s.projected, &mut attributes, budget)?;
+            let name = proj.decode_charged(&span.projected, &mut attributes, budget)?;
             spans.push(SpanSummary::new(
-                s.span_id,
+                span.span_id,
                 name,
-                s.start_ns,
-                s.duration_ns,
+                span.start_ns,
+                span.duration_ns,
                 attributes,
             ));
         }
@@ -1752,11 +1770,11 @@ pub(crate) fn decode_search_grouped_charged(
     let by_count = stages.iter().filter(|c| !c.aggregate).count();
     if by_count > 0 {
         for row in &rows {
-            for g in &row.groups {
-                check(g)?;
+            for group in &row.groups {
+                check(group)?;
                 let mut key = Vec::with_capacity(by_count);
-                for (c, (text, ty)) in stages.iter().zip(&g.attrs) {
-                    if !c.aggregate {
+                for (stage, (text, ty)) in stages.iter().zip(&group.attrs) {
+                    if !stage.aggregate {
                         key.push(group_value(text, ty).map_err(decode)?);
                     }
                 }
@@ -1785,41 +1803,41 @@ pub(crate) fn decode_search_grouped_charged(
         let kept: Vec<SearchGroupTuple> = groups.into_iter().filter(|g| g.matched > 0).collect();
         budget.charge(groups_reserve_bytes(kept.len()))?;
         let mut built = Vec::with_capacity(kept.len());
-        for g in kept {
-            check(&g)?;
+        for group in kept {
+            check(&group)?;
             let mut attributes = Vec::with_capacity(stages.len());
-            for (c, (text, ty)) in stages.iter().zip(&g.attrs) {
-                let (value, payload) = if c.aggregate {
-                    let v = aggregate_value(text, ty).map_err(decode)?;
-                    let p = v.payload_bytes();
-                    (v, p)
+            for (stage, (text, ty)) in stages.iter().zip(&group.attrs) {
+                let (value, payload) = if stage.aggregate {
+                    let aggregate = aggregate_value(text, ty).map_err(decode)?;
+                    let bytes = aggregate.payload_bytes();
+                    (aggregate, bytes)
                 } else {
-                    let p = group_value_payload(text, ty).map_err(decode)?;
-                    (group_value(text, ty).map_err(decode)?, p)
+                    let bytes = group_value_payload(text, ty).map_err(decode)?;
+                    (group_value(text, ty).map_err(decode)?, bytes)
                 };
                 budget.charge(
-                    std::mem::size_of::<(String, GroupValue)>() + c.display.len() + payload,
+                    std::mem::size_of::<(String, GroupValue)>() + stage.display.len() + payload,
                 )?;
-                attributes.push((c.display.clone(), value));
+                attributes.push((stage.display.clone(), value));
             }
-            budget.charge(group_reserve_bytes(g.spans.len()))?;
-            let mut spans = Vec::with_capacity(g.spans.len());
-            for s in g.spans {
+            budget.charge(group_reserve_bytes(group.spans.len()))?;
+            let mut spans = Vec::with_capacity(group.spans.len());
+            for span in group.spans {
                 budget.charge(summary_reserve_bytes(capacity))?;
                 let mut attrs = Vec::with_capacity(capacity);
-                let name = proj.decode_charged(&s.projected, &mut attrs, budget)?;
+                let name = proj.decode_charged(&span.projected, &mut attrs, budget)?;
                 spans.push(SpanSummary::new(
-                    s.span_id,
+                    span.span_id,
                     name,
-                    s.start_ns,
-                    s.duration_ns,
+                    span.start_ns,
+                    span.duration_ns,
                     attrs,
                 ));
             }
             built.push(SpanSetGroup {
                 attributes,
-                matched: u32::try_from(g.matched)
-                    .map_err(|_| decode(format!("matched {} exceeds u32", g.matched)))?,
+                matched: u32::try_from(group.matched)
+                    .map_err(|_| decode(format!("matched {} exceeds u32", group.matched)))?,
                 spans,
             });
         }
@@ -1891,19 +1909,19 @@ mod charge_tests {
 
     /// Section 6.1's four groups: a string, an int, `name` and an array.
     fn statement() -> SearchStatement {
-        let q = pulsus_traceql::parse(
+        let query = pulsus_traceql::parse(
             r#"{ span.foo = "bar" || span.n = 5 || name = "x" || span.tags = "g" }"#,
         )
         .expect("parses");
-        let w = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
+        let window = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
             tenant: crate::traces::tenant_scope::empty_term(),
         };
-        compile_search(&q, &ctx, "spans", "traces", 20, 3).expect("compiles")
+        compile_search(&query, &ctx, "spans", "traces", 20, 3).expect("compiles")
     }
 
     fn projected(group: u8, value: &str, kind: &str) -> SearchProjected {
@@ -1975,15 +1993,16 @@ mod charge_tests {
             + out
                 .traces
                 .iter()
-                .map(|t| {
+                .map(|trace| {
                     RETAINED_ENTRY_OVERHEAD
-                        + t.spans.capacity() * std::mem::size_of::<SpanSummary>()
-                        + t.spans
+                        + trace.spans.capacity() * std::mem::size_of::<SpanSummary>()
+                        + trace
+                            .spans
                             .iter()
                             .map(SpanSummary::heap_payload_bytes)
                             .sum::<usize>()
-                        + t.root.service.len()
-                        + t.root.name.len()
+                        + trace.root.service.len()
+                        + trace.root.name.len()
                 })
                 .sum::<usize>()
     }
@@ -1994,16 +2013,16 @@ mod charge_tests {
     /// exactly that decodes, and one byte less is refused.
     #[test]
     fn the_decode_charges_what_todays_engine_charges() {
-        let s = statement();
+        let compiled = statement();
         let mut unbounded = ByteBudget::new(usize::MAX);
-        let out = decode_search_charged(rows(), s.projection(), 20, &mut unbounded)
+        let out = decode_search_charged(rows(), compiled.projection(), 20, &mut unbounded)
             .expect("decodes unbounded");
         let used = unbounded.used();
         eprintln!(
             "used {used}; attributes (len, capacity) {:?}",
             out.traces
                 .iter()
-                .flat_map(|t| t
+                .flat_map(|trace| trace
                     .spans
                     .iter()
                     .map(|s| (s.attributes.len(), s.attributes.capacity())))
@@ -2015,11 +2034,21 @@ mod charge_tests {
             "the decode's charge against today's"
         );
         assert!(
-            decode_search_charged(rows(), s.projection(), 20, &mut ByteBudget::new(used)).is_ok(),
+            decode_search_charged(
+                rows(),
+                compiled.projection(),
+                20,
+                &mut ByteBudget::new(used)
+            )
+            .is_ok(),
             "a budget of exactly the charge decodes"
         );
-        let refused =
-            decode_search_charged(rows(), s.projection(), 20, &mut ByteBudget::new(used - 1));
+        let refused = decode_search_charged(
+            rows(),
+            compiled.projection(),
+            20,
+            &mut ByteBudget::new(used - 1),
+        );
         assert!(
             matches!(
                 refused,
@@ -2074,22 +2103,22 @@ mod charge_tests {
     #[test]
     fn the_grouped_decode_charges_what_todays_engine_charges() {
         use crate::traces::values::{GroupValue, group_tuple_bytes, groups_retained_bytes};
-        let q = pulsus_traceql::parse(r#"{ span.foo = "bar" } | by(span.k)"#).expect("parses");
-        let w = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
+        let query = pulsus_traceql::parse(r#"{ span.foo = "bar" } | by(span.k)"#).expect("parses");
+        let window = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
             tenant: crate::traces::tenant_scope::empty_term(),
         };
-        let s = compile_search(&q, &ctx, "spans", "traces", 20, 3).expect("compiles");
-        let grouping = s.grouping().expect("grouped");
+        let compiled = compile_search(&query, &ctx, "spans", "traces", 20, 3).expect("compiles");
+        let grouping = compiled.grouping().expect("grouped");
         let decode = |budget: &mut ByteBudget| {
             let mut counter = GroupCardinalityCounter::new(1_000);
             decode_search_grouped_charged(
                 grouped_rows(),
-                s.projection(),
+                compiled.projection(),
                 grouping,
                 20,
                 budget,
@@ -2132,18 +2161,18 @@ mod charge_tests {
     #[test]
     fn the_aggregated_decode_charges_what_todays_engine_charges() {
         use crate::traces::values::groups_retained_bytes;
-        let q =
+        let query =
             pulsus_traceql::parse(r#"{ span.foo = "bar" } | avg(duration) > 1ms"#).expect("parses");
-        let w = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
+        let window = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
             tenant: crate::traces::tenant_scope::empty_term(),
         };
-        let s = compile_search(&q, &ctx, "spans", "traces", 20, 3).expect("compiles");
-        let grouping = s.grouping().expect("an aggregate is one group");
+        let compiled = compile_search(&query, &ctx, "spans", "traces", 20, 3).expect("compiles");
+        let grouping = compiled.grouping().expect("an aggregate is one group");
         let bar = || vec![projected(1, "bar", "String")];
         let rows = || {
             vec![SearchGroupedRow {
@@ -2166,7 +2195,7 @@ mod charge_tests {
             let mut counter = GroupCardinalityCounter::new(1_000);
             decode_search_grouped_charged(
                 rows(),
-                s.projection(),
+                compiled.projection(),
                 grouping,
                 20,
                 budget,
@@ -2198,17 +2227,17 @@ mod charge_tests {
     /// clustered statement holding one is issued with `'local'`.
     #[test]
     fn a_child_count_statement_nests_reads() {
-        let w = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
+        let window = WindowSql::start_closed_end_open(1_000_000_000_000, 2_000_000_000_000);
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
             tenant: crate::traces::tenant_scope::empty_term(),
         };
         let nests = |query: &str| {
-            let q = pulsus_traceql::parse(query).expect("parses");
-            compile_search(&q, &ctx, "spans", "traces", 20, 3)
+            let parsed = pulsus_traceql::parse(query).expect("parses");
+            compile_search(&parsed, &ctx, "spans", "traces", 20, 3)
                 .expect("compiles")
                 .nests_reads()
         };
@@ -2344,19 +2373,19 @@ mod org_id_attribute_tests {
     /// component, which is not a redefinition of the column.
     #[test]
     fn a8_an_org_id_attribute_passes_the_tenant_check() {
-        let a = term_a();
+        let tenant = term_a();
         let tables = trace_tables();
-        let w =
+        let window =
             WindowSql::start_closed_end_open(1_700_000_000_000_000_000, 1_700_003_600_000_000_000);
         let ctx = PredicateCtx {
-            window: w,
+            window,
             spans_table: "spans",
             resources_table: "resources",
             indexed: &[],
-            tenant: &a,
+            tenant: &tenant,
         };
         let mut statements: Vec<(String, String)> = Vec::new();
-        for q in [
+        for text in [
             r#"{ span.org_id = "x" }"#,
             r#"{ resource.org_id = "x" }"#,
             r#"{ .org_id = "x" }"#,
@@ -2365,9 +2394,10 @@ mod org_id_attribute_tests {
             r#"{ instrumentation.org_id = "x" }"#,
             "{ } | select(span.org_id)",
         ] {
-            let query = pulsus_traceql::parse(q).expect("parses");
-            let s = compile_search(&query, &ctx, "spans", "traces", 20, 3).expect("compiles");
-            statements.push((q.to_string(), s.sql));
+            let query = pulsus_traceql::parse(text).expect("parses");
+            let compiled =
+                compile_search(&query, &ctx, "spans", "traces", 20, 3).expect("compiles");
+            statements.push((text.to_string(), compiled.sql));
         }
         let metrics_ctx = MetricsCtx {
             scan_budget_rows: 50_000_000,
@@ -2388,40 +2418,43 @@ mod org_id_attribute_tests {
             resources: "resources",
             traces: "traces",
             indexed: &[],
-            tenant: &a,
+            tenant: &tenant,
         };
-        let q = "{ } | rate() by (span.org_id)";
+        let rate_text = "{ } | rate() by (span.org_id)";
         let routed = plan_trace_metrics_routed(
-            &pulsus_traceql::parse(q).expect("parses"),
+            &pulsus_traceql::parse(rate_text).expect("parses"),
             &params,
             &metrics_ctx,
             &st,
         )
         .expect("plans");
-        statements.push((q.to_string(), routed.statement().range_sql().to_string()));
-        let n = narrowing_from_query(r#"{ span.org_id = "x" }"#, &ctx);
+        statements.push((
+            rate_text.to_string(),
+            routed.statement().range_sql().to_string(),
+        ));
+        let narrowing = narrowing_from_query(r#"{ span.org_id = "x" }"#, &ctx);
         statements.push((
             "the values of span.org_id".to_string(),
             narrowed_values_sql(
-                &a,
+                &tenant,
                 "spans",
                 "resources",
                 "traces",
                 ValueScope::Span,
                 "org_id",
-                w,
-                &n,
+                window,
+                &narrowing,
                 1,
                 1001,
             ),
         ));
         let mut wrong = Vec::new();
-        for (q, sql) in &statements {
+        for (label, sql) in &statements {
             if !sql.contains(".`org_id`") {
-                wrong.push(format!("{q}: no `org_id` path component in\n{sql}"));
+                wrong.push(format!("{label}: no `org_id` path component in\n{sql}"));
             }
-            if let Err(e) = crate::traces::tenant_scope::check(sql, &a, &tables) {
-                wrong.push(format!("{q}: {e}"));
+            if let Err(e) = crate::traces::tenant_scope::check(sql, &tenant, &tables) {
+                wrong.push(format!("{label}: {e}"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

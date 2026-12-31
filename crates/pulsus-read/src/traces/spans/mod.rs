@@ -31,6 +31,7 @@
 
 pub mod attr_index;
 pub mod by_key;
+mod climb;
 pub mod error_spans;
 pub mod fetch;
 pub mod fold;

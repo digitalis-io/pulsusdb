@@ -247,9 +247,11 @@ design rather than of a query:
    membership, so those queries share their answer with the filter they wrap.
    `with(sample=true)` changes no read at all — the shipped planner accepts it
    and returns the exact superset (`metrics_plan.rs:656`).
-4. **The transitive structural operators run bounded.** Every `>>`/`<<` statement
-   carries `depth < PULSUS_TRACEQL_MAX_DEPTH` and reports what it could not
-   resolve, as `sql-schema.md` §5.8 describes.
+4. **The transitive structural operators run bounded.** The recorded `>>`/`<<`
+   statements of this catalogue are the earlier, recursive form: each carries
+   `depth < PULSUS_TRACEQL_MAX_DEPTH` and reports what it could not resolve. The
+   statement sent today is the one in `sql-schema.md` §5.8, and has no such
+   predicate.
 
 ## What the corpus covers
 
