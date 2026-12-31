@@ -2012,7 +2012,7 @@ fn frame_compare_rows(
 ) -> Result<TraceMetricsResult, ReadError> {
     const SIDES: [&str; 2] = ["baseline", "selection"];
     const TOTALS: [&str; 2] = ["baseline_total", "selection_total"];
-    let side = |s: u8| usize::from(s.min(1));
+    let side = |side_number: u8| usize::from(side_number.min(1));
     // Per side: the population and each key's untrimmed sums, per bucket.
     let mut population: [BTreeMap<i64, u64>; 2] = [BTreeMap::new(), BTreeMap::new()];
     let mut sums: BTreeMap<String, [BTreeMap<i64, u64>; 2]> = BTreeMap::new();

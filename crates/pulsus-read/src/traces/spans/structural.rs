@@ -243,8 +243,8 @@ impl Membership<'_, '_> {
                 let result = self.walked(spanset, &mut walk)?;
                 Ok(walk.predicate(&result, self.spans_table, &self.read))
             }
-            SpansetExpr::Filter(f) => {
-                let body = f
+            SpansetExpr::Filter(filter) => {
+                let body = filter
                     .body
                     .clone()
                     .unwrap_or(FieldExpr::Literal(Value::Bool(true)));

@@ -99,12 +99,14 @@ struct NameRow {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct TextRow {
-    s: String,
+    #[serde(rename = "s")]
+    text: String,
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -144,7 +146,7 @@ async fn count(client: &ChClient, sql: &str) -> u64 {
         .query_stream::<CountRow>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("count query failed: {e}\nSQL:\n{sql}"));
-    stream.next().await.expect("one row").expect("decode").n
+    stream.next().await.expect("one row").expect("decode").count
 }
 
 /// The single `s` column of a one-row query.
@@ -158,7 +160,7 @@ async fn scalar(client: &ChClient, sql: &str) -> String {
         .await
         .expect("one row")
         .expect("decode TextRow")
-        .s
+        .text
 }
 
 async fn names(client: &ChClient, sql: &str) -> Vec<String> {
@@ -1717,11 +1719,11 @@ fn failing_view_paragraph() -> Option<String> {
     let mut lines = doc.lines();
     let first = lines.by_ref().find(|l| l.trim_start().starts_with(lead))?;
     let mut out = vec![first.to_string()];
-    for l in lines {
-        if l.trim().is_empty() {
+    for line in lines {
+        if line.trim().is_empty() {
             break;
         }
-        out.push(l.to_string());
+        out.push(line.to_string());
     }
     Some(
         out.join("\n")
@@ -1782,8 +1784,8 @@ async fn a_throwing_view_fails_the_landing_insert_and_the_documents_say_so() {
 
     let mut printed = Vec::new();
     for table in ["trace_landing", "spans", "traces", "error_spans"] {
-        let n = count(&client, &format!("SELECT count() AS n FROM {db}.{table}")).await;
-        printed.push(format!("{table}={n}"));
+        let found = count(&client, &format!("SELECT count() AS n FROM {db}.{table}")).await;
+        printed.push(format!("{table}={found}"));
     }
     let throw_target = count(
         &client,
@@ -1817,10 +1819,10 @@ async fn a_throwing_view_fails_the_landing_insert_and_the_documents_say_so() {
              `**What a failing view leaves behind.**`"
                 .to_string(),
         ),
-        Some(p) => {
-            if !p.contains(&sentence) {
+        Some(path) => {
+            if !path.contains(&sentence) {
                 failures.push(format!(
-                    "the failing-view paragraph does not say {sentence:?}:\n{p}"
+                    "the failing-view paragraph does not say {sentence:?}:\n{path}"
                 ));
             }
         }

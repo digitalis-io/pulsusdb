@@ -511,13 +511,13 @@ impl Read {
                 )
             }
             Target::Attribute(Field::Attribute { scope, key }) => {
-                let a = scope_value(*scope, key, &ctx)?;
+                let selected = scope_value(*scope, key, &ctx)?;
                 (
                     Some(format!(
-                        "if(dynamicType({a}) = 'Int64', toFloat64(dynamicElement({a}, 'Int64')), \
-                         if(dynamicType({a}) = 'Float64', dynamicElement({a}, 'Float64'), NULL))"
+                        "if(dynamicType({selected}) = 'Int64', toFloat64(dynamicElement({selected}, 'Int64')), \
+                         if(dynamicType({selected}) = 'Float64', dynamicElement({selected}, 'Float64'), NULL))"
                     )),
-                    Some(format!("dynamicElement({a}, 'Int64')")),
+                    Some(format!("dynamicElement({selected}, 'Int64')")),
                 )
             }
             // Unreachable: `shell_pipeline` builds an attribute target from
@@ -563,8 +563,8 @@ impl Read {
             } else {
                 String::new()
             };
-            if let Some(x) = &target {
-                inner.push_str(&format!(", {x} AS w_x"));
+            if let Some(stage) = &target {
+                inner.push_str(&format!(", {stage} AS w_x"));
             }
             if let Some(i) = &integer {
                 inner.push_str(&format!(", {i} AS w_i"));
@@ -893,11 +893,11 @@ impl Shape {
     /// seconds, any other target unscaled.
     fn value(&self, read: &Read, seconds: f64) -> String {
         let duration = read.target.is_none();
-        let agg = |f: &str| {
+        let agg = |function: &str| {
             if duration {
-                format!("toFloat64({f}(duration_ns)) / 1000000000")
+                format!("toFloat64({function}(duration_ns)) / 1000000000")
             } else {
-                format!("{f}({})", read.target())
+                format!("{function}({})", read.target())
             }
         };
         match self.kind {
@@ -1192,8 +1192,8 @@ fn instant_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: 
             "SELECT g, o, v FROM (SELECT g, o, v, throwIf(count() OVER () > {max_series}, \
              '{SERIES_CAP_MESSAGE}') AS over FROM ({sql})) WHERE {keep}"
         );
-    } else if let Some(c) = compare {
-        sql = format!("SELECT g, o, v FROM ({sql})\nWHERE {c}");
+    } else if let Some(comparison) = compare {
+        sql = format!("SELECT g, o, v FROM ({sql})\nWHERE {comparison}");
     }
     if let Some((dir, limit)) = shape.ranking() {
         sql = format!(
@@ -1277,9 +1277,9 @@ fn compare_statement(
     let (range_sql, keeps_final) = read(range_window, &range_p)?;
     let (instant_sql, _) = read(instant_window, &instant_p)?;
     let mut demands = demands_of(outer, range_window, tables);
-    for d in demands_of(selection, range_window, tables) {
-        if !demands.contains(&d) {
-            demands.push(d);
+    for demand in demands_of(selection, range_window, tables) {
+        if !demands.contains(&demand) {
+            demands.push(demand);
         }
     }
     Ok(MetricsStatement {
@@ -1350,9 +1350,9 @@ fn compare_sql(
     let leaves: Vec<&TraceLeaf> = both.iter().flat_map(|p| p.trace_leaves()).collect();
     let children = both.iter().any(|p| p.reads_child_counts());
     let mut values: Vec<TraceValue> = Vec::new();
-    for v in both.iter().flat_map(|p| p.trace_values()) {
-        if !values.contains(v) {
-            values.push(*v);
+    for value in both.iter().flat_map(|p| p.trace_values()) {
+        if !values.contains(value) {
+            values.push(*value);
         }
     }
     let mut bound = per_trace_sql(tables.tenant, &leaves, children, read_window, tables.traces);

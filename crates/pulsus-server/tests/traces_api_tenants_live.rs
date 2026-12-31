@@ -51,9 +51,9 @@ const DAY_NS: i64 = 1_440 * MINUTE_NS;
 const T1: [u8; 16] = [0x11; 16];
 const T2: [u8; 16] = [0x22; 16];
 const T3: [u8; 16] = [0x33; 16];
-const R: [u8; 8] = [0xaa; 8];
-const C: [u8; 8] = [0xcc; 8];
-const S: [u8; 8] = [0xdd; 8];
+const ROOT_ID: [u8; 8] = [0xaa; 8];
+const CLIENT_ID: [u8; 8] = [0xcc; 8];
+const SERVER_ID: [u8; 8] = [0xdd; 8];
 
 const SERVER: i32 = 2;
 const CLIENT: i32 = 3;
@@ -181,14 +181,14 @@ fn get(port: u16, path: &str, tenant: Option<&str>) -> HttpResponse {
     request(port, "GET", path, None, &org(tenant), &[])
 }
 
-fn urlencode(s: &str) -> String {
+fn urlencode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        match b {
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -207,9 +207,9 @@ impl Drop for ChildGuard {
 }
 
 fn assert_port_free(port: u16) {
-    if let Err(e) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+    if let Err(err) = std::net::TcpListener::bind(("127.0.0.1", port)) {
         panic!(
-            "port {port} is already in use ({e}): a previous run's server is probably \
+            "port {port} is already in use ({err}): a previous run's server is probably \
              still listening. Find it with `ss -ltnp`; do not kill by program name."
         );
     }
@@ -337,28 +337,28 @@ fn otlp_body(t0: i64, resources: &[Res]) -> Vec<u8> {
         .map(|(service, env, spans)| {
             let spans: Vec<serde_json::Value> = spans
                 .iter()
-                .map(|s| {
-                    let start = t0 + s.start_ms * 1_000_000;
-                    let end = start + s.duration_ms * 1_000_000;
+                .map(|sent| {
+                    let start = t0 + sent.start_ms * 1_000_000;
+                    let end = start + sent.duration_ms * 1_000_000;
                     let mut attributes = vec![serde_json::json!(
-                        {"key": "http.route", "value": {"stringValue": s.route}}
+                        {"key": "http.route", "value": {"stringValue": sent.route}}
                     )];
-                    if s.only_b {
+                    if sent.only_b {
                         attributes.push(serde_json::json!(
                             {"key": "only_b", "value": {"stringValue": "x"}}
                         ));
                     }
                     let mut span = serde_json::json!({
-                        "traceId": hex(&s.trace),
-                        "spanId": hex(&s.id),
-                        "name": s.name,
-                        "kind": s.kind,
+                        "traceId": hex(&sent.trace),
+                        "spanId": hex(&sent.id),
+                        "name": sent.name,
+                        "kind": sent.kind,
                         "startTimeUnixNano": start.to_string(),
                         "endTimeUnixNano": end.to_string(),
                         "attributes": attributes,
-                        "status": {"code": if s.error { 2 } else { 1 }},
+                        "status": {"code": if sent.error { 2 } else { 1 }},
                     });
-                    if let Some(parent) = s.parent {
+                    if let Some(parent) = sent.parent {
                         span["parentSpanId"] = serde_json::json!(hex(&parent));
                     }
                     span
@@ -379,9 +379,9 @@ fn otlp_body(t0: i64, resources: &[Res]) -> Vec<u8> {
 
 /// The three pushes, `(tenant, resources)`, in the design's order.
 fn fixture() -> Vec<(Option<&'static str>, Vec<Res>)> {
-    let mut a_root = sp(T1, R, None, "GET /a", SERVER, 1_000, 50, "/a");
+    let mut a_root = sp(T1, ROOT_ID, None, "GET /a", SERVER, 1_000, 50, "/a");
     a_root.error = true;
-    let mut b_root = sp(T1, R, None, "GET /b", SERVER, 2_000, 70, "/b");
+    let mut b_root = sp(T1, ROOT_ID, None, "GET /b", SERVER, 2_000, 70, "/b");
     b_root.only_b = true;
     vec![
         (
@@ -389,7 +389,7 @@ fn fixture() -> Vec<(Option<&'static str>, Vec<Res>)> {
             vec![(
                 "checkout",
                 "env-n",
-                vec![sp(T2, R, None, "GET /n", SERVER, 4_000, 20, "/n")],
+                vec![sp(T2, ROOT_ID, None, "GET /n", SERVER, 4_000, 20, "/n")],
             )],
         ),
         (
@@ -398,12 +398,33 @@ fn fixture() -> Vec<(Option<&'static str>, Vec<Res>)> {
                 (
                     "checkout",
                     "env-a",
-                    vec![a_root, sp(T1, C, Some(R), "call", CLIENT, 1_001, 10, "/a")],
+                    vec![
+                        a_root,
+                        sp(
+                            T1,
+                            CLIENT_ID,
+                            Some(ROOT_ID),
+                            "call",
+                            CLIENT,
+                            1_001,
+                            10,
+                            "/a",
+                        ),
+                    ],
                 ),
                 (
                     "payments",
                     "env-a",
-                    vec![sp(T1, S, Some(C), "pay", SERVER, 1_002, 5, "/a")],
+                    vec![sp(
+                        T1,
+                        SERVER_ID,
+                        Some(CLIENT_ID),
+                        "pay",
+                        SERVER,
+                        1_002,
+                        5,
+                        "/a",
+                    )],
                 ),
             ],
         ),
@@ -415,18 +436,36 @@ fn fixture() -> Vec<(Option<&'static str>, Vec<Res>)> {
                     "env-b",
                     vec![
                         b_root,
-                        sp(T1, C, Some(R), "call", PRODUCER, 2_001, 10, "/b"),
+                        sp(
+                            T1,
+                            CLIENT_ID,
+                            Some(ROOT_ID),
+                            "call",
+                            PRODUCER,
+                            2_001,
+                            10,
+                            "/b",
+                        ),
                     ],
                 ),
                 (
                     "inventory",
                     "env-b",
-                    vec![sp(T1, S, Some(C), "reserve", CONSUMER, 2_002, 5, "/b")],
+                    vec![sp(
+                        T1,
+                        SERVER_ID,
+                        Some(CLIENT_ID),
+                        "reserve",
+                        CONSUMER,
+                        2_002,
+                        5,
+                        "/b",
+                    )],
                 ),
                 (
                     "checkout",
                     "env-b",
-                    vec![sp(T3, R, None, "GET /b3", SERVER, 3_000, 30, "/b3")],
+                    vec![sp(T3, ROOT_ID, None, "GET /b3", SERVER, 3_000, 30, "/b3")],
                 ),
             ],
         ),
@@ -437,7 +476,7 @@ fn fixture() -> Vec<(Option<&'static str>, Vec<Res>)> {
 /// tables its landing block feeds hold it.
 fn push(port: u16, t0: i64, header: Option<&str>, resources: &[Res], ctx: &str) {
     let body = otlp_body(t0, resources);
-    let r = request(
+    let answer = request(
         port,
         "POST",
         "/v1/traces",
@@ -445,7 +484,7 @@ fn push(port: u16, t0: i64, header: Option<&str>, resources: &[Res], ctx: &str) 
         &org(header),
         &body,
     );
-    assert_eq!(r.status, 200, "{ctx}: push: {}", r.body);
+    assert_eq!(answer.status, 200, "{ctx}: push: {}", answer.body);
     let keys: Vec<(Vec<u8>, Vec<u8>)> = resources
         .iter()
         .flat_map(|(_, _, spans)| spans.iter().map(|s| (s.trace.to_vec(), s.id.to_vec())))
@@ -480,15 +519,16 @@ enum Kind {
 /// `(id, kind, path)` for every request of §9.4, its window `[t0 − 60 s,
 /// t0 + 300 s)`.
 fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
-    let (s, e) = (
+    let (start, end) = (
         (t0 - MINUTE_NS) / SECOND_NS,
         (t0 + 5 * MINUTE_NS) / SECOND_NS,
     );
-    let w = format!("start={s}&end={e}");
+    let window = format!("start={start}&end={end}");
     let t1 = hex(&T1);
     let t3 = hex(&T3);
-    let search = |q: &str| format!("/api/search?q={}&{w}&limit=20", urlencode(q));
-    let range = |p: &str, q: &str| format!("{p}?q={}&{w}&step=60s", urlencode(q));
+    let search = |query: &str| format!("/api/search?q={}&{window}&limit=20", urlencode(query));
+    let range =
+        |path: &str, query: &str| format!("{path}?q={}&{window}&step=60s", urlencode(query));
     let mut out = vec![
         ("F1", Kind::Fetch, format!("/api/traces/v1/trace/{t1}")),
         ("F1", Kind::Fetch, format!("/api/traces/v1/trace/{t1}/json")),
@@ -496,7 +536,11 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
         ("F1", Kind::Fetch, format!("/tempo/api/traces/{t1}")),
         ("F2", Kind::Fetch, format!("/api/traces/v1/trace/{t3}")),
         ("F3", Kind::FetchV2, format!("/api/v2/traces/{t1}")),
-        ("F4", Kind::Fetch, format!("/api/traces/v1/trace/{t1}?{w}")),
+        (
+            "F4",
+            Kind::Fetch,
+            format!("/api/traces/v1/trace/{t1}?{window}"),
+        ),
         (
             "S1",
             Kind::Search,
@@ -506,7 +550,7 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
             "S2",
             Kind::Search,
             format!(
-                "/api/traces/v1/search?q={}&{w}&limit=20",
+                "/api/traces/v1/search?q={}&{window}&limit=20",
                 urlencode("{ status = error }")
             ),
         ),
@@ -527,36 +571,36 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
             search(r#"{ span.http.route =~ "/.*" } | select(span.http.route)"#),
         ),
     ];
-    for p in [
+    for path in [
         "/api/v2/search/tags",
         "/api/search/tags",
         "/api/traces/v1/tags",
     ] {
-        out.push(("T1", Kind::Tags, p.to_string()));
+        out.push(("T1", Kind::Tags, path.to_string()));
     }
-    for p in [
+    for path in [
         "/api/v2/search/tag/span.http.route/values",
         "/api/search/tag/span.http.route/values",
         "/api/traces/v1/tag/span.http.route/values",
     ] {
-        out.push(("T2", Kind::Values, p.to_string()));
+        out.push(("T2", Kind::Values, path.to_string()));
     }
-    let q = |q: &str| urlencode(q);
+    let encoded = |query: &str| urlencode(query);
     out.extend([
         (
             "T3",
             Kind::Values,
             format!(
-                "/api/v2/search/tag/span.http.route/values?q={}&{w}",
-                q(r#"{ resource.service.name = "checkout" }"#)
+                "/api/v2/search/tag/span.http.route/values?q={}&{window}",
+                encoded(r#"{ resource.service.name = "checkout" }"#)
             ),
         ),
         (
             "T4",
             Kind::Values,
             format!(
-                "/api/v2/search/tag/resource.deployment.environment/values?q={}&{w}",
-                q(r#"{ resource.service.name = "checkout" }"#)
+                "/api/v2/search/tag/resource.deployment.environment/values?q={}&{window}",
+                encoded(r#"{ resource.service.name = "checkout" }"#)
             ),
         ),
         (
@@ -568,12 +612,12 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
             "T6",
             Kind::Values,
             format!(
-                "/api/v2/search/tag/span.http.route/values?q={}&{w}",
-                q("{ kind = server }")
+                "/api/v2/search/tag/span.http.route/values?q={}&{window}",
+                encoded("{ kind = server }")
             ),
         ),
     ]);
-    for p in [
+    for path in [
         "/api/metrics/query_range",
         "/tempo/api/metrics/query_range",
         "/api/traces/v1/metrics/query_range",
@@ -581,7 +625,7 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
         out.push((
             "M1",
             Kind::Range,
-            range(p, "{ } | count_over_time() by (resource.service.name)"),
+            range(path, "{ } | count_over_time() by (resource.service.name)"),
         ));
     }
     out.extend([
@@ -589,7 +633,7 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
             "M2",
             Kind::Instant,
             format!(
-                "/api/metrics/query?q={}&{w}",
+                "/api/metrics/query?q={}&{window}",
                 urlencode("{ } | count_over_time()")
             ),
         ),
@@ -612,17 +656,17 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
         (
             "G1",
             Kind::Graph,
-            format!("/api/traces/v1/service_graph?{w}"),
+            format!("/api/traces/v1/service_graph?{window}"),
         ),
         (
             "G2",
             Kind::Graph,
-            format!("/api/traces/v1/service_graph?{w}&step=1m"),
+            format!("/api/traces/v1/service_graph?{window}&step=1m"),
         ),
         (
             "E1",
             Kind::Errors,
-            format!("/api/traces/v1/error_origins?{w}"),
+            format!("/api/traces/v1/error_origins?{window}"),
         ),
     ]);
     out
@@ -633,20 +677,20 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 }
 
 /// Every span name in a fetch body.
-fn span_names(v: &serde_json::Value) -> BTreeSet<String> {
+fn span_names(json: &serde_json::Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    fn walk(v: &serde_json::Value, out: &mut BTreeSet<String>) {
-        match v {
+    fn walk(json: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match json {
             serde_json::Value::Object(map) => {
-                for (k, x) in map {
-                    if k == "spans" {
-                        for s in x.as_array().into_iter().flatten() {
-                            if let Some(n) = s["name"].as_str() {
-                                out.insert(n.to_string());
+                for (key, value) in map {
+                    if key == "spans" {
+                        for span in value.as_array().into_iter().flatten() {
+                            if let Some(name) = span["name"].as_str() {
+                                out.insert(name.to_string());
                             }
                         }
                     } else {
-                        walk(x, out);
+                        walk(value, out);
                     }
                 }
             }
@@ -654,36 +698,38 @@ fn span_names(v: &serde_json::Value) -> BTreeSet<String> {
             _ => {}
         }
     }
-    walk(v, &mut out);
+    walk(json, &mut out);
     out
 }
 
 /// The trace ids a search body lists.
-fn trace_ids(v: &serde_json::Value) -> BTreeSet<String> {
-    v["traces"]
+fn trace_ids(json: &serde_json::Value) -> BTreeSet<String> {
+    json["traces"]
         .as_array()
-        .unwrap_or_else(|| panic!("traces: {v}"))
+        .unwrap_or_else(|| panic!("traces: {json}"))
         .iter()
         .map(|t| t["traceID"].as_str().expect("traceID").to_string())
         .collect()
 }
 
 /// Every `http.route` value a search body's spans carry.
-fn selected_routes(v: &serde_json::Value) -> BTreeSet<String> {
+fn selected_routes(json: &serde_json::Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for t in v["traces"].as_array().into_iter().flatten() {
+    for trace in json["traces"].as_array().into_iter().flatten() {
         let mut sets: Vec<&serde_json::Value> =
-            t["spanSets"].as_array().into_iter().flatten().collect();
-        if let Some(one) = t.get("spanSet") {
+            trace["spanSets"].as_array().into_iter().flatten().collect();
+        if let Some(one) = trace.get("spanSet") {
             sets.push(one);
         }
         for set in sets {
-            for s in set["spans"].as_array().into_iter().flatten() {
-                for a in s["attributes"].as_array().into_iter().flatten() {
-                    if a["key"].as_str().is_some_and(|k| k.ends_with("http.route"))
-                        && let Some(v) = a["value"]["stringValue"].as_str()
+            for span in set["spans"].as_array().into_iter().flatten() {
+                for attribute in span["attributes"].as_array().into_iter().flatten() {
+                    if attribute["key"]
+                        .as_str()
+                        .is_some_and(|k| k.ends_with("http.route"))
+                        && let Some(value) = attribute["value"]["stringValue"].as_str()
                     {
-                        out.insert(v.to_string());
+                        out.insert(value.to_string());
                     }
                 }
             }
@@ -693,10 +739,10 @@ fn selected_routes(v: &serde_json::Value) -> BTreeSet<String> {
 }
 
 /// The values a tag-values body lists, in any of its three shapes.
-fn tag_values(v: &serde_json::Value) -> BTreeSet<String> {
-    v["tagValues"]
+fn tag_values(json: &serde_json::Value) -> BTreeSet<String> {
+    json["tagValues"]
         .as_array()
-        .unwrap_or_else(|| panic!("tagValues: {v}"))
+        .unwrap_or_else(|| panic!("tagValues: {json}"))
         .iter()
         .map(|x| match x.as_str() {
             Some(s) => s.to_string(),
@@ -707,30 +753,30 @@ fn tag_values(v: &serde_json::Value) -> BTreeSet<String> {
 
 /// Each metrics series, by its labels as `k=v` text, and the sum of its
 /// samples (the range form) or its value (the instant form).
-fn series(v: &serde_json::Value) -> BTreeMap<String, f64> {
+fn series(json: &serde_json::Value) -> BTreeMap<String, f64> {
     let mut out = BTreeMap::new();
-    for s in v["series"].as_array().into_iter().flatten() {
-        let labels: Vec<String> = s["labels"]
+    for one_series in json["series"].as_array().into_iter().flatten() {
+        let labels: Vec<String> = one_series["labels"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|l| {
-                let value = &l["value"];
+            .map(|label| {
+                let value = &label["value"];
                 let text = value["stringValue"]
                     .as_str()
                     .map(str::to_string)
                     .unwrap_or_else(|| value.to_string());
-                format!("{}={}", l["key"].as_str().unwrap_or(""), text)
+                format!("{}={}", label["key"].as_str().unwrap_or(""), text)
             })
             .collect();
-        let sum = match s.get("samples") {
+        let sum = match one_series.get("samples") {
             Some(samples) => samples
                 .as_array()
                 .into_iter()
                 .flatten()
                 .map(|p| p["value"].as_f64().unwrap_or(0.0))
                 .sum(),
-            None => s["value"].as_f64().unwrap_or(0.0),
+            None => one_series["value"].as_f64().unwrap_or(0.0),
         };
         out.insert(labels.join(","), sum);
     }
@@ -742,28 +788,28 @@ type CountedEdge = (String, String, String, u64, u64);
 
 /// An answer's edges, counted. With `stepped` the counts are the sums over the edge's steps, without it the edge's own;
 /// an answer of the other shape is an error.
-fn edges(v: &serde_json::Value, stepped: bool) -> Result<BTreeSet<CountedEdge>, String> {
-    v["edges"]
+fn edges(json: &serde_json::Value, stepped: bool) -> Result<BTreeSet<CountedEdge>, String> {
+    json["edges"]
         .as_array()
-        .unwrap_or_else(|| panic!("edges: {v}"))
+        .unwrap_or_else(|| panic!("edges: {json}"))
         .iter()
-        .map(|e| {
+        .map(|edge| {
             let count = |field: &str| {
                 let found = if stepped {
-                    e["steps"]
+                    edge["steps"]
                         .as_array()
                         .and_then(|steps| steps.iter().map(|step| step[field].as_u64()).sum())
                 } else {
-                    e[field].as_u64()
+                    edge[field].as_u64()
                 };
                 found.ok_or_else(|| {
-                    format!("no `{field}` where asked for (stepped: {stepped}): {e}")
+                    format!("no `{field}` where asked for (stepped: {stepped}): {edge}")
                 })
             };
             Ok((
-                e["client"].as_str().expect("client").to_string(),
-                e["server"].as_str().expect("server").to_string(),
-                e["connectionType"]
+                edge["client"].as_str().expect("client").to_string(),
+                edge["server"].as_str().expect("server").to_string(),
+                edge["connectionType"]
                     .as_str()
                     .expect("connectionType")
                     .to_string(),
@@ -795,46 +841,47 @@ fn graph_witness(tenant: Option<&str>) -> BTreeSet<CountedEdge> {
 
 /// §9.4's witness for request `id` as `tenant`: `None` when it holds, else
 /// what was found.
-fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
+fn witness(id: &str, tenant: Option<&str>, answer: &HttpResponse) -> Option<String> {
     let t1 = hex(&T1);
     let t2 = hex(&T2);
     let t3 = hex(&T3);
     let who = tenant.unwrap_or("none");
     let fail = |what: String| Some(format!("{id} as {who}: {what}"));
     let ok_json = || -> Result<serde_json::Value, Option<String>> {
-        if r.status == 200 {
-            Ok(json(&r.body))
+        if answer.status == 200 {
+            Ok(json(&answer.body))
         } else {
             Err(Some(format!(
                 "{id} as {who}: status {}: {}",
-                r.status, r.body
+                answer.status, answer.body
             )))
         }
     };
     let names = |want: &[&str]| -> Option<String> {
-        let v = match ok_json() {
+        let body = match ok_json() {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let got = span_names(&v);
+        let got = span_names(&body);
         (got != set(want)).then(|| format!("{id} as {who}: span names {got:?}, want {want:?}"))
     };
     match (id, tenant) {
         ("F1" | "F4", Some("a")) => names(&["GET /a", "call", "pay"]),
         ("F1" | "F4", Some("b")) => names(&["GET /b", "call", "reserve"]),
-        ("F1" | "F4", _) | ("F2", Some("a") | None) => {
-            (r.status != 404).then(|| format!("{id} as {who}: status {}, want 404", r.status))
+        ("F1" | "F4", _) | ("F2", Some("a") | None) => (answer.status != 404)
+            .then(|| format!("{id} as {who}: status {}, want 404", answer.status)),
+        ("F2", _) => {
+            (answer.status != 200).then(|| format!("{id} as {who}: status {}", answer.status))
         }
-        ("F2", _) => (r.status != 200).then(|| format!("{id} as {who}: status {}", r.status)),
         ("F3", Some("a")) => names(&["GET /a", "call", "pay"]),
         ("F3", Some("b")) => names(&["GET /b", "call", "reserve"]),
         ("F3", _) => names(&[]),
         ("S1" | "S5" | "S2" | "S3" | "S4", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let got = trace_ids(&v);
+            let got = trace_ids(&body);
             let want: BTreeSet<String> = match (id, who) {
                 ("S1" | "S5", "a") => [t1.clone()].into(),
                 ("S1" | "S5", "b") => [t1.clone(), t3.clone()].into(),
@@ -847,22 +894,22 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
                 return fail(format!("trace ids {got:?}, want {want:?}"));
             }
             if id == "S2" && who == "a" {
-                let t = &v["traces"][0];
-                if t["rootTraceName"] != "GET /a" || t["durationMs"] != 50 {
+                let trace = &body["traces"][0];
+                if trace["rootTraceName"] != "GET /a" || trace["durationMs"] != 50 {
                     return fail(format!(
                         "root {} duration {}",
-                        t["rootTraceName"], t["durationMs"]
+                        trace["rootTraceName"], trace["durationMs"]
                     ));
                 }
             }
             None
         }
         ("S6", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let got = selected_routes(&v);
+            let got = selected_routes(&body);
             let want = match who {
                 "a" => set(&["/a"]),
                 "b" => set(&["/b", "/b3"]),
@@ -871,18 +918,18 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
             (got != want).then(|| format!("{id} as {who}: routes {got:?}, want {want:?}"))
         }
         ("T1", _) => {
-            if r.status != 200 {
-                return fail(format!("status {}", r.status));
+            if answer.status != 200 {
+                return fail(format!("status {}", answer.status));
             }
-            let listed = r.body.contains("only_b");
+            let listed = answer.body.contains("only_b");
             (listed != (who == "b")).then(|| format!("{id} as {who}: only_b listed {listed}"))
         }
         ("T2" | "T3" | "T6" | "T4" | "T5", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let got = tag_values(&v);
+            let got = tag_values(&body);
             let want = match (id, who) {
                 ("T4", "a") => set(&["env-a"]),
                 ("T4", "b") => set(&["env-b"]),
@@ -897,11 +944,11 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
             (got != want).then(|| format!("{id} as {who}: values {got:?}, want {want:?}"))
         }
         ("M1", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let got = series(&v);
+            let got = series(&body);
             let want: BTreeMap<String, f64> = match who {
                 "a" => [
                     ("resource.service.name=checkout".to_string(), 2.0),
@@ -918,11 +965,11 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
             (got != want).then(|| format!("{id} as {who}: series {got:?}, want {want:?}"))
         }
         ("M2", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let total: f64 = series(&v).values().sum();
+            let total: f64 = series(&body).values().sum();
             let want = match who {
                 "a" => 3.0,
                 "b" => 4.0,
@@ -931,31 +978,35 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
             (total != want).then(|| format!("{id} as {who}: {total}, want {want}"))
         }
         ("M3", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let selection = series(&v)
+            let selection = series(&body)
                 .keys()
                 .any(|k| k.contains("__meta_type=selection"));
-            (selection != (who == "a"))
-                .then(|| format!("{id} as {who}: a selection series {selection}: {}", r.body))
+            (selection != (who == "a")).then(|| {
+                format!(
+                    "{id} as {who}: a selection series {selection}: {}",
+                    answer.body
+                )
+            })
         }
         ("M4", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            series(&v)
+            series(&body)
                 .is_empty()
                 .then(|| format!("{id} as {who}: no series"))
         }
         ("G1" | "G2", _) => {
-            let v = match ok_json() {
+            let body = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let got = match edges(&v, id == "G2") {
+            let got = match edges(&body, id == "G2") {
                 Ok(got) => got,
                 Err(what) => return fail(what),
             };
@@ -969,7 +1020,7 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
             } else {
                 r#"{"groups":[],"truncated":false}"#
             };
-            (r.body != want).then(|| format!("{id} as {who}: {}, want {want}", r.body))
+            (answer.body != want).then(|| format!("{id} as {who}: {}, want {want}", answer.body))
         }
         _ => fail("no witness".to_string()),
     }
@@ -1028,8 +1079,8 @@ async fn every_trace_route_answers_its_own_tenant() {
                     got.status, got.body, want.status, want.body
                 ));
             }
-            if let Some(f) = witness(id, tenant, &got) {
-                failures.push(f);
+            if let Some(fault) = witness(id, tenant, &got) {
+                failures.push(fault);
             }
         }
     }
@@ -1169,13 +1220,15 @@ fn writes(t0: i64) -> Vec<(&'static str, &'static str, Vec<u8>)> {
         &[(
             "refused",
             "env-r",
-            vec![sp(refused, R, None, "refused", SERVER, 5_000, 1, "/r")],
+            vec![sp(
+                refused, ROOT_ID, None, "refused", SERVER, 5_000, 1, "/r",
+            )],
         )],
     );
     let zipkin = format!(
         r#"[{{"traceId":"{}","id":"{}","name":"refused","timestamp":{},"duration":1000,"localEndpoint":{{"serviceName":"refused"}}}}]"#,
         hex(&refused),
-        hex(&R),
+        hex(&ROOT_ID),
         (t0 + 5 * SECOND_NS) / 1_000
     )
     .into_bytes();
@@ -1215,26 +1268,26 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
             .map(|v| ("X-Scope-OrgID", v.as_slice()))
             .collect();
         for (path, ct, body) in writes(t0) {
-            let r = request(HEADER_PORT, "POST", path, Some(ct), &headers, &body);
-            assert_eq!(r.status, 400, "{what}: POST {path}: {}", r.body);
+            let answer = request(HEADER_PORT, "POST", path, Some(ct), &headers, &body);
+            assert_eq!(answer.status, 400, "{what}: POST {path}: {}", answer.body);
             if path == "/v1/traces" {
                 assert!(
-                    r.body.contains("invalid X-Scope-OrgID"),
+                    answer.body.contains("invalid X-Scope-OrgID"),
                     "{what}: POST {path}: {}",
-                    r.body
+                    answer.body
                 );
             } else {
                 assert_eq!(
-                    r.body.trim_end(),
+                    answer.body.trim_end(),
                     "invalid X-Scope-OrgID",
                     "{what}: POST {path}"
                 );
             }
         }
         for (id, _, path) in requests(t0) {
-            let r = request(HEADER_PORT, "GET", &path, None, &headers, &[]);
-            assert_eq!(r.status, 400, "{what}: {id} {path}: {}", r.body);
-            assert_eq!(r.body, "invalid X-Scope-OrgID", "{what}: {id} {path}");
+            let answer = request(HEADER_PORT, "GET", &path, None, &headers, &[]);
+            assert_eq!(answer.status, 400, "{what}: {id} {path}: {}", answer.body);
+            assert_eq!(answer.body, "invalid X-Scope-OrgID", "{what}: {id} {path}");
         }
     }
     let stored = strings(
@@ -1250,8 +1303,8 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
     // No header: the empty tenant's answers.
     let mut failures = Vec::new();
     for (id, _, path) in requests(t0) {
-        if let Some(f) = witness(id, None, &get(HEADER_PORT, &path, None)) {
-            failures.push(f);
+        if let Some(fault) = witness(id, None, &get(HEADER_PORT, &path, None)) {
+            failures.push(fault);
         }
     }
     assert!(failures.is_empty(), "no header: {failures:#?}");
@@ -1259,23 +1312,25 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
     // 150 bytes: a tenant with nothing stored reads nothing, then writes.
     let long = "a".repeat(150);
     for (id, kind, path) in requests(t0) {
-        let r = get(HEADER_PORT, &path, Some(&long));
+        let answer = get(HEADER_PORT, &path, Some(&long));
         let empty = match kind {
-            Kind::Fetch => r.status == 404,
-            _ if r.status != 200 => false,
-            Kind::FetchV2 => span_names(&json(&r.body)).is_empty(),
-            Kind::Search => trace_ids(&json(&r.body)).is_empty(),
-            Kind::Tags => !r.body.contains("http.route"),
-            Kind::Values => tag_values(&json(&r.body)).is_empty(),
-            Kind::Range => series(&json(&r.body)).is_empty(),
+            Kind::Fetch => answer.status == 404,
+            _ if answer.status != 200 => false,
+            Kind::FetchV2 => span_names(&json(&answer.body)).is_empty(),
+            Kind::Search => trace_ids(&json(&answer.body)).is_empty(),
+            Kind::Tags => !answer.body.contains("http.route"),
+            Kind::Values => tag_values(&json(&answer.body)).is_empty(),
+            Kind::Range => series(&json(&answer.body)).is_empty(),
             // An ungrouped count answers its one series, its zero value
             // omitted (docs/api.md §4.4).
-            Kind::Instant => series(&json(&r.body)).values().all(|v| *v == 0.0),
-            Kind::Graph => json(&r.body)["edges"].as_array().is_some_and(Vec::is_empty),
-            Kind::Errors => r.body == r#"{"groups":[],"truncated":false}"#,
+            Kind::Instant => series(&json(&answer.body)).values().all(|v| *v == 0.0),
+            Kind::Graph => json(&answer.body)["edges"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+            Kind::Errors => answer.body == r#"{"groups":[],"truncated":false}"#,
         };
         if !empty {
-            failures.push(format!("{id} {path}: {} {}", r.status, r.body));
+            failures.push(format!("{id} {path}: {} {}", answer.status, answer.body));
         }
     }
     assert!(
@@ -1283,7 +1338,7 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
         "the 150-byte tenant reads nothing: {failures:#?}"
     );
     for (path, ct, body) in writes(t0) {
-        let r = request(
+        let answer = request(
             HEADER_PORT,
             "POST",
             path,
@@ -1292,7 +1347,11 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
             &body,
         );
         let want = if path == "/v1/traces" { 200 } else { 202 };
-        assert_eq!(r.status, want, "150 bytes: POST {path}: {}", r.body);
+        assert_eq!(
+            answer.status, want,
+            "150 bytes: POST {path}: {}",
+            answer.body
+        );
     }
 }
 
@@ -1306,9 +1365,18 @@ async fn a_child_in_error_belongs_to_its_own_tenants_parent() {
     let _server = spawn_ready(ERRORS_PORT, &db, false);
     let t0 = t0_ns();
     for (tenant, child_fails) in [("a", true), ("b", false)] {
-        let mut parent = sp(T1, C, None, "call", CLIENT, 1_000, 10, "/x");
+        let mut parent = sp(T1, CLIENT_ID, None, "call", CLIENT, 1_000, 10, "/x");
         parent.error = true;
-        let mut child = sp(T1, S, Some(C), "pay", SERVER, 1_001, 5, "/x");
+        let mut child = sp(
+            T1,
+            SERVER_ID,
+            Some(CLIENT_ID),
+            "pay",
+            SERVER,
+            1_001,
+            5,
+            "/x",
+        );
         child.error = child_fails;
         let resources = [
             ("checkout", "env", vec![parent]),
@@ -1356,7 +1424,7 @@ async fn an_invalid_tenant_is_refused_before_any_parameter() {
     ))
     .await;
     let _server = spawn_ready(PRECEDENCE_PORT, &db, false);
-    let q = urlencode("{");
+    let query = urlencode("{");
     let rows = [
         ("trace_by_id", "/api/traces/v1/trace/zz".to_string()),
         (
@@ -1367,7 +1435,7 @@ async fn an_invalid_tenant_is_refused_before_any_parameter() {
         // A window, so the refused parameter is `q`.
         (
             "search",
-            format!("/api/traces/v1/search?q={q}&start=1&end=2"),
+            format!("/api/traces/v1/search?q={query}&start=1&end=2"),
         ),
         ("tags", "/api/traces/v1/tags?scope=bogus".to_string()),
         (
@@ -1386,11 +1454,11 @@ async fn an_invalid_tenant_is_refused_before_any_parameter() {
         ),
         (
             "metrics_query_range",
-            format!("/api/traces/v1/metrics/query_range?q={q}"),
+            format!("/api/traces/v1/metrics/query_range?q={query}"),
         ),
         (
             "metrics_query",
-            format!("/api/traces/v1/metrics/query?q={q}"),
+            format!("/api/traces/v1/metrics/query?q={query}"),
         ),
         (
             "service_graph",
@@ -1404,9 +1472,12 @@ async fn an_invalid_tenant_is_refused_before_any_parameter() {
     let headers = [("X-Scope-OrgID", &b"a b"[..])];
     let mut failures = Vec::new();
     for (handler, path) in rows {
-        let r = request(PRECEDENCE_PORT, "GET", &path, None, &headers, &[]);
-        if (r.status, r.body.as_str()) != (400, "invalid X-Scope-OrgID") {
-            failures.push(format!("{handler} {path}: {} {}", r.status, r.body));
+        let answer = request(PRECEDENCE_PORT, "GET", &path, None, &headers, &[]);
+        if (answer.status, answer.body.as_str()) != (400, "invalid X-Scope-OrgID") {
+            failures.push(format!(
+                "{handler} {path}: {} {}",
+                answer.status, answer.body
+            ));
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
@@ -1433,15 +1504,15 @@ async fn two_tenants_identical_pushes_are_two_pushes() {
             &[(
                 "checkout",
                 "env",
-                vec![sp(trace, R, None, "GET /d", SERVER, 1_000, 10, "/d")],
+                vec![sp(trace, ROOT_ID, None, "GET /d", SERVER, 1_000, 10, "/d")],
             )],
         );
         for tenant in ["a", "b", "a"] {
             let mut headers = org(Some(tenant));
-            if let Some(k) = key {
-                headers.push(("Idempotency-Key", k.as_bytes()));
+            if let Some(key_value) = key {
+                headers.push(("Idempotency-Key", key_value.as_bytes()));
             }
-            let r = request(
+            let answer = request(
                 DEDUP_PORT,
                 "POST",
                 "/v1/traces",
@@ -1449,7 +1520,13 @@ async fn two_tenants_identical_pushes_are_two_pushes() {
                 &headers,
                 &body,
             );
-            assert_eq!(r.status, 200, "{} as {tenant}: {}", hex(&trace), r.body);
+            assert_eq!(
+                answer.status,
+                200,
+                "{} as {tenant}: {}",
+                hex(&trace),
+                answer.body
+            );
         }
         let stored = strings(
             &client,

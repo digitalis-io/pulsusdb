@@ -1333,7 +1333,7 @@ async fn the_error_origins_answer_over_two_shards() {
         .expect("run_init");
     let shard1 = ChClient::new(shard1_config(&db)).await.expect("shard1");
     let shard2 = ChClient::new(shard2_config(&db)).await.expect("shard2");
-    let l = floor_to(now_ns() - 30 * MINUTE, BUCKET);
+    let anchor = floor_to(now_ns() - 30 * MINUTE, BUCKET);
     for copy in 0..2 {
         exec(
             &shard1,
@@ -1344,7 +1344,7 @@ async fn the_error_origins_answer_over_two_shards() {
                         reinterpretAsFixedString(cityHash64(number, side)), \
                         if(side = 1, reinterpretAsFixedString(cityHash64(number, toUInt8(0))), \
                            toFixedString('', 8)), \
-                        {l} + toInt64(number) * 10000000000 + side AS st, 1000000, \
+                        {anchor} + toInt64(number) * 10000000000 + side AS st, 1000000, \
                         toUInt64(st + 1000000), if(side = 0, 'checkout', 'payments'), 'string', \
                         'op', if(side = 0, 3, 2), 2, '{copy}' \
                  FROM numbers(40) ARRAY JOIN [toUInt8(0), toUInt8(1)] AS side \
@@ -1367,7 +1367,7 @@ async fn the_error_origins_answer_over_two_shards() {
         steps: steps.to_vec(),
     };
     // Thirty calls start in the first five minutes and ten in the next.
-    let (zero, five) = (l / 1_000_000, (l + BUCKET) / 1_000_000);
+    let (zero, five) = (anchor / 1_000_000, (anchor + BUCKET) / 1_000_000);
     for (step, want) in [
         (
             None,
@@ -1387,8 +1387,8 @@ async fn the_error_origins_answer_over_two_shards() {
         let found = engine
             .error_origins(&pulsus_read::ErrorOriginsRequest {
                 window: pulsus_read::GraphWindow {
-                    start_ns: l,
-                    end_ns: l + 2 * BUCKET,
+                    start_ns: anchor,
+                    end_ns: anchor + 2 * BUCKET,
                 },
                 step,
                 by: vec![pulsus_read::ErrorGroup::Service],
@@ -4520,12 +4520,12 @@ async fn the_job_keeps_up_under_steady_ingest() {
                             }
                         }));
                     }
-                    Err(e) => {
+                    Err(err) => {
                         failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         first_failure
                             .lock()
                             .expect("the lock")
-                            .get_or_insert(format!("refused: {e:?}"));
+                            .get_or_insert(format!("refused: {err:?}"));
                     }
                 }
             }
@@ -4535,7 +4535,10 @@ async fn the_job_keeps_up_under_steady_ingest() {
             writer.shutdown(Duration::from_secs(30)).await;
             let mut ms = answer_ms.lock().expect("the lock").clone();
             ms.sort_unstable();
-            let at = |q: f64| ms.get(((ms.len().max(1) - 1) as f64 * q) as usize).copied();
+            let at = |quantile: f64| {
+                ms.get(((ms.len().max(1) - 1) as f64 * quantile) as usize)
+                    .copied()
+            };
             let line = format!(
                 "writer {writer_index}: {} answers, p50 {:?} ms, p99 {:?} ms, max {:?} ms",
                 ms.len(),
@@ -4555,8 +4558,8 @@ async fn the_job_keeps_up_under_steady_ingest() {
         ("ch-shard2", &replicas.s2),
     ];
     let mut last: Vec<String> = Vec::new();
-    for (_, c) in &nodes {
-        last.push(last_success(c).await);
+    for (_, count) in &nodes {
+        last.push(last_success(count).await);
     }
     // Server seconds throughout: when each interval was covered on each
     // shard, and when each node first passed the catch-up check for it.
@@ -5655,7 +5658,7 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
     // Fixture C4: `checkout` and `other` across three buckets, each bucket
     // and service its own push, the inner bucket's 400 spans over 40 traces.
     let b0 = now_ns() / BUCKET - 8;
-    let at = |b: i64, s: i64| (b0 + b) * BUCKET + s * SECOND_NS;
+    let at = |bucket: i64, second: i64| (b0 + bucket) * BUCKET + second * SECOND_NS;
     let route = |t: u8, sid: u16, when: i64, r: &str| {
         span_4b(t, sid, None, "op", 2, when, 1, false, Some(r))
     };
@@ -6052,7 +6055,7 @@ async fn a_resource_key_labels_alike_over_two_shards() {
     use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
     let (db, bootstrap, [shard1, _, shard2]) = cluster_db_4c("t5").await;
     let minute_start_s = (now_ns() / SECOND_NS / 60 - 5) * 60;
-    let str_v = |s: &str| V::StringValue(s.to_string());
+    let str_v = |string_value: &str| V::StringValue(string_value.to_string());
     let pods: Vec<(Option<V>, Vec<KeyValue>)> = vec![
         (Some(str_v("p1")), Vec::new()),
         (Some(V::IntValue(7)), Vec::new()),
@@ -6215,7 +6218,7 @@ async fn the_resource_catalogue_answers_over_two_shards() {
     use any_value::Value as V;
     let (db, bootstrap, nodes) = cluster_db_4c("t11").await;
     let k0 = now_ns() / BUCKET - 8;
-    let at = |s: i64| k0 * BUCKET + s * SECOND_NS;
+    let at = |offset: i64| k0 * BUCKET + offset * SECOND_NS;
     let resource = |service: &str, pod: &str| {
         vec![
             kv_4c("service.name", V::StringValue(service.to_string())),
@@ -6334,7 +6337,7 @@ async fn the_resource_catalogue_answers_over_two_shards() {
         );
     }
     eprintln!("service_bucket_resources per node: {held:?}");
-    let five = |h: &Result<Vec<String>, String>| h.as_ref().is_ok_and(|r| r.len() == 5);
+    let five = |answer: &Result<Vec<String>, String>| answer.as_ref().is_ok_and(|r| r.len() == 5);
     if !held.iter().all(five) || held[0] != held[1] || held[0] != held[2] {
         wrong.push(format!(
             "the three replicas do not hold the same five rows: {held:?}"

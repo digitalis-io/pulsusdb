@@ -4019,7 +4019,7 @@ fn f61_request(service: &str, pod: &str, spans: Vec<Span>) -> ExportTraceService
 /// of the first — transcribed from `traces_query_v2_live.rs`'s
 /// `fixture_61_bodies`.
 fn fixture_61_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
-    let text = |v: &str| Value::StringValue(v.to_string());
+    let text = |text_value: &str| Value::StringValue(text_value.to_string());
     let body0 = f61_request(
         "frontend",
         "frontend-a",
@@ -6251,8 +6251,8 @@ fn g_span(
 /// Fixture G (part A §5.2) at `anchor`, copy `copy`: its eight pushes P1–P8,
 /// each one service's spans, every span starting in `[anchor + 1 s, anchor + 70 s)`.
 fn fixture_g(anchor: i64, copy: u8) -> Vec<(&'static str, Vec<Span>)> {
-    let trace = |g: u8, n: u8| g_trace(copy, g, n);
-    let span_id = |r: u8, n: u8| g_span_id(copy, r, n);
+    let trace = |group: u8, number: u8| g_trace(copy, group, number);
+    let span_id = |role: u8, number: u8| g_span_id(copy, role, number);
     let c1 = g_span(
         trace(1, 1),
         span_id(1, 1),
@@ -6769,7 +6769,8 @@ async fn the_service_graph_pairs_both_branches() {
         true,
         "G1 from totals",
     );
-    let b_rpc = |e: &Edge| e.client == "svc-a" && e.server == "svc-b" && e.conn == "rpc";
+    let b_rpc =
+        |edge: &Edge| edge.client == "svc-a" && edge.server == "svc-b" && edge.conn == "rpc";
     for (start_ns, end_ns) in [
         (anchor, anchor + 60 * SEC),
         (anchor + 60 * SEC, anchor + 120 * SEC),
@@ -7677,7 +7678,7 @@ async fn a_fresh_deployment_answers_at_once() {
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
-    let at = |t: i64| floor_to(t - 3 * MINUTE, BUCKET) - MINUTE;
+    let at = |instant: i64| floor_to(instant - 3 * MINUTE, BUCKET) - MINUTE;
     assert!(
         first == at(before) || first == at(after),
         "F1: the first marker is at the newest ready bucket: {first}, not {} or {}",
@@ -8928,7 +8929,7 @@ async fn t_q1_every_request_issues_the_statements_its_row_states() {
             ));
         }
     }
-    let at = |k: u64| rows.iter().filter(|r| r.statements == k).count();
+    let at = |statements: u64| rows.iter().filter(|r| r.statements == statements).count();
     let distribution = (at(1), at(2));
     let routed = rows.len();
     assert!(
@@ -9064,7 +9065,7 @@ async fn a_key_holding_a_scalar_and_arrays_answers_on_every_route() {
             ),
         )
     };
-    let int = |v: &str| serde_json::json!({"intValue": v});
+    let int = |number: &str| serde_json::json!({"intValue": number});
     let arr = |vs: Vec<serde_json::Value>| serde_json::json!({"arrayValue": {"values": vs}});
     let row = |name: &str, key: &str, v: serde_json::Value| {
         format!("{name} {}", serde_json::json!([{"key": key, "value": v}]))
@@ -9177,7 +9178,7 @@ async fn a_key_holding_a_scalar_and_arrays_answers_on_every_route() {
 /// `env = "r2"` and each span `k`: s1 1, s2 `[1, 2]`, the rest none. s2
 /// alone has `status = error` and a resource `tier = "t2"`.
 fn push_service_fixture(port: u16, start_ns: i64) {
-    let any = |v: Value| AnyValue { value: Some(v) };
+    let any = |value: Value| AnyValue { value: Some(value) };
     let array = |values: Vec<AnyValue>| Value::ArrayValue(ArrayValue { values });
     let services: [(&str, Option<Value>, Option<Value>); 6] = [
         (
@@ -9325,8 +9326,8 @@ async fn a_service_name_of_any_type_answers_on_every_route() {
         let (st, body) = search(query);
         check(query, (st, root_names(&body)), want);
     }
-    let int = |v: &str| serde_json::json!({"intValue": v});
-    let text = |v: &str| serde_json::json!({"stringValue": v});
+    let int = |number: &str| serde_json::json!({"intValue": number});
+    let text = |text_value: &str| serde_json::json!({"stringValue": text_value});
     let arr =
         serde_json::json!({"arrayValue": {"values": [{"stringValue": "a"}, {"stringValue": "b"}]}});
     let row = |name: &str, key: &str, v: serde_json::Value| {

@@ -444,7 +444,7 @@ fn mount_log_query_routes_call_prefixes(
             );
         };
         let args = split_top_level(blanked, open + 1, close, b',');
-        let Some(&(s, e)) = args.get(1) else {
+        let Some(&(arg_start, arg_end)) = args.get(1) else {
             panic!(
                 "{}:{}: `mount_log_query_routes(...)` call has no second (prefix) argument — the \
                  drift guard cannot classify this route-mounting-helper call site",
@@ -452,7 +452,7 @@ fn mount_log_query_routes_call_prefixes(
                 line_of(blanked, call_start)
             );
         };
-        let arg = stripped[s..e].trim();
+        let arg = stripped[arg_start..arg_end].trim();
         if !(arg.starts_with('"') && arg.ends_with('"') && arg.len() >= 2) {
             panic!(
                 "{}:{}: `mount_log_query_routes(...)`'s prefix argument {arg:?} is not a string \
@@ -612,8 +612,8 @@ fn parse_method_chain(
     // literal inside an inline handler is spaces here and cannot
     // desynchronize the top-level `.`-split.
     let mut methods = Vec::new();
-    for (s, e) in split_top_level(blanked, start, end, b'.') {
-        let seg = blanked[s..e].trim();
+    for (from, to) in split_top_level(blanked, start, end, b'.') {
+        let seg = blanked[from..to].trim();
         if seg.is_empty() {
             continue;
         }
@@ -647,8 +647,8 @@ fn parse_method_chain(
 // `.merge(`/`.nest(`/`.nest_service(` targets is abandoned in favor of
 // exact textual pinning against `support::manifest::composition_snapshot()`.
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 /// The router-composition tokens whole-body pinning covers: a function
@@ -671,11 +671,11 @@ const COMPOSITION_TOKENS: [&str; 5] = [
 /// and trims — so a pure reformat (line-wrap, reindent) of a composition
 /// call site never trips the guard, while any *textual* change (a
 /// different receiver, a different argument, a removed/added call) does.
-fn normalize_whitespace(s: &str) -> String {
+fn normalize_whitespace(text: &str) -> String {
     // First pass: collapse every whitespace run to a single space.
-    let mut collapsed = String::with_capacity(s.len());
+    let mut collapsed = String::with_capacity(text.len());
     let mut last_was_space = false;
-    for ch in s.chars() {
+    for ch in text.chars() {
         if ch.is_whitespace() {
             if !last_was_space {
                 collapsed.push(' ');
@@ -1006,11 +1006,11 @@ fn request_metric_templates_equal_the_mounted_manifest() {
 fn manifest_pinned_function_bodies() -> BTreeSet<(String, String, String)> {
     manifest::pinned_function_bodies()
         .iter()
-        .map(|f| {
+        .map(|function| {
             (
-                f.file.to_string(),
-                f.function.to_string(),
-                f.body.to_string(),
+                function.file.to_string(),
+                function.function.to_string(),
+                function.body.to_string(),
             )
         })
         .collect()
@@ -1175,8 +1175,8 @@ fn loki_alias_table_row(docs: &str) -> &str {
 /// immediately followed (or preceded) by one of these is a false positive
 /// (`/query` "matching" inside `/query_range` via a naive substring
 /// search, round-2 review finding), not a genuine token boundary.
-fn is_path_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+fn is_path_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
 /// `true` when `needle` appears in `haystack` as a whole path token — its
@@ -1267,13 +1267,13 @@ fn split_table_row(line: &str) -> Vec<String> {
     let mut cells = Vec::new();
     let mut cell = String::new();
     let mut prev = '\0';
-    for c in line.chars() {
-        if c == '|' && prev != '\\' {
+    for letter in line.chars() {
+        if letter == '|' && prev != '\\' {
             cells.push(std::mem::take(&mut cell));
         } else {
-            cell.push(c);
+            cell.push(letter);
         }
-        prev = c;
+        prev = letter;
     }
     cells.push(cell);
     cells
@@ -1325,8 +1325,8 @@ fn features_endpoint_pairs(cell: &str) -> Vec<(Method, String)> {
             search = close + 1;
         }
         for method in methods {
-            for p in &paths {
-                pairs.push((method, p.clone()));
+            for path in &paths {
+                pairs.push((method, path.clone()));
             }
         }
     }

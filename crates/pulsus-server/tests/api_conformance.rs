@@ -276,11 +276,11 @@ fn raw_request(port: u16, req: &manifest::Req) -> Option<RawResponse> {
     // `accept-encoding`), and both must survive for a token-based match.
     let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
+        let Some((name, raw_value)) = line.split_once(':') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
-        let value = v.trim().to_string();
+        let key = name.trim().to_ascii_lowercase();
+        let value = raw_value.trim().to_string();
         headers
             .entry(key)
             .and_modify(|existing| {
@@ -1761,9 +1761,9 @@ fn expected_allow(methods: &[Method]) -> String {
         parts.push("GET");
         parts.push("HEAD");
     }
-    for m in [Method::Post, Method::Put, Method::Delete, Method::Patch] {
-        if methods.contains(&m) {
-            parts.push(m.as_str());
+    for method in [Method::Post, Method::Put, Method::Delete, Method::Patch] {
+        if methods.contains(&method) {
+            parts.push(method.as_str());
         }
     }
     parts.join(",")
@@ -2221,11 +2221,11 @@ fn ws_attempt(port: u16, target: &str, ctx: &str) -> (RawResponse, Option<TcpStr
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     while find_subslice(&buf, b"\r\n\r\n").is_none() {
-        let n = stream.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
+        let count = stream.read(&mut chunk).unwrap_or(0);
+        if count == 0 {
             break;
         }
-        buf.extend_from_slice(&chunk[..n]);
+        buf.extend_from_slice(&chunk[..count]);
     }
     let split_at = find_subslice(&buf, b"\r\n\r\n")
         .unwrap_or_else(|| panic!("{ctx}: no response-header terminator"));
@@ -2238,8 +2238,8 @@ fn ws_attempt(port: u16, target: &str, ctx: &str) -> (RawResponse, Option<TcpStr
         .unwrap_or_else(|| panic!("{ctx}: unparsable status line"));
     let headers: HashMap<String, String> = lines
         .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            let (name, value) = line.split_once(':')?;
+            Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
         })
         .collect();
 
@@ -2259,11 +2259,11 @@ fn ws_attempt(port: u16, target: &str, ctx: &str) -> (RawResponse, Option<TcpStr
         .and_then(|v| v.parse::<usize>().ok())
     {
         while body.len() < len {
-            let n = stream.read(&mut chunk).unwrap_or(0);
-            if n == 0 {
+            let count = stream.read(&mut chunk).unwrap_or(0);
+            if count == 0 {
                 break;
             }
-            body.extend_from_slice(&chunk[..n]);
+            body.extend_from_slice(&chunk[..count]);
         }
         body.truncate(len);
     }
@@ -2531,8 +2531,8 @@ fn assert_ingest_route(port: u16, spec: &RouteSpec, spawn: &str) {
                 req
             }
         };
-        if let Some(v) = header {
-            req.headers.push(("x-pulsus-async", v.to_string()));
+        if let Some(value) = header {
+            req.headers.push(("x-pulsus-async", value.to_string()));
         }
         let res = raw_request(port, &req).unwrap_or_else(|| panic!("{ctx}: must be reachable"));
         assert_eq!(res.status, *expect_status, "{ctx}: status");
@@ -2796,17 +2796,17 @@ fn base64_encode(input: &[u8]) -> String {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied();
         let b2 = chunk.get(2).copied();
-        let n =
+        let number =
             (u32::from(b0) << 16) | (u32::from(b1.unwrap_or(0)) << 8) | u32::from(b2.unwrap_or(0));
-        out.push(CHARS[((n >> 18) & 0x3F) as usize] as char);
-        out.push(CHARS[((n >> 12) & 0x3F) as usize] as char);
+        out.push(CHARS[((number >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((number >> 12) & 0x3F) as usize] as char);
         out.push(if b1.is_some() {
-            CHARS[((n >> 6) & 0x3F) as usize] as char
+            CHARS[((number >> 6) & 0x3F) as usize] as char
         } else {
             '='
         });
         out.push(if b2.is_some() {
-            CHARS[(n & 0x3F) as usize] as char
+            CHARS[(number & 0x3F) as usize] as char
         } else {
             '='
         });
@@ -2896,15 +2896,17 @@ async fn all_mode_auth_on_perimeter() {
         let is_ingest = spec.surface == Surface::Ingest;
         let mut req = if spec.surface == Surface::OtlpGrpc {
             grpc_request(spec.path)
-        } else if let Some(r) = profile_ingest_request(spec.path) {
-            r
+        } else if let Some(request) = profile_ingest_request(spec.path) {
+            request
         } else if is_ingest {
-            let mut r = manifest::Req::new("POST", spec.path);
-            r.content_type = Some("application/x-protobuf");
+            let mut request = manifest::Req::new("POST", spec.path);
+            request.content_type = Some("application/x-protobuf");
             if spec.path == "/api/v1/write" {
-                r.headers.push(("content-encoding", "snappy".to_string()));
+                request
+                    .headers
+                    .push(("content-encoding", "snappy".to_string()));
             }
-            r.body = match spec.path {
+            request.body = match spec.path {
                 "/v1/logs" => valid_otlp_logs_body(),
                 "/v1/metrics" => valid_otlp_metrics_body(),
                 "/v1/traces" => valid_otlp_traces_body(),
@@ -2914,7 +2916,7 @@ async fn all_mode_auth_on_perimeter() {
                 "/api/v2/spans" | "/tempo/spans" => valid_zipkin_body(),
                 other => panic!("no valid-body builder for {other}"),
             };
-            r
+            request
         } else {
             valid_request(spec, method)
         };
