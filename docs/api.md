@@ -790,6 +790,58 @@ owner reverses the ruling.
 
 **Metric binary operations & vector matching (issue #91).** LogQL metric expressions support binary operations between range vectors — arithmetic, comparison (with `bool`), and the `and`/`or`/`unless` set operators — with the full `on(...)`/`ignoring(...)` and `group_left(...)`/`group_right(...)` vector-matching modifiers (semantics oracle-verified against `grafana/loki:3.4.2`). One-to-one matches output the reduced (`on`/`ignoring`) signature; `group_left`/`group_right` pass the many side's labels through whole and copy the include labels from the one side. A cardinality violation is a `400` carrying the reference store's exact message (`multiple matches for labels: many-to-one matching must be explicit …` / `… many-to-many matching not allowed: matching labels must be unique on one side`); a bare `group_left`/`group_right` with no preceding `on`/`ignoring` is a parse-time `400`. Matrix (range) binops apply the vector match independently per step. Note: the reference store returns HTTP `500` for these runtime matching errors while PulsusDB returns `400` (the semantically correct bad-request code); the error bodies agree. Streams-path error series carry both `__error__` and its human-readable `__error_details__` companion (issue #99), byte-exact against the reference where feasible; the metric pipeline-error path is unchanged.
 
+**`and on (…)`, `unless on (…)` and `or on (…)`, worked.** These combine two metric queries by the labels named in `on (…)`. They keep or drop whole series; they never add values together. Two services write JSON lines, all within the last five minutes:
+
+```
+{app="checkout"}  {"region":"eu","path":"/pay","status":500}
+{app="checkout"}  {"region":"eu","path":"/cart","status":500}
+{app="checkout"}  {"region":"us","path":"/pay","status":500}
+{app="checkout"}  {"region":"us","path":"/pay","status":200}
+
+{app="payments"}  {"region":"eu","msg":"bank timeout"}
+{app="payments"}  {"region":"eu","msg":"bank timeout"}
+{app="payments"}  {"region":"ap","msg":"bank timeout"}
+{app="payments"}  {"region":"us","msg":"paid"}
+```
+
+*Example 1: which checkout errors come from a region where the bank is timing out, and which do not?*
+
+```logql
+sum by (region, path) (count_over_time({app="checkout"} | json | status=500 [5m]))
+and on (region)
+sum by (region) (count_over_time({app="payments"} |= "timeout" | json [5m]))
+```
+
+| region | path | value |
+|---|---|---|
+| eu | /cart | 1 |
+| eu | /pay | 1 |
+
+The labels and the value are those of the left side. `eu` has two timeouts on the right, and the answer is still 1. Write `unless on (region)` in place of `and on (region)` for the other errors, the ones with no timeout in their region:
+
+| region | path | value |
+|---|---|---|
+| us | /pay | 1 |
+
+*Example 2: every region with trouble on either side.*
+
+```logql
+sum by (region, path) (count_over_time({app="checkout"} | json | status=500 [5m]))
+or on (region)
+sum by (region) (count_over_time({app="payments"} |= "timeout" | json [5m]))
+```
+
+| region | path | value |
+|---|---|---|
+| eu | /cart | 1 |
+| eu | /pay | 1 |
+| us | /pay | 1 |
+| ap | | 1 |
+
+Every series of the left side is kept. A series of the right side is added only when its region is not on the left: `ap` is added with its own labels, so it has no `path`, and the right side's `eu` is not.
+
+**Signed numbers (issue #1116).** A number in a label filter or a metric expression may carry a sign (`temperature < -5`, `sum(…) * -1`). A duration filter takes a minus written directly before the duration (`delay < -5s`, not `- 5s` or `+5s`). A size takes no sign. `-0` is read as zero, where the reference reads it as a duration (`label-filter-negative-zero` in docs/benchmarks/logs-differential-ledger.md).
+
 ### 2.2 `GET|POST /api/logs/v1/query`
 
 Instant evaluation at `time` (unix s / ns / fractional s / RFC3339 per §2's preamble, default now). `since` is **not** read here and `end < start` cannot apply — an instant query has no range, and both are the reference's own exemptions. Returns `vector` (`result: [{"metric":{...},"value":[<unix_seconds>, "<value>"]}, ...]`) or `streams`, plus `stats`/`explain`/`warnings` per §2.1's shapes. `POST` accepts the same param names as an `application/x-www-form-urlencoded` body (same rationale as `query_range`).
@@ -992,7 +1044,7 @@ and 91 levels; the reference serves far deeper, probed to
 (`((((… ))))`), and label-filter parentheses
 (`{app="x"} | ((((… (status="500") …))))`, the 91 limit). **A long binary
 chain does not**: `parse_binary_expr`
-(`crates/pulsus-logql/src/parser.rs:405-425`) loops over same-precedence
+(`crates/pulsus-logql/src/parser.rs:425-445`) loops over same-precedence
 operands and recurses only on a right operand at *higher* precedence, so
 `a + b + c + …` over fifty series stays shallow. That is why this is
 accepted — the machine sources that emit LogQL at scale (dashboard

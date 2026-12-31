@@ -4824,10 +4824,10 @@ fn compile_one_parsed_filter(
         }
         LabelFilterExpr::Compare { name, op, rhs } => {
             // The threshold is the `f64` OUR unit parser produced, never a
-            // re-parse of the literal's text: a duration or size suffix is
+            // re-parse of the literal's text: a size suffix is
             // interpreted by that parser and the database has no
             // equivalent function.
-            let threshold = super::pipeline::numeric_literal_value(rhs)?;
+            let threshold = super::pipeline::json_number_threshold(rhs)?;
             super::predicate::parsed_numeric_filter(name, *op, threshold, parser)
                 .ok()
                 .map(|fragment| ProvisoPredicate {

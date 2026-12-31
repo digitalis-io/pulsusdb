@@ -239,6 +239,22 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// `NUMBER`, `+NUMBER` or `-NUMBER`: the one rule for a signed number,
+    /// in a label filter and as an operand of a metric query (issue #1116).
+    /// The text carries the minus and drops the plus.
+    fn expect_signed_number(&mut self, expected: &str) -> Result<String, LogQlError> {
+        let negative = matches!(self.peek().kind, TokenKind::Minus);
+        if negative || matches!(self.peek().kind, TokenKind::Plus) {
+            self.advance();
+        }
+        let (magnitude, _) = self.expect_number(expected)?;
+        Ok(if negative {
+            format!("-{magnitude}")
+        } else {
+            magnitude
+        })
+    }
+
     fn expect_number(
         &mut self,
         expected: &str,
@@ -301,13 +317,17 @@ fn describe(kind: &TokenKind) -> String {
 
 /// `Expr := LogExpr | MetricBinaryExpr`. A query starting with `{` is
 /// always a log expression; a query starting with an identifier, a
-/// number, or `(` is always a metric expression — an aggregation call, a
+/// number, its sign, or `(` is always a metric expression — an aggregation call, a
 /// scalar literal, or a parenthesized/binary combination of those (issue
 /// M6-10).
 fn parse_expr(cursor: &mut Cursor<'_>, depth: usize) -> Result<Expr, LogQlError> {
     match &cursor.peek().kind {
         TokenKind::LBrace => Ok(Expr::Log(parse_log_expr(cursor)?)),
-        TokenKind::Ident(_) | TokenKind::Number(_) | TokenKind::LParen => {
+        TokenKind::Ident(_)
+        | TokenKind::Number(_)
+        | TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::LParen => {
             let metric = parse_binary_expr(cursor, depth, 0, true)?;
             check_no_stray_filter_op(cursor)?;
             Ok(Expr::Metric(metric))
@@ -548,11 +568,9 @@ fn parse_metric_primary(
             cursor.expect(&TokenKind::RParen, "')'")?;
             Ok(inner)
         }
-        TokenKind::Number(raw) => {
-            let raw = raw.clone();
-            cursor.advance();
-            Ok(MetricExpr::Literal(raw))
-        }
+        TokenKind::Number(_) | TokenKind::Plus | TokenKind::Minus => Ok(MetricExpr::Literal(
+            cursor.expect_signed_number("a number")?,
+        )),
         _ => parse_metric_expr(cursor, depth, allow_variants),
     }
 }
@@ -1062,10 +1080,19 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
     let numeric_rhs = |cursor: &mut Cursor<'_>| -> Result<NumericLiteral, LogQlError> {
         let tok = cursor.peek().clone();
         match tok.kind {
-            TokenKind::Number(raw) => {
+            // A minus written against a duration belongs to it; with a space
+            // between them the reference refuses the pair (issue #1116).
+            TokenKind::Minus
+                if matches!(&cursor.peek2().kind, TokenKind::Duration(_))
+                    && cursor.peek2().span.start == tok.span.end =>
+            {
                 cursor.advance();
-                Ok(NumericLiteral::Number(raw))
+                let (magnitude, _) = cursor.expect_duration()?;
+                Ok(NumericLiteral::DurationOrBytes(format!("-{magnitude}")))
             }
+            TokenKind::Number(_) | TokenKind::Plus | TokenKind::Minus => cursor
+                .expect_signed_number("a number, duration, or bytes literal")
+                .map(NumericLiteral::Number),
             TokenKind::Duration(raw) => {
                 cursor.advance();
                 Ok(NumericLiteral::DurationOrBytes(raw))

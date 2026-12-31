@@ -7094,6 +7094,19 @@ gated by
   `15  10` (the line `{"x":1e3, …}`), so the reduced statement hands it to
   today's route.
 
+## Issue #1116 — signed numbers in a label filter
+
+### `label-filter-negative-zero` (deliberate divergence)
+
+- **Example.** Lines `{"temperature":-10}`, `{"temperature":5}` and
+  `{"temperature":"n/a"}`, query `{app="freezer"} | json | temperature < -0`.
+  PulsusDB returns the line with `-10`, and the unreadable one marked
+  `LabelFilterErr`. The reference returns all three marked `LabelFilterErr`.
+- **Why.** The reference's lexer tries `-0` as a duration first and succeeds,
+  so these values are read as durations, and none of them has a unit.
+  PulsusDB reads `-0` as the number zero. `temperature < 0` answers the same
+  on both.
+
 ## Issue #605 — partial results at the series cap for the drilldown app
 
 - **`logql-drilldown-partial-series`.** *Reference:* a request whose

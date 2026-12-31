@@ -1585,7 +1585,7 @@ variants and carries **none** of the window, the range aggregation, the vector a
 ordering, the limit or the response builder — while `Unwrap` **is** one of the ten. `LogRange`'s own
 `unwrap` field is *"retained-but-unused … the parser represents `| unwrap …` as an ordered
 `Stage::Unwrap` inside `selector.pipeline` … and always leaves this field `None`"*
-(`ast.rs:2300-2305`, `parser.rs:1324`, and the defence-in-depth comment at
+(`ast.rs:2300-2305`, `parser.rs:1351`, and the defence-in-depth comment at
 `crates/pulsus-read/src/logql/plan.rs:2762`). So `Unwrap` reaches the chain through `Pipe`, in its
 written position — which is the whole reason the parser puts it there, so post-`unwrap` label
 filters keep theirs — and a separate `Unwrap` link would be a second spelling of one construct.

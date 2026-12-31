@@ -37,7 +37,7 @@ docs/query-lowering.md	metrics_sql.rs:111	not_a_tracked_file
 docs/query-lowering.md	metrics_sql.rs:1512	not_a_tracked_file
 docs/query-lowering.md	metrics_sql.rs:546	not_a_tracked_file
 docs/query-lowering.md	metrics_sql.rs:562	not_a_tracked_file
-docs/query-lowering.md	parser.rs:1324	ambiguous_basename
+docs/query-lowering.md	parser.rs:1351	ambiguous_basename
 docs/query-lowering.md	plan.rs:1258	ambiguous_basename
 docs/query-lowering.md	plan.rs:1285	ambiguous_basename
 docs/query-lowering.md	plan.rs:1294	ambiguous_basename

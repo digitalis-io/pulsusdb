@@ -134,11 +134,11 @@ docs/query-to-sql.md	crates/pulsus-read/src/logql/ip.rs:169	crates/pulsus-read/s
 docs/query-to-sql.md	crates/pulsus-read/src/logql/ip.rs:197-210	crates/pulsus-read/src/logql/ip.rs	197	210	line	ipv6_candidate_re	pub(crate) fn line_has_ip_in(matcher: &IpMatcher, line: &str) -> bool { match matcher { IpMatcher::V4 { .. } => ipv4_can
 docs/query-to-sql.md	crates/pulsus-read/src/logql/labels.rs:328	crates/pulsus-read/src/logql/labels.rs	328		prose	merge_labels_with_structured_metadata	structured_metadata
 docs/query-to-sql.md	crates/pulsus-read/src/logql/labels.rs:371-408	crates/pulsus-read/src/logql/labels.rs	371	408	line	StructuredMetadataCtx	fn merge_metadata_pairs( base_len: usize, pairs: impl Iterator<Item = (String, String)>, merge_buf: &mut Vec<(String, St
-docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3428	crates/pulsus-read/src/logql/pipeline.rs	3428		prose	DURATION_UNITS	DURATION_UNITS
-docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3429	crates/pulsus-read/src/logql/pipeline.rs	3429		line	ns	("ns", 1e-9),
-docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3430	crates/pulsus-read/src/logql/pipeline.rs	3430		line	us	("us", 1e-6),
-docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3481	crates/pulsus-read/src/logql/pipeline.rs	3481		line	duration	/// not a duration unit.
-docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:6943	crates/pulsus-read/src/logql/pipeline.rs	6943		line	serde_json	serde_json::Value::Number(n) => n.to_string(),
+docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3431	crates/pulsus-read/src/logql/pipeline.rs	3431		prose	DURATION_UNITS	DURATION_UNITS
+docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3432	crates/pulsus-read/src/logql/pipeline.rs	3432		line	ns	("ns", 1e-9),
+docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3433	crates/pulsus-read/src/logql/pipeline.rs	3433		line	us	("us", 1e-6),
+docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3484	crates/pulsus-read/src/logql/pipeline.rs	3484		line	duration	/// not a duration unit.
+docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:6946	crates/pulsus-read/src/logql/pipeline.rs	6946		line	serde_json	serde_json::Value::Number(n) => n.to_string(),
 docs/query-to-sql.md	crates/pulsus-read/src/logql/plan.rs:2890	crates/pulsus-read/src/logql/plan.rs	2890		line	client	let client = if force_client
 docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1626-1689	crates/pulsus-read/src/logql/sql.rs	1626	1689	prose	metric_raw_samples_sliding_with_rx	metric_raw_samples_sliding
 docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1635	crates/pulsus-read/src/logql/sql.rs	1635		line	formation	/// full-body `tie_rank` order is imposed in Rust at group formation. And
@@ -192,13 +192,13 @@ docs/query-to-sql.md	metrics_plan.rs:538	crates/pulsus-read/src/traces/metrics_p
 docs/query-to-sql.md	model.rs:566	crates/pulsus-config/src/model.rs	566		line	logql_pipeline_scan_factor	pub logql_pipeline_scan_factor: u32,
 docs/query-to-sql.md	model.rs:615	crates/pulsus-config/src/model.rs	615		line	logql_read_max_memory_bytes	pub logql_read_max_memory_bytes: u64,
 docs/query-to-sql.md	model.rs:751	crates/pulsus-config/src/model.rs	751		line	logql_read_max_memory_bytes	logql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-docs/query-to-sql.md	pipeline.rs:3414	crates/pulsus-read/src/logql/pipeline.rs	3414		line	PipelineError	Err(PipelineError::BadParserExpr(format!(
-docs/query-to-sql.md	pipeline.rs:3428	crates/pulsus-read/src/logql/pipeline.rs	3428		prose	DURATION_UNITS	DURATION_UNITS
-docs/query-to-sql.md	pipeline.rs:3648	crates/pulsus-read/src/logql/pipeline.rs	3648		line	QUERY_BYTES_SUFFIXES	const QUERY_BYTES_SUFFIXES: &[&str] = &[
+docs/query-to-sql.md	pipeline.rs:3417	crates/pulsus-read/src/logql/pipeline.rs	3417		line	PipelineError	Err(PipelineError::BadParserExpr(format!(
+docs/query-to-sql.md	pipeline.rs:3431	crates/pulsus-read/src/logql/pipeline.rs	3431		prose	DURATION_UNITS	DURATION_UNITS
+docs/query-to-sql.md	pipeline.rs:3651	crates/pulsus-read/src/logql/pipeline.rs	3651		line	QUERY_BYTES_SUFFIXES	const QUERY_BYTES_SUFFIXES: &[&str] = &[
 docs/query-to-sql.md	pipeline.rs:371	crates/pulsus-read/src/logql/pipeline.rs	371		prose	PipelineError	bad
-docs/query-to-sql.md	pipeline.rs:5551	crates/pulsus-read/src/logql/pipeline.rs	5551		line	malformed	// A non-object top level (or a parse failure) is the malformed class:
-docs/query-to-sql.md	pipeline.rs:6778	crates/pulsus-read/src/logql/pipeline.rs	6778		line	collides_at	let renamed = st.collides_at(&key, at.is_some());
-docs/query-to-sql.md	pipeline.rs:6862-6882	crates/pulsus-read/src/logql/pipeline.rs	6862	6882	line	is_ascii_alphanumeric	fn push_sanitized_part(out: &mut String, prefix: &str, part: &str) { if prefix.is_empty() { if part.as_bytes().first().i
+docs/query-to-sql.md	pipeline.rs:5554	crates/pulsus-read/src/logql/pipeline.rs	5554		line	malformed	// A non-object top level (or a parse failure) is the malformed class:
+docs/query-to-sql.md	pipeline.rs:6781	crates/pulsus-read/src/logql/pipeline.rs	6781		line	collides_at	let renamed = st.collides_at(&key, at.is_some());
+docs/query-to-sql.md	pipeline.rs:6865-6885	crates/pulsus-read/src/logql/pipeline.rs	6865	6885	line	is_ascii_alphanumeric	fn push_sanitized_part(out: &mut String, prefix: &str, part: &str) { if prefix.is_empty() { if part.as_bytes().first().i
 docs/query-to-sql.md	plan.rs:1665	crates/pulsus-read/src/logql/plan.rs	1665		prose	fetch_until_limit	limit
 docs/query-to-sql.md	plan.rs:1694	crates/pulsus-read/src/logql/plan.rs	1694		prose	has_unpushed_dropping_stage	has_unpushed_dropping_stage
 docs/query-to-sql.md	plan.rs:1712	crates/pulsus-read/src/logql/plan.rs	1712		prose	LabelFilter	true

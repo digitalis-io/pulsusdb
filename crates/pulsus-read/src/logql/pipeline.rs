@@ -3406,7 +3406,10 @@ fn classify_numeric_literal(lit: &NumericLiteral) -> Result<(UnitKind, f64), Pip
             Ok((UnitKind::Number, n))
         }
         NumericLiteral::DurationOrBytes(raw) => {
-            if let Some(secs) = parse_duration_seconds(raw) {
+            // The label value's own reader first, so a duration equals itself
+            // (issue #1116). It has no `d` or `w`; a query may write those,
+            // unsigned.
+            if let Some(secs) = go_duration_seconds(raw).or_else(|| parse_duration_seconds(raw)) {
                 Ok((UnitKind::Duration, secs))
             } else if let Some(bytes) = parse_query_bytes_literal(raw) {
                 Ok((UnitKind::Bytes, bytes))
@@ -3508,7 +3511,7 @@ pub(crate) fn parse_duration_seconds(raw: &str) -> Option<f64> {
 /// `convertDuration` (issue #624, part 4, F2). The value is an integer count
 /// of nanoseconds, each component's fraction scaled into it as Go scales it,
 /// and the seconds are `whole + remainder / 1e9`, two roundings as Go's.
-/// [`parse_duration_seconds`] stays for query literals and `detected.rs`.
+/// [`parse_duration_seconds`] stays for a query's `d` and `w` and `detected.rs`.
 pub(crate) fn go_duration_seconds(raw: &str) -> Option<f64> {
     const UNITS: [(&str, u64); 8] = [
         ("ns", 1),
@@ -7837,21 +7840,27 @@ fn walk_pattern<'n, 't>(
     }
 }
 
-/// The `f64` a numeric label-filter literal denotes, as OUR unit parser
-/// reads it — `None` when the literal does not convert.
+/// The `f64` a JSON number is compared with under a numeric label filter,
+/// as OUR unit parser reads the literal. `None` when the literal does not
+/// convert, and for a duration: no JSON number but `0` reads as one, so the
+/// evaluator keeps such a line with its error whatever the comparison says
+/// (issue #1116).
 ///
 /// Exposed for issue #507's parsed-name pushdown, which must render the
 /// threshold from this value and never from the literal's source text: a
-/// duration or size suffix is interpreted here and the database has no
-/// equivalent function.
+/// size suffix is interpreted here and the database has no equivalent
+/// function.
 ///
 /// **Declared at the end of the module rather than beside
 /// `classify_numeric_literal`**, which it wraps. Eight design-record
 /// citations point at lines of this file, and every one of them is above
 /// this point; declaring it next to the function it wraps would move all
 /// eight for no other reason.
-pub(in crate::logql) fn numeric_literal_value(lit: &NumericLiteral) -> Option<f64> {
-    classify_numeric_literal(lit).ok().map(|(_, v)| v)
+pub(in crate::logql) fn json_number_threshold(lit: &NumericLiteral) -> Option<f64> {
+    match classify_numeric_literal(lit).ok()? {
+        (UnitKind::Number | UnitKind::Bytes, threshold) => Some(threshold),
+        (UnitKind::Duration, _) => None,
+    }
 }
 
 /// The matchers a compiled line filter runs (issue #624, part 7): every
