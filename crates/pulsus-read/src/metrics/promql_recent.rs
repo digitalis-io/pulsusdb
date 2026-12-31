@@ -586,13 +586,13 @@ async fn merge_all(
     let mut merged: u64 = 0;
     for ((sel, rows), sources) in selected.iter().zip(per_selector).zip(sources) {
         let (floats, hists) = rows;
-        // An estimate, to refuse early: not below what the series will hold.
-        // Floats alone are pushed one by one, and `n` of them leave a vector
-        // of at most `2n + 2`; with histograms, room is made for just as many
-        // as there are. Where every resolved series has samples it asks for at
-        // most twice what is held; where few have, for more, as the labels
-        // and slots of all are counted: up to four times where one in eight
-        // has 64.
+        // An estimate, to refuse early: never below what was held in the
+        // shapes tried, usually up to about twice that. `n` floats alone leave
+        // a vector of at most `2n + 2`; with histograms, room is made for just
+        // as many as there are. It is further off, with no bound, where few
+        // series have samples, as the labels of all are counted, or where rows
+        // were stored twice. So a query may be refused early when memory is
+        // nearly used up.
         let samples = if hists.is_empty() {
             2 * (floats.len() + sel.labels.len().min(floats.len()))
         } else {
@@ -2320,9 +2320,9 @@ pub(super) mod tests {
         request_memory::set_last(u64::MAX);
     }
 
-    /// Issue #990: a selector's merge asks for no less than its series hold
-    /// afterwards, and for no more than so many times that, by the shape of
-    /// what was selected.
+    /// Issue #990: in these shapes a selector's merge asks for no less than
+    /// its series hold afterwards, and no more than the times stated. Other
+    /// labels, or rows stored twice, can take it further: no guarantee.
     #[tokio::test]
     async fn a_merge_asks_for_what_it_will_hold_within_a_factor() {
         const SERIES: u128 = 8_000;
