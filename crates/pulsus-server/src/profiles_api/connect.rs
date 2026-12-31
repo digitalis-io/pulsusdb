@@ -226,11 +226,11 @@ mod tests {
     use pulsus_profiles_wire::types_v1::LabelValuesRequest;
 
     fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
-        let mut h = HeaderMap::new();
+        let mut map = HeaderMap::new();
         for (k, v) in pairs {
-            h.append(*k, HeaderValue::from_str(v).expect("a header value"));
+            map.append(*k, HeaderValue::from_str(v).expect("a header value"));
         }
-        h
+        map
     }
 
     async fn body_of(res: Response) -> Vec<u8> {
@@ -255,17 +255,17 @@ mod tests {
                 "{ct}"
             );
         }
-        for h in [headers(&[("content-type", "text/plain")]), HeaderMap::new()] {
-            let res = request_codec(&h).expect_err("refused").into_response();
-            assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{h:?}");
+        for sent in [headers(&[("content-type", "text/plain")]), HeaderMap::new()] {
+            let res = request_codec(&sent).expect_err("refused").into_response();
+            assert_eq!(res.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{sent:?}");
             assert_eq!(
                 res.headers()
                     .get("accept-post")
                     .and_then(|v| v.to_str().ok()),
                 Some("application/json, application/proto"),
-                "{h:?}"
+                "{sent:?}"
             );
-            assert!(body_of(res).await.is_empty(), "{h:?}");
+            assert!(body_of(res).await.is_empty(), "{sent:?}");
         }
     }
 

@@ -270,13 +270,13 @@ impl PromqlStore {
                 }
                 let buf = match tenant.series.entry(row.fingerprint) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
+                    std::collections::hash_map::Entry::Vacant(vacant) => {
                         let set = tenant.by_prefix.entry(row.name_prefix).or_default();
                         let cap = set.capacity();
                         set.insert(row.fingerprint);
                         tenant.prefix_sets_bytes =
                             tenant.prefix_sets_bytes + set_charge(set.capacity()) - set_charge(cap);
-                        e.insert(SeriesBuf {
+                        vacant.insert(SeriesBuf {
                             name_prefix: row.name_prefix,
                             ..SeriesBuf::default()
                         })
@@ -295,18 +295,18 @@ impl PromqlStore {
                             buf.floats.refill(&held);
                         }
                     }
-                    Value::Hist(h) => {
+                    Value::Hist(hist) => {
                         let hists = buf.hists.get_or_insert_with(Box::default);
                         let cutoff = row.received_ms.saturating_sub(WINDOW_MS);
                         while hists.front().is_some_and(|e| e.0 < cutoff) {
                             hists.pop_front();
                         }
-                        let t = row.unix_milli;
-                        let item = (t, Box::new(h.clone()));
-                        if hists.back().is_none_or(|last| last.0 <= t) {
+                        let unix_milli = row.unix_milli;
+                        let item = (unix_milli, Box::new(hist.clone()));
+                        if hists.back().is_none_or(|last| last.0 <= unix_milli) {
                             hists.push_back(item);
                         } else {
-                            let at = hists.partition_point(|e| e.0 <= t);
+                            let at = hists.partition_point(|e| e.0 <= unix_milli);
                             hists.insert(at, item);
                         }
                     }
@@ -524,14 +524,14 @@ impl PromqlStore {
         reads: &[Read<'_>],
         admit: A,
         unrequested: U,
-        f: F,
+        take: F,
     ) -> Gathered
     where
         A: FnOnce(&GatherCounts) -> bool,
         U: FnMut(usize, Fingerprint) -> ControlFlow<()>,
         F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
     {
-        self.gather_impl(tenant, now_ms, reads, None, admit, unrequested, f)
+        self.gather_impl(tenant, now_ms, reads, None, admit, unrequested, take)
     }
 
     /// [`PromqlStore::gather`] with, per read, a walk over the series a
@@ -547,7 +547,7 @@ impl PromqlStore {
         reads: &[Read<'_>],
         listed: &[&Walk<'_>],
         admit: A,
-        f: F,
+        take: F,
     ) -> Gathered
     where
         A: FnOnce(&GatherCounts) -> bool,
@@ -561,7 +561,7 @@ impl PromqlStore {
             Some(listed),
             admit,
             |_, _| ControlFlow::Continue(()),
-            f,
+            take,
         )
     }
 
@@ -574,7 +574,7 @@ impl PromqlStore {
         listed: Option<&[&Walk<'_>]>,
         admit: A,
         mut unrequested: U,
-        mut f: F,
+        mut take: F,
     ) -> Gathered
     where
         A: FnOnce(&GatherCounts) -> bool,
@@ -586,7 +586,7 @@ impl PromqlStore {
         if reads.iter().any(|r| r.lo < bound) {
             return Gathered::Incomplete;
         }
-        let t = guard.tenants.get(tenant);
+        let found = guard.tenants.get(tenant);
         let mut counts = GatherCounts {
             floats: vec![0; reads.len()],
             hists: vec![0; reads.len()],
@@ -595,32 +595,34 @@ impl PromqlStore {
             unrequested: vec![0; reads.len()],
             unlisted: vec![0; reads.len()],
         };
-        if let Some(t) = t {
+        if let Some(store) = found {
             for (i, read) in reads.iter().enumerate() {
                 let mut held = 0;
                 for id in read.ids {
-                    let Some(s) = t.series.get(id) else {
+                    let Some(series) = store.series.get(id) else {
                         continue;
                     };
                     held += 1;
-                    let nf = s.floats.count_in(read.lo, read.hi);
+                    let nf = series.floats.count_in(read.lo, read.hi);
                     counts.floats[i] += nf;
                     let mut nh = 0;
-                    if let Some(h) = s.hists.as_deref() {
-                        let (a, b) = (
-                            h.partition_point(|e| e.0 <= read.lo),
-                            h.partition_point(|e| e.0 <= read.hi),
+                    if let Some(hists) = series.hists.as_deref() {
+                        let (first, end) = (
+                            hists.partition_point(|e| e.0 <= read.lo),
+                            hists.partition_point(|e| e.0 <= read.hi),
                         );
-                        nh = b - a;
-                        counts.hist_heap_bytes +=
-                            h.range(a..b).map(|(_, h)| hist_heap(h)).sum::<u64>();
+                        nh = end - first;
+                        counts.hist_heap_bytes += hists
+                            .range(first..end)
+                            .map(|(_, h)| hist_heap(h))
+                            .sum::<u64>();
                     }
                     counts.hists[i] += nh;
                     if nf > 0 || nh > 0 {
                         counts.series[i] += 1;
                     }
                 }
-                let in_prefix = t
+                let in_prefix = store
                     .by_prefix
                     .get(&read.name_prefix)
                     .map_or(0, |set| set.len());
@@ -635,7 +637,8 @@ impl PromqlStore {
                         let mut named = 0;
                         (walks[i])(&mut |fp| {
                             COVERAGE_LOOKUPS.fetch_add(1, Ordering::Relaxed);
-                            if t.series
+                            if store
+                                .series
                                 .get(&fp)
                                 .is_some_and(|s| s.name_prefix == read.name_prefix)
                             {
@@ -651,7 +654,7 @@ impl PromqlStore {
         if !admit(&counts) {
             return Gathered::Declined;
         }
-        let Some(t) = t else {
+        let Some(store) = found else {
             return Gathered::Done;
         };
         // 4: the held ids each read did not ask for; a read with none does
@@ -660,7 +663,7 @@ impl PromqlStore {
             if counts.unrequested[i] == 0 {
                 continue;
             }
-            let Some(set) = t.by_prefix.get(&read.name_prefix) else {
+            let Some(set) = store.by_prefix.get(&read.name_prefix) else {
                 continue;
             };
             self.note_set_walk();
@@ -672,26 +675,26 @@ impl PromqlStore {
         }
         for (i, read) in reads.iter().enumerate() {
             for id in read.ids {
-                let Some(s) = t.series.get(id) else {
+                let Some(series) = store.series.get(id) else {
                     continue;
                 };
-                for (ts, bits) in s.floats.iter_after(read.lo) {
+                for (ts, bits) in series.floats.iter_after(read.lo) {
                     if ts > read.hi {
                         break;
                     }
-                    if f(i, *id, ts, Value::Float(bits)).is_break() {
+                    if take(i, *id, ts, Value::Float(bits)).is_break() {
                         return Gathered::Stopped;
                     }
                 }
-                let Some(hists) = s.hists.as_deref() else {
+                let Some(hists) = series.hists.as_deref() else {
                     continue;
                 };
                 let from = hists.partition_point(|e| e.0 <= read.lo);
-                for (ts, h) in hists.range(from..) {
+                for (ts, hist) in hists.range(from..) {
                     if *ts > read.hi {
                         break;
                     }
-                    if f(i, *id, *ts, Value::Hist(h)).is_break() {
+                    if take(i, *id, *ts, Value::Hist(hist)).is_break() {
                         return Gathered::Stopped;
                     }
                 }
@@ -715,20 +718,22 @@ impl PromqlStore {
         let g = self.inner.read().expect("recent store lock");
         let slots = |capacity: usize, entry: usize| capacity as u64 * (entry as u64 + 1);
         let mut total = slots(g.tenants.capacity(), size_of::<(Arc<str>, TenantStore)>());
-        for (name, t) in &g.tenants {
-            total += slots(t.series.capacity(), size_of::<(Fingerprint, SeriesBuf)>())
-                + slots(
-                    t.by_prefix.capacity(),
-                    size_of::<(u32, HashSet<Fingerprint>)>(),
-                )
-                + t.by_prefix
-                    .values()
-                    .map(|set| slots(set.capacity(), size_of::<Fingerprint>()))
-                    .sum::<u64>()
+        for (name, store) in &g.tenants {
+            total += slots(
+                store.series.capacity(),
+                size_of::<(Fingerprint, SeriesBuf)>(),
+            ) + slots(
+                store.by_prefix.capacity(),
+                size_of::<(u32, HashSet<Fingerprint>)>(),
+            ) + store
+                .by_prefix
+                .values()
+                .map(|set| slots(set.capacity(), size_of::<Fingerprint>()))
+                .sum::<u64>()
                 + size_of::<TenantStore>() as u64
                 + name.len() as u64
                 + 64;
-            for sb in t.series.values() {
+            for sb in store.series.values() {
                 if sb.floats.capacity() > 0 {
                     // SAFETY: the address of a live `malloc` block.
                     let usable = unsafe {
@@ -743,15 +748,15 @@ impl PromqlStore {
                 total += (size_of::<VecDeque<(i64, Box<HistogramColumns>)>>()
                     + hists.capacity() * size_of::<(i64, Box<HistogramColumns>)>())
                     as u64;
-                for (_, h) in hists {
+                for (_, hist) in hists {
                     total += size_of::<HistogramColumns>() as u64
-                        + (h.pos_span_offsets.capacity() * 4
-                            + h.pos_span_lengths.capacity() * 4
-                            + h.pos_bucket_deltas.capacity() * 8
-                            + h.neg_span_offsets.capacity() * 4
-                            + h.neg_span_lengths.capacity() * 4
-                            + h.neg_bucket_deltas.capacity() * 8
-                            + h.custom_values.capacity() * 8) as u64;
+                        + (hist.pos_span_offsets.capacity() * 4
+                            + hist.pos_span_lengths.capacity() * 4
+                            + hist.pos_bucket_deltas.capacity() * 8
+                            + hist.neg_span_offsets.capacity() * 4
+                            + hist.neg_span_lengths.capacity() * 4
+                            + hist.neg_bucket_deltas.capacity() * 8
+                            + hist.custom_values.capacity() * 8) as u64;
                 }
             }
         }
@@ -845,25 +850,25 @@ fn series_charge(s: &SeriesBuf) -> u64 {
 
 /// The heap bytes of a histogram's vectors once copied (a copy's capacity
 /// is its length).
-fn hist_heap(h: &HistogramColumns) -> u64 {
-    (h.pos_span_offsets.len() * size_of::<i32>()
-        + h.pos_span_lengths.len() * size_of::<u32>()
-        + h.pos_bucket_deltas.len() * size_of::<i64>()
-        + h.neg_span_offsets.len() * size_of::<i32>()
-        + h.neg_span_lengths.len() * size_of::<u32>()
-        + h.neg_bucket_deltas.len() * size_of::<i64>()
-        + h.custom_values.len() * size_of::<f64>()) as u64
+fn hist_heap(hist: &HistogramColumns) -> u64 {
+    (hist.pos_span_offsets.len() * size_of::<i32>()
+        + hist.pos_span_lengths.len() * size_of::<u32>()
+        + hist.pos_bucket_deltas.len() * size_of::<i64>()
+        + hist.neg_span_offsets.len() * size_of::<i32>()
+        + hist.neg_span_lengths.len() * size_of::<u32>()
+        + hist.neg_bucket_deltas.len() * size_of::<i64>()
+        + hist.custom_values.len() * size_of::<f64>()) as u64
 }
 
-fn hist_charge(h: &HistogramColumns) -> u64 {
+fn hist_charge(hist: &HistogramColumns) -> u64 {
     (size_of::<HistogramColumns>()
-        + h.pos_span_offsets.capacity() * size_of::<i32>()
-        + h.pos_span_lengths.capacity() * size_of::<u32>()
-        + h.pos_bucket_deltas.capacity() * size_of::<i64>()
-        + h.neg_span_offsets.capacity() * size_of::<i32>()
-        + h.neg_span_lengths.capacity() * size_of::<u32>()
-        + h.neg_bucket_deltas.capacity() * size_of::<i64>()
-        + h.custom_values.capacity() * size_of::<f64>()) as u64
+        + hist.pos_span_offsets.capacity() * size_of::<i32>()
+        + hist.pos_span_lengths.capacity() * size_of::<u32>()
+        + hist.pos_bucket_deltas.capacity() * size_of::<i64>()
+        + hist.neg_span_offsets.capacity() * size_of::<i32>()
+        + hist.neg_span_lengths.capacity() * size_of::<u32>()
+        + hist.neg_bucket_deltas.capacity() * size_of::<i64>()
+        + hist.custom_values.capacity() * size_of::<f64>()) as u64
 }
 
 /// One series of the sweep, by `cutoff`: drops older histograms;
@@ -877,32 +882,32 @@ fn sweep_series(
     cutoff: i64,
     scratch: &mut Vec<(i64, u64)>,
 ) -> i64 {
-    let Some(s) = tenant.series.get_mut(fp) else {
+    let Some(series) = tenant.series.get_mut(fp) else {
         return 0;
     };
-    let before = series_charge(s) as i64;
-    if let Some(h) = s.hists.as_deref_mut() {
-        while h.front().is_some_and(|e| e.0 < cutoff) {
-            h.pop_front();
+    let before = series_charge(series) as i64;
+    if let Some(hists) = series.hists.as_deref_mut() {
+        while hists.front().is_some_and(|e| e.0 < cutoff) {
+            hists.pop_front();
         }
-        if h.is_empty() {
-            s.hists = None;
-        } else if h.len() < h.capacity() / 4 {
-            h.shrink_to_fit();
+        if hists.is_empty() {
+            series.hists = None;
+        } else if hists.len() < hists.capacity() / 4 {
+            hists.shrink_to_fit();
         }
     }
-    if s.floats.last().is_some_and(|l| l.0 < cutoff) {
-        s.floats = FloatStream::default();
-    } else if s
+    if series.floats.last().is_some_and(|l| l.0 < cutoff) {
+        series.floats = FloatStream::default();
+    } else if series
         .floats
         .first_t()
         .is_some_and(|f| f < cutoff.saturating_sub(SLACK_MS))
     {
-        s.floats.trim_before(cutoff, scratch);
-        s.floats.shrink_when_sparse();
+        series.floats.trim_before(cutoff, scratch);
+        series.floats.shrink_when_sparse();
     }
-    if s.floats.is_empty() && s.hists.is_none() {
-        let prefix = s.name_prefix;
+    if series.floats.is_empty() && series.hists.is_none() {
+        let prefix = series.name_prefix;
         tenant.series.remove(fp);
         forget_prefix(
             &mut tenant.by_prefix,
@@ -912,7 +917,7 @@ fn sweep_series(
         );
         return -before;
     }
-    series_charge(s) as i64 - before
+    series_charge(series) as i64 - before
 }
 
 /// One prefix set's slots, by capacity.
@@ -927,34 +932,34 @@ fn forget_prefix(
     prefix: u32,
     fp: Fingerprint,
 ) {
-    if let std::collections::hash_map::Entry::Occupied(mut e) = by_prefix.entry(prefix) {
+    if let std::collections::hash_map::Entry::Occupied(mut occupied) = by_prefix.entry(prefix) {
         // A removal can leave a tombstone, which lowers the set's capacity.
-        let cap = e.get().capacity();
-        e.get_mut().remove(&fp);
-        *sets_bytes = *sets_bytes + set_charge(e.get().capacity()) - set_charge(cap);
-        if e.get().is_empty() {
-            *sets_bytes -= set_charge(e.get().capacity());
-            e.remove();
+        let cap = occupied.get().capacity();
+        occupied.get_mut().remove(&fp);
+        *sets_bytes = *sets_bytes + set_charge(occupied.get().capacity()) - set_charge(cap);
+        if occupied.get().is_empty() {
+            *sets_bytes -= set_charge(occupied.get().capacity());
+            occupied.remove();
         }
     }
 }
 
 /// Shrinks a tenant's maps, and its prefix sets, left under a quarter of
 /// their capacity.
-fn shrink_maps(t: &mut TenantStore) {
-    if t.series.len() < t.series.capacity() / 4 {
-        t.series.shrink_to_fit();
+fn shrink_maps(store: &mut TenantStore) {
+    if store.series.len() < store.series.capacity() / 4 {
+        store.series.shrink_to_fit();
     }
-    for set in t.by_prefix.values_mut() {
+    for set in store.by_prefix.values_mut() {
         if set.len() < set.capacity() / 4 {
             let cap = set.capacity();
             set.shrink_to_fit();
-            t.prefix_sets_bytes =
-                t.prefix_sets_bytes + set_charge(set.capacity()) - set_charge(cap);
+            store.prefix_sets_bytes =
+                store.prefix_sets_bytes + set_charge(set.capacity()) - set_charge(cap);
         }
     }
-    if t.by_prefix.len() < t.by_prefix.capacity() / 4 {
-        t.by_prefix.shrink_to_fit();
+    if store.by_prefix.len() < store.by_prefix.capacity() / 4 {
+        store.by_prefix.shrink_to_fit();
     }
 }
 
@@ -964,17 +969,18 @@ fn shrink_maps(t: &mut TenantStore) {
 fn finish_expiry(inner: &mut Inner, cutoff: i64) {
     let map_before = map_charge(&inner.tenants);
     let mut delta: i64 = 0;
-    for (name, t) in inner.tenants.iter_mut() {
-        if t.series.len() < t.series.capacity() / 4
-            || t.by_prefix.len() < t.by_prefix.capacity() / 4
-            || t.by_prefix
+    for (name, store) in inner.tenants.iter_mut() {
+        if store.series.len() < store.series.capacity() / 4
+            || store.by_prefix.len() < store.by_prefix.capacity() / 4
+            || store
+                .by_prefix
                 .values()
                 .any(|set| set.len() < set.capacity() / 4)
         {
-            let before = tenant_charge(name, t);
-            shrink_maps(t);
-            let d = tenant_charge(name, t) as i64 - before as i64;
-            t.bytes = add(t.bytes, d);
+            let before = tenant_charge(name, store);
+            shrink_maps(store);
+            let d = tenant_charge(name, store) as i64 - before as i64;
+            store.bytes = add(store.bytes, d);
             delta += d;
         }
     }
@@ -1007,37 +1013,37 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
     let mut scratch: Vec<(i64, u64)> = Vec::new();
     let by_prefix = &mut tenant.by_prefix;
     let sets_bytes = &mut tenant.prefix_sets_bytes;
-    tenant.series.retain(|fp, s| {
-        let charge = series_charge(s);
-        let f_lost = s.floats.first_t().is_some_and(|f| f < before);
+    tenant.series.retain(|fp, series| {
+        let charge = series_charge(series);
+        let f_lost = series.floats.first_t().is_some_and(|f| f < before);
         if f_lost {
-            s.floats.trim_before(before, &mut scratch);
+            series.floats.trim_before(before, &mut scratch);
         }
         if fit && f_lost {
-            s.floats.shrink_to_fit();
+            series.floats.shrink_to_fit();
         } else {
-            s.floats.shrink_when_sparse();
+            series.floats.shrink_when_sparse();
         }
         let mut h_lost = false;
-        if let Some(h) = s.hists.as_deref_mut() {
-            let h0 = h.len();
-            while h.front().is_some_and(|e| e.0 < before) {
-                h.pop_front();
+        if let Some(hists) = series.hists.as_deref_mut() {
+            let h0 = hists.len();
+            while hists.front().is_some_and(|e| e.0 < before) {
+                hists.pop_front();
             }
-            h_lost = h.len() < h0;
-            if h.is_empty() {
-                s.hists = None;
-            } else if (fit && h_lost) || h.len() < h.capacity() / 4 {
-                h.shrink_to_fit();
+            h_lost = hists.len() < h0;
+            if hists.is_empty() {
+                series.hists = None;
+            } else if (fit && h_lost) || hists.len() < hists.capacity() / 4 {
+                hists.shrink_to_fit();
             }
         }
         lost |= f_lost || h_lost;
-        if s.floats.is_empty() && s.hists.is_none() {
+        if series.floats.is_empty() && series.hists.is_none() {
             emptied += charge;
-            forget_prefix(by_prefix, sets_bytes, s.name_prefix, *fp);
+            forget_prefix(by_prefix, sets_bytes, series.name_prefix, *fp);
             return false;
         }
-        delta += series_charge(s) as i64 - charge as i64;
+        delta += series_charge(series) as i64 - charge as i64;
         true
     });
     shrink_maps(tenant);
@@ -1061,14 +1067,14 @@ mod tests {
         Fingerprint::from_raw(n)
     }
 
-    fn float(tenant: &str, id: u128, t: i64, v: f64) -> Committed<'_> {
+    fn float(tenant: &str, id: u128, unix_milli: i64, value: f64) -> Committed<'_> {
         Committed {
             tenant,
-            received_ms: t,
+            received_ms: unix_milli,
             fingerprint: fp(id),
             name_prefix: 0,
-            unix_milli: t,
-            value: Value::Float(v.to_bits()),
+            unix_milli,
+            value: Value::Float(value.to_bits()),
         }
     }
 
@@ -1083,11 +1089,11 @@ mod tests {
         a.commit(&[float("t", 1, s0 - 10 * MIN, 1.0)]);
         assert_eq!(a.newest_ms(), Some(s0 - 10 * MIN), "(i) committed");
         // (ii) only a row refused for its stamp, s + 2 h, received at s.
-        let b = store(1 << 20);
+        let bounded = store(1 << 20);
         let mut refused = float("t", 1, s0 + 120 * MIN, 1.0);
         refused.received_ms = s0;
-        b.commit(&[refused]);
-        assert_eq!(b.newest_ms(), Some(s0 + 120 * MIN), "(ii) refused");
+        bounded.commit(&[refused]);
+        assert_eq!(bounded.newest_ms(), Some(s0 + 120 * MIN), "(ii) refused");
         // (iii) only an uncertain row at s − 1 min.
         let c = store(1 << 20);
         c.uncertain(&[float("t", 1, s0 - MIN, 1.0)]);
@@ -1128,28 +1134,28 @@ mod tests {
     /// Every sample one gather visits, as `(read, id, t, value)`, a
     /// histogram by its count.
     fn visit(
-        s: &PromqlStore,
+        store: &PromqlStore,
         tenant: &str,
         now: i64,
         reads: &[Read<'_>],
     ) -> Vec<(usize, Fingerprint, i64, String)> {
         let mut out = Vec::new();
-        let g = s.gather(
+        let gathered = store.gather(
             tenant,
             now,
             reads,
             |_| true,
             |_, _| ControlFlow::Continue(()),
-            |i, id, t, v| {
-                let v = match v {
+            |i, id, unix_milli, value| {
+                let value = match value {
                     Value::Float(bits) => format!("f{:016x}", bits),
                     Value::Hist(h) => format!("h{}", h.count),
                 };
-                out.push((i, id, t, v));
+                out.push((i, id, unix_milli, value));
                 ControlFlow::Continue(())
             },
         );
-        assert_eq!(g, Gathered::Done);
+        assert_eq!(gathered, Gathered::Done);
         out
     }
 
@@ -1166,25 +1172,25 @@ mod tests {
     /// float before the same stamp's histogram, and the window is `(lo, hi]`.
     #[test]
     fn out_of_order_commits_read_back_in_order_over_an_open_closed_window() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
-        let h = hist(9);
-        s.commit(&[float("t", 1, base + 30_000, 5.0)]);
-        s.commit(&[float("t", 1, base, 2.0), float("t", 1, base + 30_000, 1.0)]);
-        s.commit(&[float("t", 1, base + 15_000, 3.0)]);
-        s.commit(&[Committed {
+        let columns = hist(9);
+        held.commit(&[float("t", 1, base + 30_000, 5.0)]);
+        held.commit(&[float("t", 1, base, 2.0), float("t", 1, base + 30_000, 1.0)]);
+        held.commit(&[float("t", 1, base + 15_000, 3.0)]);
+        held.commit(&[Committed {
             tenant: "t",
             received_ms: base,
             fingerprint: fp(1),
             name_prefix: 0,
             unix_milli: base + 20_000,
-            value: Value::Hist(&h),
+            value: Value::Hist(&columns),
         }]);
-        s.commit(&[float("t", 2, base + 10_000, 7.0)]);
+        held.commit(&[float("t", 2, base + 10_000, 7.0)]);
         let now = base + 2 * MIN;
         let ids = [fp(1), fp(2)];
         let got = visit(
-            &s,
+            &held,
             "t",
             now,
             &[Read {
@@ -1207,7 +1213,7 @@ mod tests {
         );
         let only_two = [fp(2)];
         let got = visit(
-            &s,
+            &held,
             "t",
             now,
             &[
@@ -1232,22 +1238,22 @@ mod tests {
     /// never falls below `now - W`.
     #[test]
     fn expiry_drops_what_left_the_window() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
-        s.commit(&[
+        held.commit(&[
             float("t", 1, base, 1.0),
             float("t", 1, base + MIN, 2.0),
             float("t", 2, base, 3.0),
         ]);
-        assert_eq!(s.series(), 2);
+        assert_eq!(held.series(), 2);
         let now = base + WINDOW_MS + 1;
-        s.expire(now);
-        assert_eq!(s.series(), 1, "series 2 held nothing in the window");
-        assert!(s.complete_since("t", now) >= now - WINDOW_MS);
+        held.expire(now);
+        assert_eq!(held.series(), 1, "series 2 held nothing in the window");
+        assert!(held.complete_since("t", now) >= now - WINDOW_MS);
         let ids = [fp(1), fp(2)];
         assert_eq!(
             visit(
-                &s,
+                &held,
                 "t",
                 now,
                 &[Read {
@@ -1259,16 +1265,16 @@ mod tests {
             ),
             vec![(0, fp(1), base + MIN, f(2.0))]
         );
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(held.bytes(), recount(&held));
     }
 
     /// **U3**: a sample stamped more than 60 s after it was received is
     /// not held and raises the bound past it; 60 s exactly is held.
     #[test]
     fn a_sample_too_far_ahead_is_not_held_and_raises_the_bound() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let received = 100 * MIN;
-        s.commit(&[Committed {
+        held.commit(&[Committed {
             tenant: "t",
             received_ms: received,
             fingerprint: fp(1),
@@ -1276,10 +1282,10 @@ mod tests {
             unix_milli: received + 60_000,
             value: Value::Float(1.0f64.to_bits()),
         }]);
-        assert_eq!(s.series(), 1, "60 s ahead is held");
-        let floor = s.complete_since("t", received);
+        assert_eq!(held.series(), 1, "60 s ahead is held");
+        let floor = held.complete_since("t", received);
         assert!(floor < received, "nothing raised the bound yet: {floor}");
-        s.commit(&[Committed {
+        held.commit(&[Committed {
             tenant: "t",
             received_ms: received,
             fingerprint: fp(2),
@@ -1287,25 +1293,25 @@ mod tests {
             unix_milli: received + 60_001,
             value: Value::Float(1.0f64.to_bits()),
         }]);
-        assert_eq!(s.series(), 1, "60.001 s ahead is not held");
-        assert_eq!(s.complete_since("t", received), received + 60_002);
+        assert_eq!(held.series(), 1, "60.001 s ahead is not held");
+        assert_eq!(held.complete_since("t", received), received + 60_002);
     }
 
     /// **U4**: an uncertain insert raises only its own tenants' bounds.
     #[test]
     fn an_uncertain_insert_raises_only_its_tenants() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let now = 100 * MIN;
-        let before_u = s.complete_since("u", now);
-        s.uncertain(&[
+        let before_u = held.complete_since("u", now);
+        held.uncertain(&[
             float("t", 1, now - 30_000, 1.0),
             float("t", 1, now - 20_000, 1.0),
             float("v", 3, now - 40_000, 1.0),
         ]);
-        assert_eq!(s.complete_since("t", now), now - 20_000 + 1);
-        assert_eq!(s.complete_since("v", now), now - 40_000 + 1);
-        assert_eq!(s.complete_since("u", now), before_u);
-        assert_eq!(s.series(), 0, "an uncertain insert holds nothing");
+        assert_eq!(held.complete_since("t", now), now - 20_000 + 1);
+        assert_eq!(held.complete_since("v", now), now - 40_000 + 1);
+        assert_eq!(held.complete_since("u", now), before_u);
+        assert_eq!(held.series(), 0, "an uncertain insert holds nothing");
     }
 
     /// One minute of one series: 20 floats, 3 s apart, from `start`,
@@ -1335,17 +1341,17 @@ mod tests {
         let probe = store(1 << 30);
         probe.commit(&three);
         let budget = probe.bytes() + 16;
-        let s = store(budget);
-        s.commit(&three);
-        assert_eq!(s.evictions_total(), 0, "three minutes fit");
-        s.commit(&minute("t", 1, base + 3 * MIN));
-        assert_eq!(s.evictions_total(), 1, "a fourth minute drops one");
-        assert!(s.bytes() <= budget, "{} > {budget}", s.bytes());
+        let held = store(budget);
+        held.commit(&three);
+        assert_eq!(held.evictions_total(), 0, "three minutes fit");
+        held.commit(&minute("t", 1, base + 3 * MIN));
+        assert_eq!(held.evictions_total(), 1, "a fourth minute drops one");
+        assert!(held.bytes() <= budget, "{} > {budget}", held.bytes());
         let now = base + 4 * MIN;
-        assert_eq!(s.complete_since("t", now), base + MIN);
+        assert_eq!(held.complete_since("t", now), base + MIN);
         let ids = [fp(1)];
         let left = visit(
-            &s,
+            &held,
             "t",
             now,
             &[Read {
@@ -1361,7 +1367,7 @@ mod tests {
             "minutes 2, 3 and 4 remain; the read opens after the first"
         );
         assert_eq!(left[0].2, base + MIN + 3_000);
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(held.bytes(), recount(&held));
 
         // Tenants: x holds most of the store, y a little.
         let x_three: Vec<Committed<'_>> = (0..3).flat_map(|k| x_minute(base + k * MIN)).collect();
@@ -1377,26 +1383,33 @@ mod tests {
         over.commit(&y_rows);
         over.commit(&x_minute(base + 3 * MIN));
         {
-            let g = over.inner.read().expect("lock");
-            let x = g.tenants.get("x").expect("x").bytes;
-            assert!(x > budget / 2, "x past half the budget: {x} of {budget}");
+            let inner = over.inner.read().expect("lock");
+            let x_bytes = inner.tenants.get("x").expect("x").bytes;
             assert!(
-                x * 10 >= g.bytes * 7,
-                "x holds at least 70 %: {x} of {}",
-                g.bytes
+                x_bytes > budget / 2,
+                "x past half the budget: {x_bytes} of {budget}"
+            );
+            assert!(
+                x_bytes * 10 >= inner.bytes * 7,
+                "x holds at least 70 %: {x_bytes} of {}",
+                inner.bytes
             );
         }
-        let s = store(budget);
-        s.commit(&x_three);
-        s.commit(&y_rows);
-        s.commit(&x_minute(base + 3 * MIN));
-        assert_eq!(s.evictions_total(), 1);
-        assert_eq!(s.complete_since("x", now), base + MIN, "x lost its minute");
-        assert!(s.complete_since("y", now) < base, "y lost nothing");
+        let held = store(budget);
+        held.commit(&x_three);
+        held.commit(&y_rows);
+        held.commit(&x_minute(base + 3 * MIN));
+        assert_eq!(held.evictions_total(), 1);
+        assert_eq!(
+            held.complete_since("x", now),
+            base + MIN,
+            "x lost its minute"
+        );
+        assert!(held.complete_since("y", now) < base, "y lost nothing");
         let y_ids = [fp(9)];
         assert_eq!(
             visit(
-                &s,
+                &held,
                 "y",
                 now,
                 &[Read {
@@ -1410,7 +1423,7 @@ mod tests {
             2,
             "y keeps its rows"
         );
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(held.bytes(), recount(&held));
     }
 
     /// **U6**: after any sequence of operations, the running count is a
@@ -1418,8 +1431,8 @@ mod tests {
     #[test]
     fn the_running_count_is_a_recount() {
         let base = 100 * MIN;
-        let s = store(4_000);
-        let h = hist(3);
+        let held = store(4_000);
+        let columns = hist(3);
         for k in 0..30i64 {
             let mut rows = Vec::new();
             for id in 0..(1 + k % 7) as u128 {
@@ -1432,36 +1445,36 @@ mod tests {
                         fingerprint: fp(id + 100),
                         name_prefix: 0,
                         unix_milli: base + k * 10_000 - 7,
-                        value: Value::Hist(&h),
+                        value: Value::Hist(&columns),
                     });
                 }
             }
-            s.commit(&rows);
-            assert_eq!(s.bytes(), recount(&s), "after commit {k}");
+            held.commit(&rows);
+            assert_eq!(held.bytes(), recount(&held), "after commit {k}");
             if k % 4 == 3 {
-                s.uncertain(&rows[..1]);
-                s.expire(base + k * 10_000 + WINDOW_MS - 120_000);
-                assert_eq!(s.bytes(), recount(&s), "after expiry {k}");
+                held.uncertain(&rows[..1]);
+                held.expire(base + k * 10_000 + WINDOW_MS - 120_000);
+                assert_eq!(held.bytes(), recount(&held), "after expiry {k}");
             }
         }
-        assert!(s.series() > 0);
-        assert!(s.evictions_total() > 0, "the budget was reached");
-        s.expire(base + 10 * WINDOW_MS);
-        assert_eq!(s.series(), 0);
-        assert_eq!(s.bytes(), recount(&s), "after everything expired");
+        assert!(held.series() > 0);
+        assert!(held.evictions_total() > 0, "the budget was reached");
+        held.expire(base + 10 * WINDOW_MS);
+        assert_eq!(held.series(), 0);
+        assert_eq!(held.bytes(), recount(&held), "after everything expired");
     }
 
     /// The gather checks the bound and reads under one lock: a read below
     /// it visits nothing.
     #[test]
     fn a_read_below_the_bound_is_incomplete() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let now = 100 * MIN;
-        s.commit(&[float("t", 1, now - 10_000, 1.0)]);
-        s.uncertain(&[float("t", 1, now - 5_000, 1.0)]);
+        held.commit(&[float("t", 1, now - 10_000, 1.0)]);
+        held.uncertain(&[float("t", 1, now - 5_000, 1.0)]);
         let ids = [fp(1)];
         let mut visited = 0;
-        let g = s.gather(
+        let gathered = held.gather(
             "t",
             now,
             &[Read {
@@ -1477,7 +1490,7 @@ mod tests {
                 ControlFlow::Continue(())
             },
         );
-        assert_eq!(g, Gathered::Incomplete);
+        assert_eq!(gathered, Gathered::Incomplete);
         assert_eq!(visited, 0);
     }
 
@@ -1486,27 +1499,27 @@ mod tests {
     /// floats older than the window once its oldest is past the slack.
     #[test]
     fn the_sweep_runs_in_chunks_and_a_commit_trims_its_own_series() {
-        let s = store(1 << 30);
+        let filled = store(1 << 30);
         let base = 100 * MIN;
         let rows: Vec<Committed<'_>> = (0..25_000u128)
             .map(|id| float("t", id, base, 1.0))
             .collect();
-        s.commit(&rows);
-        assert_eq!(s.series(), 25_000);
-        s.expire_holds.store(0, Ordering::Relaxed);
-        s.expire(base + WINDOW_MS + 1);
-        assert_eq!(s.series(), 0);
+        filled.commit(&rows);
+        assert_eq!(filled.series(), 25_000);
+        filled.expire_holds.store(0, Ordering::Relaxed);
+        filled.expire(base + WINDOW_MS + 1);
+        assert_eq!(filled.series(), 0);
         assert_eq!(
-            s.expire_holds.load(Ordering::Relaxed),
+            filled.expire_holds.load(Ordering::Relaxed),
             25,
             "1,000 series a hold"
         );
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(filled.bytes(), recount(&filled));
 
-        let s = store(1 << 30);
-        s.commit(&[float("t", 1, base, 1.0), float("t", 1, base + MIN, 2.0)]);
+        let recent = store(1 << 30);
+        recent.commit(&[float("t", 1, base, 1.0), float("t", 1, base + MIN, 2.0)]);
         let later = base + WINDOW_MS + 30_000;
-        s.commit(&[float("t", 1, later, 3.0)]);
+        recent.commit(&[float("t", 1, later, 3.0)]);
         let held = |s: &PromqlStore| -> Vec<i64> {
             view(s, "t", fp(1))
                 .expect("held")
@@ -1516,18 +1529,18 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            held(&s),
+            held(&recent),
             vec![base, base + MIN, later],
             "a commit trims nothing"
         );
-        assert_eq!(s.bytes(), recount(&s));
-        s.expire(base + WINDOW_MS + SLACK_MS + 1);
+        assert_eq!(recent.bytes(), recount(&recent));
+        recent.expire(base + WINDOW_MS + SLACK_MS + 1);
         assert_eq!(
-            held(&s),
+            held(&recent),
             vec![later],
             "the sweep drops what left the window"
         );
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(recent.bytes(), recount(&recent));
     }
 
     /// **U7**: `admit` sees the counts before anything is copied; refusing
@@ -1535,9 +1548,9 @@ mod tests {
     /// full gather visits.
     #[test]
     fn admit_sees_the_counts_and_a_refusal_copies_nothing() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
-        let h = hist(5);
+        let columns = hist(5);
         let mut rows: Vec<Committed<'_>> = (0..10)
             .flat_map(|k| (1..=3u128).map(move |id| float("t", id, base + k * 5_000, k as f64)))
             .collect();
@@ -1547,28 +1560,28 @@ mod tests {
             fingerprint: fp(2),
             name_prefix: 0,
             unix_milli: base + 12_000,
-            value: Value::Hist(&h),
+            value: Value::Hist(&columns),
         });
-        s.commit(&rows);
+        held.commit(&rows);
         let now = base + 2 * MIN;
-        let a = [fp(1), fp(2)];
-        let b = [fp(3), fp(9)];
+        let of_first = [fp(1), fp(2)];
+        let of_second = [fp(3), fp(9)];
         let reads = [
             Read {
-                ids: &a,
+                ids: &of_first,
                 lo: base,
                 hi: base + 20_000,
                 name_prefix: 0,
             },
             Read {
-                ids: &b,
+                ids: &of_second,
                 lo: base + 10_000,
                 hi: base + 45_000,
                 name_prefix: 0,
             },
         ];
         let mut called = 0;
-        let g = s.gather(
+        let gathered = held.gather(
             "t",
             now,
             &reads,
@@ -1579,12 +1592,12 @@ mod tests {
                 ControlFlow::Continue(())
             },
         );
-        assert_eq!(g, Gathered::Declined);
+        assert_eq!(gathered, Gathered::Declined);
         assert_eq!(called, 0);
 
         let mut counted = GatherCounts::default();
         let mut seen = [[0usize; 2]; 2];
-        let g = s.gather(
+        let gathered = held.gather(
             "t",
             now,
             &reads,
@@ -1598,7 +1611,7 @@ mod tests {
                 ControlFlow::Continue(())
             },
         );
-        assert_eq!(g, Gathered::Done);
+        assert_eq!(gathered, Gathered::Done);
         assert_eq!(counted.floats, vec![seen[0][0], seen[1][0]]);
         assert_eq!(counted.hists, vec![seen[0][1], seen[1][1]]);
         assert_eq!(
@@ -1618,19 +1631,21 @@ mod tests {
     /// and the store's bytes fall with it.
     #[test]
     fn an_emptied_series_map_is_shrunk() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
         let mut rows: Vec<Committed<'_>> =
             (0..1_000u128).map(|id| float("t", id, base, 1.0)).collect();
         rows.push(float("t", 5_000, base + WINDOW_MS, 1.0));
-        s.commit(&rows);
+        held.commit(&rows);
         let (cap_before, bytes_before) = {
-            let g = s.inner.read().expect("lock");
+            let g = held.inner.read().expect("lock");
             (g.tenants["t"].series.capacity(), g.bytes)
         };
-        s.expire(base + WINDOW_MS + 1);
-        assert_eq!(s.series(), 1);
-        let cap_after = s.inner.read().expect("lock").tenants["t"].series.capacity();
+        held.expire(base + WINDOW_MS + 1);
+        assert_eq!(held.series(), 1);
+        let cap_after = held.inner.read().expect("lock").tenants["t"]
+            .series
+            .capacity();
         assert!(cap_after < cap_before, "{cap_after} not below {cap_before}");
         // The capacity a map holding one entry has once shrunk: removing
         // entries alone can lower the reported capacity, but not to this.
@@ -1642,31 +1657,31 @@ mod tests {
             one.capacity(),
             "shrunk to fit the one series left"
         );
-        assert!(s.bytes() < bytes_before);
-        assert_eq!(s.bytes(), recount(&s));
+        assert!(held.bytes() < bytes_before);
+        assert_eq!(held.bytes(), recount(&held));
     }
 
     /// Each `commit` call is one `pulsus_recent_commit_seconds` observation.
     #[test]
     fn each_commit_is_one_timed_observation() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
-        s.commit(&[float("t", 1, base, 1.0)]);
-        s.commit(&[float("t", 1, base + 1, 1.0), float("t", 2, base, 1.0)]);
-        assert_eq!(s.commit_seconds().snapshot().count, 2);
+        held.commit(&[float("t", 1, base, 1.0)]);
+        held.commit(&[float("t", 1, base + 1, 1.0), float("t", 2, base, 1.0)]);
+        assert_eq!(held.commit_seconds().snapshot().count, 2);
     }
 
     fn pfp(prefix: u32, k: u128) -> Fingerprint {
         Fingerprint::from_raw((u128::from(prefix) << 96) | k)
     }
 
-    fn named(id: Fingerprint, prefix: u32, t: i64) -> Committed<'static> {
+    fn named(id: Fingerprint, prefix: u32, unix_milli: i64) -> Committed<'static> {
         Committed {
             tenant: "t",
-            received_ms: t,
+            received_ms: unix_milli,
             fingerprint: id,
             name_prefix: prefix,
-            unix_milli: t,
+            unix_milli,
             value: Value::Float(1.0f64.to_bits()),
         }
     }
@@ -1676,25 +1691,26 @@ mod tests {
     /// series swept out leaves them.
     #[test]
     fn unrequested_ids_are_the_held_ids_a_read_did_not_ask_for() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
-        let (p, q) = (7u32, 9u32);
-        let (a, b, c, d) = (pfp(p, 1), pfp(p, 2), pfp(p, 3), pfp(q, 1));
-        s.commit(&[
-            named(a, p, base + 10 * MIN),
-            named(b, p, base),
-            named(c, p, base + 10 * MIN),
-            named(d, q, base + 10 * MIN),
+        let (asked, other) = (7u32, 9u32);
+        let (one, two, three, stranger) =
+            (pfp(asked, 1), pfp(asked, 2), pfp(asked, 3), pfp(other, 1));
+        held.commit(&[
+            named(one, asked, base + 10 * MIN),
+            named(two, asked, base),
+            named(three, asked, base + 10 * MIN),
+            named(stranger, other, base + 10 * MIN),
         ]);
         let run = |s: &PromqlStore, ids: &[Fingerprint], now: i64| {
             let mut counts = GatherCounts::default();
             let mut got: Vec<(usize, Fingerprint)> = Vec::new();
-            let g = s.gather(
+            let gathered = s.gather(
                 "t",
                 now,
                 &[Read {
                     ids,
-                    name_prefix: p,
+                    name_prefix: asked,
                     lo: now - MIN,
                     hi: now,
                 }],
@@ -1708,49 +1724,53 @@ mod tests {
                 },
                 |_, _, _, _| ControlFlow::Continue(()),
             );
-            assert_eq!(g, Gathered::Done);
+            assert_eq!(gathered, Gathered::Done);
             got.sort();
             (counts.unrequested, got)
         };
         let now = base + 10 * MIN + 1;
-        assert_eq!(run(&s, &[a], now), (vec![2], vec![(0, b), (0, c)]));
-        s.set_walks.store(0, Ordering::Relaxed);
-        assert_eq!(run(&s, &[a, b, c], now), (vec![0], vec![]));
         assert_eq!(
-            s.set_walks.load(Ordering::Relaxed),
+            run(&held, &[one], now),
+            (vec![2], vec![(0, two), (0, three)])
+        );
+        held.set_walks.store(0, Ordering::Relaxed);
+        assert_eq!(run(&held, &[one, two, three], now), (vec![0], vec![]));
+        assert_eq!(
+            held.set_walks.load(Ordering::Relaxed),
             0,
             "a read with nothing unrequested does not walk the set"
         );
-        s.expire(base + WINDOW_MS + 1);
+        held.expire(base + WINDOW_MS + 1);
         let now = base + WINDOW_MS + 1;
-        assert_eq!(run(&s, &[a], now), (vec![1], vec![(0, c)]));
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(run(&held, &[one], now), (vec![1], vec![(0, three)]));
+        assert_eq!(held.bytes(), recount(&held));
     }
 
     /// With a listing, a read counts the held ids under its prefix the
     /// listing does not name, and hands over no unrequested id.
     #[test]
     fn a_listing_counts_the_held_ids_it_does_not_name() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
-        let (p, q) = (7u32, 9u32);
-        let (a, b, c, d) = (pfp(p, 1), pfp(p, 2), pfp(p, 3), pfp(q, 1));
-        s.commit(&[
-            named(a, p, base),
-            named(b, p, base),
-            named(c, p, base),
-            named(d, q, base),
+        let (asked, other) = (7u32, 9u32);
+        let (one, two, three, stranger) =
+            (pfp(asked, 1), pfp(asked, 2), pfp(asked, 3), pfp(other, 1));
+        held.commit(&[
+            named(one, asked, base),
+            named(two, asked, base),
+            named(three, asked, base),
+            named(stranger, other, base),
         ]);
         let now = base + MIN;
         let run = |listing: &[Fingerprint]| {
             let walk = |f: &mut dyn FnMut(Fingerprint)| listing.iter().for_each(|&fp| f(fp));
             let mut counts = GatherCounts::default();
-            let g = s.gather_listed(
+            let gathered = held.gather_listed(
                 "t",
                 now,
                 &[Read {
-                    ids: &[a],
-                    name_prefix: p,
+                    ids: &[one],
+                    name_prefix: asked,
                     lo: now - 2 * MIN,
                     hi: now,
                 }],
@@ -1761,17 +1781,21 @@ mod tests {
                 },
                 |_, _, _, _| ControlFlow::Continue(()),
             );
-            assert_eq!(g, Gathered::Done);
+            assert_eq!(gathered, Gathered::Done);
             (counts.unlisted, counts.unrequested)
         };
-        assert_eq!(run(&[a, b, c]), (vec![0], vec![0]), "every held id listed");
         assert_eq!(
-            run(&[a, b, d]),
+            run(&[one, two, three]),
+            (vec![0], vec![0]),
+            "every held id listed"
+        );
+        assert_eq!(
+            run(&[one, two, stranger]),
             (vec![1], vec![0]),
             "c is held and not listed"
         );
         assert_eq!(
-            run(&[a, b, c, pfp(p, 9)]),
+            run(&[one, two, three, pfp(asked, 9)]),
             (vec![0], vec![0]),
             "a listed id not held counts nothing"
         );
@@ -1781,20 +1805,20 @@ mod tests {
     /// id held under its prefix, nor when nothing is held under it.
     #[test]
     fn the_listing_is_walked_only_when_a_held_id_was_not_asked_for() {
-        let s = store(1 << 30);
+        let held = store(1 << 30);
         let base = 100 * MIN;
-        let (p, q) = (7u32, 9u32);
-        let (a, b) = (pfp(p, 1), pfp(p, 2));
-        s.commit(&[named(a, p, base), named(b, p, base)]);
+        let (asked, other) = (7u32, 9u32);
+        let (one, two) = (pfp(asked, 1), pfp(asked, 2));
+        held.commit(&[named(one, asked, base), named(two, asked, base)]);
         let now = base + MIN;
         let walks = |ids: &[Fingerprint], prefix: u32| {
             let calls = std::sync::atomic::AtomicU32::new(0);
             let walk = |f: &mut dyn FnMut(Fingerprint)| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                [a, b].iter().for_each(|&fp| f(fp));
+                [one, two].iter().for_each(|&fp| f(fp));
             };
             let mut counts = GatherCounts::default();
-            let g = s.gather_listed(
+            let gathered = held.gather_listed(
                 "t",
                 now,
                 &[Read {
@@ -1810,18 +1834,26 @@ mod tests {
                 },
                 |_, _, _, _| ControlFlow::Continue(()),
             );
-            assert_eq!(g, Gathered::Done);
+            assert_eq!(gathered, Gathered::Done);
             (calls.load(Ordering::Relaxed), counts.unlisted)
         };
         assert_eq!(
-            walks(&[a, b], p),
+            walks(&[one, two], asked),
             (0, vec![0]),
             "every held id was asked for"
         );
-        assert_eq!(walks(&[], q), (0, vec![0]), "nothing held under the prefix");
-        assert_eq!(walks(&[a], p), (1, vec![0]), "b was not asked for: walked");
         assert_eq!(
-            walks(&[a, b, pfp(p, 3)], p),
+            walks(&[], other),
+            (0, vec![0]),
+            "nothing held under the prefix"
+        );
+        assert_eq!(
+            walks(&[one], asked),
+            (1, vec![0]),
+            "b was not asked for: walked"
+        );
+        assert_eq!(
+            walks(&[one, two, pfp(asked, 3)], asked),
             (0, vec![0]),
             "every held id asked for, with one held elsewhere"
         );
@@ -1845,12 +1877,12 @@ mod tests {
     }
 
     fn xorshift(seed: u64) -> impl FnMut() -> u64 {
-        let mut x = seed;
+        let mut state = seed;
         move || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
         }
     }
 
@@ -1898,7 +1930,7 @@ mod tests {
     /// visits nothing.
     #[test]
     fn u11_the_store_answers_what_a_model_holds() {
-        let s = store(1 << 30);
+        let recent = store(1 << 30);
         let prefixes = [7u32, 9u32];
         let ids: Vec<Vec<Fingerprint>> = prefixes
             .iter()
@@ -1921,34 +1953,34 @@ mod tests {
         let mut own = i64::MIN;
         let mut now = 100 * MIN;
 
-        let commit = |s: &PromqlStore,
+        let commit = |store: &PromqlStore,
                       model: &mut BTreeMap<Fingerprint, Vec<(i64, u64)>>,
                       own: &mut i64,
                       now: i64,
                       rows: &[(u32, Fingerprint, i64, u64)]| {
             let committed: Vec<Committed<'_>> = rows
                 .iter()
-                .map(|&(p, id, t, bits)| Committed {
+                .map(|&(prefix, id, unix_milli, bits)| Committed {
                     tenant: "t",
                     received_ms: now,
                     fingerprint: id,
-                    name_prefix: p,
-                    unix_milli: t,
+                    name_prefix: prefix,
+                    unix_milli,
                     value: Value::Float(bits),
                 })
                 .collect();
-            s.commit(&committed);
-            for &(_, id, t, bits) in rows {
-                if t > now + FUTURE_MS {
-                    *own = (*own).max(t + 1);
+            store.commit(&committed);
+            for &(_, id, unix_milli, bits) in rows {
+                if unix_milli > now + FUTURE_MS {
+                    *own = (*own).max(unix_milli + 1);
                     continue;
                 }
                 let held = model.entry(id).or_default();
-                let at = held.partition_point(|e| *e <= (t, bits));
-                held.insert(at, (t, bits));
+                let at = held.partition_point(|e| *e <= (unix_milli, bits));
+                held.insert(at, (unix_milli, bits));
             }
         };
-        let check = |s: &PromqlStore,
+        let check = |store: &PromqlStore,
                      model: &BTreeMap<Fingerprint, Vec<(i64, u64)>>,
                      own: i64,
                      now: i64,
@@ -1966,7 +1998,7 @@ mod tests {
                         hi: now,
                     })
                     .collect();
-                let got = floats_of(s, "t", now, &reads);
+                let got = floats_of(store, "t", now, &reads);
                 if lo < bound {
                     assert_eq!(got.ended, Gathered::Incomplete, "{round}, lo {lo}");
                     assert_eq!(got.admits, 0, "{round}, lo {lo}");
@@ -1991,42 +2023,42 @@ mod tests {
                 assert_eq!(got.counted, per_read, "{round}, lo {lo}: counts");
                 served += 1;
             }
-            assert_eq!(s.bytes(), recount(s), "{round}");
+            assert_eq!(store.bytes(), recount(store), "{round}");
             served
         };
 
         // Fixed rounds: an in-order commit; a sample of id 2 stamped
         // between two it holds; a read from the bound that visits it in
         // its place.
-        let (p, a, b, c) = (prefixes[0], ids[0][0], ids[0][1], ids[0][2]);
-        let rows: Vec<(u32, Fingerprint, i64, u64)> = [a, b, c]
+        let (prefix, one, two, three) = (prefixes[0], ids[0][0], ids[0][1], ids[0][2]);
+        let rows: Vec<(u32, Fingerprint, i64, u64)> = [one, two, three]
             .iter()
             .flat_map(|&id| {
                 [
-                    (p, id, now - 40_000, 1.0f64.to_bits()),
-                    (p, id, now - 20_000, 2.0f64.to_bits()),
+                    (prefix, id, now - 40_000, 1.0f64.to_bits()),
+                    (prefix, id, now - 20_000, 2.0f64.to_bits()),
                 ]
             })
             .collect();
-        commit(&s, &mut model, &mut own, now, &rows);
-        check(&s, &model, own, now, "fixed 1");
+        commit(&recent, &mut model, &mut own, now, &rows);
+        check(&recent, &model, own, now, "fixed 1");
         now += 1_000;
         commit(
-            &s,
+            &recent,
             &mut model,
             &mut own,
             now,
-            &[(p, b, now - 31_000, 3.0f64.to_bits())],
+            &[(prefix, two, now - 31_000, 3.0f64.to_bits())],
         );
-        check(&s, &model, own, now, "fixed 2");
-        let bound = s.complete_since("t", now);
+        check(&recent, &model, own, now, "fixed 2");
+        let bound = recent.complete_since("t", now);
         let got = floats_of(
-            &s,
+            &recent,
             "t",
             now,
             &[Read {
-                ids: &[b],
-                name_prefix: p,
+                ids: &[two],
+                name_prefix: prefix,
                 lo: bound,
                 hi: now,
             }],
@@ -2035,9 +2067,9 @@ mod tests {
         assert_eq!(
             got.visits,
             vec![
-                (0, b, now - 41_000, 1.0f64.to_bits()),
-                (0, b, now - 31_000, 3.0f64.to_bits()),
-                (0, b, now - 21_000, 2.0f64.to_bits()),
+                (0, two, now - 41_000, 1.0f64.to_bits()),
+                (0, two, now - 31_000, 3.0f64.to_bits()),
+                (0, two, now - 21_000, 2.0f64.to_bits()),
             ],
             "the late sample in its place"
         );
@@ -2060,28 +2092,28 @@ mod tests {
             match kind {
                 5 => {
                     now += (next() % 180_001) as i64;
-                    s.expire(now);
+                    recent.expire(now);
                 }
                 6 => {
                     let rows: Vec<Committed<'_>> = (0..1 + next() % 5)
                         .map(|_| {
-                            let (p, id) = others[(next() % others.len() as u64) as usize];
+                            let (prefix, id) = others[(next() % others.len() as u64) as usize];
                             Committed {
                                 tenant: "t",
                                 received_ms: now,
                                 fingerprint: id,
-                                name_prefix: p,
+                                name_prefix: prefix,
                                 unix_milli: now - (next() % 60_000) as i64,
                                 value: Value::Float(1.0f64.to_bits()),
                             }
                         })
                         .collect();
                     own = own.max(rows.iter().map(|r| r.unix_milli).max().unwrap_or(i64::MIN) + 1);
-                    s.uncertain(&rows);
+                    recent.uncertain(&rows);
                 }
                 _ => {
                     now += 1_000 + (next() % 4_000) as i64;
-                    let n = 1 + next() % 50;
+                    let count = 1 + next() % 50;
                     let mut rows = Vec::new();
                     while grid_next <= now {
                         for &(p, id) in &grid {
@@ -2093,8 +2125,8 @@ mod tests {
                         let (p, id) = others[(next() % others.len() as u64) as usize];
                         rows.push((p, id, now + FUTURE_MS + 1 + (next() % 1_000) as i64, next()));
                     }
-                    for _ in 0..n {
-                        let (p, id) = others[(next() % others.len() as u64) as usize];
+                    for _ in 0..count {
+                        let (prefix, id) = others[(next() % others.len() as u64) as usize];
                         let held = model.get(&id).filter(|v| !v.is_empty());
                         let sample = match (kind, held) {
                             // In order.
@@ -2112,17 +2144,17 @@ mod tests {
                             _ => None,
                         };
                         if let Some((t, bits)) = sample {
-                            rows.push((p, id, t, bits));
+                            rows.push((prefix, id, t, bits));
                         }
                     }
-                    commit(&s, &mut model, &mut own, now, &rows);
+                    commit(&recent, &mut model, &mut own, now, &rows);
                 }
             }
-            served += check(&s, &model, own, now, &label);
+            served += check(&recent, &model, own, now, &label);
             let grid_inline = grid
                 .iter()
                 .filter(|&&(_, id)| {
-                    view(&s, "t", id).is_some_and(|v| v.inline && v.samples.len() > 1)
+                    view(&recent, "t", id).is_some_and(|v| v.inline && v.samples.len() > 1)
                 })
                 .count();
             if grid_inline == grid.len() {
@@ -2134,7 +2166,7 @@ mod tests {
             inline_seen >= 250,
             "the grid series inline after {inline_seen} rounds"
         );
-        assert!(rebuilds(&s) > 0);
+        assert!(rebuilds(&recent) > 0);
     }
 
     /// **U12**: the sweep leaves a series' floats until its oldest is past
@@ -2142,19 +2174,22 @@ mod tests {
     /// float left the window is removed.
     #[test]
     fn u12_the_sweep_trims_a_series_once_past_the_slack() {
-        let s = store(1 << 30);
+        let recent = store(1 << 30);
         let base = 100 * MIN;
         let mut rows: Vec<Committed<'_>> = (0..30)
             .map(|k| float("t", 1, base + 30_000 * k, k as f64))
             .collect();
         rows.extend((0..3).map(|k| float("t", 2, base + 30_000 * k, 1.5 * k as f64)));
-        s.commit(&rows);
-        let r0 = rebuilds(&s);
-        s.expire(base + WINDOW_MS + 240_000);
-        assert_eq!(rebuilds(&s), r0, "no re-encode before the slack");
-        assert_eq!(view(&s, "t", fp(1)).expect("held").samples.len(), 30);
-        assert!(view(&s, "t", fp(2)).is_none(), "series 2 left the window");
-        let got = s.gather(
+        recent.commit(&rows);
+        let r0 = rebuilds(&recent);
+        recent.expire(base + WINDOW_MS + 240_000);
+        assert_eq!(rebuilds(&recent), r0, "no re-encode before the slack");
+        assert_eq!(view(&recent, "t", fp(1)).expect("held").samples.len(), 30);
+        assert!(
+            view(&recent, "t", fp(2)).is_none(),
+            "series 2 left the window"
+        );
+        let got = recent.gather(
             "t",
             base + WINDOW_MS + 240_000,
             &[Read {
@@ -2171,12 +2206,12 @@ mod tests {
             |_, _, _, _| ControlFlow::Continue(()),
         );
         assert_eq!(got, Gathered::Done);
-        s.expire(base + WINDOW_MS + 330_001);
-        assert_eq!(rebuilds(&s), r0 + 1, "one re-encode past the slack");
-        let held = view(&s, "t", fp(1)).expect("held").samples;
+        recent.expire(base + WINDOW_MS + 330_001);
+        assert_eq!(rebuilds(&recent), r0 + 1, "one re-encode past the slack");
+        let held = view(&recent, "t", fp(1)).expect("held").samples;
         assert_eq!(held[0], (base + 360_000, 12.0f64.to_bits()));
         assert_eq!(held.len(), 18);
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(recent.bytes(), recount(&recent));
     }
 
     /// **U13**: eviction drops exactly the floats before the minute's end,
@@ -2189,19 +2224,19 @@ mod tests {
             probe.commit(&minute("t", 1, base + m * MIN));
         }
         let budget = probe.bytes();
-        let s = store(budget);
+        let recent = store(budget);
         for m in 0..4 {
-            s.commit(&minute("t", 1, base + m * MIN));
+            recent.commit(&minute("t", 1, base + m * MIN));
         }
         let now = base + 4 * MIN;
         let minute_end = base + MIN;
-        assert_eq!(s.evictions_total(), 1);
-        assert_eq!(s.complete_since("t", now), minute_end);
-        let held = view(&s, "t", fp(1)).expect("held").samples;
+        assert_eq!(recent.evictions_total(), 1);
+        assert_eq!(recent.complete_since("t", now), minute_end);
+        let held = view(&recent, "t", fp(1)).expect("held").samples;
         assert_eq!(held[0], (minute_end, 0.0f64.to_bits()));
         let read = |lo: i64| {
             floats_of(
-                &s,
+                &recent,
                 "t",
                 now,
                 &[Read {
@@ -2217,19 +2252,19 @@ mod tests {
         assert_eq!(got.ended, Gathered::Done);
         let want: Vec<(usize, Fingerprint, i64, u64)> = (1..4)
             .flat_map(|m| (0..20).map(move |j| (m, j)))
-            .map(|(m, j)| {
+            .map(|(minute_at, sample_at)| {
                 (
                     0,
                     fp(1),
-                    base + m * MIN + j * 3_000,
-                    (j as f64 / 10.0).to_bits(),
+                    base + minute_at * MIN + sample_at * 3_000,
+                    (sample_at as f64 / 10.0).to_bits(),
                 )
             })
             .filter(|e| e.2 > minute_end)
             .collect();
         assert_eq!(got.visits, want);
-        assert!(s.bytes() <= budget, "{} > {budget}", s.bytes());
-        assert_eq!(s.bytes(), recount(&s));
+        assert!(recent.bytes() <= budget, "{} > {budget}", recent.bytes());
+        assert_eq!(recent.bytes(), recount(&recent));
     }
 
     /// **U14**: the sweep and eviction trim an inline series by
@@ -2242,21 +2277,21 @@ mod tests {
             .collect();
 
         // (a) the sweep.
-        let s = store(1 << 30);
-        s.commit(&floats);
-        let r0 = rebuilds(&s);
-        s.expire(base + WINDOW_MS + 330_001);
-        assert_eq!(rebuilds(&s), r0, "the sweep re-encoded");
-        let v = view(&s, "t", fp(1)).expect("held");
-        assert!(v.inline);
-        assert_eq!(v.capacity, 0);
-        assert_eq!(v.samples[0].0, base + 360_000);
-        assert_eq!(s.bytes(), recount(&s));
+        let recent = store(1 << 30);
+        recent.commit(&floats);
+        let r0 = rebuilds(&recent);
+        recent.expire(base + WINDOW_MS + 330_001);
+        assert_eq!(rebuilds(&recent), r0, "the sweep re-encoded");
+        let viewed = view(&recent, "t", fp(1)).expect("held");
+        assert!(viewed.inline);
+        assert_eq!(viewed.capacity, 0);
+        assert_eq!(viewed.samples[0].0, base + 360_000);
+        assert_eq!(recent.bytes(), recount(&recent));
         // A gather starts the inline series at its first sample after `lo`:
         // it produces only the samples it returns.
         let steps = FloatStream::inline_steps();
         let got = floats_of(
-            &s,
+            &recent,
             "t",
             base + WINDOW_MS + 330_001,
             &[Read {
@@ -2279,27 +2314,27 @@ mod tests {
         let probe = store(1 << 30);
         probe.commit(&floats);
         let budget = probe.bytes();
-        let s = store(budget);
-        s.commit(&floats);
-        let r0 = rebuilds(&s);
-        let h = hist(4);
-        s.commit(&[Committed {
+        let recent = store(budget);
+        recent.commit(&floats);
+        let r0 = rebuilds(&recent);
+        let columns = hist(4);
+        recent.commit(&[Committed {
             tenant: "t",
             received_ms: base + 10_000,
             fingerprint: fp(1),
             name_prefix: 0,
             unix_milli: base + 10_000,
-            value: Value::Hist(&h),
+            value: Value::Hist(&columns),
         }]);
-        assert_eq!(s.evictions_total(), 1);
-        assert_eq!(rebuilds(&s), r0, "eviction re-encoded");
-        let v = view(&s, "t", fp(1)).expect("held");
-        assert!(v.inline);
-        assert_eq!(v.samples.len(), 28);
-        assert_eq!(v.samples[0].0, base + 60_000);
-        assert_eq!(v.capacity, 0);
-        assert_eq!(v.hists, 0, "the histogram went with its minute");
-        assert!(s.bytes() <= budget, "{} > {budget}", s.bytes());
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(recent.evictions_total(), 1);
+        assert_eq!(rebuilds(&recent), r0, "eviction re-encoded");
+        let viewed = view(&recent, "t", fp(1)).expect("held");
+        assert!(viewed.inline);
+        assert_eq!(viewed.samples.len(), 28);
+        assert_eq!(viewed.samples[0].0, base + 60_000);
+        assert_eq!(viewed.capacity, 0);
+        assert_eq!(viewed.hists, 0, "the histogram went with its minute");
+        assert!(recent.bytes() <= budget, "{} > {budget}", recent.bytes());
+        assert_eq!(recent.bytes(), recount(&recent));
     }
 }

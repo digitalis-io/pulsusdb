@@ -167,11 +167,11 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(got, expected);
-        for (m, p, w) in &want {
+        for (method, path, weight) in &want {
             assert_eq!(
-                crate::middleware::explain_only_route(p, m),
-                Some(*w),
-                "{m} {p}"
+                crate::middleware::explain_only_route(path, method),
+                Some(*weight),
+                "{method} {path}"
             );
         }
     }

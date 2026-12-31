@@ -471,9 +471,9 @@ impl Peers {
     /// Runs `f` on the member map and installs the view it leaves; the
     /// view hook, when set, sees each view that differs from the last.
     fn mutate<R>(&self, f: impl FnOnce(&mut Members) -> R) -> R {
-        let (r, view, changed) = {
+        let (result, view, changed) = {
             let mut m = self.members.lock().expect("member map");
-            let r = f(&mut m);
+            let result = f(&mut m);
             let view = Arc::new(m.view());
             let mut installed = self.view.write().expect("view");
             let names = |v: &View| -> Vec<(String, String, String)> {
@@ -489,7 +489,7 @@ impl Peers {
             if changed {
                 *installed = Arc::clone(&view);
             }
-            (r, view, changed)
+            (result, view, changed)
         };
         if changed {
             let hook = self.seams.on_view.lock().expect("hook").clone();
@@ -497,7 +497,7 @@ impl Peers {
                 hook(&view);
             }
         }
-        r
+        result
     }
 
     fn base(&self, addr: &str) -> String {
@@ -726,13 +726,13 @@ impl Peers {
             return Err(503);
         }
         let reply = {
-            let m = self.members.lock().expect("member map");
+            let own = self.members.lock().expect("member map");
             Reply {
                 name: self.me.clone(),
                 build: self.build.clone(),
                 incarnation: self.incarnation,
-                version: m.version(),
-                accepted: m.accepted(),
+                version: own.version(),
+                accepted: own.accepted(),
                 store_from_ms: self.store.as_ref().map_or(0, |s| s.store_from_ms()),
                 members,
             }
@@ -831,30 +831,30 @@ impl Peers {
 
     /// `GET /admin/api/v1/cluster`'s body.
     pub fn cluster(&self, now_ms: i64) -> serde_json::Value {
-        let m = self.members.lock().expect("member map");
-        let members: Vec<serde_json::Value> = m
+        let known = self.members.lock().expect("member map");
+        let members: Vec<serde_json::Value> = known
             .entries()
             .into_iter()
-            .map(|e| {
-                let last_ok = m.last_ok_ms(&e.name);
-                let reachable = e.name == self.me
+            .map(|entry| {
+                let last_ok = known.last_ok_ms(&entry.name);
+                let reachable = entry.name == self.me
                     || now_ms.saturating_sub(last_ok) <= self.timings.ready_age_ms;
-                let mut v = serde_json::to_value(&e).expect("an entry serialises");
-                v["reachable"] = serde_json::json!(reachable);
-                v["last_ok_ms"] = if last_ok == i64::MIN {
+                let mut value = serde_json::to_value(&entry).expect("an entry serialises");
+                value["reachable"] = serde_json::json!(reachable);
+                value["last_ok_ms"] = if last_ok == i64::MIN {
                     serde_json::Value::Null
                 } else {
                     serde_json::json!(last_ok)
                 };
-                v
+                value
             })
             .collect();
         serde_json::json!({
             "self": self.me,
-            "state": m.own().state.label(),
-            "accepted": m.accepted(),
-            "ready_reason": m.ready_reason(now_ms),
-            "version": m.version(),
+            "state": known.own().state.label(),
+            "accepted": known.accepted(),
+            "ready_reason": known.ready_reason(now_ms),
+            "version": known.version(),
             "store_from_ms": self.store.as_ref().map(|s| s.store_from_ms()),
             "members": members,
         })
@@ -863,11 +863,11 @@ impl Peers {
     /// The members by state, for `pulsus_cluster_members{state}`.
     pub fn member_counts(&self) -> [(State, u64); 3] {
         let m = self.members.lock().expect("member map");
-        let n = |s: State| m.entries().iter().filter(|e| e.state == s).count() as u64;
+        let count_in = |s: State| m.entries().iter().filter(|e| e.state == s).count() as u64;
         [
-            (State::Active, n(State::Active)),
-            (State::Leaving, n(State::Leaving)),
-            (State::Left, n(State::Left)),
+            (State::Active, count_in(State::Active)),
+            (State::Leaving, count_in(State::Leaving)),
+            (State::Left, count_in(State::Left)),
         ]
     }
 
@@ -1275,27 +1275,27 @@ impl Reserve {
 
     /// `n` bytes of the allowance and the pool, released when the
     /// returned [`Hold`] is dropped.
-    pub fn take(&self, n: u64) -> Option<Hold> {
+    pub fn take(&self, bytes: u64) -> Option<Hold> {
         let before = self
             .mine
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
-                m.checked_add(n).filter(|t| *t <= self.allowance)
+                m.checked_add(bytes).filter(|t| *t <= self.allowance)
             })
             .ok()?;
         let pooled = self
             .pool
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
-                p.checked_add(n).filter(|t| *t <= self.cap)
+                p.checked_add(bytes).filter(|t| *t <= self.cap)
             });
         if pooled.is_err() {
-            self.mine.fetch_sub(n, Ordering::SeqCst);
+            self.mine.fetch_sub(bytes, Ordering::SeqCst);
             return None;
         }
-        self.peak.fetch_max(before + n, Ordering::SeqCst);
+        self.peak.fetch_max(before + bytes, Ordering::SeqCst);
         Some(Hold {
             pool: Arc::clone(&self.pool),
             mine: Arc::clone(&self.mine),
-            n,
+            n: bytes,
         })
     }
 }
@@ -1377,12 +1377,13 @@ impl ManualClock {
 
     /// Moves the clock by `d` and wakes each sleeper whose time has come.
     pub fn advance(&self, d: Duration) {
-        let mut s = self.state.lock().expect("clock");
-        s.now += d;
-        let now = s.now;
-        let (due, waiting): (Vec<_>, Vec<_>) = s.sleepers.drain(..).partition(|(t, _)| *t <= now);
-        s.sleepers = waiting;
-        drop(s);
+        let mut state = self.state.lock().expect("clock");
+        state.now += d;
+        let now = state.now;
+        let (due, waiting): (Vec<_>, Vec<_>) =
+            state.sleepers.drain(..).partition(|(t, _)| *t <= now);
+        state.sleepers = waiting;
+        drop(state);
         for (_, tx) in due {
             let _ = tx.send(());
         }
@@ -1394,14 +1395,14 @@ impl PeerClock for ManualClock {
         self.state.lock().expect("clock").now
     }
 
-    fn sleep_until(&self, t: Instant) -> BoxFuture<'static, ()> {
-        let mut s = self.state.lock().expect("clock");
-        s.deadlines.push(t);
-        if t <= s.now {
+    fn sleep_until(&self, deadline: Instant) -> BoxFuture<'static, ()> {
+        let mut state = self.state.lock().expect("clock");
+        state.deadlines.push(deadline);
+        if deadline <= state.now {
             return Box::pin(std::future::ready(()));
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        s.sleepers.push((t, tx));
+        state.sleepers.push((deadline, tx));
         Box::pin(async move {
             let _ = rx.await;
         })
@@ -1505,13 +1506,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_past_the_limit_is_over_the_limit() {
         // Zipped, 64 KiB of noise against a 4 KiB limit.
-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let noise: Vec<u8> = (0..65_536)
             .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
             })
             .collect();
         assert!(
@@ -1519,9 +1520,9 @@ mod tests {
             "the zipped answer is past it"
         );
         let peers = answering("200 OK", "", crate::wire::gzip(&noise)).await;
-        let r = call(&peers, 4_096).await;
+        let result = call(&peers, 4_096).await;
         assert_eq!(
-            r.err(),
+            result.err(),
             Some(PeerFailure::OverLimit { would_hold: None }),
             "zipped"
         );

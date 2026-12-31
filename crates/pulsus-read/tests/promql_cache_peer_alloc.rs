@@ -32,14 +32,14 @@ thread_local! {
     static PEAK: Cell<isize> = const { Cell::new(0) };
 }
 
-fn count(n: isize) {
+fn count(bytes: isize) {
     let _ = COUNTING.try_with(|c| {
         if c.get() {
-            let v = LIVE.with(|l| {
-                l.set(l.get() + n);
+            let live = LIVE.with(|l| {
+                l.set(l.get() + bytes);
                 l.get()
             });
-            PEAK.with(|p| p.set(p.get().max(v)));
+            PEAK.with(|p| p.set(p.get().max(live)));
         }
     });
 }
@@ -48,29 +48,29 @@ struct CountingAlloc;
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
+        let block = unsafe { System.alloc(layout) };
+        if !block.is_null() {
             count(layout.size() as isize);
         }
-        p
+        block
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if !p.is_null() {
+        let block = unsafe { System.alloc_zeroed(layout) };
+        if !block.is_null() {
             count(layout.size() as isize);
         }
-        p
+        block
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         count(-(layout.size() as isize));
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let q = unsafe { System.realloc(ptr, layout, new_size) };
-        if !q.is_null() {
+        let moved = unsafe { System.realloc(ptr, layout, new_size) };
+        if !moved.is_null() {
             count(new_size as isize - layout.size() as isize);
         }
-        q
+        moved
     }
 }
 
@@ -124,7 +124,7 @@ fn entry_of(points: usize) -> Entry {
         ));
     }
     let all: Arc<[(i64, f64)]> = Arc::from(all);
-    let e = Entry {
+    let entry = Entry {
         series: series
             .into_iter()
             .map(|(l, r)| (l, Points::Flat(Arc::clone(&all), r)))
@@ -136,7 +136,7 @@ fn entry_of(points: usize) -> Entry {
         reads: ReadMix::Unrouted,
     };
     // As the cache keeps it: a clone's strings and vectors are at their length.
-    e.clone()
+    entry.clone()
 }
 
 fn entry() -> Entry {
@@ -151,51 +151,59 @@ fn reserve(a: u64) -> (Arc<AtomicU64>, Reserve) {
 
 #[test]
 fn a_copied_entry_is_held_within_its_allowance() {
-    let k = key();
-    let e = entry();
-    let c = charge(&k, &e);
-    let raw = encode_entry(&e);
+    let cache_key = key();
+    let held = entry();
+    let charged = charge(&cache_key, &held);
+    let raw = encode_entry(&held);
     let zipped_src = gzip(&raw);
-    drop(e);
+    drop(held);
     let (zipped, unzipped) = (zipped_src.len() as u64, raw.len() as u64);
-    eprintln!("charge {c} B, raw {unzipped} B, zipped {zipped} B");
+    eprintln!("charge {charged} B, raw {unzipped} B, zipped {zipped} B");
 
     // The whole receive: the zipped reply, inflation, then the decode.
-    let a = 2 * c + 131_072;
-    let (pool, r) = reserve(a);
+    let allowance = 2 * charged + 131_072;
+    let (pool, room) = reserve(allowance);
     reset();
-    let hz = r.take(zipped).expect("the zipped reply fits");
+    let hz = room.take(zipped).expect("the zipped reply fits");
     let buf = zipped_src.clone();
-    let (out, hu) = gunzip_reserved(&buf, &r).expect("inflates");
+    let (out, hu) = gunzip_reserved(&buf, &room).expect("inflates");
     let inflation_peak = peak();
     drop((buf, hz));
-    let (d, he) = decode_entry(&out, &k, &r).expect("decodes");
+    let (decoded, he) = decode_entry(&out, &cache_key, &room).expect("decodes");
     drop((out, hu));
     let whole_peak = peak();
     COUNTING.with(|c| c.set(false));
     assert!(
-        whole_peak <= a,
-        "peak {whole_peak} B above the allowance {a} B"
+        whole_peak <= allowance,
+        "peak {whole_peak} B above the allowance {allowance} B"
     );
     assert!(
         inflation_peak <= zipped + unzipped + DECODER_BYTES,
         "inflation peak {inflation_peak} B above zipped + unzipped + decoder {} B",
         zipped + unzipped + DECODER_BYTES
     );
-    assert_eq!(charge(&k, &d), c, "the decoded entry's charge");
-    assert_eq!(pool_held(&pool), c, "the pool holds the decoded charge");
-    drop((d, he));
+    assert_eq!(
+        charge(&cache_key, &decoded),
+        charged,
+        "the decoded entry's charge"
+    );
+    assert_eq!(
+        pool_held(&pool),
+        charged,
+        "the pool holds the decoded charge"
+    );
+    drop((decoded, he));
     assert_eq!(pool_held(&pool), 0, "released");
 
     // A refused decode allocates nothing first.
-    let a = unzipped + c - 1;
-    let (pool, r) = reserve(a);
-    let (out, hu) = gunzip_reserved(&zipped_src, &r).expect("inflation fits");
+    let allowance = unzipped + charged - 1;
+    let (pool, room) = reserve(allowance);
+    let (out, hu) = gunzip_reserved(&zipped_src, &room).expect("inflation fits");
     reset();
-    let refused = decode_entry(&out, &k, &r);
+    let refused = decode_entry(&out, &cache_key, &room);
     let after = peak();
     COUNTING.with(|c| c.set(false));
-    assert!(refused.is_err(), "the decode is refused at {a} B");
+    assert!(refused.is_err(), "the decode is refused at {allowance} B");
     assert!(after < 64 * 1024, "{after} B allocated by a refused decode");
     drop((refused, out, hu));
     assert_eq!(pool_held(&pool), 0, "released");
@@ -203,17 +211,17 @@ fn a_copied_entry_is_held_within_its_allowance() {
     // The inflation's own boundary, the zipped reply held.
     let bound = zipped + unzipped + DECODER_BYTES;
     eprintln!("inflation bound {bound} B");
-    let (_pool, r) = reserve(bound - 1);
-    let hz = r.take(zipped).expect("the zipped reply fits");
+    let (_pool, room) = reserve(bound - 1);
+    let hz = room.take(zipped).expect("the zipped reply fits");
     assert!(
-        gunzip_reserved(&zipped_src, &r).is_err(),
+        gunzip_reserved(&zipped_src, &room).is_err(),
         "refused one byte under {bound} B"
     );
     drop(hz);
-    let (_pool, r) = reserve(bound);
-    let hz = r.take(zipped).expect("the zipped reply fits");
+    let (_pool, room) = reserve(bound);
+    let hz = room.take(zipped).expect("the zipped reply fits");
     assert!(
-        gunzip_reserved(&zipped_src, &r).is_ok(),
+        gunzip_reserved(&zipped_src, &room).is_ok(),
         "completes at {bound} B"
     );
     drop(hz);
@@ -237,42 +245,45 @@ fn a_copied_entry_is_held_within_its_allowance() {
 /// their labels are most of the entry.
 #[test]
 fn a_copied_entry_is_stored_within_its_allowance() {
-    let k = key();
-    let e = entry_of(6);
-    let c = charge(&k, &e);
-    let raw = encode_entry(&e);
+    let cache_key = key();
+    let held = entry_of(6);
+    let charged = charge(&cache_key, &held);
+    let raw = encode_entry(&held);
     let zipped_src = gzip(&raw);
-    drop(e);
+    drop(held);
     let (zipped, unzipped) = (zipped_src.len() as u64, raw.len() as u64);
     drop(raw);
-    let a = (c + unzipped).max(zipped + unzipped + DECODER_BYTES);
+    let allowance = (charged + unzipped).max(zipped + unzipped + DECODER_BYTES);
     let cache = ReadCache::new(ReadCacheConfig {
         budget_bytes: 1 << 30,
         tenant_share_pct: 100,
         clustered: false,
     });
-    let g = cache.generation();
-    let (_pool, r) = reserve(a);
+    let generation = cache.generation();
+    let (_pool, room) = reserve(allowance);
     reset();
-    let hz = r.take(zipped).expect("the zipped reply fits");
+    let hz = room.take(zipped).expect("the zipped reply fits");
     let buf = zipped_src.clone();
-    let (out, hu) = gunzip_reserved(&buf, &r).expect("inflates");
+    let (out, hu) = gunzip_reserved(&buf, &room).expect("inflates");
     drop((buf, hz));
-    let (d, hold) = decode_entry(&out, &k, &r).expect("decodes");
+    let (d, hold) = decode_entry(&out, &cache_key, &room).expect("decodes");
     drop((out, hu));
-    let (kept, outcome) = cache.keep_copy(k.clone(), d, g);
+    let (kept, outcome) = cache.keep_copy(cache_key.clone(), d, generation);
     let high = peak();
     COUNTING.with(|c| c.set(false));
     eprintln!(
-        "charge {c} B; allowance {a} B, reserved peak {} B, allocated peak {high} B",
-        r.peak()
+        "charge {charged} B; allowance {allowance} B, reserved peak {} B, allocated peak {high} B",
+        room.peak()
     );
     assert!(
         matches!(outcome, StoreOutcome::Published { .. }),
         "stored: {outcome:?}"
     );
-    assert_eq!(charge(&k, &kept), c, "the entry served");
-    assert!(high <= a, "peak {high} B above the allowance {a} B");
+    assert_eq!(charge(&cache_key, &kept), charged, "the entry served");
+    assert!(
+        high <= allowance,
+        "peak {high} B above the allowance {allowance} B"
+    );
     drop((kept, hold));
 }
 
@@ -280,9 +291,9 @@ fn a_copied_entry_is_stored_within_its_allowance() {
 /// encoded: nothing of its size is allocated.
 #[test]
 fn an_answer_past_the_limit_allocates_nothing_of_its_size() {
-    let k = key();
-    let e = entry();
-    let n = encode_entry(&e).len() as u64;
+    let cache_key = key();
+    let held = entry();
+    let length = encode_entry(&held).len() as u64;
     let cache = ReadCache::new(ReadCacheConfig {
         budget_bytes: 1 << 30,
         tenant_share_pct: 100,
@@ -296,20 +307,24 @@ fn an_answer_past_the_limit_allocates_nothing_of_its_size() {
         shard_watermarks: Vec::new(),
         identity: (now, ids.clone()),
     });
-    let mut e = e;
+    let mut e = held;
     e.first_fill_ms = now;
     let start = e.c0_ms;
-    cache.store(k.clone(), e, cache.generation());
-    let ask = decode_ask(&encode_ask(&k, start, &ids, u64::MAX)).expect("an ask");
+    cache.store(cache_key.clone(), e, cache.generation());
+    let ask = decode_ask(&encode_ask(&cache_key, start, &ids, u64::MAX)).expect("an ask");
     reset();
-    let refused = answer_ask(&cache, &ask, n - 1);
+    let refused = answer_ask(&cache, &ask, length - 1);
     let after = peak();
     COUNTING.with(|c| c.set(false));
-    assert!(refused.is_err(), "{n} B refused at {} B", n - 1);
+    assert!(refused.is_err(), "{length} B refused at {} B", length - 1);
     assert!(
         after < 64 * 1024,
-        "{after} B allocated by a refused answer of {n} B"
+        "{after} B allocated by a refused answer of {length} B"
     );
-    let sent = answer_ask(&cache, &ask, n).expect("at the limit");
-    assert_eq!(sent.map(|r| r.len() as u64), Some(n), "sent at the limit");
+    let sent = answer_ask(&cache, &ask, length).expect("at the limit");
+    assert_eq!(
+        sent.map(|r| r.len() as u64),
+        Some(length),
+        "sent at the limit"
+    );
 }

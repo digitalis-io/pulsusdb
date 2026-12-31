@@ -326,11 +326,11 @@ impl std::str::FromStr for ChServerEntry {
             None => (text, None),
         };
         let (host, http_port) = match hostport.rsplit_once(':') {
-            Some((h, p)) => {
-                let port = p
-                    .parse::<u16>()
-                    .map_err(|e| format!("invalid port {p:?} in server entry {text:?}: {e}"))?;
-                (h.to_string(), Some(port))
+            Some((host, port_text)) => {
+                let port = port_text.parse::<u16>().map_err(|e| {
+                    format!("invalid port {port_text:?} in server entry {text:?}: {e}")
+                })?;
+                (host.to_string(), Some(port))
             }
             None => (hostport.to_string(), None),
         };

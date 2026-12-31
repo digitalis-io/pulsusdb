@@ -102,13 +102,13 @@ pub(crate) mod probe_alloc {
             shrank(l.size() as i64);
             unsafe { pulsus_meter::Counting.dealloc(p, l) }
         }
-        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        unsafe fn realloc(&self, old: *mut u8, layout: Layout, new: usize) -> *mut u8 {
             // Both blocks are live for the copy, then the old one is
             // freed — so the high-water mark records the realloc peak
             // honestly.
             grew(new as i64);
-            shrank(l.size() as i64);
-            unsafe { pulsus_meter::Counting.realloc(p, l, new) }
+            shrank(layout.size() as i64);
+            unsafe { pulsus_meter::Counting.realloc(old, layout, new) }
         }
     }
 
@@ -120,18 +120,18 @@ pub(crate) mod probe_alloc {
     /// The counters measure REQUESTED layout sizes, not allocator-rounded
     /// blocks — a model of peak in exactly the sense
     /// `pulsus_read::logql::charge::alloc_block_bytes` is one.
-    pub fn measure<T>(f: impl FnOnce() -> T) -> (T, u64, u64) {
+    pub fn measure<T>(work: impl FnOnce() -> T) -> (T, u64, u64) {
         LIVE.with(|l| l.set(0));
         PEAK.with(|pk| pk.set(0));
         N.with(|n| n.set(0));
-        let out = f();
-        let c = N.with(|n| {
+        let out = work();
+        let count = N.with(|n| {
             let v = n.get();
             n.set(-1);
             v
         });
         let peak = PEAK.with(|pk| pk.get());
-        (out, c.max(0) as u64, peak.max(0) as u64)
+        (out, count.max(0) as u64, peak.max(0) as u64)
     }
 }
 

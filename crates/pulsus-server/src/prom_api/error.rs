@@ -250,11 +250,11 @@ fn promql_error_parts(error: &PromqlError) -> (StatusCode, &'static str, String)
     }
 }
 
-fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
-    match e {
+fn read_error_parts(error: &ReadError) -> (StatusCode, &'static str, String) {
+    match error {
         ReadError::Promql(inner) => promql_error_parts(inner),
         ReadError::Clickhouse(ch) => match ch {
-            ChError::Timeout(_) => (StatusCode::SERVICE_UNAVAILABLE, "timeout", e.to_string()),
+            ChError::Timeout(_) => (StatusCode::SERVICE_UNAVAILABLE, "timeout", error.to_string()),
             // Issue #471 M2. ClickHouse's own server-side
             // `max_execution_time` breach never reaches `ChError::Timeout`
             // — the server returns it as an exception body, which
@@ -265,12 +265,12 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
             // than falling through to the `500`/`internal` arm below.
             // Guarded on the exact code: the class must not widen.
             ChError::Server { code: 159, .. } => {
-                (StatusCode::SERVICE_UNAVAILABLE, "timeout", e.to_string())
+                (StatusCode::SERVICE_UNAVAILABLE, "timeout", error.to_string())
             }
             ChError::Connect(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
-                e.to_string(),
+                error.to_string(),
             ),
             ChError::Io(_)
             | ChError::Server { .. }
@@ -281,7 +281,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
             // Issue #989 step P3a: the caller checks the length before it
             // chooses tables, so reaching this is the engine's defect.
             | ChError::TableQueryTooLong { .. } => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
             }
         },
         // `MetricsEngine` never produces any of these — they are
@@ -302,19 +302,19 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
         | ReadError::PipelineInvalid { .. }
         | ReadError::MetricPipelineError { .. }
         | ReadError::PipelineUnsupportedInMetric { .. } => {
-            (StatusCode::BAD_REQUEST, "bad_data", e.to_string())
+            (StatusCode::BAD_REQUEST, "bad_data", error.to_string())
         }
         // M7-A5a: a `metric_hist_samples` row that cannot rebuild a
         // histogram is a storage/data-integrity defect (validated at
         // ingest, so unreachable for writer-produced rows), not a client
         // error — 500 `internal`, exactly like `ChError::Decode`.
         ReadError::HistogramDecode(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
         }
         // Issue #989 step 6.3a: a compiler contract breach is the engine's
         // defect: 500 `internal` (design part 7 §1).
         ReadError::Contract(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
         }
         // Issue #85 (M6-08c): the name-less-selector fan-out cap
         // (`TooBroadReason::MetricFanout`) rides the existing
@@ -332,7 +332,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
         | ReadError::NamelessSelectorUnresolvable { .. }
         | ReadError::HistogramResultUnsupported
         | ReadError::RecentMemoryLimit { .. } => {
-            (StatusCode::UNPROCESSABLE_ENTITY, "execution", e.to_string())
+            (StatusCode::UNPROCESSABLE_ENTITY, "execution", error.to_string())
         }
     }
 }

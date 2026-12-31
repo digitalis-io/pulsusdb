@@ -495,16 +495,16 @@ impl AnswerSink for PeerSink<'_> {
             .iter()
             .map(|c| Vec::with_capacity(c.unrequested))
             .collect();
-        for (i, c) in counts.iter().enumerate() {
+        for (i, count) in counts.iter().enumerate() {
             let sel = self.of_read[i];
             let (floats, hists) = &mut self.rows.rows[sel];
-            floats.reserve_exact(c.floats);
-            hists.reserve_exact(c.hists);
-            if c.floats + c.hists > 0 {
+            floats.reserve_exact(count.floats);
+            hists.reserve_exact(count.hists);
+            if count.floats + count.hists > 0 {
                 self.rows.sources[sel].push((floats.len(), hists.len()));
             }
-            self.rows.floats_total += c.floats;
-            self.rows.hists_total += c.hists;
+            self.rows.floats_total += count.floats;
+            self.rows.hists_total += count.hists;
         }
         true
     }
@@ -521,23 +521,23 @@ impl AnswerSink for PeerSink<'_> {
         });
     }
 
-    fn hist(&mut self, read: usize, id: Fingerprint, t: i64, c: HistogramColumns) {
+    fn hist(&mut self, read: usize, id: Fingerprint, t: i64, columns: HistogramColumns) {
         let row = HistSampleRow {
             fingerprint: id,
             unix_milli: t,
-            schema: c.schema,
-            zero_threshold: c.zero_threshold,
-            zero_count: c.zero_count,
-            count: c.count,
-            sum: c.sum,
-            pos_span_offsets: c.pos_span_offsets,
-            pos_span_lengths: c.pos_span_lengths,
-            pos_bucket_deltas: c.pos_bucket_deltas,
-            neg_span_offsets: c.neg_span_offsets,
-            neg_span_lengths: c.neg_span_lengths,
-            neg_bucket_deltas: c.neg_bucket_deltas,
-            custom_values: c.custom_values,
-            counter_reset_hint: c.counter_reset_hint,
+            schema: columns.schema,
+            zero_threshold: columns.zero_threshold,
+            zero_count: columns.zero_count,
+            count: columns.count,
+            sum: columns.sum,
+            pos_span_offsets: columns.pos_span_offsets,
+            pos_span_lengths: columns.pos_span_lengths,
+            pos_bucket_deltas: columns.pos_bucket_deltas,
+            neg_span_offsets: columns.neg_span_offsets,
+            neg_span_lengths: columns.neg_span_lengths,
+            neg_bucket_deltas: columns.neg_bucket_deltas,
+            custom_values: columns.custom_values,
+            counter_reset_hint: columns.counter_reset_hint,
         };
         self.rows.hist_heap += hist_row_heap(&row);
         self.rows.rows[self.of_read[read]].1.push(row);
@@ -702,13 +702,13 @@ impl PhaseClock {
     /// Appends the phases' lengths to the [`PHASES_ENV`] file.
     fn write(&self) {
         use std::io::Write as _;
-        if let (Some((_, e)), Some(file)) = (&self.0, phases_file()) {
+        if let (Some((_, ends)), Some(file)) = (&self.0, phases_file()) {
             let line = format!(
                 "{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
-                e[0],
-                e[1] - e[0],
-                e[2] - e[1],
-                e[3] - e[2]
+                ends[0],
+                ends[1] - ends[0],
+                ends[2] - ends[1],
+                ends[3] - ends[2]
             );
             if let Ok(mut f) = file.lock() {
                 let _ = f.write_all(line.as_bytes());
@@ -750,33 +750,37 @@ fn hist_opt_bytes(h: &Option<Box<pulsus_model::FloatHistogram>>) -> u64 {
 }
 
 /// What one histogram row's vectors hold beyond the row itself.
-fn hist_row_heap(r: &HistSampleRow) -> u64 {
-    (r.pos_span_offsets.capacity() * size_of::<i32>()
-        + r.pos_span_lengths.capacity() * size_of::<u32>()
-        + r.pos_bucket_deltas.capacity() * size_of::<i64>()
-        + r.neg_span_offsets.capacity() * size_of::<i32>()
-        + r.neg_span_lengths.capacity() * size_of::<u32>()
-        + r.neg_bucket_deltas.capacity() * size_of::<i64>()
-        + r.custom_values.capacity() * size_of::<f64>()) as u64
+fn hist_row_heap(row: &HistSampleRow) -> u64 {
+    (row.pos_span_offsets.capacity() * size_of::<i32>()
+        + row.pos_span_lengths.capacity() * size_of::<u32>()
+        + row.pos_bucket_deltas.capacity() * size_of::<i64>()
+        + row.neg_span_offsets.capacity() * size_of::<i32>()
+        + row.neg_span_lengths.capacity() * size_of::<u32>()
+        + row.neg_bucket_deltas.capacity() * size_of::<i64>()
+        + row.custom_values.capacity() * size_of::<f64>()) as u64
 }
 
-fn hist_row(fingerprint: Fingerprint, unix_milli: i64, c: &HistogramColumns) -> HistSampleRow {
+fn hist_row(
+    fingerprint: Fingerprint,
+    unix_milli: i64,
+    columns: &HistogramColumns,
+) -> HistSampleRow {
     HistSampleRow {
         fingerprint,
         unix_milli,
-        schema: c.schema,
-        zero_threshold: c.zero_threshold,
-        zero_count: c.zero_count,
-        count: c.count,
-        sum: c.sum,
-        pos_span_offsets: c.pos_span_offsets.clone(),
-        pos_span_lengths: c.pos_span_lengths.clone(),
-        pos_bucket_deltas: c.pos_bucket_deltas.clone(),
-        neg_span_offsets: c.neg_span_offsets.clone(),
-        neg_span_lengths: c.neg_span_lengths.clone(),
-        neg_bucket_deltas: c.neg_bucket_deltas.clone(),
-        custom_values: c.custom_values.clone(),
-        counter_reset_hint: c.counter_reset_hint,
+        schema: columns.schema,
+        zero_threshold: columns.zero_threshold,
+        zero_count: columns.zero_count,
+        count: columns.count,
+        sum: columns.sum,
+        pos_span_offsets: columns.pos_span_offsets.clone(),
+        pos_span_lengths: columns.pos_span_lengths.clone(),
+        pos_bucket_deltas: columns.pos_bucket_deltas.clone(),
+        neg_span_offsets: columns.neg_span_offsets.clone(),
+        neg_span_lengths: columns.neg_span_lengths.clone(),
+        neg_bucket_deltas: columns.neg_bucket_deltas.clone(),
+        custom_values: columns.custom_values.clone(),
+        counter_reset_hint: columns.counter_reset_hint,
     }
 }
 
@@ -803,11 +807,11 @@ fn result_bytes(value: &QueryValue) -> u64 {
         QueryValue::Matrix(m) => {
             (m.capacity() * size_of::<RangeSeries>()) as u64
                 + m.iter()
-                    .map(|s| {
-                        label_bytes(&s.labels)
-                            + name_bytes(&s.metric_name)
-                            + (s.points.capacity() * size_of::<Point>()) as u64
-                            + s.points.iter().map(|p| hist_opt_bytes(&p.h)).sum::<u64>()
+                    .map(|one| {
+                        label_bytes(&one.labels)
+                            + name_bytes(&one.metric_name)
+                            + (one.points.capacity() * size_of::<Point>()) as u64
+                            + one.points.iter().map(|p| hist_opt_bytes(&p.h)).sum::<u64>()
                     })
                     .sum::<u64>()
         }
@@ -1019,7 +1023,7 @@ impl MetricsEngine {
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
         plan: &pulsus_promql::QueryPlan,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
         kind: Kind,
         access: Access,
     ) -> Result<Prechecked, Decline> {
@@ -1038,7 +1042,7 @@ impl MetricsEngine {
         // the current one (issue #948).
         let view: Option<Arc<View>> = route
             .peers()
-            .map(|peers| p.peer_view.clone().unwrap_or_else(|| peers.view()));
+            .map(|peers| params.peer_view.clone().unwrap_or_else(|| peers.view()));
         // Rows a removed member held are stamped before its floor.
         let floor = view.as_ref().map_or(i64::MIN, |v| v.floor_ms);
         // No other member is asked.
@@ -1336,11 +1340,11 @@ impl MetricsEngine {
         };
         // A merge or evaluation error, or a refusal the read path makes too:
         // returned as ClickHouse would return it, with no statement.
-        let fail = |e: ReadError| {
+        let fail = |error: ReadError| {
             route.count_kind(kind, Outcome::Error);
             let _ = self.recent_outcome.set(Outcome::Error);
             let _ = ended.set(Outcome::Error);
-            Err(e)
+            Err(error)
         };
         let plan = &held.as_ref().expect("the compiled plan").plan;
         // 3b to 5a ran in the compile.
@@ -1399,12 +1403,12 @@ impl MetricsEngine {
             let reads: Vec<Read<'_>> = of_read
                 .iter()
                 .map(|&i| {
-                    let s = &selected[i];
+                    let selector = &selected[i];
                     Read {
-                        ids: &s.ids,
-                        name_prefix: s.name_prefix.unwrap_or(0),
-                        lo: s.lo,
-                        hi: s.hi,
+                        ids: &selector.ids,
+                        name_prefix: selector.name_prefix.unwrap_or(0),
+                        lo: selector.lo,
+                        hi: selector.hi,
                     }
                 })
                 .collect();
@@ -1483,19 +1487,20 @@ impl MetricsEngine {
                         // 9: the bytes predicted from the counts; over the limit,
                         // nothing is copied. Otherwise the vectors are sized once.
                         // The unrequested ids are never copied, so not charged.
-                        |c: &GatherCounts| {
+                        |counts: &GatherCounts| {
                             // 10, this server: every series it holds under a
                             // selector's name prefix is one the resolving
                             // snapshot listed (part 1's coverage walk, a lookup
                             // per listed series); listed and not resolved means
                             // not selected.
-                            if c.unlisted.iter().any(|&n| n > 0) {
+                            if counts.unlisted.iter().any(|&n| n > 0) {
                                 uncovered = true;
                                 return false;
                             }
                             // Rule H: a native histogram for a narrowed read under
                             // a histogram accessor.
-                            if c.hists
+                            if counts
+                                .hists
                                 .iter()
                                 .zip(&hist_rule)
                                 .any(|(&n, &rule)| rule && n > 0)
@@ -1505,26 +1510,26 @@ impl MetricsEngine {
                             }
                             let mut guard = cell.borrow_mut();
                             let rows: &mut Rows = &mut guard;
-                            let nf: usize = c.floats.iter().sum();
-                            let nh: usize = c.hists.iter().sum();
+                            let nf: usize = counts.floats.iter().sum();
+                            let nh: usize = counts.hists.iter().sum();
                             // The merged series of this server's rows; the
                             // peers' rows join the prediction once they arrive.
                             let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
-                                + c.hist_heap_bytes
+                                + counts.hist_heap_bytes
                                 + label_bytes
                                 + slot_bytes;
-                            let p = (rows.counted() + rows_bytes(c)).max(merged_pred);
+                            let p = (rows.counted() + rows_bytes(counts)).max(merged_pred);
                             predicted = Some(p);
-                            if !admitted(p, limit, rows_bytes(c)) {
+                            if !admitted(p, limit, rows_bytes(counts)) {
                                 return false;
                             }
                             rows.floats_total += nf;
                             rows.hists_total += nh;
                             for (i, &sel) in of_read.iter().enumerate() {
                                 let (floats, hists) = &mut rows.rows[sel];
-                                floats.reserve_exact(c.floats[i]);
-                                hists.reserve_exact(c.hists[i]);
-                                if c.floats[i] + c.hists[i] > 0 {
+                                floats.reserve_exact(counts.floats[i]);
+                                hists.reserve_exact(counts.hists[i]);
+                                if counts.floats[i] + counts.hists[i] > 0 {
                                     rows.sources[sel].push((floats.len(), hists.len()));
                                 }
                             }
@@ -1617,17 +1622,17 @@ impl MetricsEngine {
                                     peer_note.calls.answered += 1;
                                     raw
                                 }
-                                Err(f) => {
-                                    peers.record(view, peer, CallResult::of_failure(f));
+                                Err(failure) => {
+                                    peers.record(view, peer, CallResult::of_failure(failure));
                                     // A refusal that counted what this server would
                                     // hold with the answer: that count, as a check.
                                     if let PeerFailure::OverLimit {
                                         would_hold: Some(would_hold),
-                                    } = f
+                                    } = failure
                                     {
                                         observed.saw(rows.counted().saturating_add(would_hold));
                                     }
-                                    return decline(failure_outcome(f));
+                                    return decline(failure_outcome(failure));
                                 }
                             };
                             let mut sink = PeerSink {
@@ -1773,14 +1778,14 @@ impl MetricsEngine {
                     if let Some(h) = &hook {
                         h(EvalPhase::Before);
                     }
-                    let r =
+                    let result =
                         pulsus_promql::evaluate_cancellable(plan, data, token.with_bound(bound));
                     if let Some(h) = &hook {
                         h(EvalPhase::After {
-                            cancelled: matches!(r, Err(PromqlError::Cancelled)),
+                            cancelled: matches!(result, Err(PromqlError::Cancelled)),
                         });
                     }
-                    r
+                    result
                 },
             )
             .await
@@ -1887,11 +1892,11 @@ pub(super) mod tests {
         let warn = pulsus_config::ReaderConfig::default()
             .recent_request_warn_bytes
             .0;
-        let n = 46_000 * warn / (32 << 20);
+        let series_count = 46_000 * warn / (32 << 20);
         let name = "workload_load";
         let mut rows = Vec::new();
         let mut labels = HashMap::new();
-        for i in 0..n {
+        for i in 0..series_count {
             let pod = format!("worker-{i}");
             let set = LabelSet::from_verbatim(
                 [
@@ -1987,11 +1992,11 @@ pub(super) mod tests {
     }
 
     /// A float row.
-    fn q5_float(fp: u128, t: i64, v: f64) -> SampleRow {
+    fn q5_float(fp: u128, unix_milli: i64, value: f64) -> SampleRow {
         SampleRow {
             fingerprint: Fingerprint::from_raw(fp),
-            unix_milli: t,
-            value: v,
+            unix_milli,
+            value,
         }
     }
 
@@ -2138,11 +2143,12 @@ pub(super) mod tests {
             let uncharged: i64 = series
                 .iter()
                 .map(|s| {
-                    let l = &s.labels.0;
+                    let labels = &s.labels.0;
                     (2 * size_of::<usize>()
                         + size_of::<Vec<(String, String)>>()
-                        + (l.capacity() - l.len()) * size_of::<(String, String)>()
-                        + l.iter()
+                        + (labels.capacity() - labels.len()) * size_of::<(String, String)>()
+                        + labels
+                            .iter()
                             .map(|(k, v)| k.capacity() - k.len() + v.capacity() - v.len())
                             .sum::<usize>()) as i64
                 })
@@ -2383,22 +2389,22 @@ pub(super) mod tests {
         // thread-local counters, which allocate nothing.
         unsafe impl GlobalAlloc for Meter {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                let p = unsafe { pulsus_meter::Counting.alloc(layout) };
-                if !p.is_null() {
+                let block = unsafe { pulsus_meter::Counting.alloc(layout) };
+                if !block.is_null() {
                     counted();
                     add(layout.size() as i64);
                     joined(|s| s.add(layout.size() as i64, true, task_key(), layout.size()));
                 }
-                p
+                block
             }
             unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-                let p = unsafe { pulsus_meter::Counting.alloc_zeroed(layout) };
-                if !p.is_null() {
+                let block = unsafe { pulsus_meter::Counting.alloc_zeroed(layout) };
+                if !block.is_null() {
                     counted();
                     add(layout.size() as i64);
                     joined(|s| s.add(layout.size() as i64, true, task_key(), layout.size()));
                 }
-                p
+                block
             }
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
                 add(-(layout.size() as i64));
@@ -2406,8 +2412,8 @@ pub(super) mod tests {
                 unsafe { pulsus_meter::Counting.dealloc(ptr, layout) }
             }
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-                let p = unsafe { pulsus_meter::Counting.realloc(ptr, layout, new_size) };
-                if !p.is_null() {
+                let moved = unsafe { pulsus_meter::Counting.realloc(ptr, layout, new_size) };
+                if !moved.is_null() {
                     counted();
                     add(new_size as i64 - layout.size() as i64);
                     joined(|s| {
@@ -2419,7 +2425,7 @@ pub(super) mod tests {
                         )
                     });
                 }
-                p
+                moved
             }
         }
 
@@ -2530,7 +2536,7 @@ pub(super) mod tests {
                 JOINED.set(Some(self));
             }
 
-            fn add(&self, n: i64, counted: bool, task: u64, size: usize) {
+            fn add(&self, bytes: i64, counted: bool, task: u64, size: usize) {
                 if task != 0 {
                     if self.learning.load(Relaxed) {
                         if counted && !self.background.iter().any(|b| b.load(Relaxed) == task) {
@@ -2546,7 +2552,7 @@ pub(super) mod tests {
                         return;
                     }
                 }
-                let live = self.live.fetch_add(n, Relaxed) + n;
+                let live = self.live.fetch_add(bytes, Relaxed) + bytes;
                 if self.on.load(Relaxed) {
                     if counted {
                         self.count.fetch_add(1, Relaxed);
@@ -2630,12 +2636,14 @@ pub(super) mod tests {
 
     /// `q` over E1's fixture: its plan, its data and the merged input's
     /// bytes.
-    fn mb1c_input_of(q: &str) -> (pulsus_promql::QueryPlan, SeriesData, u64) {
+    fn mb1c_input_of(query: &str) -> (pulsus_promql::QueryPlan, SeriesData, u64) {
         let series = e1::fixture();
         let merged = merged_bytes(&series);
-        let planned =
-            pulsus_promql::plan(&pulsus_promql::parse(q).expect("parse"), e1::range_params())
-                .expect("plan");
+        let planned = pulsus_promql::plan(
+            &pulsus_promql::parse(query).expect("parse"),
+            e1::range_params(),
+        )
+        .expect("plan");
         let mut data = SeriesData::new();
         data.insert(0, series);
         (planned, data, merged)
@@ -2657,17 +2665,17 @@ pub(super) mod tests {
     fn mb1c_run(input: &(pulsus_promql::QueryPlan, SeriesData, u64), limit: u64) -> Mb1cRun {
         let (planned, data, merged) = input;
         let bound = ByteBound::new(*merged, limit, limit);
-        let r = pulsus_promql::evaluate_cancellable(
+        let result = pulsus_promql::evaluate_cancellable(
             planned,
             data,
             pulsus_promql::CancelToken::never().with_bound(Arc::clone(&bound)),
         )
         .map_err(ReadError::Promql);
-        let post = match &r {
+        let post = match &result {
             Ok((value, _)) => merged + result_bytes(value),
             Err(_) => 0,
         };
-        (r, bound.tripped(), post, bound.held(), bound.charges())
+        (result, bound.tripped(), post, bound.held(), bound.charges())
     }
 
     /// **T-P4a-14 (c)**: the memory route's series-first node charges and
@@ -2701,11 +2709,11 @@ pub(super) mod tests {
         let input = mb1c_input_of(e1::QUERIES[2].1);
         let (want, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
         assert!(!tripped);
-        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        let (result, tripped, _, _, _) = mb1c_run(&input, held - 1);
         assert!(tripped, "root rate: tripped");
-        assert_eq!(eval_verdict(&r, tripped), Verdict::Served, "root rate");
+        assert_eq!(eval_verdict(&result, tripped), Verdict::Served, "root rate");
         assert_eq!(
-            format!("{:?}", r.map(|(v, _)| v)),
+            format!("{:?}", result.map(|(v, _)| v)),
             format!("{:?}", want.map(|(v, _)| v)),
             "root rate: the unbounded answer"
         );

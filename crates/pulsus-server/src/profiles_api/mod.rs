@@ -533,12 +533,12 @@ mod tests {
         use axum::http::Method;
         let mut want: Vec<String> = Vec::new();
         for (method, pattern, name) in listed() {
-            let m: Method = method.parse().expect("a method");
-            want.push(format!("{m} {pattern} {:?}", Withholding::Engine(name)));
+            let verb: Method = method.parse().expect("a method");
+            want.push(format!("{verb} {pattern} {:?}", Withholding::Engine(name)));
             assert_eq!(
-                crate::middleware::explain_only_route(&pattern, &m),
+                crate::middleware::explain_only_route(&pattern, &verb),
                 Some(Withholding::Engine(name)),
-                "{m} {pattern}"
+                "{verb} {pattern}"
             );
         }
         want.sort();

@@ -266,11 +266,11 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("CLICKHOUSE_SERVER") {
         cfg.clickhouse.server = v;
     }
-    if let Some(v) = read("CLICKHOUSE_SERVERS") {
+    if let Some(listed) = read("CLICKHOUSE_SERVERS") {
         // Comma-separated `host[:port][=zone]`; empty items (e.g. a trailing
         // comma) are skipped so a stray separator is not a parse error.
         let mut servers = Vec::new();
-        for part in v.split(',') {
+        for part in listed.split(',') {
             let part = part.trim();
             if part.is_empty() {
                 continue;
@@ -322,11 +322,11 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
         cfg.clickhouse.select_sequential_consistency =
             parse_bool("CLICKHOUSE_SELECT_SEQUENTIAL_CONSISTENCY", &v)?;
     }
-    if let Some(v) = read("PULSUS_TRACEQL_INDEXED_ATTRIBUTES") {
-        cfg.traceql_indexed_attributes = if v.is_empty() {
+    if let Some(attributes) = read("PULSUS_TRACEQL_INDEXED_ATTRIBUTES") {
+        cfg.traceql_indexed_attributes = if attributes.is_empty() {
             Vec::new()
         } else {
-            v.split(',').map(str::to_string).collect()
+            attributes.split(',').map(str::to_string).collect()
         };
     }
     if let Some(v) = read("PULSUS_STORAGE_POLICY") {

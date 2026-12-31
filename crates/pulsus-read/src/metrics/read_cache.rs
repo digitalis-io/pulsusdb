@@ -2163,11 +2163,11 @@ fn marker_arm(db: &str, i: usize, table: &str, from: Option<i64>, shard: &str) -
 /// P3: the database identity set.
 pub fn identity_sql(cluster: Option<&str>, db: &str) -> String {
     match cluster {
-        Some(c) => format!(
+        Some(cluster) => format!(
             "SELECT arraySort(groupUniqArray(toString(uuid))) AS ids \
              FROM clusterAllReplicas({}, system.databases) WHERE name = {} \
              SETTINGS skip_unavailable_shards = 1, {}",
-            ch_string(c),
+            ch_string(cluster),
             ch_string(db),
             replica_connect_timeout_clause()
         ),

@@ -868,13 +868,13 @@ fn spawn_reconnect_loop(
                             // Issue #946: with membership on, the label
                             // cache copies its source's
                             // (`members::label_source`).
-                            Ok(c) => Arc::new(match &peers {
-                                Some(peers) => c.with_peers(
+                            Ok(cache) => Arc::new(match &peers {
+                                Some(peers) => cache.with_peers(
                                     Arc::clone(peers),
                                     config.reader.recent_request_limit_bytes.0,
                                     config.query_timeout.0,
                                 ),
-                                None => c,
+                                None => cache,
                             }),
                             Err(e) => {
                                 tracing::error!(

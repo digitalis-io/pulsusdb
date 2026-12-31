@@ -549,13 +549,13 @@ fn answer(state: &PeerState, body: &[u8]) -> Built {
         &req.tenant,
         wall_ms(),
         &reads,
-        |c| {
-            let bytes = pulsus_read::gather_bytes(c);
+        |counts| {
+            let bytes = pulsus_read::gather_bytes(counts);
             if bytes > cap {
                 over.set(Some(bytes));
                 return false;
             }
-            enc.borrow_mut().counts(c);
+            enc.borrow_mut().counts(counts);
             true
         },
         |i, id| enc.borrow_mut().unrequested(i, id),
@@ -843,7 +843,7 @@ mod tests {
                 .map(|k| (start + 15_000 * k, k as f64 + 0.5))
                 .collect::<Vec<_>>(),
         );
-        let e = Entry {
+        let entry = Entry {
             series: vec![(
                 vec![("job".to_string(), "j0".to_string())],
                 Points::Flat(all, 0..5),
@@ -854,7 +854,7 @@ mod tests {
             bytes: 0,
             reads: ReadMix::Unrouted,
         };
-        cache.store(key.clone(), e.clone(), cache.generation());
+        cache.store(key.clone(), entry.clone(), cache.generation());
         assert!(cache.lookup(&key).is_some(), "stored");
         let _ = st.read_cache.set(Arc::new(cache));
         let resp = router(st.clone())
@@ -872,7 +872,7 @@ mod tests {
             u64::MAX,
         );
         let (got, _hold) = decode_entry(&raw, &key, &reserve).expect("an entry");
-        assert_eq!(*got, e, "the entry sent");
+        assert_eq!(*got, entry, "the entry sent");
         assert_eq!(st.peers.served_total(ServedResult::Ok), 1);
     }
 
@@ -895,13 +895,13 @@ mod tests {
         /// The HTTP/2 frame types the asker sent after the freeze, read
         /// frame by frame from the bytes.
         fn frame_types_after_freeze(&self) -> Vec<u8> {
-            let b = self.after_freeze.lock().expect("bytes");
+            let bytes = self.after_freeze.lock().expect("bytes");
             let (mut at, mut out) = (0usize, Vec::new());
-            while at + 9 <= b.len() {
-                let len = (usize::from(b[at]) << 16)
-                    | (usize::from(b[at + 1]) << 8)
-                    | usize::from(b[at + 2]);
-                out.push(b[at + 3]);
+            while at + 9 <= bytes.len() {
+                let len = (usize::from(bytes[at]) << 16)
+                    | (usize::from(bytes[at + 1]) << 8)
+                    | usize::from(bytes[at + 2]);
+                out.push(bytes[at + 3]);
                 at += 9 + len;
             }
             out
@@ -943,7 +943,7 @@ mod tests {
     ) {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
-            let n = match from.read(&mut buf).await {
+            let count = match from.read(&mut buf).await {
                 Ok(0) | Err(_) => {
                     if from_asker {
                         conn.closed.store(true, Ordering::SeqCst);
@@ -957,25 +957,25 @@ mod tests {
                     conn.after_freeze
                         .lock()
                         .expect("bytes")
-                        .extend_from_slice(&buf[..n]);
+                        .extend_from_slice(&buf[..count]);
                 }
                 continue;
             }
-            if to.write_all(&buf[..n]).await.is_err() {
+            if to.write_all(&buf[..count]).await.is_err() {
                 return;
             }
         }
     }
 
     async fn relay(backend: String) -> Relay {
-        let l = TcpListener::bind("127.0.0.1:0").await.expect("a port");
-        let addr = format!("127.0.0.1:{}", l.local_addr().expect("addr").port());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let addr = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
         let accepts = Arc::new(AtomicUsize::new(0));
         let held: Arc<std::sync::Mutex<Vec<Arc<Conn>>>> = Arc::default();
-        let (a, h) = (Arc::clone(&accepts), Arc::clone(&held));
+        let (accepts_in, held_in) = (Arc::clone(&accepts), Arc::clone(&held));
         tokio::spawn(async move {
-            while let Ok((client, _)) = l.accept().await {
-                a.fetch_add(1, Ordering::SeqCst);
+            while let Ok((client, _)) = listener.accept().await {
+                accepts_in.fetch_add(1, Ordering::SeqCst);
                 let Ok(server) = tokio::net::TcpStream::connect(&backend).await else {
                     continue;
                 };
@@ -983,7 +983,7 @@ mod tests {
                 let _ = client.set_nodelay(true);
                 let _ = server.set_nodelay(true);
                 let conn = Arc::new(Conn::default());
-                h.lock().expect("held").push(Arc::clone(&conn));
+                held_in.lock().expect("held").push(Arc::clone(&conn));
                 let (cr, cw) = client.into_split();
                 let (sr, sw) = server.into_split();
                 tokio::spawn(pump(cr, sw, Arc::clone(&conn), true));
@@ -1012,18 +1012,18 @@ mod tests {
         let server = bind_and_serve(&backend, tls.as_ref().map(|(s, _)| Arc::clone(s)), st)
             .await
             .expect("the listener binds");
-        let r = relay(backend).await;
+        let relay_to = relay(backend).await;
         let peers = Peers::new(PeerConfig::new(
             "a",
             vec![
                 ("a".to_string(), "127.0.0.1:1".to_string()),
-                ("b".to_string(), r.addr.clone()),
+                ("b".to_string(), relay_to.addr.clone()),
             ],
             tls.map(|(_, c)| c),
             "test",
         ));
-        let view = View::fixed("test", &[("b", &r.addr)]);
-        (r, (peers, view), server)
+        let view = View::fixed("test", &[("b", &relay_to.addr)]);
+        (relay_to, (peers, view), server)
     }
 
     /// An asker and the view it asks through.
@@ -1178,21 +1178,22 @@ mod tests {
     /// looked at, so this sees what [`bind_and_serve`] accepted.
     fn accepted_nodelay(port: u16, client: std::net::SocketAddr) -> Option<bool> {
         use std::os::fd::FromRawFd;
-        for d in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
-            let Ok(fd) = d.file_name().to_string_lossy().parse::<i32>() else {
+        for entry in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
                 continue;
             };
-            let is_socket = std::fs::read_link(d.path())
+            let is_socket = std::fs::read_link(entry.path())
                 .is_ok_and(|l| l.to_string_lossy().starts_with("socket:"));
             if !is_socket {
                 continue;
             }
             // Borrowed, never closed here.
-            let s = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(fd) });
-            let mine = s.local_addr().is_ok_and(|a| a.port() == port)
-                && s.peer_addr().is_ok_and(|a| a == client);
+            let socket =
+                std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(fd) });
+            let mine = socket.local_addr().is_ok_and(|a| a.port() == port)
+                && socket.peer_addr().is_ok_and(|a| a == client);
             if mine {
-                return s.nodelay().ok();
+                return socket.nodelay().ok();
             }
         }
         None

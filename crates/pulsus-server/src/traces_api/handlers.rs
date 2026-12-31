@@ -450,14 +450,14 @@ mod tests {
     /// string. Returns the route's label beside its response so a failure
     /// names which one.
     async fn each_route(id: &str, query: Option<&str>) -> Vec<(&'static str, Response)> {
-        let q = query.map(str::to_string);
+        let query_text = query.map(str::to_string);
         vec![
             (
                 "v1",
                 trace_by_id(
                     State(test_state()),
                     Path(id.to_string()),
-                    RawQuery(q.clone()),
+                    RawQuery(query_text.clone()),
                     HeaderMap::new(),
                 )
                 .await,
@@ -467,7 +467,7 @@ mod tests {
                 trace_by_id_json(
                     State(test_state()),
                     Path(id.to_string()),
-                    RawQuery(q.clone()),
+                    RawQuery(query_text.clone()),
                     HeaderMap::new(),
                 )
                 .await,
@@ -477,7 +477,7 @@ mod tests {
                 trace_by_id_v2(
                     State(test_state()),
                     Path(id.to_string()),
-                    RawQuery(q),
+                    RawQuery(query_text),
                     HeaderMap::new(),
                 )
                 .await,

@@ -156,7 +156,7 @@ impl EvalGate {
     /// still counts against the bound until it actually finishes. Returns
     /// the raw [`tokio::task::JoinError`] so callers keep their own panic
     /// policy.
-    pub async fn run_blocking<F, T>(&self, f: F) -> Result<T, tokio::task::JoinError>
+    pub async fn run_blocking<F, T>(&self, work: F) -> Result<T, tokio::task::JoinError>
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
@@ -173,7 +173,7 @@ impl EvalGate {
             let _permit = permit;
             // An output nobody waits for any more is dropped by the runtime,
             // and freed for its request all the same.
-            pulsus_meter::Handed::new(meter, f)
+            pulsus_meter::Handed::new(meter, work)
         })
         .await
         .map(pulsus_meter::Handed::take);
@@ -441,16 +441,17 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(TokioSemaphore::new(0));
 
-        let g = Arc::clone(&gate);
-        let r = Arc::clone(&release);
-        let e = Arc::clone(&entered);
+        let gate_in = Arc::clone(&gate);
+        let release_in = Arc::clone(&release);
+        let entered_in = Arc::clone(&entered);
         let worker = tokio::spawn(async move {
-            g.run_blocking(move || {
-                e.add_permits(1);
-                spin_until(&r);
-            })
-            .await
-            .unwrap();
+            gate_in
+                .run_blocking(move || {
+                    entered_in.add_permits(1);
+                    spin_until(&release_in);
+                })
+                .await
+                .unwrap();
         });
 
         // Once the closure is running, the sole permit is taken.
