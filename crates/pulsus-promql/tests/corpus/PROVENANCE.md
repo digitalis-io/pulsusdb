@@ -1,6 +1,6 @@
 # Corpus provenance — Prometheus v3.13 PromQL parser test suite
 
-Issue: [#29](https://github.com/digitalis-io/pulsusdb/issues/29) (M2
+Issue: [#29](https://github.com/pulsusiq/pulsusdb/issues/29) (M2
 `promql-parser` validation spike). Prometheus is a public standard
 PulsusDB openly targets for PromQL compatibility
 (docs/architecture.md §5.1) — naming it here is correct, unlike the

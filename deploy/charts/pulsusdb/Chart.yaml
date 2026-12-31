@@ -1,8 +1,8 @@
 # Helm chart for PulsusDB (issue #38 architect plan). Chart SemVer is
 # independent of the `pulsusdb` application SemVer (task-manager resolution
 # #4, issue #38): this chart is published on `helm-v*` tags to
-# `oci://ghcr.io/digitalis-io/charts/pulsusdb`, the application image on
-# plain `v*` tags to `ghcr.io/digitalis-io/pulsusdb` (.github/workflows/
+# `oci://ghcr.io/pulsusiq/charts/pulsusdb`, the application image on
+# plain `v*` tags to `ghcr.io/pulsusiq/pulsusdb` (.github/workflows/
 # release.yml, docs/releasing.md). `appVersion` below tracks the
 # **released image tag** this chart version was verified against (resolved
 # open question #3), not the `pulsus-server` crate's `0.0.0` dev-build
@@ -20,9 +20,9 @@ type: application
 version: 0.1.0
 appVersion: "0.1.0"
 kubeVersion: ">=1.27.0-0"
-home: https://github.com/digitalis-io/pulsusdb
+home: https://github.com/pulsusiq/pulsusdb
 sources:
-  - https://github.com/digitalis-io/pulsusdb
+  - https://github.com/pulsusiq/pulsusdb
 keywords:
   - observability
   - logs
@@ -38,5 +38,5 @@ annotations:
   # OCI publish parity with .github/workflows/release.yml's image labels
   # (issue #38 plan amendment §4) — carried through `helm package`'s
   # Chart.yaml annotations into the pushed OCI artifact's manifest.
-  org.opencontainers.image.source: https://github.com/digitalis-io/pulsusdb
+  org.opencontainers.image.source: https://github.com/pulsusiq/pulsusdb
   org.opencontainers.image.licenses: AGPL-3.0-only

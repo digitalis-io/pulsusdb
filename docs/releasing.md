@@ -24,7 +24,7 @@ The workflow builds the repo's `Dockerfile` (the same one CI's `e2e-single`/
 `e2e-cluster` legs build) with `PULSUS_BUILD_VERSION=<tag>` and
 `PULSUS_BUILD_REVISION=<github.sha>` build-args, so the image's `--version`
 output and `/status/buildinfo` response are stamped with the exact tag and
-commit — not the `0.0.0`/local-git-SHA dev-build fallback. Each arch is pushed to `ghcr.io/digitalis-io/pulsusdb` (by digest) **only
+commit — not the `0.0.0`/local-git-SHA dev-build fallback. Each arch is pushed to `ghcr.io/pulsusiq/pulsusdb` (by digest) **only
 after** its own smoke test (`--version` exact-match, `--help`, non-root `id`,
 spool write probe) passes against that freshly built arch image, and the
 tagged multi-arch index is assembled by the `merge` job **only after both arch
@@ -94,7 +94,7 @@ not something enforced in this repo's YAML.
 
 ## 4. One-time: make the GHCR package public
 
-The **first** push to `ghcr.io/digitalis-io/pulsusdb` creates the package as
+The **first** push to `ghcr.io/pulsusiq/pulsusdb` creates the package as
 **private** by default. This is a one-time, manual GitHub repo/org setting,
 not something the workflow can do (a `GITHUB_TOKEN` cannot change package
 visibility): after the first release lands, a repo owner must go to the
@@ -105,6 +105,10 @@ package's GHCR settings page and:
 2. Link the package to this repository (so it shows up under the repo's
    "Packages" sidebar and inherits the repo's access controls going
    forward).
+
+At a new address the first release stops before its tags are created: the
+security scan pulls the pushed image without a login, and the package is
+still private. Set it to Public then, and re-run the failed jobs.
 
 Every subsequent tag push reuses the same (now public, linked) package —
 this step never needs repeating.
@@ -117,9 +121,15 @@ private. No separate visibility step is needed for the signature artifacts.
 
 ## 5. Verifying a release
 
+For v0.0.19 and earlier, write `digitalis-io` instead of `pulsusiq` throughout
+this section: those images are at `ghcr.io/digitalis-io/pulsusdb`, and they were
+signed under the `digitalis-io/pulsusdb` workflow's identity (add
+`--bundle-from-oci` to `gh attestation verify`, whose lookup by repository no
+longer finds them).
+
 ```sh
-docker pull ghcr.io/digitalis-io/pulsusdb:1.2.3
-docker run --rm ghcr.io/digitalis-io/pulsusdb:1.2.3 --version
+docker pull ghcr.io/pulsusiq/pulsusdb:1.2.3
+docker run --rm ghcr.io/pulsusiq/pulsusdb:1.2.3 --version
 # pulsusdb 1.2.3 (<40-char commit sha>)
 ```
 
@@ -128,12 +138,12 @@ multi-arch manifest** step asserts this and fails the release if an arch is
 missing, but you can re-check by hand):
 
 ```sh
-docker buildx imagetools inspect ghcr.io/digitalis-io/pulsusdb:1.2.3
+docker buildx imagetools inspect ghcr.io/pulsusiq/pulsusdb:1.2.3
 # ...
 # Manifests:
 #   ... Platform: linux/amd64
 #   ... Platform: linux/arm64
-# (or `docker manifest inspect ghcr.io/digitalis-io/pulsusdb:1.2.3` to see
+# (or `docker manifest inspect ghcr.io/pulsusiq/pulsusdb:1.2.3` to see
 #  the raw index with an amd64 and an arm64 entry)
 ```
 
@@ -160,19 +170,19 @@ owns it:
 
 ```sh
 DIGEST=$(docker buildx imagetools inspect \
-  ghcr.io/digitalis-io/pulsusdb:1.2.3 --format '{{.Manifest.Digest}}')
-REF="ghcr.io/digitalis-io/pulsusdb@${DIGEST}"
+  ghcr.io/pulsusiq/pulsusdb:1.2.3 --format '{{.Manifest.Digest}}')
+REF="ghcr.io/pulsusiq/pulsusdb@${DIGEST}"
 
 # 1. Signature (cosign):
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github\.com/digitalis-io/pulsusdb/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-identity-regexp '^https://github\.com/pulsusiq/pulsusdb/\.github/workflows/release\.yml@refs/tags/v' \
   "$REF"
 
 # 2. SBOM attestation, SPDX-JSON (cosign):
 cosign verify-attestation --type spdxjson \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github\.com/digitalis-io/pulsusdb/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-identity-regexp '^https://github\.com/pulsusiq/pulsusdb/\.github/workflows/release\.yml@refs/tags/v' \
   "$REF"
 
 # 3. SLSA build provenance (SLSA v1.0). Verify with its NATIVE verifier,
@@ -180,13 +190,13 @@ cosign verify-attestation --type spdxjson \
 #    slsaprovenance`, whose type maps to the older SLSA v0.2 predicate URI
 #    and would silently fail to match this v1.0 attestation:
 gh attestation verify "oci://${REF}" \
-  --repo digitalis-io/pulsusdb \
-  --signer-workflow digitalis-io/pulsusdb/.github/workflows/release.yml
+  --repo pulsusiq/pulsusdb \
+  --signer-workflow pulsusiq/pulsusdb/.github/workflows/release.yml
 ```
 
 The `--certificate-identity-regexp` pins any `v*` tag of this workflow; to
 lock verification to one exact release, swap it for
-`--certificate-identity https://github.com/digitalis-io/pulsusdb/.github/workflows/release.yml@refs/tags/v1.2.3`.
+`--certificate-identity https://github.com/pulsusiq/pulsusdb/.github/workflows/release.yml@refs/tags/v1.2.3`.
 The SBOM is generated for a single platform (amd64) for now; per-arch SBOMs
 are a possible follow-up. The release workflow runs these same three checks
 against the freshly pushed digest as a post-publish self-check, so a release
@@ -213,12 +223,12 @@ above) start `.github/workflows/helm-release.yml`, which:
    the `pulsus-server` crate's `0.0.0` dev-build placeholder (Cargo.toml
    is not the version surface for this purpose).
 3. Fails, rather than silently overwriting, if this chart version already
-   exists at `oci://ghcr.io/digitalis-io/charts/pulsusdb` — the whole
+   exists at `oci://ghcr.io/pulsusiq/charts/pulsusdb` — the whole
    workflow runs under a single global `concurrency: helm-publish` group
    (no ref suffix) so two simultaneous tag pushes can never both pass this
    check before either publishes.
 4. `helm package`s and `helm push`es to
-   `oci://ghcr.io/digitalis-io/charts/pulsusdb`, then `helm pull`s the
+   `oci://ghcr.io/pulsusiq/charts/pulsusdb`, then `helm pull`s the
    result back **by digest** (not by the mutable version tag) to verify
    the round trip before the job is considered successful.
 
@@ -240,12 +250,12 @@ Helm-only scheme):
 
 ```sh
 CHART_DIGEST=$(docker buildx imagetools inspect \
-  ghcr.io/digitalis-io/charts/pulsusdb:0.2.0 --format '{{.Manifest.Digest}}')
+  ghcr.io/pulsusiq/charts/pulsusdb:0.2.0 --format '{{.Manifest.Digest}}')
 
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github\.com/digitalis-io/pulsusdb/\.github/workflows/helm-release\.yml@refs/tags/helm-v' \
-  "ghcr.io/digitalis-io/charts/pulsusdb@${CHART_DIGEST}"
+  --certificate-identity-regexp '^https://github\.com/pulsusiq/pulsusdb/\.github/workflows/helm-release\.yml@refs/tags/helm-v' \
+  "ghcr.io/pulsusiq/charts/pulsusdb@${CHART_DIGEST}"
 ```
 
 As with the image (§4/§5), the chart's `*.sig` artifact is an extra OCI tag
@@ -255,7 +265,7 @@ lets a consumer's `cosign verify` pull it anonymously.
 ### One-time: make the GHCR chart package public, and protect `main`
 
 Same one-time manual step as §4 above, for the
-`ghcr.io/digitalis-io/charts/pulsusdb` OCI package specifically (the first
+`ghcr.io/pulsusiq/charts/pulsusdb` OCI package specifically (the first
 `helm push` also creates it private by default) — set it Public and link
 it to this repository.
 

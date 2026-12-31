@@ -23,7 +23,7 @@ a plan gets a second SQL part. That is not an ambition: §9.2's worked request a
 statements, and an earlier form of this design had no field that could hold a number other than one.
 
 **Status.** The core, which is TraceQL's compiler, is designed and measured. LogQL keeps its own
-compiler, separate from the core (owner decision, [#507](https://github.com/digitalis-io/pulsusdb/issues/507)):
+compiler, separate from the core (owner decision, [#507](https://github.com/pulsusiq/pulsusdb/issues/507)):
 §7 reads LogQL's stages against the same questions as analysis, and #507's inventory and
 measurements belong to LogQL's compiler, not to this document.
 The stage-by-stage statement text for both languages, with the answer each query must return, is
@@ -84,10 +84,10 @@ the first; the window-bounded hydration read survives lowering, because `spanSet
 read is the third and stays residual in **every** chain, because the root summary is read
 trace-wide with no time predicate (§3.1's `Emit` row, §5). The attribute condition sends no
 statement of its own: since
-[#557](https://github.com/digitalis-io/pulsusdb/issues/557) it is one predicate column on the
+[#557](https://github.com/pulsusiq/pulsusdb/issues/557) it is one predicate column on the
 hydration read, `arrayFirstIndex` over the span row's `(attr_key, attr_scope)` arrays followed by
 the value test applied to the element it lands on. Since
-[#558](https://github.com/digitalis-io/pulsusdb/issues/558) a `select()` field, an aggregate
+[#558](https://github.com/pulsusiq/pulsusdb/issues/558) a `select()` field, an aggregate
 argument and a `by()` key send none either — each is a projected slot on that same statement — but
 this query has none of the three, so its count is unchanged. The round-trip formula is
 `1 + ceil(k/32) + 1`: after lowering every candidate the generator returns already qualifies, so
@@ -117,7 +117,7 @@ form, which is what this request cost before #557; the dated paragraph in §9.2 
 
 **What compiling stages is worth on LogQL, including the case that is worth least.** LogQL's own
 compiler delivers it, not the core. Measured by
-[#507](https://github.com/digitalis-io/pulsusdb/issues/507) on its own corpus, metered-hop bytes
+[#507](https://github.com/pulsusiq/pulsusdb/issues/507) on its own corpus, metered-hop bytes
 today against lowered:
 
 | query | metered ratio |
@@ -151,7 +151,7 @@ and the 7.8×–70× band, not on its maximum.
 unwired LogQL model in `crates/pulsus-read/src/logql/compile.rs` (§7), kept as analysis and as the
 evidence behind §2.5's rule. LogQL's own compiler, `crates/pulsus-read/src/logql/plan.rs`, uses
 none of §2's types; LogQL's plan shape, its page loop and where its limit is decided belong to that
-compiler (owner decision, [#507](https://github.com/digitalis-io/pulsusdb/issues/507)).
+compiler (owner decision, [#507](https://github.com/pulsusiq/pulsusdb/issues/507)).
 
 ### 2.1 The pipeline as data
 
@@ -352,9 +352,9 @@ pub trait OpenSource: std::fmt::Debug + Send + Sync {
 (`.foo`, `span.bar`) is a name that is not a column and resolves to one of two things: the
 phase-1 index generator, or a projected SLOT over the span row's own attribute arrays — a
 predicate column for a phase-2 condition
-([#557](https://github.com/digitalis-io/pulsusdb/issues/557)), and the located element's value,
+([#557](https://github.com/pulsusiq/pulsusdb/issues/557)), and the located element's value,
 numeric reading and stored kind for a `select()`, an aggregate or a comparison operand
-([#558](https://github.com/digitalis-io/pulsusdb/issues/558)). A LogQL `| json` label is a name
+([#558](https://github.com/pulsusiq/pulsusdb/issues/558)). A LogQL `| json` label is a name
 that is not a column and resolves to a JSON extraction over `body`. They are one concept, and
 writing them against one type made the model smaller rather than larger.
 
@@ -1109,7 +1109,7 @@ them: `{ resource.service.name =~ "check.*" }` renders `match(val, '^(?:check.*)
 **What this does NOT establish.** The components were measured separately and the coupling was read,
 not run: no request was sent end to end through both phases with one of these patterns. Component
 agreement is not an end-to-end measurement, and the query that would settle it is named in the plan
-on [#492](https://github.com/digitalis-io/pulsusdb/issues/492). It is also not this design's defect
+on [#492](https://github.com/pulsusiq/pulsusdb/issues/492). It is also not this design's defect
 to repair — it ships today, independently of anything here.
 
 #### 2.7.9 What the four cuts rest on, and what would falsify it
@@ -1155,8 +1155,8 @@ on every run.
 | a seed's rendered size against the two ceilings | **yes**, O(1), no round trip |
 | how many rows a predicate will match — its selectivity | **no.** There is no statistics catalogue, and the only two shipped ways to get a number are round-trip probes: the regular-expression matcher `count()` probe (`crates/pulsus-read/src/logql/sql.rs:748`) and the grouping cardinality pre-flight. **No rule in §2.7 may depend on selectivity**, and none does |
 | the per-row cost of a database-side expression against the cost of transporting the row | **no.** Nothing measures it. Under the cost model of §9.1 it does not matter; if that model is ever revised this is the first number needed |
-| behaviour across shards | **out of scope** by owner ruling on [#492](https://github.com/digitalis-io/pulsusdb/issues/492) |
-| behaviour at 1 TB | **no** — [#25](https://github.com/digitalis-io/pulsusdb/issues/25) |
+| behaviour across shards | **out of scope** by owner ruling on [#492](https://github.com/pulsusiq/pulsusdb/issues/492) |
+| behaviour at 1 TB | **no** — [#25](https://github.com/pulsusiq/pulsusdb/issues/25) |
 
 ---
 
@@ -1228,7 +1228,7 @@ re-checked the same way, with three to eight spellings each, and all four held.
 | `Source` — `SpansetExpr` (`ast.rs:99`) | — → `Spans` | none; lowers by §2.4's lattice. The seed statement reads one of four sources: `trace_spans`, `trace_attrs_idx`, `trace_recent` (the time-range superset) or `trace_error_spans` (`{ status = error }`) — the last two since #560 | n/a — the seed is always applied. An unlowerable leaf contributes `1` and clears `exact` | **always lowers, possibly partially**. No aggregate is pushed onto `trace_recent` or `trace_error_spans`: `aggregate_having_sql` accepts only the first two sources | *none*, unless the selector is a disjunction over two sources — then `Cut::DisjointSources` (§2.7.4) |
 | `Hydrate` (synthesised, `traces/compile.rs:187`) | any → same shape | **never lowers** (`No(NotYetLowered)`) — the batch hydration read is a second statement over a different source keyed by this statement's result, and no SQL form has been written that would put it INTO the seed statement. That is what `NotYetLowered` says here, as against `Never`: nothing about the read is impossible, only unwritten | **none — the identity.** The read adds rows the evaluator consults; it rewrites no column's provenance and narrows no predicate. The row asserts the identity rather than leaving the exemption silent | never lowers | **`Cut::SourceHandoff`** (§2.7.2) — source `trace_spans` (hydration), key `trace_id`, `SeedBound::Config { reader.traceql_max_candidates }` |
 | `Membership(i)` (synthesised, `:172`) | any → same shape | never lowers (`No(NotYetLowered)`), same reason as `Hydrate`. `i` indexes `SearchPlan::probes`, so one attribute probe is one link and one statement | **none — the identity** | never lowers | **`Cut::SourceHandoff`** — source `trace_attrs_idx` (membership), key `trace_id`, `SeedBound::Config` |
-| `AggValues(i)` (synthesised, `:175`) | any → same shape | **lowers** (`Yes`, `Fidelity::Equivalent`) since [#558](https://github.com/digitalis-io/pulsusdb/issues/558) — `i` indexes `SearchPlan::agg_fields`, and the operand's number and stored kind are a projected slot on the hydration statement rather than a read of their own | **none — the identity** | always lowers | *none* — it reads no source of its own, so the core sees no handoff |
+| `AggValues(i)` (synthesised, `:175`) | any → same shape | **lowers** (`Yes`, `Fidelity::Equivalent`) since [#558](https://github.com/pulsusiq/pulsusdb/issues/558) — `i` indexes `SearchPlan::agg_fields`, and the operand's number and stored kind are a projected slot on the hydration statement rather than a read of their own | **none — the identity** | always lowers | *none* — it reads no source of its own, so the core sees no handoff |
 | `SelectValues(i)` (synthesised, `:178`) | any → same shape | **lowers** (`Yes`, `Fidelity::Equivalent`) since #558 — `i` indexes `SearchPlan::select_attrs`, and the field's byte-capped value and stored kind are a projected slot on the same statement. It is a separate link from `AggValues` because a `by()` key is interned into both vectors and each gets its own slot | **none — the identity** | always lowers | *none* |
 | `EventSet(i)` (synthesised, `:181`) | any → same shape | never lowers (`No(NotYetLowered)`). `i` indexes `SearchPlan::event_sets`: one span-event / span-link value-set batch read, which `arrayJoin` expands one row per value and so cannot be a column | **none — the identity** | never lowers | **`Cut::SourceHandoff`** — source `trace_spans` (event sets), key `trace_id`, `SeedBound::Config` |
 | `TraceCtx` (synthesised, `:197`) | any → same shape | **`Never(TraceLevelIntrinsic)`**, and the reason is the co-load's REACH rather than a missing SQL form: the trace-context read is deliberately trace-wide and unwindowed, so `traceDuration`, `rootName` and `rootServiceName` evaluate full-trace-exact whatever the search window is. A window-bounded statement cannot read those rows, in any state | **none — the identity** | **never lowers, in any state** | **`Cut::SourceHandoff`** — source `trace_spans` (trace context), key `trace_id`, `SeedBound::Config` |
@@ -1266,7 +1266,7 @@ Four consequences fall out of the table rather than being written down.
   unconditionally
   (`crates/pulsus-server/src/traces_api/search_response.rs:437-439`, `:516-521`) — so the count is
   the generator plus that one plus the root read. §1 and §4 count **3** since
-  [#557](https://github.com/digitalis-io/pulsusdb/issues/557) made the attribute condition a
+  [#557](https://github.com/pulsusiq/pulsusdb/issues/557) made the attribute condition a
   predicate column on the hydration read; §9.2 measured **4**, before that change, and its dated
   paragraph says so. The hops diagram still counts 2 and says so on its own face, until part 8
   redraws it.
@@ -1289,7 +1289,7 @@ See §5, which covers both languages.
 [`metrics_sql`](../crates/pulsus-read/src/traces/metrics_sql.rs) already compiles a `{...}` filter
 body to SQL — `compile_filter_predicate` (line 209) → `render_expr` (385) → `lower_leaf` (537),
 with attribute leaves lowered by `LeafSink::attr_leaf` (361), which since issue
-[#559](https://github.com/digitalis-io/pulsusdb/issues/559) calls the SAME
+[#559](https://github.com/pulsusiq/pulsusdb/issues/559) calls the SAME
 `filter::probe_column` the search route's span-row slots are built by. **The search path does not
 call `metrics_sql` itself.**
 Every row below is "this compiler already handles the leaf; nothing wraps its output in the rest
@@ -1420,7 +1420,7 @@ WHERE date >= … AND date <= …
 ```
 
 **Lowered** — **three statements**: the lowered generator below, the window-bounded per-batch
-hydration read — which since [#557](https://github.com/digitalis-io/pulsusdb/issues/557) carries
+hydration read — which since [#557](https://github.com/pulsusiq/pulsusdb/issues/557) carries
 the selector's one attribute condition as a predicate column rather than sending a read of its own
 — and the same winners' root read the evaluator still owns because `Emit` is `Never` (§3.1). The
 last two are unchanged from today, so only the first is shown in full:
@@ -1485,7 +1485,7 @@ the attribute index as it is ordered today the pre-grouping needs about 10.5 GiB
 state on a 10,000,000-span window, against a shipped 512 MiB generator ceiling, so issue #492
 part 6 measured it and refused it rather than shipping it.
 
-**LogQL's candidate `Never` class was settled by [#507](https://github.com/digitalis-io/pulsusdb/issues/507),
+**LogQL's candidate `Never` class was settled by [#507](https://github.com/pulsusiq/pulsusdb/issues/507),
 and two of the three are not `Never`.** The class was "a link whose output depends on an in-engine
 rewrite of the line". The question was whether a SQL expression can reproduce the rewrite, and it
 was answered by running each expression on a container rather than by reading:
@@ -1548,13 +1548,13 @@ column stays there and is named as the compiler's work rather than described as 
 2. **The renderer is shared only as a skeleton.** Clause slots and nesting are common; fragment
    construction is not, and must not be — LogQL's escaping, regex handling and time-bucket
    expressions have nothing to do with TraceQL's.
-3. **The plan-shape FACTS come from the language; the plan-shape RULES are the core's.** There is no cost policy hook. §2.7.5 answers the greedy question once for the compiler built on the core (TraceQL's), as a consequence of §9.1's cost model. What TraceQL's compiler still supplies is what the core cannot know: which source a link would read, how big its handoff can get, and what that handoff costs to render. LogQL's compiler is separate and is not to be merged into the core (owner decision, [#507](https://github.com/digitalis-io/pulsusdb/issues/507)). LogQL's plan shape, keyset paging included, is decided in `crates/pulsus-read/src/logql/plan.rs`. §2.7.7's `Fidelity` says how LogQL's links would be expressed against the core; that is analysis, not a plan to move them.
+3. **The plan-shape FACTS come from the language; the plan-shape RULES are the core's.** There is no cost policy hook. §2.7.5 answers the greedy question once for the compiler built on the core (TraceQL's), as a consequence of §9.1's cost model. What TraceQL's compiler still supplies is what the core cannot know: which source a link would read, how big its handoff can get, and what that handoff costs to render. LogQL's compiler is separate and is not to be merged into the core (owner decision, [#507](https://github.com/pulsusiq/pulsusdb/issues/507)). LogQL's plan shape, keyset paging included, is decided in `crates/pulsus-read/src/logql/plan.rs`. §2.7.7's `Fidelity` says how LogQL's links would be expressed against the core; that is analysis, not a plan to move them.
 
 **Where the code lives.** Both read paths are already modules of **one crate** —
 `crates/pulsus-read/src/logql/` and `crates/pulsus-read/src/traces/`, with
 `crates/pulsus-read/src/metrics/` for PromQL. The core is a sibling module,
 `crates/pulsus-read/src/compile/` — **named `compile`, not `lower`**, settled by owner ruling on
-[#492](https://github.com/digitalis-io/pulsusdb/issues/492) and recorded as
+[#492](https://github.com/pulsusiq/pulsusdb/issues/492) and recorded as
 [query-to-sql.md](query-to-sql.md)'s open question 3: that document avoids the term throughout, and
 a word kept out of the prose has no business entering the tree as a path and as module identifiers.
 The per-language impls are `crates/pulsus-read/src/logql/compile.rs` (an implementation of the core's language interface that no LogQL read uses; LogQL's compiler is `logql/plan.rs`) and
@@ -1573,7 +1573,7 @@ or every future consumer inherits a direct dependency it did not ask for.
 ## 7. LogQL against the model
 
 **This section is read from source and carries no measurement. The inventory and its numbers are
-[#507](https://github.com/digitalis-io/pulsusdb/issues/507)'s** — measuring LogQL stages here
+[#507](https://github.com/pulsusiq/pulsusdb/issues/507)'s** — measuring LogQL stages here
 would produce a second set of figures that disagreed with that work. LogQL's compiler is not moved into the core (owner decision).
 
 ### 7.1 The complete LogQL link set
@@ -1911,7 +1911,7 @@ shape recorded above from the earlier, uncommitted build, which is a corroborati
 restatement: the two builds were made from different code four months apart. The reproduction
 command is in [the M4 traces read-path report](benchmarks/m4-traces-read-path.md).
 
-**C2 — the corpus of [#478](https://github.com/digitalis-io/pulsusdb/issues/478).** The same
+**C2 — the corpus of [#478](https://github.com/pulsusiq/pulsusdb/issues/478).** The same
 shape at the same scale, but pushed as OTLP/JSON through the product ingest path with real
 payloads, on both PulsusDB and the pinned reference. Used here only where a figure is attributed
 to it.
@@ -1992,7 +1992,7 @@ The two byte totals rendered for reading: **102.12 GiB** decoded and **16.99 GiB
 system.
 
 **Dated, 2026-09-18: this section and §9.2b measure the statement set as it stood before issue
-[#557](https://github.com/digitalis-io/pulsusdb/issues/557).** Every figure above and below was
+[#557](https://github.com/pulsusiq/pulsusdb/issues/557).** Every figure above and below was
 taken when an attribute condition sent a membership read of its own, so the lowered request was
 four statements and its round-trip count was `1 + 2·ceil(k/32) + 1`. Since #557 the condition is a
 predicate column on the hydration read: the same query is **three** statements and
@@ -2004,7 +2004,7 @@ statements so the artefact stays rebuildable.
 ### 9.2b The lowered request, per stage
 
 The same request with the spanset aggregate compiled into the phase-1 generator's `HAVING` (issue
-[#492](https://github.com/digitalis-io/pulsusdb/issues/492) part 4). One plan, two statements for
+[#492](https://github.com/pulsusiq/pulsusdb/issues/492) part 4). One plan, two statements for
 phase 1: `generator_sqls[0]` carries the `HAVING`, and `SearchPlan::generator_fallback_sql` is the
 byte-identical statement without it. The table above is driven from the second, this one from the
 first; **the hydration, membership and root statements are the same builders in both**, so the
@@ -2073,7 +2073,7 @@ first, so part 6's numbers are found rather than taken again.
 artefact of the measurement: `Emit` is `Never` (§3.1) because the root summary is trace-wide and
 unwindowed, so no chain removes it; and the window-bounded hydration read and the membership read
 survived lowering because `spanSets[].matched` and `spanSets[].spans[]` are written
-unconditionally. Since [#557](https://github.com/digitalis-io/pulsusdb/issues/557) the membership
+unconditionally. Since [#557](https://github.com/pulsusiq/pulsusdb/issues/557) the membership
 read is gone — the condition is a column on the hydration read — so the same request is 3; this
 section's figures are the 4-statement measurement and are dated as such in §9.2. The earlier
 revision of
@@ -2328,7 +2328,7 @@ evidence either way.
 **No wall-clock figure in this document carries a claim.** The machine carried other work
 throughout and its load average moved from 3.42 to 34.24; two readings of the same query forty
 minutes apart differed 5.6x with identical counters. Timing for the worked query, taken on C2 at
-load ≤ 1.41, is on [#478](https://github.com/digitalis-io/pulsusdb/issues/478).
+load ≤ 1.41, is on [#478](https://github.com/pulsusiq/pulsusdb/issues/478).
 
 ---
 
@@ -3102,7 +3102,7 @@ make.
 
 Two claims here are scale-dependent and are not asserted: where the row budget binds relative to
 memory at production volume, and whether 80,658,368 rows per generator statement is acceptable at
-1 TB. Those belong to [#25](https://github.com/digitalis-io/pulsusdb/issues/25).
+1 TB. Those belong to [#25](https://github.com/pulsusiq/pulsusdb/issues/25).
 
 #### Where this measurement stops
 
@@ -3185,7 +3185,7 @@ does not change a configuration default, and **files nothing**.
 
 ### 9.8 `select()` is refused, and the measurement that refuses it
 
-> **2026-09-18, issue [#558](https://github.com/digitalis-io/pulsusdb/issues/558): the premise
+> **2026-09-18, issue [#558](https://github.com/pulsusiq/pulsusdb/issues/558): the premise
 > below no longer holds, and the figures are left as the record of the run that took them.**
 > The refusal rests on one sentence — putting an attribute value beside a span means reading a
 > SECOND TABLE inside one statement, which is a join. The value is no longer in a second table.
@@ -3510,9 +3510,9 @@ nothing else — marks and rows do not move with it.
 
 **Pin (b)'s comment names a figure this build did not produce.** `225 / 470` comes from the
 uniform-90 counterfactual corpus, built and measured while the recipe was being pinned and published
-at [`5572477064`](https://github.com/digitalis-io/pulsusdb/issues/492#issuecomment-5572477064),
-[`5573379164`](https://github.com/digitalis-io/pulsusdb/issues/492#issuecomment-5573379164) and
-[`5574039261`](https://github.com/digitalis-io/pulsusdb/issues/492#issuecomment-5574039261). It is
+at [`5572477064`](https://github.com/pulsusiq/pulsusdb/issues/492#issuecomment-5572477064),
+[`5573379164`](https://github.com/pulsusiq/pulsusdb/issues/492#issuecomment-5573379164) and
+[`5574039261`](https://github.com/pulsusiq/pulsusdb/issues/492#issuecomment-5574039261). It is
 kept in the recipe because it is what tells a re-taker which corpus they built. No figure this
 section publishes comes from it.
 
@@ -4062,7 +4062,7 @@ at line 11). The committed goldens below carry a join and **none is planned by t
   `step` (issue #870), in the same two files.
 - `traces_metrics/compare_outer_attr.sql`, `traces_metrics/compare_status.sql` and
   `traces_metrics/compare_status_window.sql`, seven join lines each. The first was added by issue
-  [#559](https://github.com/digitalis-io/pulsusdb/issues/559) — a comparison whose OUTER filter is
+  [#559](https://github.com/pulsusiq/pulsusdb/issues/559) — a comparison whose OUTER filter is
   an attribute condition, the one shape whose outer filter and selection predicate both declare
   attribute locators into a single statement. Six of the seven come from `metrics_compare_sql`
   (`crates/pulsus-read/src/traces/metrics_sql.rs:1313`, `LEFT JOIN` at 1385 and `INNER JOIN` at
@@ -4226,7 +4226,7 @@ Its three prerequisites, each with what a taker must read first:
 #### What this measurement cannot see
 
 One node, one container, one build of one recipe, a warm page cache, and uniform-random trace ids.
-Nothing here is a scale claim; the 1 TB behaviour is [#25](https://github.com/digitalis-io/pulsusdb/issues/25).
+Nothing here is a scale claim; the 1 TB behaviour is [#25](https://github.com/pulsusiq/pulsusdb/issues/25).
 It cannot see the containers of earlier rounds, which are gone, so a quantity published there is
 cited by comment id rather than re-measured. And nothing in this section observes a TraceQL request
 end to end: what it measures is the SQL, and what pins the plan is the three tests named above.
@@ -4303,7 +4303,7 @@ Two deliberate breaks show the check discriminates. Both the output and the brea
 **Disproved by compiling — the two-language fit did NOT hold as first written.** The previous
 version of this section said the fit was "not established" and warned that an interface fitting on
 paper might need widening the moment a real implementation was written.
-[#507](https://github.com/digitalis-io/pulsusdb/issues/507) transcribed §2's interface verbatim
+[#507](https://github.com/pulsusiq/pulsusdb/issues/507) transcribed §2's interface verbatim
 into a throwaway crate depending only on `pulsus-logql` and wrote the LogQL link set against it.
 It did need widening, in five places:
 
@@ -4542,7 +4542,7 @@ architecture change, where nobody reviews it as a fix.
 **An adjacent divergence surfaced in the same four requests and is not this document's to fix:**
 the reference attaches a `count()` attribute to each spanSet (and appends `by(…)`/`count()` in
 execution order); we emit only `by(…)`. That is a response-shape gap independent of ordering, and
-it is reported on [#492](https://github.com/digitalis-io/pulsusdb/issues/492) rather than absorbed
+it is reported on [#492](https://github.com/pulsusiq/pulsusdb/issues/492) rather than absorbed
 here.
 
 **2. `partial` — accepted, and it moves us toward the reference rather than away.** The reference
@@ -4564,7 +4564,7 @@ was ever an incomplete *answer*.
 **Not covered anywhere in this document.** Single node, one corpus shape, warm page cache; no
 cold-start figure and no cross-shard figure. The shard-to-shard hop is out of scope by owner
 ruling and is neither measured nor estimated. Behaviour at 1 TB is
-[#25](https://github.com/digitalis-io/pulsusdb/issues/25).
+[#25](https://github.com/pulsusiq/pulsusdb/issues/25).
 
 ---
 
@@ -5671,7 +5671,7 @@ from committed checks (`crates/pulsus-read/tests/query_lowering_doc_gate.rs` hol
 renumbering the two that are already anchored.
 
 **This section is read from source and carries no measurement.** PromQL's chain model is
-[#548](https://github.com/digitalis-io/pulsusdb/issues/548)'s, and it changes **no statement**: the
+[#548](https://github.com/pulsusiq/pulsusdb/issues/548)'s, and it changes **no statement**: the
 chain is built from the planner's own tree, only when `X-Pulsus-Explain: 1` is set, and every link
 above the source is residual but the aggregate a grouped statement was sent for (below). What it buys is that the piece which writes SQL from it is reviewable
 as SQL rather than as SQL-and-model at once.

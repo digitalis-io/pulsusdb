@@ -1,6 +1,6 @@
 # Registry provenance — Prometheus v3.13 PromQL function registry
 
-Issue: [#64](https://github.com/digitalis-io/pulsusdb/issues/64) (M6-01,
+Issue: [#64](https://github.com/pulsusiq/pulsusdb/issues/64) (M6-01,
 function-coverage manifest). Prometheus is a public standard PulsusDB
 openly targets (docs/architecture.md §5.1) — naming it here is correct.
 

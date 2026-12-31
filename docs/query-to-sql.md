@@ -330,7 +330,7 @@ come from the request.
 Eight builder functions, all in `crates/pulsus-read/src/traces/search_sql.rs`. A search issues one
 statement per selector branch, then **one to four statements per batch of 32 candidate traces**
 (`exec.rs:126`), then one final statement. An attribute CONDITION adds none of them: since
-[#557](https://github.com/digitalis-io/pulsusdb/issues/557) it is one predicate column on the
+[#557](https://github.com/pulsusiq/pulsusdb/issues/557) it is one predicate column on the
 batch's hydration statement.
 
 | builder | line | what it reads | when it is used |
@@ -709,7 +709,7 @@ seeded span durations.
 
 The four are the compiled generator below, the window-bounded per-batch hydration read, the
 membership read for the selector's one attribute condition, and the winners' root read — **the
-statement set as it stood before [#557](https://github.com/digitalis-io/pulsusdb/issues/557)**,
+statement set as it stood before [#557](https://github.com/pulsusiq/pulsusdb/issues/557)**,
 which is what the figures beside them measured; the same request is three statements now, because
 the condition rides the hydration read. The two in the middle were omitted from the earlier "two
 statements" count and they cannot be dropped:
@@ -756,7 +756,7 @@ Recorded as an open question at the end of this document rather than resolved he
 §9.2b): 1,128 statements become **4**; 77,572,021 bytes become **212,986**; 5,795,940,946 rows read
 become **19,988,480**; 707,689 granules become **2,440**. **Both sides count all four lowered
 statements**, the window-bounded hydration read and the membership read included — the statement
-set as it stood before [#557](https://github.com/digitalis-io/pulsusdb/issues/557), which those
+set as it stood before [#557](https://github.com/pulsusiq/pulsusdb/issues/557), which those
 figures measured — and every figure
 is a total over
 [`docs/benchmarks/data/traces-lowering-92.json`](benchmarks/data/traces-lowering-92.json),
@@ -1634,7 +1634,7 @@ Every entry assumes `limit=20` and a window of `timestamp_ns > 17000000000000000
 timestamp_ns <= 1700000200000000000`, whose dates are `2023-11-14` and `2023-11-15`. **A compiled search is never one
 statement**: each of these, then the per-batch hydration read — which carries one predicate
 column per attribute condition and sends nothing extra for it
-([#557](https://github.com/digitalis-io/pulsusdb/issues/557)) — then the trace-root read with no
+([#557](https://github.com/pulsusiq/pulsusdb/issues/557)) — then the trace-root read with no
 time bound (§2.4's last row). Those trailing reads are not repeated per example.
 
 #### TraceQL25 — a physical column and an indexed attribute in one statement
@@ -1646,7 +1646,7 @@ time bound (§2.4's last row). Those trailing reads are not repeated per example
 **Marked: decided here.** The service equality becomes a `PREWHERE` on the span table and the
 attribute condition a semi-join to the attribute index. **The statement below is the shape this
 route emitted when the entry was written, and it is not the metrics route's shape any more.**
-Issue [#559](https://github.com/digitalis-io/pulsusdb/issues/559) moved the metrics attribute
+Issue [#559](https://github.com/pulsusiq/pulsusdb/issues/559) moved the metrics attribute
 condition onto the span row — `filter::probe_column`, called from `metrics_sql.rs:357` — so a
 metrics query with this filter now reads `trace_spans` alone. The search route's own phase-1
 generator still sends the semi-join below; what moved on the search route was phase 2, in issue
@@ -2117,8 +2117,8 @@ graph TD
 **The directory name is settled: `crates/pulsus-read/src/compile/`.** The design record previously
 named it after the term this document avoids throughout; that name would have entered the tree as a
 path and as module identifiers, so it was raised as this document's open question 3 and answered by
-owner ruling on [#492](https://github.com/digitalis-io/pulsusdb/issues/492) — rename before anything
-is written into the directory, because afterwards it is expensive. TraceQL's piece is `crates/pulsus-read/src/traces/compile.rs`. LogQL and TraceQL keep separate compilers, and the two are not to be merged (owner decision, [#507](https://github.com/digitalis-io/pulsusdb/issues/507)). LogQL's compiler is `crates/pulsus-read/src/logql/plan.rs`, and no LogQL read calls the core. `crates/pulsus-read/src/logql/compile.rs` implements the core's language interface for LogQL, and only tests call it.
+owner ruling on [#492](https://github.com/pulsusiq/pulsusdb/issues/492) — rename before anything
+is written into the directory, because afterwards it is expensive. TraceQL's piece is `crates/pulsus-read/src/traces/compile.rs`. LogQL and TraceQL keep separate compilers, and the two are not to be merged (owner decision, [#507](https://github.com/pulsusiq/pulsusdb/issues/507)). LogQL's compiler is `crates/pulsus-read/src/logql/plan.rs`, and no LogQL read calls the core. `crates/pulsus-read/src/logql/compile.rs` implements the core's language interface for LogQL, and only tests call it.
 
 Both read paths are already modules of one crate, so the core is a sibling module and **adds no
 new dependency between crates**: `crates/pulsus-read/Cargo.toml` already depends on `pulsus-logql`
@@ -3644,7 +3644,7 @@ response bodies, which would not be. That is a stated gap, not an omission — p
 
 **Dated, 2026-09-18: the per-batch membership statement is already gone, and not by the route the
 "SQL after this work" blocks below describe.**
-[#557](https://github.com/digitalis-io/pulsusdb/issues/557) made the attribute condition a
+[#557](https://github.com/pulsusiq/pulsusdb/issues/557) made the attribute condition a
 predicate column on the batch hydration read — `arrayFirstIndex` over the span row's
 `(attr_key, attr_scope)` arrays, then the value test applied to the element it lands on — so no
 entry below sends one. Where a block says the membership statement disappears once the selector
@@ -4324,7 +4324,7 @@ six entries are the form part 2 intends for the search route, and they are the o
 document where a whole query is already one statement.
 
 **SQL today** — one statement. Since issue
-[#559](https://github.com/digitalis-io/pulsusdb/issues/559) the attribute condition is a predicate
+[#559](https://github.com/pulsusiq/pulsusdb/issues/559) the attribute condition is a predicate
 over the span row's own arrays: a `WITH` item locates the element the span's `http.status_code`
 resolves to, and the `WHERE` clause tests THAT element. Nothing reads the attribute index. The
 bucket, the grouping and the ordering are all in the statement.
@@ -5093,7 +5093,7 @@ refuted by a probe:
 | the refusal of `MATCH` belongs to `match` | `TOBOOL`, `TOSTRING`, `STARTSWITH` and `SIPHASH64` are refused in capitals too |
 
 **Not measured, and no instrument was used for either:** the bytes crossing from ClickHouse to
-`pulsus-server`, and behaviour at 1 TB ([issue #25](https://github.com/digitalis-io/pulsusdb/issues/25)).
+`pulsus-server`, and behaviour at 1 TB ([issue #25](https://github.com/pulsusiq/pulsusdb/issues/25)).
 `read_bytes` and the CPU column above are the `read_bytes` and
 `ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']` that
 `system.query_log` returned for each statement.
@@ -5302,7 +5302,7 @@ engine will read, and what it will return:
   (part 5) and is bounded instead by its list of literal ids.
 
 Behaviour at 1 TB is not claimed anywhere in this document; it is
-[issue #25](https://github.com/digitalis-io/pulsusdb/issues/25).
+[issue #25](https://github.com/pulsusiq/pulsusdb/issues/25).
 
 ---
 
@@ -5325,7 +5325,7 @@ cheaper than having the next reader find them.
 | the §2.8 statements agree with the reference over this corpus | the **nine** log-query statements (LogQL45–51, LogQL53, LogQL58) were run and their returned timestamps compared to the reference's captured entries: all nine contain every answer row, and LogQL45, LogQL48 and LogQL51 return exactly it. The **three** metric statements (LogQL54, LogQL55, LogQL56) were run and compared for equality, not containment, and each reproduced the reference's answer exactly — including LogQL56's tie between `edge` and `ipcase` | that containment holds on **any** corpus. The corpus is fourteen lines. The property is argued below and the argument, not this run, is what carries it. LogQL52 is held back and LogQL57's aggregation does not compile, so neither is in either count |
 | the fourteen answers of §2.8 | captured from `grafana/loki:3.7.4`, digest `sha256:87f0a067…cfcc`, on 2026-09-01, over part 4.1's corpus, with `data.stats` removed and no other edit | the same limit as part 4's answers: only that the reference answers this way over **this** corpus |
 | the ClickHouse behaviours the guards rest on | run and pasted into the cells that use them: `JSONExtractString('{"c":31.0}','c')` is `31`; `JSONExtractString('{"b":500}','b')` is `500`; `JSONExtractFloat('{"i":1e3}','i')` is `1000`; `JSONExtractFloat('{"s":"12abc"}','s')` is `0`; `JSONType('{"a":1}trailing')` is `Null`; `JSONExtractString('{"a":"x","a":"y"}','a')` is `x`; `extractGroups('a\nb','(?P<x>a.b)')` is `['a\nb']` and with `(?-s)` is `[]` | that they hold on another ClickHouse version. They were run on 26.3.17.110 only; the version floor is 26.11 (`crates/pulsus-schema/src/checks.rs:29`) |
-| the granule and byte figures | `EXPLAIN indexes=1` and `system.query_log` over 3,000,000 synthetic log rows and 200,000 synthetic spans on the same server. Log side: the primary key cuts 367 granules to 124; a rare needle's `LIKE` cuts 124 to 10 and reads 81,920 rows against 1,015,808; the parsed-field predicate adds **no `Skip` section at all**; a 1,000-row page holds 250 matching entries without it and 1,000 with it; today's range-count shape returns 192,956 rows and reads 27.54 MiB where the bucketed form returns 12 rows and reads 3.72 MiB. Trace side: `key='service.namespace' AND val='prod'` reads 14 of 74 granules and `key IN ('service.namespace','foo')` reads 51 of 74 | how any of it scales. These are CI-scale ratios on synthetic data, chosen because a ratio is scale-invariant and a wall-clock number is not. Behaviour at 1 TB is [issue #25](https://github.com/digitalis-io/pulsusdb/issues/25) |
+| the granule and byte figures | `EXPLAIN indexes=1` and `system.query_log` over 3,000,000 synthetic log rows and 200,000 synthetic spans on the same server. Log side: the primary key cuts 367 granules to 124; a rare needle's `LIKE` cuts 124 to 10 and reads 81,920 rows against 1,015,808; the parsed-field predicate adds **no `Skip` section at all**; a 1,000-row page holds 250 matching entries without it and 1,000 with it; today's range-count shape returns 192,956 rows and reads 27.54 MiB where the bucketed form returns 12 rows and reads 3.72 MiB. Trace side: `key='service.namespace' AND val='prod'` reads 14 of 74 granules and `key IN ('service.namespace','foo')` reads 51 of 74 | how any of it scales. These are CI-scale ratios on synthetic data, chosen because a ratio is scale-invariant and a wall-clock number is not. Behaviour at 1 TB is [issue #25](https://github.com/pulsusiq/pulsusdb/issues/25) |
 | the key/value extractor disagrees with the reference's logfmt decoder on exactly one of eleven shapes tried | eleven awkward lines were run through `extractKeyValuePairs(body, '=', ' \t\r\n', '"')` and each answer compared to what `pkg/logql/log/logfmt/decode.go` @ `v3.7.4` produces by its own rules. Ten agree or answer the empty string; `k="a\"b" x=1` answers `a\` where the reference answers `a"b` | **that eleven is enough.** It is an enumeration, not a proof. §10's open question 3 says what would close it |
 | §5.1's ClickHouse answers — `parseTimeDelta`, `parseReadableSize`, `simpleJSONExtractRaw`, `JSONExtractString`, `leftPad`, `upperUTF8` | each run on 2026-09-09 against server 26.3, `SELECT version()` = **26.3.29.7**; the command sits beside each table | that they hold on 26.3.17.110, the version part 4's *decided here* statements were run on. `simpleJSONExtractRaw` is a text scanner and `parseTimeDelta` a parser, and both are the kind of surface a patch release moves |
 | §5.1's and part 7's reference answers | replayed on 2026-09-09 against `grafana/loki:3.7.4`, digest `sha256:87f0a067…cfcc`, with buildinfo read from the running process, over the corpora printed in each subsection | only that the reference answers this way over **those** lines. Each corpus is 3–8 lines, chosen against a specific wrong model, not a sample of anything |
@@ -5707,7 +5707,7 @@ noticed and are not grounds for a new round.
 3. **~~The shared core's directory name.~~ ANSWERED, 2026-09-02: `crates/pulsus-read/src/compile/`.**
    The design record had named it after the term this document was asked to remove, and that name
    would have entered the tree as a path and as module identifiers. Settled by owner ruling on
-   [#492](https://github.com/digitalis-io/pulsusdb/issues/492): rename the directory before anything
+   [#492](https://github.com/pulsusiq/pulsusdb/issues/492): rename the directory before anything
    is written into it. Both documents now say `compile/`. TraceQL's piece is `traces/compile.rs`;
    `logql/compile.rs` is unwired, and LogQL's compiler is separate (§3.7).
 

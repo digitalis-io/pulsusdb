@@ -18,7 +18,7 @@
 > variant (measured `1.39x`/`1.53x` at breadth 50,000) — an honest
 > `not_material` at this scale, not tuned toward any outcome.
 
-Issue: [#35](https://github.com/digitalis-io/pulsusdb/issues/35). A
+Issue: [#35](https://github.com/pulsusiq/pulsusdb/issues/35). A
 benchmark-first investigation into docs/schemas.md §3.2's stage 2
 (hydration): does it hydrate every selector-matched stream's `labels`
 before stage 3's `LIMIT`, and if so, is a late-hydration shape (derive the
@@ -236,7 +236,7 @@ variant clears the unchanged 2.0x client-wall decision gate at breadth
 
 **No-change rationale (this report is the decision record for the
 Tier-1/CI-scale question; the official closeout comment is
-[#35#issuecomment-4977904814](https://github.com/digitalis-io/pulsusdb/issues/35#issuecomment-4977904814),
+[#35#issuecomment-4977904814](https://github.com/pulsusiq/pulsusdb/issues/35#issuecomment-4977904814),
 recorded in `closeout.comment_url` of both committed
 `logs-hydration-{ci,full}.json`):**
 1. The hydration-stage CPU reduction is **real and evidence-backed**:

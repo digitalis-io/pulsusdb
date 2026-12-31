@@ -1059,7 +1059,7 @@ when we are asking it to slow down, so we keep `429`; recorded as
   uses it — the filter, the negation, `select()`, `avg()` and a `by()` key.
 
 - **Status, by route: shipped on the search route AND on the metrics routes.**
-  Issue [#559](https://github.com/digitalis-io/pulsusdb/issues/559) moved the
+  Issue [#559](https://github.com/pulsusiq/pulsusdb/issues/559) moved the
   metrics filter onto the span row, so `/api/traces/v1/metrics/query_range`,
   `/api/traces/v1/metrics/query` and the search route's `| by()` cardinality
   preflight now answer a duplicated key the same way a search does. Until then
@@ -1126,7 +1126,7 @@ when we are asking it to slow down, so we keep `429`; recorded as
 - **Status, by operation: shipped for all of them.** Issue #557 shipped the
   rule for the phase-2 CONDITION and for the value a matching condition
   projects (issue #479's fused value); issue
-  [#558](https://github.com/digitalis-io/pulsusdb/issues/558) shipped it for
+  [#558](https://github.com/pulsusiq/pulsusdb/issues/558) shipped it for
   the independent value reads — `select()`, the aggregates and a `by()` key.
   Every one of them reads the element `arrayFirstIndex` over the span row's
   `(attr_key, attr_scope)` arrays lands on, and the value, its numeric

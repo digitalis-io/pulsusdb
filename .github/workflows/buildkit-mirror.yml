@@ -39,8 +39,8 @@ jobs:
       - name: Copy the pinned build image
         run: >-
           docker buildx imagetools create
-          --tag ghcr.io/digitalis-io/buildkit:buildx-stable-1
+          --tag ghcr.io/pulsusiq/buildkit:buildx-stable-1
           "docker.io/moby/buildkit@${BUILDKIT_IMAGE#*@}"
 
       - name: Print the copy's digest
-        run: docker buildx imagetools inspect ghcr.io/digitalis-io/buildkit:buildx-stable-1
+        run: docker buildx imagetools inspect ghcr.io/pulsusiq/buildkit:buildx-stable-1

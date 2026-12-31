@@ -1,6 +1,6 @@
 [Unit]
 Description=PulsusDB observability database
-Documentation=https://github.com/digitalis-io/pulsusdb
+Documentation=https://github.com/pulsusiq/pulsusdb
 After=network-online.target
 Wants=network-online.target
 

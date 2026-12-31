@@ -57,7 +57,7 @@ const CLOSEOUT_INTERIM_ALLOWLIST: &[u64] = &[];
 // The published LogQL query-docs root (functional citation literal, black-box
 // public-doc use — see PROVENANCE.md). Every registry `doc` must live under it.
 const DOCS_PREFIX: &str = "https://grafana.com/docs/loki/";
-const REPO_PREFIX: &str = "https://github.com/digitalis-io/pulsusdb/";
+const REPO_PREFIX: &str = "https://github.com/pulsusiq/pulsusdb/";
 const EXPECTED_LANGUAGE: &str = "LogQL";
 const EXPECTED_TARGET: &str = "v3.7.4";
 

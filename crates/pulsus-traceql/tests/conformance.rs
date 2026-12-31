@@ -61,7 +61,7 @@ const VALID_ISSUES: [u64; 0] = [];
 // every interim entry's owning_issue must be in it.
 const CLOSEOUT_INTERIM_ALLOWLIST: &[u64] = &[];
 const DOCS_PREFIX: &str = "https://grafana.com/docs/tempo/";
-const REPO_PREFIX: &str = "https://github.com/digitalis-io/pulsusdb/";
+const REPO_PREFIX: &str = "https://github.com/pulsusiq/pulsusdb/";
 
 // ---------------------------------------------------------------------------
 // Schema

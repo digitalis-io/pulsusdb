@@ -217,7 +217,7 @@ spec:
       containers:
         -
           name: pulsusdb
-          image: ghcr.io/digitalis-io/pulsusdb:0.1.0
+          image: ghcr.io/pulsusiq/pulsusdb:0.1.0
           imagePullPolicy: IfNotPresent
           args:
             - --mode
@@ -459,7 +459,7 @@ spec:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: pulsusdb-init-9ff052ba
+  name: pulsusdb-init-38d0a6cc
   labels:
     helm.sh/chart: pulsusdb-0.1.0
     app.kubernetes.io/name: pulsusdb
@@ -491,7 +491,7 @@ spec:
       containers:
         -
           name: pulsusdb
-          image: ghcr.io/digitalis-io/pulsusdb:0.1.0
+          image: ghcr.io/pulsusiq/pulsusdb:0.1.0
           imagePullPolicy: IfNotPresent
           command: [ "/usr/local/share/pulsusdb/schema/schema.sh" ]
           env:
@@ -568,7 +568,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: test-ready
-      image: ghcr.io/digitalis-io/pulsusdb:0.1.0
+      image: ghcr.io/pulsusiq/pulsusdb:0.1.0
       command: ["sh", "-c"]
       args:
         - >-

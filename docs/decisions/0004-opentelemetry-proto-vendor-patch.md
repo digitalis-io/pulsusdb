@@ -1,8 +1,8 @@
 # ADR 0004: vendor-and-patch `opentelemetry-proto` for OTLP/JSON non-finite doubles
 
 Status: **Accepted** (2026-07-17)
-Issue: [#76](https://github.com/digitalis-io/pulsusdb/issues/76) (M6-13, OTLP/JSON encoding on all OTLP endpoints)
-Owner sign-off: [issue #76, 2026-07-17](https://github.com/digitalis-io/pulsusdb/issues/76#issuecomment-5005648608) (Option 1, vendor+patch)
+Issue: [#76](https://github.com/pulsusiq/pulsusdb/issues/76) (M6-13, OTLP/JSON encoding on all OTLP endpoints)
+Owner sign-off: [issue #76, 2026-07-17](https://github.com/pulsusiq/pulsusdb/issues/76#issuecomment-5005648608) (Option 1, vendor+patch)
 Related: [ADR 0003](0003-promql-parser-vendor-patch.md) establishes the vendor+patch discipline this ADR reuses.
 
 ## Context
@@ -32,7 +32,7 @@ exemplar's `asDouble` serializes nested (`{"value":{"asDouble":..}}`) instead
 of the spec-required flat `{"asDouble":..}` and its NaN emits `null`.
 
 The task-manager adjudication ([issue #76,
-2026-07-17](https://github.com/digitalis-io/pulsusdb/issues/76#issuecomment-5004660170))
+2026-07-17](https://github.com/pulsusiq/pulsusdb/issues/76#issuecomment-5004660170))
 ruled non-finite doubles a **MUST** ("dropping/rejecting them is silent metric
 data loss"), not a documented limitation.
 

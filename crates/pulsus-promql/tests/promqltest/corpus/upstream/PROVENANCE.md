@@ -1,8 +1,8 @@
 # Corpus provenance — Prometheus v3.13 promqltest scenario files
 
-Issue: [#64](https://github.com/digitalis-io/pulsusdb/issues/64) (M6-01,
+Issue: [#64](https://github.com/pulsusiq/pulsusdb/issues/64) (M6-01,
 PromQL `.test` corpus driver); sourcing changed by
-[#156](https://github.com/digitalis-io/pulsusdb/issues/156) (fetched at
+[#156](https://github.com/pulsusiq/pulsusdb/issues/156) (fetched at
 test time, no longer vendored). Prometheus is a public standard PulsusDB
 openly targets for PromQL compatibility (docs/architecture.md §5.1) —
 naming it here is correct, matching the precedent of

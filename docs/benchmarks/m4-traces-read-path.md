@@ -25,10 +25,10 @@
 > `docs/schemas.md` §7** — trace-by-ID single-shard confinement and
 > shard-local two-phase TraceQL search — on the 2-shard
 > `ci/clickhouse-cluster` fixture. Latency at Tier-2 scale remains
-> separately tracked ([#25](https://github.com/digitalis-io/pulsusdb/issues/25));
+> separately tracked ([#25](https://github.com/pulsusiq/pulsusdb/issues/25));
 > nothing here is gated on wall-clock time.
 
-Issue: [#57](https://github.com/digitalis-io/pulsusdb/issues/57) (AC4).
+Issue: [#57](https://github.com/pulsusiq/pulsusdb/issues/57) (AC4).
 Evidence model: `docs/schemas.md` §9's two-tier model, following the
 issue #16 logs graduation methodology (per-stage, exact-shard-roster,
 coordinator-inclusive).
@@ -149,7 +149,7 @@ without the LIMIT — the `GROUP BY trace_id` top-K must visit every
 prefix row for correctness). That server-side memory is bounded by
 prefix confinement plus the per-query server budgets, and its
 remediation (a read-bounded common-value generator shape) is tracked in
-[#63](https://github.com/digitalis-io/pulsusdb/issues/63). The AC2 gate
+[#63](https://github.com/pulsusiq/pulsusdb/issues/63). The AC2 gate
 records server memory; it never gates on it.
 
 ## Caveats

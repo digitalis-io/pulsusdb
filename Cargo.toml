@@ -6,7 +6,7 @@ members = ["crates/*", "xtask", "e2e"]
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.93"
-repository = "https://github.com/digitalis-io/pulsusdb"
+repository = "https://github.com/pulsusiq/pulsusdb"
 authors = ["PulsusDB contributors"]
 
 [workspace.dependencies]

@@ -2,7 +2,7 @@
 
 Status: **Accepted** (2026-07-14); **Amended** (2026-07-16, issue #84 —
 first grammar-production patch, see the Amendment section)
-Issue: [#31](https://github.com/digitalis-io/pulsusdb/issues/31)
+Issue: [#31](https://github.com/pulsusiq/pulsusdb/issues/31)
 Supersedes: [0002](0002-promql-parser-selection.md)
 
 ## Context
