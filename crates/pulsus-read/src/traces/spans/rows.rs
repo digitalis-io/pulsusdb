@@ -489,6 +489,9 @@ impl<'de> Deserialize<'de> for FetchedResourceTuple {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clickhouse::_priv::{deserialize_row_unvalidated, serialize_row_unvalidated};
+    use clickhouse::error::Error;
+    use pulsus_clickhouse::json_column::{TraceJsonEntry, TraceJsonScalar, TraceJsonValue};
 
     /// The three row types' column names and counts are the three
     /// statements' projection aliases, which is what the bench's
@@ -514,6 +517,123 @@ mod tests {
         assert_eq!(RESOURCE_TUPLE_ELEMENTS, 6);
         assert_eq!(EVENT_TUPLE_ELEMENTS, 5);
         assert_eq!(LINK_TUPLE_ELEMENTS, 7);
+    }
+
+    /// One JSON column with all ten kinds of value. The first string's
+    /// length takes two bytes.
+    fn every_kind_of_value() -> JsonColumn {
+        let values = [
+            TraceJsonValue::Scalar(TraceJsonScalar::Str("t".repeat(200))),
+            TraceJsonValue::Scalar(TraceJsonScalar::Bool(true)),
+            TraceJsonValue::Scalar(TraceJsonScalar::Int(-7)),
+            TraceJsonValue::Scalar(TraceJsonScalar::Double(1.5)),
+            TraceJsonValue::StrArray(vec!["a".into(), "b".into()]),
+            TraceJsonValue::IntArray(vec![1, -2]),
+            TraceJsonValue::DoubleArray(vec![1.5, 2.5]),
+            TraceJsonValue::BoolArray(vec![true, false]),
+            TraceJsonValue::MixedArray(vec![
+                TraceJsonScalar::Str("a".into()),
+                TraceJsonScalar::Int(1),
+            ]),
+            TraceJsonValue::EmptyArray,
+        ];
+        JsonColumn::from_entries(
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(place, value)| TraceJsonEntry {
+                    path: format!("key{place}"),
+                    value,
+                })
+                .collect(),
+        )
+    }
+
+    fn row_with_every_json_column_filled() -> IndexedFetchRow {
+        let bytes = || ByteBuf::from(vec![9u8, 8, 7]);
+        IndexedFetchRow {
+            index_rows: 1,
+            bucket_count: 1,
+            spans: vec![FetchedSpanTuple {
+                span_id: [1; 8],
+                parent_span_id: [2; 8],
+                start_ns: 1,
+                end_ns: 2,
+                service: "service".into(),
+                resource_id: 3,
+                name: "name".into(),
+                kind: 1,
+                status_code: 0,
+                status_message: "message".into(),
+                trace_state: "state".into(),
+                flags: 0,
+                scope_name: "scope".into(),
+                scope_version: "1".into(),
+                scope_attrs: every_kind_of_value(),
+                attrs: every_kind_of_value(),
+                attrs_other: bytes(),
+                dropped_attrs: 0,
+                events: vec![FetchedEventTuple {
+                    time_ns: 1,
+                    name: "event".into(),
+                    attrs: every_kind_of_value(),
+                    attrs_other: bytes(),
+                    dropped_attrs: 0,
+                }],
+                dropped_events: 0,
+                links: vec![FetchedLinkTuple {
+                    trace_id: bytes(),
+                    span_id: bytes(),
+                    trace_state: "state".into(),
+                    flags: 0,
+                    attrs: every_kind_of_value(),
+                    attrs_other: bytes(),
+                    dropped_attrs: 0,
+                }],
+                dropped_links: 0,
+                scope_schema_url: "url".into(),
+                scope_dropped_attrs: 0,
+                scope_attrs_other: bytes(),
+            }],
+            resources: vec![FetchedResourceTuple {
+                resource_id: 3,
+                attrs: every_kind_of_value(),
+                attrs_other: bytes(),
+                dropped_attrs: 0,
+                schema_url: "url".into(),
+                entity_refs: bytes(),
+            }],
+        }
+    }
+
+    /// Issue #1120: a trace comes as one row over many blocks, and a block
+    /// may end inside any value. The client reads the next block only on its
+    /// own `NotEnoughData`, so no cut may give another error.
+    #[test]
+    fn a_trace_answer_cut_at_any_byte_asks_for_the_next_block() {
+        let row = row_with_every_json_column_filled();
+        let whole = serialize_row_unvalidated(&row).expect("encode");
+        let wrong: Vec<(usize, String)> = (0..whole.len())
+            .filter_map(|cut| {
+                match deserialize_row_unvalidated::<IndexedFetchRow>(&mut &whole[..cut]) {
+                    Err(Error::NotEnoughData) => None,
+                    Err(error) => Some((cut, error.to_string())),
+                    Ok(_) => Some((cut, "a row".to_string())),
+                }
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} of {} cuts, the first {:?}",
+            wrong.len(),
+            whole.len(),
+            wrong[0]
+        );
+
+        let mut rest = &whole[..];
+        let back = deserialize_row_unvalidated::<IndexedFetchRow>(&mut rest).expect("decode");
+        assert_eq!(back, row);
+        assert!(rest.is_empty());
     }
 }
 

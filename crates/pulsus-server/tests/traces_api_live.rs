@@ -115,6 +115,8 @@ const CEILING_TWO_PORT: u16 = 31_227;
 const REQUEST_ID_PORT: u16 = 31_265;
 /// `a_fetch_groups_spans_by_resource` (issue #601 part 4a).
 const GROUPED_PORT: u16 = 31_602;
+/// `a_trace_of_several_blocks_is_answered_whole` (issue #1120).
+const LARGE_TRACE_PORT: u16 = 31_603;
 
 /// Retention for the issue #474 spawn only. The fixture's timestamps are
 /// FROZEN at 2023-11-14 so its captured bytes can be committed, and the
@@ -2836,5 +2838,83 @@ async fn every_trace_read_route_names_its_statements_with_the_request_id() {
         let numbered = finished(&client, &format!("query_id LIKE '{id}-%'")).await;
         assert!(named >= 1, "T10: {path}: no statement carries {id}");
         assert_eq!(named, numbered, "T10: {path}: named and numbered differ");
+    }
+}
+
+/// Issue #1120: ClickHouse sends a trace as one row in blocks of 1 MiB, and
+/// a block may end inside an attribute's value. 4,000 spans of three
+/// attributes and one span whose `note` is longer than a block come back
+/// whole from every route that returns a trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_of_several_blocks_is_answered_whole() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live ClickHouse");
+        return;
+    }
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_traces_api_it_large")).await;
+    let _server = spawn_ready(LARGE_TRACE_PORT, &db);
+    let trace = [0x11; 16];
+    let start_ns = (now_s() - 60) * 1_000_000_000;
+    let mut sent: Vec<Span> = (1..=4_000u64)
+        .map(|number| Span {
+            attributes: vec![
+                kv("http.method", "GET"),
+                kv("http.route", &format!("/orders/{number}")),
+                kv("note", &format!("{number:08}").repeat(25)),
+            ],
+            ..span(trace, number.to_be_bytes(), "op", start_ns + number)
+        })
+        .collect();
+    sent.push(Span {
+        attributes: vec![kv("note", &"long note, ".repeat(100_000))],
+        ..span(trace, 4_001u64.to_be_bytes(), "op", start_ns + 4_001)
+    });
+    for (push, spans) in sent.chunks(2_001).enumerate() {
+        ingest(LARGE_TRACE_PORT, spans.to_vec(), &format!("push {push}"));
+    }
+
+    let as_sent = |spans: Vec<&Span>| -> Vec<(Vec<u8>, Vec<KeyValue>)> {
+        let mut by_id: Vec<_> = spans
+            .into_iter()
+            .map(|span| {
+                let mut attributes = span.attributes.clone();
+                attributes.sort_by(|one, other| one.key.cmp(&other.key));
+                (span.span_id.clone(), attributes)
+            })
+            .collect();
+        by_id.sort_by(|one, other| one.0.cmp(&other.0));
+        by_id
+    };
+    let expected = as_sent(sent.iter().collect());
+    let trace_hex = hex(&trace);
+    for path in [
+        fetch_path(&trace_hex),
+        format!("{}/json", fetch_path(&trace_hex)),
+        format!("/api/traces/{trace_hex}"),
+        format!("/api/v2/traces/{trace_hex}"),
+    ] {
+        let response = get(
+            LARGE_TRACE_PORT,
+            &path,
+            &[("accept", "application/json")],
+            &path,
+        );
+        assert_eq!(
+            response.status,
+            200,
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body[..response.body.len().min(300)])
+        );
+        let mut body = response.json(&path);
+        if path.starts_with("/api/v2/") {
+            body = body["trace"].take();
+        }
+        let answer: TracesData = serde_json::from_value(body)
+            .unwrap_or_else(|error| panic!("{path}: not a trace: {error}"));
+        let answered = as_sent(spans_of(&answer));
+        assert_eq!(answered.len(), expected.len(), "{path}: spans");
+        for (got, want) in answered.iter().zip(&expected) {
+            assert!(got == want, "{path}: span {} differs", hex(&want.0));
+        }
     }
 }
