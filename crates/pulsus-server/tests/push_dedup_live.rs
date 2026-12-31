@@ -80,8 +80,11 @@
 
 #[path = "support/live_db.rs"]
 mod live_db;
+#[path = "../../pulsus-clickhouse/tests/common/relay.rs"]
+mod relay;
 
 use live_db::ScopedDb;
+use relay::Relay;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -119,6 +122,7 @@ const BUDGET_PORT: u16 = 31_635;
 const MECHANISM_OFF_PORT: u16 = 31_636;
 const DESCRIPTOR_RACE_PORT: u16 = 31_638;
 const REREGISTER_PORT: u16 = 31_639;
+const AWAY_PORT: u16 = 31_641;
 
 /// `2026-01-15T00:00:00Z` in nanoseconds — `T mod 5s == 0` and
 /// `T mod 10s == 0`, so L1's two entries share one rollup bucket and one
@@ -239,14 +243,14 @@ fn http_get(port: u16, path: &str) -> HttpResponse {
     http_request_with(port, "GET", path, None, &[], &[]).expect("request reachable")
 }
 
-fn urlencode(s: &str) -> String {
+fn urlencode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        match b {
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -473,7 +477,8 @@ fn push_metrics(port: u16, body: &[u8], extra: &[(&str, &str)]) -> HttpResponse 
 
 #[derive(Debug, Row, serde::Serialize, serde::Deserialize)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 #[derive(Debug, Row, serde::Serialize, serde::Deserialize)]
@@ -517,7 +522,7 @@ async fn scalar(client: &ChClient, sql: &str) -> u64 {
     collect::<CountRow>(client, sql)
         .await
         .first()
-        .map(|r| r.n)
+        .map(|r| r.count)
         .unwrap_or(0)
 }
 
@@ -565,8 +570,8 @@ fn instant_value(port: u16, query: &str, at_ms: i64) -> String {
 /// The `value[1]` of a result carrying exactly one series, or `None` while
 /// the result is still empty.
 fn single_value(body: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let result = v.get("data")?.get("result")?.as_array()?;
+    let answer: serde_json::Value = serde_json::from_str(body).ok()?;
+    let result = answer.get("data")?.get("result")?.as_array()?;
     if result.len() != 1 {
         return None;
     }
@@ -584,8 +589,11 @@ fn series_count(port: u16, query: &str, at_ms: i64) -> usize {
     );
     let response = http_get(port, &path);
     assert_eq!(response.status, 200, "{query}: {}", response.body);
-    let v: serde_json::Value = serde_json::from_str(&response.body).expect("JSON body");
-    v["data"]["result"].as_array().map(Vec::len).unwrap_or(0)
+    let answer: serde_json::Value = serde_json::from_str(&response.body).expect("JSON body");
+    answer["data"]["result"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------
@@ -1087,9 +1095,9 @@ async fn a_concurrent_descriptor_race_leaves_one_visible_row() {
             push_metrics(DESCRIPTOR_RACE_PORT, &body, &[]).status
         }));
     }
-    for h in handles {
+    for handle in handles {
         assert_eq!(
-            h.join().expect("push thread"),
+            handle.join().expect("push thread"),
             204,
             "every push is accepted"
         );
@@ -1113,6 +1121,102 @@ async fn a_concurrent_descriptor_race_leaves_one_visible_row() {
          would duplicate, never the one a repeat would correct",
     )
     .await;
+}
+
+// ---------------------------------------------------------------------
+// Issue #1107: a push made while ClickHouse is away is kept by its client
+// ---------------------------------------------------------------------
+
+/// `n` log lines, points or spans of `service`, as OTLP/JSON.
+fn otlp_bodies(service: &str, at_ns: i64) -> [(&'static str, String); 3] {
+    let resource = format!(
+        r#""resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"{service}"}}}}]}}"#
+    );
+    [
+        (
+            "/v1/logs",
+            format!(
+                r#"{{"resourceLogs":[{{{resource},"scopeLogs":[{{"logRecords":[{{"timeUnixNano":"{at_ns}","body":{{"stringValue":"one"}}}},{{"timeUnixNano":"{at_ns}","body":{{"stringValue":"two"}}}}]}}]}}]}}"#
+            ),
+        ),
+        (
+            "/v1/metrics",
+            format!(
+                r#"{{"resourceMetrics":[{{{resource},"scopeMetrics":[{{"metrics":[{{"name":"away_{service}","gauge":{{"dataPoints":[{{"timeUnixNano":"{at_ns}","asDouble":7}}]}}}}]}}]}}]}}"#
+            ),
+        ),
+        (
+            "/v1/traces",
+            format!(
+                r#"{{"resourceSpans":[{{{resource},"scopeSpans":[{{"spans":[{{"traceId":"00000000000000000000000000001107","spanId":"0000000000001107","name":"{service}","kind":2,"startTimeUnixNano":"{at_ns}","endTimeUnixNano":"{at_ns}"}}]}}]}}]}}"#
+            ),
+        ),
+    ]
+}
+
+/// ClickHouse refuses connections, each OTLP push is answered `503`, and the
+/// same push sent again once it is back is stored once. Logs go first: they
+/// are the push that finds the server gone.
+#[tokio::test]
+async fn an_otlp_push_made_while_clickhouse_is_away_is_stored_once_when_sent_again() {
+    if !should_run() {
+        eprintln!("skipping: PULSUS_TEST_CLICKHOUSE is not set");
+        return;
+    }
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("a1107_away")).await;
+    let front = Relay::start(&live_db::ch_host(), live_db::ch_http_port());
+    let address = front.addr;
+    let front_text = address.port().to_string();
+    let _server = spawn_ready(
+        AWAY_PORT,
+        &db,
+        &[
+            ("CLICKHOUSE_SERVER", "127.0.0.1"),
+            ("CLICKHOUSE_HTTP_PORT", &front_text),
+        ],
+    );
+    let push = |path: &str, body: &str| {
+        http_request_with(
+            AWAY_PORT,
+            "POST",
+            path,
+            Some("application/json"),
+            &[],
+            body.as_bytes(),
+        )
+        .expect("push reachable")
+        .status
+    };
+    let at_ns = epoch_ms() * 1_000_000;
+    for (path, body) in otlp_bodies("before", at_ns) {
+        assert_eq!(push(path, &body), 200, "{path} before");
+    }
+
+    drop(front);
+    let bodies = otlp_bodies("during", at_ns);
+    for (path, body) in &bodies {
+        assert_eq!(push(path, body), 503, "{path} while away");
+    }
+    let _front = Relay::start_at(address, &live_db::ch_host(), live_db::ch_http_port());
+    for (path, body) in &bodies {
+        assert_eq!(push(path, body), 200, "{path} sent again");
+    }
+
+    let client = client_for(db.name()).await;
+    for (sql, want) in [
+        (
+            "SELECT count() AS n FROM log_samples WHERE service = 'during'",
+            2,
+        ),
+        (
+            "SELECT count() AS n FROM metric_samples WHERE value = 7 AND fingerprint IN \
+             (SELECT fingerprint FROM metric_series WHERE metric_name = 'away_during')",
+            1,
+        ),
+        ("SELECT count() AS n FROM spans WHERE name = 'during'", 1),
+    ] {
+        assert_eq!(settle_scalar(&client, sql, want).await, want, "{sql}");
+    }
 }
 
 // ---------------------------------------------------------------------

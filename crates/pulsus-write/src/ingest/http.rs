@@ -94,7 +94,7 @@ const PROTOBUF_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application
 /// Hand-rolled minimal `google.rpc.Status` (architect plan amendment 2):
 /// just `code`/`message` at their real `google.rpc.Status` field tags (1,
 /// 2) — no `details`, which this receiver never needs. The whole-request
-/// error body for every failure class this handler returns (400/429/500).
+/// error body for every failure class this handler returns (400/429/503).
 // `::prost::Message`'s derive macro generates its own `Debug` impl (the
 // generated OTLP message types below follow the same pattern), so `Debug`
 // is not in this derive list.
@@ -562,15 +562,15 @@ fn profiles_too_large(what: &str, max_body_bytes: u64) -> Response {
 /// A byte count as the reference's byte humanizer writes it: SI units, one
 /// decimal below 10 and none from 10 (`268435456` is `268 MB`, `1000` is
 /// `1.0 kB`), and a count below 10 in bytes.
-pub fn humanize_bytes(n: u64) -> String {
+pub fn humanize_bytes(bytes: u64) -> String {
     const SIZES: [&str; 7] = ["B", "kB", "MB", "GB", "TB", "PB", "EB"];
-    if n < 10 {
-        return format!("{n} B");
+    if bytes < 10 {
+        return format!("{bytes} B");
     }
     let base = 1000f64;
-    let e = ((n as f64).ln() / base.ln()).floor();
-    let suffix = SIZES[(e as usize).min(SIZES.len() - 1)];
-    let val = ((n as f64) / base.powf(e) * 10.0 + 0.5).floor() / 10.0;
+    let exponent = ((bytes as f64).ln() / base.ln()).floor();
+    let suffix = SIZES[(exponent as usize).min(SIZES.len() - 1)];
+    let val = ((bytes as f64) / base.powf(exponent) * 10.0 + 0.5).floor() / 10.0;
     if val < 10.0 {
         format!("{val:.1} {suffix}")
     } else {
@@ -1091,7 +1091,7 @@ fn otlp_data_point_count(request: &ExportMetricsServiceRequest) -> u64 {
         .iter()
         .flat_map(|r| &r.scope_metrics)
         .flat_map(|s| &s.metrics)
-        .map(|m| match &m.data {
+        .map(|metric| match &metric.data {
             Some(Data::Gauge(d)) => d.data_points.len(),
             Some(Data::Sum(d)) => d.data_points.len(),
             Some(Data::Histogram(d)) => d.data_points.len(),
@@ -1152,8 +1152,8 @@ pub(super) fn is_async(headers: &HeaderMap) -> bool {
 /// the inner per-encoding decompressed cap (in [`decode_request`]) — e.g.
 /// an incompressible payload just over 64 MiB on the wire. A frame read
 /// failure (e.g. the client disconnects mid-upload) is not attributable to
-/// the payload's shape, so it maps to `BodyRead` (500/13), not an oversize/
-/// malformed-payload class.
+/// the payload's shape, so it maps to `BodyRead`, a failure that may pass,
+/// not an oversize/malformed-payload class.
 pub(super) async fn read_capped_body(
     mut body: Body,
     cap: usize,
@@ -1296,8 +1296,18 @@ fn classify(err: &LogsIngestError) -> (StatusCode, i32) {
     }
 }
 
+/// [`classify`] for the four OTLP routes, HTTP and gRPC alike: a failure the
+/// push did not cause may pass, and OTLP clients resend after `503`, not
+/// `500` (issue #1107).
+fn classify_otlp(err: &LogsIngestError) -> (StatusCode, i32) {
+    match classify(err) {
+        (StatusCode::INTERNAL_SERVER_ERROR, _) => (StatusCode::SERVICE_UNAVAILABLE, 14),
+        refusal => refusal,
+    }
+}
+
 fn error_response(err: LogsIngestError) -> Response {
-    let (status, code) = classify(&err);
+    let (status, code) = classify_otlp(&err);
     status_response(status, code, err.to_string())
 }
 
@@ -2116,13 +2126,36 @@ mod tests {
         assert!(!pushes[0].declared_retry);
     }
 
+    /// Issue #1107: the body stops arriving part way.
     #[tokio::test]
-    async fn flush_failure_returns_500_with_status_code_13() {
+    async fn an_unreadable_body_returns_503_with_status_code_14() {
+        let sink = MockSink::new(Outcome::Admit);
+        let frames = futures::stream::iter([
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"\n")),
+            Err(std::io::Error::other("connection reset")),
+        ]);
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/logs")
+            .body(Body::from_stream(frames))
+            .unwrap();
+        let res = router(sink.clone()).oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
+        let status = decode_status_body(res).await;
+        assert_eq!(status.code, 14);
+        assert!(sink.pushes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn flush_failure_returns_503_with_status_code_14_and_no_retry_after() {
         let sink = MockSink::new(Outcome::FlushFails);
         let res = post_body(router(sink), valid_request_body(), &[]).await;
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
         let status = decode_status_body(res).await;
-        assert_eq!(status.code, 13);
+        assert_eq!(status.code, 14);
+        assert_eq!(status.message, "flush did not complete: writer shut down");
     }
 
     /// Builds a valid, `identity`-encoded `ExportLogsServiceRequest` whose
@@ -2565,12 +2598,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_flush_failure_returns_500_with_status_code_13() {
+    async fn metrics_flush_failure_returns_503_with_status_code_14_and_no_retry_after() {
         let sink = MockMetricSink::new(Outcome::FlushFails);
         let res = post_metrics_body(metrics_router(sink), valid_metrics_request_body(), &[]).await;
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
         let status = decode_status_body(res).await;
-        assert_eq!(status.code, 13);
+        assert_eq!(status.code, 14);
+        assert_eq!(status.message, "flush did not complete: writer shut down");
     }
 
     /// Issue #62, at the route level: a body well inside the 64 MiB cap
@@ -3185,12 +3220,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn traces_flush_failure_returns_500_with_status_code_13() {
+    async fn traces_flush_failure_returns_503_with_status_code_14_and_no_retry_after() {
         let sink = MockTraceSink::new(Outcome::FlushFails);
         let res = post_traces_body(traces_router(sink), valid_traces_request_body(), &[]).await;
-        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(res.headers().get("retry-after").is_none());
         let status = decode_status_body(res).await;
-        assert_eq!(status.code, 13);
+        assert_eq!(status.code, 14);
+        assert_eq!(status.message, "flush did not complete: writer shut down");
     }
 
     #[tokio::test]
@@ -3477,10 +3514,10 @@ mod tests {
         let total = MAX_EXPANDED_BYTES / 64 + MAX_SAMPLES_PER_SERIES;
         let series_count = total.div_ceil(MAX_SAMPLES_PER_SERIES);
         let timeseries: Vec<TimeSeries> = (0..series_count)
-            .map(|s| TimeSeries {
+            .map(|series| TimeSeries {
                 labels: vec![Label {
                     name: "__name__".to_string(),
-                    value: format!("m{s}"),
+                    value: format!("m{series}"),
                 }],
                 samples: vec![
                     Sample {
@@ -3915,9 +3952,10 @@ mod tests {
     #[tokio::test]
     async fn every_loki_push_error_carries_content_type_and_nosniff() {
         fn container_of(res: &Response) -> (Option<String>, Option<String>) {
-            let h = res.headers();
+            let headers = res.headers();
             let get = |n: &str| {
-                h.get(n)
+                headers
+                    .get(n)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_ascii_lowercase)
             };

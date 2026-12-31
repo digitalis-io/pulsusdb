@@ -192,14 +192,14 @@ pub fn skip_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
             return Some(j);
         }
         if bytes[j] == b'"' {
-            let mut k = j + 1;
+            let mut after = j + 1;
             let mut matched = 0usize;
-            while matched < hashes && bytes.get(k) == Some(&b'#') {
+            while matched < hashes && bytes.get(after) == Some(&b'#') {
                 matched += 1;
-                k += 1;
+                after += 1;
             }
             if matched == hashes {
-                return Some(k);
+                return Some(after);
             }
         }
         j += 1;
@@ -340,7 +340,7 @@ pub fn blank_spans(text: String, spans: &[(usize, usize)]) -> String {
 /// the workspace root), read out of the source rather than re-declared by a
 /// test. Comments are blanked first by the shared lexer, so a
 /// commented-out entry cannot be counted. Read by `deadline_partition.rs`
-/// (`DEADLINE_BARE_PATHS`) and `route_inventory.rs` (`ROUTE_TEMPLATES`,
+/// (`DEADLINE_PUSH_PATHS`) and `route_inventory.rs` (`ROUTE_TEMPLATES`,
 /// issue #838).
 pub fn const_str_slice(file: &str, name: &str) -> BTreeSet<String> {
     let file = workspace_root().join(file);
@@ -367,8 +367,8 @@ pub fn const_str_slice(file: &str, name: &str) -> BTreeSet<String> {
     let body = &stripped[open + 1..close];
     let mut out = BTreeSet::new();
     let mut rest = body;
-    while let Some(a) = rest.find('"') {
-        let tail = &rest[a + 1..];
+    while let Some(start) = rest.find('"') {
+        let tail = &rest[start + 1..];
         let b = tail
             .find('"')
             .unwrap_or_else(|| panic!("unterminated literal in {name}"));

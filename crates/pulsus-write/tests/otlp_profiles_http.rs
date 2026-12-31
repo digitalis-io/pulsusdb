@@ -18,7 +18,8 @@ use opentelemetry_proto::tonic::profiles::v1development::{
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use pulsus_model::Tenant;
 use pulsus_write::{
-    AdmitRefusal, FlushWait, ParsedProfileLanding, ProfileSink, PushHeaders, ingest_otlp_profiles,
+    AdmitRefusal, FlushWait, LogsIngestError, ParsedProfileLanding, ProfileSink, PushHeaders,
+    ingest_otlp_profiles,
 };
 
 const VERSION: &str = "otlp-profiles-development-version";
@@ -27,7 +28,7 @@ const H4: &str = "a sample with attributes and timestamps but no values is refus
 /// The cap the server is given by default, 256 MiB.
 const CAP: u64 = 268_435_456;
 
-const P: [u8; 16] = [
+const PROFILE_ID: [u8; 16] = [
     0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
 ];
 
@@ -44,6 +45,8 @@ struct Call {
 #[derive(Default)]
 struct Mock {
     refusal: Option<AdmitRefusal>,
+    /// The insert fails after admission.
+    flush_fails: bool,
     calls: Mutex<Vec<Call>>,
 }
 
@@ -93,6 +96,9 @@ impl ProfileSink for Mock {
         self.record(tenant, landing, true);
         match self.refusal {
             Some(r) => Err(r),
+            None if self.flush_fails => Ok(FlushWait::new(async {
+                Err(LogsIngestError::FlushFailed("writer shut down".to_string()))
+            })),
             None => Ok(FlushWait::new(async { Ok(()) })),
         }
     }
@@ -264,7 +270,7 @@ fn r_at(time_ns: u64) -> ExportProfilesServiceRequest {
                     period: 10_000_000,
                     time_unix_nano: time_ns,
                     duration_nano: 10_000_000_000,
-                    profile_id: P.to_vec(),
+                    profile_id: PROFILE_ID.to_vec(),
                     samples: vec![
                         Sample {
                             stack_index: 1,
@@ -304,11 +310,11 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 
 // -- hand-encoded old samples --------------------------------------------
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
-        let byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
             out.push(byte);
             return;
         }
@@ -475,10 +481,10 @@ async fn t1_the_version_header() {
     }
     assert_eq!(mock.count(), 2, "only absent and `1` are taken");
 
-    let a = send(&mock, &[(VERSION, "2")], vec![0xff, 0xff]).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST);
+    let answer = send(&mock, &[(VERSION, "2")], vec![0xff, 0xff]).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        a.status_body(),
+        answer.status_body(),
         (
             3,
             "unsupported OTLP-Profiles-Development-Version 2: this server reads version 1"
@@ -492,8 +498,8 @@ async fn t1_the_version_header() {
 #[tokio::test]
 async fn t2_the_tenant() {
     let mock = Mock::default();
-    let a = send(&mock, &[("x-scope-orgid", "t1")], r_bytes()).await;
-    assert_eq!(a.status, StatusCode::OK, "{:?}", a.text());
+    let answer = send(&mock, &[("x-scope-orgid", "t1")], r_bytes()).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.text());
     assert_eq!(mock.calls.lock().unwrap()[0].tenant, "t1");
 
     let mock = Mock::default();
@@ -508,16 +514,22 @@ async fn t2_the_tenant() {
 #[tokio::test]
 async fn t3_success_sync_async_and_empty() {
     let mock = Mock::default();
-    let a = send(&mock, &[], r_bytes()).await;
-    assert_eq!(a.status, StatusCode::OK, "{:?}", a.text());
-    assert_eq!(a.header("content-type"), Some("application/x-protobuf"));
-    assert!(a.body.is_empty(), "{:?}", a.body);
+    let answer = send(&mock, &[], r_bytes()).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.text());
+    assert_eq!(
+        answer.header("content-type"),
+        Some("application/x-protobuf")
+    );
+    assert!(answer.body.is_empty(), "{:?}", answer.body);
     assert!(mock.calls.lock().unwrap()[0].flushed);
 
-    let a = send(&mock, &[("x-pulsus-async", "1")], r_bytes()).await;
-    assert_eq!(a.status, StatusCode::ACCEPTED, "{:?}", a.text());
-    assert_eq!(a.header("content-type"), Some("application/x-protobuf"));
-    assert!(a.body.is_empty());
+    let answer = send(&mock, &[("x-pulsus-async", "1")], r_bytes()).await;
+    assert_eq!(answer.status, StatusCode::ACCEPTED, "{:?}", answer.text());
+    assert_eq!(
+        answer.header("content-type"),
+        Some("application/x-protobuf")
+    );
+    assert!(answer.body.is_empty());
     assert!(!mock.calls.lock().unwrap()[1].flushed);
 
     let mock = Mock::default();
@@ -571,14 +583,14 @@ async fn t4_old_samples_without_the_header() {
         ),
     ];
     for (i, (sample, message)) in refusals.into_iter().enumerate() {
-        let a = send(&mock, &[], with_old_samples(&[sample], &[])).await;
+        let answer = send(&mock, &[], with_old_samples(&[sample], &[])).await;
         assert_eq!(
-            a.status,
+            answer.status,
             StatusCode::BAD_REQUEST,
             "case {i}: {:?}",
-            a.text()
+            answer.text()
         );
-        assert_eq!(a.status_body(), (3, message), "case {i}");
+        assert_eq!(answer.status_body(), (3, message), "case {i}");
     }
     assert_eq!(mock.count(), 0);
 
@@ -598,10 +610,15 @@ async fn t5_old_profile_fields_and_no_dictionary() {
     ld_field(&mut field12, 12, &packed_varints(&[1]));
     let unknown = with_old_samples(&[timestamps_only()], &field12);
 
-    let a = send(&mock, &[], unknown.clone()).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{:?}", a.text());
+    let answer = send(&mock, &[], unknown.clone()).await;
     assert_eq!(
-        a.status_body(),
+        answer.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        answer.text()
+    );
+    assert_eq!(
+        answer.status_body(),
         (
             3,
             format!(
@@ -613,10 +630,15 @@ async fn t5_old_profile_fields_and_no_dictionary() {
     let mut profile = sampleless(0).encode_to_vec();
     ld_field(&mut profile, 2, &timestamps_only());
     ld_field(&mut profile, 3, &packed_fixed64(&[1, 2]));
-    let a = send(&mock, &[], wrap(&profile)).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{:?}", a.text());
+    let answer = send(&mock, &[], wrap(&profile)).await;
     assert_eq!(
-        a.status_body(),
+        answer.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        answer.text()
+    );
+    assert_eq!(
+        answer.status_body(),
         (
             3,
             format!(
@@ -627,10 +649,15 @@ async fn t5_old_profile_fields_and_no_dictionary() {
 
     let mut no_dictionary = r();
     no_dictionary.dictionary = None;
-    let a = send(&mock, &[], no_dictionary.encode_to_vec()).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{:?}", a.text());
+    let answer = send(&mock, &[], no_dictionary.encode_to_vec()).await;
     assert_eq!(
-        a.status_body(),
+        answer.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        answer.text()
+    );
+    assert_eq!(
+        answer.status_body(),
         (3, "missing profile metadata dictionary".to_owned())
     );
     assert_eq!(mock.count(), 0);
@@ -650,8 +677,8 @@ async fn t6_attributes_and_timestamps_with_the_header() {
         ld_field(o, 2, &packed_varints(&[1]));
         ld_field(o, 5, &packed_fixed64(&[now]));
     });
-    let a = send(&mock, &[(VERSION, "1")], with_old_samples(&[sample], &[])).await;
-    assert_eq!(a.status, StatusCode::OK, "{:?}", a.text());
+    let answer = send(&mock, &[(VERSION, "1")], with_old_samples(&[sample], &[])).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.text());
     assert_eq!(values_of(&mock), [1]);
     let landing = &mock.landings()[0];
     assert!(
@@ -666,9 +693,14 @@ async fn t6_attributes_and_timestamps_with_the_header() {
 async fn t7_a_profile_outside_the_window_is_refused() {
     let mock = Mock::default();
     let old = r_at(now_ns() - 2 * 3_600 * 1_000_000_000).encode_to_vec();
-    let a = send(&mock, &[], old).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{:?}", a.text());
-    let (code, message) = a.status_body();
+    let answer = send(&mock, &[], old).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        answer.text()
+    );
+    let (code, message) = answer.status_body();
     assert_eq!(code, 3);
     assert!(
         message.contains("is outside of ingestion window"),
@@ -689,27 +721,43 @@ async fn t8_backpressure() {
     assert_eq!(a.status_body().0, 8);
 }
 
+/// Issue #1107: a failed insert answers `503`, code 14.
+#[tokio::test]
+async fn a_failed_insert_is_503() {
+    let mock = Mock {
+        flush_fails: true,
+        ..Mock::default()
+    };
+    let answer = send(&mock, &[], r_bytes()).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.header("retry-after"), None);
+    assert_eq!(
+        answer.status_body(),
+        (14, "flush did not complete: writer shut down".to_string())
+    );
+}
+
 /// **T9.** The body cap, on the body as read and as decompressed: `413` in
 /// the reference's words. `0` is no cap.
 #[tokio::test]
 async fn t9_the_body_cap() {
     let mock = Mock::default();
-    let a = send_capped(&mock, &[], vec![0x0a; 1_001], 1_000).await;
-    a.assert_plain(
+    let answer = send_capped(&mock, &[], vec![0x0a; 1_001], 1_000).await;
+    answer.assert_plain(
         StatusCode::PAYLOAD_TOO_LARGE,
         "profile payload size exceeds limit of 1.0 kB\n",
     );
 
     let inflating = gzip(&[0u8; 1_001]);
     assert!(inflating.len() < 1_000);
-    let a = send_capped(&mock, &[("content-encoding", "gzip")], inflating, 1_000).await;
-    a.assert_plain(
+    let answer = send_capped(&mock, &[("content-encoding", "gzip")], inflating, 1_000).await;
+    answer.assert_plain(
         StatusCode::PAYLOAD_TOO_LARGE,
         "uncompressed profile payload size exceeds limit of 1.0 kB\n",
     );
 
-    let a = send_capped(&mock, &[], vec![0xff; 1_000], 1_000).await;
-    a.assert_plain(
+    let answer = send_capped(&mock, &[], vec![0xff; 1_000], 1_000).await;
+    answer.assert_plain(
         StatusCode::BAD_REQUEST,
         "Failed to parse protobuf request\n",
     );
@@ -725,8 +773,8 @@ async fn t9_the_body_cap() {
     // other routes keep is decoded, not refused for its size, and `R` is
     // stored.
     let big = gzip(&vec![0u8; 64 * 1024 * 1024 + 1]);
-    let a = send_capped(&mock, &[("content-encoding", "gzip")], big, 0).await;
-    a.assert_plain(
+    let answer = send_capped(&mock, &[("content-encoding", "gzip")], big, 0).await;
+    answer.assert_plain(
         StatusCode::BAD_REQUEST,
         "Failed to parse protobuf request\n",
     );
@@ -739,18 +787,18 @@ async fn t9_the_body_cap() {
 #[tokio::test]
 async fn t10_an_undecodable_body_is_plain_text() {
     let mock = Mock::default();
-    let a = send(&mock, &[], vec![0xff, 0xff]).await;
-    a.assert_plain(
+    let answer = send(&mock, &[], vec![0xff, 0xff]).await;
+    answer.assert_plain(
         StatusCode::BAD_REQUEST,
         "Failed to parse protobuf request\n",
     );
-    let a = send(
+    let answer = send(
         &mock,
         &[("content-type", "application/json")],
         b"{".to_vec(),
     )
     .await;
-    a.assert_plain(StatusCode::BAD_REQUEST, "Failed to parse JSON request\n");
+    answer.assert_plain(StatusCode::BAD_REQUEST, "Failed to parse JSON request\n");
     assert_eq!(mock.count(), 0);
 }
 
@@ -793,7 +841,7 @@ fn r_json(time_ns: u64, samples_key: &str) -> Vec<u8> {
     "attributeTable": [{{}}]
   }}
 }}"#,
-        profile_id = hex(&P),
+        profile_id = hex(&PROFILE_ID),
         trace_id = hex(&[0xaa; 16]),
     )
     .into_bytes()
@@ -804,16 +852,19 @@ fn r_json(time_ns: u64, samples_key: &str) -> Vec<u8> {
 async fn j1_json_lands_as_protobuf_does() {
     let time = now_ns();
     let mock = Mock::default();
-    let a = send(&mock, &[], r_at(time).encode_to_vec()).await;
-    assert_eq!(a.status, StatusCode::OK, "{:?}", a.text());
-    let a = send(
+    let answer = send(&mock, &[], r_at(time).encode_to_vec()).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.text());
+    let answer = send(
         &mock,
         &[("content-type", "application/json")],
         r_json(time, "samples"),
     )
     .await;
-    assert_eq!(a.status, StatusCode::OK, "{:?}", a.text());
-    assert_eq!(a.header("content-type"), Some("application/x-protobuf"));
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.text());
+    assert_eq!(
+        answer.header("content-type"),
+        Some("application/x-protobuf")
+    );
     let landings = mock.landings();
     assert_eq!(landings.len(), 2);
     assert!(!landings[0].samples.is_empty());
@@ -826,9 +877,14 @@ async fn j1_json_lands_as_protobuf_does() {
 async fn j2_an_old_json_key() {
     let mock = Mock::default();
     let json = ("content-type", "application/json");
-    let a = send(&mock, &[json], r_json(now_ns(), "sample")).await;
-    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{:?}", a.text());
-    let (code, message) = a.status_body();
+    let answer = send(&mock, &[json], r_json(now_ns(), "sample")).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        answer.text()
+    );
+    let (code, message) = answer.status_body();
     assert_eq!(code, 3);
     assert!(
         message.contains(r#"Profile has no field "sample""#) && message.ends_with(OLD),
@@ -910,20 +966,20 @@ async fn j4_string_table_values_are_resolved_on_json() {
   }}
 }}"#,
         table = table.join(", "),
-        profile_id = hex(&P),
+        profile_id = hex(&PROFILE_ID),
         trace_id = hex(&[0xaa; 16]),
     );
 
     let mock = Mock::default();
-    let a = send(&mock, &[], proto.encode_to_vec()).await;
-    assert_eq!(a.status, StatusCode::OK, "{:?}", a.text());
-    let a = send(
+    let answer = send(&mock, &[], proto.encode_to_vec()).await;
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.text());
+    let answer = send(
         &mock,
         &[("content-type", "application/json")],
         json.into_bytes(),
     )
     .await;
-    assert_eq!(a.status, StatusCode::OK, "{:?}", a.text());
+    assert_eq!(answer.status, StatusCode::OK, "{:?}", answer.text());
     let landings = mock.landings();
     assert_eq!(landings.len(), 2);
     for (name, landing) in ["protobuf", "JSON"].iter().zip(&landings) {
@@ -964,21 +1020,21 @@ fn the_api_reference_quotes_the_header_less_note_and_its_collector() {
         section.contains(&format!("`{note}`")),
         "docs/api.md §1.1 does not quote the header-less note `{note}`"
     );
-    let v = note
+    let oldest = note
         .split_once("Collector at ")
         .and_then(|(_, rest)| rest.split_once(" or later"))
         .map(|(v, _)| v)
         .expect("the note names a collector release");
     assert!(
         section.contains(&format!(
-            "**The oldest supported OpenTelemetry Collector is {v}.**"
+            "**The oldest supported OpenTelemetry Collector is {oldest}.**"
         )),
-        "docs/api.md §1.1 does not name {v} as the oldest supported collector"
+        "docs/api.md §1.1 does not name {oldest} as the oldest supported collector"
     );
     assert!(
         section
             .lines()
-            .any(|line| line.starts_with(&format!("  | {v} to "))),
-        "docs/api.md §1.1's sender table has no row starting at {v}"
+            .any(|line| line.starts_with(&format!("  | {oldest} to "))),
+        "docs/api.md §1.1's sender table has no row starting at {oldest}"
     );
 }
