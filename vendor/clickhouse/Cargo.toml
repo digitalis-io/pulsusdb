@@ -96,6 +96,7 @@ path = "src/lib.rs"
 
 [dependencies.pulsus-meter]
 path = "../../crates/pulsus-meter"
+version = "0"
 
 [dependencies.bnum]
 version = "0.13.0"

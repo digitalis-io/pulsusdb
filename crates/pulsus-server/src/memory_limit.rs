@@ -185,8 +185,8 @@ pub(crate) fn start(set: Option<u64>) {
     std::thread::spawn(move || {
         let mut check = Check::new(marks);
         loop {
-            // SAFETY: `malloc_trim` may be called at any time from any thread.
             let trim = || {
+                // SAFETY: `malloc_trim` may be called at any time from any thread.
                 unsafe { libc::malloc_trim(0) };
             };
             let checked = check.once(Instant::now(), request_memory::used, trim, requests());
