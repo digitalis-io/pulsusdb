@@ -28,9 +28,9 @@ pub use promql_parser::parser::{
 /// passing the guard — including entry points added later. See
 /// [`crate::limits`] for why the check and the teardown are both
 /// iterative.
-pub fn parse(q: &str) -> Result<Expr, PromqlError> {
-    crate::limits::check_operators(q)?;
-    let expr = promql_parser::parser::parse(q).map_err(PromqlError::Parse)?;
+pub fn parse(query: &str) -> Result<Expr, PromqlError> {
+    crate::limits::check_operators(query)?;
+    let expr = promql_parser::parser::parse(query).map_err(PromqlError::Parse)?;
     let (depth, _capacity) = crate::limits::depth_and_capacity(&expr);
     if depth > crate::limits::MAX_EXPR_DEPTH {
         // The tree may be far deeper than MAX_EXPR_DEPTH, and letting it
@@ -46,9 +46,11 @@ pub fn parse(q: &str) -> Result<Expr, PromqlError> {
     Ok(expr)
 }
 
-/// Issue #820: `q`'s matchers as the profiles label selector reads them.
-pub fn parse_metric_selector(q: &str) -> Result<Vec<(String, SelectorOp, String)>, PromqlError> {
-    promql_parser::parser::parse_metric_selector(q).map_err(PromqlError::Parse)
+/// Issue #820: `query`'s matchers as the profiles label selector reads them.
+pub fn parse_metric_selector(
+    query: &str,
+) -> Result<Vec<(String, SelectorOp, String)>, PromqlError> {
+    promql_parser::parser::parse_metric_selector(query).map_err(PromqlError::Parse)
 }
 
 #[cfg(test)]

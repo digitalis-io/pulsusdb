@@ -164,8 +164,8 @@ impl IntoResponse for ApiError {
 /// | `ChError::{Io,Server(other),Decode,Config,InsertUncertain,TableQueryTooLong}` | 500 | `internal` |
 /// | `PromqlError::Cancelled` (issue #93, unreachable in practice) | 503 | `timeout` |
 /// | `ApiError::Deadline` (issue #471 M2) | 503 | `timeout` |
-fn promql_error_parts(e: &PromqlError) -> (StatusCode, &'static str, String) {
-    match e {
+fn promql_error_parts(error: &PromqlError) -> (StatusCode, &'static str, String) {
+    match error {
         // Issue #280: an RE2-rejected label-matcher regex. Upstream
         // Prometheus compiles every matcher with Go's `regexp` (RE2)
         // inside `promql/parser`, so this input is a **parse-time 400
@@ -192,7 +192,7 @@ fn promql_error_parts(e: &PromqlError) -> (StatusCode, &'static str, String) {
         | PromqlError::InvalidRegexMatcher { .. }
         | PromqlError::ExprTooDeep { .. }
         | PromqlError::TooManyOperators { .. } => {
-            (StatusCode::BAD_REQUEST, "bad_data", e.to_string())
+            (StatusCode::BAD_REQUEST, "bad_data", error.to_string())
         }
         // `InvalidParameter` (issue #67: an out-of-range
         // `double_exponential_smoothing` factor) maps like
@@ -214,9 +214,11 @@ fn promql_error_parts(e: &PromqlError) -> (StatusCode, &'static str, String) {
         | PromqlError::InvalidParameter { .. }
         | PromqlError::LabelSet { .. }
         | PromqlError::ScalarOp { .. }
-        | PromqlError::ExtendedHistogram { .. } => {
-            (StatusCode::UNPROCESSABLE_ENTITY, "execution", e.to_string())
-        }
+        | PromqlError::ExtendedHistogram { .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "execution",
+            error.to_string(),
+        ),
         // Issue #93: a live `CancelToken` fired because the awaiting
         // request future was already dropped (client disconnect, or the
         // request-deadline layer firing first — `middleware.rs`'s
@@ -233,7 +235,11 @@ fn promql_error_parts(e: &PromqlError) -> (StatusCode, &'static str, String) {
         // `errorType` stays `timeout`. (The reference answers a cancelled
         // query `499`/`canceled`; that pre-existing, unledgered gap is
         // neither created nor closed here.)
-        PromqlError::Cancelled => (StatusCode::SERVICE_UNAVAILABLE, "timeout", e.to_string()),
+        PromqlError::Cancelled => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timeout",
+            error.to_string(),
+        ),
     }
 }
 
