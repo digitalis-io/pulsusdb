@@ -149,8 +149,8 @@ fn http_request_bytes_typed(
         .ok()?;
     let headers: HashMap<String, String> = lines
         .filter_map(|line| {
-            let (k, v) = line.split_once(": ")?;
-            Some((k.to_ascii_lowercase(), v.to_string()))
+            let (name, value) = line.split_once(": ")?;
+            Some((name.to_ascii_lowercase(), value.to_string()))
         })
         .collect();
 
@@ -4444,9 +4444,9 @@ async fn land_seeded_streams(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded streams failed: {e}
+                    "land seeded streams failed: {error}
 SQL:
 {sql}"
                 )
@@ -4484,9 +4484,9 @@ async fn land_seeded_lines(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded lines failed: {e}
+                    "land seeded lines failed: {error}
 SQL:
 {sql}"
                 )

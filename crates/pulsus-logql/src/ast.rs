@@ -72,11 +72,11 @@ pub struct StreamSelector {
 impl fmt::Display for StreamSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{{")?;
-        for (i, m) in self.matchers.iter().enumerate() {
+        for (i, matcher) in self.matchers.iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }
-            write!(f, "{m}")?;
+            write!(f, "{matcher}")?;
         }
         write!(f, "}}")
     }
@@ -112,13 +112,13 @@ pub enum MatchOp {
 
 impl fmt::Display for MatchOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
+        let symbol = match self {
             MatchOp::Eq => "=",
             MatchOp::Neq => "!=",
             MatchOp::Re => "=~",
             MatchOp::Nre => "!~",
         };
-        write!(f, "{s}")
+        write!(f, "{symbol}")
     }
 }
 
@@ -218,11 +218,11 @@ fn write_drop_keep(
     elems: &[DropKeepElem],
 ) -> fmt::Result {
     write!(f, "| {keyword} ")?;
-    for (i, e) in elems.iter().enumerate() {
+    for (i, element) in elems.iter().enumerate() {
         if i > 0 {
             write!(f, ", ")?;
         }
-        write!(f, "{e}")?;
+        write!(f, "{element}")?;
     }
     Ok(())
 }
@@ -254,13 +254,13 @@ pub enum ParserStage {
 impl fmt::Display for ParserStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fn extraction_list(f: &mut fmt::Formatter<'_>, ex: &[LabelExtraction]) -> fmt::Result {
-            for (i, e) in ex.iter().enumerate() {
+            for (i, extraction) in ex.iter().enumerate() {
                 write!(
                     f,
                     "{}{}={}",
                     if i > 0 { ", " } else { " " },
-                    e.label,
-                    quote(&e.expression)
+                    extraction.label,
+                    quote(&extraction.expression)
                 )?;
             }
             Ok(())
@@ -364,47 +364,47 @@ impl Scc for LabelFilterScc {
     type Val = LabelFilterExpr;
 
     #[inline]
-    fn wrap<'a>(n: &'a LabelFilterExpr) -> walk::Ref<'a, LabelFilterExpr>
+    fn wrap<'a>(node: &'a LabelFilterExpr) -> walk::Ref<'a, LabelFilterExpr>
     where
         Self: 'a,
     {
-        walk::Ref::new(n)
+        walk::Ref::new(node)
     }
 
     #[inline]
-    fn open<'a>(r: walk::Ref<'a, LabelFilterExpr>, w: &Walk) -> &'a LabelFilterExpr
+    fn open<'a>(reference: walk::Ref<'a, LabelFilterExpr>, walk: &Walk) -> &'a LabelFilterExpr
     where
         Self: 'a,
     {
-        r.open(w)
+        reference.open(walk)
     }
 
     #[inline]
-    fn open_slot<'a>(s: walk::Slot<'a, LabelFilterExpr>, w: &Walk) -> &'a mut LabelFilterExpr
+    fn open_slot<'a>(slot: walk::Slot<'a, LabelFilterExpr>, walk: &Walk) -> &'a mut LabelFilterExpr
     where
         Self: 'a,
     {
-        s.open(w)
+        slot.open(walk)
     }
 
     #[inline]
-    fn slot_node_ref<'x>(s: &'x &mut LabelFilterExpr) -> &'x LabelFilterExpr
+    fn slot_node_ref<'x>(slot: &'x &mut LabelFilterExpr) -> &'x LabelFilterExpr
     where
         Self: 'x,
     {
-        s
+        slot
     }
 
     #[inline]
-    fn child<'a>(n: &'a LabelFilterExpr, i: usize) -> Option<walk::Ref<'a, LabelFilterExpr>>
+    fn child<'a>(node: &'a LabelFilterExpr, index: usize) -> Option<walk::Ref<'a, LabelFilterExpr>>
     where
         Self: 'a,
     {
-        match n {
+        match node {
             LabelFilterExpr::Match(_)
             | LabelFilterExpr::Compare { .. }
             | LabelFilterExpr::Ip { .. } => None,
-            LabelFilterExpr::And(a, b) | LabelFilterExpr::Or(a, b) => match i {
+            LabelFilterExpr::And(a, b) | LabelFilterExpr::Or(a, b) => match index {
                 0 => Some(a.peek()),
                 1 => Some(b.peek()),
                 _ => None,
@@ -412,8 +412,8 @@ impl Scc for LabelFilterScc {
         }
     }
 
-    fn shallow_eq(a: &LabelFilterExpr, b: &LabelFilterExpr) -> bool {
-        match (a, b) {
+    fn shallow_eq(left: &LabelFilterExpr, right: &LabelFilterExpr) -> bool {
+        match (left, right) {
             (LabelFilterExpr::Match(a), LabelFilterExpr::Match(b)) => a == b,
             (
                 LabelFilterExpr::Compare {
@@ -449,8 +449,8 @@ impl Scc for LabelFilterScc {
         }
     }
 
-    fn rebuild(n: &LabelFilterExpr, kids: &mut Vec<LabelFilterExpr>) -> LabelFilterExpr {
-        match n {
+    fn rebuild(node: &LabelFilterExpr, kids: &mut Vec<LabelFilterExpr>) -> LabelFilterExpr {
+        match node {
             LabelFilterExpr::Match(m) => LabelFilterExpr::Match(m.clone()),
             LabelFilterExpr::Compare { name, op, rhs } => LabelFilterExpr::Compare {
                 name: name.clone(),
@@ -468,20 +468,20 @@ impl Scc for LabelFilterScc {
             },
             // The tail of `kids` is [.., lhs, rhs].
             LabelFilterExpr::And(..) => {
-                let b = drain_lf(kids);
-                let a = drain_lf(kids);
-                LabelFilterExpr::And(Child::new(a), Child::new(b))
+                let right = drain_lf(kids);
+                let left = drain_lf(kids);
+                LabelFilterExpr::And(Child::new(left), Child::new(right))
             }
             LabelFilterExpr::Or(..) => {
-                let b = drain_lf(kids);
-                let a = drain_lf(kids);
-                LabelFilterExpr::Or(Child::new(a), Child::new(b))
+                let right = drain_lf(kids);
+                let left = drain_lf(kids);
+                LabelFilterExpr::Or(Child::new(left), Child::new(right))
             }
         }
     }
 
-    fn take_own_fields(s: &mut &mut LabelFilterExpr) {
-        match &mut **s {
+    fn take_own_fields(slot: &mut &mut LabelFilterExpr) {
+        match &mut **slot {
             // `And`/`Or` carry no own fields; the leaves are never
             // emptied (`dismantle` only empties nodes that have
             // children), which is what keeps a real `Ip` leaf
@@ -494,8 +494,8 @@ impl Scc for LabelFilterScc {
         }
     }
 
-    fn steal_children(s: &mut &mut LabelFilterExpr, out: &mut ChunkStack<LabelFilterExpr>) {
-        match &mut **s {
+    fn steal_children(slot: &mut &mut LabelFilterExpr, out: &mut ChunkStack<LabelFilterExpr>) {
+        match &mut **slot {
             LabelFilterExpr::Match(_)
             | LabelFilterExpr::Compare { .. }
             | LabelFilterExpr::Ip { .. } => {}
@@ -508,13 +508,13 @@ impl Scc for LabelFilterScc {
     }
 
     #[inline]
-    fn val_ref(v: &LabelFilterExpr) -> walk::Ref<'_, LabelFilterExpr> {
-        walk::Ref::new(v)
+    fn val_ref(value: &LabelFilterExpr) -> walk::Ref<'_, LabelFilterExpr> {
+        walk::Ref::new(value)
     }
 
     #[inline]
-    fn val_slot(v: &mut LabelFilterExpr) -> walk::Slot<'_, LabelFilterExpr> {
-        walk::Slot::new(v)
+    fn val_slot(value: &mut LabelFilterExpr) -> walk::Slot<'_, LabelFilterExpr> {
+        walk::Slot::new(value)
     }
 }
 
@@ -529,8 +529,11 @@ fn drain_lf(kids: &mut Vec<LabelFilterExpr>) -> LabelFilterExpr {
 
 /// Visits every SCC-1 node reachable from `root`, pre-order, left to
 /// right. The consumer never names a handle or a [`walk::Walk`].
-pub fn for_each_label_filter<'a>(root: &'a LabelFilterExpr, f: impl FnMut(&'a LabelFilterExpr)) {
-    walk::preorder::<LabelFilterScc>(root, f);
+pub fn for_each_label_filter<'a>(
+    root: &'a LabelFilterExpr,
+    visit: impl FnMut(&'a LabelFilterExpr),
+) {
+    walk::preorder::<LabelFilterScc>(root, visit);
 }
 
 impl Drop for LabelFilterExpr {
@@ -567,7 +570,7 @@ mod lf_step {
 
 impl Hash for LabelFilterExpr {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let done: Result<(), ()> = walk::emit::<LabelFilterScc, ()>(self, |n, step, _| {
+        let done: Result<(), ()> = walk::emit::<LabelFilterScc, ()>(self, |node, step, _| {
             // The derive writes `mem::discriminant(self)` EXACTLY ONCE
             // per node, before its fields. A resumable frame is entered
             // once per child plus once, so the discriminant belongs to
@@ -575,9 +578,9 @@ impl Hash for LabelFilterExpr {
             // write it three times for `And`/`Or` and silently diverge
             // from every caller written against the derive.
             if step == lf_step::ENTER {
-                mem::discriminant(n).hash(state);
+                mem::discriminant(node).hash(state);
             }
-            match n {
+            match node {
                 LabelFilterExpr::Match(m) => {
                     if step == lf_step::ENTER {
                         m.hash(state);
@@ -632,7 +635,7 @@ impl fmt::Debug for LabelFilterExpr {
     /// Byte-equivalent to the deleted `#[derive(Debug)]` in both modes.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let alt = f.alternate();
-        walk::emit::<LabelFilterScc, fmt::Error>(self, |n, step, level| match n {
+        walk::emit::<LabelFilterScc, fmt::Error>(self, |node, step, level| match node {
             LabelFilterExpr::Match(m) => {
                 walk::dbg_open_tuple(f, "Match", alt, level)?;
                 walk::dbg_own(f, m, alt, level + 1)?;
@@ -670,7 +673,7 @@ impl fmt::Debug for LabelFilterExpr {
                 Ok(Emit::Done)
             }
             LabelFilterExpr::And(a, b) | LabelFilterExpr::Or(a, b) => {
-                let name = if matches!(n, LabelFilterExpr::And(..)) {
+                let name = if matches!(node, LabelFilterExpr::And(..)) {
                     "And"
                 } else {
                     "Or"
@@ -711,28 +714,28 @@ impl fmt::Display for LabelFilterExpr {
     /// `ENTER`, and closes on the way back.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         #[inline]
-        fn is_bool(n: &LabelFilterExpr) -> bool {
-            matches!(n, LabelFilterExpr::And(..) | LabelFilterExpr::Or(..))
+        fn is_bool(node: &LabelFilterExpr) -> bool {
+            matches!(node, LabelFilterExpr::And(..) | LabelFilterExpr::Or(..))
         }
-        walk::emit::<LabelFilterScc, fmt::Error>(self, |n, step, _| {
+        walk::emit::<LabelFilterScc, fmt::Error>(self, |node, step, _| {
             if step == lf_step::OPERAND {
-                if is_bool(n) {
+                if is_bool(node) {
                     f.write_str("(")?;
                 }
                 return Ok(Emit::Descend {
                     next_step: lf_step::OPERAND_CLOSE,
-                    child: LabelFilterScc::wrap(n),
+                    child: LabelFilterScc::wrap(node),
                     child_step: lf_step::ENTER,
                     child_level: 0,
                 });
             }
             if step == lf_step::OPERAND_CLOSE {
-                if is_bool(n) {
+                if is_bool(node) {
                     f.write_str(")")?;
                 }
                 return Ok(Emit::Done);
             }
-            match n {
+            match node {
                 LabelFilterExpr::Match(m) => {
                     write!(f, "{m}")?;
                     Ok(Emit::Done)
@@ -758,7 +761,7 @@ impl fmt::Display for LabelFilterExpr {
                         child_level: 0,
                     }),
                     lf_step::AFTER_FIRST => {
-                        let sep = if matches!(n, LabelFilterExpr::And(..)) {
+                        let sep = if matches!(node, LabelFilterExpr::And(..)) {
                             " and "
                         } else {
                             " or "
@@ -793,7 +796,7 @@ pub enum CompareOp {
 
 impl fmt::Display for CompareOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
+        let symbol = match self {
             CompareOp::Eq => "==",
             CompareOp::Neq => "!=",
             CompareOp::Gt => ">",
@@ -801,7 +804,7 @@ impl fmt::Display for CompareOp {
             CompareOp::Lt => "<",
             CompareOp::Lte => "<=",
         };
-        write!(f, "{s}")
+        write!(f, "{symbol}")
     }
 }
 
@@ -885,11 +888,11 @@ impl fmt::Display for LineMatch {
             LineMatch::Ip(v) => write!(f, "ip({})", quote(v)),
             LineMatch::Words(ws) => {
                 write!(f, "word(")?;
-                for (i, w) in ws.iter().enumerate() {
+                for (i, word) in ws.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{}", quote(w))?;
+                    write!(f, "{}", quote(word))?;
                 }
                 write!(f, ")")
             }
@@ -900,8 +903,8 @@ impl fmt::Display for LineMatch {
 impl fmt::Display for LineFilter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.op, self.head)?;
-        for m in &self.or_matches {
-            write!(f, " or {m}")?;
+        for alternative in &self.or_matches {
+            write!(f, " or {alternative}")?;
         }
         Ok(())
     }
@@ -917,13 +920,13 @@ pub enum LineFilterOp {
 
 impl fmt::Display for LineFilterOp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
+        let symbol = match self {
             LineFilterOp::Contains => "|=",
             LineFilterOp::NotContains => "!=",
             LineFilterOp::Regex => "|~",
             LineFilterOp::NotRegex => "!~",
         };
-        write!(f, "{s}")
+        write!(f, "{symbol}")
     }
 }
 
@@ -1161,82 +1164,82 @@ impl Scc for MetricScc {
     type Val = MeVal;
 
     #[inline]
-    fn wrap<'a>(n: MeNode<'a>) -> MeRef<'a>
+    fn wrap<'a>(node: MeNode<'a>) -> MeRef<'a>
     where
         Self: 'a,
     {
-        match n {
+        match node {
             MeNode::Expr(e) => MeRef::Expr(Ref::new(e)),
             MeNode::Var(v) => MeRef::Var(Ref::new(v)),
         }
     }
 
     #[inline]
-    fn open<'a>(r: MeRef<'a>, w: &Walk) -> MeNode<'a>
+    fn open<'a>(reference: MeRef<'a>, walk: &Walk) -> MeNode<'a>
     where
         Self: 'a,
     {
-        match r {
-            MeRef::Expr(r) => MeNode::Expr(r.open(w)),
-            MeRef::Var(r) => MeNode::Var(r.open(w)),
+        match reference {
+            MeRef::Expr(r) => MeNode::Expr(r.open(walk)),
+            MeRef::Var(r) => MeNode::Var(r.open(walk)),
         }
     }
 
     #[inline]
-    fn open_slot<'a>(s: MeSlot<'a>, w: &Walk) -> MeSlotNode<'a>
+    fn open_slot<'a>(slot: MeSlot<'a>, walk: &Walk) -> MeSlotNode<'a>
     where
         Self: 'a,
     {
-        match s {
-            MeSlot::Expr(s) => MeSlotNode::Expr(s.open(w)),
-            MeSlot::Var(s) => MeSlotNode::Var(s.open(w)),
+        match slot {
+            MeSlot::Expr(s) => MeSlotNode::Expr(s.open(walk)),
+            MeSlot::Var(s) => MeSlotNode::Var(s.open(walk)),
         }
     }
 
     #[inline]
-    fn slot_node_ref<'x>(s: &'x MeSlotNode<'_>) -> MeNode<'x>
+    fn slot_node_ref<'x>(slot: &'x MeSlotNode<'_>) -> MeNode<'x>
     where
         Self: 'x,
     {
-        match s {
+        match slot {
             MeSlotNode::Expr(e) => MeNode::Expr(e),
             MeSlotNode::Var(v) => MeNode::Var(v),
         }
     }
 
     #[inline]
-    fn child<'a>(n: MeNode<'a>, i: usize) -> Option<MeRef<'a>>
+    fn child<'a>(node: MeNode<'a>, index: usize) -> Option<MeRef<'a>>
     where
         Self: 'a,
     {
-        match n {
+        match node {
             MeNode::Expr(MetricExpr::Range { .. })
             | MeNode::Expr(MetricExpr::Literal(_))
             | MeNode::Expr(MetricExpr::VectorFn(_))
             | MeNode::Expr(MetricExpr::Compare(_)) => None,
-            MeNode::Expr(MetricExpr::Vector { inner, .. }) => match i {
+            MeNode::Expr(MetricExpr::Vector { inner, .. }) => match index {
                 0 => Some(MeRef::Expr(inner.peek())),
                 _ => None,
             },
-            MeNode::Expr(MetricExpr::Binary { lhs, rhs, .. }) => match i {
+            MeNode::Expr(MetricExpr::Binary { lhs, rhs, .. }) => match index {
                 0 => Some(MeRef::Expr(lhs.peek())),
                 1 => Some(MeRef::Expr(rhs.peek())),
                 _ => None,
             },
-            MeNode::Expr(MetricExpr::Variants(v)) => match i {
+            MeNode::Expr(MetricExpr::Variants(v)) => match index {
                 0 => Some(MeRef::Var(v.peek())),
                 _ => None,
             },
-            MeNode::Expr(MetricExpr::LabelReplace { inner, .. }) => match i {
+            MeNode::Expr(MetricExpr::LabelReplace { inner, .. }) => match index {
                 0 => Some(MeRef::Expr(inner.peek())),
                 _ => None,
             },
-            MeNode::Var(v) => v.variants.peek().get(i).map(MeRef::Expr),
+            MeNode::Var(v) => v.variants.peek().get(index).map(MeRef::Expr),
         }
     }
 
-    fn shallow_eq(a: MeNode<'_>, b: MeNode<'_>) -> bool {
-        match (a, b) {
+    fn shallow_eq(left: MeNode<'_>, right: MeNode<'_>) -> bool {
+        match (left, right) {
             (MeNode::Expr(a), MeNode::Expr(b)) => match (a, b) {
                 (
                     MetricExpr::Range {
@@ -1314,8 +1317,8 @@ impl Scc for MetricScc {
         }
     }
 
-    fn rebuild(n: MeNode<'_>, kids: &mut Vec<MeVal>) -> MeVal {
-        match n {
+    fn rebuild(node: MeNode<'_>, kids: &mut Vec<MeVal>) -> MeVal {
+        match node {
             MeNode::Expr(MetricExpr::Range {
                 op,
                 range,
@@ -1354,14 +1357,14 @@ impl Scc for MetricScc {
                 })
             }
             MeNode::Expr(MetricExpr::Variants(_)) => {
-                let v = match kids.pop() {
+                let variants = match kids.pop() {
                     Some(MeVal::Var(v)) => v,
                     // Unreachable by construction: `Variants`' sole child
                     // is the `VariantsExpr` node. This is the clone path,
                     // never a `Drop` path, so a release panic is correct.
                     _ => unreachable!("`Variants`' child rebuilds to a `VariantsExpr`"),
                 };
-                MeVal::Expr(MetricExpr::Variants(Child::new(v)))
+                MeVal::Expr(MetricExpr::Variants(Child::new(variants)))
             }
             MeNode::Expr(MetricExpr::LabelReplace {
                 dst,
@@ -1380,11 +1383,11 @@ impl Scc for MetricScc {
                 MeVal::Expr(MetricExpr::Compare(compare.clone()))
             }
             MeNode::Var(v) => {
-                let n = v.variants.len();
-                let at = kids.len() - n;
-                let mut out = Vec::with_capacity(n);
-                for k in kids.drain(at..) {
-                    match k {
+                let count = v.variants.len();
+                let at = kids.len() - count;
+                let mut out = Vec::with_capacity(count);
+                for kid in kids.drain(at..) {
+                    match kid {
                         MeVal::Expr(e) => out.push(e),
                         // Unreachable: every `VariantsExpr` child is a
                         // `MetricExpr`.
@@ -1401,8 +1404,8 @@ impl Scc for MetricScc {
         }
     }
 
-    fn take_own_fields(s: &mut MeSlotNode<'_>) {
-        match s {
+    fn take_own_fields(slot: &mut MeSlotNode<'_>) {
+        match slot {
             MeSlotNode::Expr(e) => match &mut **e {
                 MetricExpr::Range { .. }
                 | MetricExpr::Literal(_)
@@ -1437,8 +1440,8 @@ impl Scc for MetricScc {
         }
     }
 
-    fn steal_children(s: &mut MeSlotNode<'_>, out: &mut ChunkStack<MeVal>) {
-        match s {
+    fn steal_children(slot: &mut MeSlotNode<'_>, out: &mut ChunkStack<MeVal>) {
+        match slot {
             MeSlotNode::Expr(e) => match &mut **e {
                 MetricExpr::Range { .. }
                 | MetricExpr::Literal(_)
@@ -1461,24 +1464,24 @@ impl Scc for MetricScc {
             },
             MeSlotNode::Var(v) => {
                 let taken = v.variants.take();
-                for e in taken.into_iter().rev() {
-                    out.push(MeVal::Expr(e));
+                for expr in taken.into_iter().rev() {
+                    out.push(MeVal::Expr(expr));
                 }
             }
         }
     }
 
     #[inline]
-    fn val_ref(v: &MeVal) -> MeRef<'_> {
-        match v {
+    fn val_ref(value: &MeVal) -> MeRef<'_> {
+        match value {
             MeVal::Expr(e) => MeRef::Expr(Ref::new(e)),
             MeVal::Var(v) => MeRef::Var(Ref::new(v)),
         }
     }
 
     #[inline]
-    fn val_slot(v: &mut MeVal) -> MeSlot<'_> {
-        match v {
+    fn val_slot(value: &mut MeVal) -> MeSlot<'_> {
+        match value {
             MeVal::Expr(e) => MeSlot::Expr(Slot::new(e)),
             MeVal::Var(v) => MeSlot::Var(Slot::new(v)),
         }
@@ -1497,8 +1500,8 @@ fn drain_expr(kids: &mut Vec<MeVal>) -> MetricExpr {
 
 /// Visits every SCC-2 node reachable from `root`, pre-order, left to
 /// right. The consumer never names a handle or a [`walk::Walk`].
-pub fn for_each_metric_expr<'a>(root: &'a MetricExpr, f: impl FnMut(MeNode<'a>)) {
-    walk::preorder::<MetricScc>(MeNode::Expr(root), f);
+pub fn for_each_metric_expr<'a>(root: &'a MetricExpr, visit: impl FnMut(MeNode<'a>)) {
+    walk::preorder::<MetricScc>(MeNode::Expr(root), visit);
 }
 
 // ---------------------------------------------------------------------
@@ -1577,8 +1580,8 @@ mod hash_step {
 }
 
 fn hash_scc<H: Hasher>(root: MeNode<'_>, state: &mut H) {
-    let done: Result<(), ()> = walk::emit::<MetricScc, ()>(root, |n, step, _depth| {
-        match n {
+    let done: Result<(), ()> = walk::emit::<MetricScc, ()>(root, |node, step, _depth| {
+        match node {
             MeNode::Expr(e) => match e {
                 MetricExpr::Range {
                     op,
@@ -1761,7 +1764,7 @@ mod dbg_step {
 
 fn debug_scc(root: MeNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let alt = f.alternate();
-    walk::emit::<MetricScc, fmt::Error>(root, |n, step, depth| match n {
+    walk::emit::<MetricScc, fmt::Error>(root, |node, step, depth| match node {
         MeNode::Expr(e) => match e {
             MetricExpr::Range {
                 op,
@@ -2014,30 +2017,30 @@ mod disp_step {
 }
 
 #[inline]
-fn is_binary(n: MeNode<'_>) -> bool {
-    matches!(n, MeNode::Expr(MetricExpr::Binary { .. }))
+fn is_binary(node: MeNode<'_>) -> bool {
+    matches!(node, MeNode::Expr(MetricExpr::Binary { .. }))
 }
 
 fn display_scc(root: MeNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    walk::emit::<MetricScc, fmt::Error>(root, |n, step, _depth| {
+    walk::emit::<MetricScc, fmt::Error>(root, |node, step, _depth| {
         if step == disp_step::OPERAND {
-            if is_binary(n) {
+            if is_binary(node) {
                 f.write_str("(")?;
             }
             return Ok(Emit::Descend {
                 next_step: disp_step::OPERAND_CLOSE,
-                child: MetricScc::wrap(n),
+                child: MetricScc::wrap(node),
                 child_step: disp_step::ENTER,
                 child_level: 0,
             });
         }
         if step == disp_step::OPERAND_CLOSE {
-            if is_binary(n) {
+            if is_binary(node) {
                 f.write_str(")")?;
             }
             return Ok(Emit::Done);
         }
-        match n {
+        match node {
             MeNode::Expr(e) => match e {
                 MetricExpr::Range {
                     op,
@@ -2108,11 +2111,11 @@ fn display_scc(root: MeNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     }),
                     disp_step::AFTER_FIRST => {
                         write!(f, " {op} ")?;
-                        if let Some(m) = modifier {
-                            if m.return_bool {
+                        if let Some(modifier) = modifier {
+                            if modifier.return_bool {
                                 write!(f, "bool ")?;
                             }
-                            if let Some(vm) = &m.matching {
+                            if let Some(vm) = &modifier.matching {
                                 write!(f, "{vm} ")?;
                             }
                         }
@@ -2245,8 +2248,8 @@ macro_rules! bin_ops {
 
         impl fmt::Display for BinOp {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                let s = match self { $(BinOp::$variant => $symbol),+ };
-                write!(f, "{s}")
+                let text = match self { $(BinOp::$variant => $symbol),+ };
+                write!(f, "{text}")
             }
         }
     };
@@ -2325,11 +2328,11 @@ impl fmt::Display for VectorMatching {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kw = if self.on { "on" } else { "ignoring" };
         write!(f, "{kw}(")?;
-        for (i, l) in self.labels.iter().enumerate() {
+        for (i, label) in self.labels.iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }
-            write!(f, "{l}")?;
+            write!(f, "{label}")?;
         }
         write!(f, ")")?;
         if let Some(group) = &self.group {
@@ -2340,11 +2343,11 @@ impl fmt::Display for VectorMatching {
             write!(f, " {kw}")?;
             if !labels.is_empty() {
                 write!(f, "(")?;
-                for (i, l) in labels.iter().enumerate() {
+                for (i, label) in labels.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{l}")?;
+                    write!(f, "{label}")?;
                 }
                 write!(f, ")")?;
             }
@@ -2645,11 +2648,11 @@ pub enum GroupingKind {
 
 impl fmt::Display for GroupingKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
+        let symbol = match self {
             GroupingKind::By => "by",
             GroupingKind::Without => "without",
         };
-        write!(f, "{s}")
+        write!(f, "{symbol}")
     }
 }
 
@@ -2706,8 +2709,8 @@ impl fmt::Display for Duration {
 fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
-    for c in value.chars() {
-        match c {
+    for character in value.chars() {
+        match character {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
@@ -2797,12 +2800,12 @@ mod tests {
 
     #[test]
     fn matcher_display_quotes_and_escapes_the_value() {
-        let m = Matcher {
+        let matcher = Matcher {
             name: "app".to_string(),
             op: MatchOp::Eq,
             value: "a\"b\\c".to_string(),
         };
-        assert_eq!(m.to_string(), r#"app="a\"b\\c""#);
+        assert_eq!(matcher.to_string(), r#"app="a\"b\\c""#);
     }
 
     /// The keyword spellings are INPUT DATA — the reference's own

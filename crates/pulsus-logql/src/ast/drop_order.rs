@@ -39,30 +39,30 @@ thread_local! {
 /// the emptied parent's glue runs, so without this filter every stolen
 /// slot would contribute a spurious entry. Control (c) deletes this early
 /// return and the oracle fails on length.
-pub(super) fn note_visited_expr(n: &MetricExpr) {
-    if is_placeholder(n) {
+pub(super) fn note_visited_expr(node: &MetricExpr) {
+    if is_placeholder(node) {
         return;
     }
-    let kind = kind_of(n);
+    let kind = kind_of(node);
     // `try_with` rather than `with`: a `MetricExpr` dropped during
     // thread-local teardown must not panic.
-    let _ = TRACE.try_with(|t| {
-        if let Ok(mut slot) = t.try_borrow_mut()
-            && let Some(v) = slot.as_mut()
+    let _ = TRACE.try_with(|trace| {
+        if let Ok(mut slot) = trace.try_borrow_mut()
+            && let Some(visited) = slot.as_mut()
         {
-            v.push(kind);
+            visited.push(kind);
         }
     });
 }
 
 /// The exact shape `steal_children` writes over a stolen `MetricExpr`
 /// slot: `Literal("")`, which the parser can never produce.
-pub(super) fn is_placeholder(n: &MetricExpr) -> bool {
-    matches!(n, MetricExpr::Literal(raw) if raw.is_empty())
+pub(super) fn is_placeholder(node: &MetricExpr) -> bool {
+    matches!(node, MetricExpr::Literal(raw) if raw.is_empty())
 }
 
-pub(super) fn kind_of(n: &MetricExpr) -> &'static str {
-    match n {
+pub(super) fn kind_of(node: &MetricExpr) -> &'static str {
+    match node {
         MetricExpr::Range { .. } => "Range",
         MetricExpr::Vector { .. } => "Vector",
         MetricExpr::Literal(_) => "Literal",
@@ -102,11 +102,11 @@ struct Tag(&'static str);
 impl Drop for Tag {
     fn drop(&mut self) {
         let kind = self.0;
-        let _ = TRACE.try_with(|t| {
-            if let Ok(mut slot) = t.try_borrow_mut()
-                && let Some(v) = slot.as_mut()
+        let _ = TRACE.try_with(|trace| {
+            if let Ok(mut slot) = trace.try_borrow_mut()
+                && let Some(visited) = slot.as_mut()
             {
-                v.push(kind);
+                visited.push(kind);
             }
         });
     }
@@ -148,8 +148,8 @@ impl MeShadow {
             }
             MeShadow::Variants(t, v) => {
                 out.push(t.0);
-                for k in &v.variants {
-                    k.kinds(out);
+                for kid in &v.variants {
+                    kid.kinds(out);
                 }
             }
         }
@@ -185,8 +185,8 @@ fn leaf_range() -> LogRange {
     }
 }
 
-pub(super) fn build_expr(s: &Shape) -> MetricExpr {
-    match s {
+pub(super) fn build_expr(shape: &Shape) -> MetricExpr {
+    match shape {
         Shape::Range => MetricExpr::Range {
             op: RangeAggOp::Rate,
             range: leaf_range(),
@@ -218,8 +218,8 @@ pub(super) fn build_expr(s: &Shape) -> MetricExpr {
     }
 }
 
-fn build_shadow(s: &Shape) -> MeShadow {
-    match s {
+fn build_shadow(shape: &Shape) -> MeShadow {
+    match shape {
         Shape::Range => MeShadow::Range(Tag("Range")),
         Shape::Literal => MeShadow::Literal(Tag("Literal")),
         Shape::VectorFn => MeShadow::VectorFn(Tag("VectorFn")),
@@ -240,8 +240,8 @@ fn build_shadow(s: &Shape) -> MeShadow {
 
 /// The pre-order kind sequence of a shape, `VariantsExpr` excluded (it
 /// has no `impl Drop`, so it appears on neither side).
-fn shape_kinds(s: &Shape, out: &mut Vec<&'static str>) {
-    match s {
+fn shape_kinds(shape: &Shape, out: &mut Vec<&'static str>) {
+    match shape {
         Shape::Range => out.push("Range"),
         Shape::Literal => out.push("Literal"),
         Shape::VectorFn => out.push("VectorFn"),
@@ -256,8 +256,8 @@ fn shape_kinds(s: &Shape, out: &mut Vec<&'static str>) {
         }
         Shape::Variants(vs) => {
             out.push("Variants");
-            for v in vs {
-                shape_kinds(v, out);
+            for variant in vs {
+                shape_kinds(variant, out);
             }
         }
     }
@@ -266,8 +266,8 @@ fn shape_kinds(s: &Shape, out: &mut Vec<&'static str>) {
 /// Every node of arity >= 2 must have pairwise-distinct child kind
 /// sequences, so a sibling reordering or a moved subtree necessarily
 /// changes the trace. Asserted before any drop leg runs.
-pub(super) fn assert_sibling_kind_asymmetry(s: &Shape) {
-    let kids: Vec<&Shape> = match s {
+pub(super) fn assert_sibling_kind_asymmetry(shape: &Shape) {
+    let kids: Vec<&Shape> = match shape {
         Shape::Range | Shape::Literal | Shape::VectorFn => Vec::new(),
         Shape::Vector(inner) => vec![inner.as_ref()],
         Shape::Binary(l, r) => vec![l.as_ref(), r.as_ref()],
@@ -276,10 +276,10 @@ pub(super) fn assert_sibling_kind_asymmetry(s: &Shape) {
     if kids.len() >= 2 {
         let seqs: Vec<Vec<&'static str>> = kids
             .iter()
-            .map(|k| {
-                let mut v = Vec::new();
-                shape_kinds(k, &mut v);
-                v
+            .map(|kid| {
+                let mut kinds = Vec::new();
+                shape_kinds(kid, &mut kinds);
+                kinds
             })
             .collect();
         for i in 0..seqs.len() {
@@ -291,8 +291,8 @@ pub(super) fn assert_sibling_kind_asymmetry(s: &Shape) {
             }
         }
     }
-    for k in kids {
-        assert_sibling_kind_asymmetry(k);
+    for kid in kids {
+        assert_sibling_kind_asymmetry(kid);
     }
 }
 
@@ -302,16 +302,16 @@ pub(super) fn assert_sibling_kind_asymmetry(s: &Shape) {
 
 /// Records `lf_kind_of(n)` when a trace is installed; returns early on
 /// the placeholder `steal_children` writes over a stolen slot.
-pub(super) fn note_visited_lf(n: &LabelFilterExpr) {
-    if is_lf_placeholder(n) {
+pub(super) fn note_visited_lf(node: &LabelFilterExpr) {
+    if is_lf_placeholder(node) {
         return;
     }
-    let kind = lf_kind_of(n);
-    let _ = TRACE.try_with(|t| {
-        if let Ok(mut slot) = t.try_borrow_mut()
-            && let Some(v) = slot.as_mut()
+    let kind = lf_kind_of(node);
+    let _ = TRACE.try_with(|trace| {
+        if let Ok(mut slot) = trace.try_borrow_mut()
+            && let Some(visited) = slot.as_mut()
         {
-            v.push(kind);
+            visited.push(kind);
         }
     });
 }
@@ -319,12 +319,12 @@ pub(super) fn note_visited_lf(n: &LabelFilterExpr) {
 /// The exact shape `steal_children` writes: an `Ip` with two empty
 /// strings, which the parser can never produce (a bare `name != ip("")`
 /// fails `IpMatcher::parse`, and the name is never empty).
-fn is_lf_placeholder(n: &LabelFilterExpr) -> bool {
-    matches!(n, LabelFilterExpr::Ip { name, value, .. } if name.is_empty() && value.is_empty())
+fn is_lf_placeholder(node: &LabelFilterExpr) -> bool {
+    matches!(node, LabelFilterExpr::Ip { name, value, .. } if name.is_empty() && value.is_empty())
 }
 
-fn lf_kind_of(n: &LabelFilterExpr) -> &'static str {
-    match n {
+fn lf_kind_of(node: &LabelFilterExpr) -> &'static str {
+    match node {
         LabelFilterExpr::Match(_) => "Match",
         LabelFilterExpr::Compare { .. } => "Compare",
         LabelFilterExpr::Ip { .. } => "Ip",
@@ -365,8 +365,8 @@ pub(super) enum LfShape {
     Or(Box<LfShape>, Box<LfShape>),
 }
 
-pub(super) fn build_lf(s: &LfShape) -> LabelFilterExpr {
-    match s {
+pub(super) fn build_lf(shape: &LfShape) -> LabelFilterExpr {
+    match shape {
         LfShape::Match(name) => LabelFilterExpr::Match(super::Matcher {
             name: (*name).to_string(),
             op: super::MatchOp::Eq,
@@ -390,8 +390,8 @@ pub(super) fn build_lf(s: &LfShape) -> LabelFilterExpr {
     }
 }
 
-fn build_lf_shadow(s: &LfShape) -> LfShadow {
-    match s {
+fn build_lf_shadow(shape: &LfShape) -> LfShadow {
+    match shape {
         LfShape::Match(_) => LfShadow::Match(Tag("Match")),
         LfShape::Compare(_) => LfShadow::Compare(Tag("Compare")),
         LfShape::Ip(_) => LfShadow::Ip(Tag("Ip")),
@@ -408,8 +408,8 @@ fn build_lf_shadow(s: &LfShape) -> LfShadow {
     }
 }
 
-fn lf_shape_kinds(s: &LfShape, out: &mut Vec<&'static str>) {
-    match s {
+fn lf_shape_kinds(shape: &LfShape, out: &mut Vec<&'static str>) {
+    match shape {
         LfShape::Match(_) => out.push("Match"),
         LfShape::Compare(_) => out.push("Compare"),
         LfShape::Ip(_) => out.push("Ip"),
@@ -426,12 +426,15 @@ fn lf_shape_kinds(s: &LfShape, out: &mut Vec<&'static str>) {
     }
 }
 
-pub(super) fn assert_lf_sibling_kind_asymmetry(s: &LfShape) {
-    if let LfShape::And(a, b) | LfShape::Or(a, b) = s {
-        let (mut x, mut y) = (Vec::new(), Vec::new());
-        lf_shape_kinds(a, &mut x);
-        lf_shape_kinds(b, &mut y);
-        assert_ne!(x, y, "fixture cannot discriminate a sibling swap");
+pub(super) fn assert_lf_sibling_kind_asymmetry(shape: &LfShape) {
+    if let LfShape::And(a, b) | LfShape::Or(a, b) = shape {
+        let (mut left_kinds, mut right_kinds) = (Vec::new(), Vec::new());
+        lf_shape_kinds(a, &mut left_kinds);
+        lf_shape_kinds(b, &mut right_kinds);
+        assert_ne!(
+            left_kinds, right_kinds,
+            "fixture cannot discriminate a sibling swap"
+        );
         assert_lf_sibling_kind_asymmetry(a);
         assert_lf_sibling_kind_asymmetry(b);
     }
@@ -443,20 +446,30 @@ mod tests {
 
     fn shapes() -> Vec<(&'static str, Shape)> {
         use Shape::*;
-        let b = |l: Shape, r: Shape| Binary(Box::new(l), Box::new(r));
+        let binary = |left: Shape, r: Shape| Binary(Box::new(left), Box::new(r));
         vec![
             (
                 "left-deep",
-                b(b(b(Range, Literal), VectorFn), Vector(Box::new(Range))),
+                binary(
+                    binary(binary(Range, Literal), VectorFn),
+                    Vector(Box::new(Range)),
+                ),
             ),
             (
                 "right-deep",
-                b(Literal, b(VectorFn, b(Range, Vector(Box::new(Literal))))),
+                binary(
+                    Literal,
+                    binary(VectorFn, binary(Range, Vector(Box::new(Literal)))),
+                ),
             ),
             (
                 "mixed with variants",
-                b(
-                    Variants(vec![Range, Vector(Box::new(Literal)), b(Range, Literal)]),
+                binary(
+                    Variants(vec![
+                        Range,
+                        Vector(Box::new(Literal)),
+                        binary(Range, Literal),
+                    ]),
                     VectorFn,
                 ),
             ),
@@ -465,49 +478,49 @@ mod tests {
                 Variants(vec![
                     Variants(vec![Range, Vector(Box::new(Literal))]),
                     Vector(Box::new(VectorFn)),
-                    b(Literal, VectorFn),
+                    binary(Literal, VectorFn),
                 ]),
             ),
         ]
     }
 
-    fn production_trace(s: &Shape) -> Vec<&'static str> {
-        let fixture = build_expr(s);
-        let g = TraceGuard::install();
+    fn production_trace(shape: &Shape) -> Vec<&'static str> {
+        let fixture = build_expr(shape);
+        let guard = TraceGuard::install();
         drop(fixture);
-        g.take()
+        guard.take()
     }
 
-    fn shadow_trace(s: &Shape) -> Vec<&'static str> {
-        let fixture = build_shadow(s);
+    fn shadow_trace(shape: &Shape) -> Vec<&'static str> {
+        let fixture = build_shadow(shape);
         let mut declared = Vec::new();
         fixture.kinds(&mut declared);
         let mut expected = Vec::new();
-        shape_kinds(s, &mut expected);
+        shape_kinds(shape, &mut expected);
         assert_eq!(declared, expected, "the mirror carries the shape's tags");
-        let g = TraceGuard::install();
+        let guard = TraceGuard::install();
         drop(fixture);
-        g.take()
+        guard.take()
     }
 
     #[test]
     fn every_fixture_discriminates_a_sibling_swap() {
-        for (name, s) in shapes() {
-            assert_sibling_kind_asymmetry(&s);
+        for (name, shape) in shapes() {
+            assert_sibling_kind_asymmetry(&shape);
             let mut expected = Vec::new();
-            shape_kinds(&s, &mut expected);
+            shape_kinds(&shape, &mut expected);
             assert!(!expected.is_empty(), "{name} is empty");
         }
     }
 
     #[test]
     fn no_fixture_node_is_placeholder_shaped() {
-        for (name, s) in shapes() {
-            let fixture = build_expr(&s);
+        for (name, shape) in shapes() {
+            let fixture = build_expr(&shape);
             let mut bad = 0usize;
-            crate::ast::for_each_metric_expr(&fixture, |n| {
-                if let crate::ast::MeNode::Expr(e) = n
-                    && is_placeholder(e)
+            crate::ast::for_each_metric_expr(&fixture, |node| {
+                if let crate::ast::MeNode::Expr(expr) = node
+                    && is_placeholder(expr)
                 {
                     bad += 1;
                 }
@@ -518,29 +531,29 @@ mod tests {
 
     #[test]
     fn shipped_drop_visits_nodes_in_compiler_glue_order() {
-        for (name, s) in shapes() {
-            assert_sibling_kind_asymmetry(&s);
+        for (name, shape) in shapes() {
+            assert_sibling_kind_asymmetry(&shape);
             let mut expected = Vec::new();
-            shape_kinds(&s, &mut expected);
-            let shadow = shadow_trace(&s);
+            shape_kinds(&shape, &mut expected);
+            let shadow = shadow_trace(&shape);
             assert_eq!(shadow, expected, "{name}: shadow glue trace");
-            let production = production_trace(&s);
+            let production = production_trace(&shape);
             assert_eq!(production, shadow, "{name}: shipped `dismantle` trace");
         }
     }
 
     #[test]
     fn no_variants_expr_tag_appears_on_either_side() {
-        for (_, s) in shapes() {
-            assert!(!production_trace(&s).contains(&"VariantsExpr"));
-            assert!(!shadow_trace(&s).contains(&"VariantsExpr"));
+        for (_, shape) in shapes() {
+            assert!(!production_trace(&shape).contains(&"VariantsExpr"));
+            assert!(!shadow_trace(&shape).contains(&"VariantsExpr"));
         }
     }
 
     fn lf_shapes() -> Vec<(&'static str, LfShape)> {
         use LfShape::{And, Compare, Ip, Match, Or};
         let and = |a: LfShape, b: LfShape| And(Box::new(a), Box::new(b));
-        let or = |a: LfShape, b: LfShape| Or(Box::new(a), Box::new(b));
+        let or = |left: LfShape, b: LfShape| Or(Box::new(left), Box::new(b));
         vec![
             (
                 "left-deep or chain",
@@ -568,37 +581,37 @@ mod tests {
 
     #[test]
     fn label_filter_drop_visits_nodes_in_compiler_glue_order() {
-        for (name, s) in lf_shapes() {
-            assert_lf_sibling_kind_asymmetry(&s);
+        for (name, shape) in lf_shapes() {
+            assert_lf_sibling_kind_asymmetry(&shape);
             let mut expected = Vec::new();
-            lf_shape_kinds(&s, &mut expected);
+            lf_shape_kinds(&shape, &mut expected);
 
-            let mirror = build_lf_shadow(&s);
+            let mirror = build_lf_shadow(&shape);
             let mut declared = Vec::new();
             mirror.kinds(&mut declared);
             assert_eq!(
                 declared, expected,
                 "{name}: the mirror carries the shape's tags"
             );
-            let g = TraceGuard::install();
+            let guard = TraceGuard::install();
             drop(mirror);
-            let shadow = g.take();
+            let shadow = guard.take();
             assert_eq!(shadow, expected, "{name}: shadow glue trace");
 
-            let fixture = build_lf(&s);
-            let g = TraceGuard::install();
+            let fixture = build_lf(&shape);
+            let guard = TraceGuard::install();
             drop(fixture);
-            assert_eq!(g.take(), shadow, "{name}: shipped `dismantle` trace");
+            assert_eq!(guard.take(), shadow, "{name}: shipped `dismantle` trace");
         }
     }
 
     #[test]
     fn no_label_filter_fixture_node_is_placeholder_shaped() {
-        for (name, s) in lf_shapes() {
-            let fixture = build_lf(&s);
+        for (name, shape) in lf_shapes() {
+            let fixture = build_lf(&shape);
             let mut bad = 0usize;
-            crate::ast::for_each_label_filter(&fixture, |n| {
-                if is_lf_placeholder(n) {
+            crate::ast::for_each_label_filter(&fixture, |node| {
+                if is_lf_placeholder(node) {
                     bad += 1;
                 }
             });

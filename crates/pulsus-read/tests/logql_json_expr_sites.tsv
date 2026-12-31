@@ -119,10 +119,10 @@ Site	Literal	crates/pulsus-read/src/logql/plan.rs:9529	-	-	y	accept	accept	-	-
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:9530	-	-	x	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:9530	-	-	y	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:9531	-	-	x	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/reduce.rs:789	-	-	route	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/reduce.rs:789	-	-	x	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/sql.rs:5750	-	-	a.b	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/sql.rs:5750	-	-	route	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/reduce.rs:795	-	-	route	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/reduce.rs:795	-	-	x	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/sql.rs:5777	-	-	a.b	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/sql.rs:5777	-	-	route	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:10	-	-	level	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:106	-	-	latency	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:107	-	-	latency	accept	accept	-	-	

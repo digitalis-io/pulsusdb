@@ -91,7 +91,7 @@ mod tests {
     /// The stack every row runs on — a QUARTER of the 2 MiB a `std`
     /// thread and a tokio worker get by default, so the positive rows
     /// clear the real environment with room to spare.
-    const S: usize = 256 * 1024;
+    const STACK_BYTES: usize = 256 * 1024;
 
     const CHILD_ENV: &str = "PULSUS_PLAN_STACK_CHILD";
 
@@ -104,10 +104,10 @@ mod tests {
         std::env::var(CHILD_ENV).ok()
     }
 
-    fn on_stack(f: impl FnOnce() + Send + 'static) {
+    fn on_stack(run: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
-            .stack_size(S)
-            .spawn(f)
+            .stack_size(STACK_BYTES)
+            .spawn(run)
             .expect("spawn pinned-stack thread")
             .join()
             .expect("pinned-stack thread panicked");
@@ -330,38 +330,38 @@ mod tests {
         /// live call path, which is why this file's gate claims a
         /// regression guard rather than the deleted function's own
         /// overflow width.
-        pub(super) fn nth_child(n: &MetricExpr, i: usize) -> Option<&MetricExpr> {
-            match nth_node(MeNode::Expr(n), i) {
+        pub(super) fn nth_child(node: &MetricExpr, i: usize) -> Option<&MetricExpr> {
+            match nth_node(MeNode::Expr(node), i) {
                 Some(MeNode::Expr(e)) => Some(e),
                 _ => None,
             }
         }
 
-        pub(super) fn nth_node<'a>(n: MeNode<'a>, i: usize) -> Option<MeNode<'a>> {
+        pub(super) fn nth_node<'a>(node: MeNode<'a>, i: usize) -> Option<MeNode<'a>> {
             let mut root = true;
             let mut seen = 0usize;
-            walk::find_preorder::<MetricScc, MeNode<'a>>(n, |x| {
+            walk::find_preorder::<MetricScc, MeNode<'a>>(node, |found| {
                 if root {
                     root = false;
                     return ControlFlow::Continue(Step::Descend);
                 }
                 if seen == i {
-                    return ControlFlow::Break(x);
+                    return ControlFlow::Break(found);
                 }
                 seen += 1;
                 ControlFlow::Continue(Step::Prune)
             })
         }
 
-        fn scc2_child(n: &MetricExpr, i: usize) -> &MetricExpr {
-            match nth_child(n, i) {
+        fn scc2_child(node: &MetricExpr, i: usize) -> &MetricExpr {
+            match nth_child(node, i) {
                 Some(e) => e,
                 None => unreachable!("`build_metric_node` indexes a child its arm declared"),
             }
         }
 
-        fn scc2_variants(n: &MetricExpr) -> &VariantsExpr {
-            match nth_node(MeNode::Expr(n), 0) {
+        fn scc2_variants(node: &MetricExpr) -> &VariantsExpr {
+            match nth_node(MeNode::Expr(node), 0) {
                 Some(MeNode::Var(v)) => v,
                 _ => unreachable!("`MetricExpr::Variants` has exactly one `VariantsExpr` child"),
             }
@@ -375,7 +375,7 @@ mod tests {
         /// standalone.
         pub(super) fn build_metric_node(
             metric_expr: &MetricExpr,
-            p: &QueryParams,
+            params: &QueryParams,
             ctx: &PlanCtx<'_>,
         ) -> Result<MetricNode, ReadError> {
             match metric_expr {
@@ -385,11 +385,13 @@ mod tests {
                 )?)),
                 MetricExpr::VectorFn(raw) => Ok(MetricNode::VectorLit {
                     value: parse_plan_number(raw, format_args!("vector() value"))?,
-                    window: window_from(p)?,
+                    window: window_from(params)?,
                 }),
-                MetricExpr::Variants(_) => build_variants_node(scc2_variants(metric_expr), p, ctx),
+                MetricExpr::Variants(_) => {
+                    build_variants_node(scc2_variants(metric_expr), params, ctx)
+                }
                 MetricExpr::Compare(compare) => Ok(MetricNode::Compare(Box::new(
-                    crate::logql::compare::plan_compare(compare, p, ctx)?,
+                    crate::logql::compare::plan_compare(compare, params, ctx)?,
                 ))),
                 // NOT part of the frozen `ae66648` body: `label_replace`
                 // (issue #276) postdates it, and the arm exists only so
@@ -410,7 +412,7 @@ mod tests {
                         src,
                         regex,
                     )?;
-                    let inner = build_metric_node(scc2_child(metric_expr, 0), p, ctx)?;
+                    let inner = build_metric_node(scc2_child(metric_expr, 0), params, ctx)?;
                     if !inner.produces_series() {
                         return Err(ReadError::PipelineInvalid {
                             reason: "label_replace requires a vector operand, got a scalar \
@@ -433,12 +435,20 @@ mod tests {
                         })
                     ),
                     matching: modifier.as_ref().and_then(|m| m.matching.clone()),
-                    lhs: walk::Child::new(build_metric_node(scc2_child(metric_expr, 0), p, ctx)?),
-                    rhs: walk::Child::new(build_metric_node(scc2_child(metric_expr, 1), p, ctx)?),
+                    lhs: walk::Child::new(build_metric_node(
+                        scc2_child(metric_expr, 0),
+                        params,
+                        ctx,
+                    )?),
+                    rhs: walk::Child::new(build_metric_node(
+                        scc2_child(metric_expr, 1),
+                        params,
+                        ctx,
+                    )?),
                 }),
                 MetricExpr::Range { .. } => Ok(MetricNode::Leaf(Box::new(metric_plan(
                     metric_expr,
-                    p,
+                    params,
                     ctx,
                     false,
                 )?))),
@@ -447,7 +457,7 @@ mod tests {
                     match base {
                         MetricExpr::Range { .. } => Ok(MetricNode::Leaf(Box::new(metric_plan(
                             metric_expr,
-                            p,
+                            params,
                             ctx,
                             false,
                         )?))),
@@ -458,9 +468,9 @@ mod tests {
                         inner => Ok(MetricNode::VectorAgg {
                             aggs: parse_vector_agg_params(
                                 &raw_aggs,
-                                matches!(p.spec, QuerySpec::Range { .. }),
+                                matches!(params.spec, QuerySpec::Range { .. }),
                             )?,
-                            inner: walk::Child::new(build_metric_node(inner, p, ctx)?),
+                            inner: walk::Child::new(build_metric_node(inner, params, ctx)?),
                         }),
                     }
                 }
@@ -519,8 +529,8 @@ mod tests {
     struct Counter(usize);
 
     impl std::fmt::Write for Counter {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            self.0 += s.len();
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            self.0 += text.len();
             Ok(())
         }
     }
@@ -683,33 +693,35 @@ mod tests {
             "sum(1)",
             r#"rate({a="b"} |~ "(" [5m]) + 1"#,
         ];
-        let c = ctx();
-        let p = params();
+        let ctx = ctx();
+        let params = params();
         let mut compared = 0usize;
-        for q in queries {
-            let expr = pulsus_logql::parse(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        for query in queries {
+            let expr = pulsus_logql::parse(query).unwrap_or_else(|e| panic!("{query}: {e}"));
             let Expr::Metric(root) = &expr else {
-                panic!("{q}: expected a metric expression")
+                panic!("{query}: expected a metric expression")
             };
-            let legacy = legacy::build_metric_node(root, &p, &c);
-            let shipped = plan(&expr, &p, &c);
+            let legacy = legacy::build_metric_node(root, &params, &ctx);
+            let shipped = plan(&expr, &params, &ctx);
             let shipped = match shipped {
                 Ok(Plan::MetricBinary(node)) => Ok(node),
-                Ok(other) => panic!("{q}: expected MetricBinary, got {other:?}"),
+                Ok(other) => panic!("{query}: expected MetricBinary, got {other:?}"),
                 Err(e) => Err(e),
             };
             match (legacy, shipped) {
                 (Ok(a), Ok(b)) => assert_eq!(
                     format!("{a:#?}"),
                     format!("{b:#?}"),
-                    "{q}: the restored control and the shipped planner disagree"
+                    "{query}: the restored control and the shipped planner disagree"
                 ),
                 (Err(a), Err(b)) => assert_eq!(
                     format!("{a:?}"),
                     format!("{b:?}"),
-                    "{q}: the two planners reject differently"
+                    "{query}: the two planners reject differently"
                 ),
-                (a, b) => panic!("{q}: one planner succeeded and the other did not: {a:?} / {b:?}"),
+                (a, b) => {
+                    panic!("{query}: one planner succeeded and the other did not: {a:?} / {b:?}")
+                }
             }
             compared += 1;
         }

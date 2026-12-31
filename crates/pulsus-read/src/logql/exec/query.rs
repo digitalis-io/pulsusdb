@@ -79,9 +79,9 @@ impl LogQlEngine {
         match plan::plan(expr, params, &ctx)? {
             Plan::Streams(sp) => {
                 let mut explain = PlanExplain::new("streams");
-                let r = self.run_streams_inner(&sp, Some(&mut explain), opts).await;
+                let result = self.run_streams_inner(&sp, Some(&mut explain), opts).await;
                 self.keep(&explain);
-                let (items, partial) = r?;
+                let (items, partial) = result?;
                 Ok((QueryResult::Streams { items, partial }, warnings, explain))
             }
             Plan::Metric(mp) => {
@@ -91,9 +91,9 @@ impl LogQlEngine {
                     "matrix"
                 };
                 let mut explain = PlanExplain::new(result_type);
-                let r = self.run_metric_inner(&mp, Some(&mut explain)).await;
+                let result = self.run_metric_inner(&mp, Some(&mut explain)).await;
                 self.keep(&explain);
-                let result = r?;
+                let result = result?;
                 let result = cap_result_series(result, opts, expr, params, &mut warnings)?;
                 Ok((result, warnings, explain))
             }
@@ -102,11 +102,11 @@ impl LogQlEngine {
                 if self.client.withholding() {
                     self.withhold_metric_node(&node, &mut explain).await?;
                 }
-                let r = self
+                let result = self
                     .run_metric_node(&node, Some(&mut explain), &mut warnings)
                     .await;
                 self.keep(&explain);
-                let mut result = r?;
+                let mut result = result?;
                 if final_series_gate_applies(&node) {
                     result = cap_result_series(result, opts, expr, params, &mut warnings)?;
                 }
@@ -134,9 +134,9 @@ impl LogQlEngine {
         let (nodes, _) = plan::metric_node_postorder_charged(node, &mut budget)?;
         let mut warnings = Warnings::new();
         let mut withheld = false;
-        for n in nodes {
+        for node in nodes {
             let before = explain.stages.len();
-            let r = match n {
+            let read = match node {
                 MetricNode::Leaf(mp) => self.run_metric_inner(mp, Some(explain)).await,
                 MetricNode::Compare(plan) => self.run_compare(plan, Some(explain)).await,
                 MetricNode::Variants {
@@ -149,7 +149,7 @@ impl LogQlEngine {
                 }
                 _ => continue,
             };
-            match r {
+            match read {
                 Ok(_) => explain.stages.truncate(before),
                 Err(ReadError::Clickhouse(ChError::NotSent)) => withheld = true,
                 Err(e) => {
@@ -201,8 +201,8 @@ impl LogQlEngine {
         budget.charge(max_value_stack.saturating_mul(size_of::<QueryResult>()))?;
         let mut explain = explain;
         let mut vals: Vec<QueryResult> = Vec::with_capacity(max_value_stack);
-        for n in nodes {
-            let v = match n {
+        for node in nodes {
+            let value = match node {
                 MetricNode::Leaf(mp) => self.run_metric_inner(mp, explain.as_deref_mut()).await?,
                 MetricNode::Compare(plan) => self.run_compare(plan, explain.as_deref_mut()).await?,
                 MetricNode::Scalar(v) => QueryResult::Scalar(*v),
@@ -236,12 +236,12 @@ impl LogQlEngine {
                     ..
                 } => {
                     // Post-order leaves [.., lhs, rhs] on the tail.
-                    let r = pop_value(&mut vals);
-                    let l = pop_value(&mut vals);
-                    combine_binary(*op, *return_bool, matching.as_ref(), l, r)?
+                    let right = pop_value(&mut vals);
+                    let left = pop_value(&mut vals);
+                    combine_binary(*op, *return_bool, matching.as_ref(), left, right)?
                 }
             };
-            vals.push(v);
+            vals.push(value);
         }
         match vals.pop() {
             Some(v) if vals.is_empty() => Ok(v),

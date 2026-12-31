@@ -402,13 +402,19 @@ impl ReducedFold {
             return Ok(ReducedPush::Folded);
         }
         let fresh = !matches!(&self.memo, Some((c, kv, pk, e, _))
-            if *c == row.c && *kv == row.kv && *pk == row.pk && *e == row.e);
+            if *c == row.class && *kv == row.kv && *pk == row.pk && *e == row.failed);
         if fresh {
             let outcome = match self.key_outcome(row)? {
                 Some(outcome) => outcome,
                 None => return Ok(ReducedPush::Stop),
             };
-            self.memo = Some((row.c, row.kv.clone(), row.pk.clone(), row.e, outcome));
+            self.memo = Some((
+                row.class,
+                row.kv.clone(),
+                row.pk.clone(),
+                row.failed,
+                outcome,
+            ));
         }
         let Some((_, _, _, _, Memo::Series(key))) = &self.memo else {
             return Ok(ReducedPush::Folded);
@@ -440,10 +446,10 @@ impl ReducedFold {
             sm_ctx,
             ..
         } = self;
-        let Some(base) = class_labels.get(&Fingerprint::from_raw(row.c)) else {
+        let Some(base) = class_labels.get(&Fingerprint::from_raw(row.class)) else {
             return Ok(Some(Memo::Dropped));
         };
-        let placeholder = if row.e == 1 { "x" } else { "0" };
+        let placeholder = if row.failed == 1 { "x" } else { "0" };
         pairs.clear();
         pairs.extend(row.kv.iter().filter(|(_, v)| !v.is_empty()).cloned());
         // Part 4b (S): a class labelled `x` (drop mode, no parser) holds the
@@ -520,7 +526,7 @@ impl ReducedFold {
         if matches!(run, MetricRun::Dropped) {
             return Ok(Some(Memo::Dropped));
         }
-        if row.e == 1 || check_surviving_error(&scratch).is_err() {
+        if row.failed == 1 || check_surviving_error(&scratch).is_err() {
             return Ok(None);
         }
         let slot = match row_route(*fan_out, false, &scratch, base) {
@@ -556,23 +562,23 @@ impl ReducedFold {
     /// The point a window's row gives, finished per reducer.
     fn point_value(&self, row: &MetricReducedRow) -> f64 {
         match self.reducer {
-            RangeAggOp::Rate => apply_rate(row.r, self.grid.rate_window_ns),
-            RangeAggOp::StddevOverTime => row.r.sqrt(),
+            RangeAggOp::Rate => apply_rate(row.reduced, self.grid.rate_window_ns),
+            RangeAggOp::StddevOverTime => row.reduced.sqrt(),
             RangeAggOp::QuantileOverTime => match self.quantile {
                 Some(q) if q < 0.0 => f64::NEG_INFINITY,
                 Some(q) if q > 1.0 => f64::INFINITY,
-                _ => row.r,
+                _ => row.reduced,
             },
             RangeAggOp::RateCounter => rate_counter_extrapolate(
-                row.n,
+                row.samples,
                 row.t1,
                 row.v1,
                 row.t2,
-                row.r,
+                row.reduced,
                 row.bucket_ns,
                 u64::try_from(self.grid.range_ns).ok(),
             ),
-            _ => row.r,
+            _ => row.reduced,
         }
     }
 
@@ -659,16 +665,16 @@ mod tests {
 
     fn row(c: u128, kv: &[(&str, &str)], e: u8) -> MetricReducedRow {
         MetricReducedRow {
-            c,
+            class: c,
             kv: kv
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             pk: Vec::new(),
-            e,
+            failed: e,
             bucket_ns: 60,
-            n: 1,
-            r: 1.0,
+            samples: 1,
+            reduced: 1.0,
             t1: 0,
             t2: 0,
             v1: 0.0,
@@ -881,7 +887,7 @@ mod tests {
                         "{query}: no name pk does not hold, and not x: {labels:?}"
                     );
                 }
-                r.e = 1;
+                r.failed = 1;
                 let mut f = fold(&v);
                 let outcome = f.key_outcome(&r).expect("a key outcome");
                 if filtered {

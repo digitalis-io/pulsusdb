@@ -587,16 +587,16 @@ fn deeply_nested_vector_aggregations_hit_the_recursion_limit_not_a_stack_overflo
 /// another `variants` argument list.
 #[test]
 fn variants_in_a_nested_position_is_a_positional_parse_error() {
-    for q in [
+    for query in [
         r#"sum(variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m]))"#,
         r#"topk(1, variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m]))"#,
         r#"(variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m]))"#,
         r#"variants(variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m])) of ({app="x"}[5m])"#,
         r#"label_replace(variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m]), "a", "b", "c", "d")"#,
     ] {
-        match parse(q) {
+        match parse(query) {
             Err(LogQlError::UnexpectedToken { .. } | LogQlError::UnexpectedEof { .. }) => {}
-            other => panic!("expected a positional parse error for {q:?}, got {other:?}"),
+            other => panic!("expected a positional parse error for {query:?}, got {other:?}"),
         }
     }
 }
@@ -612,14 +612,14 @@ fn variants_in_a_nested_position_is_a_positional_parse_error() {
 /// expectation contradicting the fix.
 #[test]
 fn variants_grammar_shape_rejections() {
-    for q in [
+    for query in [
         r#"variants() of ({app="x"}[5m])"#,
         r#"variants(count_over_time({app="x"}[5m]),) of ({app="x"}[5m])"#,
         r#"variants(count_over_time({app="x"}[5m])) of {app="x"}[5m]"#,
     ] {
-        match parse(q) {
+        match parse(query) {
             Err(LogQlError::UnexpectedToken { .. } | LogQlError::UnexpectedEof { .. }) => {}
-            other => panic!("expected a parse error for {q:?}, got {other:?}"),
+            other => panic!("expected a parse error for {query:?}, got {other:?}"),
         }
     }
     // Missing `of` names the expected token (the reference: `unexpected
@@ -647,7 +647,7 @@ fn variants_grammar_shape_rejections() {
 /// Arity/argument-type shapes the reference grammar rejects.
 #[test]
 fn label_replace_grammar_shape_rejections() {
-    for q in [
+    for query in [
         // 4 arguments.
         r#"label_replace(rate({app="x"}[5m]), "dst", "v", "src")"#,
         // 6 arguments.
@@ -664,9 +664,9 @@ fn label_replace_grammar_shape_rejections() {
         // accepts it (probed 200) — so it now parses and its assertion
         // lives in `tests/case_folding.rs`.
     ] {
-        match parse(q) {
+        match parse(query) {
             Err(LogQlError::UnexpectedToken { .. } | LogQlError::UnexpectedEof { .. }) => {}
-            other => panic!("expected a positional parse error for {q:?}, got {other:?}"),
+            other => panic!("expected a positional parse error for {query:?}, got {other:?}"),
         }
     }
 }
@@ -716,23 +716,23 @@ fn exactly_eight_range_aggregations_accept_a_grouping_clause() {
     ];
     for (op, body) in accepts {
         for clause in ["by (fp)", "without (fp)", "by ()", "by (a, b)", "BY (fp)"] {
-            let q = format!("{op}({body}) {clause}");
-            assert!(parse(&q).is_ok(), "{q:?} must parse");
+            let query = format!("{op}({body}) {clause}");
+            assert!(parse(&query).is_ok(), "{query:?} must parse");
         }
     }
     // `quantile_over_time` carries a leading parameter.
     for clause in ["by (fp)", "without (fp)"] {
-        let q = format!("quantile_over_time(0.99, {UNWRAPPED}) {clause}");
-        assert!(parse(&q).is_ok(), "{q:?} must parse");
+        let query = format!("quantile_over_time(0.99, {UNWRAPPED}) {clause}");
+        assert!(parse(&query).is_ok(), "{query:?} must parse");
     }
     for (op, body) in rejects {
         for clause in ["by (fp)", "without (fp)"] {
-            let q = format!("{op}({body}) {clause}");
-            match parse(&q) {
+            let query = format!("{op}({body}) {clause}");
+            match parse(&query) {
                 Err(LogQlError::GroupingNotAllowed { op: got, .. }) => {
-                    assert_eq!(&got, op, "{q:?}")
+                    assert_eq!(&got, op, "{query:?}")
                 }
-                other => panic!("{q:?} must be a grouping rejection, got {other:?}"),
+                other => panic!("{query:?} must be a grouping rejection, got {other:?}"),
             }
         }
     }
@@ -757,15 +757,15 @@ fn the_range_grouping_rejection_carries_the_reference_wording() {
 /// and must not be quietly accepted here.
 #[test]
 fn a_range_aggregation_grouping_is_rejected_before_the_call() {
-    for q in [
+    for query in [
         r#"max_over_time by (fp) ({app="x"} | unwrap v [5m])"#,
         r#"count_over_time by (fp) ({app="x"}[5m])"#,
         r#"quantile_over_time by (fp) (0.99, {app="x"} | unwrap v [5m])"#,
     ] {
-        let err = parse(q).unwrap_err();
+        let err = parse(query).unwrap_err();
         assert!(
             matches!(err, LogQlError::UnexpectedToken { .. }),
-            "{q:?} -> {err}"
+            "{query:?} -> {err}"
         );
     }
 }
@@ -775,19 +775,19 @@ fn a_range_aggregation_grouping_is_rejected_before_the_call() {
 /// reference cannot reparse.
 #[test]
 fn a_range_aggregation_grouping_round_trips_postfix() {
-    for q in [
+    for query in [
         r#"max_over_time({app="x"} | unwrap v [5m]) by (fp)"#,
         r#"avg_over_time({app="x"} | unwrap v [5m]) without (fp, region)"#,
         r#"quantile_over_time(0.99, {app="x"} | unwrap v [5m]) by (fp)"#,
     ] {
-        let expr = parse(q).unwrap();
+        let expr = parse(query).unwrap();
         let rendered = expr.to_string();
         // `Grouping`'s own Display is the crate-wide `by(a, b)` spelling.
         assert!(
             rendered.contains(") by(") || rendered.contains(") without("),
-            "{q:?} rendered as {rendered:?}"
+            "{query:?} rendered as {rendered:?}"
         );
-        assert_eq!(parse(&rendered).unwrap(), expr, "{q:?} -> {rendered:?}");
+        assert_eq!(parse(&rendered).unwrap(), expr, "{query:?} -> {rendered:?}");
     }
 }
 

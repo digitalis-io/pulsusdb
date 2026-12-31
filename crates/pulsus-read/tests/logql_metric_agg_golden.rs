@@ -89,8 +89,8 @@ fn meta_one() -> HashMap<Fingerprint, StreamMetaRow> {
 }
 
 fn meta_two() -> HashMap<Fingerprint, StreamMetaRow> {
-    let mut m = meta_one();
-    m.insert(
+    let mut meta = meta_one();
+    meta.insert(
         Fingerprint::from_raw(2),
         StreamMetaRow {
             fingerprint: Fingerprint::from_raw(2),
@@ -98,7 +98,7 @@ fn meta_two() -> HashMap<Fingerprint, StreamMetaRow> {
             labels: r#"{"env":"prod","service_name":"billing"}"#.to_string(),
         },
     );
-    m
+    meta
 }
 
 fn row(fp: u64, ts_ns: i64, body: &str) -> MetricScanRow {
@@ -125,10 +125,14 @@ fn bit_canonical(result: &QueryResult) -> Vec<BitSeries> {
     let mut out: Vec<BitSeries> = match result {
         QueryResult::Matrix(items) => items
             .iter()
-            .map(|s| {
+            .map(|series| {
                 (
-                    s.labels.clone(),
-                    s.points.iter().map(|(t, v)| (*t, v.to_bits())).collect(),
+                    series.labels.clone(),
+                    series
+                        .points
+                        .iter()
+                        .map(|(t, v)| (*t, v.to_bits()))
+                        .collect(),
                 )
             })
             .collect(),
@@ -326,7 +330,7 @@ fn quantile_over_time_interpolates_linearly_like_the_oracle() {
         row(1, 40 * NS, "v=4"),
     ];
     let params = instant_params(60 * NS);
-    let v = single_vector_value(
+    let value = single_vector_value(
         run_client(
             r#"quantile_over_time(0.5, {env="prod"} | logfmt | unwrap v [1m])"#,
             &params,
@@ -335,8 +339,8 @@ fn quantile_over_time_interpolates_linearly_like_the_oracle() {
         )
         .unwrap(),
     );
-    assert_eq!(v, 2.5);
-    let v = single_vector_value(
+    assert_eq!(value, 2.5);
+    let value = single_vector_value(
         run_client(
             r#"quantile_over_time(0.9, {env="prod"} | logfmt | unwrap v [1m])"#,
             &params,
@@ -345,7 +349,7 @@ fn quantile_over_time_interpolates_linearly_like_the_oracle() {
         )
         .unwrap(),
     );
-    assert!((v - 3.7).abs() < 1e-12, "{v}");
+    assert!((value - 3.7).abs() < 1e-12, "{value}");
 }
 
 // ---------------------------------------------------------------------
@@ -827,14 +831,14 @@ fn bytes_over_time_sums_final_line_byte_lengths() {
         row(1, 20 * NS, "sz=ab"),   // 5 bytes
     ];
     let params = instant_params(60 * NS);
-    let v = single_vector_value(
+    let value = single_vector_value(
         run_client(
             r#"bytes_over_time({env="prod"} | logfmt [1m])"#,
             &params,
             &rows,
             &meta_one(),
         )
-        .map(|r| match r {
+        .map(|result| match result {
             QueryResult::Vector(items) => QueryResult::Vector(vec![VectorSample {
                 labels: Vec::new(),
                 value: items.iter().map(|s| s.value).sum(),
@@ -843,7 +847,7 @@ fn bytes_over_time_sums_final_line_byte_lengths() {
         })
         .unwrap(),
     );
-    assert_eq!(v, 12.0);
+    assert_eq!(value, 12.0);
 }
 
 // ---------------------------------------------------------------------
@@ -941,7 +945,7 @@ fn a_post_unwrap_error_filter_consumes_failed_lines_and_the_query_succeeds() {
         row(1, 20 * NS, "took=abc x=2"),
     ];
     let params = instant_params(60 * NS);
-    let v = single_vector_value(
+    let value = single_vector_value(
         run_client(
             r#"sum_over_time({env="prod"} | logfmt | unwrap duration(took) | __error__ = "" [1m])"#,
             &params,
@@ -950,7 +954,7 @@ fn a_post_unwrap_error_filter_consumes_failed_lines_and_the_query_succeeds() {
         )
         .unwrap(),
     );
-    assert_eq!(v, 0.25);
+    assert_eq!(value, 0.25);
 }
 
 #[test]
@@ -1088,8 +1092,8 @@ fn a_surviving_parser_error_also_fails_a_metric_query() {
 // cap+1, succeed at exactly the cap.
 // ---------------------------------------------------------------------
 
-fn meta_n(n: usize) -> HashMap<Fingerprint, StreamMetaRow> {
-    (1..=n as u64)
+fn meta_n(count: usize) -> HashMap<Fingerprint, StreamMetaRow> {
+    (1..=count as u64)
         .map(|fp| {
             (
                 Fingerprint::from_raw(u128::from(fp)),
@@ -1122,16 +1126,21 @@ fn label_groups_fan_out_past_the_old_series_cap_is_served_by_the_leaf() {
 
     // One PAST the deleted cap, and far past it: both served, with every
     // group present in the output.
-    for n in [old_cap + 1, old_cap * 4] {
-        let rows: Vec<MetricScanRow> = (0..n)
+    for count in [old_cap + 1, old_cap * 4] {
+        let rows: Vec<MetricScanRow> = (0..count)
             .map(|i| row(1, 10 * NS, &format!("id={i}")))
             .collect();
-        let result = run_client(query, &params, &rows, &meta_one())
-            .unwrap_or_else(|e| panic!("{n} fan-out groups must be served by the leaf, got {e:?}"));
+        let result = run_client(query, &params, &rows, &meta_one()).unwrap_or_else(|e| {
+            panic!("{count} fan-out groups must be served by the leaf, got {e:?}")
+        });
         let QueryResult::Vector(items) = result else {
             panic!("expected a vector");
         };
-        assert_eq!(items.len(), n, "every scanned group must reach the result");
+        assert_eq!(
+            items.len(),
+            count,
+            "every scanned group must reach the result"
+        );
     }
 }
 
@@ -1153,18 +1162,20 @@ fn fp_groups_non_mutating_past_the_old_series_cap_is_served_by_the_leaf() {
     let params = instant_params(60 * NS);
     let query = r#"count_over_time({env="prod"} | line_format "keep" [1m])"#;
 
-    for n in [old_cap + 1, old_cap * 4] {
-        let meta = meta_n(n);
-        let rows: Vec<MetricScanRow> = (1..=n as u64).map(|fp| row(fp, 10 * NS, "hello")).collect();
+    for count in [old_cap + 1, old_cap * 4] {
+        let meta = meta_n(count);
+        let rows: Vec<MetricScanRow> = (1..=count as u64)
+            .map(|fp| row(fp, 10 * NS, "hello"))
+            .collect();
         let result = run_client(query, &params, &rows, &meta).unwrap_or_else(|e| {
-            panic!("{n} fingerprint groups must be served by the leaf, got {e:?}")
+            panic!("{count} fingerprint groups must be served by the leaf, got {e:?}")
         });
         let QueryResult::Vector(items) = result else {
             panic!("expected a vector");
         };
         assert_eq!(
             items.len(),
-            n,
+            count,
             "every scanned fingerprint must reach the result"
         );
     }
@@ -1199,9 +1210,9 @@ fn a_range_chain_whose_inner_grouping_is_wide_and_result_is_one_series_is_served
     };
     assert_eq!(items.len(), 1, "the FINAL result is one series");
     // Every scanned group contributes exactly 1 to each covering step.
-    for (_, v) in &items[0].points {
+    for (_, value) in &items[0].points {
         assert_eq!(
-            v.to_bits(),
+            value.to_bits(),
             (inner_groups as f64).to_bits(),
             "every inner group must reach the outer sum"
         );
@@ -1305,8 +1316,8 @@ fn a_range_aggregation_merging_several_streams_into_one_group_accumulates() {
 /// 501st group) and under a fold that counts groups before consulting `k`.
 #[test]
 fn zero_k_over_501_groups_is_empty_not_a_rejection() {
-    let n = 501usize;
-    let rows: Vec<MetricScanRow> = (0..n)
+    let count = 501usize;
+    let rows: Vec<MetricScanRow> = (0..count)
         .map(|i| row(1, 30 * NS, &format!("id={i}")))
         .collect();
 
@@ -1350,7 +1361,9 @@ fn zero_k_over_501_groups_is_empty_not_a_rejection() {
                 mp.rate_window_ns,
                 &zero_k,
             )
-            .unwrap_or_else(|e| panic!("{op}(0) {label} over {n} groups must be Ok, got {e:?}"));
+            .unwrap_or_else(|e| {
+                panic!("{op}(0) {label} over {count} groups must be Ok, got {e:?}")
+            });
             match result {
                 QueryResult::Matrix(items) => {
                     assert!(items.is_empty(), "{op}(0) {label}: {items:?}")
@@ -1516,8 +1529,8 @@ fn topk_and_bottomk_rank_nan_last_in_both_directions() {
             value: 1.0,
         },
     ]);
-    let by_app = |r: QueryResult| -> Vec<String> {
-        let QueryResult::Vector(items) = r else {
+    let by_app = |result: QueryResult| -> Vec<String> {
+        let QueryResult::Vector(items) = result else {
             panic!("expected a vector");
         };
         let mut apps: Vec<String> = items.into_iter().map(|s| s.labels[0].1.clone()).collect();
@@ -1571,20 +1584,20 @@ fn stddev_and_stdvar_vector_aggregations_are_population_flavored() {
         [1.0, 2.0, 3.0, 4.0]
             .iter()
             .enumerate()
-            .map(|(i, v)| VectorSample {
+            .map(|(i, value)| VectorSample {
                 labels: vec![("i".to_string(), i.to_string())],
-                value: *v,
+                value: *value,
             })
             .collect(),
     );
     // Oracle transcript: stddev(1,2,3,4) = 1.118033988749895 (population),
     // stdvar = 1.25.
     let aggs = vec![(pulsus_logql::VectorAggOp::Stddev, None, None)];
-    let v = single_vector_value(apply_vector_aggs_ok(vector.clone(), &aggs));
-    assert_eq!(v, 1.118033988749895);
+    let value = single_vector_value(apply_vector_aggs_ok(vector.clone(), &aggs));
+    assert_eq!(value, 1.118033988749895);
     let aggs = vec![(pulsus_logql::VectorAggOp::Stdvar, None, None)];
-    let v = single_vector_value(apply_vector_aggs_ok(vector, &aggs));
-    assert_eq!(v, 1.25);
+    let value = single_vector_value(apply_vector_aggs_ok(vector, &aggs));
+    assert_eq!(value, 1.25);
 }
 
 // ---------------------------------------------------------------------
@@ -1599,9 +1612,9 @@ fn lvl_vector(items: &[(&str, f64)]) -> QueryResult {
     QueryResult::Vector(
         items
             .iter()
-            .map(|(tok, v)| VectorSample {
+            .map(|(tok, value)| VectorSample {
                 labels: vec![("lvl".to_string(), tok.to_string())],
-                value: *v,
+                value: *value,
             })
             .collect(),
     )
@@ -1714,10 +1727,10 @@ fn approx_topk_is_insertion_order_independent() {
             },
         ])
     };
-    let a = apply_vector_aggs_ok(two_labels(false), &approx);
-    let b = apply_vector_aggs_ok(two_labels(true), &approx);
-    let flatten = |r: QueryResult| {
-        let QueryResult::Vector(items) = r else {
+    let first = apply_vector_aggs_ok(two_labels(false), &approx);
+    let second = apply_vector_aggs_ok(two_labels(true), &approx);
+    let flatten = |result: QueryResult| {
+        let QueryResult::Vector(items) = result else {
             panic!("expected a vector");
         };
         let mut out: Vec<(Vec<(String, String)>, u64)> = items
@@ -1727,7 +1740,7 @@ fn approx_topk_is_insertion_order_independent() {
         out.sort();
         out
     };
-    assert_eq!(flatten(a), flatten(b));
+    assert_eq!(flatten(first), flatten(second));
 }
 
 /// B9: retention stops at exactly the reference heap size (10 000) and
@@ -1765,8 +1778,8 @@ fn eval_scalar_node(node: &MetricNode) -> Result<QueryResult, ReadError> {
     let mut nodes = Vec::new();
     pulsus_logql::walk::postorder_into::<MetricNodeScc>(node, &mut nodes);
     let mut vals: Vec<QueryResult> = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        let v = match n {
+    for node in nodes {
+        let value = match node {
             MetricNode::Scalar(v) => QueryResult::Scalar(*v),
             MetricNode::VectorLit { value, window } => materialize_vector_lit(*value, window)?,
             MetricNode::Binary {
@@ -1775,9 +1788,9 @@ fn eval_scalar_node(node: &MetricNode) -> Result<QueryResult, ReadError> {
                 matching,
                 ..
             } => {
-                let r = vals.pop().expect("post-order pushes rhs");
-                let l = vals.pop().expect("post-order pushes lhs");
-                combine_binary(*op, *return_bool, matching.as_ref(), l, r)?
+                let right = vals.pop().expect("post-order pushes rhs");
+                let left = vals.pop().expect("post-order pushes lhs");
+                combine_binary(*op, *return_bool, matching.as_ref(), left, right)?
             }
             MetricNode::VectorAgg { aggs, .. } => {
                 let inner = vals.pop().expect("post-order pushes inner");
@@ -1788,7 +1801,7 @@ fn eval_scalar_node(node: &MetricNode) -> Result<QueryResult, ReadError> {
             | MetricNode::LabelReplace { .. }
             | MetricNode::Compare(_) => panic!("scalar-only trees expected"),
         };
-        vals.push(v);
+        vals.push(value);
     }
     Ok(vals.pop().expect("a post-order fold leaves one value"))
 }
@@ -1797,8 +1810,8 @@ fn eval_scalar_node(node: &MetricNode) -> Result<QueryResult, ReadError> {
 /// through the REAL parser + planner + `combine_binary`).
 fn eval_scalar_query(query: &str) -> f64 {
     let expr = parse(query).expect("parse");
-    let p = plan(&expr, &instant_params(60 * NS), &ctx()).expect("plan");
-    let Plan::MetricBinary(node) = p else {
+    let plan = plan(&expr, &instant_params(60 * NS), &ctx()).expect("plan");
+    let Plan::MetricBinary(node) = plan else {
         panic!("expected a MetricBinary plan for {query}");
     };
     match eval_scalar_node(&node).expect("eval") {
@@ -1828,10 +1841,10 @@ fn scalar_scalar_comparison_yields_zero_or_one_with_or_without_bool() {
     assert_eq!(eval_scalar_query("1 > 2"), 0.0);
 }
 
-fn one_sample_vector(v: f64) -> QueryResult {
+fn one_sample_vector(value: f64) -> QueryResult {
     QueryResult::Vector(vec![VectorSample {
         labels: vec![("app".to_string(), "x".to_string())],
-        value: v,
+        value,
     }])
 }
 
@@ -1946,15 +1959,15 @@ fn bool_comparison_returns_zero_or_one_and_never_filters() {
     assert_eq!(single_vector_value(miss), 0.0);
 }
 
-fn two_sample_vector(a: f64, b: f64) -> QueryResult {
+fn two_sample_vector(first: f64, second: f64) -> QueryResult {
     QueryResult::Vector(vec![
         VectorSample {
             labels: vec![("app".to_string(), "a".to_string())],
-            value: a,
+            value: first,
         },
         VectorSample {
             labels: vec![("app".to_string(), "b".to_string())],
-            value: b,
+            value: second,
         },
     ])
 }
@@ -3040,8 +3053,8 @@ fn eval_node(
     let mut nodes = Vec::new();
     pulsus_logql::walk::postorder_into::<MetricNodeScc>(node, &mut nodes);
     let mut vals: Vec<QueryResult> = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        let v = match n {
+    for node in nodes {
+        let value = match node {
             MetricNode::Scalar(v) => QueryResult::Scalar(*v),
             MetricNode::VectorLit { value, window } => materialize_vector_lit(*value, window)?,
             MetricNode::Leaf(mp) => {
@@ -3087,9 +3100,9 @@ fn eval_node(
                 matching,
                 ..
             } => {
-                let r = vals.pop().expect("post-order pushes rhs");
-                let l = vals.pop().expect("post-order pushes lhs");
-                combine_binary(*op, *return_bool, matching.as_ref(), l, r)?
+                let right = vals.pop().expect("post-order pushes rhs");
+                let left = vals.pop().expect("post-order pushes lhs");
+                combine_binary(*op, *return_bool, matching.as_ref(), left, right)?
             }
             MetricNode::VectorAgg { aggs, .. } => {
                 let inner = vals.pop().expect("post-order pushes inner");
@@ -3118,7 +3131,7 @@ fn eval_node(
             }
             MetricNode::Compare(_) => unreachable!("no golden here is counted by the database"),
         };
-        vals.push(v);
+        vals.push(value);
     }
     Ok(vals.pop().expect("a post-order fold leaves one value"))
 }
@@ -3933,7 +3946,7 @@ fn variants_share_the_scan_plans_grid() {
     }
     let windows: Vec<_> = variants
         .iter()
-        .map(|s| match s.window() {
+        .map(|spec| match spec.window() {
             ClientWindow::Range { range_ns, .. } => range_ns.get(),
             ClientWindow::Instant { .. } => unreachable!(),
         })
@@ -3956,8 +3969,9 @@ fn variants_range_matrix_carries_the_index_per_series() {
     };
     items.sort_by(|a, b| a.labels.cmp(&b.labels));
     assert_eq!(items.len(), 2);
-    let idx = |s: &MatrixSeries| {
-        s.labels
+    let idx = |series: &MatrixSeries| {
+        series
+            .labels
             .iter()
             .find(|(k, _)| k == "__variant__")
             .map(|(_, v)| v.clone())
@@ -4020,7 +4034,7 @@ mod call_sites {
             let doc: String = node
                 .attrs
                 .iter()
-                .filter_map(|a| match &a.meta {
+                .filter_map(|attribute| match &attribute.meta {
                     syn::Meta::NameValue(nv) if nv.path.is_ident("doc") => match &nv.value {
                         syn::Expr::Lit(l) => match &l.lit {
                             syn::Lit::Str(s) => Some(s.value()),
@@ -4044,8 +4058,8 @@ mod call_sites {
             syn::visit::visit_item_fn(self, node);
         }
         fn visit_expr_call(&mut self, node: &syn::ExprCall) {
-            if let syn::Expr::Path(p) = &*node.func
-                && let Some(seg) = p.path.segments.last()
+            if let syn::Expr::Path(path) = &*node.func
+                && let Some(seg) = path.path.segments.last()
             {
                 *self.out.calls.entry(seg.ident.to_string()).or_default() += 1;
             }
@@ -4057,8 +4071,8 @@ mod call_sites {
             if let Ok(exprs) = node.parse_body_with(
                 syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
             ) {
-                for e in &exprs {
-                    self.visit_expr(e);
+                for expr in &exprs {
+                    self.visit_expr(expr);
                 }
             } else {
                 // A body that is not an expression list (`matches!`'s
@@ -4080,8 +4094,8 @@ mod call_sites {
                 *out.entry(id.to_string()).or_default() += 1;
             }
         }
-        for t in toks {
-            if let proc_macro2::TokenTree::Group(g) = t {
+        for token in toks {
+            if let proc_macro2::TokenTree::Group(g) = token {
                 token_fallback(g.stream(), out);
             }
         }
@@ -4089,18 +4103,18 @@ mod call_sites {
 
     pub fn walk(src: &str, skip: &[&str]) -> Counted {
         let file = syn::parse_file(src).expect("the suite parses as Rust");
-        let mut w = Walk {
+        let mut walk = Walk {
             skip: skip.iter().map(|s| (*s).to_string()).collect(),
             out: Counted::default(),
         };
-        w.visit_file(&file);
+        walk.visit_file(&file);
         for name in skip {
             assert!(
-                w.out.docs.contains_key(*name),
+                walk.out.docs.contains_key(*name),
                 "`{name}` is not a function in this file — the census is excluding nothing"
             );
         }
-        w.out
+        walk.out
     }
 }
 
@@ -4214,10 +4228,10 @@ fn every_client_routed_fixture_is_an_equivalence_case() {
     // engine without a folded twin, and a count that moves under any one
     // of them makes the sentence wrong even while the others hold `direct`
     // above zero.
-    for (route, n, pinned) in per_route {
+    for (route, count, pinned) in per_route {
         assert_eq!(
-            n, pinned,
-            "{route} has {n} direct call sites, not the pinned {pinned}. If you added or removed \
+            count, pinned,
+            "{route} has {count} direct call sites, not the pinned {pinned}. If you added or removed \
              a fixture on this route, update the pinned count here AND re-read run_client's scope \
              caveat to check it is still true — forcing that re-read is why the count is pinned \
              rather than floored; if you touched no fixture, this census has drifted from the \
@@ -4564,14 +4578,14 @@ fn the_offset_round_trip_is_exact_for_every_representable_shift() {
 /// caps bound the durations, never where the request sits.
 #[test]
 fn r1a_low_rail_total_absent_over_time_loses_its_whole_grid() {
-    const D: i128 = 3_600_000_000_000; // 1h
-    const E: i64 = i64::MIN + 1_800_000_000_000; // MIN + 30m
-    const S: i64 = i64::MIN;
-    const { assert!(D > E as i128 + (1i128 << 63), "R1a entry inequality") };
+    const OFFSET: i128 = 3_600_000_000_000; // 1h
+    const END: i64 = i64::MIN + 1_800_000_000_000; // MIN + 30m
+    const START: i64 = i64::MIN;
+    const { assert!(OFFSET > END as i128 + (1i128 << 63), "R1a entry inequality") };
     let points = matrix_points(
         run_client(
             r#"absent_over_time({env="prod"}[5m] offset 1h)"#,
-            &range_params_step(S, E, 60 * NS as u64),
+            &range_params_step(START, END, 60 * NS as u64),
             &[],
             &meta_one(),
         )
@@ -4600,21 +4614,21 @@ fn r1a_low_rail_total_absent_over_time_loses_its_whole_grid() {
 /// and `S` within it of `MIN`. That is the case below.
 #[test]
 fn r1b_low_rail_partial_loses_only_absence_under_the_cap() {
-    const D: i128 = pulsus_logql::MAX_QUERY_SPAN_NS as i128;
-    const S: i64 = i64::MIN;
-    const E: i64 = i64::MIN + pulsus_logql::MAX_QUERY_SPAN_NS;
+    const OFFSET: i128 = pulsus_logql::MAX_QUERY_SPAN_NS as i128;
+    const START: i64 = i64::MIN;
+    const END: i64 = i64::MIN + pulsus_logql::MAX_QUERY_SPAN_NS;
     const {
         assert!(
-            (E as i128 + (1i128 << 63)) >= D && D > S as i128 + (1i128 << 63),
+            (END as i128 + (1i128 << 63)) >= OFFSET && OFFSET > START as i128 + (1i128 << 63),
             "R1b entry inequality"
         )
     };
     // `B = E - d = MIN`: in domain, and below every storable timestamp.
-    const { assert!(E as i128 - D == i64::MIN as i128, "B is exactly MIN") };
+    const { assert!(END as i128 - OFFSET == i64::MIN as i128, "B is exactly MIN") };
     let points = matrix_points(
         run_client(
             r#"absent_over_time({env="prod"}[5m] offset 43800h)"#,
-            &range_params_step(S, E, pulsus_logql::MAX_QUERY_SPAN_NS as u64 / 8),
+            &range_params_step(START, END, pulsus_logql::MAX_QUERY_SPAN_NS as u64 / 8),
             &[],
             &meta_one(),
         )
@@ -4641,13 +4655,13 @@ fn r1b_low_rail_partial_loses_only_absence_under_the_cap() {
 #[test]
 fn r1c_high_rail_total_needs_no_pre_1970_start() {
     const NEG_D: i64 = pulsus_logql::MAX_QUERY_SPAN_NS;
-    const S: i64 = i64::MAX - NEG_D + 1; // -d > MAX - S by exactly 1 ns
-    const { assert!(NEG_D > i64::MAX - S, "R1c entry inequality") };
-    const { assert!(S > 0, "an ordinary positive start qualifies") };
+    const START: i64 = i64::MAX - NEG_D + 1; // -d > MAX - S by exactly 1 ns
+    const { assert!(NEG_D > i64::MAX - START, "R1c entry inequality") };
+    const { assert!(START > 0, "an ordinary positive start qualifies") };
     let points = matrix_points(
         run_client(
             r#"absent_over_time({env="prod"}[5m] offset -43800h)"#,
-            &range_params_step(S, S + 120 * NS, 60 * NS as u64),
+            &range_params_step(START, START + 120 * NS, 60 * NS as u64),
             &[],
             &meta_one(),
         )
@@ -4675,18 +4689,18 @@ fn r1c_high_rail_total_needs_no_pre_1970_start() {
 #[test]
 fn r1d_high_rail_partial_straddles_at_the_entry_boundary() {
     const NEG_D: i64 = pulsus_logql::MAX_QUERY_SPAN_NS;
-    const S: i64 = i64::MAX - NEG_D;
-    const E: i64 = S + 120 * NS;
+    const START: i64 = i64::MAX - NEG_D;
+    const END: i64 = START + 120 * NS;
     const {
         assert!(
-            S > 0 && i64::MAX - E < NEG_D && NEG_D <= i64::MAX - S,
+            START > 0 && i64::MAX - END < NEG_D && NEG_D <= i64::MAX - START,
             "R1d entry inequality"
         )
     };
     const MAX_STORED_TS: i64 = 4_294_943_999_999_999_999;
     const {
         assert!(
-            (S as i128 + NEG_D as i128) - pulsus_logql::MAX_QUERY_SPAN_NS as i128
+            (START as i128 + NEG_D as i128) - pulsus_logql::MAX_QUERY_SPAN_NS as i128
                 > MAX_STORED_TS as i128,
             "even the widest window from the in-domain prefix cannot reach stored data"
         )
@@ -4694,7 +4708,7 @@ fn r1d_high_rail_partial_straddles_at_the_entry_boundary() {
     let points = matrix_points(
         run_client(
             r#"absent_over_time({env="prod"}[5m] offset -43800h)"#,
-            &range_params_step(S, E, 60 * NS as u64),
+            &range_params_step(START, END, 60 * NS as u64),
             &[],
             &meta_one(),
         )

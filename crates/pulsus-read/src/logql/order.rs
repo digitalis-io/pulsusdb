@@ -82,14 +82,14 @@ pub fn sorted_order_reaches_the_wire(expr: &Expr) -> bool {
     let mut nodes: Vec<MeNode<'_>> = Vec::new();
     walk::postorder_into::<MetricScc>(MeNode::Expr(root), &mut nodes);
     let mut vals: Vec<Verdict> = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        let arity = walk::arity::<MetricScc>(n);
+    for node in nodes {
+        let arity = walk::arity::<MetricScc>(node);
         // Post-order leaves this node's children on the tail of the
         // value stack, in declaration order.
         let at = vals.len() - arity;
-        let v = verdict(n, &vals[at..]);
+        let ordered = verdict(node, &vals[at..]);
         vals.truncate(at);
-        vals.push(v);
+        vals.push(ordered);
     }
     vals.pop().map(|v| v.sorted).unwrap_or(false)
 }
@@ -283,8 +283,8 @@ mod tests {
 
     /// The inner metric expression every row below is built around — one
     /// vector-valued sub-tree, spelled once.
-    const X: &str = r#"sum by (svc) (count_over_time({app="x"}[5m]))"#;
-    const Y: &str = r#"sum by (svc) (count_over_time({app="y"}[5m]))"#;
+    const FIRST: &str = r#"sum by (svc) (count_over_time({app="x"}[5m]))"#;
+    const SECOND: &str = r#"sum by (svc) (count_over_time({app="y"}[5m]))"#;
 
     fn carries(query: &str) -> bool {
         sorted_order_reaches_the_wire(&parse(query).unwrap_or_else(|e| {
@@ -300,12 +300,12 @@ mod tests {
         let mut nodes: Vec<MeNode<'_>> = Vec::new();
         walk::postorder_into::<MetricScc>(MeNode::Expr(root), &mut nodes);
         let mut vals: Vec<Verdict> = Vec::new();
-        for n in nodes {
-            let arity = walk::arity::<MetricScc>(n);
+        for node in nodes {
+            let arity = walk::arity::<MetricScc>(node);
             let at = vals.len() - arity;
-            let v = verdict(n, &vals[at..]);
+            let ordered = verdict(node, &vals[at..]);
             vals.truncate(at);
-            vals.push(v);
+            vals.push(ordered);
         }
         vals.pop().expect("a metric root leaves one verdict")
     }
@@ -317,12 +317,12 @@ mod tests {
     #[test]
     fn the_six_measured_wrapper_queries_carry_the_sort_to_the_wire() {
         for query in [
-            format!(r#"label_replace(sort({X}), "tag", "$1", "svc", "(.*)")"#),
-            format!(r#"label_replace(sort_desc({X}), "tag", "$1", "svc", "(.*)")"#),
-            format!("sort({X}) * 1"),
-            format!("sort_desc({X}) * 1"),
-            format!("sort({X}) + on(svc) ({X} * 0)"),
-            format!("sort_desc({X}) + on(svc) ({X} * 0)"),
+            format!(r#"label_replace(sort({FIRST}), "tag", "$1", "svc", "(.*)")"#),
+            format!(r#"label_replace(sort_desc({FIRST}), "tag", "$1", "svc", "(.*)")"#),
+            format!("sort({FIRST}) * 1"),
+            format!("sort_desc({FIRST}) * 1"),
+            format!("sort({FIRST}) + on(svc) ({FIRST} * 0)"),
+            format!("sort_desc({FIRST}) + on(svc) ({FIRST} * 0)"),
         ] {
             assert!(carries(&query), "{query}");
         }
@@ -339,37 +339,37 @@ mod tests {
         for query in [
             // The reference's own rule says `true` here; ours must not,
             // because what survives is a `HashMap` walk.
-            format!("sum by (svc) (sort({X}))"),
-            format!("topk(2, sort({X}))"),
+            format!("sum by (svc) (sort({FIRST}))"),
+            format!("topk(2, sort({FIRST}))"),
             // A vector lhs: the join ranges IT, and its order is a hash
             // walk.
-            format!("{Y} * sort({X})"),
+            format!("{SECOND} * sort({FIRST})"),
             // `group_right` makes the RHS the many side, so a sorted LHS
             // no longer sets the order. (No parentheses after
             // `group_right`: a parenthesised list there is its INCLUDE
             // labels, not its operand.)
-            format!("sort({X}) + on(svc) group_right {Y}"),
+            format!("sort({FIRST}) + on(svc) group_right {SECOND}"),
             // `or` keeps the lhs order and then appends the rhs's own —
             // which here is a hash walk.
-            format!("sort({X}) or {Y}"),
+            format!("sort({FIRST}) or {SECOND}"),
             r#"variants(sort(count_over_time({app="x"}[5m]))) of ({app="x"}[5m])"#.to_string(),
-            format!("sum({X})"),
+            format!("sum({FIRST})"),
             r#"{app="x"}"#.to_string(),
         ] {
             assert!(!carries(&query), "{query}");
         }
         for query in [
             // A scalar operand is not a non-sorted one.
-            format!("1 * sort({X})"),
-            format!("{Y} + on(svc) group_right sort({X})"),
-            format!("sort({X}) and {Y}"),
-            format!("sort({X}) unless {Y}"),
+            format!("1 * sort({FIRST})"),
+            format!("{SECOND} + on(svc) group_right sort({FIRST})"),
+            format!("sort({FIRST}) and {SECOND}"),
+            format!("sort({FIRST}) unless {SECOND}"),
             // MEASURED, not derived (ruling §2): both stores returned the
             // lhs in order followed by the rhs-only entries in order,
             // 20/20 on 3.7.4 and on 3.4.2.
-            format!("sort({X}) or sort({Y})"),
+            format!("sort({FIRST}) or sort({SECOND})"),
             format!(
-                r#"label_replace(label_replace(sort({X}), "a", "$1", "svc", "(.*)"), "b", "$1", "svc", "(.*)")"#
+                r#"label_replace(label_replace(sort({FIRST}), "a", "$1", "svc", "(.*)"), "b", "$1", "svc", "(.*)")"#
             ),
         ] {
             assert!(carries(&query), "{query}");
@@ -385,9 +385,9 @@ mod tests {
     fn every_vector_aggregation_operator_is_classified() {
         for op in VectorAggOp::ALL {
             let query = if op.takes_param() {
-                format!("{op}(2, sort({X}))")
+                format!("{op}(2, sort({FIRST}))")
             } else {
-                format!("{op}(sort({X}))")
+                format!("{op}(sort({FIRST}))")
             };
             let carrying = matches!(op, VectorAggOp::Sort | VectorAggOp::SortDesc);
             assert_eq!(
@@ -403,9 +403,9 @@ mod tests {
             .iter()
             .filter(|op| {
                 let query = if op.takes_param() {
-                    format!("{op}(2, sort({X}))")
+                    format!("{op}(2, sort({FIRST}))")
                 } else {
-                    format!("{op}(sort({X}))")
+                    format!("{op}(sort({FIRST}))")
                 };
                 carries(&query)
             })
@@ -510,10 +510,10 @@ mod tests {
     #[test]
     fn the_order_survives_a_stack_of_wrappers_and_dies_above_an_aggregation() {
         assert!(carries(&format!(
-            r#"label_replace(sort({X}) * 1, "t", "$1", "svc", "(.*)") + 0"#
+            r#"label_replace(sort({FIRST}) * 1, "t", "$1", "svc", "(.*)") + 0"#
         )));
         assert!(!carries(&format!(
-            r#"label_replace(sum by (svc) (sort({X})) * 1, "t", "$1", "svc", "(.*)") + 0"#
+            r#"label_replace(sum by (svc) (sort({FIRST})) * 1, "t", "$1", "svc", "(.*)") + 0"#
         )));
     }
 }

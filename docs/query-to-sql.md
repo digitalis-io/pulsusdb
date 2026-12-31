@@ -138,18 +138,18 @@ issue #507's two group key statements, whose queries the reduced statement serve
 
 | builder | line | what it reads | when it is used |
 |---|---|---|---|
-| `stage1` | `sql.rs:629` | `log_streams_idx` | every LogQL read. Resolves the selector to fingerprints |
-| `stage2` | `sql.rs:950` | `log_streams` | every LogQL read. Fetches each fingerprint's service and label set |
-| `stage3` | `sql.rs:762` | `log_samples` | a log query whose every stage either compiles to SQL or drops no lines. One statement, with `LIMIT` |
-| `stage3_keyset` | `sql.rs:877` | `log_samples` | a log query with a stage that drops lines after the read. One statement **per page**, each resuming from the previous page's last sort key |
-| `metric_instant` | `sql.rs:1296` | `log_samples` | an instant metric query with no stage beyond a line filter |
-| `metric_range` | `sql.rs:1247` | `log_metrics_<res>` | **no production caller reaches it** — see the note below |
-| `metric_raw_samples` | `sql.rs:1563` | `log_samples` | an instant metric query that must be aggregated in `pulsus-server` |
-| `metric_raw_samples_sliding` | `sql.rs:1390` | `log_samples` | every range metric query that neither of the next two serves, and the whole-query fallback of both |
-| `metric_range_bucketed`, `metric_range_sliding` | `sql.rs:1763`, `sql.rs:1934` | `log_samples` | a range `count_over_time`, `bytes_over_time`, `rate` or `bytes_rate` with no stage beyond a line filter: the first when its range equals its step (issue #507 W2), the second at every other range (issue #624). The same two, under the same rule, for those reducers and `absent_over_time` whose stages are only `drop`, `keep`, label filters and `decolorize` (not under the bytes reducers): the stages run in the engine once per returned `(fingerprint, structured_metadata)` group (issue #624 part 2). And the same two for those five reducers after one `\| regexp` stage that no line rewrite precedes, followed only by those stages (issue #624 part 3a): the statement runs `extractGroups(body, '<re>')` one level under its innermost `SELECT`, and `matched` and the captures the answer can read — every one, unless a parent `sum` keeps only some and no later stage reads the rest — join the group key |
-| `metric_range_reduced` | `sql.rs:2554` | `log_samples` | one of the eleven `\| unwrap` reducers whose pipeline is pushable line filters, at most one `\| json`, `\| logfmt`, `\| regexp` or `\| pattern`, label filters, the `\| unwrap` and label filters, at any range and step (issue #624 parts 4 and 4b). One `SELECT` over the table groups each line once by `(class, metadata key, failed, lo, hi)`; the runs are fanned out to their grid points and each window is reduced in `(timestamp, stream hash, value)` order. The label stages run in the engine once per returned key. An instant query whose plan is client-aggregated takes this statement, or the counting ones above, at one grid point (part 5). Since part 4b the pipeline may hold one `\| json`, `\| logfmt`, `\| regexp` or `\| pattern` before the `\| unwrap`; the run is grouped by the parser's key `pk` as well, and the parser runs in the `SELECT` that reads the table. |
-| `metric_range_rollup` | `sql.rs:3009` | `log_metrics_<res>` | a range `count_over_time`, `bytes_over_time`, `rate` or `bytes_rate` with no stage at all, under an innermost bare `sum` or a `sum by (L)` where no name in `L` starts with `__` or ends with `_extracted` (never `sum without`), whose grid start, step and range are multiples of the rollup resolution (issue #614 part 2). A `sum by (L)` reads the lines instead when a selected stream does not carry every name in `L` as a stream label. Each rollup row is read as two points — the lines exactly on its bucket start (`count_at`, `bytes_at`) at the start, the rest at its end — under `metric_range_sliding`'s grid arithmetic, at any range. Such a query takes neither statement above |
-| `probe` | `sql.rs:748` | `log_streams_idx` | only when the selector contains a regex matcher: a `count()` on one key's index prefix, to order the matchers cheapest-first |
+| `stage1` | `sql.rs:632` | `log_streams_idx` | every LogQL read. Resolves the selector to fingerprints |
+| `stage2` | `sql.rs:953` | `log_streams` | every LogQL read. Fetches each fingerprint's service and label set |
+| `stage3` | `sql.rs:765` | `log_samples` | a log query whose every stage either compiles to SQL or drops no lines. One statement, with `LIMIT` |
+| `stage3_keyset` | `sql.rs:880` | `log_samples` | a log query with a stage that drops lines after the read. One statement **per page**, each resuming from the previous page's last sort key |
+| `metric_instant` | `sql.rs:1299` | `log_samples` | an instant metric query with no stage beyond a line filter |
+| `metric_range` | `sql.rs:1250` | `log_metrics_<res>` | **no production caller reaches it** — see the note below |
+| `metric_raw_samples` | `sql.rs:1566` | `log_samples` | an instant metric query that must be aggregated in `pulsus-server` |
+| `metric_raw_samples_sliding` | `sql.rs:1393` | `log_samples` | every range metric query that neither of the next two serves, and the whole-query fallback of both |
+| `metric_range_bucketed`, `metric_range_sliding` | `sql.rs:1766`, `sql.rs:1937` | `log_samples` | a range `count_over_time`, `bytes_over_time`, `rate` or `bytes_rate` with no stage beyond a line filter: the first when its range equals its step (issue #507 W2), the second at every other range (issue #624). The same two, under the same rule, for those reducers and `absent_over_time` whose stages are only `drop`, `keep`, label filters and `decolorize` (not under the bytes reducers): the stages run in the engine once per returned `(fingerprint, structured_metadata)` group (issue #624 part 2). And the same two for those five reducers after one `\| regexp` stage that no line rewrite precedes, followed only by those stages (issue #624 part 3a): the statement runs `extractGroups(body, '<re>')` one level under its innermost `SELECT`, and `matched` and the captures the answer can read — every one, unless a parent `sum` keeps only some and no later stage reads the rest — join the group key |
+| `metric_range_reduced` | `sql.rs:2559` | `log_samples` | one of the eleven `\| unwrap` reducers whose pipeline is pushable line filters, at most one `\| json`, `\| logfmt`, `\| regexp` or `\| pattern`, label filters, the `\| unwrap` and label filters, at any range and step (issue #624 parts 4 and 4b). One `SELECT` over the table groups each line once by `(class, metadata key, failed, lo, hi)`; the runs are fanned out to their grid points and each window is reduced in `(timestamp, stream hash, value)` order. The label stages run in the engine once per returned key. An instant query whose plan is client-aggregated takes this statement, or the counting ones above, at one grid point (part 5). Since part 4b the pipeline may hold one `\| json`, `\| logfmt`, `\| regexp` or `\| pattern` before the `\| unwrap`; the run is grouped by the parser's key `pk` as well, and the parser runs in the `SELECT` that reads the table. |
+| `metric_range_rollup` | `sql.rs:3014` | `log_metrics_<res>` | a range `count_over_time`, `bytes_over_time`, `rate` or `bytes_rate` with no stage at all, under an innermost bare `sum` or a `sum by (L)` where no name in `L` starts with `__` or ends with `_extracted` (never `sum without`), whose grid start, step and range are multiples of the rollup resolution (issue #614 part 2). A `sum by (L)` reads the lines instead when a selected stream does not carry every name in `L` as a stream label. Each rollup row is read as two points — the lines exactly on its bucket start (`count_at`, `bytes_at`) at the start, the rest at its end — under `metric_range_sliding`'s grid arithmetic, at any range. Such a query takes neither statement above |
+| `probe` | `sql.rs:751` | `log_streams_idx` | only when the selector contains a regex matcher: a `count()` on one key's index prefix, to order the matchers cheapest-first |
 
 **The captures column (issue #624 part 3a).** When the query has a `| regexp` stage that no
 `line_format`, `unpack` or `decolorize` precedes, `stage3`, `stage3_keyset`, `metric_raw_samples` and
@@ -159,11 +159,11 @@ then every distinct tail. The stage reads its element instead of running a regex
 so the captures are the database's on every route: a log query, a page, `/tail`, `/detected_fields`,
 the client-aggregated metric read and its fallbacks. With no such stage every statement is unchanged.
 
-The three statements a plain log query produces, in order. Text from `sql.rs:629`, `:742` and `:829`;
+The three statements a plain log query produces, in order. Text from `sql.rs:632`, `:745` and `:832`;
 the values are those of part 4's corpus.
 
 ```sql
--- emitted today, sql.rs:629 — resolve the selector to fingerprints
+-- emitted today, sql.rs:632 — resolve the selector to fingerprints
 SELECT fingerprint
 FROM log_streams_idx
 WHERE org_id = '' AND month = '2026-09-01'
@@ -173,12 +173,12 @@ HAVING uniqExact(key, val) = 1
 ```
 
 ```sql
--- emitted today, sql.rs:950 — fetch each fingerprint's service and label set
+-- emitted today, sql.rs:953 — fetch each fingerprint's service and label set
 SELECT fingerprint, service, labels FROM log_streams WHERE org_id = '' AND fingerprint IN (18374, 99120)
 ```
 
 ```sql
--- emitted today, sql.rs:762 — read the lines. One statement, with the request limit.
+-- emitted today, sql.rs:765 — read the lines. One statement, with the request limit.
 SELECT fingerprint, timestamp_ns, body, structured_metadata
 FROM log_samples
 PREWHERE service = 'checkout'
@@ -193,7 +193,7 @@ When any stage drops lines after the read, that third statement is replaced by a
 each round resuming from the previous round's last sort key:
 
 ```sql
--- emitted today, sql.rs:877 — one page. The `LIMIT` is the request limit times
+-- emitted today, sql.rs:880 — one page. The `LIMIT` is the request limit times
 -- `reader.logql_pipeline_scan_factor`, so that after the dropping stage has run
 -- the response can still hold `limit` entries.
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -208,7 +208,7 @@ LIMIT 1000
 An instant metric query with no stage beyond a line filter is aggregated by ClickHouse:
 
 ```sql
--- emitted today, sql.rs:1296 — an instant metric query
+-- emitted today, sql.rs:1299 — an instant metric query
 SELECT fingerprint, count() AS n, structured_metadata
 FROM log_samples
 PREWHERE service = 'checkout'
@@ -225,7 +225,7 @@ point and structured-metadata value; `bytes_*` aggregates `sum(length(body))` in
 and `rate`/`bytes_rate` divide by the range in `pulsus-server`:
 
 ```sql
--- emitted today, sql.rs:1763 — count_over_time({service_name="checkout"} |= "x" [1m]), step 1m.
+-- emitted today, sql.rs:1766 — count_over_time({service_name="checkout"} |= "x" [1m]), step 1m.
 -- <lo> is the first grid point minus one step. The bucket is a ceiling onto the query's own grid,
 -- so a row at <lo> + 30s belongs to the window (<lo>, <lo> + 1m].
 SELECT fingerprint, <lo> + intDiv(timestamp_ns - <lo> + <step> - 1, <step>) * <step> AS bucket_ns,
@@ -242,7 +242,7 @@ GROUP BY fingerprint, bucket_ns, structured_metadata
 column and no `LIMIT`, and is aggregated in `pulsus-server`:
 
 ```sql
--- emitted today, sql.rs:1390 — every range metric query neither shape above serves
+-- emitted today, sql.rs:1393 — every range metric query neither shape above serves
 SELECT fingerprint, timestamp_ns, body, structured_metadata
 FROM log_samples
 PREWHERE service = 'checkout'
@@ -252,7 +252,7 @@ ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC
 ```
 
 The `ORDER BY` there is the table's own primary key `(service, fingerprint, timestamp_ns)`, so
-ClickHouse streams the rows and sorts nothing (`crates/pulsus-read/src/logql/sql.rs:1709`).
+ClickHouse streams the rows and sorts nothing (`crates/pulsus-read/src/logql/sql.rs:1712`).
 
 **`metric_range` is unreachable from a request; since issue #614 the rollup has its own statement.**
 `metric_range` renders `intDiv(bucket_ns, <step>) * <step> AS step` over a rollup table, a floor
@@ -278,9 +278,9 @@ stages and collects the ones that become predicates on `body`. `has_unpushed_dro
 
 | stage as written | SQL emitted today | marking and source |
 |---|---|---|
-| `\|= "text"` | `(multiSearchAny(lowerUTF8(body), ['text']) AND body LIKE '%text%')` | *emitted today*, `logql/predicate.rs:1576` via `escape.rs:87`. `%`, `_` and `\` inside the search text are escaped so they match themselves. The lowered-literal check in front is what `idx_body_ngrams` on `lowerUTF8(body)` reads (issue #839); a needle with no run of four characters has none |
+| `\|= "text"` | `(multiSearchAny(lowerUTF8(body), ['text']) AND body LIKE '%text%')` | *emitted today*, `logql/predicate.rs:1580` via `escape.rs:87`. `%`, `_` and `\` inside the search text are escaped so they match themselves. The lowered-literal check in front is what `idx_body_ngrams` on `lowerUTF8(body)` reads (issue #839); a needle with no run of four characters has none |
 | `!= "text"` | `NOT (body LIKE '%text%')` | *emitted today*, `logql/predicate.rs:613` |
-| `\|~ "re"` | `match(body, 're')` | *emitted today*, `logql/predicate.rs:1646`. Not anchored: a LogQL line filter searches for a substring. A pattern that requires a literal run of at least 4 characters is preceded by a lowered-literal check, `(multiSearchAny(lowerUTF8(body), [<runs>]) AND match(body, 'p'))`; `'re'` requires none, so it has no check (issue #839) |
+| `\|~ "re"` | `match(body, 're')` | *emitted today*, `logql/predicate.rs:1650`. Not anchored: a LogQL line filter searches for a substring. A pattern that requires a literal run of at least 4 characters is preceded by a lowered-literal check, `(multiSearchAny(lowerUTF8(body), [<runs>]) AND match(body, 'p'))`; `'re'` requires none, so it has no check (issue #839) |
 | `!~ "re"` | `NOT (match(body, 're'))` | *emitted today*, `logql/predicate.rs:613` |
 | `\|= "a" or "b"` | `((body LIKE '%a%') OR (body LIKE '%b%'))`, each alternative behind its own check where it has one | *emitted today*, `logql/predicate.rs:592`. A filter with one value is not wrapped, so its text is unchanged |
 | `\|= ip("10.0.0.0/8")` | none | *evaluated after the read*. `is_pushable_line_filter` returns `false` (`plan.rs:4456`), the stage is skipped, and **the walk continues** — a later literal filter still compiles. What holds it back is pruning, not information — §5.1 |
@@ -291,7 +291,7 @@ stages and collects the ones that become predicates on `body`. `has_unpushed_dro
 | `\| level="error"` | none | *evaluated after the read*, `plan.rs:1786`. Also makes `has_unpushed_dropping_stage` return `true` (`plan.rs:1743`), which turns the read into a page loop |
 | `\| line_format "…"` | none | *evaluated after the read*, `plan.rs:1786`. **Ends the line-filter walk** (`plan.rs:4166`), so every line filter after it is evaluated after the read too |
 | `\| label_format k="…"` | none | *evaluated after the read*, `plan.rs:1790` |
-| `\| unwrap x` | none, except in the reduced statement | *evaluated after the read*, `plan.rs:1769`. In a bare log query it is a `400` — see part 6. **One exception** (issue #624 parts 4 and 4b): with no parser `x` is read from structured metadata, and after one parser from the parser's output, and converted in the statement, `reduced_conversion_columns` (`sql.rs:2138`). With a parser, a line whose structured metadata holds `x` fails the reduced statement with code 395 and the query takes today's route; a stream label `x` is read before both. |
+| `\| unwrap x` | none, except in the reduced statement | *evaluated after the read*, `plan.rs:1769`. In a bare log query it is a `400` — see part 6. **One exception** (issue #624 parts 4 and 4b): with no parser `x` is read from structured metadata, and after one parser from the parser's output, and converted in the statement, `reduced_conversion_columns` (`sql.rs:2141`). With a parser, a line whose structured metadata holds `x` fails the reduced statement with code 395 and the query takes today's route; a stream label `x` is read before both. |
 | `\| unpack` | none | *evaluated after the read*, `plan.rs:1770`. Ends the line-filter walk, `plan.rs:4166` |
 | `\| decolorize` | none | *evaluated after the read*, `plan.rs:1772`. Ends the line-filter walk, `plan.rs:4166` |
 | `\| drop a, b` | none | *evaluated after the read*, `plan.rs:1772` |
@@ -305,24 +305,24 @@ The other six stage kinds are evaluated after the read on every LogQL route.
 ### 1.3 LogQL — the parts that are not stages
 
 The window, the aggregation levels, the ordering, the limit and the response are not `Stage`
-variants. They are fields of `LogRange` (`ast.rs:2363`) and `MetricExpr` (`ast.rs:945`), or they
+variants. They are fields of `LogRange` (`ast.rs:2366`) and `MetricExpr` (`ast.rs:948`), or they
 come from the request.
 
 | part | SQL emitted today | marking and source |
 |---|---|---|
-| the `[5m]` window | `timestamp_ns > <grid_start - 5m> AND timestamp_ns <= <end>` | *emitted today*, `sql.rs:1318`. The window widens to cover the first grid point. On the raw read there is **no bucket column at all**; on the two lowered reads where the range equals the step, the same bound carries the bucket column `<lo> + intDiv(timestamp_ns - <lo> + <step> - 1, <step>) * <step>` (§1.1); on the sliding read (`sql.rs:1934`), at every other range, it carries `lo` and `hi`, the first and last grid index whose window holds the line |
-| `count_over_time`, instant | `count()` | *emitted today*, `sql.rs:111`, through `metric_instant` (`sql.rs:1296`) |
+| the `[5m]` window | `timestamp_ns > <grid_start - 5m> AND timestamp_ns <= <end>` | *emitted today*, `sql.rs:1321`. The window widens to cover the first grid point. On the raw read there is **no bucket column at all**; on the two lowered reads where the range equals the step, the same bound carries the bucket column `<lo> + intDiv(timestamp_ns - <lo> + <step> - 1, <step>) * <step>` (§1.1); on the sliding read (`sql.rs:1937`), at every other range, it carries `lo` and `hi`, the first and last grid index whose window holds the line |
+| `count_over_time`, instant | `count()` | *emitted today*, `sql.rs:111`, through `metric_instant` (`sql.rs:1299`) |
 | `bytes_over_time`, instant | `sum(length(body))` | *emitted today*, `sql.rs:111` |
-| `count_over_time`, range | `count() AS n`, per grid point | *emitted today* when no stage goes beyond a line filter — `metric_range_bucketed` (`sql.rs:1763`) when the range equals the step, `metric_range_sliding` (`sql.rs:1934`) at every other range; `bytes_over_time`, `rate` and `bytes_rate` take the same statements. With no stage at all, under an innermost bare `sum` or a `sum by (L)` where no name in `L` starts with `__` or ends with `_extracted` (never `sum without`), and with grid start, step and range multiples of the rollup resolution, `metric_range_rollup` (`sql.rs:3009`) reads the rollup instead, unless a selected stream does not carry every name in `L` as a stream label (issue #614 part 2). Otherwise *evaluated after the read* over the raw scan (`plan.rs:2478`) |
-| any `_over_time` with `\| unwrap` | each window's reducer, for eleven, in the reduced statement | *emitted today* (issue #624 parts 4 and 4b) for `sum_`, `avg_`, `min_`, `max_`, `stddev_`, `stdvar_`, `quantile_`, `first_`, `last_over_time`, `rate` and `rate_counter` with no parser, or after one `\| json`, `\| logfmt`, `\| regexp` or `\| pattern` — `metric_range_reduced` (`sql.rs:2554`): `arrayCumSum`, the reference's `avg_over_time` recurrence as an `arrayFold`, `varPopStable`, the quantile's ceiling index, `min`/`max` of `(timestamp, stream hash, value)` for first and last, and the reset-aware increase `rate_counter` extrapolates in the engine. Every other chain is *evaluated after the read*, `plan.rs:1769` |
+| `count_over_time`, range | `count() AS n`, per grid point | *emitted today* when no stage goes beyond a line filter — `metric_range_bucketed` (`sql.rs:1766`) when the range equals the step, `metric_range_sliding` (`sql.rs:1937`) at every other range; `bytes_over_time`, `rate` and `bytes_rate` take the same statements. With no stage at all, under an innermost bare `sum` or a `sum by (L)` where no name in `L` starts with `__` or ends with `_extracted` (never `sum without`), and with grid start, step and range multiples of the rollup resolution, `metric_range_rollup` (`sql.rs:3014`) reads the rollup instead, unless a selected stream does not carry every name in `L` as a stream label (issue #614 part 2). Otherwise *evaluated after the read* over the raw scan (`plan.rs:2478`) |
+| any `_over_time` with `\| unwrap` | each window's reducer, for eleven, in the reduced statement | *emitted today* (issue #624 parts 4 and 4b) for `sum_`, `avg_`, `min_`, `max_`, `stddev_`, `stdvar_`, `quantile_`, `first_`, `last_over_time`, `rate` and `rate_counter` with no parser, or after one `\| json`, `\| logfmt`, `\| regexp` or `\| pattern` — `metric_range_reduced` (`sql.rs:2559`): `arrayCumSum`, the reference's `avg_over_time` recurrence as an `arrayFold`, `varPopStable`, the quantile's ceiling index, `min`/`max` of `(timestamp, stream hash, value)` for first and last, and the reset-aware increase `rate_counter` extrapolates in the engine. Every other chain is *evaluated after the read*, `plan.rs:1769` |
 | `absent_over_time` | `count()`, per grid point | *emitted today* (issue #624 part 2): the counting statement's rows say which windows hold a line, and the answer is 1 at every grid point no counted row covers |
 | `sum by (level) (…)` | none | *evaluated after the read*. `has_grouping` forces the client path (`plan.rs:2946`) |
 | `topk(k, …)`, `bottomk(k, …)`, `approx_topk(k, …)`, `sort(…)`, `sort_desc(…)` | none | *evaluated after the read*. The planner records the chain on `MetricPlan::vector_aggs` (`plan.rs:363`) and nothing reads it when deciding what to lower — `bucketed_range` (`plan.rs:3137`) does not consult it — so no statement on any route carries the selection. `pulsus-server` applies it to the result the read produced: `post_agg.rs:1042` sends a matrix to `select_k_range` (`:807`), `post_agg.rs:1110` sends a vector to `select_k_instant` (`:858`), and `approx_topk` goes to `approx_topk_instant` (`post_agg.rs:983`). Applied at `logql/exec/metric.rs:591` (the bucketed range read), `logql/exec/metric_routes.rs:416` (the client-aggregated range read, where the INNERMOST selection is folded at the leaf over the same rows instead — `client_agg.rs:2207`, `logql/fold.rs:543`), `logql/exec/metric.rs:344` (instant) and `logql/exec/query.rs:212` (a binary or `variants` tree). **One refusal:** `approx_topk` on a range query is a `400` at plan time, `count min sketches are only supported on instant queries` (`plan.rs:1569`). §2.8's LogQL56 carries the statement the range form issues |
 | `label_replace(…)` | none | *evaluated after the read* |
-| ordering, log query | `ORDER BY timestamp_ns DESC, fingerprint DESC, cityHash64(body) DESC, body DESC` | *emitted today*, `sql.rs:788`. All four columns follow the request direction. The four-column key is what makes rows that share a timestamp come back in the same order every run |
-| ordering, range metric query | `ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC` on the raw read; none on the two lowered reads | *emitted today*, `crates/pulsus-read/src/logql/sql.rs:1709`. This is the table's own primary key, so ClickHouse streams the rows and sorts nothing. The lowered reads return groups, which the reader folds without an order |
-| `limit=100`, log query | `LIMIT 100` | *emitted today*, `sql.rs:789`. Present only when no stage drops lines after the read; otherwise the page loop asks for `limit × reader.logql_pipeline_scan_factor` rows a page (`plan.rs:1696`) |
-| limit, metric query | none | *emitted today* — deliberately no `LIMIT`: an aggregation must see every matching line or stop on the byte budget, never silently cut (`metric_raw_samples_sliding`, `crates/pulsus-read/src/logql/sql.rs:1626-1689`, appends none) |
+| ordering, log query | `ORDER BY timestamp_ns DESC, fingerprint DESC, cityHash64(body) DESC, body DESC` | *emitted today*, `sql.rs:791`. All four columns follow the request direction. The four-column key is what makes rows that share a timestamp come back in the same order every run |
+| ordering, range metric query | `ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC` on the raw read; none on the two lowered reads | *emitted today*, `crates/pulsus-read/src/logql/sql.rs:1712`. This is the table's own primary key, so ClickHouse streams the rows and sorts nothing. The lowered reads return groups, which the reader folds without an order |
+| `limit=100`, log query | `LIMIT 100` | *emitted today*, `sql.rs:792`. Present only when no stage drops lines after the read; otherwise the page loop asks for `limit × reader.logql_pipeline_scan_factor` rows a page (`plan.rs:1696`) |
+| limit, metric query | none | *emitted today* — deliberately no `LIMIT`: an aggregation must see every matching line or stop on the byte budget, never silently cut (`metric_raw_samples_sliding`, `crates/pulsus-read/src/logql/sql.rs:1629-1692`, appends none) |
 | the response | none | *evaluated after the read* |
 
 ### 1.4 TraceQL — the statements a search request produces
@@ -578,7 +578,7 @@ every `LIMIT` refuses unless the predicate so far means exactly what the query m
 | `\| label_format dst="text"` | none; `dst` compiles against the literal `'text'` | **decided here**. A later filter on `dst` compares two constants, which ClickHouse folds before reading a row |
 | `\| label_format dst="{{…}}"` | none | *evaluated after the read*. The same Go text/template as `\| line_format`, so the same unwritten translation and the same measured analogue disagreements, plus one this row has and that one does not: a template that fails while rendering a **label** makes the whole request `400` with a `TemplateFormatErr`, and an expression in a `SELECT` list produces a value (§5.1, rows 1 and 2) |
 | `\| unwrap x` | the sample value becomes the column expression that `x` compiles against — `JSONExtractFloat(body, 'x')` after `\| json` | *from the design*, `docs/query-lowering.md:1053`; the expression **decided here**, §2.7.1 |
-| `\| unwrap duration(x)`, `\| unwrap bytes(x)` | the reference's grammar, in the reduced statement (issue #624 part 4) | *emitted today* with no parser: `reduced_conversion_columns` (`sql.rs:2138`) decides the text Go's `time.ParseDuration` and `humanize.ParseBytes` accept, and computes the reference's value; a text outside that grammar fails the statement and the query takes today's route. Otherwise *evaluated after the read*. ClickHouse **does** have a function for each — measured on 26.3.29.7, `parseTimeDelta('1h30m')` is `5400` and `parseReadableSize('4KiB')` is `4096` — but neither is the reference's parser, and a sample value feeds an aggregate, so rule B requires an exact answer rather than a close one. §5.1 gives the measured disagreements |
+| `\| unwrap duration(x)`, `\| unwrap bytes(x)` | the reference's grammar, in the reduced statement (issue #624 part 4) | *emitted today* with no parser: `reduced_conversion_columns` (`sql.rs:2141`) decides the text Go's `time.ParseDuration` and `humanize.ParseBytes` accept, and computes the reference's value; a text outside that grammar fails the statement and the query takes today's route. Otherwise *evaluated after the read*. ClickHouse **does** have a function for each — measured on 26.3.29.7, `parseTimeDelta('1h30m')` is `5400` and `parseReadableSize('4KiB')` is `4096` — but neither is the reference's parser, and a sample value feeds an aggregate, so rule B requires an exact answer rather than a close one. §5.1 gives the measured disagreements |
 | `\| unpack` | `if(JSONHas(body,'_entry'), JSONExtractString(body,'_entry'), body)` | *from the design*, fixed at `docs/query-lowering.md:797`. A later line filter compiles against this expression |
 | `\| decolorize` | `replaceRegexpAll(body, '\x1B\[[0-9;]*m', '')` | *from the design*, fixed at `docs/query-lowering.md:796`. **See part 7's last row:** the reference tests a following line filter against the **raw** line, and this expression would make us test the rewritten one |
 | `\| drop a, b` | removes `a` and `b` from the known column set; contributes no SQL of its own | *from the design*, `docs/query-lowering.md:1056`. A later filter on a removed name is evaluated after the read; every other name is untouched, which is §2.8's LogQL50 |
@@ -594,7 +594,7 @@ every `LIMIT` refuses unless the predicate so far means exactly what the query m
 | `bytes_over_time`, range | `sum(length(body))` grouped by the bucket column | *from the design*, the same row |
 | `sum_over_time(… \| unwrap x …)` | `sum(<the expression x resolves to>)` | *from the design*, `docs/query-lowering.md:1053` and `:1059`. Reachable only once `unwrap`'s column expression is determined |
 | `absent_over_time` | none | *never becomes SQL*, `docs/query-lowering.md:1064` |
-| `sum by (env) (…)`, `env` a stream label | `transform(fingerprint, [<fps>], [<env's value for each>], '') AS g0`, added to the `GROUP BY` | **decided here**, §2.7.2. The values come from the second statement, which has already read every selected stream's label set (`sql.rs:950`), so the group key is a lookup in a literal array — no extra read, no per-row parsing. Worked in §2.8's LogQL55 |
+| `sum by (env) (…)`, `env` a stream label | `transform(fingerprint, [<fps>], [<env's value for each>], '') AS g0`, added to the `GROUP BY` | **decided here**, §2.7.2. The values come from the second statement, which has already read every selected stream's label set (`sql.rs:953`), so the group key is a lookup in a literal array — no extra read, no per-row parsing. Worked in §2.8's LogQL55 |
 | `sum by (k) (…)`, `k` a structured-metadata key | `JSONExtractString(structured_metadata, 'k') AS g0` | **decided here**, §2.7.2 |
 | `sum by (level) (…)`, `level` a parsed label | none | *evaluated after the read*. A group key must reproduce the label's text exactly: a filter may be wider than the query, a group key may not, because a wrong key is a wrong series name. **The number-rendering reason this cell used to give is false** — `simpleJSONExtractRaw('{"c":31.0}','c')` is `31.0`, the reference's own bytes (measured, 26.3.29.7). What is open is a key expression exact in general; §5.1 lists the shapes where each function tried still disagrees |
 | `topk(3, …)` | `ORDER BY bucket_ns ASC, n DESC, g0 ASC` then `LIMIT 3 BY bucket_ns`, over the first level wrapped in a subquery | **decided here**, §2.7.2. `LIMIT n BY` is ClickHouse's own "n rows per group", so the second level is one more statement layer rather than a second read — ADR 0008 D1's wrap. Worked in §2.8's LogQL56, which has a genuine tie the reference breaks the same way. **No code produces this text.** Today the second level is *evaluated after the read*: the planner records it on `MetricPlan::vector_aggs` (`plan.rs:363`) and `pulsus-server` applies it to the result — `post_agg.rs:1042` sends a matrix to `select_k_range` (`:807`) and `post_agg.rs:1110` sends a vector to `select_k_instant` (`:858`). §1.3's row carries the five call sites and the one refusal. |
@@ -809,7 +809,7 @@ only ever **adds** lines.
 label of that name**. If one does, the stream's own label wins and the parsed value is renamed
 (`labels.rs:328`), so a predicate over the line would drop lines the answer keeps. The label sets of
 every selected stream are already in hand when the third statement is built — the second statement
-fetched them (`crates/pulsus-read/src/logql/sql.rs:950`) — so this costs no extra read.
+fetched them (`crates/pulsus-read/src/logql/sql.rs:953`) — so this costs no extra read.
 
 **What none of this buys.** No skip index prunes a predicate over a parsed field. Measured with
 `EXPLAIN indexes=1` over 3,000,000 rows on the container: for
@@ -821,8 +821,8 @@ measured in §2.8: the page loop shrinks.
 #### 2.7.1 LogQL — every stage kind
 
 `<start>`, `<end>` are the window bounds in nanoseconds; `<fps>` the resolved fingerprint list.
-"third statement" means the read of `log_samples` — `stage3` (`sql.rs:762`) when nothing drops lines
-after the read, `stage3_keyset` (`sql.rs:877`) when something does.
+"third statement" means the read of `log_samples` — `stage3` (`sql.rs:765`) when nothing drops lines
+after the read, `stage3_keyset` (`sql.rs:880`) when something does.
 
 | stage as written | the fragment it contributes | where it lands | what the database does less of |
 |---|---|---|---|
@@ -1039,16 +1039,16 @@ nothing and reads fewer rows; it simply keeps paging.
 | part | the fragment it contributes | where it lands | what the database does less of |
 |---|---|---|---|
 | the `[5m]` window, as a bucket | `<lo> + intDiv(timestamp_ns - <lo> + <step> - 1, <step>) * <step> AS bucket_ns` | the `SELECT` list and the `GROUP BY` | **decided here.** It rounds a timestamp **up** to the next grid point, which is what the reference's half-open interval `(g - range, g]` requires; a rounding-down expression puts an entry at `g + 30s` in bucket `g` and is wrong, which is why part 4's LogQL33 states the rule as four input/output pairs. The numerator is positive on every row the statement can read, because the statement's own lower bound is `timestamp_ns > <lo>`, so the integer division needs no sign handling. Executed: the four pairs come out `G`, `G`, `G+60s`, `G+60s` as required. **Compiles only when the range is at most the step.** With a range under the step the statement also carries `AND timestamp_ns > bucket_ns - <range>` to drop the gaps between windows; with a range over the step one entry belongs to several buckets and no single column can say which |
-| `count_over_time`, range | `count() AS n`, with `bucket_ns`, `fingerprint` and `structured_metadata` in the `GROUP BY` | `SELECT` and `GROUP BY` | *from the design*, `docs/query-lowering.md:1064`. `fingerprint` and `structured_metadata` are in the grouping because they are what a series is identified by — the same pair the shipped instant-query builder groups on (`sql.rs:1296`). This is the change that stops every range metric query shipping raw lines: today one statement returns every matching line with no aggregation and no `LIMIT` (`crates/pulsus-read/src/logql/sql.rs:1635`) |
+| `count_over_time`, range | `count() AS n`, with `bucket_ns`, `fingerprint` and `structured_metadata` in the `GROUP BY` | `SELECT` and `GROUP BY` | *from the design*, `docs/query-lowering.md:1064`. `fingerprint` and `structured_metadata` are in the grouping because they are what a series is identified by — the same pair the shipped instant-query builder groups on (`sql.rs:1299`). This is the change that stops every range metric query shipping raw lines: today one statement returns every matching line with no aggregation and no `LIMIT` (`crates/pulsus-read/src/logql/sql.rs:1638`) |
 | `bytes_over_time`, range | `sum(length(body)) AS n` | as above | *from the design*. `length` counts bytes, which part 4's LogQL36 pins with a two-byte `é` |
 | `sum_over_time(… \| unwrap x …)` | `sum(<x's expression>) AS n` | as above | *from the design*, `docs/query-lowering.md:1053`. `\| unwrap x` now has an expression, and the conditions an aggregate over it must meet are in that row of §2.7.1 — they are not weakened here |
 | `absent_over_time` | `count() AS n`, as `count_over_time` | as above | *emitted today* (issue #624 part 2): presence is a count above zero, and the answer is 1 at every grid point no counted row covers |
-| `sum by (k) (…)`, `k` a stream label | `transform(fingerprint, [<fps>], [<the value of k for each>], '') AS g0`, added to the `GROUP BY` | `SELECT` and `GROUP BY` | **decided here.** The values come from the second statement, which has already read every selected stream's label set (`sql.rs:950`), so the group key costs no extra read and no per-row parsing — it is a lookup in a literal array. Exact, because a structured-metadata key that collides with a stream label is renamed and can never overwrite it (`labels.rs:328`). Requires `k` to be a label of **every** selected stream |
+| `sum by (k) (…)`, `k` a stream label | `transform(fingerprint, [<fps>], [<the value of k for each>], '') AS g0`, added to the `GROUP BY` | `SELECT` and `GROUP BY` | **decided here.** The values come from the second statement, which has already read every selected stream's label set (`sql.rs:953`), so the group key costs no extra read and no per-row parsing — it is a lookup in a literal array. Exact, because a structured-metadata key that collides with a stream label is renamed and can never overwrite it (`labels.rs:328`). Requires `k` to be a label of **every** selected stream |
 | `sum by (k) (…)`, `k` a structured-metadata key | `JSONExtractString(structured_metadata, 'k') AS g0` | `SELECT` and `GROUP BY` | **decided here.** Same reasoning as the structured-metadata label filter above: a stored column, our own encoding, an exact extraction |
 | `sum by (k) (…)`, `k` a parsed label | | — | *evaluated after the read*. A group key must reproduce the label's text exactly: a filter may be wider than the query, a group key may not, because a wrong key is a wrong series name. **The reason this cell used to give is false.** `JSONExtractString('{"c":31.0}','c')` is `31` and `JSONExtractRaw` is also `31`, but `simpleJSONExtractRaw('{"c":31.0}','c')` is `31.0` — the reference's own bytes (measured, 26.3.29.7). The claim was about all ClickHouse expressions and was checked against two. What is open is a key expression exact in general; §5.1 lists the shapes where each function tried still disagrees |
 | `topk(k, …)` | `ORDER BY bucket_ns ASC, n DESC, g0 ASC` then `LIMIT <k> BY bucket_ns`, over the first level wrapped in a subquery — `n` is the first level's count column | the outer statement | **decided here.** `LIMIT n BY` is ClickHouse's own "n rows per group" clause, so a second aggregation level is one more statement layer rather than a second read — ADR 0008 D1's wrap, which is measured to cost nothing. Executed against part 4.1's corpus: `topk(2, sum by (service_name) (count_over_time({env="prod"}[1m])))` has a genuine tie at 3 between `edge` and `ipcase`, the reference returns `edge`, and `g0 ASC` returns `edge`. Reachable only when the first level compiled. **No code produces this text.** Today the second level is *evaluated after the read*: the planner records it on `MetricPlan::vector_aggs` (`plan.rs:363`) and `pulsus-server` applies it to the result — `post_agg.rs:1042` sends a matrix to `select_k_range` (`:807`) and `post_agg.rs:1110` sends a vector to `select_k_instant` (`:858`). §1.3's row carries the five call sites and the one refusal. |
 | `label_replace(…)` | none | — | *evaluated after the read*, `docs/query-lowering.md:1066` |
-| ordering | `ORDER BY timestamp_ns …, fingerprint …, cityHash64(body) …, body …` | `ORDER BY` | *emitted today*, `sql.rs:788` |
+| ordering | `ORDER BY timestamp_ns …, fingerprint …, cityHash64(body) …, body …` | `ORDER BY` | *emitted today*, `sql.rs:791` |
 | `limit=100` | `LIMIT 100` | `LIMIT` | *emitted today*. **Whether a compiled filter brings the limit with it is decided by LogQL's own compiler**, in `plan.rs`, where `has_unpushed_dropping_stage` sets `fetch_until_limit` today (§10's answered open question 5). A filter over a **parser-produced** name keeps lines SQL cannot decide — its predicate carries the guards part 2.7 puts on it — so rule B refuses a `LIMIT` over a set wider than the query and the read stays the over-fetch page loop it is today, with a denser page. A filter whose SQL means exactly the filter — a structured-metadata key, or a `\| regexp` capture-group comparison over a name no selected stream carries — lets the `LIMIT` compile, and the read is one statement. **The structured-metadata half is emitted since issue #544** (§2.7.4): measured on 3,000,000 rows for a single-row `trace_id` lookup, 3,001 statements and 460,676,744 bytes on the metered hop become 1 and 1,536, and the rows read in the database fall from 4,541,308,032 to 3,000,000 — §2.7.4 carries the command and the settings. It reverts to the page loop, with the same answer, on the two fallbacks §2.7.4 states: rendered fragments over `MAX_METADATA_FRAGMENT_BYTES`, and a selected stream carrying both `k` and `k` without its `_extracted` suffix as labels — the double collision, where the renamed pair overwrites the stream label of that name. The TraceQL core calls the same property `Fidelity` (`docs/query-lowering.md` §2.7.7); LogQL's compiler does not use that type |
 | the response | none | — | *evaluated after the read* |
 
@@ -1104,7 +1104,7 @@ removed and no other edit** — the same instance and the same rule as part 4.1.
 what the statement returned when it was run, so the two can be compared: the statement's rows must
 **contain** the answer's rows, and `pulsus-server` removes any extra.
 
-The first statement (`sql.rs:629`) and the second (`sql.rs:950`) are unchanged by all of this and
+The first statement (`sql.rs:632`) and the second (`sql.rs:953`) are unchanged by all of this and
 are not repeated per entry.
 
 #### LogQL45 — a parser, a filter on a parsed name, and a line filter after both
@@ -1359,7 +1359,7 @@ of only the flattering cases is how a design gets believed without being checked
 `colors` line into `upstream ok after retry` — but it must not be used yet.
 
 ```sql
--- unchanged from today, sql.rs:877. No body term.
+-- unchanged from today, sql.rs:880. No body term.
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
 FROM log_samples
 PREWHERE service = 'colors'
@@ -1441,7 +1441,7 @@ Returned `1788256800000000000 → 1` and `1788256860000000000 → 2`. **The answ
 ```
 
 **What it avoids.** Everything. Today this query reads every matching line over the whole window
-with no aggregation, no bucket column and no `LIMIT` (`sql.rs:1390`), and counts them in
+with no aggregation, no bucket column and no `LIMIT` (`sql.rs:1393`), and counts them in
 `pulsus-server`; the number of rows crossing the network is the number of log lines. After, it is
 the number of buckets — here two rows instead of three. Measured on the container over 3,000,000
 rows, a window holding 192,956 matching lines: today's shape returns **192,956 rows and reads
@@ -1480,7 +1480,7 @@ Returned `1788256800000000000 | prod | 3`. **The answer must be `200`:**
 
 **What it avoids.** The group key is a lookup in a literal array, not a parse: the values come from
 the second statement, which read every selected stream's label set before this one was built
-(`sql.rs:950`). No column beyond the ordering key and `body`'s absence from the projection means the
+(`sql.rs:953`). No column beyond the ordering key and `body`'s absence from the projection means the
 body is never read at all for a plain `count_over_time` — the projection here is three expressions
 over `timestamp_ns` and `fingerprint`.
 
@@ -1535,7 +1535,7 @@ statements are unchanged and are not repeated here — and the bare
 `sort_desc(…)` send the same bytes, which is the whole claim of §1.3's row:
 
 ```sql
--- emitted today, sql.rs:1763; fingerprints elided as <fps> and the SELECT list
+-- emitted today, sql.rs:1766; fingerprints elided as <fps> and the SELECT list
 -- wrapped over three lines. No other edit
 SELECT fingerprint,
        1788256140000000000 + intDiv(timestamp_ns - 1788256140000000000 + 60000000000 - 1, 60000000000) * 60000000000 AS bucket_ns,
@@ -1596,7 +1596,7 @@ line that is not JSON never crosses the network.
 stop at the first refusal.
 
 ```sql
--- emitted today, sql.rs:877; executed on 26.3.17.110
+-- emitted today, sql.rs:880; executed on 26.3.17.110
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
 FROM log_samples
 PREWHERE service = 'ipcase'
@@ -1999,7 +1999,7 @@ sequenceDiagram
   PL->>EN2: the steps: source, each stage in order, window, ordering, limit, response
   EN2->>EN2: per step: can it compile? then either add SQL or record its effect
   EN2-->>SQ: the accumulated clauses + one decision per step
-  SQ-->>PL: statement 1 (sql.rs:629), statement 2 (sql.rs:950), statement 3 (sql.rs:762)
+  SQ-->>PL: statement 1 (sql.rs:632), statement 2 (sql.rs:953), statement 3 (sql.rs:765)
   PL-->>H: the plan
   H->>CH: statement 1, then 2, then 3
   CH-->>H: fingerprints, then labels, then sample rows
@@ -2268,7 +2268,7 @@ entry; one matching substrings returns two.
 **Note the escaped underscore in the pattern.** `_` is a single-character wildcard in SQL `LIKE`, so
 `escape.rs:93` writes it `\\_`. Without that escape the pattern also matches `CONNXREFUSED`.
 
-**SQL today** — one statement, `sql.rs:762`. The filter is the only stage, so nothing drops lines after the read and `has_unpushed_dropping_stage` is `false` (`plan.rs:1725`).
+**SQL today** — one statement, `sql.rs:765`. The filter is the only stage, so nothing drops lines after the read and `has_unpushed_dropping_stage` is `false` (`plan.rs:1725`).
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2299,7 +2299,7 @@ ClickHouse genuinely executes this predicate.
 {service_name="checkout"} |= "06Q924X3qTas"
 ```
 
-**SQL today** — one statement, `sql.rs:762`.
+**SQL today** — one statement, `sql.rs:765`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2329,7 +2329,7 @@ so its pattern is unescaped — the contrast with LogQL1 is the point.
 {service_name="checkout"} |~ "CONN_REFUSED"
 ```
 
-**SQL today** — one statement, `sql.rs:762`. Not anchored, and **not** underscore-escaped: `_` is an ordinary character in a regular expression (`logql/predicate.rs:1646`, `escape.rs:165-172`).
+**SQL today** — one statement, `sql.rs:765`. Not anchored, and **not** underscore-escaped: `_` is an ordinary character in a regular expression (`logql/predicate.rs:1650`, `escape.rs:165-172`).
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2360,7 +2360,7 @@ kind of query that was answering wrongly before issue #450.
 {service_name="checkout"} != "CONN_REFUSED"
 ```
 
-**SQL today** — one statement, `sql.rs:762`. `logql/predicate.rs:613` wraps the positive predicate.
+**SQL today** — one statement, `sql.rs:765`. `logql/predicate.rs:613` wraps the positive predicate.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2390,7 +2390,7 @@ the exclusion directly. These two entries plus LogQL1's two are the whole four-e
 {service_name="checkout"} |= ""
 ```
 
-**SQL today** — one statement, `sql.rs:762`. `ch_like_contains("")` renders `'%%'`; the case is pinned at `logql/predicate.rs:2778`.
+**SQL today** — one statement, `sql.rs:765`. `ch_like_contains("")` renders `'%%'`; the case is pinned at `logql/predicate.rs:2784`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2420,7 +2420,7 @@ value as an error would return `400`; one emitting `body LIKE ''` would return z
 {service_name="checkout"} |= "CONN" or "06Q924X3qTas"
 ```
 
-**SQL today** — one statement, `sql.rs:762`. Each alternative is wrapped and the group is wrapped again (`logql/predicate.rs:592-611`).
+**SQL today** — one statement, `sql.rs:765`. Each alternative is wrapped and the group is wrapped again (`logql/predicate.rs:592-611`).
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2450,7 +2450,7 @@ first alternative matches two entries and the second a third.
 {service_name="checkout"} != "CONN" or "06Q924X3qTas"
 ```
 
-**SQL today** — one statement, `sql.rs:762`. `logql/predicate.rs:613` wraps the **whole group**, not each alternative.
+**SQL today** — one statement, `sql.rs:765`. `logql/predicate.rs:613` wraps the **whole group**, not each alternative.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2480,7 +2480,7 @@ joining them with `OR` returns three entries instead of one.
 {service_name="edge"} |= "%"
 ```
 
-**SQL today** — one statement, `sql.rs:762`. `escape.rs:92` writes `%` as `\\%`.
+**SQL today** — one statement, `sql.rs:765`. `escape.rs:92` writes `%` as `\\%`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2510,7 +2510,7 @@ entries instead of one.
 {service_name="edge"} |= "_"
 ```
 
-**SQL today** — one statement, `sql.rs:762`. `escape.rs:93` writes `_` as `\\_`.
+**SQL today** — one statement, `sql.rs:765`. `escape.rs:93` writes `_` as `\\_`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2540,7 +2540,7 @@ three `edge` entries. Only `100% cpu on node_7` holds a literal underscore.
 {service_name="edge"} |= "node_7"
 ```
 
-**SQL today** — one statement, `sql.rs:762`.
+**SQL today** — one statement, `sql.rs:765`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2570,7 +2570,7 @@ The value that made an earlier token-based prefilter fail the query outright wit
 {service_name="edge"} |= "café"
 ```
 
-**SQL today** — one statement, `sql.rs:762`. `é` is the two bytes `c3 a9` and passes through `escape.rs:94` unchanged.
+**SQL today** — one statement, `sql.rs:765`. `é` is the two bytes `c3 a9` and passes through `escape.rs:94` unchanged.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2602,7 +2602,7 @@ against a corpus whose accent was written the other way returned zero for this q
 {service_name="edge"} |~ "caf."
 ```
 
-**SQL today** — one statement, `sql.rs:762`.
+**SQL today** — one statement, `sql.rs:765`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2633,7 +2633,7 @@ renders exactly as written (`escape.rs:167-170`).
 {service_name="ipcase"} |= ip("10.0.0.0/8")
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`, with **no `body` term at all**. `is_pushable_line_filter` is `false` (`plan.rs:4456`), so `compile_line_filters` skips it; `has_unpushed_dropping_stage` returns `true` (`plan.rs:1747`), so the read becomes a page loop.
+**SQL today** — one statement per page, `sql.rs:880`, with **no `body` term at all**. `is_pushable_line_filter` is `false` (`plan.rs:4456`), so `compile_line_filters` skips it; `has_unpushed_dropping_stage` returns `true` (`plan.rs:1747`), so the read becomes a page loop.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -2668,7 +2668,7 @@ An implementation emitting any `body` predicate here drops entries the evaluator
 and the second must be skipped. Ending the walk at the second turns one statement into a page loop
 over every line in the window.
 
-**SQL today** — one statement per page, `sql.rs:877`, carrying **both** literal predicates. The address filter is skipped through the empty arm at `plan.rs:4162` and the walk continues.
+**SQL today** — one statement per page, `sql.rs:880`, carrying **both** literal predicates. The address filter is skipped through the empty arm at `plan.rs:4162` and the walk continues.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -2701,7 +2701,7 @@ alone does not discriminate. LogQL15 does.
 {service_name="ipcase"} |= "CONN_REFUSED" |= ip("10.0.0.0/8") |= "zzz"
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`, carrying both literal predicates.
+**SQL today** — one statement per page, `sql.rs:880`, carrying both literal predicates.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -2734,7 +2734,7 @@ answers are right. Assert the SQL here, not only the body.
 {service_name="checkout"} | logfmt
 ```
 
-**SQL today** — one statement, `sql.rs:762`, with **no `body` term**. `metric_pipeline_construct` names `logfmt` (`plan.rs:1785`), but a parser drops no lines, so `has_unpushed_dropping_stage` stays `false` (`plan.rs:1725`) and the read is a single statement with the request limit — **not** a page loop.
+**SQL today** — one statement, `sql.rs:765`, with **no `body` term**. `metric_pipeline_construct` names `logfmt` (`plan.rs:1785`), but a parser drops no lines, so `has_unpushed_dropping_stage` stays `false` (`plan.rs:1725`) and the read is a single statement with the request limit — **not** a page loop.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2767,7 +2767,7 @@ implementation treating a parse failure as a drop returns fewer than four.
 
 **No SQL is shown for either stage after this work, and that is the point of this entry.**
 
-**SQL today** — one statement **per page**, `sql.rs:877`, with no `body` term. `plan.rs:1784` names `json`; `plan.rs:1743` returns `true` at the label filter, so the read pages at `limit × reader.logql_pipeline_scan_factor` = 1,000 rows a page (`plan.rs:1696`).
+**SQL today** — one statement **per page**, `sql.rs:880`, with no `body` term. `plan.rs:1784` names `json`; `plan.rs:1743` returns `true` at the label filter, so the read pages at `limit × reader.logql_pipeline_scan_factor` = 1,000 rows a page (`plan.rs:1696`).
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -2801,7 +2801,7 @@ One entry either way. Whoever fills those two cells must keep this answer identi
 {service_name="checkout"} | json | status >= 500
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`, with no `body` term.
+**SQL today** — one statement per page, `sql.rs:880`, with no `body` term.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -2838,7 +2838,7 @@ fixes the answer, and the discriminating case is LogQL19.
 {service_name="checkout"} | json | dur_ms > 1e1
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`. **We answer `400` here and the reference answers `200`** — part 7, row 4.
+**SQL today** — one statement per page, `sql.rs:880`. **We answer `400` here and the reference answers `200`** — part 7, row 4.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -2869,7 +2869,7 @@ ours, not an accepted difference.
 {service_name="checkout"} | regexp "(?P<word>CONN_REFUSED)"
 ```
 
-**SQL today** — one statement, `sql.rs:762`, with no `body` term. `plan.rs:1786` names `regexp`; the parser drops no lines, so this is a single statement, not a page loop.
+**SQL today** — one statement, `sql.rs:765`, with no `body` term. `plan.rs:1786` names `regexp`; the parser drops no lines, so this is a single statement, not a page loop.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2901,7 +2901,7 @@ return two entries in one stream. This is the clearest case that a parser is not
 {service_name="checkout"} | json | line_format "{{.msg}}" |= "pod-044"
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`, with **no `body` term**. `compile_line_filters` ends its walk at `line_format` (`plan.rs:4166`), so the filter after it emits nothing; `has_unpushed_dropping_stage` returns `true` at that filter (`plan.rs:1744`), so the read pages.
+**SQL today** — one statement per page, `sql.rs:880`, with **no `body` term**. `compile_line_filters` ends its walk at `line_format` (`plan.rs:4166`), so the filter after it emits nothing; `has_unpushed_dropping_stage` returns `true` at that filter (`plan.rs:1744`), so the read pages.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -2929,7 +2929,7 @@ Two entries, each rendered down to its `msg`. The filter tests the rewritten lin
 {service_name="checkout"} | json |= "pod-044" | line_format "{{.msg}}"
 ```
 
-**SQL today** — one statement, `sql.rs:762`, **carrying the predicate** — the filter now precedes the rewrite, and a parser does not end the walk (`plan.rs:3924`, `plan.rs:3955`). No stage drops lines after the read, so this is one statement with the request limit.
+**SQL today** — one statement, `sql.rs:765`, **carrying the predicate** — the filter now precedes the rewrite, and a parser does not end the walk (`plan.rs:3924`, `plan.rs:3955`). No stage drops lines after the read, so this is one statement with the request limit.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2961,7 +2961,7 @@ the order-sensitivity check, and the SQL differs too — one statement against a
 {service_name="colors"} | decolorize
 ```
 
-**SQL today** — one statement, `sql.rs:762`, with no `body` term. `plan.rs:1772` names it; it drops no lines.
+**SQL today** — one statement, `sql.rs:765`, with no `body` term. `plan.rs:1772` names it; it drops no lines.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -2992,7 +2992,7 @@ One entry, with the escape sequences removed. The stored line is the 37 bytes
 
 **The reference returns zero entries, and this is the case part 7's last row is about.**
 
-**SQL today** — one statement per page, `sql.rs:877`, with **no `body` term**: the walk ends at `decolorize` (`plan.rs:4166`) and the filter after it is evaluated after the read.
+**SQL today** — one statement per page, `sql.rs:880`, with **no `body` term**: the walk ends at `decolorize` (`plan.rs:4166`) and the filter after it is evaluated after the read.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -3024,7 +3024,7 @@ make it faster.
 {service_name="colors"} | decolorize |= "ok after"
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`, with no `body` term.
+**SQL today** — one statement per page, `sql.rs:880`, with no `body` term.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -3054,7 +3054,7 @@ when the phrase straddles a code: it tests the raw line always.
 {service_name="colors"} | decolorize | line_format "{{.__line__}}" |= "upstream ok"
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`, no `body` term.
+**SQL today** — one statement per page, `sql.rs:880`, no `body` term.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -3085,7 +3085,7 @@ renders an **empty** line. Recorded so the idea is not proposed again.
 {service_name="colors"} | unpack
 ```
 
-**SQL today** — one statement, `sql.rs:762`, no `body` term. `plan.rs:1770` names it.
+**SQL today** — one statement, `sql.rs:765`, no `body` term. `plan.rs:1770` names it.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3117,7 +3117,7 @@ filter: an unpackable line is kept and labelled. The design's expression has the
 {service_name="checkout"} | json | drop level |= "CONN_REFUSED"
 ```
 
-**SQL today** — one statement, `sql.rs:762`, **carrying the predicate**: neither `json` nor `drop` ends the walk (`plan.rs:4166` lists only `line_format`, `decolorize`, `unpack`) and neither drops lines, so this is one statement with the request limit.
+**SQL today** — one statement, `sql.rs:765`, **carrying the predicate**: neither `json` nor `drop` ends the walk (`plan.rs:4166` lists only `line_format`, `decolorize`, `unpack`) and neither drops lines, so this is one statement with the request limit.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3148,7 +3148,7 @@ that rewrites the line — this is the entry that shows `drop` does not end the 
 {service_name="checkout"} | json | keep level |= "CONN_REFUSED"
 ```
 
-**SQL today** — one statement, `sql.rs:762`, carrying the predicate.
+**SQL today** — one statement, `sql.rs:765`, carrying the predicate.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3180,7 +3180,7 @@ different label sets and fails here.
 {service_name="checkout"} | json | label_format lvl=level | lvl="warn"
 ```
 
-**SQL today** — one statement per page, `sql.rs:877`, no `body` term. `plan.rs:1790` names `label_format`; the label filter at `plan.rs:1743` makes the read page.
+**SQL today** — one statement per page, `sql.rs:880`, no `body` term. `plan.rs:1790` names `label_format`; the label filter at `plan.rs:1743` makes the read page.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata
@@ -3217,7 +3217,7 @@ than copies.
 sum by (level) (count_over_time({service_name="checkout"} | json | __error__="" [1m]))
 ```
 
-**SQL today** — one statement, `sql.rs:1390` — a scan of the whole window with **no aggregation and no `LIMIT`**. Every matching line crosses to `pulsus-server` and is counted there. Three separate reasons force this: `has_beyond_line_filter` (`json`), `has_grouping`, and `is_range` (`plan.rs:2941-2946`).
+**SQL today** — one statement, `sql.rs:1393` — a scan of the whole window with **no aggregation and no `LIMIT`**. Every matching line crosses to `pulsus-server` and is counted there. Three separate reasons force this: `has_beyond_line_filter` (`json`), `has_grouping`, and `is_range` (`plan.rs:2941-2946`).
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3261,7 +3261,7 @@ filter the same query is a `400` — LogQL32.
 sum by (level) (count_over_time({service_name="checkout"} | json [1m]))
 ```
 
-**SQL today** — one statement, `sql.rs:1390`. The refusal happens in `pulsus-server`, after the read, when a line reaches the aggregation carrying a non-empty error label.
+**SQL today** — one statement, `sql.rs:1393`. The refusal happens in `pulsus-server`, after the read, when a line reaches the aggregation carrying a non-empty error label.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3296,7 +3296,7 @@ This entry exists to fix the bucketing rule part 2.7.2 settles. The
 corpus stream `bnd` holds one entry at grid point `G` = `1788256800000000000`, one at `G+30s` and one
 at `G+60s`, and the request runs `start=1788256740000000000`, `end=1788256920000000000`, `step=60`.
 
-**SQL today** — one statement, `sql.rs:1390`, with **no bucket column at all** — the window widens by the range so the first grid point is covered, and every bucket is computed in `pulsus-server`.
+**SQL today** — one statement, `sql.rs:1393`, with **no bucket column at all** — the window widens by the range so the first grid point is covered, and every bucket is computed in `pulsus-server`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3355,7 +3355,7 @@ bucket column can say which — that case is evaluated after the read, as today.
 count_over_time({service_name="checkout"}[1m])
 ```
 
-**SQL today** — one statement, `sql.rs:1296`, **aggregated in ClickHouse**. This is the one metric form that compiles today. `plan.rs:2909` routes an instant query to the raw table, and `metric_instant` groups by fingerprint and structured metadata.
+**SQL today** — one statement, `sql.rs:1299`, **aggregated in ClickHouse**. This is the one metric form that compiles today. `plan.rs:2909` routes an instant query to the raw table, and `metric_instant` groups by fingerprint and structured metadata.
 
 ```sql
 SELECT fingerprint, count() AS n, structured_metadata
@@ -3401,7 +3401,7 @@ Included here because it is the edge of what LogQL34's form accepts.
 bytes_over_time({service_name="edge"}[1m])
 ```
 
-**SQL today** — one statement, `sql.rs:1296`, with the byte aggregate from `sql.rs:111`.
+**SQL today** — one statement, `sql.rs:1299`, with the byte aggregate from `sql.rs:111`.
 
 ```sql
 SELECT fingerprint, sum(length(body)) AS n, structured_metadata
@@ -3429,7 +3429,7 @@ returns 67. This is the discriminating case for that column expression.
 sum_over_time({service_name="checkout"} | json | unwrap dur_ms [1m])
 ```
 
-**SQL today** — one statement, `sql.rs:1390`, no aggregation. `has_unwrap` forces the client path (`plan.rs:2943`).
+**SQL today** — one statement, `sql.rs:1393`, no aggregation. `has_unwrap` forces the client path (`plan.rs:2943`).
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3460,7 +3460,7 @@ implementation formatting floats with a fixed number of places fails here.
 absent_over_time({service_name="nosuch"}[1m])
 ```
 
-**SQL today** — one statement, `sql.rs:1390`, on today's route; since issue #624 part 2 it reads `structured_metadata` like every other reducer. It omitted the column before, and the row type then refused the read, so the query failed wherever the selector resolved a stream.
+**SQL today** — one statement, `sql.rs:1393`, on today's route; since issue #624 part 2 it reads `structured_metadata` like every other reducer. It omitted the column before, and the row type then refused the read, so the query failed wherever the selector resolved a stream.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3489,7 +3489,7 @@ omitting the label, fails here.
 topk(2, sum by (level) (count_over_time({service_name="checkout"} | json | __error__="" [1m])))
 ```
 
-**SQL today** — one statement, `sql.rs:1390`. Both aggregation levels run in `pulsus-server`.
+**SQL today** — one statement, `sql.rs:1393`. Both aggregation levels run in `pulsus-server`.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -3588,7 +3588,7 @@ The complement of LogQL41. The pair fixes both directions of the rule.
 {service_name="checkout"} |~ "("
 ```
 
-**SQL today** — none. The pattern is compiled **before any read**, at the point the predicate is built (`logql/predicate.rs:1646` through `escape.rs:160-165`), so an uncompilable pattern is a `400` at planning time rather than a ClickHouse failure part-way through a query.
+**SQL today** — none. The pattern is compiled **before any read**, at the point the predicate is built (`logql/predicate.rs:1650` through `escape.rs:160-165`), so an uncompilable pattern is a `400` at planning time rather than a ClickHouse failure part-way through a query.
 
 **SQL after this work** — unchanged, and this property is load-bearing for compiling more stages: every new predicate that carries a user pattern must validate at the same point.
 
@@ -3607,7 +3607,7 @@ reference's is shown here. Both are `400`, and both refuse before reading anythi
 {service_name="checkout"} |= "CONN_REFUSED"
 ```
 
-**SQL today** — one statement, `sql.rs:762`, with `LIMIT 1` — the request limit goes into the statement because nothing drops lines after the read.
+**SQL today** — one statement, `sql.rs:765`, with `LIMIT 1` — the request limit goes into the statement because nothing drops lines after the read.
 
 ```sql
 SELECT fingerprint, timestamp_ns, body, structured_metadata
@@ -5191,8 +5191,8 @@ Three lines, queried as `{…} |= ip("10.0.0.0/8")`.
 | `control conn from 10.1.2.3 accepted` | match | match |
 
 Three entries against one. Our extractor is a fixed-width dotted quad,
-`[0-9]{1,3}(?:[.][0-9]{1,3}){3}` (`crates/pulsus-read/src/logql/ip.rs:191`), scanned with `find_iter`
-and parsed per match (`:226-239`), so `10.1.2.3.4` offers it `10.1.2.3` and that parses. The
+`[0-9]{1,3}(?:[.][0-9]{1,3}){3}` (`crates/pulsus-read/src/logql/ip.rs:197`), scanned with `find_iter`
+and parsed per match (`:232-247`), so `10.1.2.3.4` offers it `10.1.2.3` and that parses. The
 reference takes a **maximal run** of the address character set and parses the whole run
 (`pkg/logql/log/ip.go:183-226`, `:284-298` @ `v3.7.4`), so the same text offers it `10.1.2.3.4`,
 which does not parse. **What would settle it in the corpus:** one row in
@@ -5317,7 +5317,7 @@ cheaper than having the next reader find them.
 |---|---|---|
 | the 51 LogQL answers in part 4 | replayed against `grafana/loki:3.7.4`, digest `sha256:87f0a067…cfcc`, on 2026-09-01, over part 4.1's corpus; the run reproduced an earlier capture with **no differences** | only that the reference answers this way over **this** corpus. It says nothing about a corpus we did not write |
 | the corpus is exactly the 14 entries listed | the live instance was queried for each of the five streams and every line printed as hex before any answer was used | nothing — but note it caught a real problem: an earlier capture had been taken against a **different** corpus state, and one of its rows recorded a non-matching accented value that was a difference in how the accent was written, not a behaviour. That capture is discarded and is not in this document |
-| the escaped `LIKE` patterns in part 4 | computed by re-implementing `escape.rs:87-98` over `escape.rs:51-67` and printing the result for each value, rather than written by hand | that the re-implementation matches the Rust. It agrees with the five cases pinned at `logql/predicate.rs:2772-2779`, which is a check on five values, not on all of them |
+| the escaped `LIKE` patterns in part 4 | computed by re-implementing `escape.rs:87-98` over `escape.rs:51-67` and printing the result for each value, rather than written by hand | that the re-implementation matches the Rust. It agrees with the five cases pinned at `logql/predicate.rs:2778-2785`, which is a check on five values, not on all of them |
 | the `400` body of LogQL32 | the template at `logql/error.rs:755-758` was rendered with the captured values and compared to the captured body: **462 bytes each, identical** | that the template is reached for this query. That is read from `logql/error.rs:748-754`, not executed |
 | the committed corpus cannot distinguish the two colour-stripping behaviours | all 46 corpus files read as bytes; one line has escape bytes and it has four; 46 of 50 queries using the stage carry a later filter and all 46 load colour-free lines | it is a statement about the **committed** corpus at this commit. A row added tomorrow changes it, and nothing detects that |
 | every `file:line` in this document | each was printed with `sed -n "${n}p"` and read before being written down | that the line still says that after the next commit. There is no mechanism holding these citations true |

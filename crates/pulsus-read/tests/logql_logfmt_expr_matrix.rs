@@ -783,21 +783,21 @@ impl Point {
 fn matrix() -> Vec<Point> {
     let mut out = Vec::new();
     for position in POSITIONS {
-        for e in EXPRESSIONS {
+        for expression in EXPRESSIONS {
             out.push(Point {
-                label: format!("{}/{}", position.name, e.name),
-                query: position.template.replace("{Q}", e.quoted),
-                layer: e.layer,
+                label: format!("{}/{}", position.name, expression.name),
+                query: position.template.replace("{Q}", expression.quoted),
+                layer: expression.layer,
                 outcome: position.outcome,
                 refuses_at: position.refuses_at,
             });
         }
     }
-    for s in SHAPES {
+    for shape in SHAPES {
         out.push(Point {
-            label: format!("shape/{}", s.name),
-            query: s.query.to_string(),
-            layer: s.layer,
+            label: format!("shape/{}", shape.name),
+            query: shape.query.to_string(),
+            layer: shape.layer,
             outcome: Outcome::Agrees,
             // Unused: a shape's layer is never `SubGrammar`.
             refuses_at: Refusal::PipelineCompile,
@@ -898,8 +898,8 @@ fn pulsus_verdict(query: &str) -> (Verdict, String) {
 /// `VariantArena::build` compile. Walks the whole node tree, because a
 /// variants node can sit under a binary op or an aggregation.
 fn collect_variant_pipelines(node: &MetricNode, out: &mut Vec<Vec<pulsus_logql::Stage>>) {
-    pulsus_logql::walk::preorder::<MetricNodeScc>(node, |n| {
-        if let MetricNode::Variants { scan, variants, .. } = n {
+    pulsus_logql::walk::preorder::<MetricNodeScc>(node, |node| {
+        if let MetricNode::Variants { scan, variants, .. } = node {
             let common: Vec<pulsus_logql::Stage> = scan
                 .client
                 .as_ref()
@@ -930,20 +930,20 @@ fn collect_variant_pipelines(node: &MetricNode, out: &mut Vec<Vec<pulsus_logql::
 #[test]
 fn the_reference_verdict_depends_on_position_and_ours_does_not() {
     let mut checked = 0usize;
-    for e in EXPRESSIONS.iter().filter(|e| e.layer == Layer::SubGrammar) {
+    for expression in EXPRESSIONS.iter().filter(|e| e.layer == Layer::SubGrammar) {
         let at = |pos: &'static Position| Point {
             label: String::new(),
             query: String::new(),
-            layer: e.layer,
+            layer: expression.layer,
             outcome: pos.outcome,
             refuses_at: pos.refuses_at,
         };
         let mut theirs: Vec<(&str, Verdict)> = Vec::new();
         let mut ours: Vec<(&str, Verdict)> = Vec::new();
         for pos in POSITIONS {
-            let p = at(pos);
-            theirs.push((pos.name, p.reference()));
-            ours.push((pos.name, p.pulsus()));
+            let point = at(pos);
+            theirs.push((pos.name, point.reference()));
+            ours.push((pos.name, point.pulsus()));
         }
         // OURS is position-independent: a malformed expression is a 400
         // wherever it sits, because every position compiles the pipeline
@@ -951,7 +951,7 @@ fn the_reference_verdict_depends_on_position_and_ours_does_not() {
         assert!(
             ours.iter().all(|(_, v)| *v == Verdict::Reject),
             "{}: PulsusDB's verdict is not constant across positions: {ours:?}",
-            e.name
+            expression.name
         );
         // THEIRS is not.
         let accepting: Vec<&str> = theirs
@@ -964,7 +964,7 @@ fn the_reference_verdict_depends_on_position_and_ours_does_not() {
             vec!["variants_common_side"],
             "{}: the reference's verdict varies by position in a way this table no longer \
              describes — the accepting positions are {accepting:?}",
-            e.name
+            expression.name
         );
         checked += 1;
     }
@@ -977,11 +977,12 @@ fn the_reference_verdict_depends_on_position_and_ours_does_not() {
 /// as a phantom agreement (or disagreement) about the reference.
 #[test]
 fn the_fixtures_two_expression_columns_agree() {
-    for e in EXPRESSIONS {
-        let query = format!(r#"{{service_name="m"}} | logfmt a="{}""#, e.quoted);
-        let expr = parse(&query).unwrap_or_else(|err| panic!("{}: {query}: {err}", e.name));
+    for expression in EXPRESSIONS {
+        let query = format!(r#"{{service_name="m"}} | logfmt a="{}""#, expression.quoted);
+        let expr =
+            parse(&query).unwrap_or_else(|err| panic!("{}: {query}: {err}", expression.name));
         let pulsus_logql::Expr::Log(log) = &expr else {
-            panic!("{}: not a log query", e.name);
+            panic!("{}: not a log query", expression.name);
         };
         let mut found = None;
         for stage in &log.pipeline {
@@ -995,12 +996,12 @@ fn the_fixtures_two_expression_columns_agree() {
         }
         assert_eq!(
             found.as_deref(),
-            Some(e.decoded),
+            Some(expression.decoded),
             "{}: `a=\"{}\"` decodes to {:?}, but the fixture says {:?}",
-            e.name,
-            e.quoted,
+            expression.name,
+            expression.quoted,
             found,
-            e.decoded
+            expression.decoded
         );
     }
 }
@@ -1021,19 +1022,19 @@ fn pulsus_agrees_with_the_captured_reference_verdicts() {
 
     let mut disagree = Vec::new();
     let (mut accepts, mut rejects) = (0usize, 0usize);
-    for p in &points {
-        let (ours, why) = pulsus_verdict(&p.query);
-        match p.reference() {
+    for point in &points {
+        let (ours, why) = pulsus_verdict(&point.query);
+        match point.reference() {
             Verdict::Accept => accepts += 1,
             Verdict::Reject => rejects += 1,
         }
-        if ours != p.pulsus() {
+        if ours != point.pulsus() {
             disagree.push(format!(
                 "{} {}\n    table says pulsus={:?} (reference={:?}), measured {:?} {}",
-                p.label,
-                p.query,
-                p.pulsus(),
-                p.reference(),
+                point.label,
+                point.query,
+                point.pulsus(),
+                point.reference(),
                 ours,
                 why
             ));
@@ -1041,7 +1042,7 @@ fn pulsus_agrees_with_the_captured_reference_verdicts() {
         }
         // A point we are recorded as ACCEPTING carries no rejection
         // reason to check the layer of.
-        if p.pulsus() == Verdict::Accept {
+        if point.pulsus() == Verdict::Accept {
             continue;
         }
         // **The LAYER is checked, not assumed.** Agreeing on the verdict
@@ -1051,9 +1052,9 @@ fn pulsus_agrees_with_the_captured_reference_verdicts() {
         // compile, and a metric position whose plan carries no client
         // pipeline would never reach the compile at all. So each
         // rejection's reason must name the layer the fixture says.
-        match p.layer {
+        match point.layer {
             Layer::SubGrammar => {
-                let want = match p.refuses_at {
+                let want = match point.refuses_at {
                     Refusal::PipelineCompile => "compile:",
                     Refusal::PlanTime => "plan:",
                 };
@@ -1061,17 +1062,17 @@ fn pulsus_agrees_with_the_captured_reference_verdicts() {
                     why.starts_with(want),
                     "{} {}: the fixture says this sub-grammar rejection surfaces at {:?} \
                      ({want:?}), but it came from {why:?}",
-                    p.label,
-                    p.query,
-                    p.refuses_at
+                    point.label,
+                    point.query,
+                    point.refuses_at
                 );
             }
             Layer::Grammar | Layer::DanglingComma => assert!(
                 why.starts_with("parse:"),
                 "{} {}: a list-shape rejection must come from the PARSER, but it came from \
                  {why:?}",
-                p.label,
-                p.query
+                point.label,
+                point.query
             ),
             Layer::Accepted => {}
         }
@@ -1147,8 +1148,8 @@ fn pulsus_agrees_with_the_captured_reference_verdicts() {
 fn points_disagree_with_the_reference_only_where_the_table_says_so() {
     let points = matrix();
     let mut we_refuse_they_accept = Vec::new();
-    for p in &points {
-        if p.pulsus() == p.reference() {
+    for point in &points {
+        if point.pulsus() == point.reference() {
             continue;
         }
         // A disagreement may ONLY come from a position whose outcome
@@ -1157,22 +1158,27 @@ fn points_disagree_with_the_reference_only_where_the_table_says_so() {
         // which is why the outcome is a property of the position and the
         // check is on the disagreeing points.
         assert_eq!(
-            p.layer,
+            point.layer,
             Layer::SubGrammar,
             "{}: only a sub-grammar expression may disagree",
-            p.label
+            point.label
         );
-        match (p.pulsus(), p.reference()) {
+        match (point.pulsus(), point.reference()) {
             (Verdict::Accept, Verdict::Reject) => unreachable!(
                 "{}: `Point::pulsus()` cannot return Accept where `Point::reference()` returns \
                  Reject — see this test's doc comment",
-                p.label
+                point.label
             ),
             (Verdict::Reject, Verdict::Accept) => {
-                assert_eq!(p.outcome, Outcome::CommonSideRefusedHere, "{}", p.label);
-                we_refuse_they_accept.push(p.label.as_str());
+                assert_eq!(
+                    point.outcome,
+                    Outcome::CommonSideRefusedHere,
+                    "{}",
+                    point.label
+                );
+                we_refuse_they_accept.push(point.label.as_str());
             }
-            other => panic!("{}: impossible verdict pair {other:?}", p.label),
+            other => panic!("{}: impossible verdict pair {other:?}", point.label),
         }
     }
     // The remaining divergence is exactly the sub-grammar expressions at
@@ -1291,8 +1297,8 @@ fn the_oracle_agrees_with_the_real_variant_arena() {
         };
         let mut engine = Verdict::Accept;
         let mut saw_variants = false;
-        pulsus_logql::walk::preorder::<MetricNodeScc>(node, |n| {
-            if let MetricNode::Variants { scan, variants, .. } = n {
+        pulsus_logql::walk::preorder::<MetricNodeScc>(node, |node| {
+            if let MetricNode::Variants { scan, variants, .. } = node {
                 saw_variants = true;
                 let common: Vec<pulsus_logql::Stage> = scan
                     .client
@@ -1566,27 +1572,27 @@ fn the_pre_247_rule_disagrees_wherever_the_reference_refuses_an_expression() {
     let points = matrix();
     let (mut closed, mut introduced) = (Vec::new(), Vec::new());
     let (mut already_rejecting, mut controls) = (Vec::new(), 0usize);
-    for p in &points {
-        let (before, now, theirs) = (p.layer.pre_247(), p.pulsus(), p.reference());
+    for point in &points {
+        let (before, now, theirs) = (point.layer.pre_247(), point.pulsus(), point.reference());
         match (before == theirs, now == theirs) {
             (false, true) => {
                 assert_eq!(
                     (before, theirs),
                     (Verdict::Accept, Verdict::Reject),
                     "a closed point in the other direction would be a different bug: {} {}",
-                    p.label,
-                    p.query
+                    point.label,
+                    point.query
                 );
-                closed.push(p.label.as_str());
+                closed.push(point.label.as_str());
             }
             // Unreachable for the same reason `points_disagree_…`'s
             // `(Accept, Reject)` arm is: `Point::pulsus()` never returns
             // Accept where `Point::reference()` returns Reject.
-            (false, false) => unreachable!("{}: STILL OPEN is not expressible", p.label),
-            (true, false) => introduced.push(p.label.as_str()),
+            (false, false) => unreachable!("{}: STILL OPEN is not expressible", point.label),
+            (true, false) => introduced.push(point.label.as_str()),
             (true, true) => {
                 if theirs == Verdict::Reject {
-                    already_rejecting.push(p.label.as_str());
+                    already_rejecting.push(point.label.as_str());
                 } else {
                     controls += 1;
                 }
@@ -1603,9 +1609,9 @@ fn the_pre_247_rule_disagrees_wherever_the_reference_refuses_an_expression() {
     // table, never restated as a literal.
     let expected_closed = points
         .iter()
-        .filter(|p| {
-            matches!(p.layer, Layer::SubGrammar | Layer::DanglingComma)
-                && p.outcome == Outcome::Agrees
+        .filter(|point| {
+            matches!(point.layer, Layer::SubGrammar | Layer::DanglingComma)
+                && point.outcome == Outcome::Agrees
         })
         .count();
     assert_eq!(
@@ -1719,14 +1725,14 @@ fn live_matrix_against_the_reference() {
     };
     let points = matrix();
     let mut disagree = Vec::new();
-    for p in &points {
-        let (theirs, body) = reference_verdict(&base, &p.query);
-        if theirs != p.reference() {
+    for point in &points {
+        let (theirs, body) = reference_verdict(&base, &point.query);
+        if theirs != point.reference() {
             disagree.push(format!(
                 "{} {}\n    committed={:?} container={:?} {}",
-                p.label,
-                p.query,
-                p.reference(),
+                point.label,
+                point.query,
+                point.reference(),
                 theirs,
                 body.chars().take(160).collect::<String>()
             ));
@@ -1864,17 +1870,18 @@ fn live_surface_axis_agrees() {
         return;
     };
     let mut wrong = Vec::new();
-    for r in ROUTES {
+    for route in ROUTES {
         for (stage, want) in [
-            (r#"| logfmt a="b""#, r.well_formed),
-            (r#"| logfmt a="b.c""#, r.malformed),
+            (r#"| logfmt a="b""#, route.well_formed),
+            (r#"| logfmt a="b.c""#, route.malformed),
         ] {
-            let query = r.template.replace("{L}", stage);
-            let (code, body) = reference_status(&base, r.path, r.param, &query, r.ranged);
+            let query = route.template.replace("{L}", stage);
+            let (code, body) =
+                reference_status(&base, route.path, route.param, &query, route.ranged);
             if code != want {
                 wrong.push(format!(
                     "{} {stage}\n    committed={want} container={code} {}",
-                    r.name,
+                    route.name,
                     body.chars().take(160).collect::<String>()
                 ));
             }

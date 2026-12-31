@@ -666,11 +666,11 @@ fn alternative_checks(lf: &LineFilter, check_budget: &mut usize) -> Vec<Option<S
 }
 
 fn render_check(sets: &[Vec<String>]) -> String {
-    fn lit(s: &str) -> String {
-        if s.is_ascii() {
-            ch_string(s)
+    fn lit(text: &str) -> String {
+        if text.is_ascii() {
+            ch_string(text)
         } else {
-            format!("lowerUTF8({})", ch_string(s))
+            format!("lowerUTF8({})", ch_string(text))
         }
     }
     fn any(lits: &[String]) -> String {
@@ -724,14 +724,14 @@ pub fn regexp_captures_column_skipping(
     skipped: &[bool],
 ) -> Result<CheckedFragment, PipelineError> {
     let mut parts: Vec<String> = Vec::with_capacity(patterns.len());
-    for (i, p) in patterns.iter().enumerate() {
-        if matches!(p, super::pipeline::RxSource::Pattern(_))
+    for (i, pattern) in patterns.iter().enumerate() {
+        if matches!(pattern, super::pipeline::RxSource::Pattern(_))
             && skipped.get(i).copied().unwrap_or(false)
         {
             parts.push("CAST([], 'Array(String)')".to_string());
             continue;
         }
-        parts.push(match p {
+        parts.push(match pattern {
             super::pipeline::RxSource::Regexp(p) => {
                 format!("extractGroups(body, {})", ch_regex_capture_checked(p)?)
             }
@@ -1018,12 +1018,12 @@ fn json_target_paths(
     extractions
         .iter()
         .filter(|e| e.label == name)
-        .map(|e| {
-            let segs = super::json_expr::parse_json_expr(&e.expression)
+        .map(|extraction| {
+            let segs = super::json_expr::parse_json_expr(&extraction.expression)
                 .map_err(|_| ParsedFilterRefusal::UndecidableSource)?;
             Ok(segs
                 .iter()
-                .map(|s| match s {
+                .map(|step| match step {
                     JsonPathSeg::Field(f) => ch_string(f),
                     JsonPathSeg::Index(i) => (i + 1).to_string(),
                 })
@@ -1160,7 +1160,7 @@ pub fn parsed_string_filter(
     }
     let guard = metadata_non_empty_guard();
     let guard = guard.as_sql();
-    let v = ch_string(value);
+    let value_sql = ch_string(value);
     // Issue #624, part 3d-3: a targeted parser sets the name from the field
     // it maps it from, so the filter reads that field. A `Wider` fragment:
     // it may keep a line the evaluator drops, never the reverse.
@@ -1169,7 +1169,7 @@ pub fn parsed_string_filter(
             let keys = logfmt_target_keys(name, extractions)?;
             if keys.is_empty() {
                 return Ok(CheckedFragment {
-                    sql: format!("('' {cmp} {v} OR {guard})"),
+                    sql: format!("('' {cmp} {value_sql} OR {guard})"),
                 });
             }
             let set = format!(
@@ -1187,7 +1187,7 @@ pub fn parsed_string_filter(
                 ch_string(super::sql::LOGFMT_KEY_PUNCTUATION),
                 ch_string(&underscores)
             );
-            let m = "extractKeyValuePairs(body, '=', ' \\t\\r\\n', '\"')";
+            let pairs = "extractKeyValuePairs(body, '=', ' \\t\\r\\n', '\"')";
             // A key with no `=` sets `''` for our parser, and the database
             // drops it: under `!=` a line holding one is kept.
             let bare = if matches!(op, MatchOp::Neq) {
@@ -1200,8 +1200,8 @@ pub fn parsed_string_filter(
             };
             return Ok(CheckedFragment {
                 sql: format!(
-                    "(arrayExists((k, x) -> {feeds} AND x {cmp} {v}, mapKeys({m}), mapValues({m})) \
-                     OR (NOT arrayExists(k -> {feeds}, mapKeys({m})) AND '' {cmp} {v}) \
+                    "(arrayExists((k, x) -> {feeds} AND x {cmp} {value_sql}, mapKeys({pairs}), mapValues({pairs})) \
+                     OR (NOT arrayExists(k -> {feeds}, mapKeys({pairs})) AND '' {cmp} {value_sql}) \
                      OR position(body, '\\\\') > 0 OR {} OR lengthUTF8(body) != length(body){bare} \
                      OR {guard})",
                     logfmt_other_separators()
@@ -1212,14 +1212,14 @@ pub fn parsed_string_filter(
             let paths = json_target_paths(name, extractions)?;
             if paths.is_empty() {
                 return Ok(CheckedFragment {
-                    sql: format!("('' {cmp} {v} OR {guard})"),
+                    sql: format!("('' {cmp} {value_sql} OR {guard})"),
                 });
             }
             let terms: Vec<String> = paths
                 .iter()
-                .map(|p| {
+                .map(|part| {
                     format!(
-                        "JSONType(body, {p}) != 'String' OR JSONExtractString(body, {p}) {cmp} {v}"
+                        "JSONType(body, {part}) != 'String' OR JSONExtractString(body, {part}) {cmp} {value_sql}"
                     )
                 })
                 .collect();
@@ -1257,7 +1257,9 @@ pub fn parsed_string_filter(
     Ok(CheckedFragment {
         sql: match parser {
             ParserStage::Json { .. } => {
-                format!("(JSONType(body, {key}) != 'String' OR {expr} {cmp} {v} OR {guard})")
+                format!(
+                    "(JSONType(body, {key}) != 'String' OR {expr} {cmp} {value_sql} OR {guard})"
+                )
             }
             // Two extra alternatives, each for a case the comparison
             // alone would get wrong. The empty one is the sanitising
@@ -1275,9 +1277,9 @@ pub fn parsed_string_filter(
             // `other`, `!= "error"`, the evaluator keeps and the reused
             // form drops.
             _ if matches!(op, MatchOp::Neq) => {
-                format!("({expr} != {v} OR position(body, '\\\\') > 0 OR {guard})")
+                format!("({expr} != {value_sql} OR position(body, '\\\\') > 0 OR {guard})")
             }
-            _ => format!("({expr} IN ('', {v}) OR position(body, '\\\\') > 0 OR {guard})"),
+            _ => format!("({expr} IN ('', {value_sql}) OR position(body, '\\\\') > 0 OR {guard})"),
         },
     })
 }
@@ -1345,10 +1347,10 @@ pub fn parsed_numeric_filter(
         }
         let terms: Vec<String> = paths
             .iter()
-            .map(|p| {
+            .map(|part| {
                 format!(
-                    "JSONType(body, {p}) NOT IN ('Int64','UInt64','Double') OR \
-                     JSONExtractFloat(body, {p}) {cmp} {threshold:?}"
+                    "JSONType(body, {part}) NOT IN ('Int64','UInt64','Double') OR \
+                     JSONExtractFloat(body, {part}) {cmp} {threshold:?}"
                 )
             })
             .collect();
@@ -1528,35 +1530,37 @@ pub fn sliding_cover(
     if range_ns <= 0 {
         return Err(BucketGridRefusal::RangeNotPositive);
     }
-    let (s, e, step, r) = (
+    let (start, end, step, range) = (
         i128::from(grid_start_ns),
         i128::from(end_ns),
         i128::from(step_ns),
         i128::from(range_ns),
     );
-    let q = (r + step - 1) / step;
-    let a = s - q * step;
-    let a_r = a - r;
-    let kmax = (e - s).div_euclid(step);
+    let steps = (range + step - 1) / step;
+    let anchor = start - steps * step;
+    let a_r = anchor - range;
+    let kmax = (end - start).div_euclid(step);
     let kend = kmax + 1;
-    if i128::from(scan_start_ns) < a {
+    if i128::from(scan_start_ns) < anchor {
         return Err(BucketGridRefusal::AnchorAboveScanStart);
     }
     let fits = |v: i128| i64::try_from(v).map_err(|_| BucketGridRefusal::WouldOverflow);
-    fits(e - a_r + step - 1)?;
-    fits(s + kend * step)?;
-    let (a, a_r, q, q1, kmax, kend) = (
-        fits(a)?,
+    fits(end - a_r + step - 1)?;
+    fits(start + kend * step)?;
+    let (anchor, a_r, steps, q1, kmax, kend) = (
+        fits(anchor)?,
         fits(a_r)?,
-        fits(q)?,
-        fits(q + 1)?,
+        fits(steps)?,
+        fits(steps + 1)?,
         fits(kmax)?,
         fits(kend)?,
     );
     let step_m1 = step_ns - 1;
     Ok(SlidingCover {
         lo: CheckedFragment {
-            sql: format!("greatest(intDiv(timestamp_ns - {a} + {step_m1}, {step_ns}) - {q}, 0)"),
+            sql: format!(
+                "greatest(intDiv(timestamp_ns - {anchor} + {step_m1}, {step_ns}) - {steps}, 0)"
+            ),
         },
         hi: CheckedFragment {
             sql: format!(
@@ -1623,11 +1627,11 @@ fn contains_predicate(phrase: &str) -> String {
 fn words_predicate(words: &[String]) -> String {
     let parts: Vec<String> = words
         .iter()
-        .map(|w| {
+        .map(|word| {
             format!(
                 "hasToken({}, {})",
                 case_key_sql("body"),
-                case_key_sql(&ch_string(w))
+                case_key_sql(&ch_string(word))
             )
         })
         .collect();
@@ -1905,12 +1909,14 @@ pub fn unwrap_name_absence(
     name: &str,
     form: super::sql::UnwrapForm,
 ) -> Result<CheckedFragment, KeyReaderRefusal> {
-    let t = columns.prefix();
+    let prefix = columns.prefix();
     let depth = json_depth_bound();
     let depth = depth.as_sql();
     match form {
         super::sql::UnwrapForm::Targeted => Ok(CheckedFragment {
-            sql: format!("toUInt8({t}_r = '' AND {t}_amb = 0 AND isValidJSON(body) AND {depth})"),
+            sql: format!(
+                "toUInt8({prefix}_r = '' AND {prefix}_amb = 0 AND isValidJSON(body) AND {depth})"
+            ),
         }),
         super::sql::UnwrapForm::Bare => {
             if !name_is_renderable(name) {
@@ -1927,7 +1933,7 @@ pub fn unwrap_name_absence(
             let first = name.split('_').next().unwrap_or("");
             Ok(CheckedFragment {
                 sql: format!(
-                    "toUInt8({t}_r = '' AND {t}_amb = 0 AND isValidJSON(body) AND {depth} AND \
+                    "toUInt8({prefix}_r = '' AND {prefix}_amb = 0 AND isValidJSON(body) AND {depth} AND \
                      {} AND (position(body, {}) = 0 OR ({spelled})))",
                     budget.as_sql(),
                     ch_string(first)
@@ -2166,7 +2172,7 @@ fn class_expression(
     base_name: Option<&str>,
 ) -> Option<String> {
     let key = ch_string(name);
-    let v = ch_string(value);
+    let value_sql = ch_string(value);
     match class {
         // The verdict is constant per fingerprint, so there is no
         // expression to render: membership IS the verdict.
@@ -2175,11 +2181,11 @@ fn class_expression(
             let base = ch_string(base_name?);
             Some(format!(
                 "if(JSONHas({METADATA_COLUMN}, {key}), JSONExtractString({METADATA_COLUMN}, \
-                 {key}), JSONExtractString({METADATA_COLUMN}, {base})) {cmp} {v}"
+                 {key}), JSONExtractString({METADATA_COLUMN}, {base})) {cmp} {value_sql}"
             ))
         }
         ComplementClass::Direct => Some(format!(
-            "JSONExtractString({METADATA_COLUMN}, {key}) {cmp} {v}"
+            "JSONExtractString({METADATA_COLUMN}, {key}) {cmp} {value_sql}"
         )),
     }
 }
@@ -2423,17 +2429,17 @@ fn render_encoding(
 /// only be minted in this module (the seal), and a stage's tree is
 /// rendered leaf by leaf: each leaf has its own name and therefore its own
 /// class partition.
-pub fn metadata_filter_and(a: &CheckedFragment, b: &CheckedFragment) -> CheckedFragment {
+pub fn metadata_filter_and(left: &CheckedFragment, right: &CheckedFragment) -> CheckedFragment {
     CheckedFragment {
-        sql: format!("({} AND {})", a.sql, b.sql),
+        sql: format!("({} AND {})", left.sql, right.sql),
     }
 }
 
 /// Disjoins two structured-metadata fragments — one `or` node. See
 /// [`metadata_filter_and`].
-pub fn metadata_filter_or(a: &CheckedFragment, b: &CheckedFragment) -> CheckedFragment {
+pub fn metadata_filter_or(left: &CheckedFragment, right: &CheckedFragment) -> CheckedFragment {
     CheckedFragment {
-        sql: format!("({} OR {})", a.sql, b.sql),
+        sql: format!("({} OR {})", left.sql, right.sql),
     }
 }
 
@@ -2455,12 +2461,12 @@ fn check_partition(classes: &MetadataNameClasses<'_>) -> Result<(), MetadataFilt
     if union != want {
         return Err(MetadataFilterRefusal::ClassesDoNotPartition);
     }
-    let mut a: Vec<FpLiteral> = classes.stream_label.to_vec();
-    a.sort_unstable();
+    let mut streams: Vec<FpLiteral> = classes.stream_label.to_vec();
+    streams.sort_unstable();
     if !classes
         .stream_label_true
         .iter()
-        .all(|fp| a.binary_search(fp).is_ok())
+        .all(|fp| streams.binary_search(fp).is_ok())
     {
         return Err(MetadataFilterRefusal::ClassesDoNotPartition);
     }
@@ -2648,10 +2654,10 @@ mod tests {
 
     #[test]
     fn the_positive_branch_renders_key_then_value_then_regexes_in_order() {
-        let f = index_positive_branch("app", Some("api"), &["a.*".to_string()])
+        let fragment = index_positive_branch("app", Some("api"), &["a.*".to_string()])
             .expect("`a.*` compiles");
         assert_eq!(
-            f.as_sql(),
+            fragment.as_sql(),
             "(key = 'app' AND val = 'api' AND match(val, '^(?:a.*)$'))"
         );
     }
@@ -2672,9 +2678,9 @@ mod tests {
 
     #[test]
     fn the_non_id_values_aggregate_takes_no_caller_input() {
-        let f = non_id_values_expr();
+        let fragment = non_id_values_expr();
         assert_eq!(
-            f.as_sql(),
+            fragment.as_sql(),
             format!(
                 "countIf(toFloat64OrNull(val) IS NULL AND NOT match(val, {}))",
                 ch_string(UUID_RE)
@@ -2793,13 +2799,15 @@ mod tests {
             ("a\\b", "body LIKE '%a\\\\\\\\b%'"),
             ("", "1"),
         ] {
-            let f = LineFilter {
+            let filter = LineFilter {
                 op: LineFilterOp::Contains,
                 head: LineMatch::Text(needle.to_string()),
                 or_matches: Vec::new(),
             };
             assert_eq!(
-                line_filter(&f).expect("a literal always mints").as_sql(),
+                line_filter(&filter)
+                    .expect("a literal always mints")
+                    .as_sql(),
                 expected
             );
         }
@@ -2833,16 +2841,16 @@ mod tests {
             if line.starts_with('#') || line.trim().is_empty() || line.starts_with("form\t") {
                 continue;
             }
-            let f: Vec<&str> = line.split('\t').collect();
-            assert_eq!(f.len(), 7, "seven columns: {line:?}");
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 7, "seven columns: {line:?}");
             out.push(Witness {
-                form: f[0].to_string(),
-                parser: f[1].to_string(),
-                arg: f[2].to_string(),
-                name: f[3].to_string(),
-                value: f[4].to_string(),
-                body: f[5].to_string(),
-                keeps: f[6] == "1",
+                form: fields[0].to_string(),
+                parser: fields[1].to_string(),
+                arg: fields[2].to_string(),
+                name: fields[3].to_string(),
+                value: fields[4].to_string(),
+                body: fields[5].to_string(),
+                keeps: fields[6] == "1",
             });
         }
         assert!(!out.is_empty(), "the witness table is not empty");
@@ -2850,18 +2858,18 @@ mod tests {
     }
 
     /// The LogQL query one witness row describes.
-    pub(crate) fn witness_query(w: &Witness) -> String {
-        let stage = match w.parser.as_str() {
+    pub(crate) fn witness_query(witness: &Witness) -> String {
+        let stage = match witness.parser.as_str() {
             "json" => "| json".to_string(),
             "logfmt" => "| logfmt".to_string(),
-            "regexp" => format!(r#"| regexp "{}""#, w.arg),
-            "pattern" => format!(r#"| pattern "{}""#, w.arg),
+            "regexp" => format!(r#"| regexp "{}""#, witness.arg),
+            "pattern" => format!(r#"| pattern "{}""#, witness.arg),
             other => panic!("unknown parser {other}"),
         };
-        let filter = match w.form.as_str() {
-            "numeric" => format!("| {} >= {}", w.name, w.value),
-            "neq" => format!(r#"| {}!="{}""#, w.name, w.value),
-            _ => format!(r#"| {}="{}""#, w.name, w.value),
+        let filter = match witness.form.as_str() {
+            "numeric" => format!("| {} >= {}", witness.name, witness.value),
+            "neq" => format!(r#"| {}!="{}""#, witness.name, witness.value),
+            _ => format!(r#"| {}="{}""#, witness.name, witness.value),
         };
         format!(r#"{{s="m"}} {stage} {filter}"#)
     }
@@ -2874,8 +2882,8 @@ mod tests {
     /// becoming a false expectation there.
     #[test]
     fn every_witness_row_states_the_answer_the_pipeline_gives() {
-        for w in witnesses() {
-            let query = witness_query(&w);
+        for witness in witnesses() {
+            let query = witness_query(&witness);
             let expr = pulsus_logql::parse(&query).unwrap_or_else(|e| panic!("{query}: {e}"));
             let pulsus_logql::Expr::Log(log) = expr else {
                 panic!("{query} is not a log expression")
@@ -2884,13 +2892,13 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{query}: {e}"));
             let mut out = Vec::new();
             let kept = compiled
-                .run_into(&w.body, &[], 0, &mut out)
+                .run_into(&witness.body, &[], 0, &mut out)
                 .expect("within budget")
                 .is_some();
             assert_eq!(
-                kept, w.keeps,
+                kept, witness.keeps,
                 "`{query}` over `{}`: the table says keeps={}, the pipeline says {kept}",
-                w.body, w.keeps
+                witness.body, witness.keeps
             );
         }
     }
@@ -2931,12 +2939,12 @@ mod tests {
             r"has(['code', 'status'], concat(if(substring(k, 1, 1) BETWEEN '0' AND '9', '_', ''), ",
             r"translate(k, '!#$%&\'()*+,-./:;<>?@[\\]^`{|}~', '_____________________________')))"
         );
-        let m = "extractKeyValuePairs(body, '=', ' \\t\\r\\n', '\"')";
+        let pairs = "extractKeyValuePairs(body, '=', ' \\t\\r\\n', '\"')";
         // One literal per line: `check_h_predicate_rs_surface_is_allowlisted`
         // reads this file a line at a time.
         let want = [
-            format!("(arrayExists((k, x) -> {feeds} AND x = '200', mapKeys({m}), mapValues({m}))"),
-            format!(" OR (NOT arrayExists(k -> {feeds}, mapKeys({m})) AND '' = '200')"),
+            format!("(arrayExists((k, x) -> {feeds} AND x = '200', mapKeys({pairs}), mapValues({pairs}))"),
+            format!(" OR (NOT arrayExists(k -> {feeds}, mapKeys({pairs})) AND '' = '200')"),
             r" OR position(body, '\\') > 0".to_string(),
             r" OR match(body, '[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]')".to_string(),
             " OR lengthUTF8(body) != length(body) OR structured_metadata != '')".to_string(),
@@ -3114,9 +3122,9 @@ mod tests {
             Err(ParsedFilterRefusal::NoKeyExpression)
         );
         // A non-finite threshold has no literal the database accepts.
-        for t in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        for threshold in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             assert_eq!(
-                parsed_numeric_filter("status", CompareOp::Gt, t, &json),
+                parsed_numeric_filter("status", CompareOp::Gt, threshold, &json),
                 Err(ParsedFilterRefusal::ThresholdNotFinite)
             );
         }
@@ -3151,8 +3159,8 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// A selection of `n` fingerprints, spread so no two are adjacent.
-    fn fps(n: usize) -> Vec<FpLiteral> {
-        (0..n as u128)
+    fn fps(count: usize) -> Vec<FpLiteral> {
+        (0..count as u128)
             .map(|i| Fingerprint::from_raw(18_000_000_000_000_000_000 + i * 7_919).sql_literal())
             .collect()
     }
@@ -3187,8 +3195,8 @@ mod tests {
     /// a predicate that does not need one.
     #[test]
     fn the_collapsed_metadata_fragments_are_87_and_1_bytes() {
-        for n in [3usize, 100_000] {
-            let sel = fps(n);
+        for count in [3usize, 100_000] {
+            let sel = fps(count);
             let (ordinary, complement) = metadata_string_filter(
                 "trace_id",
                 MatchOp::Eq,
@@ -3201,9 +3209,13 @@ mod tests {
                 ordinary.as_sql(),
                 "JSONExtractString(structured_metadata, 'trace_id') = \
                  '740e2a1b9c3d4f5061728394a5b6c7d8'",
-                "the ordinary shape at {n} fingerprints"
+                "the ordinary shape at {count} fingerprints"
             );
-            assert_eq!(ordinary.as_sql().len(), 87, "ordinary, {n} fingerprints");
+            assert_eq!(
+                ordinary.as_sql().len(),
+                87,
+                "ordinary, {count} fingerprints"
+            );
             assert_eq!(complement, Some(ComplementClass::Direct));
 
             let (uniform, complement) = metadata_string_filter(
@@ -3214,8 +3226,12 @@ mod tests {
                 MAX_METADATA_FRAGMENT_BYTES,
             )
             .expect("the uniform stream-label shape renders");
-            assert_eq!(uniform.as_sql(), "1", "uniform verdict at {n} fingerprints");
-            assert_eq!(uniform.as_sql().len(), 1, "uniform, {n} fingerprints");
+            assert_eq!(
+                uniform.as_sql(),
+                "1",
+                "uniform verdict at {count} fingerprints"
+            );
+            assert_eq!(uniform.as_sql().len(), 1, "uniform, {count} fingerprints");
             assert_eq!(complement, Some(ComplementClass::StreamLabel));
 
             // …and the uniformly-FALSE verdict is the other constant.
@@ -3227,7 +3243,11 @@ mod tests {
                 MAX_METADATA_FRAGMENT_BYTES,
             )
             .expect("renders");
-            assert_eq!(none_pass.as_sql(), "0", "uniformly false, {n} fingerprints");
+            assert_eq!(
+                none_pass.as_sql(),
+                "0",
+                "uniformly false, {count} fingerprints"
+            );
         }
     }
 
@@ -3241,37 +3261,62 @@ mod tests {
     #[test]
     fn the_three_classes_partition_the_selected_fingerprints() {
         let sel = fps(9);
-        let (a, b, c) = (&sel[0..3], &sel[3..6], &sel[6..9]);
+        let (streams, unsuffixed, direct) = (&sel[0..3], &sel[3..6], &sel[6..9]);
         let ok = metadata_string_filter(
             "env_extracted",
             MatchOp::Eq,
             "x",
-            classes(&sel, a, &a[0..1], b, c, Some("env")),
+            classes(
+                &sel,
+                streams,
+                &streams[0..1],
+                unsuffixed,
+                direct,
+                Some("env"),
+            ),
             MAX_METADATA_FRAGMENT_BYTES,
         );
         assert!(ok.is_ok(), "a true partition renders: {ok:?}");
 
         // One fingerprint missing from every class.
-        let short: Vec<FpLiteral> = c[..2].to_vec();
+        let short: Vec<FpLiteral> = direct[..2].to_vec();
         assert_eq!(
             metadata_string_filter(
                 "env_extracted",
                 MatchOp::Eq,
                 "x",
-                classes(&sel, a, &a[0..1], b, &short, Some("env")),
+                classes(
+                    &sel,
+                    streams,
+                    &streams[0..1],
+                    unsuffixed,
+                    &short,
+                    Some("env")
+                ),
                 MAX_METADATA_FRAGMENT_BYTES,
             ),
             Err(MetadataFilterRefusal::ClassesDoNotPartition),
             "a fingerprint in no class"
         );
         // One fingerprint in two classes at once.
-        let both: Vec<FpLiteral> = c.iter().chain(a.iter().take(1)).copied().collect();
+        let both: Vec<FpLiteral> = direct
+            .iter()
+            .chain(streams.iter().take(1))
+            .copied()
+            .collect();
         assert_eq!(
             metadata_string_filter(
                 "env_extracted",
                 MatchOp::Eq,
                 "x",
-                classes(&sel, a, &a[0..1], b, &both, Some("env")),
+                classes(
+                    &sel,
+                    streams,
+                    &streams[0..1],
+                    unsuffixed,
+                    &both,
+                    Some("env")
+                ),
                 MAX_METADATA_FRAGMENT_BYTES,
             )
             .map(|_| ()),
@@ -3284,7 +3329,14 @@ mod tests {
                 "env_extracted",
                 MatchOp::Eq,
                 "x",
-                classes(&sel, a, &c[0..1], b, c, Some("env")),
+                classes(
+                    &sel,
+                    streams,
+                    &direct[0..1],
+                    unsuffixed,
+                    direct,
+                    Some("env")
+                ),
                 MAX_METADATA_FRAGMENT_BYTES,
             )
             .map(|_| ()),
@@ -3356,15 +3408,20 @@ mod tests {
                 Some(ComplementClass::Direct),
             ),
         ];
-        for (name, a, a_true, b, c, want) in cases {
+        for (name, streams, a_true, unsuffixed, direct, want) in cases {
             let pick = |ix: &[usize]| -> Vec<FpLiteral> { ix.iter().map(|i| sel[*i]).collect() };
-            let (a, a_true, b, c) = (pick(a), pick(a_true), pick(b), pick(c));
-            let base = if b.is_empty() { None } else { Some("env") };
+            let (streams, a_true, unsuffixed, direct) =
+                (pick(streams), pick(a_true), pick(unsuffixed), pick(direct));
+            let base = if unsuffixed.is_empty() {
+                None
+            } else {
+                Some("env")
+            };
             let (fragment, complement) = metadata_string_filter(
                 name,
                 MatchOp::Eq,
                 "prod",
-                classes(&sel, &a, &a_true, &b, &c, base),
+                classes(&sel, &streams, &a_true, &unsuffixed, &direct, base),
                 MAX_METADATA_FRAGMENT_BYTES,
             )
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -3375,7 +3432,7 @@ mod tests {
                 fragment.as_sql()
             );
             // …and it really is the shortest of the admissible ones.
-            let a_uniform = a_true.len() == a.len() || a_true.is_empty();
+            let a_uniform = a_true.len() == streams.len() || a_true.is_empty();
             let mut shortest = fragment.as_sql().len();
             for which in [
                 ComplementClass::StreamLabel,
@@ -3383,9 +3440,9 @@ mod tests {
                 ComplementClass::Direct,
             ] {
                 let list = match which {
-                    ComplementClass::StreamLabel => &a,
-                    ComplementClass::Unsuffixed => &b,
-                    ComplementClass::Direct => &c,
+                    ComplementClass::StreamLabel => &streams,
+                    ComplementClass::Unsuffixed => &unsuffixed,
+                    ComplementClass::Direct => &direct,
                 };
                 if list.is_empty() {
                     continue;
@@ -3402,9 +3459,9 @@ mod tests {
                     name,
                     "=",
                     "prod",
-                    &classes(&sel, &a, &a_true, &b, &c, base),
+                    &classes(&sel, &streams, &a_true, &unsuffixed, &direct, base),
                     Some(which),
-                    a_true.len() == a.len(),
+                    a_true.len() == streams.len(),
                 );
                 shortest = shortest.min(rendered.len());
             }
@@ -3413,9 +3470,9 @@ mod tests {
                     name,
                     "=",
                     "prod",
-                    &classes(&sel, &a, &a_true, &b, &c, base),
+                    &classes(&sel, &streams, &a_true, &unsuffixed, &direct, base),
                     None,
-                    a_true.len() == a.len(),
+                    a_true.len() == streams.len(),
                 )
                 .len(),
             );
@@ -3501,13 +3558,20 @@ mod tests {
     #[test]
     fn a_render_past_the_budget_is_refused_rather_than_truncated() {
         let sel = fps(1_000);
-        let a: Vec<FpLiteral> = sel[..500].to_vec();
-        let c: Vec<FpLiteral> = sel[500..].to_vec();
+        let first_half: Vec<FpLiteral> = sel[..500].to_vec();
+        let second_half: Vec<FpLiteral> = sel[500..].to_vec();
         let full = metadata_string_filter(
             "env",
             MatchOp::Eq,
             "prod",
-            classes(&sel, &a, &a[..250], &[], &c, None),
+            classes(
+                &sel,
+                &first_half,
+                &first_half[..250],
+                &[],
+                &second_half,
+                None,
+            ),
             MAX_METADATA_FRAGMENT_BYTES,
         )
         .expect("renders inside the budget");
@@ -3517,7 +3581,14 @@ mod tests {
                 "env",
                 MatchOp::Eq,
                 "prod",
-                classes(&sel, &a, &a[..250], &[], &c, None),
+                classes(
+                    &sel,
+                    &first_half,
+                    &first_half[..250],
+                    &[],
+                    &second_half,
+                    None
+                ),
                 len - 1,
             )
             .map(|_| ()),
@@ -3559,12 +3630,12 @@ mod tests {
     /// each way it refuses.
     #[test]
     fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render() {
-        const S: i64 = 1_700_000_000_000_000_000;
+        const START: i64 = 1_700_000_000_000_000_000;
         const STEP: i64 = 60_000_000_000;
         const RANGE: i64 = 150_000_000_000;
-        const E: i64 = S + 3_600_000_000_000;
+        const END: i64 = START + 3_600_000_000_000;
         // (a) N1's inputs: a = s - 3 * step, a_r = a - range, q = 3, kmax 60.
-        let cover = sliding_cover(S - RANGE, S, E, STEP, RANGE).expect("renderable");
+        let cover = sliding_cover(START - RANGE, START, END, STEP, RANGE).expect("renderable");
         assert_eq!(
             cover.lo.as_sql(),
             "greatest(intDiv(timestamp_ns - 1699999820000000000 + 59999999999, 60000000000) - 3, 0)"
@@ -3576,12 +3647,12 @@ mod tests {
         assert_eq!((cover.kmax, cover.kend), (60, 61));
         // (b) a step that is not positive.
         assert_eq!(
-            sliding_cover(S - RANGE, S, E, 0, RANGE),
+            sliding_cover(START - RANGE, START, END, 0, RANGE),
             Err(BucketGridRefusal::StepNotPositive)
         );
         // (c) a range that is not positive.
         assert_eq!(
-            sliding_cover(S, S, E, STEP, 0),
+            sliding_cover(START, START, END, STEP, 0),
             Err(BucketGridRefusal::RangeNotPositive)
         );
         // (d) the saturated inclusive scan: `s - r` underflowed, so `a` does.
@@ -3600,9 +3671,9 @@ mod tests {
         let empty = sliding_cover(-STEP, 0, -1, STEP, STEP).expect("an empty grid renders");
         assert_eq!((empty.kmax, empty.kend), (-1, 0));
         // (g) a scan start below the anchor.
-        let a = S - 3 * STEP;
+        let anchor = START - 3 * STEP;
         assert_eq!(
-            sliding_cover(a - 1, S, E, STEP, RANGE),
+            sliding_cover(anchor - 1, START, END, STEP, RANGE),
             Err(BucketGridRefusal::AnchorAboveScanStart)
         );
     }

@@ -23,28 +23,28 @@ thread_local! {
 
 /// Records `kind_of(n)` when a trace is installed; returns early on the
 /// placeholder `steal_children` writes over a stolen slot.
-pub(super) fn note_visited(n: &MetricNode) {
-    if is_placeholder(n) {
+pub(super) fn note_visited(node: &MetricNode) {
+    if is_placeholder(node) {
         return;
     }
-    let kind = kind_of(n);
-    let _ = TRACE.try_with(|t| {
-        if let Ok(mut slot) = t.try_borrow_mut()
-            && let Some(v) = slot.as_mut()
+    let kind = kind_of(node);
+    let _ = TRACE.try_with(|trace| {
+        if let Ok(mut slot) = trace.try_borrow_mut()
+            && let Some(visited) = slot.as_mut()
         {
-            v.push(kind);
+            visited.push(kind);
         }
     });
 }
 
 /// The exact shape `steal_children` writes: `Scalar(f64::NAN)`, which the
 /// planner can never produce.
-fn is_placeholder(n: &MetricNode) -> bool {
-    matches!(n, MetricNode::Scalar(v) if v.is_nan())
+fn is_placeholder(node: &MetricNode) -> bool {
+    matches!(node, MetricNode::Scalar(v) if v.is_nan())
 }
 
-fn kind_of(n: &MetricNode) -> &'static str {
-    match n {
+fn kind_of(node: &MetricNode) -> &'static str {
+    match node {
         MetricNode::Leaf(_) => "Leaf",
         MetricNode::Scalar(_) => "Scalar",
         MetricNode::VectorLit { .. } => "VectorLit",
@@ -76,11 +76,11 @@ struct Tag(&'static str);
 impl Drop for Tag {
     fn drop(&mut self) {
         let kind = self.0;
-        let _ = TRACE.try_with(|t| {
-            if let Ok(mut slot) = t.try_borrow_mut()
-                && let Some(v) = slot.as_mut()
+        let _ = TRACE.try_with(|trace| {
+            if let Ok(mut slot) = trace.try_borrow_mut()
+                && let Some(visited) = slot.as_mut()
             {
-                v.push(kind);
+                visited.push(kind);
             }
         });
     }
@@ -126,8 +126,8 @@ pub(super) enum Shape {
     Binary(Box<Shape>, Box<Shape>),
 }
 
-pub(super) fn build(s: &Shape) -> MetricNode {
-    match s {
+pub(super) fn build(shape: &Shape) -> MetricNode {
+    match shape {
         // Never NaN: a NaN `Scalar` is the placeholder shape.
         Shape::Scalar(i) => MetricNode::Scalar(f64::from(*i)),
         Shape::VectorLit => MetricNode::VectorLit {
@@ -152,8 +152,8 @@ pub(super) fn build(s: &Shape) -> MetricNode {
     }
 }
 
-fn build_shadow(s: &Shape) -> MnShadow {
-    match s {
+fn build_shadow(shape: &Shape) -> MnShadow {
+    match shape {
         Shape::Scalar(_) => MnShadow::Scalar(Tag("Scalar")),
         Shape::VectorLit => MnShadow::VectorLit(Tag("VectorLit")),
         Shape::VectorAgg(inner) => {
@@ -167,8 +167,8 @@ fn build_shadow(s: &Shape) -> MnShadow {
     }
 }
 
-fn shape_kinds(s: &Shape, out: &mut Vec<&'static str>) {
-    match s {
+fn shape_kinds(shape: &Shape, out: &mut Vec<&'static str>) {
+    match shape {
         Shape::Scalar(_) => out.push("Scalar"),
         Shape::VectorLit => out.push("VectorLit"),
         Shape::VectorAgg(inner) => {
@@ -183,8 +183,8 @@ fn shape_kinds(s: &Shape, out: &mut Vec<&'static str>) {
     }
 }
 
-fn shape_post_order(s: &Shape, out: &mut Vec<&'static str>) {
-    match s {
+fn shape_post_order(shape: &Shape, out: &mut Vec<&'static str>) {
+    match shape {
         Shape::Scalar(_) => out.push("Scalar"),
         Shape::VectorLit => out.push("VectorLit"),
         Shape::VectorAgg(inner) => {
@@ -201,15 +201,18 @@ fn shape_post_order(s: &Shape, out: &mut Vec<&'static str>) {
 
 /// Every node of arity >= 2 must have pairwise-distinct child kind
 /// sequences, so a sibling reordering necessarily changes the trace.
-pub(super) fn assert_sibling_kind_asymmetry(s: &Shape) {
-    match s {
+pub(super) fn assert_sibling_kind_asymmetry(shape: &Shape) {
+    match shape {
         Shape::Scalar(_) | Shape::VectorLit => {}
         Shape::VectorAgg(inner) => assert_sibling_kind_asymmetry(inner),
         Shape::Binary(l, r) => {
-            let (mut a, mut b) = (Vec::new(), Vec::new());
-            shape_kinds(l, &mut a);
-            shape_kinds(r, &mut b);
-            assert_ne!(a, b, "fixture cannot discriminate a sibling swap");
+            let (mut left_kinds, mut right_kinds) = (Vec::new(), Vec::new());
+            shape_kinds(l, &mut left_kinds);
+            shape_kinds(r, &mut right_kinds);
+            assert_ne!(
+                left_kinds, right_kinds,
+                "fixture cannot discriminate a sibling swap"
+            );
             assert_sibling_kind_asymmetry(l);
             assert_sibling_kind_asymmetry(r);
         }
@@ -218,27 +221,27 @@ pub(super) fn assert_sibling_kind_asymmetry(s: &Shape) {
 
 pub(super) fn shapes() -> Vec<(&'static str, Shape)> {
     use Shape::{Binary, Scalar, VectorAgg, VectorLit};
-    let b = |l: Shape, r: Shape| Binary(Box::new(l), Box::new(r));
+    let binary = |left: Shape, r: Shape| Binary(Box::new(left), Box::new(r));
     vec![
         (
             "left-deep",
-            b(
-                b(b(Scalar(1), VectorLit), VectorAgg(Box::new(Scalar(2)))),
+            binary(
+                binary(binary(Scalar(1), VectorLit), VectorAgg(Box::new(Scalar(2)))),
                 Scalar(3),
             ),
         ),
         (
             "right-deep",
-            b(
+            binary(
                 Scalar(1),
-                b(VectorLit, b(Scalar(2), VectorAgg(Box::new(VectorLit)))),
+                binary(VectorLit, binary(Scalar(2), VectorAgg(Box::new(VectorLit)))),
             ),
         ),
         (
             "mixed",
-            VectorAgg(Box::new(b(
+            VectorAgg(Box::new(binary(
                 VectorAgg(Box::new(Scalar(1))),
-                b(VectorLit, Scalar(2)),
+                binary(VectorLit, Scalar(2)),
             ))),
         ),
     ]
@@ -248,32 +251,32 @@ pub(super) fn shapes() -> Vec<(&'static str, Shape)> {
 mod tests {
     use super::*;
 
-    fn production_trace(s: &Shape) -> Vec<&'static str> {
-        let fixture = build(s);
-        let g = TraceGuard::install();
+    fn production_trace(shape: &Shape) -> Vec<&'static str> {
+        let fixture = build(shape);
+        let guard = TraceGuard::install();
         drop(fixture);
-        g.take()
+        guard.take()
     }
 
-    fn shadow_trace(s: &Shape) -> Vec<&'static str> {
-        let fixture = build_shadow(s);
+    fn shadow_trace(shape: &Shape) -> Vec<&'static str> {
+        let fixture = build_shadow(shape);
         let mut declared = Vec::new();
         fixture.kinds(&mut declared);
         let mut expected = Vec::new();
-        shape_kinds(s, &mut expected);
+        shape_kinds(shape, &mut expected);
         assert_eq!(declared, expected, "the mirror carries the shape's tags");
-        let g = TraceGuard::install();
+        let guard = TraceGuard::install();
         drop(fixture);
-        g.take()
+        guard.take()
     }
 
     #[test]
     fn no_fixture_node_is_placeholder_shaped() {
-        for (name, s) in shapes() {
-            let fixture = build(&s);
+        for (name, shape) in shapes() {
+            let fixture = build(&shape);
             let mut bad = 0usize;
-            walk::preorder::<MetricNodeScc>(&fixture, |n| {
-                if is_placeholder(n) {
+            walk::preorder::<MetricNodeScc>(&fixture, |node| {
+                if is_placeholder(node) {
                     bad += 1;
                 }
             });
@@ -283,34 +286,34 @@ mod tests {
 
     #[test]
     fn shipped_drop_visits_nodes_in_compiler_glue_order() {
-        for (name, s) in shapes() {
-            assert_sibling_kind_asymmetry(&s);
+        for (name, shape) in shapes() {
+            assert_sibling_kind_asymmetry(&shape);
             let mut expected = Vec::new();
-            shape_kinds(&s, &mut expected);
-            let shadow = shadow_trace(&s);
+            shape_kinds(&shape, &mut expected);
+            let shadow = shadow_trace(&shape);
             assert_eq!(shadow, expected, "{name}: shadow glue trace");
-            let production = production_trace(&s);
+            let production = production_trace(&shape);
             assert_eq!(production, shadow, "{name}: shipped `dismantle` trace");
         }
     }
 
     #[test]
     fn post_order_matches_the_shape_and_pins_the_value_stack() {
-        for (name, s) in shapes() {
-            let fixture = build(&s);
+        for (name, shape) in shapes() {
+            let fixture = build(&shape);
             let mut collected: Vec<&MetricNode> = Vec::new();
             walk::postorder_into::<MetricNodeScc>(&fixture, &mut collected);
             let (nodes, peak) = crate::logql::plan::postorder_peak(collected);
             let mut want = Vec::new();
-            shape_post_order(&s, &mut want);
+            shape_post_order(&shape, &mut want);
             let got: Vec<&'static str> = nodes.iter().map(|n| kind_of(n)).collect();
             assert_eq!(got, want, "{name}: post-order sequence");
 
             // The high-water mark the exec value stack actually reaches.
             let mut live = 0usize;
             let mut hi = 0usize;
-            for n in &nodes {
-                live -= walk::arity::<MetricNodeScc>(n);
+            for node in &nodes {
+                live -= walk::arity::<MetricNodeScc>(node);
                 live += 1;
                 hi = hi.max(live);
             }
@@ -323,9 +326,9 @@ mod tests {
         // A flat `a or b or c …` chain plans into a LEFT-DEEP
         // `MetricNode::Binary` spine: width becomes depth. 40,000 terms is
         // far past every recursive threshold measured on this issue.
-        const N: usize = 40_000;
+        const DEPTH: usize = 40_000;
         let mut node = MetricNode::Scalar(0.0);
-        for i in 1..N {
+        for i in 1..DEPTH {
             node = MetricNode::Binary {
                 op: pulsus_logql::BinOp::Add,
                 return_bool: false,
@@ -341,20 +344,20 @@ mod tests {
         let mut collected: Vec<&MetricNode> = Vec::new();
         walk::postorder_into::<MetricNodeScc>(&node, &mut collected);
         let (nodes, peak) = crate::logql::plan::postorder_peak(collected);
-        assert_eq!(nodes.len(), 2 * N - 1);
+        assert_eq!(nodes.len(), 2 * DEPTH - 1);
         assert_eq!(peak, 2);
 
         struct Counter(usize);
         impl std::fmt::Write for Counter {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0 += s.len();
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0 += text.len();
                 Ok(())
             }
         }
         use std::fmt::Write as _;
-        let mut c = Counter(0);
-        write!(c, "{node:?}").expect("compact Debug");
-        assert!(c.0 > N);
+        let mut counter = Counter(0);
+        write!(counter, "{node:?}").expect("compact Debug");
+        assert!(counter.0 > DEPTH);
 
         let copy = node.clone();
         assert!(node == copy);

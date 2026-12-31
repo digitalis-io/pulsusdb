@@ -51,9 +51,9 @@ impl LogQlEngine {
     ) -> Result<QueryResult, ReadError> {
         let raw = super::rollup::raw_route_of(mp, &self.config.samples, cause);
         if mp.rollup
-            && let Some(e) = explain.as_mut()
+            && let Some(explain) = explain.as_mut()
         {
-            e.set_routing(raw.routing.clone());
+            explain.set_routing(raw.routing.clone());
         }
         let services = raw_services(mp, services, meta);
         self.run_bucketed_fallback(&raw, fingerprints, meta, &services, predicates, explain)
@@ -162,8 +162,8 @@ impl LogQlEngine {
                 .run_bucketed_fallback(mp, fingerprints, meta, services, predicates, explain)
                 .await;
         };
-        if let Some(e) = explain.as_mut() {
-            e.push(
+        if let Some(explain) = explain.as_mut() {
+            explain.push(
                 "metric_read",
                 stmt.sql.clone(),
                 Some(mp.routing.reason.clone()),
@@ -311,8 +311,8 @@ impl LogQlEngine {
         } else {
             self.budget_settings()
         };
-        if let Some(e) = explain.as_mut() {
-            e.push(
+        if let Some(explain) = explain.as_mut() {
+            explain.push(
                 "metric_read",
                 stmt.sql.clone(),
                 Some(mp.routing.reason.clone()),
@@ -398,9 +398,9 @@ impl LogQlEngine {
                 )
                 .await?;
             while let Some(row) = stream.next().await {
-                chunk.push(row.map_err(|e| {
+                chunk.push(row.map_err(|explain| {
                     map_read_error(
-                        e,
+                        explain,
                         self.config.scan_budget_bytes,
                         self.config.read_max_memory_bytes,
                     )
@@ -446,11 +446,11 @@ impl LogQlEngine {
             MAX_VARIANT_FANOUT_STATE_BYTES,
             spec_bytes,
         )?;
-        if let Some(e) = explain.as_mut() {
-            e.set_routing(scan.routing.clone());
-            e.push("stage1_stream_resolution", scan.stage1_sql.clone(), None);
+        if let Some(explain) = explain.as_mut() {
+            explain.set_routing(scan.routing.clone());
+            explain.push("stage1_stream_resolution", scan.stage1_sql.clone(), None);
             for probe in &scan.probes {
-                e.push(
+                explain.push(
                     "selectivity_probe",
                     probe.sql.clone(),
                     Some(format!("key = {}", probe.key)),
@@ -476,8 +476,8 @@ impl LogQlEngine {
             state.push_rows(&[])?;
             return state.finish(warnings);
         }
-        if let Some(e) = explain.as_mut() {
-            e.push(
+        if let Some(explain) = explain.as_mut() {
+            explain.push(
                 "stage2_hydration",
                 over_streams(&fingerprints, |set| {
                     super::sql::stage2(&self.tenant, &scan.streams_table, set)
@@ -532,8 +532,8 @@ impl LogQlEngine {
         } else {
             self.budget_settings()
         };
-        if let Some(e) = explain.as_mut() {
-            e.push(
+        if let Some(explain) = explain.as_mut() {
+            explain.push(
                 "metric_read",
                 stmt.sql.clone(),
                 Some(scan.routing.reason.clone()),
@@ -553,9 +553,9 @@ impl LogQlEngine {
                 )
                 .await?;
             while let Some(row) = stream.next().await {
-                chunk.push(row.map_err(|e| {
+                chunk.push(row.map_err(|explain| {
                     map_read_error(
-                        e,
+                        explain,
                         self.config.scan_budget_bytes,
                         self.config.read_max_memory_bytes,
                     )

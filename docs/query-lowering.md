@@ -842,8 +842,8 @@ measurement.
 **One shipped instance on the core's route, and the same shape in LogQL's own compiler.**
 
 - LogQL's compiler, which is not built on the core, resolves the selector to fingerprints over
-  `log_streams_idx` (`crates/pulsus-read/src/logql/sql.rs:709`), then reads `log_streams` and
-  `log_samples` filtered on `fingerprint IN (…)` (`sql.rs:950`, `sql.rs:768`). Three statements; in
+  `log_streams_idx` (`crates/pulsus-read/src/logql/sql.rs:712`), then reads `log_streams` and
+  `log_samples` filtered on `fingerprint IN (…)` (`sql.rs:953`, `sql.rs:771`). Three statements; in
   the core's terms that is two source handoffs, but LogQL's compiler does not use `Cut`. Its seed is
   stage 1's fingerprint list up to `DEFAULT_NARROW_ABOVE_STREAMS = 100_000`, past it the streams
   with data in the window (`crates/pulsus-read/src/logql/params.rs:121`, issue #1025).
@@ -974,7 +974,7 @@ core builds carries either today.
 compiler, separate from the core (owner decision, #507). Its page loop is
 `StreamsPlan::fetch_until_limit` (`crates/pulsus-read/src/logql/plan.rs:84`, set at `:1694` from
 `has_unpushed_dropping_stage`, `:1724`); when it is set the read is one statement per page through
-`stage3_keyset` (`crates/pulsus-read/src/logql/sql.rs:1141`) with
+`stage3_keyset` (`crates/pulsus-read/src/logql/sql.rs:1144`) with
 `scan_limit = result_limit × reader.logql_pipeline_scan_factor`. Whether a compiled LogQL filter
 lets the request's limit into the statement is decided in `plan.rs`; §2.7.7's `Fidelity` does not
 reach it. §7.1's `Limit` row reads that decision in the model's terms, as analysis.
@@ -1153,7 +1153,7 @@ on every run.
 | the request's limit, window and step | **yes** |
 | a seed's plan-time upper bound | **yes** — every one is a request parameter, a config field or a named constant |
 | a seed's rendered size against the two ceilings | **yes**, O(1), no round trip |
-| how many rows a predicate will match — its selectivity | **no.** There is no statistics catalogue, and the only two shipped ways to get a number are round-trip probes: the regular-expression matcher `count()` probe (`crates/pulsus-read/src/logql/sql.rs:748`) and the grouping cardinality pre-flight. **No rule in §2.7 may depend on selectivity**, and none does |
+| how many rows a predicate will match — its selectivity | **no.** There is no statistics catalogue, and the only two shipped ways to get a number are round-trip probes: the regular-expression matcher `count()` probe (`crates/pulsus-read/src/logql/sql.rs:751`) and the grouping cardinality pre-flight. **No rule in §2.7 may depend on selectivity**, and none does |
 | the per-row cost of a database-side expression against the cost of transporting the row | **no.** Nothing measures it. Under the cost model of §9.1 it does not matter; if that model is ever revised this is the first number needed |
 | behaviour across shards | **out of scope** by owner ruling on [#492](https://github.com/pulsusiq/pulsusdb/issues/492) |
 | behaviour at 1 TB | **no** — [#25](https://github.com/pulsusiq/pulsusdb/issues/25) |
@@ -1585,7 +1585,7 @@ variants and carries **none** of the window, the range aggregation, the vector a
 ordering, the limit or the response builder — while `Unwrap` **is** one of the ten. `LogRange`'s own
 `unwrap` field is *"retained-but-unused … the parser represents `| unwrap …` as an ordered
 `Stage::Unwrap` inside `selector.pipeline` … and always leaves this field `None`"*
-(`ast.rs:2356-2361`, `parser.rs:1384`, and the defence-in-depth comment at
+(`ast.rs:2359-2364`, `parser.rs:1384`, and the defence-in-depth comment at
 `crates/pulsus-read/src/logql/plan.rs:2813`). So `Unwrap` reaches the chain through `Pipe`, in its
 written position — which is the whole reason the parser puts it there, so post-`unwrap` label
 filters keep theirs — and a separate `Unwrap` link would be a second spelling of one construct.
@@ -1595,8 +1595,8 @@ filters keep theirs — and a separate `Unwrap` link would be a second spelling 
 
 /// LogQL's chain link. `pulsus_logql::Stage` is ONE arm, carrying all ten
 /// of its variants in the pipeline's own order; the window and the two
-/// aggregation levels live in `LogRange` (`ast.rs:2363`) and `MetricExpr`
-/// (`ast.rs:939`) and are synthesised into links by the chain builder.
+/// aggregation levels live in `LogRange` (`ast.rs:2366`) and `MetricExpr`
+/// (`ast.rs:942`) and are synthesised into links by the chain builder.
 pub enum LqlLink {
     Pipe(pulsus_logql::Stage),
     Window { range_ns: i64, step_ns: i64, offset_ns: i64, grid_start_ns: i64 },
@@ -1610,7 +1610,7 @@ pub enum LqlLink {
 ```
 
 `param` is `Option<String>` and not `Option<f64>` because the AST keeps the `quantile_over_time`
-and `topk` parameters as **raw text** so it can derive `Eq`/`Hash` (`ast.rs:949-952`, `:965-968`);
+and `topk` parameters as **raw text** so it can derive `Eq`/`Hash` (`ast.rs:952-955`, `:968-971`);
 parsing to `f64` is the planner's job and doing it in the link would move a parse error out of the
 one place that reports it.
 
@@ -1622,7 +1622,7 @@ Source -> Pipe(Stage) x n -> Window -> RangeAgg -> (VectorAgg | LabelReplace) x 
 
 **`LabelReplace` is one of the *m* post-`RangeAgg` links, interleaved with the `VectorAgg` levels
 rather than fixed before or after them.** `MetricExpr::LabelReplace`
-(`crates/pulsus-logql/src/ast.rs:1008`) carries an `inner: Child<MetricExpr>` and is a `metricExpr`
+(`crates/pulsus-logql/src/ast.rs:1011`) carries an `inner: Child<MetricExpr>` and is a `metricExpr`
 alternative, so it composes in every metric position; an earlier version of this diagram omitted it
 while the table below carried it, and the two disagreed.
 
@@ -1765,15 +1765,15 @@ says so in its own doc comment; that is why `RangeAgg::param` and `VectorAgg::pa
 | link | source | accepts → produces | precondition to lower | residual state effect | disposition | continuation |
 |---|---|---|---|---|---|---|
 | `Source` | the stream selector (`LogQL`'s `{…}`) | — → `Lines` | none; the seed is lowered by the predicate lattice rather than by the stage fold, so it always emits | **none — the identity.** The seed is always applied, so there is no residual case, and the row asserts the identity rather than leaving the exemption silent (`logql/compile.rs:315-318`) | **always lowers**, `Fidelity::Equivalent` | *none* |
-| `Window` | `LogRange` (`ast.rs:2363`) + the request step | `Lines`\|`Samples` → the same, bucketed | the origin-shifted bucket expression is emittable and the offset is representable | records the bucketing as evaluator-owned, so a following aggregation cannot lower | conditional | *none* |
-| `RangeAgg` | `MetricExpr::Range` (`ast.rs:946`) | `Samples` → `Series{by}` | `exact`, the `Window` lowered, and `__error__` either filtered or carried in the grouping | **shape unchanged** — `Lines` whenever the `Unwrap` above went residual, which is the case its own row describes; clears `exact` | conditional. `AbsentOverTime` lowers with `count()`: the answer is 1 where no counted row covers a grid point, so presence is a count above zero (#624 part 2). `bytes_over_time`/`bytes_rate` do not lower once `body` is no longer the stored column — a stage rewrote the line, and the bytes are the rewritten line's | *none* |
-| `VectorAgg`, one link per level | `MetricExpr::Vector` (`ast.rs:962`) | `Series` → `Series` | the prior level lowered and the grouping is expressible | retains the prior series state; clears `exact` | conditional | *none* |
-| `LabelReplace` | `MetricExpr::LabelReplace` (`ast.rs:1008`) | `Series` → `Series` | none today — see below | retains series state; **clears `exact`**, because at range it can REMOVE series: colliding post-rewrite label sets merge (`post_agg.rs:3307`, `merge_matrix_collisions`) | must go residual today: `No(NotYetLowered)` | *none* |
+| `Window` | `LogRange` (`ast.rs:2366`) + the request step | `Lines`\|`Samples` → the same, bucketed | the origin-shifted bucket expression is emittable and the offset is representable | records the bucketing as evaluator-owned, so a following aggregation cannot lower | conditional | *none* |
+| `RangeAgg` | `MetricExpr::Range` (`ast.rs:949`) | `Samples` → `Series{by}` | `exact`, the `Window` lowered, and `__error__` either filtered or carried in the grouping | **shape unchanged** — `Lines` whenever the `Unwrap` above went residual, which is the case its own row describes; clears `exact` | conditional. `AbsentOverTime` lowers with `count()`: the answer is 1 where no counted row covers a grid point, so presence is a count above zero (#624 part 2). `bytes_over_time`/`bytes_rate` do not lower once `body` is no longer the stored column — a stage rewrote the line, and the bytes are the rewritten line's | *none* |
+| `VectorAgg`, one link per level | `MetricExpr::Vector` (`ast.rs:965`) | `Series` → `Series` | the prior level lowered and the grouping is expressible | retains the prior series state; clears `exact` | conditional | *none* |
+| `LabelReplace` | `MetricExpr::LabelReplace` (`ast.rs:1011`) | `Series` → `Series` | none today — see below | retains series state; **clears `exact`**, because at range it can REMOVE series: colliding post-rewrite label sets merge (`post_agg.rs:3307`, `merge_matrix_collisions`) | must go residual today: `No(NotYetLowered)` | *none* |
 | `Order` | the request direction | `Lines`\|`Series` → same | the ordering columns are in the projection | leaves `ordering` unset | conditional | *none* |
 | `Limit(n)` | the request limit | `Lines`\|`Series` → same | `ordering.is_some()` **and `exact`** — a `LIMIT` over a superset loses rows a residual link would have kept | leaves `limit` unset, which is today's oversample path | conditional | in the model: **the same SQL part, issued once per page** when `!exact` — `Issue::PerSeed(Driver::Keyset)`, which is how the model describes LogQL's `fetch_until_limit` loop — and `Issue::Once` with the `LIMIT` in the statement when every earlier link was `Fidelity::Equivalent`. LogQL's own compiler makes this decision in `plan.rs` (§2.7.5) |
 | `Emit` | the response builder | → answer | none | records the response build as the evaluator's | **must go residual** | *none* on the LogQL routes: the response is built from rows the last SQL part already returned |
-| `MetricExpr::Literal` (`ast.rs:973`), `VectorFn` (`:978`) | — | — | scalar leaves, not chain links | n/a | not in the chain | n/a |
-| `MetricExpr::Binary` (`ast.rs:983`), `Variants` (`:998`) | — | — | **trees, not chains.** A left fold cannot represent two operands | n/a | out of scope, named | n/a |
+| `MetricExpr::Literal` (`ast.rs:976`), `VectorFn` (`:981`) | — | — | scalar leaves, not chain links | n/a | not in the chain | n/a |
+| `MetricExpr::Binary` (`ast.rs:986`), `Variants` (`:1001`) | — | — | **trees, not chains.** A left fold cannot represent two operands | n/a | out of scope, named | n/a |
 
 **Why `LabelReplace` clears `exact`, and why a grouped SQL form cannot replace it.** An earlier
 version of this row said it "removes no series". At **range** it does: colliding label sets merge
@@ -5548,16 +5548,16 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | of those, citing a bare basename | 470 |
 | of those, written as a continuation of a citation earlier in the paragraph | 65 |
 | of those continuations, on a later line than the citation they continue | 26 |
-| `(document, token)` pairs the rule resolves | 258 |
-| occurrences those resolved pairs cover | 353 |
-| `(document, token)` pairs it cannot resolve | 190 |
-| occurrences those frozen pairs cover | 297 |
-| resolved rows anchored on a token the citing prose prints | 140 |
+| `(document, token)` pairs the rule resolves | 257 |
+| occurrences those resolved pairs cover | 352 |
+| `(document, token)` pairs it cannot resolve | 191 |
+| occurrences those frozen pairs cover | 298 |
+| resolved rows anchored on a token the citing prose prints | 139 |
 | resolved rows anchored on a snapshot of the cited line | 118 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
-| `ambiguous_basename` | 81 | the basename matches several tracked files and the citing line prints no identifier that separates them |
+| `ambiguous_basename` | 82 | the basename matches several tracked files and the citing line prints no identifier that separates them |
 | `not_a_tracked_file` | 109 | the citation names a file the tree does not hold: a throwaway probe that was never committed, which §10 records deliberately, a file of the previous search engine that #602 part 2c-2b deleted, or a file of the previous metrics and graph SQL that #602 part 3a deleted |
 
 | the reviewed verdict on a fallback disagreement | cases |
@@ -5571,7 +5571,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 353 occurrences, and cannot resolve 190 covering 297. Of the resolved rows, 140 are anchored on a token the citing prose prints and 118 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 470 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 257 `(document, token)` pairs covering 352 occurrences, and cannot resolve 191 covering 298. Of the resolved rows, 139 are anchored on a token the citing prose prints and 118 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 
