@@ -12,6 +12,7 @@ is versioned independently — see `deploy/charts/pulsusdb/Chart.yaml` and
 
 ### Added
 
+- A push made over OTLP/HTTP while ClickHouse is away is answered `503`, not `500`, so the OpenTelemetry Collector sends it again instead of dropping it (issue #1107). See `docs/api.md` §1.0.
 - Request metrics per route on `/metrics`: `pulsus_http_requests_total{route, status}` and `pulsus_http_request_duration_seconds{route}`, labelled by route template (issue #838). See `docs/api.md` §7.
 - A per-process read cache of PromQL range answers (issue #778 part 1).
 - `service_name` discovery at log ingest, on both receivers (issue #379).

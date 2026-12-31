@@ -2111,6 +2111,15 @@ const LEDGER_ROWS: &[LedgerRow] = &[
         required: &["code: 3", "text/plain; charset=utf-8", "#259"],
     },
     LedgerRow {
+        id: "`otlp-failed-insert-status-503`",
+        limit: "—",
+        our_route: "`POST /v1/metrics`",
+        our_status: "`503`",
+        their_route: "`POST /api/v1/otlp/v1/metrics`",
+        their_status: "`500`",
+        required: &["code: 14", "#1107"],
+    },
+    LedgerRow {
         id: "`otlp-request-atomic-faults`",
         limit: "—",
         our_route: "`POST /v1/metrics`",

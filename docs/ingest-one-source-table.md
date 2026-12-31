@@ -427,7 +427,8 @@ decides the waiting caller's error and nothing else.
 Every error other than `InsertUncertain` reaching this loop is pre-send, because
 `ChClient::insert_block_with` downgrades every failure from the first write onward to
 `InsertUncertain` whatever its class, and the only failures before that are the
-connection checkout's and the target's column-metadata read's.
+connection checkout's and the target's column-metadata read's. A first write whose
+connection is refused is pre-send too: nothing was sent.
 
 **Two bounds, and the loop owns one of them.** The landing budget —
 `WriterRuntime::landing_budget`, 120 s, measured from the push's admission — bounds the
@@ -438,7 +439,8 @@ the claim deadline already reserves it, so the loop settles strictly before an o
 could age into a tombstone. The other bound is the shutdown deadline, which is §5's and
 which this loop neither reads nor reasons about.
 
-**Every ending but a commit spools the block and answers a waiting sync caller `500`.**
+**Every ending but a commit spools the block and answers a waiting sync caller `500`,
+or `503` on the export routes.**
 The spool copy is written before the reservation is released, on the spool write's own
 error path too, and a failed spool write is logged and counted and changes no outcome.
 Success means the landing block committed: `204` on the remote-write route and `200` on
