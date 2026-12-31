@@ -586,15 +586,20 @@ async fn merge_all(
     let mut merged: u64 = 0;
     for ((sel, rows), sources) in selected.iter().zip(per_selector).zip(sources) {
         let (floats, hists) = rows;
-        // Samples of floats alone are pushed one by one, and counted as if
-        // each series had as many; with histograms, room is made for all.
-        let series = sel.labels.len().min(floats.len()).max(1);
+        // An estimate, to refuse early: not below what the series will hold.
+        // Floats alone are pushed one by one, and `n` of them leave a vector
+        // of at most `2n + 2`; with histograms, room is made for just as many
+        // as there are. Where every resolved series has samples it asks for at
+        // most twice what is held; where few have, for more, as the labels
+        // and slots of all are counted: up to four times where one in eight
+        // has 64.
         let samples = if hists.is_empty() {
-            series * grown(floats.len().div_ceil(series))
+            2 * (floats.len() + sel.labels.len().min(floats.len()))
         } else {
             floats.len() + hists.len()
         };
-        let will_hold = (samples * size_of::<Sample>()) as u64
+        let decoded = hists.len() * size_of::<pulsus_model::FloatHistogram>();
+        let will_hold = (samples * size_of::<Sample>() + decoded) as u64
             + hists.iter().map(hist_row_heap).sum::<u64>()
             + label_and_slot_bytes(sel);
         fits(will_hold);
