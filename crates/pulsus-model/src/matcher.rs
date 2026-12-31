@@ -33,14 +33,14 @@ mod tests {
 
     #[test]
     fn label_matcher_carries_key_op_value_verbatim() {
-        let m = LabelMatcher {
+        let matcher = LabelMatcher {
             key: "job".to_string(),
             op: MatchOp::Eq,
             value: "api".to_string(),
         };
-        assert_eq!(m.key, "job");
-        assert_eq!(m.op, MatchOp::Eq);
-        assert_eq!(m.value, "api");
+        assert_eq!(matcher.key, "job");
+        assert_eq!(matcher.op, MatchOp::Eq);
+        assert_eq!(matcher.value, "api");
     }
 
     #[test]
