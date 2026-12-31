@@ -46,8 +46,8 @@ pub(crate) fn sql_op(op: ComparisonOp) -> Option<&'static str> {
     OP_SYMBOLS.iter().find(|(o, _)| *o == op).map(|(_, s)| *s)
 }
 
-pub(crate) fn status_code(v: StatusValue) -> i8 {
-    match v {
+pub(crate) fn status_code(value: StatusValue) -> i8 {
+    match value {
         StatusValue::Unset => 0,
         StatusValue::Ok => 1,
         StatusValue::Error => 2,
@@ -64,8 +64,8 @@ pub(crate) fn status_code(v: StatusValue) -> i8 {
 /// statements' kind labels are SQL string constants, which the compiler
 /// cannot check, so this is the one read-path site that refuses a new
 /// variant. Adding a wildcard here would remove it.
-pub(crate) fn kind_code(v: SpanKindValue) -> i8 {
-    match v {
+pub(crate) fn kind_code(value: SpanKindValue) -> i8 {
+    match value {
         SpanKindValue::Unspecified => 0,
         SpanKindValue::Internal => 1,
         SpanKindValue::Server => 2,
@@ -88,10 +88,10 @@ pub(crate) fn parse_num(raw: &str) -> Result<f64, PlanError> {
 
 /// Renders an `f64` as a ClickHouse numeric literal (finite by
 /// construction — [`parse_num`] / `Duration::as_nanos` inputs only).
-pub(crate) fn render_num(n: f64) -> String {
+pub(crate) fn render_num(number: f64) -> String {
     // `{}` on a finite f64 never yields exponent-free ambiguity issues for
     // ClickHouse (`500`, `1.5`, `0.95`).
-    format!("{n}")
+    format!("{number}")
 }
 
 /// The ONE regex→SQL renderer on the TraceQL path (issue #282): the
@@ -105,11 +105,11 @@ pub(crate) fn render_num(n: f64) -> String {
 /// error of the pattern the CLIENT wrote when that alone fails to compile
 /// (the #240 rule), instead of the `^(?:…)$` rewrite's error.
 pub(crate) fn anchored_regex_sql(pat: &str) -> Result<String, PlanError> {
-    escape::ch_regex_anchored_checked(pat).map_err(|e| {
-        let PipelineError::BadRegex(reason) = e else {
+    escape::ch_regex_anchored_checked(pat).map_err(|error| {
+        let PipelineError::BadRegex(reason) = error else {
             // `ch_regex_anchored_checked` constructs no other variant;
             // rendering defensively keeps this total without a panic.
-            return PlanError::TypeMismatch(format!("invalid regex {pat:?}: {e}"));
+            return PlanError::TypeMismatch(format!("invalid regex {pat:?}: {error}"));
         };
         PlanError::TypeMismatch(format!("invalid regex {pat:?}: {reason}"))
     })

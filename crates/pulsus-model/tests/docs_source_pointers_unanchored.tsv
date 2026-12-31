@@ -1045,7 +1045,7 @@ docs/query-to-sql.md	traces/metrics_sql.rs:89	not_in_this_repository
 docs/query-to-sql.md	traces/search_plan.rs:1121	not_in_this_repository
 docs/query-to-sql.md	traces/search_sql.rs:109-111	not_in_this_repository
 docs/query-to-sql.md	traces/search_sql.rs:170	not_in_this_repository
-docs/query-to-sql.md	traces_api/error.rs:390	no_name_the_target_file_holds
+docs/query-to-sql.md	traces_api/error.rs:392	no_name_the_target_file_holds
 docs/reference-defects-we-do-not-copy.md	block_traceql.go:3681-3692	not_in_this_repository
 docs/reference-defects-we-do-not-copy.md	block_traceql.go:66-104	not_in_this_repository
 docs/reference-defects-we-do-not-copy.md	docs/sources/query/log_queries/_index.md:232	not_in_this_repository

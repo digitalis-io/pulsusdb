@@ -4547,7 +4547,7 @@ One refusal that is **not** a payload rejection, because it happens during evalu
 
 | query | status | body | where |
 |---|---|---|---|
-| `{ !.a = 1 }` against a span whose `a` is present and is not a boolean | `400` | `expression (!.a) expected a boolean` | raised at `search_eval.rs:1227`, mapped at `traces_api/error.rs:390`, pinned character for character by `crates/pulsus-server/tests/traces_search_live.rs:1285` |
+| `{ !.a = 1 }` against a span whose `a` is present and is not a boolean | `400` | `expression (!.a) expected a boolean` | raised at `search_eval.rs:1227`, mapped at `traces_api/error.rs:392`, pinned character for character by `crates/pulsus-server/tests/traces_search_live.rs:1285` |
 
 This one matters most for this work: **it is raised by a stage evaluated after the read, and it must
 stay a `400` regardless of how much of the query became SQL.** Compiling a stage changes which

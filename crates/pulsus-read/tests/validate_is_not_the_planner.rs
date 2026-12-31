@@ -75,18 +75,19 @@ fn search_params() -> SearchParams {
 #[test]
 fn every_tempo_accepted_vector_validates_ok() {
     let mut checked = 0usize;
-    for v in load_vectors() {
-        if v.tempo != "accept" || v.divergence.is_some() {
+    for vector in load_vectors() {
+        if vector.tempo != "accept" || vector.divergence.is_some() {
             continue;
         }
-        let query = parse(&v.query).unwrap_or_else(|e| panic!("{}: must parse: {e}", v.id));
+        let query =
+            parse(&vector.query).unwrap_or_else(|e| panic!("{}: must parse: {e}", vector.id));
         assert_eq!(
             validate(&query),
             Ok(()),
             "{}: {:?} is reference-accepted; a validator rejection here is planner strictness \
              leaking into the route-independent pass",
-            v.id,
-            v.query
+            vector.id,
+            vector.query
         );
         checked += 1;
     }
@@ -136,13 +137,13 @@ fn every_plan_error_variant_is_witnessed_by_an_accepted_vector() {
         floor_ns: i64::MIN,
     };
 
-    for v in &accepted {
-        let query = parse(&v.query).expect("accept vectors parse");
+    for vector in &accepted {
+        let query = parse(&vector.query).expect("accept vectors parse");
         assert_eq!(
             validate(&query),
             Ok(()),
             "{}: accept vectors validate",
-            v.id
+            vector.id
         );
         match plan_search_request(&query, &params, &tables, 64) {
             Err(TracePlanError::UnsupportedField(_)) => unsupported_field += 1,
@@ -169,7 +170,7 @@ fn every_plan_error_variant_is_witnessed_by_an_accepted_vector() {
 
     // The exhaustive destructure over the enum (`filter.rs:75-82`): a
     // new variant breaks this block until it is decided here.
-    let witness_of = |e: &TracePlanError| match e {
+    let witness_of = |error: &TracePlanError| match error {
         TracePlanError::UnsupportedField(_) => "unsupported-field",
         TracePlanError::TypeMismatch(_) => "type-mismatch",
         TracePlanError::MetricsPointCap { .. } => "metrics-point-cap",
