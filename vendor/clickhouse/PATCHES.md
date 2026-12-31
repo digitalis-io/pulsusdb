@@ -7,7 +7,7 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Nine patches across eight files**: §1
+**Ten patches across ten files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
@@ -20,8 +20,10 @@ on the summary, issue #956) in `src/response.rs`, `src/query_summary.rs` and
 `src/cursors/raw.rs`, and §8 (external tables on a read, issue #989) in
 `src/query.rs` and `src/request_body.rs`, with its query cap re-exported
 from `src/lib.rs`, and §9 (`BufInsertFormatted::poll_flush_inner`, issue
-#1107) in `src/insert_formatted.rs`. Test-support exports join them in `src/lib.rs`'s `_priv` module and are
-named in §3 and §8; they are not a change to the driver's behaviour. Nothing else is
+#1107) in `src/insert_formatted.rs`, and §10 (when the row cursor decodes a
+row again, issue #1120) in `src/cursors/row.rs` and `src/cursors/mod.rs`.
+Test-support exports join them in `src/lib.rs`'s `_priv` module and are
+named in §3, §8 and §10; they are not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
 drops upstream's `examples/`, `tests/`, `benches/`, CI and toolchain files and
 their `[[example]]`/`[[test]]`/`[[bench]]` target declarations; `src/`,
@@ -793,3 +795,53 @@ that does not fail takes the same path as before.
 
 **Re-vendor rule (§9):** on any `clickhouse` version bump, check whether the
 buffered send returns the request's error. If it does, drop this patch.
+
+## 10. A row over many blocks is not decoded again with every block
+
+`src/cursors/row.rs`, where the reading moves out of `RowCursor` into
+`RowBuffer`, and its export in `src/cursors/mod.rs` (issue #1120).
+
+### What upstream does
+
+An answer comes in blocks of 1 MiB. `RowCursor::poll_next` decodes the bytes
+it holds from the row's start, and on `NotEnoughData` reads the next block and
+begins again. It does so with every block, and once more each time it is woken
+while a block is still arriving, although no byte is new.
+
+### Why that is a defect for us
+
+A trace is one row. The work then grows with the square of its size: a trace
+of 59.5 MiB took 24 s of CPU, and 1.5 s with this patch.
+
+### The change
+
+The same bytes are never decoded twice, and new bytes are decoded when:
+
+- the buffer holds twice what the last try had;
+- the source ends;
+- the source fails: the whole rows are given first, then the error, as before;
+- the source has nothing more for now. If the last try took over 1 ms, the
+  cursor first waits as long as that try took. The wait begins when the source
+  first has no more, and a block that comes meanwhile does not begin it again.
+
+A row that is decoded at the first try, as almost every row is, is neither
+timed nor waited for.
+
+### The test-support export in `_priv`
+
+`RowsOver<S>` is a `RowBuffer` over a source the test controls, with no column
+header. No production path calls it.
+
+### Gates
+
+- **Hermetic** (`pulsus-clickhouse/tests/row_over_blocks.rs`):
+  `a_row_over_many_blocks_is_decoded_again_only_when_the_buffer_has_doubled`,
+  `a_whole_row_is_given_while_the_source_has_no_more`,
+  `whole_rows_are_given_before_the_error_or_the_end_that_follows_them`,
+  `an_idle_source_is_given_as_long_as_the_last_try_took_before_the_next` and
+  `a_further_block_does_not_begin_the_wait_again`.
+- **Hermetic** (`pulsus-clickhouse/tests/mock_clickhouse.rs`):
+  `a_header_cut_inside_a_type_name_is_read_whole`.
+
+**Re-vendor rule (§10):** on any `clickhouse` version bump, drop this patch if
+upstream no longer decodes the same bytes twice, nor with every block.
