@@ -262,15 +262,15 @@ impl Serialize for FetchedEventTuple {
     /// production path — the fetch only reads — and present because
     /// `pulsus_clickhouse::ChRow` requires `Serialize` on the row that
     /// holds this.
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = s.serialize_tuple(EVENT_TUPLE_ELEMENTS)?;
-        t.serialize_element(&self.time_ns)?;
-        t.serialize_element(self.name.as_str())?;
-        t.serialize_element(&self.attrs)?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
-        t.serialize_element(&self.dropped_attrs)?;
-        t.end()
+        let mut tuple = serializer.serialize_tuple(EVENT_TUPLE_ELEMENTS)?;
+        tuple.serialize_element(&self.time_ns)?;
+        tuple.serialize_element(self.name.as_str())?;
+        tuple.serialize_element(&self.attrs)?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
+        tuple.serialize_element(&self.dropped_attrs)?;
+        tuple.end()
     }
 }
 
@@ -284,25 +284,25 @@ impl<'de> Visitor<'de> for EventVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        const T: &str = "span-event";
+        const TUPLE: &str = "span-event";
         Ok(FetchedEventTuple {
             // `UInt64` since the write side stopped saturating it: a read
             // at the old signed width would turn a value above the signed
             // maximum into a negative one.
-            time_ns: element(&mut seq, T, "time_ns")?,
-            name: element(&mut seq, T, "name")?,
-            attrs: element(&mut seq, T, "attrs")?,
+            time_ns: element(&mut seq, TUPLE, "time_ns")?,
+            name: element(&mut seq, TUPLE, "name")?,
+            attrs: element(&mut seq, TUPLE, "attrs")?,
             // The byte path: a plain byte vector would demand an array of
             // integers and the fetch would be refused.
-            attrs_other: element::<_, ByteBuf>(&mut seq, T, "attrs_other")?,
-            dropped_attrs: element(&mut seq, T, "dropped_attrs")?,
+            attrs_other: element::<_, ByteBuf>(&mut seq, TUPLE, "attrs_other")?,
+            dropped_attrs: element(&mut seq, TUPLE, "dropped_attrs")?,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for FetchedEventTuple {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(EVENT_TUPLE_ELEMENTS, EventVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(EVENT_TUPLE_ELEMENTS, EventVisitor)
     }
 }
 
@@ -310,17 +310,17 @@ impl<'de> Deserialize<'de> for FetchedEventTuple {
 
 impl Serialize for FetchedLinkTuple {
     /// See [`FetchedEventTuple::serialize`].
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = s.serialize_tuple(LINK_TUPLE_ELEMENTS)?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.trace_id))?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.span_id))?;
-        t.serialize_element(self.trace_state.as_str())?;
-        t.serialize_element(&self.flags)?;
-        t.serialize_element(&self.attrs)?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
-        t.serialize_element(&self.dropped_attrs)?;
-        t.end()
+        let mut tuple = serializer.serialize_tuple(LINK_TUPLE_ELEMENTS)?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.trace_id))?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.span_id))?;
+        tuple.serialize_element(self.trace_state.as_str())?;
+        tuple.serialize_element(&self.flags)?;
+        tuple.serialize_element(&self.attrs)?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
+        tuple.serialize_element(&self.dropped_attrs)?;
+        tuple.end()
     }
 }
 
@@ -334,24 +334,24 @@ impl<'de> Visitor<'de> for LinkVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        const T: &str = "span-link";
+        const TUPLE: &str = "span-link";
         Ok(FetchedLinkTuple {
             // Both ids are `String` columns holding whatever bytes the
             // sender sent, so both take the byte path.
-            trace_id: element::<_, ByteBuf>(&mut seq, T, "trace_id")?,
-            span_id: element::<_, ByteBuf>(&mut seq, T, "span_id")?,
-            trace_state: element(&mut seq, T, "trace_state")?,
-            flags: element(&mut seq, T, "flags")?,
-            attrs: element(&mut seq, T, "attrs")?,
-            attrs_other: element::<_, ByteBuf>(&mut seq, T, "attrs_other")?,
-            dropped_attrs: element(&mut seq, T, "dropped_attrs")?,
+            trace_id: element::<_, ByteBuf>(&mut seq, TUPLE, "trace_id")?,
+            span_id: element::<_, ByteBuf>(&mut seq, TUPLE, "span_id")?,
+            trace_state: element(&mut seq, TUPLE, "trace_state")?,
+            flags: element(&mut seq, TUPLE, "flags")?,
+            attrs: element(&mut seq, TUPLE, "attrs")?,
+            attrs_other: element::<_, ByteBuf>(&mut seq, TUPLE, "attrs_other")?,
+            dropped_attrs: element(&mut seq, TUPLE, "dropped_attrs")?,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for FetchedLinkTuple {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(LINK_TUPLE_ELEMENTS, LinkVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(LINK_TUPLE_ELEMENTS, LinkVisitor)
     }
 }
 
@@ -359,35 +359,35 @@ impl<'de> Deserialize<'de> for FetchedLinkTuple {
 
 impl Serialize for FetchedSpanTuple {
     /// See [`FetchedEventTuple::serialize`].
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = s.serialize_tuple(SPAN_TUPLE_ELEMENTS)?;
-        t.serialize_element(&self.span_id)?;
-        t.serialize_element(&self.parent_span_id)?;
-        t.serialize_element(&self.start_ns)?;
-        t.serialize_element(&self.end_ns)?;
-        t.serialize_element(self.service.as_str())?;
-        t.serialize_element(&self.resource_id)?;
-        t.serialize_element(self.name.as_str())?;
-        t.serialize_element(&self.kind)?;
-        t.serialize_element(&self.status_code)?;
-        t.serialize_element(self.status_message.as_str())?;
-        t.serialize_element(self.trace_state.as_str())?;
-        t.serialize_element(&self.flags)?;
-        t.serialize_element(self.scope_name.as_str())?;
-        t.serialize_element(self.scope_version.as_str())?;
-        t.serialize_element(&self.scope_attrs)?;
-        t.serialize_element(&self.attrs)?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
-        t.serialize_element(&self.dropped_attrs)?;
-        t.serialize_element(&self.events)?;
-        t.serialize_element(&self.dropped_events)?;
-        t.serialize_element(&self.links)?;
-        t.serialize_element(&self.dropped_links)?;
-        t.serialize_element(self.scope_schema_url.as_str())?;
-        t.serialize_element(&self.scope_dropped_attrs)?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.scope_attrs_other))?;
-        t.end()
+        let mut tuple = serializer.serialize_tuple(SPAN_TUPLE_ELEMENTS)?;
+        tuple.serialize_element(&self.span_id)?;
+        tuple.serialize_element(&self.parent_span_id)?;
+        tuple.serialize_element(&self.start_ns)?;
+        tuple.serialize_element(&self.end_ns)?;
+        tuple.serialize_element(self.service.as_str())?;
+        tuple.serialize_element(&self.resource_id)?;
+        tuple.serialize_element(self.name.as_str())?;
+        tuple.serialize_element(&self.kind)?;
+        tuple.serialize_element(&self.status_code)?;
+        tuple.serialize_element(self.status_message.as_str())?;
+        tuple.serialize_element(self.trace_state.as_str())?;
+        tuple.serialize_element(&self.flags)?;
+        tuple.serialize_element(self.scope_name.as_str())?;
+        tuple.serialize_element(self.scope_version.as_str())?;
+        tuple.serialize_element(&self.scope_attrs)?;
+        tuple.serialize_element(&self.attrs)?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
+        tuple.serialize_element(&self.dropped_attrs)?;
+        tuple.serialize_element(&self.events)?;
+        tuple.serialize_element(&self.dropped_events)?;
+        tuple.serialize_element(&self.links)?;
+        tuple.serialize_element(&self.dropped_links)?;
+        tuple.serialize_element(self.scope_schema_url.as_str())?;
+        tuple.serialize_element(&self.scope_dropped_attrs)?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.scope_attrs_other))?;
+        tuple.end()
     }
 }
 
@@ -401,43 +401,43 @@ impl<'de> Visitor<'de> for SpanVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        const T: &str = "span";
+        const TUPLE: &str = "span";
         Ok(FetchedSpanTuple {
-            span_id: element(&mut seq, T, "span_id")?,
-            parent_span_id: element(&mut seq, T, "parent_span_id")?,
-            start_ns: element(&mut seq, T, "start_ns")?,
-            end_ns: element(&mut seq, T, "end_ns")?,
-            service: element(&mut seq, T, "service")?,
-            resource_id: element(&mut seq, T, "resource_id")?,
-            name: element(&mut seq, T, "name")?,
+            span_id: element(&mut seq, TUPLE, "span_id")?,
+            parent_span_id: element(&mut seq, TUPLE, "parent_span_id")?,
+            start_ns: element(&mut seq, TUPLE, "start_ns")?,
+            end_ns: element(&mut seq, TUPLE, "end_ns")?,
+            service: element(&mut seq, TUPLE, "service")?,
+            resource_id: element(&mut seq, TUPLE, "resource_id")?,
+            name: element(&mut seq, TUPLE, "name")?,
             // The protocol's own signed values. A read at the old
             // unsigned byte width would refuse the row, and a read at a
             // narrower signed one would truncate silently.
-            kind: element(&mut seq, T, "kind")?,
-            status_code: element(&mut seq, T, "status_code")?,
-            status_message: element(&mut seq, T, "status_message")?,
-            trace_state: element(&mut seq, T, "trace_state")?,
-            flags: element(&mut seq, T, "flags")?,
-            scope_name: element(&mut seq, T, "scope_name")?,
-            scope_version: element(&mut seq, T, "scope_version")?,
-            scope_attrs: element(&mut seq, T, "scope_attrs")?,
-            attrs: element(&mut seq, T, "attrs")?,
-            attrs_other: element::<_, ByteBuf>(&mut seq, T, "attrs_other")?,
-            dropped_attrs: element(&mut seq, T, "dropped_attrs")?,
-            events: element(&mut seq, T, "events")?,
-            dropped_events: element(&mut seq, T, "dropped_events")?,
-            links: element(&mut seq, T, "links")?,
-            dropped_links: element(&mut seq, T, "dropped_links")?,
-            scope_schema_url: element(&mut seq, T, "scope_schema_url")?,
-            scope_dropped_attrs: element(&mut seq, T, "scope_dropped_attrs")?,
-            scope_attrs_other: element::<_, ByteBuf>(&mut seq, T, "scope_attrs_other")?,
+            kind: element(&mut seq, TUPLE, "kind")?,
+            status_code: element(&mut seq, TUPLE, "status_code")?,
+            status_message: element(&mut seq, TUPLE, "status_message")?,
+            trace_state: element(&mut seq, TUPLE, "trace_state")?,
+            flags: element(&mut seq, TUPLE, "flags")?,
+            scope_name: element(&mut seq, TUPLE, "scope_name")?,
+            scope_version: element(&mut seq, TUPLE, "scope_version")?,
+            scope_attrs: element(&mut seq, TUPLE, "scope_attrs")?,
+            attrs: element(&mut seq, TUPLE, "attrs")?,
+            attrs_other: element::<_, ByteBuf>(&mut seq, TUPLE, "attrs_other")?,
+            dropped_attrs: element(&mut seq, TUPLE, "dropped_attrs")?,
+            events: element(&mut seq, TUPLE, "events")?,
+            dropped_events: element(&mut seq, TUPLE, "dropped_events")?,
+            links: element(&mut seq, TUPLE, "links")?,
+            dropped_links: element(&mut seq, TUPLE, "dropped_links")?,
+            scope_schema_url: element(&mut seq, TUPLE, "scope_schema_url")?,
+            scope_dropped_attrs: element(&mut seq, TUPLE, "scope_dropped_attrs")?,
+            scope_attrs_other: element::<_, ByteBuf>(&mut seq, TUPLE, "scope_attrs_other")?,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for FetchedSpanTuple {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(SPAN_TUPLE_ELEMENTS, SpanVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(SPAN_TUPLE_ELEMENTS, SpanVisitor)
     }
 }
 
@@ -445,16 +445,16 @@ impl<'de> Deserialize<'de> for FetchedSpanTuple {
 
 impl Serialize for FetchedResourceTuple {
     /// See [`FetchedEventTuple::serialize`].
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = s.serialize_tuple(RESOURCE_TUPLE_ELEMENTS)?;
-        t.serialize_element(&self.resource_id)?;
-        t.serialize_element(&self.attrs)?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
-        t.serialize_element(&self.dropped_attrs)?;
-        t.serialize_element(self.schema_url.as_str())?;
-        t.serialize_element(serde_bytes::Bytes::new(&self.entity_refs))?;
-        t.end()
+        let mut tuple = serializer.serialize_tuple(RESOURCE_TUPLE_ELEMENTS)?;
+        tuple.serialize_element(&self.resource_id)?;
+        tuple.serialize_element(&self.attrs)?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.attrs_other))?;
+        tuple.serialize_element(&self.dropped_attrs)?;
+        tuple.serialize_element(self.schema_url.as_str())?;
+        tuple.serialize_element(serde_bytes::Bytes::new(&self.entity_refs))?;
+        tuple.end()
     }
 }
 
@@ -468,21 +468,21 @@ impl<'de> Visitor<'de> for ResourceVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        const T: &str = "resource";
+        const TUPLE: &str = "resource";
         Ok(FetchedResourceTuple {
-            resource_id: element(&mut seq, T, "resource_id")?,
-            attrs: element(&mut seq, T, "attrs")?,
-            attrs_other: element::<_, ByteBuf>(&mut seq, T, "attrs_other")?,
-            dropped_attrs: element(&mut seq, T, "dropped_attrs")?,
-            schema_url: element(&mut seq, T, "schema_url")?,
-            entity_refs: element::<_, ByteBuf>(&mut seq, T, "entity_refs")?,
+            resource_id: element(&mut seq, TUPLE, "resource_id")?,
+            attrs: element(&mut seq, TUPLE, "attrs")?,
+            attrs_other: element::<_, ByteBuf>(&mut seq, TUPLE, "attrs_other")?,
+            dropped_attrs: element(&mut seq, TUPLE, "dropped_attrs")?,
+            schema_url: element(&mut seq, TUPLE, "schema_url")?,
+            entity_refs: element::<_, ByteBuf>(&mut seq, TUPLE, "entity_refs")?,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for FetchedResourceTuple {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(RESOURCE_TUPLE_ELEMENTS, ResourceVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(RESOURCE_TUPLE_ELEMENTS, ResourceVisitor)
     }
 }
 
@@ -698,13 +698,13 @@ pub const SEARCH_PROJECTED_TUPLE_ELEMENTS: usize = 3;
 
 impl Serialize for SearchProjected {
     /// See [`FetchedEventTuple::serialize`].
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = s.serialize_tuple(SEARCH_PROJECTED_TUPLE_ELEMENTS)?;
-        t.serialize_element(&self.group)?;
-        t.serialize_element(self.value.as_str())?;
-        t.serialize_element(self.kind.as_str())?;
-        t.end()
+        let mut tuple = serializer.serialize_tuple(SEARCH_PROJECTED_TUPLE_ELEMENTS)?;
+        tuple.serialize_element(&self.group)?;
+        tuple.serialize_element(self.value.as_str())?;
+        tuple.serialize_element(self.kind.as_str())?;
+        tuple.end()
     }
 }
 
@@ -721,32 +721,32 @@ impl<'de> Visitor<'de> for SearchProjectedVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        const T: &str = "projected value";
+        const TUPLE: &str = "projected value";
         Ok(SearchProjected {
-            group: element(&mut seq, T, "group")?,
-            value: element(&mut seq, T, "value")?,
-            kind: element(&mut seq, T, "kind")?,
+            group: element(&mut seq, TUPLE, "group")?,
+            value: element(&mut seq, TUPLE, "value")?,
+            kind: element(&mut seq, TUPLE, "kind")?,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for SearchProjected {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(SEARCH_PROJECTED_TUPLE_ELEMENTS, SearchProjectedVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(SEARCH_PROJECTED_TUPLE_ELEMENTS, SearchProjectedVisitor)
     }
 }
 
 impl Serialize for SearchSpanTuple {
     /// See [`FetchedEventTuple::serialize`].
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = s.serialize_tuple(SEARCH_SPAN_TUPLE_ELEMENTS)?;
-        t.serialize_element(&self.span_id)?;
-        t.serialize_element(&self.start_ns)?;
-        t.serialize_element(&self.duration_ns)?;
-        t.serialize_element(self.service.as_str())?;
-        t.serialize_element(&self.projected)?;
-        t.end()
+        let mut tuple = serializer.serialize_tuple(SEARCH_SPAN_TUPLE_ELEMENTS)?;
+        tuple.serialize_element(&self.span_id)?;
+        tuple.serialize_element(&self.start_ns)?;
+        tuple.serialize_element(&self.duration_ns)?;
+        tuple.serialize_element(self.service.as_str())?;
+        tuple.serialize_element(&self.projected)?;
+        tuple.end()
     }
 }
 
@@ -763,20 +763,20 @@ impl<'de> Visitor<'de> for SearchSpanVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        const T: &str = "search span";
+        const TUPLE: &str = "search span";
         Ok(SearchSpanTuple {
-            span_id: element(&mut seq, T, "span_id")?,
-            start_ns: element(&mut seq, T, "start_ns")?,
-            duration_ns: element(&mut seq, T, "duration_ns")?,
-            service: element(&mut seq, T, "service")?,
-            projected: element(&mut seq, T, "projected")?,
+            span_id: element(&mut seq, TUPLE, "span_id")?,
+            start_ns: element(&mut seq, TUPLE, "start_ns")?,
+            duration_ns: element(&mut seq, TUPLE, "duration_ns")?,
+            service: element(&mut seq, TUPLE, "service")?,
+            projected: element(&mut seq, TUPLE, "projected")?,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for SearchSpanTuple {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(SEARCH_SPAN_TUPLE_ELEMENTS, SearchSpanVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(SEARCH_SPAN_TUPLE_ELEMENTS, SearchSpanVisitor)
     }
 }
 
@@ -813,13 +813,13 @@ pub const SEARCH_GROUP_TUPLE_ELEMENTS: usize = 3;
 
 impl Serialize for SearchGroupTuple {
     /// See [`FetchedEventTuple::serialize`].
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut t = s.serialize_tuple(SEARCH_GROUP_TUPLE_ELEMENTS)?;
-        t.serialize_element(&self.attrs)?;
-        t.serialize_element(&self.matched)?;
-        t.serialize_element(&self.spans)?;
-        t.end()
+        let mut tuple = serializer.serialize_tuple(SEARCH_GROUP_TUPLE_ELEMENTS)?;
+        tuple.serialize_element(&self.attrs)?;
+        tuple.serialize_element(&self.matched)?;
+        tuple.serialize_element(&self.spans)?;
+        tuple.end()
     }
 }
 
@@ -836,17 +836,17 @@ impl<'de> Visitor<'de> for SearchGroupVisitor {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        const T: &str = "search group";
+        const TUPLE: &str = "search group";
         Ok(SearchGroupTuple {
-            attrs: element(&mut seq, T, "attrs")?,
-            matched: element(&mut seq, T, "matched")?,
-            spans: element(&mut seq, T, "spans")?,
+            attrs: element(&mut seq, TUPLE, "attrs")?,
+            matched: element(&mut seq, TUPLE, "matched")?,
+            spans: element(&mut seq, TUPLE, "spans")?,
         })
     }
 }
 
 impl<'de> Deserialize<'de> for SearchGroupTuple {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(SEARCH_GROUP_TUPLE_ELEMENTS, SearchGroupVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(SEARCH_GROUP_TUPLE_ELEMENTS, SearchGroupVisitor)
     }
 }

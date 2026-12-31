@@ -137,14 +137,19 @@ impl TraceJsonScalar {
 /// How a double is rendered as text. Finite values take Rust's shortest
 /// round-tripping form; the three non-finite ones take the spellings the
 /// trace API already uses.
-fn render_double(d: f64) -> String {
-    if d.is_nan() {
+fn render_double(number: f64) -> String {
+    if number.is_nan() {
         return "NaN".to_string();
     }
-    if d.is_infinite() {
-        return if d.is_sign_positive() { "+Inf" } else { "-Inf" }.to_string();
+    if number.is_infinite() {
+        return if number.is_sign_positive() {
+            "+Inf"
+        } else {
+            "-Inf"
+        }
+        .to_string();
     }
-    d.to_string()
+    number.to_string()
 }
 
 /// The value stored at one JSON path.
@@ -170,20 +175,28 @@ impl TraceJsonValue {
     fn encoded_len(&self) -> u64 {
         match self {
             TraceJsonValue::Scalar(s) => 1 + s.payload_len(),
-            TraceJsonValue::StrArray(v) => {
-                3 + leb128_len(v.len() as u64)
-                    + v.iter()
+            TraceJsonValue::StrArray(values) => {
+                3 + leb128_len(values.len() as u64)
+                    + values
+                        .iter()
                         .map(|s| 1 + leb128_len(s.len() as u64) + s.len() as u64)
                         .sum::<u64>()
             }
-            TraceJsonValue::IntArray(v) => 3 + leb128_len(v.len() as u64) + 9 * v.len() as u64,
-            TraceJsonValue::DoubleArray(v) => 3 + leb128_len(v.len() as u64) + 9 * v.len() as u64,
-            TraceJsonValue::BoolArray(v) => 3 + leb128_len(v.len() as u64) + 2 * v.len() as u64,
+            TraceJsonValue::IntArray(values) => {
+                3 + leb128_len(values.len() as u64) + 9 * values.len() as u64
+            }
+            TraceJsonValue::DoubleArray(values) => {
+                3 + leb128_len(values.len() as u64) + 9 * values.len() as u64
+            }
+            TraceJsonValue::BoolArray(values) => {
+                3 + leb128_len(values.len() as u64) + 2 * values.len() as u64
+            }
             // `1e 2b 20`, the count, then each element's own tag and
             // payload — no not-null marker, because a `Dynamic` element
             // carries its type rather than inheriting one.
-            TraceJsonValue::MixedArray(v) => {
-                3 + leb128_len(v.len() as u64) + v.iter().map(|s| 1 + s.payload_len()).sum::<u64>()
+            TraceJsonValue::MixedArray(values) => {
+                3 + leb128_len(values.len() as u64)
+                    + values.iter().map(|s| 1 + s.payload_len()).sum::<u64>()
             }
             // `1e 23 15` then one zero count byte.
             TraceJsonValue::EmptyArray => 4,
@@ -196,16 +209,19 @@ impl TraceJsonValue {
     fn allocated_bytes(&self) -> u64 {
         match self {
             TraceJsonValue::Scalar(s) => s.allocated_bytes(),
-            TraceJsonValue::StrArray(v) => {
-                v.capacity() as u64 * std::mem::size_of::<String>() as u64
-                    + v.iter().map(|s| s.capacity() as u64).sum::<u64>()
+            TraceJsonValue::StrArray(values) => {
+                values.capacity() as u64 * std::mem::size_of::<String>() as u64
+                    + values.iter().map(|s| s.capacity() as u64).sum::<u64>()
             }
-            TraceJsonValue::IntArray(v) => v.capacity() as u64 * 8,
-            TraceJsonValue::DoubleArray(v) => v.capacity() as u64 * 8,
-            TraceJsonValue::BoolArray(v) => v.capacity() as u64,
-            TraceJsonValue::MixedArray(v) => {
-                v.capacity() as u64 * std::mem::size_of::<TraceJsonScalar>() as u64
-                    + v.iter().map(TraceJsonScalar::allocated_bytes).sum::<u64>()
+            TraceJsonValue::IntArray(values) => values.capacity() as u64 * 8,
+            TraceJsonValue::DoubleArray(values) => values.capacity() as u64 * 8,
+            TraceJsonValue::BoolArray(values) => values.capacity() as u64,
+            TraceJsonValue::MixedArray(values) => {
+                values.capacity() as u64 * std::mem::size_of::<TraceJsonScalar>() as u64
+                    + values
+                        .iter()
+                        .map(TraceJsonScalar::allocated_bytes)
+                        .sum::<u64>()
             }
             TraceJsonValue::EmptyArray => 0,
         }
@@ -216,16 +232,16 @@ impl Serialize for TraceJsonScalar {
     /// The tag byte then the payload in its native Rust type: RowBinary's
     /// `serialize_tuple` writes no framing, so these are the value's own
     /// bytes after the tag.
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut t = s.serialize_tuple(2)?;
-        t.serialize_element(&self.tag())?;
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&self.tag())?;
         match self {
-            TraceJsonScalar::Str(v) => t.serialize_element(v.as_str())?,
-            TraceJsonScalar::Bool(v) => t.serialize_element(&u8::from(*v))?,
-            TraceJsonScalar::Int(v) => t.serialize_element(v)?,
-            TraceJsonScalar::Double(v) => t.serialize_element(v)?,
+            TraceJsonScalar::Str(v) => tuple.serialize_element(v.as_str())?,
+            TraceJsonScalar::Bool(v) => tuple.serialize_element(&u8::from(*v))?,
+            TraceJsonScalar::Int(v) => tuple.serialize_element(v)?,
+            TraceJsonScalar::Double(v) => tuple.serialize_element(v)?,
         }
-        t.end()
+        tuple.end()
     }
 }
 
@@ -235,72 +251,72 @@ impl Serialize for TraceJsonScalar {
 struct NullableElement<'a, T: ?Sized>(&'a T);
 
 impl<T: Serialize + ?Sized> Serialize for NullableElement<'_, T> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut t = s.serialize_tuple(2)?;
-        t.serialize_element(&NOT_NULL)?;
-        t.serialize_element(self.0)?;
-        t.end()
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(&NOT_NULL)?;
+        tuple.serialize_element(self.0)?;
+        tuple.end()
     }
 }
 
 impl Serialize for TraceJsonValue {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            TraceJsonValue::Scalar(v) => v.serialize(s),
-            TraceJsonValue::StrArray(v) => {
-                let mut t = s.serialize_tuple(4)?;
-                t.serialize_element(&TAG_ARRAY)?;
-                t.serialize_element(&TAG_NULLABLE)?;
-                t.serialize_element(&TAG_STRING)?;
-                t.serialize_element(&NullableSeq(v))?;
-                t.end()
+            TraceJsonValue::Scalar(scalar) => scalar.serialize(serializer),
+            TraceJsonValue::StrArray(values) => {
+                let mut tuple = serializer.serialize_tuple(4)?;
+                tuple.serialize_element(&TAG_ARRAY)?;
+                tuple.serialize_element(&TAG_NULLABLE)?;
+                tuple.serialize_element(&TAG_STRING)?;
+                tuple.serialize_element(&NullableSeq(values))?;
+                tuple.end()
             }
-            TraceJsonValue::IntArray(v) => {
-                let mut t = s.serialize_tuple(4)?;
-                t.serialize_element(&TAG_ARRAY)?;
-                t.serialize_element(&TAG_NULLABLE)?;
-                t.serialize_element(&TAG_INT64)?;
-                t.serialize_element(&NullableSeq(v))?;
-                t.end()
+            TraceJsonValue::IntArray(values) => {
+                let mut tuple = serializer.serialize_tuple(4)?;
+                tuple.serialize_element(&TAG_ARRAY)?;
+                tuple.serialize_element(&TAG_NULLABLE)?;
+                tuple.serialize_element(&TAG_INT64)?;
+                tuple.serialize_element(&NullableSeq(values))?;
+                tuple.end()
             }
-            TraceJsonValue::DoubleArray(v) => {
-                let mut t = s.serialize_tuple(4)?;
-                t.serialize_element(&TAG_ARRAY)?;
-                t.serialize_element(&TAG_NULLABLE)?;
-                t.serialize_element(&TAG_FLOAT64)?;
-                t.serialize_element(&NullableSeq(v))?;
-                t.end()
+            TraceJsonValue::DoubleArray(values) => {
+                let mut tuple = serializer.serialize_tuple(4)?;
+                tuple.serialize_element(&TAG_ARRAY)?;
+                tuple.serialize_element(&TAG_NULLABLE)?;
+                tuple.serialize_element(&TAG_FLOAT64)?;
+                tuple.serialize_element(&NullableSeq(values))?;
+                tuple.end()
             }
-            TraceJsonValue::BoolArray(v) => {
-                let bytes: Vec<u8> = v.iter().map(|b| u8::from(*b)).collect();
-                let mut t = s.serialize_tuple(4)?;
-                t.serialize_element(&TAG_ARRAY)?;
-                t.serialize_element(&TAG_NULLABLE)?;
-                t.serialize_element(&TAG_BOOL)?;
-                t.serialize_element(&NullableSeq(&bytes))?;
-                t.end()
+            TraceJsonValue::BoolArray(values) => {
+                let bytes: Vec<u8> = values.iter().map(|b| u8::from(*b)).collect();
+                let mut tuple = serializer.serialize_tuple(4)?;
+                tuple.serialize_element(&TAG_ARRAY)?;
+                tuple.serialize_element(&TAG_NULLABLE)?;
+                tuple.serialize_element(&TAG_BOOL)?;
+                tuple.serialize_element(&NullableSeq(&bytes))?;
+                tuple.end()
             }
             // Each element carries its own tag, so no not-null marker: the
             // captured frame for `{"k":["a",1]}` is
             // `1e 2b 20 02 15 01 61 0a 01…` — count, then tag/value pairs.
-            TraceJsonValue::MixedArray(v) => {
-                let mut t = s.serialize_tuple(4)?;
-                t.serialize_element(&TAG_ARRAY)?;
-                t.serialize_element(&TAG_DYNAMIC)?;
-                t.serialize_element(&DYNAMIC_MAX_TYPES)?;
-                t.serialize_element(&RawSeq(v))?;
-                t.end()
+            TraceJsonValue::MixedArray(values) => {
+                let mut tuple = serializer.serialize_tuple(4)?;
+                tuple.serialize_element(&TAG_ARRAY)?;
+                tuple.serialize_element(&TAG_DYNAMIC)?;
+                tuple.serialize_element(&DYNAMIC_MAX_TYPES)?;
+                tuple.serialize_element(&RawSeq(values))?;
+                tuple.end()
             }
             // `Array(Nullable(String))` with no element: the element type
             // has to be declared even where no element carries it.
             TraceJsonValue::EmptyArray => {
                 let empty: [&str; 0] = [];
-                let mut t = s.serialize_tuple(4)?;
-                t.serialize_element(&TAG_ARRAY)?;
-                t.serialize_element(&TAG_NULLABLE)?;
-                t.serialize_element(&TAG_STRING)?;
-                t.serialize_element(&NullableSeq(&empty))?;
-                t.end()
+                let mut tuple = serializer.serialize_tuple(4)?;
+                tuple.serialize_element(&TAG_ARRAY)?;
+                tuple.serialize_element(&TAG_NULLABLE)?;
+                tuple.serialize_element(&TAG_STRING)?;
+                tuple.serialize_element(&NullableSeq(&empty))?;
+                tuple.end()
             }
         }
     }
@@ -311,8 +327,8 @@ impl Serialize for TraceJsonValue {
 struct NullableSeq<'a, T>(&'a [T]);
 
 impl<T: Serialize> Serialize for NullableSeq<'_, T> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for element in self.0 {
             seq.serialize_element(&NullableElement(element))?;
         }
@@ -326,8 +342,8 @@ impl<T: Serialize> Serialize for NullableSeq<'_, T> {
 struct RawSeq<'a, T>(&'a [T]);
 
 impl<T: Serialize> Serialize for RawSeq<'_, T> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for element in self.0 {
             seq.serialize_element(element)?;
         }
@@ -345,11 +361,11 @@ pub struct TraceJsonEntry {
 }
 
 impl Serialize for TraceJsonEntry {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut t = s.serialize_tuple(2)?;
-        t.serialize_element(self.path.as_str())?;
-        t.serialize_element(&self.value)?;
-        t.end()
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut tuple = serializer.serialize_tuple(2)?;
+        tuple.serialize_element(self.path.as_str())?;
+        tuple.serialize_element(&self.value)?;
+        tuple.end()
     }
 }
 
@@ -407,8 +423,10 @@ impl TraceJson {
             + self
                 .0
                 .iter()
-                .map(|e| {
-                    leb128_len(e.path.len() as u64) + e.path.len() as u64 + e.value.encoded_len()
+                .map(|entry| {
+                    leb128_len(entry.path.len() as u64)
+                        + entry.path.len() as u64
+                        + entry.value.encoded_len()
                 })
                 .sum::<u64>()
     }
@@ -428,8 +446,8 @@ impl Serialize for TraceJson {
     /// `serialize_seq` writes the LEB128 path count and then the entries,
     /// which is the whole of the column's form: there is no length prefix on
     /// the column itself.
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(self.0.len()))?;
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for entry in &self.0 {
             seq.serialize_element(entry)?;
         }
@@ -472,8 +490,8 @@ impl Serialize for TraceJson {
 /// order is the response assembler's, and this returns what the column
 /// holds.
 impl<'de> Deserialize<'de> for TraceJson {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_seq(ColumnVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(ColumnVisitor)
     }
 }
 
@@ -496,8 +514,8 @@ impl<'de> Visitor<'de> for ColumnVisitor {
 }
 
 impl<'de> Deserialize<'de> for TraceJsonEntry {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(2, EntryVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(2, EntryVisitor)
     }
 }
 
@@ -542,8 +560,8 @@ fn answer_goes_on(error: &impl fmt::Display) -> bool {
 }
 
 impl<'de> Deserialize<'de> for TraceJsonValue {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(2, ValueVisitor)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(2, ValueVisitor)
     }
 }
 
@@ -574,21 +592,21 @@ struct ValueBody {
 impl<'de> DeserializeSeed<'de> for ValueBody {
     type Value = TraceJsonValue;
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         match self.tag {
             TAG_STRING => Ok(TraceJsonValue::Scalar(TraceJsonScalar::Str(
-                String::deserialize(d)?,
+                String::deserialize(deserializer)?,
             ))),
             TAG_BOOL => Ok(TraceJsonValue::Scalar(TraceJsonScalar::Bool(read_bool(
-                u8::deserialize(d)?,
+                u8::deserialize(deserializer)?,
             )?))),
             TAG_INT64 => Ok(TraceJsonValue::Scalar(TraceJsonScalar::Int(
-                i64::deserialize(d)?,
+                i64::deserialize(deserializer)?,
             ))),
             TAG_FLOAT64 => Ok(TraceJsonValue::Scalar(TraceJsonScalar::Double(
-                f64::deserialize(d)?,
+                f64::deserialize(deserializer)?,
             ))),
-            TAG_ARRAY => d.deserialize_tuple(2, ArrayVisitor),
+            TAG_ARRAY => deserializer.deserialize_tuple(2, ArrayVisitor),
             other => Err(unknown_tag(other)),
         }
     }
@@ -603,39 +621,39 @@ struct NullableElements {
 impl<'de> DeserializeSeed<'de> for NullableElements {
     type Value = TraceJsonValue;
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         match self.elem_tag {
             TAG_STRING => {
-                let v = Vec::<NotNullElement<String>>::deserialize(d)?;
+                let elements = Vec::<NotNullElement<String>>::deserialize(deserializer)?;
                 // **An EMPTY `Array(Nullable(String))` is the empty-array
                 // arm**, not an empty string array. The encoder stores
                 // both as the same four bytes, because an empty array
                 // carries no element type on the wire, and the arm the
                 // captured frame was taken from is the empty one.
-                if v.is_empty() {
+                if elements.is_empty() {
                     return Ok(TraceJsonValue::EmptyArray);
                 }
                 Ok(TraceJsonValue::StrArray(
-                    v.into_iter().map(|e| e.0).collect(),
+                    elements.into_iter().map(|e| e.0).collect(),
                 ))
             }
             TAG_INT64 => Ok(TraceJsonValue::IntArray(
-                Vec::<NotNullElement<i64>>::deserialize(d)?
+                Vec::<NotNullElement<i64>>::deserialize(deserializer)?
                     .into_iter()
                     .map(|e| e.0)
                     .collect(),
             )),
             TAG_FLOAT64 => Ok(TraceJsonValue::DoubleArray(
-                Vec::<NotNullElement<f64>>::deserialize(d)?
+                Vec::<NotNullElement<f64>>::deserialize(deserializer)?
                     .into_iter()
                     .map(|e| e.0)
                     .collect(),
             )),
             TAG_BOOL => {
-                let raw = Vec::<NotNullElement<u8>>::deserialize(d)?;
+                let raw = Vec::<NotNullElement<u8>>::deserialize(deserializer)?;
                 let mut out = Vec::with_capacity(raw.len());
-                for e in raw {
-                    out.push(read_bool(e.0)?);
+                for element in raw {
+                    out.push(read_bool(element.0)?);
                 }
                 Ok(TraceJsonValue::BoolArray(out))
             }
@@ -651,8 +669,8 @@ struct DynamicElements;
 impl<'de> DeserializeSeed<'de> for DynamicElements {
     type Value = TraceJsonValue;
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        let values = Vec::<TraceJsonValue>::deserialize(d)?;
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        let values = Vec::<TraceJsonValue>::deserialize(deserializer)?;
         let mut out = Vec::with_capacity(values.len());
         for value in values {
             match value {
@@ -699,8 +717,8 @@ struct NullableArray;
 impl<'de> DeserializeSeed<'de> for NullableArray {
     type Value = TraceJsonValue;
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_tuple(2, NullableArrayVisitor)
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_tuple(2, NullableArrayVisitor)
     }
 }
 
@@ -729,8 +747,8 @@ struct DynamicArray;
 impl<'de> DeserializeSeed<'de> for DynamicArray {
     type Value = TraceJsonValue;
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_tuple(2, DynamicArrayVisitor)
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_tuple(2, DynamicArrayVisitor)
     }
 }
 
@@ -763,8 +781,8 @@ impl<'de> Visitor<'de> for DynamicArrayVisitor {
 struct NotNullElement<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for NotNullElement<T> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_tuple(2, NotNullElementVisitor(std::marker::PhantomData))
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_tuple(2, NotNullElementVisitor(std::marker::PhantomData))
     }
 }
 
@@ -853,8 +871,8 @@ pub fn escape_json_path(key: &str) -> String {
         return key.to_string();
     }
     let mut out = String::with_capacity(key.len() + 8);
-    for c in key.chars() {
-        match c {
+    for character in key.chars() {
+        match character {
             '%' => out.push_str("%25"),
             '.' => out.push_str("%2E"),
             other => out.push(other),
@@ -882,11 +900,11 @@ pub fn unescape_json_path(segment: &str) -> String {
     segment.replace("%2E", ".").replace("%25", "%")
 }
 
-/// The bytes LEB128 takes for `n`.
-fn leb128_len(mut n: u64) -> u64 {
+/// The bytes LEB128 takes for a number.
+fn leb128_len(mut remaining: u64) -> u64 {
     let mut bytes = 1;
-    while n >= 0x80 {
-        n >>= 7;
+    while remaining >= 0x80 {
+        remaining >>= 7;
         bytes += 1;
     }
     bytes
@@ -899,18 +917,18 @@ fn leb128_len(mut n: u64) -> u64 {
 /// it, so the two are one text. `key` is a validated
 /// `traceql_indexed_attributes` key: no backtick can occur in it.
 pub fn span_attr_index_expr(key: &str) -> String {
-    let p = escape_json_path(key);
+    let path = escape_json_path(key);
     format!(
-        "arrayMap(x -> ifNull(x, ''), arrayConcat(attrs.`{p}`.:`Array(Nullable(String))`, [attrs.`{p}`.:String]))"
+        "arrayMap(x -> ifNull(x, ''), arrayConcat(attrs.`{path}`.:`Array(Nullable(String))`, [attrs.`{path}`.:String]))"
     )
 }
 
 /// [`span_attr_index_expr`] for a span-event attribute key: every string
 /// any of the span's events holds under it.
 pub fn event_attr_index_expr(key: &str) -> String {
-    let p = escape_json_path(key);
+    let path = escape_json_path(key);
     format!(
-        "arrayMap(x -> ifNull(x, ''), arrayConcat(events.attrs.`{p}`.:String, arrayFlatten(events.attrs.`{p}`.:`Array(Nullable(String))`)))"
+        "arrayMap(x -> ifNull(x, ''), arrayConcat(events.attrs.`{path}`.:String, arrayFlatten(events.attrs.`{path}`.:`Array(Nullable(String))`)))"
     )
 }
 
@@ -1102,11 +1120,11 @@ mod tests {
 
     /// The bytes of a lowercase hex frame — the inverse of [`hex`], for a
     /// case whose input is one of the captured frames.
-    fn unhex(s: &str) -> Vec<u8> {
-        assert!(s.len().is_multiple_of(2), "odd-length hex frame");
-        (0..s.len())
+    fn unhex(text: &str) -> Vec<u8> {
+        assert!(text.len().is_multiple_of(2), "odd-length hex frame");
+        (0..text.len())
             .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex frame"))
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("hex frame"))
             .collect()
     }
 
@@ -1465,15 +1483,15 @@ mod tests {
     /// maps with the same pairs in different order encode identically.
     #[test]
     fn the_encoding_does_not_depend_on_arrival_order() {
-        let a = TraceJson::from_entries(vec![
+        let one_order = TraceJson::from_entries(vec![
             entry("z", TraceJsonValue::Scalar(TraceJsonScalar::Int(1))),
             entry("a", TraceJsonValue::Scalar(TraceJsonScalar::Int(2))),
         ]);
-        let b = TraceJson::from_entries(vec![
+        let other_order = TraceJson::from_entries(vec![
             entry("a", TraceJsonValue::Scalar(TraceJsonScalar::Int(2))),
             entry("z", TraceJsonValue::Scalar(TraceJsonScalar::Int(1))),
         ]);
-        assert_eq!(encode(&a), encode(&b));
+        assert_eq!(encode(&one_order), encode(&other_order));
     }
 
     /// The four `tag_values.val_type` spellings and the text each scalar

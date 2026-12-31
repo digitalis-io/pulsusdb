@@ -152,9 +152,9 @@ impl RawResponse {
     }
 
     fn json(&self, ctx: &str) -> serde_json::Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+        serde_json::from_slice(&self.body).unwrap_or_else(|error| {
             panic!(
-                "{ctx}: invalid JSON body: {e}\nbody: {:?}",
+                "{ctx}: invalid JSON body: {error}\nbody: {:?}",
                 String::from_utf8_lossy(&self.body)
             )
         })
@@ -189,8 +189,9 @@ fn assert_query_id(res: &RawResponse, ctx: &str) {
 fn has_vary_accept(res: &RawResponse) -> bool {
     res.headers
         .get("vary")
-        .map(|v| {
-            v.split(',')
+        .map(|value| {
+            value
+                .split(',')
                 .any(|token| token.trim().eq_ignore_ascii_case("accept"))
         })
         .unwrap_or(false)
@@ -462,11 +463,11 @@ fn request(
     // `accept-encoding`), and both must survive for a token-based match.
     let mut headers: HashMap<String, String> = HashMap::new();
     for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
+        let Some((field_name, field_value)) = line.split_once(':') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
-        let value = v.trim().to_string();
+        let key = field_name.trim().to_ascii_lowercase();
+        let value = field_value.trim().to_string();
         headers
             .entry(key)
             .and_modify(|existing| {
@@ -773,11 +774,14 @@ fn assert_context_preserved(data: &TracesData, ctx: &str) {
             panic!("{ctx}: a ResourceSpans lost its resource");
         });
         assert!(
-            resource.attributes.iter().any(|a| a.key == "service.name"
-                && a.value
-                    == Some(AnyValue {
-                        value: Some(Value::StringValue("checkout".to_string()))
-                    })),
+            resource
+                .attributes
+                .iter()
+                .any(|attribute| attribute.key == "service.name"
+                    && attribute.value
+                        == Some(AnyValue {
+                            value: Some(Value::StringValue("checkout".to_string()))
+                        })),
             "{ctx}: service.name=checkout resource attr must survive per span"
         );
         for ss in &rs.scope_spans {
@@ -1054,14 +1058,14 @@ async fn trace_fetch_serves_negotiated_representations_against_real_clickhouse()
         );
     }
     let ctx = "GET traces D/E (insert-order permutation)";
-    let d = get(PORT, &fetch_path(&hex(&trace_d)), &[], ctx);
-    let e = get(PORT, &fetch_path(&hex(&trace_e)), &[], ctx);
-    assert_eq!(d.status, 200, "{ctx}: D");
-    assert_eq!(e.status, 200, "{ctx}: E");
-    let e_body = String::from_utf8(e.body).expect("JSON is UTF-8");
+    let answer_d = get(PORT, &fetch_path(&hex(&trace_d)), &[], ctx);
+    let answer_e = get(PORT, &fetch_path(&hex(&trace_e)), &[], ctx);
+    assert_eq!(answer_d.status, 200, "{ctx}: D");
+    assert_eq!(answer_e.status, 200, "{ctx}: E");
+    let e_body = String::from_utf8(answer_e.body).expect("JSON is UTF-8");
     let e_as_d = e_body.replace(&hex(&trace_e), &hex(&trace_d));
     assert_eq!(
-        String::from_utf8(d.body).expect("JSON is UTF-8"),
+        String::from_utf8(answer_d.body).expect("JSON is UTF-8"),
         e_as_d,
         "{ctx}: byte-identical JSON across permuted insert orders (modulo the trace id)"
     );
@@ -1084,22 +1088,22 @@ fn assert_alias_native_identity(
     headers: &[(&str, &str)],
     ctx: &str,
 ) -> RawResponse {
-    let a = get(port, alias, headers, &format!("{ctx}: alias {alias}"));
-    let n = get(port, native, headers, &format!("{ctx}: native {native}"));
+    let alias_answer = get(port, alias, headers, &format!("{ctx}: alias {alias}"));
+    let native_answer = get(port, native, headers, &format!("{ctx}: native {native}"));
     assert_eq!(
-        a.status, n.status,
+        alias_answer.status, native_answer.status,
         "{ctx}: alias {alias} status must equal native {native}"
     );
     assert_eq!(
-        a.content_type(),
-        n.content_type(),
+        alias_answer.content_type(),
+        native_answer.content_type(),
         "{ctx}: alias {alias} Content-Type must equal native {native}"
     );
     assert_eq!(
-        a.body, n.body,
+        alias_answer.body, native_answer.body,
         "{ctx}: alias {alias} body bytes must be identical to native {native}"
     );
-    a
+    alias_answer
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1524,9 +1528,9 @@ async fn a_fetch_groups_spans_by_resource() {
 /// `]`, and the only other `]` followed by a key is the top-level
 /// `],"metrics":`.
 fn decoded_instant_sample_bits(body: &[u8], ctx: &str) -> u64 {
-    let v = find_subslice(body, b"],\"value\":")
+    let value_start = find_subslice(body, b"],\"value\":")
         .unwrap_or_else(|| panic!("{ctx}: the instant series carries a scalar value"));
-    let rest = &body[v..];
+    let rest = &body[value_start..];
     let tail = &rest[10..];
     let end = tail
         .iter()
@@ -1623,11 +1627,12 @@ async fn duration_seconds_reach_the_wire_exactly_as_the_reference_emits_them() {
     // existing fixture idiom; the instant query returns one series with
     // one sample per service.
     for (i, (svc, ns, want)) in widths.iter().enumerate() {
-        let q = format!(
+        let query = format!(
             "%7B%20resource.service.name%20%3D%20%22{svc}%22%20%7D%20%7C%20max_over_time(duration)"
         );
-        let path =
-            format!("/api/traces/v1/metrics/query?q={q}&start=3099999000&end=3100001000&step=60");
+        let path = format!(
+            "/api/traces/v1/metrics/query?q={query}&start=3099999000&end=3100001000&step=60"
+        );
         let ctx = format!("ULP width {ns} ns ({svc})");
         let res = get(ULP_PORT, &path, &[], &ctx);
         assert_eq!(
@@ -1845,8 +1850,8 @@ fn span_duration_probe(
     trace_hex: &str,
     trace_duration_ms: Option<i64>,
 ) -> (Vec<u8>, String) {
-    let q = format!("%7B%20name%20%3D%20%22{name}%22%20%7D");
-    let path = format!("/api/traces/v1/search?q={q}&start=3099999000&end=3100001000&limit=5");
+    let query = format!("%7B%20name%20%3D%20%22{name}%22%20%7D");
+    let path = format!("/api/traces/v1/search?q={query}&start=3099999000&end=3100001000&limit=5");
     let ctx = format!("search {name}");
     let res = get(port, &path, &[], &ctx);
     assert_eq!(
@@ -1999,8 +2004,9 @@ async fn search_response_integers_stay_inside_their_wire_domain_on_the_wire() {
 
     let mut bodies: HashMap<&str, Vec<u8>> = HashMap::new();
     for (name, want) in expected {
-        let q = format!("%7B%20name%20%3D%20%22{name}%22%20%7D");
-        let path = format!("/api/traces/v1/search?q={q}&start=3099999000&end=3100001000&limit=5");
+        let query = format!("%7B%20name%20%3D%20%22{name}%22%20%7D");
+        let path =
+            format!("/api/traces/v1/search?q={query}&start=3099999000&end=3100001000&limit=5");
         let ctx = format!("wire domain {name}");
         let res = get(port, &path, &[], &ctx);
         assert_eq!(
@@ -2065,8 +2071,9 @@ async fn search_response_integers_stay_inside_their_wire_domain_on_the_wire() {
     // Asserted here rather than only through the three bodies above so the
     // failure names the rule rather than a diff.
     for name in ["wd-over", "wd-edge", "wd-i64max"] {
-        let q = format!("%7B%20name%20%3D%20%22{name}%22%20%7D");
-        let path = format!("/api/traces/v1/search?q={q}&start=3099999000&end=3100001000&limit=5");
+        let query = format!("%7B%20name%20%3D%20%22{name}%22%20%7D");
+        let path =
+            format!("/api/traces/v1/search?q={query}&start=3099999000&end=3100001000&limit=5");
         let ctx = format!("wire domain marker scope {name}");
         let res = get(port, &path, &[], &ctx);
         assert!(
@@ -2211,8 +2218,9 @@ async fn the_trace_level_start_and_duration_are_the_trace_envelope_on_the_wire()
     for case in &cases {
         let ctx = format!("envelope {}", case.tag);
         let trace_hex = hex(&[case.id; 16]);
-        let q = format!("%7B%20name%20%3D%20%22{}%22%20%7D", case.tag);
-        let path = format!("/api/traces/v1/search?q={q}&start=3099999000&end=3100001000&limit=5");
+        let query = format!("%7B%20name%20%3D%20%22{}%22%20%7D", case.tag);
+        let path =
+            format!("/api/traces/v1/search?q={query}&start=3099999000&end=3100001000&limit=5");
         let res = get(port, &path, &[], &ctx);
         assert_eq!(
             res.status,
@@ -2266,7 +2274,8 @@ async fn the_trace_level_start_and_duration_are_the_trace_envelope_on_the_wire()
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug)]
 struct SpanCountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 /// Wall-clock seconds, for the TTL arithmetic guard below.
@@ -2365,7 +2374,7 @@ async fn absent_submessages_are_materialized_present_and_empty_on_the_wire() {
             .await
             .expect("count spans");
         while let Some(row) = stream.next().await {
-            stored = row.expect("decode count row").n;
+            stored = row.expect("decode count row").count;
         }
     }
     assert_eq!(
@@ -2580,13 +2589,13 @@ async fn the_range_route_rejects_a_group_the_instant_route_serves() {
 
     const CAP_BODY: &str = "query too broad: trace metrics by() resolved at least 2 series, exceeding the \
          1-series cap";
-    let q = "q=%7B%7D%20%7C%20count_over_time%28%29%20by%28resource.service.name%29";
+    let expression = "q=%7B%7D%20%7C%20count_over_time%28%29%20by%28resource.service.name%29";
 
     for (name, start_s, end_s, served) in [
         ("E: a group at exactly aE", E_START, E_END, "cap-a"),
         ("L: a group in the leading step", L_START, L_END, "cap-c"),
     ] {
-        let query = format!("?{q}&start={start_s}&end={end_s}&step=60");
+        let query = format!("?{expression}&start={start_s}&end={end_s}&step=60");
 
         let ctx = format!("{name} — range route");
         let res = get(
@@ -2756,11 +2765,11 @@ async fn finished(client: &ChClient, cond: &str) -> u64 {
         )
         .await
         .expect("read query_log");
-    let mut n = 0;
+    let mut statements = 0;
     while let Some(row) = stream.next().await {
-        n = row.expect("decode count row").n;
+        statements = row.expect("decode count row").count;
     }
-    n
+    statements
 }
 
 /// **T10 (issue #614): every trace read names its statements.** One span
