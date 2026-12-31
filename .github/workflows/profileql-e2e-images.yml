@@ -49,7 +49,7 @@ jobs:
           context: deploy/e2e/profileql
           file: deploy/e2e/profileql/frontend.Dockerfile
           platforms: linux/amd64
-          tags: ghcr.io/digitalis-io/profileql-e2e-frontend:13.3.1-13.0.10-3.2.0-13.4.2
+          tags: ghcr.io/pulsusiq/profileql-e2e-frontend:13.3.1-13.0.10-3.2.0-13.4.2
           push: true
 
       - name: Print the digest the front end's push returned
@@ -64,7 +64,7 @@ jobs:
           context: e2e/profileql
           file: deploy/e2e/profileql/browser.Dockerfile
           platforms: linux/amd64
-          tags: ghcr.io/digitalis-io/profileql-e2e-browser:1.65.1
+          tags: ghcr.io/pulsusiq/profileql-e2e-browser:1.65.1
           push: true
 
       - name: Print the digest the browser's push returned

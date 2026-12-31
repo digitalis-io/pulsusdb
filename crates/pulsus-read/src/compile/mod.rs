@@ -33,7 +33,7 @@
 //! paths, so every future consumer would inherit a dependency it did not
 //! ask for.
 //!
-//! [#492]: https://github.com/digitalis-io/pulsusdb/issues/492
+//! [#492]: https://github.com/pulsusiq/pulsusdb/issues/492
 
 #[cfg(test)]
 pub mod criterion_fields;

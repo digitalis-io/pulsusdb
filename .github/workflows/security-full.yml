@@ -98,7 +98,7 @@ jobs:
           # release: the pushed digest; without one (the smoke test or the push failed), the smoke-tested
           # image the build job kept (artifact smoke-image-<arch>). nightly: a fresh build of main.
           d="$(ls in/digests 2>/dev/null | head -n1)"
-          if [ "$MODE" = release ] && [ -n "$d" ]; then echo "ref=registry:ghcr.io/digitalis-io/pulsusdb@sha256:$d"
+          if [ "$MODE" = release ] && [ -n "$d" ]; then echo "ref=registry:ghcr.io/pulsusiq/pulsusdb@sha256:$d"
           elif [ "$MODE" = release ]; then echo "fallback=true"; echo "ref=docker-archive:in/smoke/image.tar"
           else echo "build=true"; echo "ref=docker-archive:$RUNNER_TEMP/image.tar"; fi >> "$GITHUB_OUTPUT"
       - if: ${{ !cancelled() && steps.input.outputs.fallback == 'true' }}

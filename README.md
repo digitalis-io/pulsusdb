@@ -1,6 +1,6 @@
 # PulsusDB
 
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/digitalis-io/pulsusdb/badge)](https://scorecard.dev/viewer/?uri=github.com/digitalis-io/pulsusdb)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/pulsusiq/pulsusdb/badge)](https://scorecard.dev/viewer/?uri=github.com/pulsusiq/pulsusdb)
 
 **PulsusDB** is a lightweight, all-in-one observability database for **logs, metrics, traces, and profiles**, written in **Rust** and backed by **ClickHouse**.
 
@@ -74,7 +74,9 @@ PulsusDB is not yet runnable — the first milestone is a working ingest + query
 
 ## Installing from a GitHub Release (.deb / .rpm / .tar.gz)
 
-Each `v*` release attaches native `.deb` and `.rpm` packages and a plain binary archive, for amd64 and arm64, plus a `SHA256SUMS` file to its [GitHub Release](https://github.com/digitalis-io/pulsusdb/releases):
+Container images of releases up to v0.0.19 are at `ghcr.io/digitalis-io/pulsusdb`; later releases are published at `ghcr.io/pulsusiq/pulsusdb`.
+
+Each `v*` release attaches native `.deb` and `.rpm` packages and a plain binary archive, for amd64 and arm64, plus a `SHA256SUMS` file to its [GitHub Release](https://github.com/pulsusiq/pulsusdb/releases):
 
 ```sh
 # Debian / Ubuntu (20.04+)

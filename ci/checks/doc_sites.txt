@@ -177,7 +177,7 @@ rewrite crates/pulsus-clickhouse/src/client.rs:156-164 refs=#560,#803,#830,#914,
 # Issue #989 adds #989, its own issue, where the crate gains the ID-table
 # module and the query cap of a read with tables (step P3a).
 rewrite crates/pulsus-clickhouse/src/lib.rs:6-10 refs=#587,#989
-rewrite docs/decisions/0006-log-pattern-extraction.md:52-62 refs=#603
+rewrite docs/decisions/0006-log-pattern-extraction.md:52-62 refs=#603,#171
 # Issue #624 adds #624, its own issue, where the planner names the sliding
 # statement's route and its tests assert it; and #544, carried: the comments
 # beside the lowered structured-metadata filter that already cited it were

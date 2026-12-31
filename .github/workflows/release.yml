@@ -149,7 +149,7 @@ jobs:
         if: github.event_name == 'push'
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ghcr.io/digitalis-io/pulsusdb
+          images: ghcr.io/pulsusiq/pulsusdb
           flavor: |
             latest=auto
           tags: |
@@ -234,7 +234,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           provenance: false
           labels: ${{ steps.meta.outputs.labels }}
-          outputs: type=image,name=ghcr.io/digitalis-io/pulsusdb,push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/pulsusiq/pulsusdb,push-by-digest=true,name-canonical=true,push=true
           build-args: |
             PULSUS_BUILD_VERSION=${{ github.ref_name }}
             PULSUS_BUILD_REVISION=${{ github.sha }}
@@ -335,7 +335,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ghcr.io/digitalis-io/pulsusdb
+          images: ghcr.io/pulsusiq/pulsusdb
           flavor: |
             latest=auto
           tags: |
@@ -358,7 +358,7 @@ jobs:
           # shellcheck disable=SC2046,SC2086
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf 'ghcr.io/digitalis-io/pulsusdb@sha256:%s ' *)
+            $(printf 'ghcr.io/pulsusiq/pulsusdb@sha256:%s ' *)
           TAG=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
           DIGEST=$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest}}' | jq -r .digest)
           if [ -z "$DIGEST" ] || [ "$DIGEST" = null ]; then
@@ -374,7 +374,7 @@ jobs:
         env: { TARGETS: "${{ needs.targets.outputs.include }}" }
         run: |
           set -euo pipefail
-          IMG=ghcr.io/digitalis-io/pulsusdb@${{ steps.index.outputs.digest }}
+          IMG=ghcr.io/pulsusiq/pulsusdb@${{ steps.index.outputs.digest }}
           RAW=$(docker buildx imagetools inspect "$IMG" --raw)
           echo "$RAW"
           for a in $(jq -r '.[].arch' <<< "$TARGETS"); do  # every release target
@@ -403,7 +403,7 @@ jobs:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: |
           set -euo pipefail
-          cosign sign --yes "ghcr.io/digitalis-io/pulsusdb@${DIGEST}"
+          cosign sign --yes "ghcr.io/pulsusiq/pulsusdb@${DIGEST}"
 
       # SLSA v1.0 build provenance keyed to the index digest, delivered as a
       # Rekor-backed attestation (NOT buildx `provenance: true` — that stays
@@ -415,7 +415,7 @@ jobs:
       - name: Attest build provenance (SLSA v1.0)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-name: ghcr.io/digitalis-io/pulsusdb
+          subject-name: ghcr.io/pulsusiq/pulsusdb
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
 
@@ -430,7 +430,7 @@ jobs:
       - name: Generate SBOM (SPDX-JSON)
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
-          image: ghcr.io/digitalis-io/pulsusdb@${{ steps.index.outputs.digest }}
+          image: ghcr.io/pulsusiq/pulsusdb@${{ steps.index.outputs.digest }}
           format: spdx-json
           output-file: sbom.spdx.json
           upload-release-assets: false
@@ -442,7 +442,7 @@ jobs:
           set -euo pipefail
           cosign attest --yes --type spdxjson \
             --predicate sbom.spdx.json \
-            "ghcr.io/digitalis-io/pulsusdb@${DIGEST}"
+            "ghcr.io/pulsusiq/pulsusdb@${DIGEST}"
 
       # Post-publish self-check (AC #6): fail the release unless every
       # artifact verifies with the RIGHT verifier for its kind, each pinned
@@ -455,17 +455,17 @@ jobs:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: |
           set -euo pipefail
-          gh attestation verify "oci://ghcr.io/digitalis-io/pulsusdb@${DIGEST}" \
-            --repo digitalis-io/pulsusdb \
-            --signer-workflow digitalis-io/pulsusdb/.github/workflows/release.yml
+          gh attestation verify "oci://ghcr.io/pulsusiq/pulsusdb@${DIGEST}" \
+            --repo pulsusiq/pulsusdb \
+            --signer-workflow pulsusiq/pulsusdb/.github/workflows/release.yml
 
       - name: Self-verify signature + SBOM (cosign)
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
-          IDENTITY: https://github.com/digitalis-io/pulsusdb/.github/workflows/release.yml@${{ github.ref }}
+          IDENTITY: https://github.com/pulsusiq/pulsusdb/.github/workflows/release.yml@${{ github.ref }}
         run: |
           set -euo pipefail
-          REF="ghcr.io/digitalis-io/pulsusdb@${DIGEST}"
+          REF="ghcr.io/pulsusiq/pulsusdb@${DIGEST}"
           cosign verify \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "$IDENTITY" \
@@ -710,7 +710,7 @@ jobs:
         if: ${{ !cancelled() && steps.co.outcome == 'success' }}
         run: >-
           ci/security/release-report.py in out --ecosystem "$(ci/security/detect.sh ecosystem)" --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
-          --image ghcr.io/digitalis-io/pulsusdb --index-digest "$INDEX_DIGEST"
+          --image ghcr.io/pulsusiq/pulsusdb --index-digest "$INDEX_DIGEST"
           --held "build=${{ needs.build.result }}" --held "packages=${{ needs.packages.result }}" --held "security=${{ needs.security.result }}"
           --held "merge=${{ needs.merge.result }}" --held "packages-release=${{ needs.packages-release.result }}"
       - name: Report in the run summary

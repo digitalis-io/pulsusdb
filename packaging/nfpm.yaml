@@ -17,7 +17,7 @@ version: ${PKG_VERSION}
 version_schema: none
 maintainer: Digitalis <info@digitalis.io>
 vendor: Digitalis
-homepage: https://github.com/digitalis-io/pulsusdb
+homepage: https://github.com/pulsusiq/pulsusdb
 license: AGPL-3.0-only
 section: database
 priority: optional

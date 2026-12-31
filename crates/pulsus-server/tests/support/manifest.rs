@@ -1215,7 +1215,7 @@ fn otlp_wrong_content_encoding(req: &mut Req) {
 // as direct assertions in `api_conformance.rs::assert_ingest_route` instead.
 //
 // History: #36 (round 7 adjudication,
-// https://github.com/digitalis-io/pulsusdb/issues/36#issuecomment-4978613793)
+// https://github.com/pulsusiq/pulsusdb/issues/36#issuecomment-4978613793)
 // pinned the then-reality that the handlers did NOT inspect `Content-Type` —
 // a valid protobuf body labeled `application/json` still returned `200` — and
 // explicitly DEFERRED the "reject-or-ignore under application/json" question

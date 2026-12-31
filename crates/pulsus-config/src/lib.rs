@@ -1,6 +1,6 @@
 //! Typed configuration for PulsusDB: environment-variable/YAML loading,
 //! startup validation, and secret redaction. See
-//! [`docs/configuration.md`](https://github.com/digitalis-io/pulsusdb/blob/main/docs/configuration.md)
+//! [`docs/configuration.md`](https://github.com/pulsusiq/pulsusdb/blob/main/docs/configuration.md)
 //! for the variable tables (§§1–8) and the complete YAML schema (§9) this
 //! crate implements 1:1.
 //!

@@ -2,7 +2,7 @@
 # independent tag prefix and independent SemVer from the application image
 # release (`v*` -> .github/workflows/release.yml, docs/releasing.md):
 # chart versioning is decoupled from app releases (task-manager resolution
-# #4). Publishes `oci://ghcr.io/digitalis-io/charts/pulsusdb`.
+# #4). Publishes `oci://ghcr.io/pulsusiq/charts/pulsusdb`.
 #
 # GLOBAL concurrency (task-manager final ruling #1, issue #38): the group
 # has NO ref suffix, so every `chart-publish` run across every tag push
@@ -42,7 +42,7 @@ permissions: {}
 env:
   HELM_VERSION: "v3.18.4"
   CHART_DIR: deploy/charts/pulsusdb
-  OCI_REPO: oci://ghcr.io/digitalis-io/charts
+  OCI_REPO: oci://ghcr.io/pulsusiq/charts
 
 jobs:
   chart-publish:
@@ -204,7 +204,7 @@ jobs:
             echo "::error::round-trip mismatch: pulled name=$pulled_name version=$pulled_version, expected name=${{ steps.chart.outputs.name }} version=${{ steps.chart.outputs.version }}"
             exit 1
           fi
-          echo "Verified oci://ghcr.io/digitalis-io/charts/${{ steps.chart.outputs.name }}@${{ steps.push.outputs.digest }} round-trips to Chart.yaml name/version ${pulled_name}/${pulled_version}"
+          echo "Verified oci://ghcr.io/pulsusiq/charts/${{ steps.chart.outputs.name }}@${{ steps.push.outputs.digest }} round-trips to Chart.yaml name/version ${pulled_name}/${pulled_version}"
 
       # --- Supply chain: keyless cosign signing (issue #44) ---
       #
@@ -225,17 +225,17 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          cosign sign --yes "ghcr.io/digitalis-io/charts/pulsusdb@${DIGEST}"
+          cosign sign --yes "ghcr.io/pulsusiq/charts/pulsusdb@${DIGEST}"
 
       # Post-publish self-check: fail the job unless the signature verifies
       # against this workflow's issuer + identity.
       - name: Self-verify chart signature (cosign verify)
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
-          IDENTITY: https://github.com/digitalis-io/pulsusdb/.github/workflows/helm-release.yml@${{ github.ref }}
+          IDENTITY: https://github.com/pulsusiq/pulsusdb/.github/workflows/helm-release.yml@${{ github.ref }}
         run: |
           set -euo pipefail
           cosign verify \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             --certificate-identity "$IDENTITY" \
-            "ghcr.io/digitalis-io/charts/pulsusdb@${DIGEST}"
+            "ghcr.io/pulsusiq/charts/pulsusdb@${DIGEST}"

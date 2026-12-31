@@ -1780,7 +1780,7 @@ C1, same answer, duplicate-safe, 16.30 B/span — and says why this design does 
 take it.
 
 A metrics query with an attribute filter **was** a semi-join; issue
-[#559](https://github.com/digitalis-io/pulsusdb/issues/559) shipped the inline form, and
+[#559](https://github.com/pulsusiq/pulsusdb/issues/559) shipped the inline form, and
 `crates/pulsus-read/tests/golden/traces_metrics/attr_semi_join.sql` now holds the second block
 below (the golden keeps its name, because the stem is a key into the frozen pre-issue-#477 copy
 beside it):

@@ -909,7 +909,7 @@ figures above were measured with `SELECT DISTINCT`, before that projection.
   splitting that hands back points **outside** the requested
   `[start, end]`. Part A closed with no code change; the divergence is
   recorded as its own row, `range-step-grid-start-anchored`, below.
-  Owner ruling: https://github.com/digitalis-io/pulsusdb/issues/425#issuecomment-5263485356
+  Owner ruling: https://github.com/pulsusiq/pulsusdb/issues/425#issuecomment-5263485356
 
 ### range-step-grid-start-anchored (issue #425, owner ruling 2026-08-12 — a deliberate divergence, not a defect)
 

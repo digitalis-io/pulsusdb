@@ -86,7 +86,7 @@ Every construct has exactly one `status`:
 - `divergence` — an owner-escalated, intentional deviation from Tempo
   parity. Requires a non-empty `justification`, an `oracle_citation`
   (a `https://grafana.com/docs/tempo/` URL for the expected behavior), an
-  `owner_escalation` (a `https://github.com/digitalis-io/pulsusdb/`
+  `owner_escalation` (a `https://github.com/pulsusiq/pulsusdb/`
   adjudication URL), and an `owning_issue`. **Pinned to zero at T1.**
 
 `interim_count_pin` pins the exact count of interim (named + generic)

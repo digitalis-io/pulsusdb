@@ -7,7 +7,7 @@
 # `deploy/e2e/compose.single.yaml` / `compose.cluster.yaml` build against.
 # `.github/workflows/release.yml` (issue #23) builds this same file with
 # `PULSUS_BUILD_VERSION`/`PULSUS_BUILD_REVISION` build-args set and pushes
-# it to `ghcr.io/digitalis-io/pulsusdb` on tagged releases — see
+# it to `ghcr.io/pulsusiq/pulsusdb` on tagged releases — see
 # docs/releasing.md for the procedure.
 #
 # The build stage is split via cargo-chef into a `planner` stage that

@@ -1,8 +1,8 @@
 # ADR 0005: native (sparse) histogram storage — a separate co-sharded samples table
 
 Status: **Accepted** (2026-07-18)
-Issue: [#113](https://github.com/digitalis-io/pulsusdb/issues/113) (M7-A2, native-histogram storage)
-Related: [#112](https://github.com/digitalis-io/pulsusdb/issues/112) (M7-A1, the native-histogram value model + read-path design this storage serves).
+Issue: [#113](https://github.com/pulsusiq/pulsusdb/issues/113) (M7-A2, native-histogram storage)
+Related: [#112](https://github.com/pulsusiq/pulsusdb/issues/112) (M7-A1, the native-histogram value model + read-path design this storage serves).
 
 ## Context
 
@@ -82,7 +82,7 @@ path which sample table(s) to touch for a fingerprint.
 
 The read path uses `value_type` as a **snapshot type-mask plus a bounded
 live-tail probe** to stay correct when a series changes or mixes types near the
-query edge — the mechanism is designed in [A1 (#112)](https://github.com/digitalis-io/pulsusdb/issues/112);
+query edge — the mechanism is designed in [A1 (#112)](https://github.com/pulsusiq/pulsusdb/issues/112);
 this ADR governs storage only.
 
 ## Consequences

@@ -48,7 +48,7 @@ is versioned independently — see `deploy/charts/pulsusdb/Chart.yaml` and
   ClickHouse-outage resilience scenario, and an OCI package/push/pull
   round trip).
 - `.github/workflows/helm-release.yml`: publishes the chart as an OCI
-  artifact to `oci://ghcr.io/digitalis-io/charts/pulsusdb` on `helm-v*`
+  artifact to `oci://ghcr.io/pulsusiq/charts/pulsusdb` on `helm-v*`
   tags, gated on an already-exists preflight guard and a digest-verified
   `helm pull` round trip.
 - `CHANGELOG.md` (this file).

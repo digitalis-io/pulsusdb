@@ -186,7 +186,7 @@ Every construct has exactly one `status`:
 - `divergence` — an owner-escalated, intentional deviation. Requires a
   non-empty `justification`, an `oracle_citation` (a
   `https://grafana.com/docs/loki/` URL for the expected behaviour), an
-  `owner_escalation` (a `https://github.com/digitalis-io/pulsusdb/`
+  `owner_escalation` (a `https://github.com/pulsusiq/pulsusdb/`
   adjudication URL), and an `owning_issue`. **Pinned to zero at LQ0.**
 
 `interim_count_pin` pins the exact count of interim (named + generic)

@@ -12,12 +12,12 @@
 
 # -- Container image for the pulsusdb binary.
 image:
-  # `ghcr.io/digitalis-io/pulsusdb` is not yet published (M7 release job,
+  # `ghcr.io/pulsusiq/pulsusdb` is not yet published (M7 release job,
   # issue #38 Dependencies section) — this is a placeholder repository.
   # Real installs must `--set image.tag=<released-tag>` until M7 lands;
   # `chart-test-kind` CI overrides `image.repository`/`tag` to the locally
   # built-and-`kind load`ed image and never pulls.
-  repository: ghcr.io/digitalis-io/pulsusdb
+  repository: ghcr.io/pulsusiq/pulsusdb
   # Empty string => Chart.yaml's appVersion is used (standard Helm
   # `{{ .Chart.AppVersion }}` fallback convention, `_helpers.tpl`).
   tag: ""

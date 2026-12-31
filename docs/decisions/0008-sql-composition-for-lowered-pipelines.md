@@ -1,7 +1,7 @@
 # ADR 0008: SQL composition for lowered query pipelines
 
 Status: **Accepted** (2026-09-01), extended 2026-09-02 — **Parts of this document describe the previous trace search engine, which issue #602 part 2c-2b deleted — its test binaries, goldens and benches in part 2c-2b-1, its code and the unit tests inside it in part 2c-2b-2; the search route's design is `docs/TraceQL/sql-schema.md` §5.2–§5.3.**
-Issue: [#492](https://github.com/digitalis-io/pulsusdb/issues/492) (compile pipeline stages to SQL instead of evaluating them after transport)
+Issue: [#492](https://github.com/pulsusiq/pulsusdb/issues/492) (compile pipeline stages to SQL instead of evaluating them after transport)
 
 **What the 2026-09-02 extension added, and what it did not.** D1, D2 and D3 are unchanged, and every
 measurement below is the original one, re-quoted and not re-taken. What is new is the framing: the
@@ -10,7 +10,7 @@ these rules governs *within* a part and which governs *between* two, and names t
 recording that two of them are recognised from D3's and D2's measurements. And one rule is added
 that these three decisions never made: **no SQL the compile core plans may contain a join until this
 ADR names the clause**, stated before field selection is built rather than after.
-Related: [#507](https://github.com/digitalis-io/pulsusdb/issues/507) (the LogQL stage inventory and its measurements), [#25](https://github.com/digitalis-io/pulsusdb/issues/25) (the 1 TB reference run)
+Related: [#507](https://github.com/pulsusiq/pulsusdb/issues/507) (the LogQL stage inventory and its measurements), [#25](https://github.com/pulsusiq/pulsusdb/issues/25) (the 1 TB reference run)
 
 ## Context
 
@@ -196,7 +196,7 @@ them turns on a layout-sensitive figure.
   is residual hands over a candidate set bounded by `reader.traceql_max_candidates` instead, which
   is today's model and is unchanged.
 - These figures were taken on a single node with a warm page cache and one corpus shape. Nothing
-  here is a scale claim; behaviour at 1 TB is [#25](https://github.com/digitalis-io/pulsusdb/issues/25).
+  here is a scale claim; behaviour at 1 TB is [#25](https://github.com/pulsusiq/pulsusdb/issues/25).
 - **D3's measured ceiling is now an input to a compiler decision, not only a constraint on how a
   handoff is written.** It decides `Cut::HandoffExceedsBound` and therefore whether a SQL part is
   issued once or per chunk (query-lowering.md §2.7.3).

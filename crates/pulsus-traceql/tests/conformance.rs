@@ -61,7 +61,7 @@ const VALID_ISSUES: [u64; 0] = [];
 // every interim entry's owning_issue must be in it.
 const CLOSEOUT_INTERIM_ALLOWLIST: &[u64] = &[];
 const DOCS_PREFIX: &str = "https://grafana.com/docs/tempo/";
-const REPO_PREFIX: &str = "https://github.com/digitalis-io/pulsusdb/";
+const REPO_PREFIX: &str = "https://github.com/pulsusiq/pulsusdb/";
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -265,21 +265,24 @@ fn check_bijection(construct_ids: &[String], disp_constructs: &[String]) -> Resu
 /// A disposition's status must match its probe's actual parse outcome (and
 /// carry the status-specific required fields). `divergence` is metadata-only
 /// (no probe constraint) and is validated by [`check_divergence`].
-fn check_status(d: &Disposition, probe: &str) -> Result<(), String> {
+fn check_status(disposition: &Disposition, probe: &str) -> Result<(), String> {
     let class = classify(probe);
-    match d.status {
+    match disposition.status {
         Status::Supported => match class {
             ProbeClass::Parses => Ok(()),
             other => Err(format!(
                 "{}: status `supported` but probe {probe:?} gave {other:?}",
-                d.construct
+                disposition.construct
             )),
         },
         Status::InterimNamed => {
-            let want = d.error_construct.as_deref().ok_or_else(|| {
-                format!("{}: interim-named requires `error_construct`", d.construct)
+            let want = disposition.error_construct.as_deref().ok_or_else(|| {
+                format!(
+                    "{}: interim-named requires `error_construct`",
+                    disposition.construct
+                )
             })?;
-            check_interim_issue(d)?;
+            check_interim_issue(disposition)?;
             match &class {
                 ProbeClass::Named(got) if got == want => {
                     // The Display must name the construct — never a bare
@@ -290,30 +293,30 @@ fn check_status(d: &Disposition, probe: &str) -> Result<(), String> {
                     } else {
                         Err(format!(
                             "{}: NotYetSupported Display {:?} does not name {want:?}",
-                            d.construct,
+                            disposition.construct,
                             err.to_string()
                         ))
                     }
                 }
                 ProbeClass::Named(got) => Err(format!(
                     "{}: interim-named error_construct {want:?} but probe named {got:?}",
-                    d.construct
+                    disposition.construct
                 )),
                 other => Err(format!(
                     "{}: interim-named but probe {probe:?} gave {other:?} (expected NotYetSupported)",
-                    d.construct
+                    disposition.construct
                 )),
             }
         }
         Status::InterimGeneric => {
-            check_interim_issue(d)?;
+            check_interim_issue(disposition)?;
             match class {
                 ProbeClass::Generic => Ok(()),
                 other => Err(format!(
                     "{}: interim-generic but probe {probe:?} gave {other:?} \
                      (a construct that now parses or names a boundary must have its \
                      disposition flipped)",
-                    d.construct
+                    disposition.construct
                 )),
             }
         }
@@ -325,23 +328,23 @@ fn check_status(d: &Disposition, probe: &str) -> Result<(), String> {
             ProbeClass::Named(_) | ProbeClass::Generic => Ok(()),
             ProbeClass::Parses => Err(format!(
                 "{}: reject-parity but probe {probe:?} now parses (we no longer reject it)",
-                d.construct
+                disposition.construct
             )),
         },
-        Status::Divergence => check_divergence(d),
+        Status::Divergence => check_divergence(disposition),
     }
 }
 
-fn check_interim_issue(d: &Disposition) -> Result<(), String> {
-    match d.owning_issue {
+fn check_interim_issue(disposition: &Disposition) -> Result<(), String> {
+    match disposition.owning_issue {
         Some(i) if VALID_ISSUES.contains(&i) => Ok(()),
         Some(i) => Err(format!(
             "{}: owning_issue {i} not in {VALID_ISSUES:?}",
-            d.construct
+            disposition.construct
         )),
         None => Err(format!(
             "{}: interim-* requires an owning_issue",
-            d.construct
+            disposition.construct
         )),
     }
 }
@@ -349,36 +352,36 @@ fn check_interim_issue(d: &Disposition) -> Result<(), String> {
 /// A `divergence` entry must carry a non-empty justification plus a
 /// published-doc oracle citation and an owner-escalation URL of the right
 /// shapes, plus an owning issue (Plan v2 Δ1 / AC 6).
-fn check_divergence(d: &Disposition) -> Result<(), String> {
-    let justification = d.justification.as_deref().unwrap_or("");
+fn check_divergence(disposition: &Disposition) -> Result<(), String> {
+    let justification = disposition.justification.as_deref().unwrap_or("");
     if justification.trim().is_empty() {
         return Err(format!(
             "{}: divergence requires a non-empty justification",
-            d.construct
+            disposition.construct
         ));
     }
-    match d.oracle_citation.as_deref() {
+    match disposition.oracle_citation.as_deref() {
         Some(u) if u.starts_with(DOCS_PREFIX) => {}
         _ => {
             return Err(format!(
                 "{}: divergence requires an oracle_citation starting {DOCS_PREFIX}",
-                d.construct
+                disposition.construct
             ));
         }
     }
-    match d.owner_escalation.as_deref() {
+    match disposition.owner_escalation.as_deref() {
         Some(u) if u.starts_with(REPO_PREFIX) => {}
         _ => {
             return Err(format!(
                 "{}: divergence requires an owner_escalation starting {REPO_PREFIX}",
-                d.construct
+                disposition.construct
             ));
         }
     }
-    if d.owning_issue.is_none() {
+    if disposition.owning_issue.is_none() {
         return Err(format!(
             "{}: divergence requires an owning_issue",
-            d.construct
+            disposition.construct
         ));
     }
     Ok(())
@@ -419,8 +422,8 @@ fn registry_matches_its_integrity_manifest() {
     );
 
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for c in &registry.constructs {
-        *counts.entry(c.category.clone()).or_default() += 1;
+    for construct in &registry.constructs {
+        *counts.entry(construct.category.clone()).or_default() += 1;
     }
     assert_eq!(
         counts, manifest.category_counts,
@@ -434,14 +437,18 @@ fn registry_matches_its_integrity_manifest() {
         registry.constructs.len(),
         "duplicate construct ids in the registry"
     );
-    for c in &registry.constructs {
+    for construct in &registry.constructs {
         assert!(
-            c.doc.starts_with(DOCS_PREFIX),
+            construct.doc.starts_with(DOCS_PREFIX),
             "{}: doc citation {:?} must begin {DOCS_PREFIX}",
-            c.id,
-            c.doc
+            construct.id,
+            construct.doc
         );
-        assert!(!c.probe.trim().is_empty(), "{}: empty probe", c.id);
+        assert!(
+            !construct.probe.trim().is_empty(),
+            "{}: empty probe",
+            construct.id
+        );
     }
 }
 
@@ -463,11 +470,11 @@ fn disposition_probes_match_their_status() {
         .iter()
         .map(|c| (c.id.as_str(), c.probe.as_str()))
         .collect();
-    for d in &disp.entries {
+    for disposition in &disp.entries {
         let probe = probes
-            .get(d.construct.as_str())
-            .unwrap_or_else(|| panic!("{}: no registry probe", d.construct));
-        check_status(d, probe).expect("disposition status matches its probe");
+            .get(disposition.construct.as_str())
+            .unwrap_or_else(|| panic!("{}: no registry probe", disposition.construct));
+        check_status(disposition, probe).expect("disposition status matches its probe");
     }
 }
 
@@ -475,25 +482,25 @@ fn disposition_probes_match_their_status() {
 fn evidence_pointers_resolve_and_reproduce_their_class() {
     let manifest = corpus_manifest();
     let disp = load_dispositions();
-    for d in &disp.entries {
-        for ev in &d.evidence {
+    for disposition in &disp.entries {
+        for ev in &disposition.evidence {
             assert!(
                 manifest.contains(ev),
                 "{}: evidence {ev:?} is not a corpus MANIFEST case",
-                d.construct
+                disposition.construct
             );
             let outcome = parse(&corpus_input(ev));
-            match d.status {
+            match disposition.status {
                 Status::Supported => assert!(
                     ev.starts_with("accept/") && outcome.is_ok(),
                     "{}: supported evidence {ev:?} must be an accept/ case that parses, got {outcome:?}",
-                    d.construct
+                    disposition.construct
                 ),
                 Status::InterimNamed => assert!(
                     ev.starts_with("unsupported/")
                         && matches!(outcome, Err(TraceQlError::NotYetSupported { .. })),
                     "{}: interim-named evidence {ev:?} must be an unsupported/ NotYetSupported case, got {outcome:?}",
-                    d.construct
+                    disposition.construct
                 ),
                 Status::InterimGeneric | Status::RejectParity | Status::Divergence => {}
             }
@@ -524,8 +531,9 @@ fn interim_entries_are_allowlisted() {
         .entries
         .iter()
         .filter(|d| matches!(d.status, Status::InterimNamed | Status::InterimGeneric))
-        .filter(|d| {
-            d.owning_issue
+        .filter(|disposition| {
+            disposition
+                .owning_issue
                 .map(|i| !CLOSEOUT_INTERIM_ALLOWLIST.contains(&i))
                 .unwrap_or(true)
         })
@@ -547,13 +555,15 @@ fn differential_categories_are_pinned() {
     let mut reject_parity = 0usize; // reject-parity ∧ Tempo rejects (agreement)
     let mut unescalated_divergence = Vec::new(); // supported ∧ Tempo rejects
     let mut oracle_flipped_reject_parity = Vec::new(); // reject-parity ∧ Tempo accepts
-    for d in &disp.entries {
-        match (d.status, d.tempo) {
+    for disposition in &disp.entries {
+        match (disposition.status, disposition.tempo) {
             (Status::Supported, Tempo::Accept) => supported += 1,
-            (Status::Supported, Tempo::Reject) => unescalated_divergence.push(&d.construct),
+            (Status::Supported, Tempo::Reject) => {
+                unescalated_divergence.push(&disposition.construct)
+            }
             (Status::RejectParity, Tempo::Reject) => reject_parity += 1,
             (Status::RejectParity, Tempo::Accept) => {
-                oracle_flipped_reject_parity.push(&d.construct)
+                oracle_flipped_reject_parity.push(&disposition.construct)
             }
             (Status::Divergence, _) => {}
             (_, Tempo::Accept) => tracked_interim += 1,
@@ -623,12 +633,12 @@ fn differential_categories_are_pinned() {
 
     // Every tracked interim gap must name an owning sub-issue and cite a
     // public doc (the registry `doc`, checked in the integrity test).
-    for d in &disp.entries {
-        if d.status != Status::Supported && d.tempo == Tempo::Accept {
+    for disposition in &disp.entries {
+        if disposition.status != Status::Supported && disposition.tempo == Tempo::Accept {
             assert!(
-                d.owning_issue.is_some(),
+                disposition.owning_issue.is_some(),
                 "{}: a tracked interim gap must name an owning issue",
-                d.construct
+                disposition.construct
             );
         }
     }
@@ -659,25 +669,27 @@ fn differential_categories_are_pinned() {
 fn every_enumerated_spelling_in_a_construct_syntax_has_a_probe() {
     let registry = load_registry();
     let mut faults = Vec::new();
-    for c in &registry.constructs {
-        let parts: Vec<&str> = c.syntax.split('|').map(str::trim).collect();
-        let spellings = parts.iter().all(|p| {
-            !p.is_empty()
-                && p.chars()
+    for construct in &registry.constructs {
+        let parts: Vec<&str> = construct.syntax.split('|').map(str::trim).collect();
+        let spellings = parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
                     .next()
                     .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-                && p.chars()
+                && part
+                    .chars()
                     .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':' || ch == '.')
         });
         if !spellings {
             continue;
         }
-        for p in parts {
-            if !c.probe.contains(p) {
+        for part in parts {
+            if !construct.probe.contains(part) {
                 faults.push(format!(
-                    "{}: `syntax` declares the spelling {p:?} and the probe {:?} does not \
+                    "{}: `syntax` declares the spelling {part:?} and the probe {:?} does not \
                      exercise it",
-                    c.id, c.probe
+                    construct.id, construct.probe
                 ));
             }
         }
@@ -784,12 +796,12 @@ fn every_supported_disposition_has_evidence_or_is_declared_debt() {
 #[test]
 fn divergence_count_is_zero_at_t1() {
     let disp = load_dispositions();
-    let n = disp
+    let entry_count = disp
         .entries
         .iter()
         .filter(|d| d.status == Status::Divergence)
         .count();
-    assert_eq!(n, 0, "AC 6: zero divergence entries at T1");
+    assert_eq!(entry_count, 0, "AC 6: zero divergence entries at T1");
     // The schema still carries + validates the divergence fields (see the
     // negative-fixture unit tests below) so later escalations are enforced.
 }
@@ -883,42 +895,42 @@ fn a_well_formed_divergence_fixture_validates() {
 
 #[test]
 fn divergence_without_owner_escalation_is_red() {
-    let mut d = divergence_fixture();
-    d.owner_escalation = None;
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.owner_escalation = None;
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_with_non_repo_owner_escalation_is_red() {
-    let mut d = divergence_fixture();
-    d.owner_escalation = Some("https://example.com/not-a-ruling".to_string());
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.owner_escalation = Some("https://example.com/not-a-ruling".to_string());
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_without_oracle_citation_is_red() {
-    let mut d = divergence_fixture();
-    d.oracle_citation = None;
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.oracle_citation = None;
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_with_non_docs_oracle_citation_is_red() {
-    let mut d = divergence_fixture();
-    d.oracle_citation = Some("https://example.com/spec".to_string());
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.oracle_citation = Some("https://example.com/spec".to_string());
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_with_empty_justification_is_red() {
-    let mut d = divergence_fixture();
-    d.justification = Some("   ".to_string());
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.justification = Some("   ".to_string());
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn interim_generic_without_owning_issue_is_red() {
-    let d = Disposition {
+    let disposition = Disposition {
         construct: "fixture.generic".to_string(),
         status: Status::InterimGeneric,
         tempo: Tempo::Accept,
@@ -933,7 +945,7 @@ fn interim_generic_without_owning_issue_is_red() {
     // owning_issue can fail it. (`{ nestedSetParent < 0 }` now parses since
     // issue #181, so it is no longer a generic-error probe — use a bare
     // unknown word, which is a plain positioned syntax error.)
-    assert!(check_status(&d, "{ zzz = 1 }").is_err());
+    assert!(check_status(&disposition, "{ zzz = 1 }").is_err());
 }
 
 #[test]
@@ -942,7 +954,7 @@ fn interim_named_mislabelled_as_generic_is_red() {
     // `{ .foo }` now parses (existence, issue #185), so the fixture probes a
     // still-named boundary (`parent scope`) and is owned by the allowlisted
     // #192.
-    let d = Disposition {
+    let disposition = Disposition {
         construct: "fixture.named-as-generic".to_string(),
         status: Status::InterimGeneric,
         tempo: Tempo::Accept,
@@ -953,7 +965,7 @@ fn interim_named_mislabelled_as_generic_is_red() {
         oracle_citation: None,
         owner_escalation: None,
     };
-    assert!(check_status(&d, r#"{ parent.foo = "x" }"#).is_err());
+    assert!(check_status(&disposition, r#"{ parent.foo = "x" }"#).is_err());
 }
 
 #[test]

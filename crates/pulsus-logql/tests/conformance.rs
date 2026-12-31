@@ -57,7 +57,7 @@ const CLOSEOUT_INTERIM_ALLOWLIST: &[u64] = &[];
 // The published LogQL query-docs root (functional citation literal, black-box
 // public-doc use — see PROVENANCE.md). Every registry `doc` must live under it.
 const DOCS_PREFIX: &str = "https://grafana.com/docs/loki/";
-const REPO_PREFIX: &str = "https://github.com/digitalis-io/pulsusdb/";
+const REPO_PREFIX: &str = "https://github.com/pulsusiq/pulsusdb/";
 const EXPECTED_LANGUAGE: &str = "LogQL";
 const EXPECTED_TARGET: &str = "v3.7.4";
 
@@ -285,8 +285,8 @@ fn constructs_in(expr: &Expr) -> BTreeSet<String> {
 }
 
 fn walk_log(le: &LogExpr, out: &mut BTreeSet<String>) {
-    for m in &le.selector.matchers {
-        out.insert(matcher_id(m.op).to_string());
+    for matcher in &le.selector.matchers {
+        out.insert(matcher_id(matcher.op).to_string());
         out.insert("statics.string".to_string());
     }
     for stage in &le.pipeline {
@@ -375,9 +375,9 @@ fn walk_stage(stage: &Stage, out: &mut BTreeSet<String>) {
             }
         }
         Stage::LabelFormat(fmts) => {
-            for f in fmts {
-                out.insert(labelfmt_id(f).to_string());
-                if let LabelFmt::Template { tmpl, .. } = f {
+            for label_format in fmts {
+                out.insert(labelfmt_id(label_format).to_string());
+                if let LabelFmt::Template { tmpl, .. } = label_format {
                     out.insert("statics.string".to_string());
                     if tmpl.contains("{{") {
                         out.insert("template.builtin.representative".to_string());
@@ -456,7 +456,7 @@ fn walk_label_filter(lfe: &LabelFilterExpr, out: &mut BTreeSet<String>) {
 /// cannot abort on a wide `or` chain. The construct set is unchanged (it
 /// is a `BTreeSet`, so visit order was never observable).
 fn walk_metric(me: &MetricExpr, out: &mut BTreeSet<String>) {
-    pulsus_logql::for_each_metric_expr(me, |n| match n {
+    pulsus_logql::for_each_metric_expr(me, |node| match node {
         MeNode::Expr(MetricExpr::Range {
             op,
             range,
@@ -469,9 +469,9 @@ fn walk_metric(me: &MetricExpr, out: &mut BTreeSet<String>) {
             // OWN construct, distinct from `grouping.by`/`grouping.without`
             // on a vector aggregation — the reference admits it on only
             // eight of the fifteen range ops, and postfix only.
-            if let Some(g) = grouping {
+            if let Some(range_grouping) = grouping {
                 out.insert("grouping.range_agg".to_string());
-                out.insert(grouping_id(g.kind).to_string());
+                out.insert(grouping_id(range_grouping.kind).to_string());
             }
             // Issue #343: `offset` is a modifier ON the range selector,
             // not a range function, so it is a presence-flag id like
@@ -506,11 +506,11 @@ fn walk_metric(me: &MetricExpr, out: &mut BTreeSet<String>) {
         }
         MeNode::Expr(MetricExpr::Binary { op, modifier, .. }) => {
             out.insert(binop_id(*op).to_string());
-            if let Some(m) = modifier {
-                if m.return_bool {
+            if let Some(vector_modifier) = modifier {
+                if vector_modifier.return_bool {
                     out.insert("binop.bool".to_string());
                 }
-                if let Some(vm) = &m.matching {
+                if let Some(vm) = &vector_modifier.matching {
                     out.insert(if vm.on { "match.on" } else { "match.ignoring" }.to_string());
                     if let Some(g) = &vm.group {
                         out.insert(matchgroup_id(g).to_string());
@@ -600,8 +600,8 @@ fn numeric_id(rhs: &NumericLiteral) -> &'static str {
     }
 }
 
-fn parser_base_id(p: &ParserStage) -> &'static str {
-    match p {
+fn parser_base_id(stage: &ParserStage) -> &'static str {
+    match stage {
         ParserStage::Json { .. } => "parser.json",
         ParserStage::Logfmt { .. } => "parser.logfmt",
         ParserStage::Regexp(_) => "parser.regexp",
@@ -609,15 +609,15 @@ fn parser_base_id(p: &ParserStage) -> &'static str {
     }
 }
 
-fn labelfmt_id(f: &LabelFmt) -> &'static str {
-    match f {
+fn labelfmt_id(label_format: &LabelFmt) -> &'static str {
+    match label_format {
         LabelFmt::Rename { .. } => "fmt.label_format.rename",
         LabelFmt::Template { .. } => "fmt.label_format.template",
     }
 }
 
-fn matchgroup_id(g: &MatchGroup) -> &'static str {
-    match g {
+fn matchgroup_id(match_group: &MatchGroup) -> &'static str {
+    match match_group {
         MatchGroup::Left(_) => "match.group_left",
         MatchGroup::Right(_) => "match.group_right",
     }
@@ -805,21 +805,24 @@ fn check_bijection(construct_ids: &[String], disp_constructs: &[String]) -> Resu
 /// A disposition's status must match its probe's actual parse outcome (and
 /// carry the status-specific required fields). `divergence` is metadata-only
 /// (no probe constraint) and is validated by [`check_divergence`].
-fn check_status(d: &Disposition, probe: &str) -> Result<(), String> {
+fn check_status(disposition: &Disposition, probe: &str) -> Result<(), String> {
     let class = classify(probe);
-    match d.status {
+    match disposition.status {
         Status::Supported => match class {
             ProbeClass::Parses(_) => Ok(()),
             other => Err(format!(
                 "{}: status `supported` but probe {probe:?} gave {other:?}",
-                d.construct
+                disposition.construct
             )),
         },
         Status::InterimNamed => {
-            let want = d.error_construct.as_deref().ok_or_else(|| {
-                format!("{}: interim-named requires `error_construct`", d.construct)
+            let want = disposition.error_construct.as_deref().ok_or_else(|| {
+                format!(
+                    "{}: interim-named requires `error_construct`",
+                    disposition.construct
+                )
             })?;
-            check_interim_issue(d)?;
+            check_interim_issue(disposition)?;
             match &class {
                 ProbeClass::Named(got) if got == want => {
                     // The Display must name the construct — never a bare
@@ -830,30 +833,30 @@ fn check_status(d: &Disposition, probe: &str) -> Result<(), String> {
                     } else {
                         Err(format!(
                             "{}: NotYetSupported Display {:?} does not name {want:?}",
-                            d.construct,
+                            disposition.construct,
                             err.to_string()
                         ))
                     }
                 }
                 ProbeClass::Named(got) => Err(format!(
                     "{}: interim-named error_construct {want:?} but probe named {got:?}",
-                    d.construct
+                    disposition.construct
                 )),
                 other => Err(format!(
                     "{}: interim-named but probe {probe:?} gave {other:?} (expected NotYetSupported)",
-                    d.construct
+                    disposition.construct
                 )),
             }
         }
         Status::InterimGeneric => {
-            check_interim_issue(d)?;
+            check_interim_issue(disposition)?;
             match class {
                 ProbeClass::Generic => Ok(()),
                 other => Err(format!(
                     "{}: interim-generic but probe {probe:?} gave {other:?} \
                      (a construct that now parses or names a boundary must have its \
                      disposition flipped)",
-                    d.construct
+                    disposition.construct
                 )),
             }
         }
@@ -869,24 +872,24 @@ fn check_status(d: &Disposition, probe: &str) -> Result<(), String> {
         Status::RejectParity => match &class {
             ProbeClass::Parses(_) => Err(format!(
                 "{}: reject-parity but probe {probe:?} now parses (we no longer reject it)",
-                d.construct
+                disposition.construct
             )),
             _ => Ok(()),
         },
-        Status::Divergence => check_divergence(d),
+        Status::Divergence => check_divergence(disposition),
     }
 }
 
-fn check_interim_issue(d: &Disposition) -> Result<(), String> {
-    match d.owning_issue {
+fn check_interim_issue(disposition: &Disposition) -> Result<(), String> {
+    match disposition.owning_issue {
         Some(i) if VALID_ISSUES.contains(&i) => Ok(()),
         Some(i) => Err(format!(
             "{}: owning_issue {i} not in {VALID_ISSUES:?}",
-            d.construct
+            disposition.construct
         )),
         None => Err(format!(
             "{}: interim-* requires an owning_issue",
-            d.construct
+            disposition.construct
         )),
     }
 }
@@ -895,36 +898,36 @@ fn check_interim_issue(d: &Disposition) -> Result<(), String> {
 /// published-doc oracle citation and an owner-escalation URL of the right
 /// shapes, plus an owning issue. Pinned to zero at LQ0 (the schema is
 /// validated by the negative-fixture units so later escalations are enforced).
-fn check_divergence(d: &Disposition) -> Result<(), String> {
-    let justification = d.justification.as_deref().unwrap_or("");
+fn check_divergence(disposition: &Disposition) -> Result<(), String> {
+    let justification = disposition.justification.as_deref().unwrap_or("");
     if justification.trim().is_empty() {
         return Err(format!(
             "{}: divergence requires a non-empty justification",
-            d.construct
+            disposition.construct
         ));
     }
-    match d.oracle_citation.as_deref() {
+    match disposition.oracle_citation.as_deref() {
         Some(u) if u.starts_with(DOCS_PREFIX) => {}
         _ => {
             return Err(format!(
                 "{}: divergence requires an oracle_citation starting {DOCS_PREFIX}",
-                d.construct
+                disposition.construct
             ));
         }
     }
-    match d.owner_escalation.as_deref() {
+    match disposition.owner_escalation.as_deref() {
         Some(u) if u.starts_with(REPO_PREFIX) => {}
         _ => {
             return Err(format!(
                 "{}: divergence requires an owner_escalation starting {REPO_PREFIX}",
-                d.construct
+                disposition.construct
             ));
         }
     }
-    if d.owning_issue.is_none() {
+    if disposition.owning_issue.is_none() {
         return Err(format!(
             "{}: divergence requires an owning_issue",
-            d.construct
+            disposition.construct
         ));
     }
     Ok(())
@@ -981,8 +984,8 @@ fn registry_matches_its_integrity_manifest() {
     );
 
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for c in &registry.constructs {
-        *counts.entry(c.category.clone()).or_default() += 1;
+    for construct in &registry.constructs {
+        *counts.entry(construct.category.clone()).or_default() += 1;
     }
     assert_eq!(
         counts, manifest.category_counts,
@@ -996,9 +999,13 @@ fn registry_matches_its_integrity_manifest() {
         "duplicate construct ids in the registry"
     );
     // F4: every entry carries a real page-path + anchor public-doc citation.
-    for c in &registry.constructs {
-        check_doc(&c.doc).unwrap_or_else(|e| panic!("{}: {e}", c.id));
-        assert!(!c.probe.trim().is_empty(), "{}: empty probe", c.id);
+    for construct in &registry.constructs {
+        check_doc(&construct.doc).unwrap_or_else(|e| panic!("{}: {e}", construct.id));
+        assert!(
+            !construct.probe.trim().is_empty(),
+            "{}: empty probe",
+            construct.id
+        );
     }
 }
 
@@ -1022,11 +1029,11 @@ fn disposition_probes_match_their_status() {
         .iter()
         .map(|c| (c.id.as_str(), c.probe.as_str()))
         .collect();
-    for d in &disp.entries {
+    for disposition in &disp.entries {
         let probe = probes
-            .get(d.construct.as_str())
-            .unwrap_or_else(|| panic!("{}: no registry probe", d.construct));
-        check_status(d, probe).expect("disposition status matches its probe");
+            .get(disposition.construct.as_str())
+            .unwrap_or_else(|| panic!("{}: no registry probe", disposition.construct));
+        check_status(disposition, probe).expect("disposition status matches its probe");
     }
 }
 
@@ -1036,12 +1043,12 @@ fn evidence_pointers_resolve_to_a_coverage_source() {
     let disp = load_dispositions();
     let cov = load_coverage_map();
     let sources: BTreeSet<&str> = cov.sources.iter().map(|s| s.source.as_str()).collect();
-    for d in &disp.entries {
-        for ev in &d.evidence {
+    for disposition in &disp.entries {
+        for ev in &disposition.evidence {
             assert!(
                 sources.contains(ev.as_str()),
                 "{}: evidence {ev:?} is not a coverage-map source",
-                d.construct
+                disposition.construct
             );
         }
     }
@@ -1062,12 +1069,12 @@ fn interim_disposition_count_is_pinned() {
 #[test]
 fn divergence_count_is_zero_at_lq0() {
     let disp = load_dispositions();
-    let n = disp
+    let entry_count = disp
         .entries
         .iter()
         .filter(|d| d.status == Status::Divergence)
         .count();
-    assert_eq!(n, 0, "AC 8: zero divergence entries at LQ0");
+    assert_eq!(entry_count, 0, "AC 8: zero divergence entries at LQ0");
 }
 
 // #7
@@ -1080,13 +1087,15 @@ fn differential_categories_are_pinned() {
     let mut reject_parity = 0usize; // reject-parity ∧ oracle rejects (agreement)
     let mut unescalated_divergence = Vec::new(); // supported ∧ oracle rejects
     let mut oracle_flipped_reject_parity = Vec::new(); // reject-parity ∧ oracle accepts
-    for d in &disp.entries {
-        match (d.status, d.oracle) {
+    for disposition in &disp.entries {
+        match (disposition.status, disposition.oracle) {
             (Status::Supported, Oracle::Accept) => supported += 1,
-            (Status::Supported, Oracle::Reject) => unescalated_divergence.push(&d.construct),
+            (Status::Supported, Oracle::Reject) => {
+                unescalated_divergence.push(&disposition.construct)
+            }
             (Status::RejectParity, Oracle::Reject) => reject_parity += 1,
             (Status::RejectParity, Oracle::Accept) => {
-                oracle_flipped_reject_parity.push(&d.construct)
+                oracle_flipped_reject_parity.push(&disposition.construct)
             }
             (Status::Divergence, _) => {}
             (_, Oracle::Accept) => tracked_interim += 1,
@@ -1140,12 +1149,12 @@ fn differential_categories_are_pinned() {
     );
 
     // Every tracked interim gap must name an owning issue.
-    for d in &disp.entries {
-        if d.status != Status::Supported && d.oracle == Oracle::Accept {
+    for disposition in &disp.entries {
+        if disposition.status != Status::Supported && disposition.oracle == Oracle::Accept {
             assert!(
-                d.owning_issue.is_some(),
+                disposition.owning_issue.is_some(),
                 "{}: a tracked interim gap must name an owning issue",
-                d.construct
+                disposition.construct
             );
         }
     }
@@ -1164,8 +1173,9 @@ fn interim_entries_are_allowlisted() {
         .entries
         .iter()
         .filter(|d| matches!(d.status, Status::InterimNamed | Status::InterimGeneric))
-        .filter(|d| {
-            d.owning_issue
+        .filter(|disposition| {
+            disposition
+                .owning_issue
                 .map(|i| !CLOSEOUT_INTERIM_ALLOWLIST.contains(&i))
                 .unwrap_or(true)
         })
@@ -1262,10 +1272,10 @@ fn doc_check_rejects_bare_root_query_and_anchorless() {
 /// (`UNWRAP_CONVERSIONS`) is listed literally; those are covered per-construct
 /// by tests #12/#10b (they are string-table members, not enum variants).
 fn recognized_parser_surface() -> BTreeMap<String, &'static str> {
-    let mut m: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut groups: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut put = |id: String, group: &'static str| {
         assert!(
-            m.insert(id.clone(), group).is_none(),
+            groups.insert(id.clone(), group).is_none(),
             "duplicate surface id {id:?}"
         );
     };
@@ -1294,17 +1304,17 @@ fn recognized_parser_surface() -> BTreeMap<String, &'static str> {
     for &op in BINOP_ALL {
         put(binop_id(op).to_string(), "BinOp");
     }
-    for p in parser_all() {
-        put(parser_base_id(&p).to_string(), "ParserStage");
+    for stage in parser_all() {
+        put(parser_base_id(&stage).to_string(), "ParserStage");
     }
-    for f in labelfmt_all() {
-        put(labelfmt_id(&f).to_string(), "LabelFmt");
+    for label_format in labelfmt_all() {
+        put(labelfmt_id(&label_format).to_string(), "LabelFmt");
     }
-    for g in matchgroup_all() {
-        put(matchgroup_id(&g).to_string(), "MatchGroup");
+    for match_group in matchgroup_all() {
+        put(matchgroup_id(&match_group).to_string(), "MatchGroup");
     }
-    for n in numeric_all() {
-        put(numeric_id(&n).to_string(), "NumericLiteral");
+    for literal in numeric_all() {
+        put(numeric_id(&literal).to_string(), "NumericLiteral");
     }
 
     // String-table surface, iterated over the REAL `pub` ast.rs
@@ -1319,7 +1329,7 @@ fn recognized_parser_surface() -> BTreeMap<String, &'static str> {
     for conv in UNWRAP_CONVERSIONS {
         put(format!("unwrap.{conv}"), "UNWRAP_CONVERSIONS");
     }
-    m
+    groups
 }
 
 // #10 — the F1 completeness gate against crates/pulsus-logql/src/ast.rs:
@@ -1350,11 +1360,14 @@ fn registry_covers_the_recognized_parser_surface() {
         .collect();
     for kw in REMAINING_UNSUPPORTED_STAGES {
         let id = format!("stage.{kw}");
-        let d = by_construct
+        let disposition = by_construct
             .get(id.as_str())
             .unwrap_or_else(|| panic!("unsupported stage {kw:?} has no `{id}` disposition"));
         assert!(
-            matches!(d.status, Status::InterimNamed | Status::RejectParity),
+            matches!(
+                disposition.status,
+                Status::InterimNamed | Status::RejectParity
+            ),
             "{id}: an unsupported stage must be interim-named or reject-parity"
         );
         match classify(&format!("{{app=\"x\"}} | {kw}")) {
@@ -1391,8 +1404,8 @@ fn constructs_in_only_emits_registered_ids() {
     // Walk every registry probe that parses; the supported probes collectively
     // exercise every walker emit branch that a registered construct reaches.
     let mut emitted: BTreeSet<String> = BTreeSet::new();
-    for c in &registry.constructs {
-        if let ProbeClass::Parses(e) = classify(&c.probe) {
+    for construct in &registry.constructs {
+        if let ProbeClass::Parses(e) = classify(&construct.probe) {
             emitted.extend(constructs_in(&e));
         }
     }
@@ -1420,12 +1433,12 @@ fn coverage_map_ids_all_resolve() {
     let registry = load_registry();
     let cov = load_coverage_map();
     let ids: BTreeSet<&str> = registry.constructs.iter().map(|c| c.id.as_str()).collect();
-    for s in &cov.sources {
-        for c in &s.constructs {
+    for source in &cov.sources {
+        for construct in &source.constructs {
             assert!(
-                ids.contains(c.as_str()),
-                "coverage source {:?} maps to unknown construct {c:?} — evidence maps to no construct",
-                s.source
+                ids.contains(construct.as_str()),
+                "coverage source {:?} maps to unknown construct {construct:?} — evidence maps to no construct",
+                source.source
             );
         }
     }
@@ -1441,24 +1454,24 @@ fn every_supported_construct_is_exercise_proven_by_its_probe() {
         .iter()
         .map(|d| (d.construct.as_str(), d.status))
         .collect();
-    for c in &registry.constructs {
-        if status.get(c.id.as_str()) != Some(&Status::Supported) {
+    for construct in &registry.constructs {
+        if status.get(construct.id.as_str()) != Some(&Status::Supported) {
             continue;
         }
-        match classify(&c.probe) {
+        match classify(&construct.probe) {
             ProbeClass::Parses(e) => {
                 let exercised = constructs_in(&e);
                 assert!(
-                    exercised.contains(&c.id),
+                    exercised.contains(&construct.id),
                     "{}: supported probe {:?} parses but its AST does not exercise its own id \
                      (exercised: {exercised:?})",
-                    c.id,
-                    c.probe
+                    construct.id,
+                    construct.probe
                 );
             }
             other => panic!(
                 "{}: supported probe {:?} did not parse: {other:?}",
-                c.id, c.probe
+                construct.id, construct.probe
             ),
         }
     }
@@ -1603,42 +1616,42 @@ fn a_well_formed_divergence_fixture_validates() {
 
 #[test]
 fn divergence_without_owner_escalation_is_red() {
-    let mut d = divergence_fixture();
-    d.owner_escalation = None;
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.owner_escalation = None;
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_with_non_repo_owner_escalation_is_red() {
-    let mut d = divergence_fixture();
-    d.owner_escalation = Some("https://example.com/not-a-ruling".to_string());
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.owner_escalation = Some("https://example.com/not-a-ruling".to_string());
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_without_oracle_citation_is_red() {
-    let mut d = divergence_fixture();
-    d.oracle_citation = None;
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.oracle_citation = None;
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_with_non_docs_oracle_citation_is_red() {
-    let mut d = divergence_fixture();
-    d.oracle_citation = Some("https://example.com/spec".to_string());
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.oracle_citation = Some("https://example.com/spec".to_string());
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn divergence_with_empty_justification_is_red() {
-    let mut d = divergence_fixture();
-    d.justification = Some("   ".to_string());
-    assert!(check_divergence(&d).is_err());
+    let mut disposition = divergence_fixture();
+    disposition.justification = Some("   ".to_string());
+    assert!(check_divergence(&disposition).is_err());
 }
 
 #[test]
 fn interim_named_without_error_construct_is_red() {
-    let d = Disposition {
+    let disposition = Disposition {
         construct: "fixture.named".to_string(),
         status: Status::InterimNamed,
         oracle: Oracle::Accept,
@@ -1649,12 +1662,12 @@ fn interim_named_without_error_construct_is_red() {
         oracle_citation: None,
         owner_escalation: None,
     };
-    assert!(check_status(&d, r#"{app="x"} | unpack"#).is_err());
+    assert!(check_status(&disposition, r#"{app="x"} | unpack"#).is_err());
 }
 
 #[test]
 fn interim_named_without_owning_issue_is_red() {
-    let d = Disposition {
+    let disposition = Disposition {
         construct: "fixture.named".to_string(),
         status: Status::InterimNamed,
         oracle: Oracle::Accept,
@@ -1665,12 +1678,12 @@ fn interim_named_without_owning_issue_is_red() {
         oracle_citation: None,
         owner_escalation: None,
     };
-    assert!(check_status(&d, r#"{app="x"} | unpack"#).is_err());
+    assert!(check_status(&disposition, r#"{app="x"} | unpack"#).is_err());
 }
 
 #[test]
 fn interim_generic_without_owning_issue_is_red() {
-    let d = Disposition {
+    let disposition = Disposition {
         construct: "fixture.generic".to_string(),
         status: Status::InterimGeneric,
         oracle: Oracle::Accept,
@@ -1684,13 +1697,13 @@ fn interim_generic_without_owning_issue_is_red() {
     // A probe that genuinely produces a generic error, so only the missing
     // owning_issue can fail it. (`sort(...)` now parses since M8-LQ3 flipped
     // it to supported; an unknown aggregation function still errors generic.)
-    assert!(check_status(&d, r#"notafunc(rate({app="x"}[5m]))"#).is_err());
+    assert!(check_status(&disposition, r#"notafunc(rate({app="x"}[5m]))"#).is_err());
 }
 
 #[test]
 fn interim_named_mislabelled_as_generic_is_red() {
     // A probe that names a boundary cannot be dispositioned interim-generic.
-    let d = Disposition {
+    let disposition = Disposition {
         construct: "fixture.named-as-generic".to_string(),
         status: Status::InterimGeneric,
         oracle: Oracle::Accept,
@@ -1701,7 +1714,7 @@ fn interim_named_mislabelled_as_generic_is_red() {
         oracle_citation: None,
         owner_escalation: None,
     };
-    assert!(check_status(&d, r#"{app="x"} | unpack"#).is_err());
+    assert!(check_status(&disposition, r#"{app="x"} | unpack"#).is_err());
 }
 
 #[test]
@@ -1716,11 +1729,11 @@ fn stale_ledger_entry_that_now_parses_is_red() {
 fn supported_probe_not_exercising_its_own_id_would_be_red() {
     // The #12 mechanism: a supported construct whose probe does not exercise
     // its own id fails. `{app="x"}` exercises `matcher.eq`, never `agg.sum`.
-    let e = match classify(r#"{app="x"}"#) {
+    let expr = match classify(r#"{app="x"}"#) {
         ProbeClass::Parses(e) => e,
         other => panic!("expected parse, got {other:?}"),
     };
-    let ex = constructs_in(&e);
+    let ex = constructs_in(&expr);
     assert!(ex.contains("matcher.eq"));
     assert!(!ex.contains("agg.sum"));
 }
@@ -1729,11 +1742,11 @@ fn supported_probe_not_exercising_its_own_id_would_be_red() {
 fn e2e_mapping_to_an_absent_construct_would_be_red() {
     // The #13 mechanism: a mapping to a construct not in the case's tree
     // fails. `{app="x"} | json` exercises `parser.json`, never `agg.sum`.
-    let e = match classify(r#"{app="x"} | json"#) {
+    let expr = match classify(r#"{app="x"} | json"#) {
         ProbeClass::Parses(e) => e,
         other => panic!("expected parse, got {other:?}"),
     };
-    let ex = constructs_in(&e);
+    let ex = constructs_in(&expr);
     assert!(ex.contains("parser.json"));
     assert!(!ex.contains("agg.sum"));
 }

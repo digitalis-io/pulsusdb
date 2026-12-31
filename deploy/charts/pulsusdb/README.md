@@ -5,12 +5,12 @@ A Helm chart deploying PulsusDB — a lightweight, all-in-one observability data
 ## Quick start
 
 ```sh
-helm install my-pulsusdb oci://ghcr.io/digitalis-io/charts/pulsusdb --version <chart-version>
+helm install my-pulsusdb oci://ghcr.io/pulsusiq/charts/pulsusdb --version <chart-version>
 ```
 
 The default install (`topology: single`, `clickhouse.enabled: true`) is a self-contained single-node stack — bundled ClickHouse, one all-mode `pulsusdb` Deployment, and an OTel Collector — the Kubernetes equivalent of [`deploy/e2e/compose.single.yaml`](../../e2e/compose.single.yaml).
 
-`image.repository`/`image.tag` default to a placeholder (`ghcr.io/digitalis-io/pulsusdb`, tag unset) until the M7 release job publishes the application image — override with `--set image.tag=<released-tag>` for a real install.
+`image.repository`/`image.tag` default to a placeholder (`ghcr.io/pulsusiq/pulsusdb`, tag unset) until the M7 release job publishes the application image — override with `--set image.tag=<released-tag>` for a real install.
 
 ## Two orthogonal topology axes
 
@@ -103,7 +103,7 @@ Every name this chart generates stays within its kind's limit up to Helm's own 5
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `nameOverride` / `fullnameOverride` | string | `""` / `""` | Standard Helm name overrides |
-| `image.repository` | string | `ghcr.io/digitalis-io/pulsusdb` | Placeholder until M7 publishes the image |
+| `image.repository` | string | `ghcr.io/pulsusiq/pulsusdb` | Placeholder until M7 publishes the image |
 | `image.tag` | string | `""` | Falls back to `.Chart.AppVersion`; dropped when `image.digest` is set |
 | `image.digest` | string | `""` | `sha256:<64 hex>` — preferred over `image.tag` when set |
 | `image.pullPolicy` | string | `IfNotPresent` | |

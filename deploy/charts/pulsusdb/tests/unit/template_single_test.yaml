@@ -133,7 +133,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: "ghcr.io/digitalis-io/pulsusdb@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          value: "ghcr.io/pulsusiq/pulsusdb@sha256:1111111111111111111111111111111111111111111111111111111111111111"
 
   - it: given both image.digest and image.tag are set, when rendering, then digest wins (no :tag in the rendered ref)
     set:
@@ -144,7 +144,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.containers[0].image
-          value: "ghcr.io/digitalis-io/pulsusdb@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+          value: "ghcr.io/pulsusiq/pulsusdb@sha256:2222222222222222222222222222222222222222222222222222222222222222"
 
   - it: given no image.digest, when rendering, then it falls back to repository:tag unchanged
     templates:
@@ -152,4 +152,4 @@ tests:
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].image
-          pattern: "^ghcr\\.io/digitalis-io/pulsusdb:"
+          pattern: "^ghcr\\.io/pulsusiq/pulsusdb:"
