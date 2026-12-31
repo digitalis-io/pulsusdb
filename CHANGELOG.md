@@ -61,3 +61,7 @@ is versioned independently — see `deploy/charts/pulsusdb/Chart.yaml` and
   `.github/workflows/helm-release.yml` and `.github/workflows/release.yml`
   now mechanically enforce, as their first post-checkout step, that a
   release tag is an ancestor of `origin/main`.
+
+### Fixed
+
+- A trace whose answer is over 1 MiB is returned whole instead of `500` (issue #1120).

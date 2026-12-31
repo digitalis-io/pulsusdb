@@ -62,18 +62,19 @@ const REAL_MSG: &str = "Code: 395. DB::Exception: boom: while executing 'FUNCTIO
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 struct OneCol {
-    v: String,
+    #[serde(rename = "v")]
+    value: String,
 }
 
 // === RowBinaryWithNamesAndTypes helpers ===
 
 /// LEB128, which is what RowBinary uses for string lengths.
-fn varint(mut n: usize) -> Vec<u8> {
+fn varint(mut remaining: usize) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
-        let byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
+        let byte = (remaining & 0x7f) as u8;
+        remaining >>= 7;
+        if remaining == 0 {
             out.push(byte);
             return out;
         }
@@ -101,8 +102,8 @@ fn row(value: &[u8]) -> Vec<u8> {
 /// One block's worth of result bytes: the column header plus `values`.
 fn data_block(values: &[&[u8]]) -> Vec<u8> {
     let mut out = header_one_string_col();
-    for v in values {
-        out.extend_from_slice(&row(v));
+    for value in values {
+        out.extend_from_slice(&row(value));
     }
     out
 }
@@ -165,8 +166,8 @@ impl MockCh {
 impl Drop for MockCh {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -181,10 +182,12 @@ fn serve_one(mut sock: TcpStream, tag: Option<&str>, body: &[u8]) {
     let head_end = loop {
         match sock.read(&mut tmp) {
             Ok(0) => return,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) {
-                    break i;
+            Ok(read) => {
+                buf.extend_from_slice(&tmp[..read]);
+                if let Some(body_start) =
+                    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+                {
+                    break body_start;
                 }
             }
             Err(_) => return,
@@ -251,9 +254,10 @@ async fn drive(tag: Option<&str>, blocks: &[Vec<u8>]) -> (Vec<String>, Option<Ch
     let mut failure = None;
     while let Some(item) = stream.next().await {
         match item {
-            Ok(r) => rows.push(r.v),
-            Err(e) => {
-                failure = Some(e);
+            Ok(r) => rows.push(r.value),
+            Err(error) => {
+                failure = Some(error);
+                assert!(stream.next().await.is_none(), "one error ends the stream");
                 break;
             }
         }
@@ -545,4 +549,13 @@ async fn a_tagged_frame_larger_than_the_memory_cap_fails_the_stream() {
         "the message must say what happened: {err:?}"
     );
     assert_eq!(rows, vec!["row-1".to_string()]);
+}
+
+#[tokio::test]
+async fn a_header_cut_inside_a_type_name_is_read_whole() {
+    let header = header_one_string_col();
+    let (start, end) = header.split_at(header.len() - 3);
+    let (rows, failure) = drive(None, &[start.to_vec(), end.to_vec(), row(b"value")]).await;
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(rows, ["value"]);
 }
