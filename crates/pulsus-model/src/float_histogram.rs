@@ -79,8 +79,8 @@ impl CounterResetHint {
     /// [`Self::Unknown`] — defensive (never panic on untrusted storage),
     /// and semantically the conservative choice upstream makes for every
     /// "cannot say" state.
-    pub fn from_u8(v: u8) -> Self {
-        match v {
+    pub fn from_u8(code: u8) -> Self {
+        match code {
             1 => CounterResetHint::CounterReset,
             2 => CounterResetHint::NotCounterReset,
             3 => CounterResetHint::Gauge,
@@ -125,16 +125,30 @@ pub struct FloatHistogram {
 }
 
 impl FloatHistogram {
-    /// Issue #917: the bytes this histogram holds, the struct and its
-    /// vectors by capacity.
-    pub fn bytes(&self) -> usize {
+    /// Issue #990: the bytes a histogram of `spans` spans and `values` bucket
+    /// and bound values holds, the struct included.
+    pub const fn bytes_of(spans: usize, values: usize) -> usize {
         use std::mem::size_of;
-        size_of::<FloatHistogram>()
-            + self.positive_spans.capacity() * size_of::<Span>()
-            + self.negative_spans.capacity() * size_of::<Span>()
-            + self.positive_buckets.capacity() * size_of::<f64>()
-            + self.negative_buckets.capacity() * size_of::<f64>()
-            + self.custom_values.capacity() * size_of::<f64>()
+        size_of::<FloatHistogram>() + spans * size_of::<Span>() + values * size_of::<f64>()
+    }
+
+    /// Issue #917: the bytes this histogram holds, its vectors by capacity.
+    pub fn bytes(&self) -> usize {
+        Self::bytes_of(
+            self.positive_spans.capacity() + self.negative_spans.capacity(),
+            self.positive_buckets.capacity()
+                + self.negative_buckets.capacity()
+                + self.custom_values.capacity(),
+        )
+    }
+
+    /// Issue #990: [`Self::bytes`] of a clone, whose vectors have no spare
+    /// capacity.
+    pub fn clone_bytes(&self) -> usize {
+        Self::bytes_of(
+            self.positive_spans.len() + self.negative_spans.len(),
+            self.positive_buckets.len() + self.negative_buckets.len() + self.custom_values.len(),
+        )
     }
 
     /// Mirrors upstream `UsesCustomBuckets` (`float_histogram.go:64`).
@@ -188,13 +202,13 @@ impl FloatHistogram {
             &self.custom_values,
         );
         negative.reverse();
-        for mut b in negative {
-            if b.upper < 0.0 && b.upper > -self.zero_threshold {
-                b.upper = -self.zero_threshold;
-            } else if b.lower > 0.0 && b.lower < self.zero_threshold {
-                b.lower = self.zero_threshold;
+        for mut bucket in negative {
+            if bucket.upper < 0.0 && bucket.upper > -self.zero_threshold {
+                bucket.upper = -self.zero_threshold;
+            } else if bucket.lower > 0.0 && bucket.lower < self.zero_threshold {
+                bucket.lower = self.zero_threshold;
             }
-            out.push(b);
+            out.push(bucket);
         }
         if self.zero_count > 0.0 {
             out.push(self.zero_bucket());
@@ -206,13 +220,13 @@ impl FloatHistogram {
             self.schema,
             &self.custom_values,
         );
-        for mut b in positive {
-            if b.lower > 0.0 && b.lower < self.zero_threshold {
-                b.lower = self.zero_threshold;
-            } else if b.upper < 0.0 && b.upper > -self.zero_threshold {
-                b.upper = -self.zero_threshold;
+        for mut bucket in positive {
+            if bucket.lower > 0.0 && bucket.lower < self.zero_threshold {
+                bucket.lower = self.zero_threshold;
+            } else if bucket.upper < 0.0 && bucket.upper > -self.zero_threshold {
+                bucket.upper = -self.zero_threshold;
             }
-            out.push(b);
+            out.push(bucket);
         }
         out
     }
@@ -226,9 +240,9 @@ impl FloatHistogram {
     /// zero + forward-negative construction), so no separate walk is
     /// ported.
     pub fn all_buckets_reverse(&self) -> Vec<Bucket> {
-        let mut v = self.all_buckets();
-        v.reverse();
-        v
+        let mut buckets = self.all_buckets();
+        buckets.reverse();
+        buckets
     }
 
     /// Bitwise equality: `count`/`sum`/`zero_threshold` and every bucket
@@ -244,8 +258,12 @@ impl FloatHistogram {
     /// comparator asserts hints separately, only when an expected literal
     /// sets one).
     pub fn bits_eq(&self, other: &FloatHistogram) -> bool {
-        fn bits_eq_slice(a: &[f64], b: &[f64]) -> bool {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        fn bits_eq_slice(left: &[f64], right: &[f64]) -> bool {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
         }
         self.schema == other.schema
             && self.zero_threshold.to_bits() == other.zero_threshold.to_bits()
@@ -545,9 +563,9 @@ mod tests {
 
     #[test]
     fn to_float_is_lossless_on_sum_including_a_nan_bit_pattern() {
-        let mut h = single_histogram();
-        h.sum = f64::from_bits(crate::STALE_NAN_BITS);
-        let fh = h.to_float();
+        let mut hist = single_histogram();
+        hist.sum = f64::from_bits(crate::STALE_NAN_BITS);
+        let fh = hist.to_float();
         assert_eq!(fh.sum.to_bits(), crate::STALE_NAN_BITS);
     }
 
@@ -579,13 +597,13 @@ mod tests {
         assert_eq!(buckets[2].lower, 2.0);
         assert_eq!(buckets[2].upper, 4.0);
         assert_eq!(buckets[2].count, 1.0);
-        for b in &buckets {
+        for bucket in &buckets {
             assert!(
-                !b.lower_inclusive,
+                !bucket.lower_inclusive,
                 "positive exponential lower bound is open"
             );
             assert!(
-                b.upper_inclusive,
+                bucket.upper_inclusive,
                 "positive exponential upper bound is closed"
             );
         }
@@ -598,10 +616,10 @@ mod tests {
         let reverse = fh.all_buckets_reverse();
         forward.reverse();
         assert_eq!(forward.len(), reverse.len());
-        for (a, b) in forward.iter().zip(&reverse) {
-            assert_eq!(a.lower, b.lower);
-            assert_eq!(a.upper, b.upper);
-            assert_eq!(a.count, b.count);
+        for (left, right) in forward.iter().zip(&reverse) {
+            assert_eq!(left.lower, right.lower);
+            assert_eq!(left.upper, right.upper);
+            assert_eq!(left.count, right.count);
         }
     }
 
@@ -626,7 +644,7 @@ mod tests {
 
     #[test]
     fn all_buckets_negative_and_zero_bucket_interleave_ascending() {
-        let h = NativeHistogram {
+        let hist = NativeHistogram {
             counter_reset_hint: crate::CounterResetHint::Unknown,
             schema: 0,
             zero_threshold: 0.5,
@@ -645,7 +663,7 @@ mod tests {
             negative_buckets: vec![1],
             custom_values: vec![],
         };
-        let fh = h.to_float();
+        let fh = hist.to_float();
         let buckets = fh.all_buckets();
         // negative bucket (schema-index 0: (-1,-0.5]) -> zero bucket
         // ((-0.5,0.5], neither edge close enough to the zero-adjacent
@@ -663,9 +681,9 @@ mod tests {
 
     #[test]
     fn zero_count_zero_skips_the_zero_bucket_entirely() {
-        let mut h = single_histogram();
-        h.zero_count = 0;
-        let fh = h.to_float();
+        let mut hist = single_histogram();
+        hist.zero_count = 0;
+        let fh = hist.to_float();
         assert_eq!(fh.all_buckets().len(), 3, "no zero bucket emitted");
     }
 
@@ -686,7 +704,7 @@ mod tests {
     #[test]
     fn to_float_accumulates_deltas_in_f64_matching_upstream_above_two_pow_53() {
         let deltas = vec![1i64 << 53, 1, 1, 1, 1, 1];
-        let h = NativeHistogram {
+        let hist = NativeHistogram {
             counter_reset_hint: crate::CounterResetHint::Unknown,
             schema: 0,
             zero_threshold: 0.0,
@@ -702,7 +720,7 @@ mod tests {
             negative_buckets: vec![],
             custom_values: vec![],
         };
-        let fh = h.to_float();
+        let fh = hist.to_float();
         // Correct: per-delta f64 accumulation. The running total saturates
         // at 2^53 once it stops being exactly representable, so every
         // bucket from the second one onward reads the same plateaued value.
@@ -732,17 +750,17 @@ mod tests {
 
     #[test]
     fn bits_eq_true_for_bit_identical_float_histograms() {
-        let a = single_histogram().to_float();
-        let b = single_histogram().to_float();
-        assert!(a.bits_eq(&b));
+        let left = single_histogram().to_float();
+        let right = single_histogram().to_float();
+        assert!(left.bits_eq(&right));
     }
 
     #[test]
     fn bits_eq_false_for_one_bucket_difference() {
-        let a = single_histogram().to_float();
-        let mut b = single_histogram().to_float();
-        b.positive_buckets[1] = 999.0;
-        assert!(!a.bits_eq(&b));
+        let left = single_histogram().to_float();
+        let mut right = single_histogram().to_float();
+        right.positive_buckets[1] = 999.0;
+        assert!(!left.bits_eq(&right));
     }
 
     #[test]
@@ -756,17 +774,17 @@ mod tests {
 
     #[test]
     fn bits_eq_false_for_nan_sum_vs_finite_sum() {
-        let mut h = single_histogram();
-        h.sum = f64::from_bits(crate::STALE_NAN_BITS);
-        assert!(!h.to_float().bits_eq(&single_histogram().to_float()));
+        let mut hist = single_histogram();
+        hist.sum = f64::from_bits(crate::STALE_NAN_BITS);
+        assert!(!hist.to_float().bits_eq(&single_histogram().to_float()));
     }
 
     #[test]
     fn bits_eq_false_for_differing_custom_values_bits() {
-        let a = custom_buckets_histogram().to_float();
-        let mut b = custom_buckets_histogram().to_float();
-        b.custom_values[1] = 10.000000000000002;
-        assert!(!a.bits_eq(&b));
+        let left = custom_buckets_histogram().to_float();
+        let mut right = custom_buckets_histogram().to_float();
+        right.custom_values[1] = 10.000000000000002;
+        assert!(!left.bits_eq(&right));
     }
 
     // -- get_bound_exponential / ldexp: schema-base boundary spot checks --

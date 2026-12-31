@@ -121,6 +121,7 @@ pub(crate) const ROUTE_TEMPLATES: &[&str] = &[
     "/api/search",
     "/api/search/tag/{tag}/values",
     "/api/search/tags",
+    "/api/traces/v1/error_origins",
     "/api/traces/v1/metrics/query",
     "/api/traces/v1/metrics/query_range",
     "/api/traces/v1/search",
@@ -329,8 +330,8 @@ impl RequestMetrics {
 impl RouteCells {
     fn record(&self, status: u16, elapsed: Duration) {
         let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        let b = BOUNDS_NS.iter().position(|&le| ns <= le).unwrap_or(13);
-        self.buckets[b].fetch_add(1, Relaxed);
+        let bucket = BOUNDS_NS.iter().position(|&le| ns <= le).unwrap_or(13);
+        self.buckets[bucket].fetch_add(1, Relaxed);
         self.sum_us.fetch_add(
             u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
             Relaxed,
@@ -520,19 +521,19 @@ mod tests {
 
     use super::*;
 
-    fn render(t: &RequestMetrics) -> String {
-        let mut s = String::new();
-        t.render_into(&mut s);
-        s
+    fn render(metrics: &RequestMetrics) -> String {
+        let mut text = String::new();
+        metrics.render_into(&mut text);
+        text
     }
 
-    fn has_line(s: &str, line: &str) -> bool {
-        s.lines().any(|l| l == line)
+    fn has_line(text: &str, line: &str) -> bool {
+        text.lines().any(|l| l == line)
     }
 
     /// The number after `<series> ` on the line that starts with it.
-    fn value_of(s: &str, series: &str) -> Option<f64> {
-        s.lines()
+    fn value_of(text: &str, series: &str) -> Option<f64> {
+        text.lines()
             .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
             .map(|v| v.parse().expect("a number"))
     }
@@ -550,20 +551,20 @@ mod tests {
         status
     }
 
-    fn unmatched_route(t: &'static RequestMetrics) -> &'static RouteCells {
-        &t.routes[ROUTE_TEMPLATES.len()]
+    fn unmatched_route(metrics: &'static RequestMetrics) -> &'static RouteCells {
+        &metrics.routes[ROUTE_TEMPLATES.len()]
     }
 
     #[tokio::test]
     async fn counts_each_request_by_route_template_and_status() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let app = Router::new()
             .route("/api/v1/query", get(|| async { "ok" }))
             .route(
                 "/api/v1/label/{name}/values",
                 get(|| async { StatusCode::BAD_REQUEST }),
             )
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         for _ in 0..3 {
             send(&app, "GET", "/api/v1/query").await;
         }
@@ -571,41 +572,41 @@ mod tests {
             send(&app, "GET", "/api/v1/label/job/values").await;
         }
         send(&app, "GET", "/api/v1/label/instance/values").await;
-        let s = render(t);
+        let rendered = render(metrics);
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="/api/v1/query",status="200"} 3"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="/api/v1/label/{name}/values",status="400"} 3"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_count{route="/api/v1/query"} 3"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
-            !s.contains("label/job") && !s.contains("label/instance"),
-            "{s}"
+            !rendered.contains("label/job") && !rendered.contains("label/instance"),
+            "{rendered}"
         );
     }
 
     #[tokio::test]
     async fn unmatched_paths_count_under_one_value_whatever_answers_them() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let app = Router::new()
             .route("/api/v1/query", get(|| async { "ok" }))
             .layer(crate::middleware::cors_layer(&pulsus_config::Config::default()).unwrap())
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         for path in ["/nope/1", "/nope/2", "/api/v1/querry"] {
             assert_eq!(send(&app, "GET", path).await, StatusCode::NOT_FOUND);
         }
@@ -619,46 +620,46 @@ mod tests {
         let res = app.clone().oneshot(preflight).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         to_bytes(res.into_body(), usize::MAX).await.unwrap();
-        let s = render(t);
+        let rendered = render(metrics);
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="unmatched",status="404"} 3"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="unmatched",status="200"} 1"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
-            !s.contains(r#"route="/nope"#) && !s.contains("querry"),
-            "{s}"
+            !rendered.contains(r#"route="/nope"#) && !rendered.contains("querry"),
+            "{rendered}"
         );
     }
 
     #[tokio::test]
     async fn a_method_the_route_lacks_counts_under_its_template() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let app = Router::new()
             .route("/api/v1/query", get(|| async { "ok" }))
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         assert_eq!(
             send(&app, "POST", "/api/v1/query").await,
             StatusCode::METHOD_NOT_ALLOWED
         );
-        let s = render(t);
+        let rendered = render(metrics);
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="/api/v1/query",status="405"} 1"#
             ),
-            "{s}"
+            "{rendered}"
         );
-        assert!(!s.contains(UNMATCHED), "{s}");
+        assert!(!rendered.contains(UNMATCHED), "{rendered}");
     }
 
     #[test]
@@ -667,7 +668,7 @@ mod tests {
             ROUTE_TEMPLATES.windows(2).all(|w| w[0] < w[1]),
             "{ROUTE_TEMPLATES:?}"
         );
-        assert_eq!(ROUTE_TEMPLATES.len(), 148);
+        assert_eq!(ROUTE_TEMPLATES.len(), 149);
         assert!(
             ROUTE_TEMPLATES
                 .iter()
@@ -677,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_streamed_body_is_timed_until_it_is_produced() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let rx = Arc::new(Mutex::new(Some(rx)));
         let app = Router::new()
@@ -697,78 +698,81 @@ mod tests {
                     }
                 }),
             )
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         let req = Request::builder()
             .uri("/api/v1/query_range")
             .body(Body::empty())
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
-        let s = render(t);
-        assert!(!s.contains("pulsus_http_"), "recorded at the head:\n{s}");
+        let rendered = render(metrics);
+        assert!(
+            !rendered.contains("pulsus_http_"),
+            "recorded at the head:\n{rendered}"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
         tx.send(()).unwrap();
         to_bytes(res.into_body(), usize::MAX).await.unwrap();
-        let s = render(t);
+        let rendered = render(metrics);
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="/api/v1/query_range",status="200"} 1"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_bucket{route="/api/v1/query_range",le="0.1"} 0"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_count{route="/api/v1/query_range"} 1"#
             ),
-            "{s}"
+            "{rendered}"
         );
         let sum = value_of(
-            &s,
+            &rendered,
             r#"pulsus_http_request_duration_seconds_sum{route="/api/v1/query_range"}"#,
         );
-        assert!(sum.is_some_and(|v| v >= 0.2), "{s}");
+        assert!(sum.is_some_and(|v| v >= 0.2), "{rendered}");
     }
 
     #[tokio::test]
     async fn a_request_cancelled_before_its_response_counts_as_499() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let app = Router::new()
             .route("/api/v1/query", get(std::future::pending::<&'static str>))
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         let req = Request::builder()
             .uri("/api/v1/query")
             .body(Body::empty())
             .unwrap();
         let cancelled = tokio::time::timeout(Duration::from_millis(50), app.oneshot(req)).await;
         assert!(cancelled.is_err(), "the handler never answers");
-        let s = render(t);
+        let rendered = render(metrics);
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="/api/v1/query",status="499"} 1"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_count{route="/api/v1/query"} 1"#
             ),
-            "{s}"
+            "{rendered}"
         );
     }
 
     #[tokio::test]
     async fn a_websocket_upgrade_is_timed_to_the_101_not_the_session() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let app = Router::new()
             .route(
                 "/api/logs/v1/tail",
@@ -776,7 +780,7 @@ mod tests {
                     ws.on_upgrade(|_s| std::future::pending::<()>())
                 }),
             )
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -800,20 +804,20 @@ mod tests {
             String::from_utf8_lossy(&head)
         );
         let line = r#"pulsus_http_requests_total{route="/api/logs/v1/tail",status="101"} 1"#;
-        let mut s = render(t);
+        let mut rendered = render(metrics);
         for _ in 0..200 {
-            if has_line(&s, line) {
+            if has_line(&rendered, line) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
-            s = render(t);
+            rendered = render(metrics);
         }
-        assert!(has_line(&s, line), "{s}");
+        assert!(has_line(&rendered, line), "{rendered}");
         let sum = value_of(
-            &s,
+            &rendered,
             r#"pulsus_http_request_duration_seconds_sum{route="/api/logs/v1/tail"}"#,
         );
-        assert!(sum.is_some_and(|v| v < 1.0), "{s}");
+        assert!(sum.is_some_and(|v| v < 1.0), "{rendered}");
         // The socket stays open until here: the session is still running.
         drop(sock);
         server.abort();
@@ -821,68 +825,83 @@ mod tests {
 
     #[test]
     fn render_writes_cumulative_buckets_and_skips_empty_families() {
-        let t = RequestMetrics::leak_new();
-        assert_eq!(render(t), "");
-        let route = unmatched_route(t);
+        let metrics = RequestMetrics::leak_new();
+        assert_eq!(render(metrics), "");
+        let route = unmatched_route(metrics);
         route.record(200, Duration::from_millis(30));
         route.record(200, Duration::from_secs(3));
         route.record(500, Duration::from_secs(200));
-        let s = render(t);
+        let rendered = render(metrics);
         let bucket = |le: &str| {
             format!(r#"pulsus_http_request_duration_seconds_bucket{{route="unmatched",le="{le}"}}"#)
         };
         for le in ["0.005", "0.01", "0.025"] {
-            assert!(has_line(&s, &format!("{} 0", bucket(le))), "{le}\n{s}");
+            assert!(
+                has_line(&rendered, &format!("{} 0", bucket(le))),
+                "{le}\n{rendered}"
+            );
         }
         for le in ["0.05", "0.1", "0.25", "0.5", "1", "2.5"] {
-            assert!(has_line(&s, &format!("{} 1", bucket(le))), "{le}\n{s}");
+            assert!(
+                has_line(&rendered, &format!("{} 1", bucket(le))),
+                "{le}\n{rendered}"
+            );
         }
         for le in ["5", "10", "30", "120"] {
-            assert!(has_line(&s, &format!("{} 2", bucket(le))), "{le}\n{s}");
+            assert!(
+                has_line(&rendered, &format!("{} 2", bucket(le))),
+                "{le}\n{rendered}"
+            );
         }
-        assert!(has_line(&s, &format!("{} 3", bucket("+Inf"))), "{s}");
+        assert!(
+            has_line(&rendered, &format!("{} 3", bucket("+Inf"))),
+            "{rendered}"
+        );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_count{route="unmatched"} 3"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_sum{route="unmatched"} 203.030000"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="unmatched",status="200"} 2"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_requests_total{route="unmatched",status="500"} 1"#
             ),
-            "{s}"
+            "{rendered}"
         );
-        let types: Vec<&str> = s.lines().filter(|l| l.starts_with("# TYPE")).collect();
+        let types: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("# TYPE"))
+            .collect();
         assert_eq!(
             types,
             [
                 "# TYPE pulsus_http_requests_total counter",
                 "# TYPE pulsus_http_request_duration_seconds histogram",
             ],
-            "{s}"
+            "{rendered}"
         );
     }
 
     #[tokio::test]
     async fn statuses_past_the_24th_count_as_other() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let app = Router::new()
             .route(
                 "/api/v1/query",
@@ -890,12 +909,12 @@ mod tests {
                     StatusCode::from_u16(q["s"].parse().unwrap()).unwrap()
                 }),
             )
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         for code in 200..=224 {
             send(&app, "GET", &format!("/api/v1/query?s={code}")).await;
         }
-        let s = render(t);
-        let counters: Vec<&str> = s
+        let rendered = render(metrics);
+        let counters: Vec<&str> = rendered
             .lines()
             .filter(|l| l.starts_with("pulsus_http_requests_total{"))
             .collect();
@@ -906,13 +925,13 @@ mod tests {
             .collect();
         expected
             .push(r#"pulsus_http_requests_total{route="/api/v1/query",status="other"} 1"#.into());
-        assert_eq!(counters, expected, "{s}");
+        assert_eq!(counters, expected, "{rendered}");
     }
 
     #[test]
     fn concurrent_first_use_of_one_status_takes_one_cell() {
-        let t = RequestMetrics::leak_new();
-        let route = unmatched_route(t);
+        let metrics = RequestMetrics::leak_new();
+        let route = unmatched_route(metrics);
         // All eight start together, and half of them record `404` first, so
         // the first cell is contended by both codes at once.
         let start = std::sync::Barrier::new(8);
@@ -934,8 +953,8 @@ mod tests {
                 });
             }
         });
-        let s = render(t);
-        let mut counters: Vec<&str> = s
+        let rendered = render(metrics);
+        let mut counters: Vec<&str> = rendered
             .lines()
             .filter(|l| l.starts_with("pulsus_http_requests_total{"))
             .collect();
@@ -946,96 +965,96 @@ mod tests {
                 r#"pulsus_http_requests_total{route="unmatched",status="200"} 8000"#,
                 r#"pulsus_http_requests_total{route="unmatched",status="404"} 8000"#,
             ],
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_count{route="unmatched"} 16000"#
             ),
-            "{s}"
+            "{rendered}"
         );
     }
 
     #[test]
     fn the_sum_is_whole_microseconds_rendered_exactly_up_to_its_bound() {
-        let t = RequestMetrics::leak_new();
-        let first = unmatched_route(t);
+        let metrics = RequestMetrics::leak_new();
+        let first = unmatched_route(metrics);
         first.record(200, Duration::from_nanos(999));
         first.record(200, Duration::from_nanos(1_000));
         first.record(200, Duration::from_nanos(1_999));
         first.record(200, Duration::from_secs(120));
-        let second = &t.routes[0];
+        let second = &metrics.routes[0];
         second.record(200, Duration::from_millis(1));
         second.set_sum_us(u64::MAX);
         let second_label = ROUTE_TEMPLATES.first().copied().unwrap_or(UNMATCHED);
-        let s = render(t);
+        let rendered = render(metrics);
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_sum{route="unmatched"} 120.000002"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_bucket{route="unmatched",le="120"} 4"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_bucket{route="unmatched",le="30"} 3"#
             ),
-            "{s}"
+            "{rendered}"
         );
         assert!(
             has_line(
-                &s,
+                &rendered,
                 &format!(
                     r#"pulsus_http_request_duration_seconds_sum{{route="{second_label}"}} 18446744073709.551615"#
                 )
             ),
-            "{s}"
+            "{rendered}"
         );
     }
 
     #[tokio::test]
     async fn the_clock_starts_before_the_inner_call() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let svc = tower::service_fn(|_req: Request<Body>| {
             std::thread::sleep(Duration::from_millis(100));
             std::future::ready(Ok::<_, Infallible>(Response::new(Body::empty())))
         });
-        let svc = tower::Layer::layer(&RequestMetricsLayer::new(t), svc);
+        let svc = tower::Layer::layer(&RequestMetricsLayer::new(metrics), svc);
         let req = Request::builder().uri("/x").body(Body::empty()).unwrap();
         let res = svc.oneshot(req).await.unwrap();
         to_bytes(Body::new(res.into_body()), usize::MAX)
             .await
             .unwrap();
-        let s = render(t);
+        let rendered = render(metrics);
         let sum = value_of(
-            &s,
+            &rendered,
             r#"pulsus_http_request_duration_seconds_sum{route="unmatched"}"#,
         );
-        assert!(sum.is_some_and(|v| v >= 0.1), "{s}");
+        assert!(sum.is_some_and(|v| v >= 0.1), "{rendered}");
         assert!(
             has_line(
-                &s,
+                &rendered,
                 r#"pulsus_http_request_duration_seconds_bucket{route="unmatched",le="0.05"} 0"#
             ),
-            "{s}"
+            "{rendered}"
         );
     }
 
     #[tokio::test]
     async fn the_wrapper_keeps_the_body_size() {
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         let app = Router::new()
             .route("/x", get(|| async { "ok" }))
-            .layer(RequestMetricsLayer::new(t));
+            .layer(RequestMetricsLayer::new(metrics));
         let req = Request::builder().uri("/x").body(Body::empty()).unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.body().size_hint().exact(), Some(2));

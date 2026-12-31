@@ -22,6 +22,8 @@
 //!   #594 part 2);
 //! * [`metrics`] — the metrics statement (issue #596 part 1): every
 //!   metrics shape but `compare()`, in one statement per request;
+//! * [`error_origins`] — which services errors start in, and which pass them on
+//!   (issue #871);
 //! * [`error_spans`] — which queries the error-span table answers
 //!   (issue #601 part 4b);
 //! * [`graph`] — the service-graph statement (issue #599): per-minute
@@ -32,6 +34,7 @@
 pub mod attr_index;
 pub mod by_key;
 mod climb;
+pub mod error_origins;
 pub mod error_spans;
 pub mod fetch;
 pub mod fold;

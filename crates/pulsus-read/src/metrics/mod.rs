@@ -93,6 +93,7 @@ pub mod exemplars;
 mod explain;
 pub mod grouped;
 pub mod grouped_rows;
+mod grouping;
 pub mod labels;
 pub mod matcher;
 mod pair_table;

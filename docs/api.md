@@ -103,6 +103,7 @@ twice by that writer.** The window is `PULSUS_INGEST_DEDUP_WINDOW` (`5m`);
 | `span.<key>`, or `resource.<key>` other than `resource.service.name`, whose `q` is exactly one `resource.service.name` condition: the window's whole 5-minute buckets, unless a whole bucket of the `span.` key has overflowed | every copy's | every copy's |
 | `name` values, with or without `q`; every other narrowed attribute lookup — unscoped, `event.`, `link.`, `instrumentation.`, `resource.service.name`, or a `q` other than the row above's; the partial first and last buckets of the row above; and the whole window of a `span.` key a bucket of which has overflowed | the values of every copy that matches `q` | the copy stored last |
 | the service graph (§4.5) | as §4.5 states | as §4.5 states |
+| the error origins (§4.6) | the span counts once, as the last copy that was an error; every parent that one of its error copies names is passed on | the last copy that was an error, and the parent it names |
 
 **What it costs.** `PULSUS_INGEST_DEDUP_MAX_BYTES` (`16MiB` per signal)
 bounds the whole index. It is a hard bound rather than a target: the index
@@ -1239,28 +1240,11 @@ An invalid regex is refused on `/query` and `/query_range` even when no stored r
 
 ### 3.5 Limits and accepted divergences
 
-**Every divergence row now lives in [`docs/benchmarks/metrics-differential-ledger.md`](benchmarks/metrics-differential-ledger.md).** This section used to carry a single row, `promql-expression-depth-cap`, with the rule that *a second metrics divergence graduates this row to its own file*. Issue #461 landed several, so the rule fired: the row moved, with its route, both statuses and its evidence, and this section keeps only what the ledger table cannot hold — the measurements below of what the cap does **not** cover.
+**Every divergence row now lives in [`docs/benchmarks/metrics-differential-ledger.md`](benchmarks/metrics-differential-ledger.md).** This section used to carry a single row, `promql-expression-depth-cap`, with the rule that *a second metrics divergence graduates this row to its own file*. Issue #461 landed several, so the rule fired: the row moved, with its route, both statuses and its evidence, and this section keeps only what the ledger table cannot hold — the limit on operators below.
 
 **The same cap governs `match[]`** on `/api/v1/series`, `/api/v1/labels` and `/api/v1/label/{name}/values`. An over-deep `match[]` value was previously a `422 execution` here; it is now `400 bad_data`, which moves this surface **toward** the reference — Prometheus parses `match[]` with a selector-only parser, so a non-selector value is a parse-time `400` there too.
 
-**What this cap does not cover.** The cap is measured on the *parsed tree*, so it exists only once `promql_parser::parser::parse` has returned. Parsing itself recurses on **grammar nesting**, a pre-existing property the vendored parser documents in its own source (`vendor/promql-parser/src/parser/ast.rs:2318-2329`). The quantity that drives it is the **number of nesting levels**, not the query's size. Measured on right-deep expression nesting — `1 + (1 + (1 + … 1 …))` — release build, 2 MiB stack, `parse` only:
-
-| nesting levels | `parse` |
-|---|---|
-| 100,000 | returns |
-| 150,000 | **stack overflow; the process aborts** |
-
-**The threshold lies in `(100,000, 150,000]` levels and is deliberately not established.** Bisecting it requires repeatedly parsing hundreds of thousands of nesting levels, and its value changes no decision recorded here.
-
-**Byte counts belong to a spelling, never to the residual.** The same nesting is `6N + 1` bytes written as `1 + (…` and `4N + 1` written as `1+(…`. The smallest input observed to abort is **600,001 bytes**, at the tighter of the two spellings. **No lower bound on size is claimed** — a denser spelling, or a different nesting construct, could abort on less. Do not read any byte figure here as a size floor below which input is safe.
-
-A 2 MiB `DefaultBodyLimit` (axum's default; nothing in this workspace calls `DefaultBodyLimit` at all, so no route raises or lowers it) caps how many levels can arrive at once — **at least 524,287** of them, at the tighter of the two spellings measured (`4N + 1` bytes; the looser `6N + 1` admits 349,525). It is a ceiling on input, not a threshold on behaviour: the largest query that fits at either spelling aborts.
-
-**The trigger is nesting through the expression rule — not length, and not tree depth.** Controls, same build and stack: `((((… 1 …))))` at 400,000 levels (800,001 bytes) parses and returns; `- - - … - 1` at 1,000 unary operators (2,001 bytes) parses and returns, folding to a tree of depth **1**.
-
-**Every figure above is this toolchain, target and profile** (release, 2 MiB stack); a compiler change moves all of them.
-
-**So:** this cap closes every *width* vector — the flat chains this issue was filed for, including the 4,881-byte `GET` — because those parse iteratively and the guard runs on the finished tree. It does not close deep grammar nesting, which aborts inside the parser before any after-parse guard exists to run. That residual is pre-existing, is not introduced by this change, and is closed only by converting the parser's grammar recursion.
+**A PromQL query may hold at most 2,000 operators and opening brackets.** They are counted before the query is parsed, those in a duration such as `[1m+1m]` too. Matchers inside `{…}`, commas and strings are not counted. A label named like an operator, as in `by (or)`, is. More is `400 bad_data`, `the query has more than 2000 operators and brackets`, on the query routes and in `match[]`. A text with a character or string PromQL cannot read gets that error instead.
 
 
 ### 3.6 Rollup levels
@@ -1408,9 +1392,9 @@ unknown. Errors are those of the same request without the header.
 
 ## 4. Traces query API
 
-**Retention.** A read that selects spans by a window — a search, a metrics query, a store-backed tag-values read, the service graph — reads no span that started `N` days or more before the request, `N` being the retention the database states ([configuration.md §7](configuration.md)), whether or not storage has deleted it yet; a tag-catalog read lists only the names and values such a span carries; a metrics grid keeps its buckets and those before the cutoff hold no spans. A trace fetched by its id is not windowed and is served while storage holds it. No route refuses a window for its length, as the reference does past 168 h for a search or tag read and 24 h for a metrics read at its defaults: the read budgets bound every window.
+**Retention.** A read that selects spans by a window — a search, a metrics query, a store-backed tag-values read, the service graph, the error origins — reads no span that started `N` days or more before the request, `N` being the retention the database states ([configuration.md §7](configuration.md)), whether or not storage has deleted it yet; a tag-catalog read lists only the names and values such a span carries; a metrics grid keeps its buckets and those before the cutoff hold no spans. A trace fetched by its id is not windowed and is served while storage holds it. No route refuses a window for its length, as the reference does past 168 h for a search or tag read and 24 h for a metrics read at its defaults: the read budgets bound every window.
 
-#### Errors (§4.1-§4.5)
+#### Errors (§4.1-§4.6)
 
 Every error a §4 **handler** writes — every row of every table below — is
 a **bare `text/plain` body**: the message and nothing else, no JSON, no
@@ -1460,8 +1444,8 @@ covers them (the same boundary #264 drew for §2).
 on their §8.1 aliases. A search lists the stages `X-Pulsus-Explain: 1` gives before its first statement's rows
 arrive; when that statement is a `search_slice`, `undetermined` holds `statements after these depend on their rows`. So does a trace fetch's
 first statement, a tag-values read answered from a bucket catalogue, and the clustered service graph's first
-read in a process. Each other route's stages are named `trace`, `tags`, `tag_values`, `metrics` or
-`service_graph`.
+read in a process. Each other route's stages are named `trace`, `tags`, `tag_values`, `metrics`,
+`service_graph` or `error_origins`.
 
 ### 4.1 Trace fetch
 
@@ -1844,6 +1828,43 @@ There is no `q` expression. Without `step` the read is a fixed `(client, server,
 **Window boundary (normative):** a call can be counted only when **both** its halves' own start times fall in `[start, end)`, and is then counted subject to the limits in the rest of this paragraph; a call whose client and server spans straddle the window edge is never counted. A 5-minute interval of server start times becomes eligible 3 minutes after it ends. Runs are scheduled every minute and can start later when the server is busy or restarting. A job that has no finalized interval starts at the first interval of the oldest stored day of spans when any spans are stored, and otherwise at the latest interval already eligible; a newly created schema stores no spans, so its job starts at the latter, and a job stopped for longer than `PULSUS_RETENTION_DAYS` has none left and starts again at the former. Intervals before the job's first are never finalized. After it, a run that finds an eligible interval not yet finalized finalizes the oldest such interval, and only that one, unless the run fails; a run that finds none writes nothing. On a cluster, a run on a replica writes nothing while, for the span table or the totals table, the replica's position in its shard's replication log, read after the number of the log's newest entry, is not past that entry — for the span table, unless the log holds at most 10,000 entries both when the run counts them and when it reads them, after those two reads, and every entry it reads from that position on is a merge or a fetch an insert recorded in the log at least 10 seconds after the interval being finalized became eligible, by the log's own clock — or the replica is being rebuilt or repaired from another replica, has more than 1,000 queued operations when the run counts or lists them, or has any queued operation but a merge, except the operation an insert or an attach queues for rows the replica already holds, in the same part or in one that has since merged it, and, for the span table, the fetch an insert queues at least 10 seconds after the interval became eligible, by the clock of the server that took the insert; the interval is finalized by the next run, on any replica, for which none of these holds, and while it waits requests pair that interval from the spans. The one exception is the first insert into a fresh cluster's span table: until a replica has copied it, that replica cannot tell it from no insert, so spans of that first push that start in an interval already eligible can be left out of its totals. A run fails when pairing its interval would read more than 60,000,000 rows, use more than 4 GiB or take more than 50 s, and later runs retry it, failing while it stays over a ceiling; meanwhile the totals do not advance and requests pair the uncovered part of each window from the spans. So a job that is behind finalizes older intervals first and skips none. A half stored after its interval becomes eligible can be left out of the totals, and one stored after the interval is finalized is never added; it still counts when its call crosses an end of the finalized range, which requests pair from the spans. Spans attached with `ALTER TABLE … ATTACH` are stored when the attach commits, so spans attached while a run is finalizing their interval can be left out of its totals. A run pairs one interval, searching clients from 60 s before it to 60 s after it, so halves in one interval pair however far apart, and a call whose halves are more than 60 s apart can be missed when they fall in different intervals. The edges, `calls` and `failed` are unchanged by a background merge or `OPTIMIZE ... FINAL` of the totals and by a byte-identical re-ingest. A call is keyed by trace, by the server span's parent span id (or its own id when `zipkin.shared` is `"true"`), and by the server span's span id, service, status, duration, kind and start time. Two stored copies of one server span that agree on all of those count once; copies that differ in any of them, including the parent or the `zipkin.shared` attribute, can count twice when both are in the span table as their interval is paired. Copies of a client span count once. The quantiles are approximate and can move by about 1 % with the part layout.
 
 **Errors:** an invalid or inverted window is `400`. So is a `step` that is not a positive whole number of minutes, `invalid 'step' "90s": expected a positive whole number of minutes (e.g. 60, 1m, 5m, 1h30m)`, and a window longer than 1,500 × `step`, `step of 1m0s is too small, minimum step for given range is 2m0s`; the step it names is accepted. The window's fault is reported before the step's. A window too broad to bound within the reader scan budget is `422` (the same bounded-response family as §4.2/§4.4). A `step` reads the same rows, so the scan budget refuses the same windows; the memory ceiling (`PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES`, also `422`) can be reached sooner, because ClickHouse holds a digest per edge and step. Errors are the §4 plain-text body, never carrying a byte offset.
+
+### 4.6 Error origins
+
+```
+GET /api/traces/v1/error_origins
+```
+
+Tells where errors start from where they are only passed on. A span with `status = error` is an **origin** when none of its child spans is an error, and **propagated** when at least one is. In `frontend → checkout → payments`, all three in error, the error started in `payments`; `checkout` and `frontend` passed it on. PulsusDB's own: the reference has no such route.
+
+| Param | Notes |
+|-------|-------|
+| `start`, `end`, `since` | as §4.5 |
+| `step` | as §4.5: absent or empty, one total for the window |
+| `by` | what the counts are kept apart by: `service`, `operation` (the span's name) and `kind` (`server`, `client`, `internal`, `producer`, `consumer`, `unspecified`), one or several separated by commas, each once. Absent or empty, `service` |
+
+```json
+{"groups":[{"service":"payments","origin":412,"propagated":0},
+           {"service":"checkout","origin":0,"propagated":398}],
+ "truncated":false}
+```
+
+With `step`, each group carries `steps` in place of its two counts, on §4.5's grid and in time order, a step without an error span left out:
+
+```json
+{"groups":[{"service":"payments","steps":[{"origin":1,"propagated":0,"startMs":1767276900000}]}],"truncated":false}
+```
+
+- The counts are of **spans** that start in `[start, end)`, each in the step it starts in. A span stored twice counts once.
+- Groups are ordered by `origin` over the window descending, then `propagated` descending, then their values in `by` order. At most 1,000 groups, and at most 100,000 steps in an answer, as §4.5; `truncated` is `true` when more existed.
+- A child is a span of the same trace whose parent is this span. Only the direct children count: a span that is not an error, between two that are, makes both origins. A span link does not make a child. A parent that is not stored changes nothing for its child.
+- A child in error is looked for up to 5 minutes after `end`, so a span has the same answer in any window that holds it, unless its child starts later than that, or before `start`.
+- A client span and a server span stored under one span id are one call: the client half is propagated when the server half is an error.
+- **A failed call is often two spans in the calling service,** the server span it answers with and the client span it calls with. Both are propagated. `by=service,kind` tells them apart; an origin is never doubled this way. `server` counts the server spans that failed, not the requests: a service that caught the error has none. When only the client span is an error, as after a timeout, the caller is the origin.
+- **An origin is the last error that was recorded,** not a proven cause. A failing database that sends no spans shows as an origin in the service that called it, and so does a service whose spans were dropped or have not arrived yet. Each failed attempt of a retried call is an origin of its own, also when the caller recovered.
+- To see spans behind the counts, search `{ status = error } !< { status = error }` for the origins and `{ status = error } < { status = error }` for the propagated ones. A search compares only the spans of its own window, so end it 5 minutes later to compare the same children; it then also lists the errors of those 5 minutes. It does not join two halves stored under one span id, and it lists 20 traces with 3 spans each unless `limit` and `spss` ask for more.
+
+**Errors:** an invalid or inverted window, a `step` §4.5 refuses, or a `by` that names anything else or a name twice, `invalid 'by' "resource": expected service, operation or kind, or several separated by commas, each once`, is `400`. The window's fault is reported first, then the step's, then `by`'s. A read past the reader's scan budget (`PULSUS_TRACEQL_SCAN_BUDGET_ROWS`) or memory ceiling (`PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES`) is `422`. The statement reads the error spans of the window twice, and those of the 5 minutes after `end` once, and the scan budget counts every row read.
 
 ---
 

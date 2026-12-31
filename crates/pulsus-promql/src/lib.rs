@@ -32,7 +32,7 @@ pub use annotations::{Annotation, AnnotationKind, Annotations, ForcedMonotonicit
 pub use error::PromqlError;
 pub use eval::aggregation::{group_key_of, group_order};
 pub use eval::{ByteBound, CancelToken, evaluate, evaluate_cancellable};
-pub use limits::MAX_EXPR_DEPTH;
+pub use limits::{MAX_EXPR_DEPTH, MAX_EXPR_OPERATORS};
 pub use math::KahanSum;
 pub use parser::{parse, parse_metric_selector};
 pub use plan::{

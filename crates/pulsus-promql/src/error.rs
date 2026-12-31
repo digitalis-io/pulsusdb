@@ -136,6 +136,12 @@ pub enum PromqlError {
     #[error("query expression nesting depth {depth} exceeds the {limit} level limit")]
     ExprTooDeep { depth: usize, limit: usize },
 
+    /// The query text holds more operators and opening brackets than
+    /// [`crate::MAX_EXPR_OPERATORS`]. Refused before it is parsed; maps to
+    /// **400 `bad_data`**, as [`PromqlError::ExprTooDeep`] does.
+    #[error("the query has more than {limit} operators and brackets")]
+    TooManyOperators { limit: usize },
+
     /// The evaluation was cancelled by a live [`crate::eval::CancelToken`]
     /// (issue #93) — observed at a per-step/per-grid-point checkpoint after
     /// the awaiting request future was dropped (client disconnect, or the

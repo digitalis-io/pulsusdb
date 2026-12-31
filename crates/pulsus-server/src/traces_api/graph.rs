@@ -162,7 +162,7 @@ fn render(graph: &ServiceGraph) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::error::testutil::error_body;
     use super::*;
     use crate::app::BuildInfo;
@@ -172,7 +172,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
 
-    fn test_state() -> AppState {
+    pub(in super::super) fn test_state() -> AppState {
         AppState {
             pool: Arc::new(RwLock::new(None)),
             retention_days: std::sync::Arc::new(std::sync::OnceLock::from(7)),

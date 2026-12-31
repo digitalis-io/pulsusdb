@@ -44,8 +44,9 @@
 //! So there is no reference value and no reference message to match.
 //! Ledgered as `promql-expression-depth-cap` in
 //! `docs/benchmarks/metrics-differential-ledger.md` (moved there from
-//! `docs/api.md` §3.5 by issue #461); `docs/api.md` §3.5 keeps the
-//! measurements of what the cap does **not** cover.
+//! `docs/api.md` §3.5 by issue #461); `docs/api.md` §3.5 states the
+//! operator count that is checked before the parser runs
+//! ([`MAX_EXPR_OPERATORS`]).
 //!
 //! # The guard must not have the defect it guards against
 //!
@@ -59,16 +60,54 @@
 //! * [`dismantle`] exists because *throwing the rejected tree away also
 //!   recurses*. `Expr` has no manual `Drop`, so the compiler's drop glue
 //!   descends one frame per level: measured abort at depth **43,564**
-//!   release and **21,718** debug on 2 MiB. `parse` can be handed a tree
-//!   deeper than that — a 60,000-term chain (239,997 bytes) parses
-//!   cleanly, and a 2 MiB POST body buys far more — so rejecting without
-//!   an iterative teardown would simply move the abort from `evaluate`
-//!   onto the reject path.
+//!   release and **21,718** debug on 2 MiB. [`MAX_EXPR_OPERATORS`] keeps
+//!   the trees `parse` rejects well below that; the iterative teardown
+//!   does not depend on it.
 //!
 //! Mirrors the vendored parser's own `ast::dismantle` (PATCHES.md #6),
 //! which is `pub(crate)` there and so cannot be reused.
 
+use lrpar::{Lexeme, Lexer};
+use promql_parser::parser::token;
+
+use crate::error::PromqlError;
 use crate::parser::Expr;
+
+/// The most operators and opening brackets a query's text may hold, counted
+/// before it is parsed, those of a duration (`[1m+1m]`) too. Eight times
+/// [`MAX_EXPR_DEPTH`], for queries that are wide and not deep.
+pub const MAX_EXPR_OPERATORS: usize = 2_000;
+
+/// Refuses a text with more than [`MAX_EXPR_OPERATORS`] operators and
+/// opening brackets. A label matcher's `!=` or `=~` is not one. A text the
+/// lexer refuses is left for the parser to report.
+pub(crate) fn check_operators(query: &str) -> Result<(), PromqlError> {
+    // Every token is at least one byte.
+    if query.len() <= MAX_EXPR_OPERATORS {
+        return Ok(());
+    }
+    let Ok(lexer) = promql_parser::parser::lexer(query) else {
+        return Ok(());
+    };
+    let mut operators = 0usize;
+    let mut in_matchers = false;
+    for lexeme in lexer.iter().flatten() {
+        let id = lexeme.tok_id();
+        match id {
+            token::T_LEFT_BRACE => in_matchers = true,
+            token::T_RIGHT_BRACE => in_matchers = false,
+            token::T_LEFT_PAREN | token::T_LEFT_BRACKET => operators += 1,
+            _ if !in_matchers && token::TokenType::new(id).is_operator() => operators += 1,
+            _ => {}
+        }
+    }
+    if operators > MAX_EXPR_OPERATORS {
+        return Err(PromqlError::TooManyOperators {
+            limit: MAX_EXPR_OPERATORS,
+        });
+    }
+    Ok(())
+}
 
 /// The maximum **depth** of a parsed PromQL expression tree. Reject iff
 /// `depth > MAX_EXPR_DEPTH`, so the deepest ACCEPTED expression has depth
@@ -194,7 +233,6 @@ pub(crate) fn dismantle(expr: Expr) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::PromqlError;
     use crate::parser::{BinaryExpr, token};
 
     /// tokio's worker default, and the stack `pulsus-server`'s bare
@@ -329,6 +367,52 @@ mod tests {
         }
         q.push(')');
         q
+    }
+
+    /// Every kind of operator and bracket is counted: 2,000 are accepted
+    /// and one more is not. The number and the message are written out, as
+    /// the API document has them.
+    #[test]
+    fn a_text_with_too_many_operators_is_refused_before_it_is_parsed() {
+        let message = "the query has more than 2000 operators and brackets";
+        type Text = fn(usize) -> String;
+        let shapes: [(&str, Text); 9] = [
+            ("sum", |count| format!("1{}", "+1".repeat(count))),
+            ("or", |count| format!("a{}", " or a".repeat(count))),
+            ("comparison", |count| format!("a{}", ">a".repeat(count))),
+            ("power", |count| format!("a{}", "^a".repeat(count))),
+            ("minus", |count| format!("{}a", "-".repeat(count))),
+            ("brackets", |count| {
+                format!("{}a{}", "(".repeat(count), ")".repeat(count))
+            }),
+            ("calls", |count| {
+                format!("{}a{}", "abs(".repeat(count), ")".repeat(count))
+            }),
+            ("subqueries", |count| format!("a{}", "[1m:]".repeat(count))),
+            ("durations", |count| {
+                format!("a offset (1m{})", "+1m".repeat(count - 1))
+            }),
+        ];
+        for (name, text) in shapes {
+            assert!(check_operators(&text(2_000)).is_ok(), "{name} at the limit");
+            let refused = crate::parse(&text(2_001)).expect_err(name);
+            assert_eq!(refused.to_string(), message, "{name}");
+        }
+        let nested = format!("{}1{}", "1+(".repeat(1_001), ")".repeat(1_001));
+        let refused = crate::parse(&nested).expect_err("two kinds together");
+        assert_eq!(refused.to_string(), message);
+    }
+
+    /// Matchers, label lists and text inside strings are not counted.
+    #[test]
+    fn wide_selectors_lists_and_strings_are_not_operators() {
+        let matchers = format!("a{{{}}}", vec![r#"b!="c""#; 3_000].join(","));
+        let labels: Vec<String> = (0..3_000).map(|number| format!("l{number}")).collect();
+        let grouped = format!("sum by ({}) (a)", labels.join(","));
+        let text = format!(r#"label_replace(a, "b", "{}", "", "")"#, "+(".repeat(3_000));
+        for query in [matchers, grouped, text] {
+            assert!(crate::parse(&query).is_ok(), "{query:.60}");
+        }
     }
 
     // -----------------------------------------------------------------

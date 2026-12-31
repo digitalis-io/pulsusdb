@@ -793,7 +793,7 @@ fn t_c6_the_fixed_refusals_keep_their_messages() {
 }
 
 /// `T-C6b`: the two carved-out fields' refusal matrix, as a CROSS PRODUCT
-/// rather than a list of queries — `docs/api.md:1117` says of them that
+/// rather than a list of queries — `docs/api.md:1118` says of them that
 /// "any ordered comparison at those fields stay `400`", and a list is how
 /// an earlier draft used `>` twice and `<` not at all.
 #[test]
@@ -4862,7 +4862,7 @@ fn g1_window() -> WindowSql {
 /// renders through `compile_search`, its projection included: issue #591
 /// part 2 serves the off-row projections `resource_attribute` and
 /// `event_intrinsic` waited for, and adds the four after `instrumentation`.
-const SEARCH_GOLDENS: [(&str, &str, u32, u32); 18] = [
+const SEARCH_GOLDENS: [(&str, &str, u32, u32); 19] = [
     ("match_all", "{}", 20, 3),
     (
         "service",
@@ -4943,6 +4943,12 @@ const SEARCH_GOLDENS: [(&str, &str, u32, u32); 18] = [
     (
         "structural_child",
         r#"{ resource.service.name = "frontend" } > { status = error }"#,
+        20,
+        3,
+    ),
+    (
+        "structural_parent",
+        r#"{ status = error } < { status = error }"#,
         20,
         3,
     ),
@@ -6444,4 +6450,15 @@ fn a_structural_filter_writes_a_compared_condition_once() {
         assert!(bound > 0, "{operator}: {text}");
         assert_eq!(text.matches(condition).count(), bound, "{operator}: {text}");
     }
+}
+
+/// Issue #871: a walk links a span to its parent by the one rule for a
+/// parent, in each of the search's two reads.
+#[test]
+fn a_climb_follows_named_parents_only() {
+    let served = compile_search_of("{ .a = 1 } >> { .b = 2 }").expect("served");
+    let sql = served.sql();
+    let link = "toUInt32(x.2 != toFixedString('', 8) AND x.2 != x.1)";
+    assert_eq!(sql.matches(link).count(), 2, "{link}\n{sql}");
+    assert_eq!(sql.matches(" AS hops").count(), 2, "{sql}");
 }

@@ -9,9 +9,10 @@
 //! What that leaves open is narrower than "any wrong value", and it is
 //! worth stating exactly, because the wider claim is false.
 //!
-//! The read path builds a float sample at two places — `group_rows` and
-//! `group_multi_rows` (`crates/pulsus-read/src/metrics/exec.rs:2337` and
-//! `:2170`). Mutating **both**, one mutation at a time, against the three
+//! When this was measured the read path built a float sample at two
+//! places in `crates/pulsus-read/src/metrics/exec.rs` — `group_rows` and
+//! its copy for several names, both since replaced for reads from
+//! ClickHouse by `Grouping` (issue #990). Mutating **both**, one mutation at a time, against the three
 //! live suites for this engine (`live_metrics_engine`,
 //! `live_metrics_cache`, `live_discovery_fallback` — 39 tests) and the two
 //! crates' unit tests (`pulsus-read --lib` 1,348 and `pulsus-promql --lib`
@@ -28,7 +29,7 @@
 //! The one unit test `+ 1.0` reddens is `metrics::exec::tests::`
 //! `fetch_all_concurrently_result_matches_a_single_chunk_reference_bit_for_bit`.
 //! Mutating `group_rows` alone gives 4 live rather than 6, because
-//! `group_multi_rows` serves the multi-metric fan-out and nothing else;
+//! the copy served the multi-metric fan-out and nothing else;
 //! the two sites are easy to confuse, so both figures are recorded.
 //!
 //! So a wholesale value change is seen, incidentally, by seven of those
@@ -55,7 +56,7 @@
 //!   |  LabelCache::resolve_labelled |                  |  its own matcher code    |
 //!   |  render::sample::sample_fetch*|                  |                          |
 //!   |  ChClient fetch, RowBinary    |                  |   (no SQL, no database)  |
-//!   |  group_rows / merge_series    |                  |                          |
+//!   |  Grouping, series by series   |                  |                          |
 //!   |  value_to_query_result        |                  |                          |
 //!   +-------------------------------+                  +--------------------------+
 //!   |  parse -> plan -> evaluate    |  <-- SHARED -->  | parse -> plan -> evaluate|
@@ -1316,9 +1317,9 @@ async fn the_dual_read_merge_preserves_every_float_sample() {
 ///   for longer than the lookback                  return, exec.rs:1018
 ///
 ///   a concrete metric name that DOES      warm    no early return at
-///   resolve, whose fetch then returns             all: `group_rows`
-///   no rows (silent past the lookback)            falls out of its loop
-///                                                 over zero rows
+///   resolve, whose fetch then returns             all: `Grouping` ends
+///   no rows (silent past the lookback)            having been given no
+///                                                 rows
 /// ```
 ///
 /// **How those six were found, and what that does not settle.** Five are
@@ -1370,8 +1371,8 @@ async fn an_unmatched_selector_is_an_empty_answer_not_an_error() {
         r#"{__name__="gauge_nan",__name__="edge_probe"}"#,
         // the sixth route: this one RESOLVES. Its fingerprint reaches the
         // SQL, the fetch returns no rows because its only sample is ten
-        // minutes old, and the empty answer comes from falling out of
-        // `group_rows`'s loop — past every early return above.
+        // minutes old, and the empty answer comes from a `Grouping` given
+        // no rows — past every early return above.
         r#"http_requests_total{status="404"}"#,
     ] {
         assert_eq!(
