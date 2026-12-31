@@ -121,6 +121,7 @@ pub(crate) const ROUTE_TEMPLATES: &[&str] = &[
     "/api/search",
     "/api/search/tag/{tag}/values",
     "/api/search/tags",
+    "/api/traces/v1/error_origins",
     "/api/traces/v1/metrics/query",
     "/api/traces/v1/metrics/query_range",
     "/api/traces/v1/search",

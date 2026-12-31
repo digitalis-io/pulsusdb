@@ -9,10 +9,8 @@
 
 use thiserror::Error;
 
-#[cfg(test)]
-use pulsus_read::ErrorGroup;
 use pulsus_read::traces::spans::tags::ATTR_SCOPES;
-use pulsus_read::{FetchWindow, GraphStep, GraphWindow};
+use pulsus_read::{ErrorGroup, FetchWindow, GraphStep, GraphWindow};
 
 use super::querytext::{QueryTextError, TraceQlText, validate_traceql_query};
 
@@ -731,7 +729,6 @@ pub(crate) enum GraphParamError {
     )]
     StepTooSmall { step_ns: i64, minimum_ns: i64 },
     /// The error-origins route's `by` (issue #871).
-    #[cfg(test)]
     #[error(
         "invalid 'by' {0:?}: expected service, operation or kind, or several separated by commas, each once"
     )]
@@ -793,10 +790,21 @@ pub(crate) fn parse_graph_params(
     })
 }
 
-/// The error-origins route's `by` (issue #871). Stub: names no group.
-#[cfg(test)]
-pub(crate) fn parse_error_groups(_raw: &str) -> Result<Vec<ErrorGroup>, GraphParamError> {
-    Ok(vec![])
+/// The error-origins route's `by` (issue #871): the groups in the order they
+/// are named, each once; absent or empty, the service.
+pub(crate) fn parse_error_groups(raw: &str) -> Result<Vec<ErrorGroup>, GraphParamError> {
+    let pairs = parse_pairs(raw);
+    let named = get(&pairs, "by")
+        .filter(|by| !by.is_empty())
+        .unwrap_or("service");
+    let mut groups = Vec::new();
+    for name in named.split(',') {
+        match ErrorGroup::from_name(name.trim()) {
+            Some(group) if !groups.contains(&group) => groups.push(group),
+            _ => return Err(GraphParamError::InvalidBy(named.to_string())),
+        }
+    }
+    Ok(groups)
 }
 
 /// The first nanosecond a windowed trace read returns (docs/api.md §4,

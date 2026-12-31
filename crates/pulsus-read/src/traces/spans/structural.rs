@@ -23,6 +23,7 @@ use super::climb::{Operand, Walk};
 use super::predicate::{PredicateCtx, SpanPredicate, compile_span_predicate_in};
 use super::tracelevel::{CHILDREN, TraceLeaf};
 use crate::traces::PlanError;
+use crate::traces::sql_text::names_a_parent;
 
 /// The all-zero parent: a root.
 const ZERO: &str = "toFixedString('', 8)";
@@ -363,8 +364,8 @@ impl Membership<'_, '_> {
         match op {
             // The candidate's parent is a seed span: not a root, not itself.
             StructuralOp::Child => format!(
-                "(parent_span_id != {ZERO} AND parent_span_id != span_id \
-                 AND (trace_id, parent_span_id) IN ({}))",
+                "({} AND (trace_id, parent_span_id) IN ({}))",
+                names_a_parent("parent_span_id", "span_id"),
                 self.over("trace_id, span_id", seed, "")
             ),
             // The candidate is the parent of a seed span that is not a root
@@ -374,7 +375,7 @@ impl Membership<'_, '_> {
                 self.over(
                     "trace_id, parent_span_id",
                     seed,
-                    &format!(" AND parent_span_id != {ZERO} AND parent_span_id != span_id")
+                    &format!(" AND {}", names_a_parent("parent_span_id", "span_id"))
                 )
             ),
             // A seed span other than the candidate shares its non-root

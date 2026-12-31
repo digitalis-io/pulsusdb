@@ -47,7 +47,7 @@ use super::metrics_result::{
 };
 use super::spans::error_origins::ErrorOriginsRequest;
 use super::spans::fetch as span_fetch;
-use super::spans::graph::{GraphStep, GraphWindow, SERVICE_GRAPH_MAX_EDGES};
+use super::spans::graph::{GraphStep, GraphWindow, answer_cap};
 use super::spans::rows::{
     FallbackFetchRow, FetchRoute, FetchWindow, FetchedTrace, IndexedFetchRow, SearchGroupTuple,
     SearchGroupedRow, SearchProjected, SearchSpanTuple, SearchTraceRow, WideFetchRow,
@@ -323,7 +323,7 @@ pub struct SearchOutput {
 
 /// [`TraceEngine::service_graph`]'s output (issue #173): the aggregated
 /// service-graph edges, ordered `calls DESC, client ASC, server ASC`, at
-/// most [`SERVICE_GRAPH_MAX_EDGES`] of them, or with a step (issue #870)
+/// most [`super::spans::graph::SERVICE_GRAPH_MAX_EDGES`] of them, or with a step (issue #870)
 /// [`GraphStep::edge_cap`]; `truncated` is the non-silent cap indicator —
 /// `true` iff the `LIMIT cap + 1` probe row appeared (the search path's
 /// convention).
@@ -868,7 +868,7 @@ impl TraceEngine {
     /// statement over `service_edges` and `spans` (`spans::graph`) — the
     /// pairing of client and server halves and the
     /// per-`(client, server, conn_type)` rollup all happen in ClickHouse; the
-    /// engine only frames at most [`SERVICE_GRAPH_MAX_EDGES`]
+    /// engine only frames at most [`super::spans::graph::SERVICE_GRAPH_MAX_EDGES`]
     /// edges. The `LIMIT cap + 1` probe row (never returned) flips
     /// `truncated` rather than shipping a silent subset. `max_rows_to_read =
     /// scan_budget_rows` (throw) bounds the join's scan/hash-table cost — a
@@ -879,7 +879,7 @@ impl TraceEngine {
     /// dedup), so the result is byte-identical before and after
     /// `OPTIMIZE ... FINAL`.
     pub async fn service_graph(&self, window: GraphWindow) -> Result<ServiceGraph, ReadError> {
-        self.capped_graph(SERVICE_GRAPH_MAX_EDGES, |target, cap| {
+        self.capped_graph(answer_cap(window, None), |target, cap| {
             super::spans::graph::spans_graph_sql(&self.tenant, window, target, cap)
         })
         .await
@@ -892,26 +892,32 @@ impl TraceEngine {
         window: GraphWindow,
         step: GraphStep,
     ) -> Result<ServiceGraph<GraphStepsRow>, ReadError> {
-        self.capped_graph(step.edge_cap(window), |target, cap| {
+        self.capped_graph(answer_cap(window, Some(step)), |target, cap| {
             super::spans::graph::spans_graph_steps_sql(&self.tenant, window, step, target, cap)
         })
         .await
     }
 
-    /// Where errors start and where they are passed on (issue #871). Stub:
-    /// nothing is read yet.
+    /// Where errors start and where they are passed on (issue #871): one
+    /// statement over the error-span table.
     pub async fn error_origins(
         &self,
-        _request: &ErrorOriginsRequest,
+        request: &ErrorOriginsRequest,
     ) -> Result<ErrorOrigins, ReadError> {
-        Ok(ErrorOrigins {
-            groups: vec![],
-            truncated: false,
-        })
+        let cap = request.group_cap();
+        let sql = super::spans::error_origins::error_origins_sql(
+            &self.tenant,
+            request,
+            &self.config.error_spans_table,
+            cap,
+        );
+        let (groups, truncated) = self
+            .capped_rows(cap, &sql, &error_origins_settings(&self.config))
+            .await?;
+        Ok(ErrorOrigins { groups, truncated })
     }
 
-    /// Runs one service-graph statement and frames at most `cap` of its
-    /// `cap + 1` edges.
+    /// Runs one service-graph statement and frames at most `cap` edges.
     async fn capped_graph<Edge>(
         &self,
         cap: u64,
@@ -927,20 +933,35 @@ impl TraceEngine {
             None
         };
         let sql = statement(target, cap);
-        let mut edges: Vec<Edge> = Vec::new();
+        let (edges, truncated) = self.capped_rows(cap, &sql, &settings).await?;
+        Ok(ServiceGraph { edges, truncated })
+    }
+
+    /// Runs a statement limited by `spans::graph::capped_limit(cap)`: its
+    /// first `cap` rows, and whether there were more.
+    async fn capped_rows<Capped>(
+        &self,
+        cap: u64,
+        sql: &str,
+        settings: &QuerySettings,
+    ) -> Result<(Vec<Capped>, bool), ReadError>
+    where
+        Capped: pulsus_clickhouse::ChRow,
+    {
+        let mut rows: Vec<Capped> = Vec::new();
         // Scoped stream (module convention): the pooled-connection lease
         // drops at return, after full consumption (≤ cap + 1 rows by the SQL
         // LIMIT).
         let mut stream = self
             .dispatch
-            .query_stream::<Edge, _>(&sql, &settings, |e| map_trace_read_error(e, &self.config))
+            .query_stream::<Capped, _>(sql, settings, |e| map_trace_read_error(e, &self.config))
             .await?;
         while let Some(row) = stream.next().await {
-            edges.push(row.map_err(|e| map_trace_read_error(e, &self.config))?);
+            rows.push(row.map_err(|e| map_trace_read_error(e, &self.config))?);
         }
-        let truncated = edges.len() as u64 > cap;
-        edges.truncate(cap as usize);
-        Ok(ServiceGraph { edges, truncated })
+        let truncated = rows.len() as u64 > cap;
+        rows.truncate(cap as usize);
+        Ok((rows, truncated))
     }
 
     /// The clustered service graph's [`GraphTarget`] (issue #599): read
@@ -1846,16 +1867,21 @@ fn statement_settings(config: &TraceReadConfig, keeps_final: bool) -> QuerySetti
     } else {
         settings
     };
+    without_set_limits(settings)
+}
+
+/// `settings` with no set limit, whatever the database's profile says: for a
+/// statement whose sets the memory ceiling and the scan budget bound.
+fn without_set_limits(settings: QuerySettings) -> QuerySettings {
     settings
         .set("max_rows_in_set", 0u64)
         .set("max_bytes_in_set", 0u64)
 }
 
-/// The settings the error-origins statement runs under (issue #871). Stub:
-/// the service graph's.
-#[cfg(test)]
+/// The settings the error-origins statement runs under (issue #871):
+/// [`graph_settings`] for its shard-local `IN`, and no set limit.
 fn error_origins_settings(config: &TraceReadConfig) -> QuerySettings {
-    graph_settings(config)
+    without_set_limits(graph_settings(config))
 }
 
 /// The Layer-1 settings the §4.5 service-graph query carries (issue #173):
@@ -3652,7 +3678,7 @@ mod tests {
                     &engine.tenant,
                     window(),
                     Some(&target),
-                    SERVICE_GRAPH_MAX_EDGES
+                    answer_cap(window(), None)
                 ),
                 "U2: the graph statement"
             );

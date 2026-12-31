@@ -40,7 +40,6 @@ mod assemble;
 mod compat;
 mod engine;
 mod error;
-#[cfg(test)]
 mod error_origins;
 mod fetch_v2;
 mod graph;
@@ -85,6 +84,11 @@ pub(crate) fn router() -> Router<AppState> {
         // NO Tempo-compat alias (the interop reference has no service-graph
         // HTTP endpoint), so it joins `router()` only, never `compat_router`.
         .route("/api/traces/v1/service_graph", get(graph::service_graph))
+        // Issue #871: PulsusDB's own, as the service graph is.
+        .route(
+            "/api/traces/v1/error_origins",
+            get(error_origins::error_origins),
+        )
 }
 
 /// Issue #914: the routes of this surface that answer
@@ -125,6 +129,11 @@ pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
             "/api/traces/v1/service_graph",
             Method::GET,
             Engine("service_graph"),
+        ),
+        (
+            "/api/traces/v1/error_origins",
+            Method::GET,
+            Engine("error_origins"),
         ),
         ("/api/traces/{traceId}", Method::GET, Engine("trace")),
         ("/api/traces/{traceId}/json", Method::GET, Engine("trace")),

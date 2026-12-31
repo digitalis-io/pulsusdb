@@ -1,25 +1,126 @@
-//! `GET /api/traces/v1/error_origins` (issue #871). Stubs: the route is not
-//! mounted, and nothing is parsed or written.
+//! `GET /api/traces/v1/error_origins` (issue #871; docs/api.md §4.6): parse
+//! the window, `step` and `by` before the pool, run the engine's one
+//! statement, and write the counts. PulsusDB's own: the reference has no
+//! such route, so there is no compatibility alias.
 
+use axum::Json;
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
 
+use pulsus_model::{Tenant, tenant_from_headers};
 use pulsus_read::{ErrorOrigins, ErrorOriginsRequest, ErrorOriginsRow, GraphWindow};
 
 use crate::app::AppState;
 
-async fn error_origins(_: State<AppState>, _: HeaderMap, _: RawQuery) -> Response {
-    StatusCode::NOT_FOUND.into_response()
+use super::engine::with_engine;
+use super::error::ApiError;
+use super::params;
+
+/// `GET /api/traces/v1/error_origins`.
+pub(crate) async fn error_origins(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    // Issue #738: the tenant first, before any parameter is read.
+    let tenant = match tenant_from_headers(&headers) {
+        Ok(tenant) => tenant,
+        Err(e) => return ApiError::Tenant(e).into_response(),
+    };
+    match answer(state, tenant, raw.as_deref().unwrap_or("")).await {
+        Ok(res) => res,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn answer(state: AppState, tenant: Tenant, raw: &str) -> Result<Response, ApiError> {
+    let now_ns = super::tags::now_unix_nanos();
+    let window = params::parse_graph_params(raw, now_ns)?;
+    let by = params::parse_error_groups(raw)?;
+    let retention_days = state.retention_days().ok_or(ApiError::PoolUnavailable)?;
+    let request = ErrorOriginsRequest {
+        // docs/api.md §4, "Retention": the window starts at the cutoff.
+        window: GraphWindow {
+            start_ns: params::floored_start(
+                window.start_ns,
+                window.end_ns,
+                params::retention_floor_ns(retention_days, now_ns),
+            ),
+            end_ns: window.end_ns,
+        },
+        step: window.step,
+        by,
+    };
+    let asked = &request;
+    let found = with_engine(&state, &tenant, None, |engine| async move {
+        Ok(engine.error_origins(asked).await?)
+    })
+    .await?;
+    Ok((StatusCode::OK, Json(Body::of(asked, &found))).into_response())
+}
+
+/// The answer, written straight to the body: its steps can number 100,000.
+#[derive(Serialize)]
+struct Body<'a> {
+    groups: Vec<Group<'a>>,
+    truncated: bool,
+}
+
+impl<'a> Body<'a> {
+    fn of(request: &'a ErrorOriginsRequest, found: &'a ErrorOrigins) -> Self {
+        Self {
+            groups: found
+                .groups
+                .iter()
+                .map(|row| Group { request, row })
+                .collect(),
+            truncated: found.truncated,
+        }
+    }
+}
+
+/// One group: a field for each name in `by`, then its counts, or its steps.
+struct Group<'a> {
+    request: &'a ErrorOriginsRequest,
+    row: &'a ErrorOriginsRow,
 }
 
 #[derive(Serialize)]
-struct Body;
+struct Step {
+    origin: u64,
+    propagated: u64,
+    #[serde(rename = "startMs")]
+    start_ms: i64,
+}
 
-impl Body {
-    fn of(_request: &ErrorOriginsRequest, _found: &ErrorOrigins) -> Self {
-        Self
+impl Serialize for Group<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut fields = serializer.serialize_map(None)?;
+        for (group, value) in self.request.by.iter().zip(&self.row.by) {
+            fields.serialize_entry(group.name(), value)?;
+        }
+        if self.request.step.is_some() {
+            fields.serialize_entry("steps", &Steps(&self.row.steps))?;
+        } else if let [(_, origin, propagated)] = self.row.steps.as_slice() {
+            fields.serialize_entry("origin", origin)?;
+            fields.serialize_entry("propagated", propagated)?;
+        }
+        fields.end()
+    }
+}
+
+struct Steps<'a>(&'a [(i64, u64, u64)]);
+
+impl Serialize for Steps<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|&(start_ms, origin, propagated)| Step {
+            origin,
+            propagated,
+            start_ms,
+        }))
     }
 }
 

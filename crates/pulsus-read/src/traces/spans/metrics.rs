@@ -35,6 +35,7 @@ use crate::traces::metrics_plan::{
     AggFn, MetricsCtx, MetricsParams, PlanKind, STRUCTURAL_METRICS, SeriesReduce, TraceMetricsPlan,
     plan_trace_metrics,
 };
+use crate::traces::sql_text::KIND_NAME;
 use crate::traces::tenant_scope::TenantTerm;
 use crate::traces::window_sql::WindowSql;
 
@@ -692,9 +693,7 @@ fn key_text(field: &Field, ctx: &PredicateCtx<'_>, joins: &mut Joins) -> Result<
             Intrinsic::InstrumentationName => string("scope_name"),
             Intrinsic::InstrumentationVersion => string("scope_version"),
             Intrinsic::Status => "(['unset', 'ok', 'error'][status_code + 1], 's')".to_string(),
-            Intrinsic::Kind => "(['unspecified', 'internal', 'server', 'client', 'producer', \
-                                'consumer'][kind + 1], 's')"
-                .to_string(),
+            Intrinsic::Kind => format!("({KIND_NAME}, 's')"),
             Intrinsic::Duration => "(toString(duration_ns), 'u')".to_string(),
             Intrinsic::SpanId => hex("span_id"),
             Intrinsic::ParentId => hex("parent_span_id"),
@@ -1309,9 +1308,7 @@ fn compare_pairs(prefix: &str, column: &str) -> String {
 fn compare_intrinsic(key: &str) -> &'static str {
     match key {
         "name" => "toString(name)",
-        "kind" => {
-            "['unspecified', 'internal', 'server', 'client', 'producer', 'consumer'][kind + 1]"
-        }
+        "kind" => KIND_NAME,
         "status" => "['unset', 'ok', 'error'][status_code + 1]",
         "statusMessage" => "status_message",
         "instrumentation:name" => "toString(scope_name)",
