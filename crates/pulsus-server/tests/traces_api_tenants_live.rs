@@ -612,6 +612,11 @@ fn requests(t0: i64) -> Vec<(&'static str, Kind, String)> {
             Kind::Graph,
             format!("/api/traces/v1/service_graph?{w}"),
         ),
+        (
+            "G2",
+            Kind::Graph,
+            format!("/api/traces/v1/service_graph?{w}&step=1m"),
+        ),
     ]);
     out
 }
@@ -725,28 +730,44 @@ fn series(v: &serde_json::Value) -> BTreeMap<String, f64> {
     out
 }
 
-/// `(client, server, connectionType, calls, failed)` per edge.
-fn edges(v: &serde_json::Value) -> BTreeSet<(String, String, String, u64, u64)> {
+/// `(client, server, connectionType, calls, failed)`.
+type CountedEdge = (String, String, String, u64, u64);
+
+/// An answer's edges, counted. With `stepped` the counts are the sums over the edge's steps, without it the edge's own;
+/// an answer of the other shape is an error.
+fn edges(v: &serde_json::Value, stepped: bool) -> Result<BTreeSet<CountedEdge>, String> {
     v["edges"]
         .as_array()
         .unwrap_or_else(|| panic!("edges: {v}"))
         .iter()
         .map(|e| {
-            (
+            let count = |field: &str| {
+                let found = if stepped {
+                    e["steps"]
+                        .as_array()
+                        .and_then(|steps| steps.iter().map(|step| step[field].as_u64()).sum())
+                } else {
+                    e[field].as_u64()
+                };
+                found.ok_or_else(|| {
+                    format!("no `{field}` where asked for (stepped: {stepped}): {e}")
+                })
+            };
+            Ok((
                 e["client"].as_str().expect("client").to_string(),
                 e["server"].as_str().expect("server").to_string(),
                 e["connectionType"]
                     .as_str()
                     .expect("connectionType")
                     .to_string(),
-                e["calls"].as_u64().expect("calls"),
-                e["failed"].as_u64().expect("failed"),
-            )
+                count("calls")?,
+                count("failed")?,
+            ))
         })
         .collect()
 }
 
-fn edge(client: &str, server: &str, conn: &str) -> (String, String, String, u64, u64) {
+fn edge(client: &str, server: &str, conn: &str) -> CountedEdge {
     (
         client.to_string(),
         server.to_string(),
@@ -757,7 +778,7 @@ fn edge(client: &str, server: &str, conn: &str) -> (String, String, String, u64,
 }
 
 /// G1's witness for `tenant`.
-fn graph_witness(tenant: Option<&str>) -> BTreeSet<(String, String, String, u64, u64)> {
+fn graph_witness(tenant: Option<&str>) -> BTreeSet<CountedEdge> {
     match tenant {
         Some("a") => [edge("checkout", "payments", "rpc")].into(),
         Some("b") => [edge("checkout", "inventory", "messaging")].into(),
@@ -922,12 +943,15 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
                 .is_empty()
                 .then(|| format!("{id} as {who}: no series"))
         }
-        ("G1", _) => {
+        ("G1" | "G2", _) => {
             let v = match ok_json() {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let got = edges(&v);
+            let got = match edges(&v, id == "G2") {
+                Ok(got) => got,
+                Err(what) => return fail(what),
+            };
             let want = graph_witness(tenant);
             (got != want).then(|| format!("{id} as {who}: edges {got:?}, want {want:?}"))
         }
@@ -1026,7 +1050,7 @@ async fn stop_edges_view(client: &ChClient) {
     }
 }
 
-/// G1 for `[from, from + 10 min)` as each tenant: the failures.
+/// G1 and G2 for `[from, from + 10 min)` as each tenant: the failures.
 fn graph_reads(port: u16, from: i64, what: &str) -> Vec<String> {
     let path = format!(
         "/api/traces/v1/service_graph?start={}&end={}",
@@ -1035,9 +1059,11 @@ fn graph_reads(port: u16, from: i64, what: &str) -> Vec<String> {
     );
     let mut failures = Vec::new();
     for tenant in [Some("a"), Some("b"), None] {
-        let r = get(port, &path, tenant);
-        if let Some(f) = witness("G1", tenant, &r) {
-            failures.push(format!("{what}: {f}"));
+        for (id, step) in [("G1", ""), ("G2", "&step=5m")] {
+            let response = get(port, &format!("{path}{step}"), tenant);
+            if let Some(failure) = witness(id, tenant, &response) {
+                failures.push(format!("{what}: {failure}"));
+            }
         }
     }
     failures
@@ -1229,7 +1255,7 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
             // An ungrouped count answers its one series, its zero value
             // omitted (docs/api.md §4.4).
             Kind::Instant => series(&json(&r.body)).values().all(|v| *v == 0.0),
-            Kind::Graph => edges(&json(&r.body)).is_empty(),
+            Kind::Graph => json(&r.body)["edges"].as_array().is_some_and(Vec::is_empty),
         };
         if !empty {
             failures.push(format!("{id} {path}: {} {}", r.status, r.body));

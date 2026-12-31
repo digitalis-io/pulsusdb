@@ -29,6 +29,50 @@ pub struct GraphEdgeRow {
     pub quantiles_ns: Vec<f64>,
 }
 
+/// One edge of the stepped service graph
+/// ([`crate::traces::spans::graph::spans_graph_steps_sql`], issue #870).
+#[derive(Debug, Clone, PartialEq, Row, Serialize, Deserialize)]
+pub struct GraphStepsRow {
+    pub client: String,
+    pub server: String,
+    pub conn_type: String,
+    /// The steps with calls, in time order.
+    pub steps: Vec<GraphStepValues>,
+}
+
+/// The `Tuple(Int64, UInt64, UInt64, Array(Float64))` a step is read as: the
+/// client reads a nested tuple into a tuple, not into a struct.
+type GraphStepTuple = (i64, u64, u64, Vec<f64>);
+
+/// One step of a [`GraphStepsRow`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "GraphStepTuple", into = "GraphStepTuple")]
+pub struct GraphStepValues {
+    /// The step's start, in Unix milliseconds.
+    pub start_ms: i64,
+    pub calls: u64,
+    pub failed: u64,
+    /// `[p50, p95, p99]`, as [`GraphEdgeRow::quantiles_ns`].
+    pub quantiles_ns: Vec<f64>,
+}
+
+impl From<GraphStepTuple> for GraphStepValues {
+    fn from((start_ms, calls, failed, quantiles_ns): GraphStepTuple) -> Self {
+        Self {
+            start_ms,
+            calls,
+            failed,
+            quantiles_ns,
+        }
+    }
+}
+
+impl From<GraphStepValues> for GraphStepTuple {
+    fn from(step: GraphStepValues) -> Self {
+        (step.start_ms, step.calls, step.failed, step.quantiles_ns)
+    }
+}
+
 /// The routing table's definition, the one column of
 /// [`crate::traces::spans::graph::graph_target_sql`] (issue #599).
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
@@ -74,4 +118,24 @@ pub struct TagValueRow {
     /// writer always sets (`TraceJsonScalar::val_type`). The renderer
     /// reports it verbatim.
     pub val_type: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue #870: a step is read and written as the statement's tuple.
+    #[test]
+    fn a_graph_step_is_the_statements_tuple() {
+        let step = GraphStepValues {
+            start_ms: 1_767_276_900_000,
+            calls: 7,
+            failed: 2,
+            quantiles_ns: vec![1.5, 2.5, 3.5],
+        };
+        let tuple = "[1767276900000,7,2,[1.5,2.5,3.5]]";
+        assert_eq!(serde_json::to_string(&step).expect("writes"), tuple);
+        let read: GraphStepValues = serde_json::from_str(tuple).expect("reads");
+        assert_eq!(read, step);
+    }
 }

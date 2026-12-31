@@ -6,13 +6,16 @@
 //! by hand — run the `#[ignore]` `regenerate_goldens` test and review the
 //! diff (the byte-frozen-artifact rule).
 
-use pulsus_read::{GraphTarget, GraphWindow, SERVICE_GRAPH_MAX_EDGES, spans_graph_sql};
+use pulsus_read::{
+    GraphStep, GraphTarget, GraphWindow, SERVICE_GRAPH_MAX_EDGES, spans_graph_sql,
+    spans_graph_steps_sql,
+};
 
 /// The previous graph SQL's suite's window (it went, #602 part 3a):
 /// 2023-11-14 23:33 .. +3h, crossing a UTC
 /// day, so the bucket bounds and the minute rounding are pinned on both
 /// sides of midnight.
-const W: GraphWindow = GraphWindow {
+const WINDOW: GraphWindow = GraphWindow {
     start_ns: 1_699_999_980_000_000_000,
     end_ns: 1_700_010_840_000_000_000,
 };
@@ -22,6 +25,8 @@ struct Case {
     /// `(cluster, database)` the routing table names; `None` on a single
     /// node.
     target: Option<(&'static str, &'static str)>,
+    /// The step in minutes; `None` without one.
+    step_minutes: Option<i64>,
 }
 
 const CASES: &[Case] = &[
@@ -29,12 +34,24 @@ const CASES: &[Case] = &[
     Case {
         name: "single_node",
         target: None,
+        step_minutes: None,
+    },
+    Case {
+        name: "single_node_step_7m",
+        target: None,
+        step_minutes: Some(7),
     },
     // Clustered: one per-shard statement through `cluster(…, view(…))`,
     // both tables qualified by the target's database.
     Case {
         name: "clustered",
         target: Some(("c1", "pulsus")),
+        step_minutes: None,
+    },
+    Case {
+        name: "clustered_step_7m",
+        target: Some(("c1", "pulsus")),
+        step_minutes: Some(7),
     },
 ];
 
@@ -46,11 +63,22 @@ fn target_of(case: &Case) -> Option<GraphTarget> {
 }
 
 fn sql_of(case: &Case) -> String {
-    spans_graph_sql(
+    let target = target_of(case);
+    let Some(minutes) = case.step_minutes else {
+        return spans_graph_sql(
+            empty_term(),
+            WINDOW,
+            target.as_ref(),
+            SERVICE_GRAPH_MAX_EDGES,
+        );
+    };
+    let step = GraphStep::from_ns(minutes * 60_000_000_000).expect("whole minutes");
+    spans_graph_steps_sql(
         empty_term(),
-        W,
-        target_of(case).as_ref(),
-        SERVICE_GRAPH_MAX_EDGES,
+        WINDOW,
+        step,
+        target.as_ref(),
+        step.edge_cap(WINDOW),
     )
 }
 
@@ -99,7 +127,7 @@ fn every_case_matches_its_committed_golden_byte_for_byte() {
 /// their markers in one subquery.
 #[test]
 fn the_clustered_statement_runs_per_shard_on_the_target_tables() {
-    let clustered = sql_of(&CASES[1]);
+    let clustered = sql_of(&CASES[2]);
     // Twice: the per-shard statement and, inside it, the fan-out that reads
     // every shard's markers (issue #599 part A2), from which each shard
     // takes its own entry.

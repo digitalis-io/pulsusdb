@@ -9,8 +9,8 @@
 
 use thiserror::Error;
 
-use pulsus_read::FetchWindow;
 use pulsus_read::traces::spans::tags::ATTR_SCOPES;
+use pulsus_read::{FetchWindow, GraphStep, GraphWindow};
 
 use super::querytext::{QueryTextError, TraceQlText, validate_traceql_query};
 
@@ -163,7 +163,7 @@ pub(crate) struct RawSearchParams {
 /// precedence (task-manager ratification on plan v2).
 pub(crate) fn parse_search_params(raw: &str) -> Result<RawSearchParams, SearchParamError> {
     let pairs = parse_pairs(raw);
-    let q = get(&pairs, "q")
+    let expression = get(&pairs, "q")
         .filter(|s| !s.is_empty())
         .map(TraceQlText::new)
         .transpose()?;
@@ -190,7 +190,8 @@ pub(crate) fn parse_search_params(raw: &str) -> Result<RawSearchParams, SearchPa
     let max_duration = get(&pairs, "maxDuration")
         .map(str::to_string)
         .filter(|s| !s.is_empty());
-    if q.is_some() && (tags.is_some() || min_duration.is_some() || max_duration.is_some()) {
+    if expression.is_some() && (tags.is_some() || min_duration.is_some() || max_duration.is_some())
+    {
         return Err(SearchParamError::ConflictingQuery);
     }
     let start_ns = parse_unix_seconds_ns(&pairs, "start")?;
@@ -204,7 +205,7 @@ pub(crate) fn parse_search_params(raw: &str) -> Result<RawSearchParams, SearchPa
     let limit = parse_limit(&pairs)?;
     let spss = parse_spss(&pairs)?;
     Ok(RawSearchParams {
-        q,
+        q: expression,
         tags,
         min_duration,
         max_duration,
@@ -227,19 +228,19 @@ pub(crate) fn parse_search_params(raw: &str) -> Result<RawSearchParams, SearchPa
 /// - anything else parses as **RFC3339**.
 fn parse_timestamp_ns(raw: &str) -> Option<i64> {
     if raw.contains('.')
-        && let Ok(f) = raw.parse::<f64>()
+        && let Ok(seconds) = raw.parse::<f64>()
     {
-        let secs = f.trunc();
-        let frac_ms = ((f - secs) * 1000.0).round();
+        let secs = seconds.trunc();
+        let frac_ms = ((seconds - secs) * 1000.0).round();
         return (secs as i64)
             .checked_mul(1_000_000_000)?
             .checked_add(frac_ms as i64 * 1_000_000);
     }
-    if let Ok(v) = raw.parse::<i64>() {
+    if let Ok(count) = raw.parse::<i64>() {
         return if raw.len() <= 10 {
-            v.checked_mul(1_000_000_000)
+            count.checked_mul(1_000_000_000)
         } else {
-            Some(v)
+            Some(count)
         };
     }
     chrono::DateTime::parse_from_rfc3339(raw)
@@ -262,11 +263,11 @@ fn parse_limit(pairs: &[(String, String)]) -> Result<u32, SearchParamError> {
     let Some(raw) = get(pairs, "limit") else {
         return Ok(DEFAULT_LIMIT);
     };
-    let n = parse_positive(raw, "limit")?;
-    if n > MAX_LIMIT {
-        return Err(SearchParamError::LimitTooLarge(n));
+    let limit = parse_positive(raw, "limit")?;
+    if limit > MAX_LIMIT {
+        return Err(SearchParamError::LimitTooLarge(limit));
     }
-    Ok(n)
+    Ok(limit)
 }
 
 /// The search `spss`: absent or `0` is [`DEFAULT_SPSS`] (`engine.go:120-123`),
@@ -277,11 +278,11 @@ fn parse_spss(pairs: &[(String, String)]) -> Result<u32, SearchParamError> {
     match get(pairs, "spss") {
         None | Some("0") => Ok(DEFAULT_SPSS),
         Some(raw) => {
-            let n = parse_positive(raw, "spss")?;
-            if n > MAX_SPSS {
-                return Err(SearchParamError::SpssTooLarge(n));
+            let spss = parse_positive(raw, "spss")?;
+            if spss > MAX_SPSS {
+                return Err(SearchParamError::SpssTooLarge(spss));
             }
-            Ok(n)
+            Ok(spss)
         }
     }
 }
@@ -391,8 +392,8 @@ pub(crate) fn parse_metrics_params(
     let pairs = parse_pairs(raw);
     let q_key = get(&pairs, "q").filter(|s| !s.is_empty());
     let query_key = get(&pairs, "query").filter(|s| !s.is_empty());
-    let q = match q_key.or(query_key) {
-        Some(q) => TraceQlText::new(q)?,
+    let expression = match q_key.or(query_key) {
+        Some(text) => TraceQlText::new(text)?,
         None => return Err(MetricsParamError::MissingQuery),
     };
 
@@ -415,7 +416,7 @@ pub(crate) fn parse_metrics_params(
     let exemplars = parse_exemplars(&pairs);
 
     Ok(RawMetricsParams {
-        q,
+        q: expression,
         start_ns,
         end_ns,
         step_ms,
@@ -482,21 +483,28 @@ fn parse_window(pairs: &[(String, String)], now_ns: i64) -> Result<(i64, i64), W
 /// one-minute window, rounded down to a multiple of 50 ms, at least 50 ms.
 fn default_step_ms(start_ns: i64, end_ns: i64) -> i64 {
     const MS: i128 = NS_PER_MS;
-    const S: i128 = 1_000 * MS;
+    const SECOND: i128 = 1_000 * MS;
     // i128: the width of two extreme `i64` instants does not fit `i64`.
     let width = i128::from(end_ns) - i128::from(start_ns);
     let per_point = width / 240;
-    let step_ns = if width < 60 * S {
+    let step_ns = if width < 60 * SECOND {
         if per_point > 50 * MS {
             per_point / (50 * MS) * (50 * MS)
         } else {
             50 * MS
         }
     } else {
-        [3_600 * S, 300 * S, 60 * S, 15 * S, 5 * S, S]
-            .into_iter()
-            .find(|g| per_point > *g)
-            .map_or(S, |g| per_point / g * g)
+        [
+            3_600 * SECOND,
+            300 * SECOND,
+            60 * SECOND,
+            15 * SECOND,
+            5 * SECOND,
+            SECOND,
+        ]
+        .into_iter()
+        .find(|g| per_point > *g)
+        .map_or(SECOND, |g| per_point / g * g)
     };
     i64::try_from(step_ns / MS).unwrap_or(i64::MAX)
 }
@@ -506,14 +514,14 @@ fn default_step_ms(start_ns: i64, end_ns: i64) -> i64 {
 /// in that order, or `0` alone. `1d` is 86,400 s, `1w` seven days, `1y`
 /// 365 days.
 fn parse_prom_duration_ns(raw: &str) -> Option<i64> {
-    const S: i128 = 1_000_000_000;
+    const SECOND: i128 = 1_000_000_000;
     const UNITS: [(&str, i128); 7] = [
-        ("y", 365 * 86_400 * S),
-        ("w", 7 * 86_400 * S),
-        ("d", 86_400 * S),
-        ("h", 3_600 * S),
-        ("m", 60 * S),
-        ("s", S),
+        ("y", 365 * 86_400 * SECOND),
+        ("w", 7 * 86_400 * SECOND),
+        ("d", 86_400 * SECOND),
+        ("h", 3_600 * SECOND),
+        ("m", 60 * SECOND),
+        ("s", SECOND),
         ("ms", 1_000_000),
     ];
     if raw == "0" {
@@ -535,7 +543,7 @@ fn parse_prom_duration_ns(raw: &str) -> Option<i64> {
         if idx == digits_start {
             return None;
         }
-        let n: i128 = raw[digits_start..idx].parse().ok()?;
+        let count: i128 = raw[digits_start..idx].parse().ok()?;
         let rest = &raw[idx..];
         // The longest match, so `5ms` is never `5m` then `s`.
         let (pos, (unit, per_unit)) = UNITS
@@ -548,7 +556,7 @@ fn parse_prom_duration_ns(raw: &str) -> Option<i64> {
         }
         next_unit = pos + 1;
         idx += unit.len();
-        total = total.checked_add(n.checked_mul(*per_unit)?)?;
+        total = total.checked_add(count.checked_mul(*per_unit)?)?;
     }
     i64::try_from(total).ok()
 }
@@ -698,10 +706,7 @@ fn whole_ms(total_ns: i128) -> Option<i64> {
 /// Errors from parsing `/api/traces/v1/service_graph` request parameters
 /// (issue #173, docs/api.md §4.5) — mapped to `400` by
 /// `error::ApiError`. Same window grammar as the metrics surface (`start`/
-/// `end`/`since`), minus `q`/`step` — the service graph is a fixed
-/// aggregation over a window, with no expression and no bucketing.
-// The variants keep the names their `MetricsParamError` twins carry.
-#[allow(clippy::enum_variant_names)]
+/// `end`/`since`) and `step` spelling, with no expression.
 #[derive(Debug, Error)]
 pub(crate) enum GraphParamError {
     #[error("invalid timestamp {0:?}: expected unix seconds, unix nanoseconds, or RFC3339")]
@@ -710,20 +715,55 @@ pub(crate) enum GraphParamError {
     InvalidRange { start: i64, end: i64 },
     #[error("invalid 'since' {0:?}: expected a duration such as 90s, 1h30m, 1d or 2w")]
     InvalidSince(String),
+    #[error(
+        "invalid 'step' {0:?}: expected a positive whole number of minutes \
+         (e.g. 60, 1m, 5m, 1h30m)"
+    )]
+    InvalidStep(String),
+    /// A window of more than [`MAX_GRAPH_STEPS`] steps (issue #870), in the
+    /// metrics route's words.
+    #[error(
+        "step of {} is too small, minimum step for given range is {}",
+        pulsus_read::go_duration_string(*step_ns),
+        pulsus_read::go_duration_string(*minimum_ns)
+    )]
+    StepTooSmall { step_ns: i64, minimum_ns: i64 },
 }
 
-/// The parsed service-graph request: just the validated window (issue
-/// #173). No expression, no step — the read is a fixed
-/// `(client, server, conn_type)` aggregation over `[start_ns, end_ns)`.
+/// The most steps a service-graph window may span (issue #870).
+const MAX_GRAPH_STEPS: i64 = 1_500;
+
+/// The parsed service-graph request: the validated window (issue #173) and,
+/// when sent, the step (issue #870).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RawGraphParams {
     pub start_ns: i64,
     pub end_ns: i64,
+    pub step: Option<GraphStep>,
+}
+
+/// The service graph's `step`: [`parse_step_ms`]'s spelling, a whole number
+/// of minutes, and at most [`MAX_GRAPH_STEPS`] of them in the window. The
+/// smallest step a refusal names is the smallest accepted one.
+fn parse_graph_step(raw: &str, start_ns: i64, end_ns: i64) -> Result<GraphStep, GraphParamError> {
+    let step = parse_step_ms(raw)
+        .and_then(|step_ms| step_ms.checked_mul(NS_PER_MS as i64))
+        .and_then(GraphStep::from_ns)
+        .ok_or_else(|| GraphParamError::InvalidStep(raw.to_string()))?;
+    let smallest = GraphStep::smallest(GraphWindow { start_ns, end_ns }, MAX_GRAPH_STEPS);
+    if step < smallest {
+        return Err(GraphParamError::StepTooSmall {
+            step_ns: step.as_ns(),
+            minimum_ns: smallest.as_ns(),
+        });
+    }
+    Ok(step)
 }
 
 /// Parses the service-graph query string (docs/api.md §4.5): the metrics
 /// routes' window, [`parse_window`], with `now_ns` injected for
-/// testability. An invalid or inverted window is an explicit `400`.
+/// testability, then the `step` against it. An invalid or inverted window
+/// or an invalid `step` is an explicit `400`.
 pub(crate) fn parse_graph_params(
     raw: &str,
     now_ns: i64,
@@ -734,7 +774,15 @@ pub(crate) fn parse_graph_params(
         WindowFault::Since(raw) => GraphParamError::InvalidSince(raw),
         WindowFault::Range { start, end } => GraphParamError::InvalidRange { start, end },
     })?;
-    Ok(RawGraphParams { start_ns, end_ns })
+    let step = get(&pairs, "step")
+        .filter(|s| !s.is_empty())
+        .map(|raw_step| parse_graph_step(raw_step, start_ns, end_ns))
+        .transpose()?;
+    Ok(RawGraphParams {
+        start_ns,
+        end_ns,
+        step,
+    })
 }
 
 /// The first nanosecond a windowed trace read returns (docs/api.md §4,
@@ -1064,9 +1112,9 @@ pub(crate) fn parse_pairs(raw: &str) -> Vec<(String, String)> {
         .filter(|s| !s.is_empty())
         .map(|pair| {
             let mut it = pair.splitn(2, '=');
-            let k = it.next().unwrap_or("");
-            let v = it.next().unwrap_or("");
-            (percent_decode(k), percent_decode(v))
+            let key = it.next().unwrap_or("");
+            let value = it.next().unwrap_or("");
+            (percent_decode(key), percent_decode(value))
         })
         .collect()
 }
@@ -1082,8 +1130,8 @@ pub(crate) fn get<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a st
 /// `application/x-www-form-urlencoded` percent-decoding: `+` → space,
 /// `%XX` → the raw byte; malformed escapes pass through best-effort
 /// (same behavior as the logs/prom copies).
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -1105,8 +1153,8 @@ fn percent_decode(s: &str) -> String {
                     }
                 }
             }
-            b => {
-                out.push(b);
+            byte => {
+                out.push(byte);
                 i += 1;
             }
         }
@@ -1197,12 +1245,12 @@ mod tests {
 
     #[test]
     fn a_minimal_q_request_parses_with_defaults() {
-        let p = parse_search_params("q=%7B%7D&start=100&end=200").unwrap();
-        assert_eq!(p.q.as_ref().map(TraceQlText::as_str), Some("{}"));
-        assert_eq!(p.start_ns, 100_000_000_000);
-        assert_eq!(p.end_ns, 200_000_000_000);
-        assert_eq!(p.limit, DEFAULT_LIMIT);
-        assert_eq!(p.spss, DEFAULT_SPSS);
+        let parsed = parse_search_params("q=%7B%7D&start=100&end=200").unwrap();
+        assert_eq!(parsed.q.as_ref().map(TraceQlText::as_str), Some("{}"));
+        assert_eq!(parsed.start_ns, 100_000_000_000);
+        assert_eq!(parsed.end_ns, 200_000_000_000);
+        assert_eq!(parsed.limit, DEFAULT_LIMIT);
+        assert_eq!(parsed.spss, DEFAULT_SPSS);
     }
 
     #[test]
@@ -1301,10 +1349,11 @@ mod tests {
 
     #[test]
     fn search_accepts_nanosecond_and_rfc3339_bounds() {
-        let p = parse_search_params("q=%7B%7D&start=1700000000000000000&end=2023-11-14T23:13:20Z")
-            .unwrap();
-        assert_eq!(p.start_ns, 1_700_000_000_000_000_000);
-        assert_eq!(p.end_ns, 1_700_003_600_000_000_000);
+        let parsed =
+            parse_search_params("q=%7B%7D&start=1700000000000000000&end=2023-11-14T23:13:20Z")
+                .unwrap();
+        assert_eq!(parsed.start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(parsed.end_ns, 1_700_003_600_000_000_000);
     }
 
     #[test]
@@ -1380,18 +1429,18 @@ mod tests {
 
     #[test]
     fn a_pure_legacy_request_parses() {
-        let p =
+        let parsed =
             parse_search_params("tags=http.method%3DGET&minDuration=100ms&start=1&end=2").unwrap();
-        assert_eq!(p.q, None);
-        assert_eq!(p.tags.as_deref(), Some("http.method=GET"));
-        assert_eq!(p.min_duration.as_deref(), Some("100ms"));
+        assert_eq!(parsed.q, None);
+        assert_eq!(parsed.tags.as_deref(), Some("http.method=GET"));
+        assert_eq!(parsed.min_duration.as_deref(), Some("100ms"));
     }
 
     #[test]
     fn an_empty_request_is_a_time_only_search_not_an_error() {
-        let p = parse_search_params("start=1&end=2").unwrap();
-        assert_eq!(p.q, None);
-        assert_eq!(p.tags, None);
+        let parsed = parse_search_params("start=1&end=2").unwrap();
+        assert_eq!(parsed.q, None);
+        assert_eq!(parsed.tags, None);
     }
 
     // -- metrics params (issue #59) ------------------------------------------
@@ -1402,40 +1451,40 @@ mod tests {
 
     #[test]
     fn a_minimal_metrics_request_parses_with_the_derived_step() {
-        let p = parse_metrics_params(
+        let parsed = parse_metrics_params(
             "q=%7B%7D%20%7C%20rate()&start=1700000000&end=1700003600",
             NOW_NS,
             MetricsForm::Range,
         )
         .unwrap();
-        assert_eq!(p.q.as_str(), "{} | rate()");
-        assert_eq!(p.start_ns, 1_700_000_000_000_000_000);
-        assert_eq!(p.end_ns, 1_700_003_600_000_000_000);
+        assert_eq!(parsed.q.as_str(), "{} | rate()");
+        assert_eq!(parsed.start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(parsed.end_ns, 1_700_003_600_000_000_000);
         // Fence D: 3600 s / 240 = 15 s, already a multiple of 5 s.
-        assert_eq!(p.step_ms, 15_000);
+        assert_eq!(parsed.step_ms, 15_000);
     }
 
     #[test]
     fn a_short_window_derives_the_fifty_millisecond_step_floor() {
         // Under one minute the derived step is a multiple of 50 ms, at
         // least 50 ms: 10 s / 240 is under 50 ms.
-        let p =
+        let parsed =
             parse_metrics_params("q=%7B%7D&start=100&end=110", NOW_NS, MetricsForm::Range).unwrap();
-        assert_eq!(p.step_ms, 50);
+        assert_eq!(parsed.step_ms, 50);
     }
 
     #[test]
     fn the_query_alias_key_is_accepted_and_q_wins_over_it() {
-        let p =
+        let parsed =
             parse_metrics_params("query=%7B%7D&start=1&end=2", NOW_NS, MetricsForm::Range).unwrap();
-        assert_eq!(p.q.as_str(), "{}");
-        let p = parse_metrics_params(
+        assert_eq!(parsed.q.as_str(), "{}");
+        let parsed = parse_metrics_params(
             "q=%7B%7D&query=%7B%20%7D&start=1&end=2",
             NOW_NS,
             MetricsForm::Range,
         )
         .unwrap();
-        assert_eq!(p.q.as_str(), "{}");
+        assert_eq!(parsed.q.as_str(), "{}");
     }
 
     // --- issue #284: the TraceQL expression cap, at the reference's
@@ -1477,13 +1526,13 @@ mod tests {
     /// Encodes every byte that is not an unreserved URL character, so the
     /// value survives `parse_pairs` unchanged (`&`, `=`, `+`, `%`, space,
     /// quotes and braces all matter here).
-    fn percent_encode_query_value(s: &str) -> String {
-        let mut out = String::with_capacity(s.len() * 3);
-        for b in s.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(b as char);
+    fn percent_encode_query_value(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() * 3);
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                out.push(byte as char);
             } else {
-                out.push_str(&format!("%{b:02X}"));
+                out.push_str(&format!("%{byte:02X}"));
             }
         }
         out
@@ -1774,11 +1823,11 @@ mod tests {
         // comfortably past the cap. Deliberately one conjunct, not many:
         // this test is about the cap's SCOPE, not about conjunct counts.
         let tags = format!("a%3D{}", "x".repeat(cap));
-        let p = parse_search_params(&format!("tags={tags}&start=1&end=2"))
+        let parsed = parse_search_params(&format!("tags={tags}&start=1&end=2"))
             .expect("legacy params carry no TraceQL expression to cap");
-        assert!(p.q.is_none());
+        assert!(parsed.q.is_none());
 
-        let compiled = super::super::legacy::compile_legacy(p.tags.as_deref(), None, None)
+        let compiled = super::super::legacy::compile_legacy(parsed.tags.as_deref(), None, None)
             .expect("logfmt compiles");
         assert!(
             compiled.len() > cap,
@@ -1829,13 +1878,13 @@ mod tests {
             ("60000ms", 60_000),
             ("5m", 300_000),
         ] {
-            let p = parse_metrics_params(
+            let parsed = parse_metrics_params(
                 &format!("q=%7B%7D&start=1&end=7201&step={raw}"),
                 NOW_NS,
                 MetricsForm::Range,
             )
             .unwrap_or_else(|e| panic!("step={raw} must be accepted, got {e}"));
-            assert_eq!(p.step_ms, expected_ms, "step={raw}");
+            assert_eq!(parsed.step_ms, expected_ms, "step={raw}");
         }
     }
 
@@ -1897,23 +1946,29 @@ mod tests {
 
     #[test]
     fn since_sets_the_default_start_and_yields_to_an_absolute_one() {
-        let p = parse_metrics_params("q=%7B%7D&since=1h", NOW_NS, MetricsForm::Range).unwrap();
-        assert_eq!((p.start_ns, p.end_ns), (NOW_NS - 3_600 * S_NS, NOW_NS));
-        let p = parse_metrics_params(
+        let parsed = parse_metrics_params("q=%7B%7D&since=1h", NOW_NS, MetricsForm::Range).unwrap();
+        assert_eq!(
+            (parsed.start_ns, parsed.end_ns),
+            (NOW_NS - 3_600 * S_NS, NOW_NS)
+        );
+        let parsed = parse_metrics_params(
             "q=%7B%7D&since=1h&start=1699999000",
             NOW_NS,
             MetricsForm::Range,
         )
         .unwrap();
-        assert_eq!((p.start_ns, p.end_ns), (1_699_999_000 * S_NS, NOW_NS));
-        let p = parse_metrics_params(
+        assert_eq!(
+            (parsed.start_ns, parsed.end_ns),
+            (1_699_999_000 * S_NS, NOW_NS)
+        );
+        let parsed = parse_metrics_params(
             "q=%7B%7D&since=1h&end=1699990000",
             NOW_NS,
             MetricsForm::Range,
         )
         .unwrap();
         assert_eq!(
-            (p.start_ns, p.end_ns),
+            (parsed.start_ns, parsed.end_ns),
             ((1_699_990_000 - 3_600) * S_NS, 1_699_990_000 * S_NS)
         );
         assert!(matches!(
@@ -1932,9 +1987,9 @@ mod tests {
                 ((1_699_990_000 - 3_600) * S_NS, 1_699_990_000 * S_NS),
             ),
         ] {
-            let p = parse_metrics_params(raw, NOW_NS, MetricsForm::Range)
+            let parsed = parse_metrics_params(raw, NOW_NS, MetricsForm::Range)
                 .unwrap_or_else(|e| panic!("{raw}: {e}"));
-            assert_eq!((p.start_ns, p.end_ns), want, "{raw}");
+            assert_eq!((parsed.start_ns, parsed.end_ns), want, "{raw}");
         }
     }
 
@@ -1945,9 +2000,10 @@ mod tests {
     #[test]
     fn metrics_windows_take_the_reference_defaults() {
         let window = |raw: &str| {
-            let p = parse_metrics_params(&format!("q=%7B%7D{raw}"), NOW_NS, MetricsForm::Range)
-                .unwrap_or_else(|e| panic!("{raw}: {e}"));
-            (p.start_ns, p.end_ns)
+            let parsed =
+                parse_metrics_params(&format!("q=%7B%7D{raw}"), NOW_NS, MetricsForm::Range)
+                    .unwrap_or_else(|e| panic!("{raw}: {e}"));
+            (parsed.start_ns, parsed.end_ns)
         };
         assert_eq!(window(""), (NOW_NS - 3_600 * S_NS, NOW_NS));
         assert_eq!(window("&start=1699999000"), (1_699_999_000 * S_NS, NOW_NS));
@@ -1983,13 +2039,13 @@ mod tests {
             window("&since=1h&start=1699999000"),
             (1_699_999_000 * S_NS, NOW_NS)
         );
-        let p = parse_metrics_params(
+        let parsed = parse_metrics_params(
             "q=%7B%7D&query=%7B%20%7D&start=1&end=2",
             NOW_NS,
             MetricsForm::Range,
         )
         .unwrap();
-        assert_eq!(p.q.as_str(), "{}");
+        assert_eq!(parsed.q.as_str(), "{}");
         for bad in ["1.5h", "1h1h", "30m1h", "-1h", "h"] {
             assert!(
                 matches!(
@@ -2022,13 +2078,13 @@ mod tests {
             (60_000, 1_000),
         ] {
             let end = base + width_ms * 1_000_000;
-            let p = parse_metrics_params(
+            let parsed = parse_metrics_params(
                 &format!("q=%7B%7D&start={base}&end={end}"),
                 NOW_NS,
                 MetricsForm::Range,
             )
             .unwrap();
-            assert_eq!(p.step_ms, want_ms, "a {width_ms} ms window");
+            assert_eq!(parsed.step_ms, want_ms, "a {width_ms} ms window");
         }
     }
 
@@ -2062,16 +2118,16 @@ mod tests {
     fn metrics_accepts_nanosecond_and_rfc3339_bounds() {
         // The metrics endpoints share the search surface's timestamp
         // grammar (one parser — code review round 1 on issue #59).
-        let p = parse_metrics_params(
+        let parsed = parse_metrics_params(
             "q=%7B%7D&start=1700000000000000000&end=2023-11-14T23:13:20Z",
             NOW_NS,
             MetricsForm::Range,
         )
         .unwrap();
-        assert_eq!(p.start_ns, 1_700_000_000_000_000_000);
-        assert_eq!(p.end_ns, 1_700_003_600_000_000_000);
+        assert_eq!(parsed.start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(parsed.end_ns, 1_700_003_600_000_000_000);
         // Derived step over the ns-precision window: 3600 s / 240 = 15 s.
-        assert_eq!(p.step_ms, 15_000);
+        assert_eq!(parsed.step_ms, 15_000);
     }
 
     #[test]
@@ -2079,18 +2135,18 @@ mod tests {
         // Width > i64::MAX in nanoseconds: the i128 derivation still
         // produces a sane positive step (the planner's cap then 422s the
         // request downstream — never a wrapped/negative step here).
-        let p = parse_metrics_params(
+        let parsed = parse_metrics_params(
             &format!("q=%7B%7D&start={}&end={}", i64::MIN, i64::MAX),
             NOW_NS,
             MetricsForm::Range,
         )
         .unwrap();
-        assert!(p.step_ms > 0);
+        assert!(parsed.step_ms > 0);
         // Fence D: the width over 240, rounded down to whole hours.
         let hour_ns = 3_600 * i128::from(S_NS);
         let per_point = i128::from(u64::MAX) / 240;
         assert_eq!(
-            i128::from(p.step_ms),
+            i128::from(parsed.step_ms),
             per_point / hour_ns * hour_ns / 1_000_000
         );
     }
@@ -2115,21 +2171,82 @@ mod tests {
 
     #[test]
     fn a_minimal_graph_request_parses_an_absolute_window() {
-        let p = parse_graph_params("start=1700000000&end=1700003600", NOW_NS).unwrap();
-        assert_eq!(p.start_ns, 1_700_000_000_000_000_000);
-        assert_eq!(p.end_ns, 1_700_003_600_000_000_000);
+        let parsed = parse_graph_params("start=1700000000&end=1700003600", NOW_NS).unwrap();
+        assert_eq!(parsed.start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(parsed.end_ns, 1_700_003_600_000_000_000);
     }
 
     #[test]
     fn graph_since_sets_the_default_start_and_yields_to_an_absolute_one() {
-        let p = parse_graph_params("since=1h", NOW_NS).unwrap();
-        assert_eq!((p.start_ns, p.end_ns), (NOW_NS - 3_600 * S_NS, NOW_NS));
-        let p = parse_graph_params("since=1d&start=1699999000", NOW_NS).unwrap();
-        assert_eq!((p.start_ns, p.end_ns), (1_699_999_000 * S_NS, NOW_NS));
+        let parsed = parse_graph_params("since=1h", NOW_NS).unwrap();
+        assert_eq!(
+            (parsed.start_ns, parsed.end_ns),
+            (NOW_NS - 3_600 * S_NS, NOW_NS)
+        );
+        let parsed = parse_graph_params("since=1d&start=1699999000", NOW_NS).unwrap();
+        assert_eq!(
+            (parsed.start_ns, parsed.end_ns),
+            (1_699_999_000 * S_NS, NOW_NS)
+        );
         assert!(matches!(
             parse_graph_params("since=soon", NOW_NS),
             Err(GraphParamError::InvalidSince(_))
         ));
+    }
+
+    /// Issue #870: every spelling the metrics route takes, when it is whole
+    /// minutes; an absent or empty `step` is none.
+    #[test]
+    fn a_graph_step_is_whole_minutes_in_the_metrics_spelling() {
+        let step_of = |raw: &str| {
+            parse_graph_params(&format!("start=1700000000&end=1700003600{raw}"), NOW_NS)
+                .map(|parsed| parsed.step)
+        };
+        assert_eq!(step_of("").unwrap(), None);
+        assert_eq!(step_of("&step=").unwrap(), None);
+        for (raw, minutes) in [
+            ("60", 1),
+            ("60s", 1),
+            ("60000ms", 1),
+            ("5m", 5),
+            ("+7m", 7),
+            ("1h30m", 90),
+            ("0.5h", 30),
+            ("24h", 1_440),
+        ] {
+            assert_eq!(
+                step_of(&format!("&step={}", raw.replace('+', "%2B"))).unwrap(),
+                GraphStep::from_ns(minutes * 60 * S_NS),
+                "{raw}"
+            );
+        }
+        for raw in ["90s", "0", "1d", "61", "9999999999h"] {
+            assert!(
+                matches!(step_of(&format!("&step={raw}")), Err(GraphParamError::InvalidStep(sent)) if sent == raw),
+                "{raw}"
+            );
+        }
+    }
+
+    /// Issue #870: 1,500 steps answer and one nanosecond more does not; the
+    /// step the refusal names is accepted.
+    #[test]
+    fn a_graph_window_holds_at_most_1500_steps() {
+        let start_ns = 1_700_000_000 * S_NS;
+        let width_ns = 1_500 * 60 * S_NS;
+        let request = |width_ns: i64, step: &str| {
+            parse_graph_params(
+                &format!("start={start_ns}&end={}&step={step}", start_ns + width_ns),
+                NOW_NS,
+            )
+        };
+        assert!(request(width_ns, "1m").is_ok());
+        assert!(matches!(
+            request(width_ns + 1, "1m"),
+            Err(GraphParamError::StepTooSmall { step_ns, minimum_ns })
+                if step_ns == 60 * S_NS && minimum_ns == 120 * S_NS
+        ));
+        assert!(request(width_ns + 1, "2m").is_ok());
     }
 
     #[test]
@@ -2142,8 +2259,8 @@ mod tests {
                 ((1_699_990_000 - 3_600) * S_NS, 1_699_990_000 * S_NS),
             ),
         ] {
-            let p = parse_graph_params(raw, NOW_NS).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
-            assert_eq!((p.start_ns, p.end_ns), want, "{raw:?}");
+            let parsed = parse_graph_params(raw, NOW_NS).unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+            assert_eq!((parsed.start_ns, parsed.end_ns), want, "{raw:?}");
         }
     }
 
@@ -2165,10 +2282,11 @@ mod tests {
 
     #[test]
     fn graph_accepts_nanosecond_and_rfc3339_bounds() {
-        let p = parse_graph_params("start=1700000000000000000&end=2023-11-14T23:13:20Z", NOW_NS)
-            .unwrap();
-        assert_eq!(p.start_ns, 1_700_000_000_000_000_000);
-        assert_eq!(p.end_ns, 1_700_003_600_000_000_000);
+        let parsed =
+            parse_graph_params("start=1700000000000000000&end=2023-11-14T23:13:20Z", NOW_NS)
+                .unwrap();
+        assert_eq!(parsed.start_ns, 1_700_000_000_000_000_000);
+        assert_eq!(parsed.end_ns, 1_700_003_600_000_000_000);
     }
 
     // -- tags params (issue #58, widened by #475) --------------------------
@@ -2234,8 +2352,8 @@ mod tests {
     fn tags_start_end_are_accepted_and_ignored_not_errors() {
         // The bounds parse away without effect: the catalog read is bounded
         // by the retention floor alone (docs/api.md §4.3).
-        let p = parse_tags_params("scope=span&start=100&end=200").unwrap();
-        assert_eq!(p.scope, TagScope::Attribute("span"));
+        let parsed = parse_tags_params("scope=span&start=100&end=200").unwrap();
+        assert_eq!(parsed.scope, TagScope::Attribute("span"));
     }
 
     #[test]
@@ -2403,7 +2521,7 @@ mod tests {
     // -- issue #478: the §4.3 range contract ---------------------------
 
     /// One second, in nanoseconds — the unit `parse_range_params` returns.
-    const S: i64 = 1_000_000_000;
+    const SECOND: i64 = 1_000_000_000;
 
     fn pairs(raw: &str) -> Vec<(String, String)> {
         parse_pairs(raw)
@@ -2419,12 +2537,7 @@ mod tests {
     /// span adds nothing.
     #[test]
     fn the_fetch_window_takes_both_bounds_or_neither() {
-        let ns = |s, e| {
-            Some(FetchWindow {
-                start_ns: s,
-                end_ns: e,
-            })
-        };
+        let ns = |start_ns, end_ns| Some(FetchWindow { start_ns, end_ns });
         for (raw, want) in [
             (None, None),
             (Some(""), None),
@@ -2522,7 +2635,7 @@ mod tests {
         // Row 2: zero-width — ACCEPTED here, rejected on /search.
         assert_eq!(
             parse_range_params(&pairs("start=100&end=100")).unwrap(),
-            Some((100 * S, 100 * S))
+            Some((100 * SECOND, 100 * SECOND))
         );
         assert!(
             parse_search_params("start=100&end=100").is_err(),
@@ -2533,7 +2646,7 @@ mod tests {
         // Row 3: ordinary.
         assert_eq!(
             parse_range_params(&pairs("start=100&end=101")).unwrap(),
-            Some((100 * S, 101 * S))
+            Some((100 * SECOND, 101 * SECOND))
         );
 
         // The two shared wordings, asserted as equalities against the
@@ -2576,17 +2689,17 @@ mod tests {
     /// supplied one is carried through unchanged.
     #[test]
     fn tag_values_params_substitute_the_lookback_only_when_no_range_is_supplied() {
-        let now = 1_700_000_000 * S;
-        let lookback = 24 * 3_600 * S;
+        let now = 1_700_000_000 * SECOND;
+        let lookback = 24 * 3_600 * SECOND;
 
-        let p = parse_tag_values_params("", now, lookback).unwrap();
-        assert_eq!(p.start_ns, now - lookback);
-        assert_eq!(p.end_ns, now);
-        assert_eq!(p.q, None);
+        let parsed = parse_tag_values_params("", now, lookback).unwrap();
+        assert_eq!(parsed.start_ns, now - lookback);
+        assert_eq!(parsed.end_ns, now);
+        assert_eq!(parsed.q, None);
 
-        let p = parse_tag_values_params("start=100&end=200", now, lookback).unwrap();
-        assert_eq!(p.start_ns, 100 * S);
-        assert_eq!(p.end_ns, 200 * S);
+        let parsed = parse_tag_values_params("start=100&end=200", now, lookback).unwrap();
+        assert_eq!(parsed.start_ns, 100 * SECOND);
+        assert_eq!(parsed.end_ns, 200 * SECOND);
     }
 
     /// `q` is carried verbatim and NEVER parsed here — including the
@@ -2594,12 +2707,12 @@ mod tests {
     /// `q` is the same as an absent one.
     #[test]
     fn a_half_typed_q_is_carried_through_rather_than_rejected() {
-        let now = 1_700_000_000 * S;
+        let now = 1_700_000_000 * SECOND;
         for raw_q in ["%7Bspan.http.status_code%3D", "garbage", "%7B"] {
-            let p = parse_tag_values_params(&format!("q={raw_q}"), now, S).unwrap();
-            assert!(p.q.is_some(), "{raw_q} must be carried, not rejected");
+            let parsed = parse_tag_values_params(&format!("q={raw_q}"), now, SECOND).unwrap();
+            assert!(parsed.q.is_some(), "{raw_q} must be carried, not rejected");
         }
-        assert_eq!(parse_tag_values_params("q=", now, S).unwrap().q, None);
+        assert_eq!(parse_tag_values_params("q=", now, SECOND).unwrap().q, None);
     }
 
     /// A range FAULT reaches the names routes too, so the same malformed

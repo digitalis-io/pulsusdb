@@ -6793,6 +6793,374 @@ async fn the_service_graph_pairs_both_branches() {
     );
 }
 
+/// The stepped answer over `[start, end)` as `client>server type` with its
+/// `startMs calls failed p50 p95 p99` steps, in order, and `truncated`.
+fn stepped_answer(port: u16, start: i64, end: i64, step: &str, ctx: &str) -> (Vec<String>, bool) {
+    let path = format!("/api/traces/v1/service_graph?start={start}&end={end}&step={step}");
+    let json = get(port, &path, ctx).json(ctx);
+    let edges = json["edges"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{ctx}: an edges array, got {json}"))
+        .iter()
+        .map(|entry| {
+            let steps: Vec<String> = entry["steps"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{ctx}: a steps array, got {json}"))
+                .iter()
+                .map(|step| {
+                    format!(
+                        "{} {} {} {} {} {}",
+                        step["startMs"],
+                        step["calls"],
+                        step["failed"],
+                        step["p50Ns"],
+                        step["p95Ns"],
+                        step["p99Ns"]
+                    )
+                })
+                .collect();
+            format!(
+                "{}>{} {}: {}",
+                entry["client"].as_str().unwrap_or_default(),
+                entry["server"].as_str().unwrap_or_default(),
+                entry["connectionType"].as_str().unwrap_or_default(),
+                steps.join(", ")
+            )
+        })
+        .collect();
+    (edges, json["truncated"] == true)
+}
+
+/// GS1 (issue #870): five calls over twenty minutes, by five-minute steps:
+/// paired from spans, half from totals and half from spans, and from totals
+/// alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stepped_service_graph_answers_per_step() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let port = 31_029;
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g870_s1")).await;
+    let _server = spawn_ready(port, &db);
+    let client = ch_data(&db).await;
+    stop_edges_view(&client).await;
+    ch_exec(&client, "TRUNCATE TABLE service_edges").await;
+    let anchor = fixture_anchor();
+    let calls: [(&str, &str, i64, i64, i64, bool); 6] = [
+        ("web", "checkout", 30_000, 30_500, 400, false),
+        ("checkout", "payments", 10_000, 11_000, 100, false),
+        // The client in the step before its server.
+        ("checkout", "payments", 299_000, 301_000, 200, true),
+        // The first millisecond of a step, and the last one before it.
+        ("checkout", "payments", 899_000, 899_999, 150, false),
+        ("checkout", "payments", 900_000, 900_000, 300, false),
+        // After the window's end.
+        ("checkout", "payments", 1_080_000, 1_081_000, 500, false),
+    ];
+    for (number, (from, to, client_ms, server_ms, latency_ms, failed)) in
+        calls.into_iter().enumerate()
+    {
+        let number = u8::try_from(number).expect("six calls");
+        let (trace, client_id) = (g_trace(0, 8, number), g_span_id(0, 1, number));
+        let caller = g_span(
+            trace,
+            client_id,
+            None,
+            SpanKind::Client,
+            anchor + client_ms * MILLI,
+            MILLI,
+            false,
+            vec![],
+        );
+        let callee = g_span(
+            trace,
+            g_span_id(0, 2, number),
+            Some(client_id),
+            SpanKind::Server,
+            anchor + server_ms * MILLI,
+            latency_ms * MILLI,
+            failed,
+            vec![],
+        );
+        ingest_resources(port, vec![(from, vec![caller]), (to, vec![callee])], "GS1");
+    }
+    let at = |minutes: i64| (anchor + minutes * MINUTE) / MILLI;
+    let step = |minutes: i64, calls: u64, failed: u64, latency_ms: i64| {
+        let latency = (latency_ms * MILLI) as f64;
+        format!(
+            "{} {calls} {failed} {latency:?} {latency:?} {latency:?}",
+            at(minutes)
+        )
+    };
+    let edge_of = |edge: &str, steps: &[String]| format!("{edge}: {}", steps.join(", "));
+    let end = anchor + 17 * MINUTE;
+    for (phase, marker) in [
+        ("from spans", None),
+        ("half from totals", Some(9)),
+        ("from totals", Some(19)),
+    ] {
+        if let Some(minute) = marker {
+            process_edges(&client, anchor - 6 * MINUTE, anchor + minute * MINUTE).await;
+            stop_edges_view(&client).await;
+        }
+        if phase == "from totals" {
+            drop_the_spans(&client).await;
+        }
+        let ctx = format!("GS1 {phase}");
+        let last = step(15, 1, 0, 300);
+        // The second window starts inside a step that has calls: the step
+        // keeps its own start. The minute it cuts is paired from spans, so
+        // it is not asked once they are gone.
+        let cut = (phase != "from totals").then_some(anchor + 5 * SEC);
+        for start in std::iter::once(anchor).chain(cut) {
+            assert_eq!(
+                stepped_answer(port, start, end, "5m", &ctx),
+                (
+                    vec![
+                        edge_of(
+                            "checkout>payments rpc",
+                            &[
+                                step(0, 1, 0, 100),
+                                step(5, 1, 1, 200),
+                                step(10, 1, 0, 150),
+                                last.clone()
+                            ]
+                        ),
+                        edge_of("web>checkout rpc", &[step(0, 1, 0, 400)]),
+                    ],
+                    false
+                ),
+                "{ctx} from {start}: every call once, in its server span's step"
+            );
+        }
+        let window = format!("/api/traces/v1/service_graph?start={anchor}&end={end}");
+        assert_eq!(
+            get(port, &format!("{window}&step="), &ctx).body,
+            get(port, &window, &ctx).body,
+            "{ctx}: an empty step is no step"
+        );
+        // A start inside a step: the step keeps its own start, and holds
+        // only the calls of the window. No step without calls is listed.
+        assert_eq!(
+            stepped_answer(port, anchor + 6 * MINUTE, end, "5m", &ctx).0,
+            vec![edge_of(
+                "checkout>payments rpc",
+                &[step(10, 1, 0, 150), last]
+            )],
+            "{ctx}: a cut first step"
+        );
+    }
+}
+
+/// GS2 (issue #870): over nine buckets of fixture G, half from totals and
+/// half from spans, each edge's steps add up to the answer without a step,
+/// whatever the step and the window's ends; and one step holding the whole
+/// window is that answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_steps_add_up_to_the_unstepped_answer() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let port = 31_030;
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g870_s2")).await;
+    let _server = spawn_ready(port, &db);
+    let client = ch_data(&db).await;
+    let anchor = fixture_anchor();
+    push_m1_data(port, anchor, "GS2");
+    process_edges(&client, anchor - 26 * MINUTE, anchor - 11 * MINUTE).await;
+    stop_edges_view(&client).await;
+    for (start, end) in [
+        (anchor - 35 * MINUTE, anchor + 10 * MINUTE),
+        (anchor - 35 * MINUTE + 40 * SEC, anchor + 41 * SEC),
+    ] {
+        let whole = graph_edges_of(port, start, end, "GS2 whole");
+        assert_eq!(whole.len(), 5, "GS2: fixture G's five edges");
+        // A step that holds the whole window: one of the two has no boundary
+        // in it, whatever the day.
+        let holds = |hours: &i64| {
+            let step_ns = hours * 60 * MINUTE;
+            start / step_ns == (end - 1) / step_ns
+        };
+        let whole_step = [20_000, 19_000].into_iter().find(holds);
+        let whole_step = format!("{}h", whole_step.expect("a step holds the window"));
+        for step in ["1m", "5m", "7m", &whole_step] {
+            let ctx = format!("GS2 [{start}, {end}) by {step}");
+            let path = format!("/api/traces/v1/service_graph?start={start}&end={end}&step={step}");
+            let json = get(port, &path, &ctx).json(&ctx);
+            let summed: Vec<Edge> = json["edges"]
+                .as_array()
+                .expect("edges")
+                .iter()
+                .map(|entry| {
+                    let steps = entry["steps"].as_array().expect("steps");
+                    let total = |field: &str| {
+                        steps
+                            .iter()
+                            .map(|step| step[field].as_u64().expect("a count"))
+                            .sum()
+                    };
+                    let text = |field: &str| entry[field].as_str().unwrap_or_default().to_string();
+                    let only = |field: &str| steps[0][field].as_f64().unwrap_or(f64::NAN);
+                    Edge {
+                        client: text("client"),
+                        server: text("server"),
+                        conn: text("connectionType"),
+                        calls: total("calls"),
+                        failed: total("failed"),
+                        quantiles: [only("p50Ns"), only("p95Ns"), only("p99Ns")],
+                    }
+                })
+                .collect();
+            if step == whole_step {
+                for entry in json["edges"].as_array().expect("edges") {
+                    let listed = entry["steps"].as_array().expect("steps").len();
+                    assert_eq!(listed, 1, "{ctx}: one step");
+                }
+                assert_edges(&summed, &whole, false, &ctx);
+                continue;
+            }
+            let counts = |edges: &[Edge]| -> Vec<(String, String, String, u64, u64)> {
+                edges
+                    .iter()
+                    .map(|entry| {
+                        let names = (&entry.client, &entry.server, &entry.conn);
+                        let (from, to, conn) = names;
+                        (
+                            from.clone(),
+                            to.clone(),
+                            conn.clone(),
+                            entry.calls,
+                            entry.failed,
+                        )
+                    })
+                    .collect()
+            };
+            assert_eq!(counts(&summed), counts(&whole), "{ctx}");
+            let minutes: i64 = step.trim_end_matches('m').parse().expect("minutes");
+            for entry in json["edges"].as_array().expect("edges") {
+                for listed in entry["steps"].as_array().expect("steps") {
+                    let at = listed["startMs"].as_i64().expect("startMs");
+                    assert_eq!(at % (minutes * MINUTE / MILLI), 0, "{ctx}: off the grid");
+                }
+            }
+        }
+    }
+}
+
+/// GS3 (issue #870): a day by minute keeps the 69 busiest edges: 70 edges
+/// are truncated and 69 are not, and the statement reads the rows the one
+/// without a step reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_day_by_minute_keeps_the_busiest_edges() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let port = 31_031;
+    let db = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_v2_it_g870_s3")).await;
+    let _server = spawn_ready(port, &db);
+    let client = ch_data(&db).await;
+    stop_edges_view(&client).await;
+    ch_exec(&client, "TRUNCATE TABLE service_edges").await;
+    let day = floor_to(now_ns(), NS_PER_DAY) - NS_PER_DAY;
+    let day_start = ch_time(day);
+    // Edge `n` has `n + 1` calls in each of 1,440 minutes; edge 0 only in
+    // the day's last minute.
+    ch_exec(
+        &client,
+        &format!(
+            "INSERT INTO service_edges SELECT '', {day_start} + intDiv(number, 70) * 60 AS m, m, 'svc-a', \
+             concat('svc-', leftPad(toString(number % 70 AS n), 2, '0')), 'rpc', n + 1, 0, \
+             arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(1000)]), 1 \
+             FROM numbers(100800) WHERE n > 0 OR number >= 100730"
+        ),
+    )
+    .await;
+    ch_exec(
+        &client,
+        &format!(
+            "INSERT INTO service_edges SELECT '', {day_start} + 240 + number * 300 AS m, m, '', '', '', 0, 0, \
+             arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(0)]), 1 \
+             FROM numbers(288)"
+        ),
+    )
+    .await;
+    let first: Vec<String> = (1..70).rev().map(|n| format!("svc-{n:02}")).collect();
+    let mut read = Vec::new();
+    for (step, end, truncated) in [
+        ("&step=1m", day + NS_PER_DAY, true),
+        ("&step=1m", day + NS_PER_DAY - MINUTE, false),
+        ("", day + NS_PER_DAY, false),
+    ] {
+        let ctx = format!("GS3 {step} to {end}");
+        let path = format!("/api/traces/v1/service_graph?start={day}&end={end}{step}");
+        let answer = get(port, &path, &ctx);
+        let json = answer.json(&ctx);
+        let edges = json["edges"].as_array().expect("edges");
+        assert_eq!(json["truncated"], truncated, "{ctx}");
+        if !step.is_empty() {
+            let servers: Vec<&str> = edges
+                .iter()
+                .map(|entry| entry["server"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(servers, first, "{ctx}: the busiest edges, in order");
+            for entry in edges {
+                let steps = entry["steps"].as_array().expect("steps").len() as i64;
+                assert_eq!(steps, (end - day) / MINUTE, "{ctx}: a step per minute");
+            }
+        }
+        let id = answer
+            .headers
+            .get("x-pulsus-query-id")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            statements_of(&client, &id).await.len(),
+            1,
+            "{ctx}: one statement"
+        );
+        read.push(
+            ch_count(
+                &client,
+                &format!(
+                    "SELECT read_rows AS n FROM system.query_log WHERE type = 'QueryFinish' \
+                     AND is_initial_query AND log_comment = '{id}'"
+                ),
+            )
+            .await,
+        );
+    }
+    assert_eq!(read[0], read[2], "GS3: a step reads no more rows: {read:?}");
+
+    // Half the day's rows as the budget, then 1 MiB as the memory ceiling:
+    // refused with and without a step, naming the setting.
+    let tight_port = 31_032;
+    for (variable, value, named) in [
+        (
+            "PULSUS_TRACEQL_SCAN_BUDGET_ROWS",
+            "50000",
+            "trace scan budget of 50000 rows exceeded",
+        ),
+        (
+            "PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES",
+            "1048576",
+            "reader.traceql_read_max_memory_bytes",
+        ),
+    ] {
+        let _tight = spawn_ready_with_env(tight_port, &db, &[(variable, value)]);
+        for step in ["", "&step=1m"] {
+            let end = day + NS_PER_DAY;
+            let path = format!("/api/traces/v1/service_graph?start={day}&end={end}{step}");
+            let answer = request(tight_port, "GET", &path, None, &[]).expect("GS3: reachable");
+            let body = String::from_utf8_lossy(&answer.body);
+            assert_eq!(answer.status, 422, "GS3 {variable}{step}: {body}");
+            assert!(body.contains(named), "GS3 {variable}{step}: {body}");
+        }
+    }
+}
+
 /// G2: two calls whose halves sit either side of a UTC midnight, 59.5 s
 /// apart, counted from spans and from totals of four runs across the day.
 #[tokio::test(flavor = "multi_thread")]

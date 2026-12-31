@@ -626,14 +626,14 @@ pub struct CaseClass {
 /// case builders actually embed in a query string (`{`, `}`, `"`, `=`,
 /// `~`, space) — not a general-purpose encoder (mirrors the server's own
 /// `percent_decode`'s "just enough" scope).
-fn enc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
+fn enc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -1575,7 +1575,18 @@ fn traces_graph_bad_since(req: &mut Req) {
     req.query = "since=soon".to_string();
 }
 
+fn traces_graph_bad_step(req: &mut Req) {
+    // Issue #870: the stored totals are per minute.
+    req.query.push_str("&step=90s");
+}
+
 const TRACES_GRAPH_CASES: &[CaseClass] = &[
+    CaseClass {
+        name: "bad_step",
+        build: traces_graph_bad_step,
+        expect_status: 400,
+        expect: ExpectedError::PlainText(PlainTextWriter::TempoFrontendResponse),
+    },
     CaseClass {
         name: "inverted_range",
         build: traces_graph_inverted_range,
