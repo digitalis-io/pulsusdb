@@ -8,8 +8,8 @@ use super::super::escape::ch_string;
 use super::super::predicate::{address_test, comparison_sql, label_test};
 use super::super::sql::{UnwrapConversion, reduced_conversion_columns};
 use super::{
-    CompiledDropKeep, CompiledLabelFilter, CompiledPipeline, CompiledStage, ERROR_LABEL,
-    LABEL_FILTER_ERROR, LfOp, PipelineError, UnitKind,
+    CompiledDropKeep, CompiledLabelFilter, CompiledPipeline, CompiledStage, ERROR_DETAILS_LABEL,
+    ERROR_LABEL, LABEL_FILTER_ERROR, LfOp, PipelineError, UnitKind,
 };
 use crate::querytext::ensure_len_fits;
 
@@ -22,16 +22,6 @@ pub(in crate::logql) enum RowStep {
     Set(&'static str, String),
     /// Adds a column.
     Add(String, String),
-}
-
-impl RowStep {
-    pub(in crate::logql) fn text_bytes(&self) -> usize {
-        match self {
-            RowStep::Keep(condition) => condition.len(),
-            RowStep::Set(column, value) => column.len() + value.len(),
-            RowStep::Add(name, value) => name.len() + value.len(),
-        }
-    }
 }
 
 /// The steps of an input's stages, in their order. Its line filters are not
@@ -55,9 +45,11 @@ pub(in crate::logql) fn steps_of(compiled: &CompiledPipeline) -> Result<Vec<RowS
                 {
                     steps.push(RowStep::Set("err", error_dropped(element)?));
                 }
-                let dropped = elements
-                    .iter()
-                    .filter(|element| !element.label.starts_with(ERROR_LABEL_PREFIX));
+                // As in the pipeline, these two names mean what a filter has
+                // set, and no label of the line.
+                let dropped = elements.iter().filter(|element| {
+                    element.label != ERROR_LABEL && element.label != ERROR_DETAILS_LABEL
+                });
                 if let Some(names) = pairs_named(dropped)? {
                     steps.push(labels_where(&format!("NOT ({names})")));
                 }
@@ -96,9 +88,6 @@ pub(in crate::logql) fn chosen_by(
         _ => unreachable!("a selection is compiled from one label filter"),
     }
 }
-
-/// The names that stand for a line's error, which is not among its labels.
-const ERROR_LABEL_PREFIX: &str = "__error";
 
 /// What a comparison with a number makes of a label whose text is none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

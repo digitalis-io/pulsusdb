@@ -46,7 +46,7 @@ Site	Literal	crates/pulsus-logql/tests/case_folding.rs:277	-	-	<a>	accept	accept
 Site	Literal	crates/pulsus-logql/tests/case_folding.rs:278	-	-	<a>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-logql/tests/snapshots.rs:957	-	-	<method> <path> <_> <status>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/charge.rs:549	-	-	, 	reject	reject	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/compare.rs:455	-	-	<a> b	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:479	-	-	<a> b	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/compile.rs:1517	-	-	<a>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/compile.rs:1921	-	-	<a>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:11649	-	-	<w> <v>	accept	accept	-	-	-

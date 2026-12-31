@@ -105,10 +105,7 @@ pub(in crate::logql) fn plan_compare(
             (chosen_by(&selection, &mut steps)?, None)
         }
     };
-    // Each step stands inside the next one, two lines indented by two.
-    let depth = steps.len() as u64;
-    let bytes: usize = steps.iter().map(RowStep::text_bytes).sum();
-    ensure_len_fits(bytes as u64 + 4 * depth * depth).map_err(ReadError::QueryTooBroad)?;
+    ensure_len_fits(bytes_of_the_steps(&steps)).map_err(ReadError::QueryTooBroad)?;
     Ok(ComparePlan {
         cover: cover_of(&scan)?,
         numbers: steps.iter().any(|step| matches!(step, RowStep::Add(..))),
@@ -118,6 +115,42 @@ pub(in crate::logql) fn plan_compare(
         by_text,
         line,
     })
+}
+
+/// How far to the right the rows stand in the statement.
+const ROWS_MARGIN: usize = 12;
+
+/// The line before the rows that a step is made around.
+fn opening(step: &RowStep) -> String {
+    let columns = match step {
+        RowStep::Keep(_) => "*".to_string(),
+        RowStep::Set(column, value) => format!("* REPLACE ({value} AS {column})"),
+        RowStep::Add(name, value) => format!("*, {value} AS {name}"),
+    };
+    format!("SELECT {columns} FROM (")
+}
+
+/// The line after them.
+fn closing(step: &RowStep) -> String {
+    match step {
+        RowStep::Keep(condition) => format!(") WHERE {condition}"),
+        RowStep::Set(..) | RowStep::Add(..) => ")".to_string(),
+    }
+}
+
+/// What the steps' own lines take in the statement, margins and line breaks
+/// with them, known before they are written. The rest of the statement is
+/// measured with it when it is sent.
+fn bytes_of_the_steps(steps: &[RowStep]) -> u64 {
+    steps
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(depth, step)| {
+            let margin = ROWS_MARGIN + 2 * depth;
+            (opening(step).len() + closing(step).len() + 2 * (margin + 1)) as u64
+        })
+        .sum()
 }
 
 /// The column that says whether the selection by the line holds.
@@ -165,7 +198,7 @@ impl ComparePlan {
         let (lo, hi) = self.cover.as_ref()?;
         let org = tenant.sql_literal();
         let streams = &self.scan.streams_table;
-        let rows = indented(&self.steps_over(&self.lines(&org, lo, hi)), 12);
+        let rows = indented(&self.steps_over(&self.lines(&org, lo, hi)), ROWS_MARGIN);
         let gap = gap(
             "all_ns / sumIf(all_ns, label = '') OVER ()",
             "all_no / sumIf(all_no, label = '') OVER ()",
@@ -255,22 +288,13 @@ FROM (
     fn steps_over(&self, rows: &str) -> String {
         let mut text = String::new();
         for (depth, step) in self.steps.iter().rev().enumerate() {
-            let columns = match step {
-                RowStep::Keep(_) => "*".to_string(),
-                RowStep::Set(column, value) => format!("* REPLACE ({value} AS {column})"),
-                RowStep::Add(name, value) => format!("*, {value} AS {name}"),
-            };
-            text.push_str(&indented(&format!("SELECT {columns} FROM ("), 2 * depth));
+            text.push_str(&indented(&opening(step), 2 * depth));
             text.push('\n');
         }
         text.push_str(&indented(rows, 2 * self.steps.len()));
         for (depth, step) in self.steps.iter().rev().enumerate().rev() {
             text.push('\n');
-            let end = match step {
-                RowStep::Keep(condition) => format!(") WHERE {condition}"),
-                RowStep::Set(..) | RowStep::Add(..) => ")".to_string(),
-            };
-            text.push_str(&indented(&end, 2 * depth));
+            text.push_str(&indented(&closing(step), 2 * depth));
         }
         text
     }
@@ -503,19 +527,46 @@ mod tests {
         }
     }
 
+    /// The statement of `query`, asked now.
+    fn statement_of(query: &str) -> Result<String, String> {
+        match planned(query, instant())? {
+            Plan::MetricBinary(MetricNode::Compare(ref plan)) => {
+                let tenant =
+                    pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+                Ok(plan.statement(&tenant).expect("there is something to read"))
+            }
+            _ => panic!("{query}: another plan"),
+        }
+    }
+
+    /// Every stage of the range stands inside the next one, further to the
+    /// right, so the text grows with the square of their number. As many as
+    /// fit are written; more are refused by the limit on every statement's
+    /// text, before they are written.
+    #[test]
+    fn a_statement_of_too_many_stages_is_refused_by_its_length() {
+        let many = |count: usize| {
+            let stages = "| drop a ".repeat(count);
+            format!(r#"compare({{service="checkout"}} {stages}[10m], level="error")"#)
+        };
+        let cap = crate::querytext::MAX_QUERY_TEXT_BYTES as usize;
+        let written = statement_of(&many(2_000)).expect("2,000 stages fit").len();
+        assert!((cap * 97 / 100..cap).contains(&written), "{written} bytes");
+        // For the stage at depth `d`, counted from the outermost: a line of
+        // 83 bytes and one of 1, each with its line break and a margin of
+        // 12 + 2d. Over 2,100 stages 2,100 * (86 + 24) + 4 * 2,203,950.
+        let refused = statement_of(&many(2_100)).expect_err("2,100 stages do not fit");
+        assert!(
+            refused.contains("rendered query text is 9046800 bytes"),
+            "{refused}"
+        );
+    }
+
     /// The statement of the first case, whole.
     #[test]
     fn the_statement_counts_every_label_of_every_line() {
         let query = r#"compare({service="checkout"}[10m], level="error")"#;
-        let sql = match planned(query, instant()) {
-            Ok(Plan::MetricBinary(MetricNode::Compare(ref plan))) => plan
-                .statement(
-                    &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
-                )
-                .expect("there is something to read"),
-            Ok(_) => panic!("{query}: another plan"),
-            Err(message) => panic!("{query}: {message}"),
-        };
+        let sql = statement_of(query).unwrap_or_else(|message| panic!("{query}: {message}"));
         assert_eq!(
             sql,
             r#"

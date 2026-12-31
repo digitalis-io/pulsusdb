@@ -1128,7 +1128,7 @@ fn made_lines(count: usize) -> Vec<Line> {
     (0..count)
         .map(|number| {
             let mut metadata = dice.some_of(METADATA);
-            metadata.extend(dice.some_of(&[("pod", &["x"])]));
+            metadata.extend(dice.some_of(&[("pod", &["x"]), ("__error_count", &["3"])]));
             Line {
                 ts: BASE + SECOND + number as i64 * 1_000_000,
                 stream: dice.some_of(&[
@@ -1205,7 +1205,7 @@ const LINE_FORMS: [&str; 23] = [
     r#"|= ip("2001:db8::1-2001:db8::ffff")"#,
 ];
 
-const STAGE_FORMS: [&str; 38] = [
+const STAGE_FORMS: [&str; 39] = [
     "",
     r#"| level="error""#,
     r#"| level!="error""#,
@@ -1238,6 +1238,7 @@ const STAGE_FORMS: [&str; 38] = [
     r#"| n > 1 | drop __error__="LabelFilterErr""#,
     r#"| n > 1 | drop __error__=~"JSON.*""#,
     r#"| n > 1 | drop __error__, version | __error__="""#,
+    r#"| drop __error_count"#,
     r#"| keep n | n > 1 | took > 1s"#,
     r#"| drop region | region_extracted="m""#,
     r#"|= "refused""#,
