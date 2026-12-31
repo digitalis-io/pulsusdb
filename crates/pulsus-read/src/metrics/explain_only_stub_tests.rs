@@ -3015,9 +3015,10 @@ mod split_lookup {
     /// Step 6.1 re-recorded both falls, 20 runs agreeing: (a) 26,449 →
     /// 25,161; (b) 27,212 → 25,957. Step 9c (a statement's settings built
     /// once, not copied to be sent): → 23,151; → 23,947. Step 10 (no list of
-    /// explained stages on a plain request): → 23,119; → 23,915.
-    const S3_5_HIT_PEAK: i64 = 23_119;
-    const S3_5_MIXED_PEAK: i64 = 23_915;
+    /// explained stages on a plain request): → 23,119; → 23,915. Issue #990
+    /// (a read's grouping, made before its rows): → 23,391; → 24,187.
+    const S3_5_HIT_PEAK: i64 = 23_391;
+    const S3_5_MIXED_PEAK: i64 = 24_187;
     /// S3-5 (c): the peak with the histogram scope built before the split,
     /// as the base builds it, 20 runs agreeing; built after the split, the
     /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
@@ -3233,10 +3234,12 @@ mod split_lookup {
     /// grown as texts of their own): count 5,373 → 5,337. Step 9c: counts
     /// 5,337 → 5,171 and 4,779 → 4,722. Step P5a: the pushed count 4,722 →
     /// 4,739, the three replica settings it is now sent with.
+    /// Issue #990, a read's grouping: phase 3 989,983 → 991,023; pushed peak
+    /// 64,352 → 64,488.
     const S3_7_ROUTED: Phased = Phased {
         count: 5_160,
         peak: 1_704_515,
-        phases: [24_656, 1_704_515, 989_983],
+        phases: [24_656, 1_704_515, 991_023],
         after_loop: 935_061,
     };
     // Step P8a2: the plain metric is sent beside its series' table and its
@@ -3247,8 +3250,8 @@ mod split_lookup {
     // 72 bytes at the peak, 176 for a pair, 168 where its series are looked up.
     const S3_7_PUSHED: Phased = Phased {
         count: 1_386,
-        peak: 64_352,
-        phases: [33_970, 33_286, 64_352],
+        peak: 64_488,
+        phases: [33_970, 33_286, 64_488],
         after_loop: 40_148,
     };
 
@@ -3443,29 +3446,31 @@ mod split_lookup {
     // Step P8a2 records them again. (d) is looked up first, as a range is, and
     // its series numbered: 464 allocations, peak 30,229, 8,324 held before,
     // and 3,484 in the second phase, in which its lookup is now sent.
+    // Issue #990, a read's grouping made before its rows: peaks +520 in (a),
+    // (c) and (f), +272 in (b), +136 in (d) and (e).
     const S3_10: [Phased; 6] = [
         Phased {
             count: 1_963,
-            peak: 100_566,
-            phases: [1_754, 1_870, 100_566],
+            peak: 101_086,
+            phases: [1_754, 1_870, 101_086],
             after_loop: 66_278,
         },
         Phased {
             count: 2_155,
-            peak: 111_937,
-            phases: [2_976, 3_092, 111_937],
+            peak: 112_209,
+            phases: [2_976, 3_092, 112_209],
             after_loop: 68_738,
         },
         Phased {
             count: 399,
-            peak: 28_769,
-            phases: [1_512, 1_628, 28_769],
+            peak: 29_289,
+            phases: [1_512, 1_628, 29_289],
             after_loop: 4_837,
         },
         Phased {
             count: 760,
-            peak: 25_513,
-            phases: [2_792, 21_678, 25_513],
+            peak: 25_649,
+            phases: [2_792, 21_678, 25_649],
             after_loop: 6_483,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
@@ -3479,16 +3484,16 @@ mod split_lookup {
         // match: 64 bytes in the first two phases, 48 held.
         Phased {
             count: 1_623,
-            peak: 96_113,
-            phases: [3_034, 3_150, 96_113],
+            peak: 96_249,
+            phases: [3_034, 3_150, 96_249],
             after_loop: 63_596,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
         Phased {
             count: 2_763,
-            peak: 1_759_366,
-            phases: [1_754, 1_870, 1_759_366],
+            peak: 1_759_886,
+            phases: [1_754, 1_870, 1_759_886],
             after_loop: 1_725_078,
         },
     ];
@@ -4450,29 +4455,31 @@ mod split_lookup {
     // (d) holds its numbers after the loop, 21,934 before.
     // Step P8b2: a pair's node has three empty lists of numbers more, 24
     // bytes: (b), (e), (g) and (h).
+    // Issue #990, a node's room for its selector's grouping: peaks +136 in
+    // (a), (c) and (d), +272 in (b), (g) and (h); (f), a read sent, +760.
     const T4_3: [Phased; 8] = [
         Phased {
             count: 1_409,
-            peak: 70_364,
-            phases: [33_769, 33_085, 70_364],
+            peak: 70_500,
+            phases: [33_769, 33_085, 70_500],
             after_loop: 43_047,
         },
         Phased {
             count: 2_470,
-            peak: 127_489,
-            phases: [65_605, 64_921, 127_489],
+            peak: 127_761,
+            phases: [65_605, 64_921, 127_761],
             after_loop: 91_449,
         },
         Phased {
             count: 1_712,
-            peak: 80_852,
-            phases: [33_882, 41_796, 80_852],
+            peak: 80_988,
+            phases: [33_882, 41_796, 80_988],
             after_loop: 52_976,
         },
         Phased {
             count: 2_381,
-            peak: 110_689,
-            phases: [3_034, 3_150, 110_689],
+            peak: 110_825,
+            phases: [3_034, 3_150, 110_825],
             after_loop: 81_284,
         },
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
@@ -4486,8 +4493,8 @@ mod split_lookup {
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
             count: 2_355,
-            peak: 69_493,
-            phases: [34_110, 33_426, 69_493],
+            peak: 70_253,
+            phases: [34_110, 33_426, 70_253],
             after_loop: 41_040,
         },
         // (g), (h), issue #989 step 8: two raw join sides of 6 and 16
@@ -4499,14 +4506,14 @@ mod split_lookup {
         // 13,309 (each side's list held until the node is staged).
         Phased {
             count: 530,
-            peak: 37_172,
-            phases: [5_941, 6_033, 37_172],
+            peak: 37_444,
+            phases: [5_941, 6_033, 37_444],
             after_loop: 7_729,
         },
         Phased {
             count: 630,
-            peak: 41_812,
-            phases: [9_001, 9_053, 41_812],
+            peak: 42_084,
+            phases: [9_001, 9_053, 42_084],
             after_loop: 12_029,
         },
     ];
@@ -5466,19 +5473,19 @@ mod split_lookup {
     const WHOLE_SB: [WholeWant; 2] = [
         want(
             None,
-            47_486,
-            48_527_415,
-            13_828_642,
-            [216_630, 208_746, 13_828_642],
+            51_453,
+            20_529_775,
+            6_389_350,
+            [216_630, 208_746, 6_389_350],
             358_712,
             "series=2000 points=28963 digest=0df9e3d13dfe2b84",
         ),
         want(
             Some("t2"),
-            47_486,
-            48_527_429,
-            13_828_642,
-            [216_630, 208_746, 13_828_642],
+            51_453,
+            20_529_789,
+            6_389_350,
+            [216_630, 208_746, 6_389_350],
             358_716,
             "series=2000 points=28963 digest=0f21e3071f7d40c4",
         ),
@@ -5561,22 +5568,28 @@ mod split_lookup {
     /// −1,896.
     /// Issue #989 step P8b2: A and AS bytes +72 over the whole request, in both
     /// tenants; count, phases, peak and live after the loop unchanged.
+    /// Issue #990: a sample is held once, in its series, as its row arrives:
+    /// SF's peak 61,637,860 → 33,949,128, SFS's 23,585,408 → 22,427,072,
+    /// SB's 13,828,642 → 6,389,350, and the bytes allocated less than half
+    /// for SF and SB; each series' list grows on its own, 563 to 3,967
+    /// allocations more. A and AS read no sample here: bytes +520, A's peak
+    /// +136.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             15_856,
-            25_852_510,
-            3_862_169,
-            [320_550, 312_666, 3_862_169],
+            25_853_030,
+            3_862_305,
+            [320_550, 312_666, 3_862_305],
             366_223,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             15_856,
-            25_852_546,
-            3_862_169,
-            [320_550, 312_666, 3_862_169],
+            25_853_066,
+            3_862_305,
+            [320_550, 312_666, 3_862_305],
             366_227,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
@@ -5585,7 +5598,7 @@ mod split_lookup {
         want(
             None,
             26_586,
-            12_369_310,
+            12_369_830,
             2_290_006,
             [217_650, 209_766, 2_290_006],
             334_523,
@@ -5594,7 +5607,7 @@ mod split_lookup {
         want(
             Some("t2"),
             26_586,
-            12_369_346,
+            12_369_866,
             2_290_006,
             [217_650, 209_766, 2_290_006],
             334_527,
@@ -5604,19 +5617,19 @@ mod split_lookup {
     const WHOLE_SF: [WholeWant; 2] = [
         want(
             None,
-            11_885,
-            214_379_116,
-            61_637_860,
-            [35_240, 34_156, 61_637_860],
+            12_448,
+            96_217_124,
+            33_949_128,
+            [35_240, 34_156, 33_949_128],
             52_706,
             "series=300 points=108300 digest=51ff48849a7e36c0",
         ),
         want(
             Some("t2"),
-            11_885,
-            214_379_130,
-            61_637_860,
-            [35_240, 34_156, 61_637_860],
+            12_448,
+            96_217_138,
+            33_949_128,
+            [35_240, 34_156, 33_949_128],
             52_710,
             "series=300 points=108300 digest=6729fcd5ea42fc60",
         ),
@@ -5624,19 +5637,19 @@ mod split_lookup {
     const WHOLE_SFS: [WholeWant; 2] = [
         want(
             None,
-            49_200,
-            67_471_547,
-            23_585_408,
-            [216_630, 208_746, 23_585_408],
+            53_167,
+            39_473_907,
+            22_427_072,
+            [216_630, 208_746, 22_427_072],
             358_712,
             "series=1999 points=27944 digest=f0ca643b8c66ed01",
         ),
         want(
             Some("t2"),
-            49_200,
-            67_471_561,
-            23_585_408,
-            [216_630, 208_746, 23_585_408],
+            53_167,
+            39_473_921,
+            22_427_072,
+            [216_630, 208_746, 22_427_072],
             358_716,
             "series=1999 points=27944 digest=a92d30db73cafce1",
         ),
@@ -10259,7 +10272,9 @@ mod split_lookup {
             /// parts joined, and at most 40 bytes at its peak. Step P8a2: each
             /// recorded again, 5 allocations more a pushed node; a level
             /// instant's series are numbered: 9,175 and 1,853 allocations
-            /// before, and 37,953 bytes held where it is kept.
+            /// before, and 37,953 bytes held where it is kept. Issue #990: a
+            /// read's grouping, 520 or 1,040 bytes more at the peak, 272 held;
+            /// a list of samples for each series, 9 allocations more in one.
             #[tokio::test]
             async fn t9b2_5_an_unsent_fallback_holds_no_text() {
                 use super::super::super::super::promql_recent::tests::alloc_meter;
@@ -10272,39 +10287,39 @@ mod split_lookup {
                 let mut failures = Vec::new();
                 for (name, count, peak, raw, want_held) in [
                     ("range kept", 1_506, 73_507, 0, 0),
-                    ("range F6", 1_877, 88_371, 0, 0),
-                    ("kept, the query raw", 2_320, 99_529, 75_217, 41_431),
+                    ("range F6", 1_886, 88_891, 0, 0),
+                    ("kept, the query raw", 2_320, 100_569, 75_489, 41_703),
                     (
                         "level instant kept, the query raw",
                         2_309,
-                        96_413,
-                        71_380,
-                        41_524,
+                        97_453,
+                        71_652,
+                        41_796,
                     ),
-                    ("names by regex F6", 3_191, 123_600, 0, 0),
+                    ("names by regex F6", 3_191, 124_120, 0, 0),
                     ("no name F6", 1_172, 31_951, 0, 0),
                     ("range, a small text limit", 1_874, 47_024, 0, 0),
-                    ("looked up, range F6", 1_178, 37_675, 0, 0),
+                    ("looked up, range F6", 1_178, 38_195, 0, 0),
                     (
                         "looked up and kept, the query raw",
                         1_633,
-                        56_468,
-                        34_440,
-                        5_803,
+                        57_508,
+                        34_712,
+                        6_075,
                     ),
                     (
                         "level instant looked up, the query raw",
                         1_623,
-                        53_341,
-                        30_592,
-                        5_884,
+                        54_381,
+                        30_864,
+                        6_156,
                     ),
                     (
                         "level instant kept, its lookup recorded, the query raw",
                         2_324,
-                        66_589,
-                        41_556,
-                        11_700,
+                        67_629,
+                        41_828,
+                        11_972,
                     ),
                 ] {
                     let mut case = cases()
@@ -10915,28 +10930,29 @@ mod split_lookup {
                 /// P8b: a join raw is 8 to 18 % more, its series matched and
                 /// numbered, and a level's 33 % less. Step P8a2: every form less;
                 /// an instant without a name is looked up first. Step P8b2: 24
-                /// bytes more a join, three empty lists of numbers.
+                /// bytes more a join, three empty lists of numbers. Issue #990:
+                /// room for a selector's grouping, 136 bytes each.
                 #[test]
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
                     for (name, statements, peak) in [
-                        ("listed instant", 1, 66518),
-                        ("listed instant, a small text limit", 1, 66518),
-                        ("groups instant", 1, 113068),
-                        ("groups instant, a small text limit", 1, 113068),
-                        ("no-name instant", 2, 27932),
-                        ("looked-up instant", 2, 27820),
-                        ("raw range", 1, 70382),
-                        ("raw range, a small text limit", 1, 70382),
-                        ("raw join", 1, 127507),
-                        ("level join kept", 1, 133161),
+                        ("listed instant", 1, 66654),
+                        ("listed instant, a small text limit", 1, 66654),
+                        ("groups instant", 1, 113204),
+                        ("groups instant, a small text limit", 1, 113204),
+                        ("no-name instant", 2, 28068),
+                        ("looked-up instant", 2, 27956),
+                        ("raw range", 1, 70518),
+                        ("raw range, a small text limit", 1, 70518),
+                        ("raw join", 1, 127779),
+                        ("level join kept", 1, 133433),
                         ("a join before an instant", 2, 170436),
                         ("a join before an instant, a small text limit", 2, 170436),
-                        ("two joins and a range", 3, 274230),
-                        ("four joins", 4, 438456),
-                        ("five joins", 5, 553529),
-                        ("nine joins", 9, 997418),
-                        ("a join, two ranges, four joins", 7, 654856),
+                        ("two joins and a range", 3, 274910),
+                        ("four joins", 4, 439544),
+                        ("five joins", 5, 554889),
+                        ("nine joins", 9, 999866),
+                        ("a join, two ranges, four joins", 7, 656488),
                     ] {
                         let mut case = cases()
                             .into_iter()
@@ -11237,6 +11253,8 @@ mod split_lookup {
                 /// nodes are awaited by another future. Step P8a2: an instant's
                 /// series are sent beside it: 193,376 bytes for twelve, 671,048
                 /// for forty, before. Step P8b2: 24 more for each join.
+                /// Issue #990: room for each selector's grouping, 520 to 530
+                /// bytes.
                 #[test]
                 fn t9b4_2_many_nodes_hold_no_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -11254,14 +11272,14 @@ mod split_lookup {
                     };
                     let mut failures = Vec::new();
                     for (name, query, statements, peak) in [
-                        ("twelve instants", of(12, &instant), 12, 214580),
-                        ("forty instants", of(40, &instant), 40, 738776),
-                        ("twelve looked up", of(12, &looked), 24, 182438),
-                        ("twelve ranges", of(12, &range), 12, 230288),
-                        ("forty ranges", of(40, &range), 40, 791276),
-                        ("twelve joins", of(12, &join), 12, 402640),
-                        ("forty joins", of(40, &join), 40, 1377452),
-                        ("thirty of three kinds", of(30, &any), 30, 718026),
+                        ("twelve instants", of(12, &instant), 12, 220820),
+                        ("forty instants", of(40, &instant), 40, 759960),
+                        ("twelve looked up", of(12, &looked), 24, 188678),
+                        ("twelve ranges", of(12, &range), 12, 236528),
+                        ("forty ranges", of(40, &range), 40, 812460),
+                        ("twelve joins", of(12, &join), 12, 415120),
+                        ("forty joins", of(40, &join), 40, 1419436),
+                        ("thirty of three kinds", of(30, &any), 30, 739210),
                     ] {
                         let case = Case {
                             series: 20,
@@ -11883,6 +11901,7 @@ mod split_lookup {
                 /// twelve and forty level instants +96 and +8 bytes, and forty
                 /// again raw +184: a staged node's room for its selector's
                 /// unsent read. Step P8b: a join is one statement.
+                /// Issue #990: room for each selector's grouping, 456 to 483 bytes.
                 #[test]
                 fn t9b7_2_no_outcome_holds_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -12004,7 +12023,7 @@ mod split_lookup {
                             false,
                             vec![(GRID, kept_row())],
                             40,
-                            [1405872, 1734110],
+                            [1442336, 1772734],
                         ),
                     ] {
                         let case = Case {
@@ -13189,7 +13208,8 @@ mod split_lookup {
 
                 /// **T9c-2**: each read that builds its own settings, over
                 /// `series` series, holds no more than step 9b-7's, to the byte
-                /// ([`held`]).
+                /// ([`held`]). Issue #990: its grouping, 440 bytes for two
+                /// statements.
                 #[test]
                 fn t9c_2_no_read_holds_more() {
                     let empty = || vec![("SELECT", Reply::Empty(paired_header()))];
@@ -13223,7 +13243,7 @@ mod split_lookup {
                         ),
                         ("two listed reads merged", 200, None, empty(), 1, 125539),
                         ("a fan-out", 200, None, empty(), 1, 123760),
-                        ("a fan-out in two", 200, Some(1_500), hists(), 2, 115035),
+                        ("a fan-out in two", 200, Some(1_500), hists(), 2, 115475),
                         ("a name-less read", 200, None, empty(), 1, 31229),
                     ] {
                         let case = more().into_iter().find(|c| c.name == name);
@@ -13580,9 +13600,59 @@ mod split_lookup {
                     );
                 }
 
+                /// Issue #990: what a request holds with no sample read, by
+                /// how many selectors one statement reads, and by how many
+                /// statements read a level. `today` is the figure before
+                /// samples were held once.
+                #[test]
+                fn a_read_costs_little_for_each_selector_and_statement() {
+                    let listed = |k: usize| format!("m offset {}m", k + 1);
+                    let level =
+                        |k: usize| format!("max_over_time(m[12m] offset {}m)", 12 * (k + 1));
+                    let of = |count: usize, member: &dyn Fn(usize) -> String| -> &'static str {
+                        let members: Vec<String> = (0..count).map(member).collect();
+                        Box::leak(members.join(" + ").into_boxed_str())
+                    };
+                    let empty = || vec![("SELECT", Reply::Empty(paired_header()))];
+                    let level_reply = || vec![(ROUTED, level_rows(0..20))];
+                    let mut failures = Vec::new();
+                    for (query, levels, routes, selectors, statements, today) in [
+                        (of(1, &listed), false, empty(), 1, 1, 31_343),
+                        (of(2, &listed), false, empty(), 2, 1, 32_933),
+                        (of(8, &listed), false, empty(), 8, 1, 105_000),
+                        (of(64, &listed), false, empty(), 64, 1, 855_424),
+                        (of(1, &level), true, level_reply(), 1, 1, 50_002),
+                        (of(8, &level), true, level_reply(), 8, 8, 212_551),
+                        (of(64, &level), true, level_reply(), 64, 64, 2_388_050),
+                    ] {
+                        let request = Case {
+                            series: 20,
+                            cache: 100_000,
+                            levels,
+                            ..case("selectors", query, routes)
+                        };
+                        let got = held(&request, &grid());
+                        let most = today + 1_400 * statements + 550 * selectors;
+                        println!(
+                            "{selectors} selectors, {statements} statements: {}",
+                            got.peak
+                        );
+                        if got.statements as i64 != statements || got.peak > most {
+                            failures.push(format!(
+                                "{selectors} selectors: {} statements, {} bytes, want \
+                                 {statements}, at most {most}",
+                                got.statements, got.peak
+                            ));
+                        }
+                    }
+                    assert!(failures.is_empty(), "{}", failures.join("\n"));
+                }
+
                 /// **T10-2**: requests over many series and many reads hold
                 /// no more than recorded here, plain and explained, to the byte
-                /// ([`held_as`]).
+                /// ([`held_as`]). Issue #990: a read's grouping, at most 1,385
+                /// bytes a statement; a level's rows and those read again raw
+                /// are held as samples, not rows.
                 #[test]
                 fn t10_2_no_request_holds_more() {
                     let empty = || vec![("SELECT", Reply::Empty(paired_header()))];
@@ -13656,7 +13726,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [68_943, 75_802],
+                            [69_639, 76_498],
                         ),
                         (
                             "in parts",
@@ -13686,7 +13756,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [123_497, 142_657],
+                            [123_769, 142_657],
                         ),
                         (
                             "a pair declined",
@@ -13696,7 +13766,7 @@ mod split_lookup {
                             Some(12_000),
                             counted(),
                             3,
-                            [129_219, 138_228],
+                            [129_219, 139_508],
                         ),
                         (
                             "a pair declined",
@@ -13706,7 +13776,7 @@ mod split_lookup {
                             Some(12_000),
                             counted(),
                             4,
-                            [278_582, 287_003],
+                            [278_854, 287_275],
                         ),
                         (
                             "fan-out",
@@ -13716,7 +13786,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [121_430, 132_801],
+                            [121_902, 133_273],
                         ),
                         (
                             "fan-out",
@@ -13736,7 +13806,7 @@ mod split_lookup {
                             Some(1_500),
                             hists(),
                             2,
-                            [112_705, 123_579],
+                            [115_475, 126_349],
                         ),
                         (
                             "name-less",
@@ -13746,7 +13816,7 @@ mod split_lookup {
                             None,
                             empty(),
                             1,
-                            [28_833, 33_345],
+                            [29_305, 33_829],
                         ),
                         (
                             "routed",
@@ -13756,7 +13826,7 @@ mod split_lookup {
                             None,
                             level(20),
                             1,
-                            [50_050, 54_709],
+                            [44_992, 49_651],
                         ),
                         (
                             "routed",
@@ -13766,7 +13836,7 @@ mod split_lookup {
                             None,
                             level(200),
                             1,
-                            [334_980, 347_559],
+                            [252_317, 264_896],
                         ),
                         (
                             "routed",
@@ -13776,7 +13846,7 @@ mod split_lookup {
                             None,
                             level(2),
                             1,
-                            [1_866_001, 2_133_780],
+                            [1_866_473, 2_134_252],
                         ),
                         (
                             "forty routed",
@@ -13786,7 +13856,7 @@ mod split_lookup {
                             None,
                             level(20),
                             40,
-                            [1_237_306, 1_882_160],
+                            [1_255_730, 1_900_584],
                         ),
                         (
                             "one routed again raw",
@@ -13796,7 +13866,7 @@ mod split_lookup {
                             None,
                             raw(),
                             3,
-                            [99_463, 117_782],
+                            [100_407, 118_726],
                         ),
                         (
                             "one read again raw, answered",
@@ -13806,7 +13876,7 @@ mod split_lookup {
                             None,
                             raw_answered(),
                             3,
-                            [3_377_889, 3_402_111],
+                            [1_304_441, 1_328_663],
                         ),
                         (
                             "forty routed again raw",
@@ -13816,7 +13886,7 @@ mod split_lookup {
                             None,
                             raw(),
                             81,
-                            [1_266_450, 1_930_369],
+                            [1_285_346, 1_949_265],
                         ),
                     ] {
                         let request = Case {

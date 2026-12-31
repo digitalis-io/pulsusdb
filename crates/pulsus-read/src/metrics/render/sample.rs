@@ -174,7 +174,7 @@ pub fn sample_fetch_subquery(
 /// name-less/regex-`__name__` selector's whole resolved ID set,
 /// `fingerprint IN (<matched IDs>)` — the key column after the tenant,
 /// never a global unfiltered sample scan. An ID names one series (issue
-/// #623), so rows group by ID ([`super::super::sample_rows::MultiSampleRow`]) and
+/// #623), so rows group by ID ([`super::super::sample_rows::SampleRow`]) and
 /// take their names from the resolution.
 pub fn sample_fetch_multi(
     tenant: &Tenant,
