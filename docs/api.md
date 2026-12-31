@@ -874,7 +874,7 @@ GET /api/logs/v1/query?query=compare({service="checkout"}[10m], level="error")&t
 | | |
 |---|---|
 | The selection | a label filter (`level="error"`, `took > 1s and region="eu"`, `addr=ip("10.0.0.0/8")`) or one line filter (`\|= "bank timeout"`, `\|~ "(?i)refused"`, `!= word("ok")`) |
-| What is compared | every stream label and every structured metadata pair of a line, as the stages before the range leave them. A pair a line is stored with under the name `__error__` is compared like any other, but in a filter or in `drop` that name means the mark a filter has set (see below), not the stored pair |
+| What is compared | every stream label and every structured metadata pair of a line, as the stages before the range leave them. A pair a line is stored with under the name `__error__` is compared like any other, but in a string matcher or in `drop` that name means the mark a filter has set (see below), not the stored pair |
 | The share | of the lines on one side, the part that has the value, from 0 to 1. Both series are always there, with `0` where a side has none |
 | What is kept | values whose two shares are at least 0.01 apart; at most 10 of one label and 100 in all, those furthest apart. A range query chooses them once, over all its steps |
 | The order | an instant answer has the greatest difference first when `compare` is the outermost function. Further out the order is kept where that of `sort` is |
