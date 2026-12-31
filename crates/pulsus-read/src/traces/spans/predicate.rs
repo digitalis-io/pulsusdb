@@ -1437,13 +1437,16 @@ impl<'a> Compiler<'a> {
             };
         }
         let mut fields = 0usize;
-        let Some(l) = self.side_arms(lhs, 1, &mut fields)? else {
+        let Some(mut l) = self.side_arms(lhs, 1, &mut fields)? else {
             return Ok("false".to_string());
         };
-        let Some(r) = self.side_arms(rhs, 2, &mut fields)? else {
+        let Some(mut r) = self.side_arms(rhs, 2, &mut fields)? else {
             return Ok("false".to_string());
         };
-        let body = field_terms(&l, op, &r);
+        let terms = chosen_terms(&l, op, &r);
+        l.place_condition(&terms, |term| term.left);
+        r.place_condition(&terms, |term| term.right);
+        let body = write_terms(&terms, &l, op, &r);
         if !self.occurrences.is_empty() {
             return Ok(self.occurrence_build(op, &l, &r, body));
         }
@@ -1712,9 +1715,10 @@ impl<'a> Compiler<'a> {
             | FieldExpr::Exists { .. } => {
                 // Two-valued, as every predicate this compiler emits: a
                 // span lacking the operand compares as `false`.
-                let b = self.render_expr(side)?;
+                let text = self.render_expr(side)?;
                 Ok(Some(Arms {
-                    b: Some(format!("({b})")),
+                    b: Some(format!("b{n}")),
+                    condition: Some(format!("({text})")),
                     ..Arms::default()
                 }))
             }
@@ -2647,6 +2651,9 @@ struct Arms {
     types: Option<String>,
     s_on_span_row: bool,
     binds: Vec<(String, String)>,
+    /// A boolean-valued side's text, until [`Arms::place_condition`] puts
+    /// it where it belongs; `b` is then its variable.
+    condition: Option<String>,
 }
 
 impl Arms {
@@ -2670,6 +2677,7 @@ impl Arms {
             types: None,
             s_on_span_row: false,
             binds: Vec::new(),
+            condition: None,
         }
     }
 
@@ -2694,6 +2702,7 @@ impl Arms {
             types: Some(format!("tupleElement({q}, 3)")),
             s_on_span_row: false,
             binds: vec![(var.to_string(), resource_value(q))],
+            condition: None,
         }
     }
 
@@ -2714,6 +2723,39 @@ impl Arms {
     fn gate(&self, read: Read) -> Option<String> {
         let types = self.types.as_deref()?;
         Some(format!("has({types}, '{}')", read.type_name()))
+    }
+
+    /// Puts a boolean-valued side's text in the statement once: at the one
+    /// term that reads it, or bound to its variable when several do.
+    /// `side` picks this side's arm of a term, so the count is the chosen
+    /// terms' own and not a forecast of them.
+    fn place_condition(&mut self, terms: &[Term], side: impl Fn(&Term) -> Arm) {
+        let Some(text) = self.condition.take() else {
+            return;
+        };
+        let reads = terms
+            .iter()
+            .filter(|term| side(term) == Arm::Scalar(Class::Bool))
+            .count();
+        if reads < 2 {
+            self.b = Some(text);
+        } else {
+            self.binds.extend(self.b.clone().map(|var| (var, text)));
+        }
+    }
+
+    fn read(&self, arm: Arm) -> Option<&str> {
+        match arm {
+            Arm::Scalar(class) => self.scalar(class),
+            Arm::Array(element) => self.array(element),
+        }
+    }
+
+    fn arm_gate(&self, arm: Arm) -> Option<String> {
+        match arm {
+            Arm::Scalar(class) => self.scalar_gate(class),
+            Arm::Array(element) => self.array_gate(element),
+        }
     }
 
     fn scalar(&self, class: Class) -> Option<&str> {
@@ -2874,60 +2916,97 @@ fn gated(term: String, left: Option<String>, right: Option<String>) -> String {
 /// type, where the term is false anyway — but it is a constant, so the
 /// engine folds every term no resource row can satisfy.
 fn field_terms(l: &Arms, op: ComparisonOp, r: &Arms) -> String {
-    let sym = sql_op(op).expect("the caller has already excluded the regex operators");
+    write_terms(&chosen_terms(l, op, r), l, op, r)
+}
+
+/// What a term reads of one side: its value of a class, or the elements of
+/// its array of a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    Scalar(Class),
+    Array(Class),
+}
+
+impl Arm {
+    fn class(self) -> Class {
+        match self {
+            Arm::Scalar(class) | Arm::Array(class) => class,
+        }
+    }
+}
+
+/// One term of a comparison, by the arm it reads of each side.
+#[derive(Debug, Clone, Copy)]
+struct Term {
+    left: Arm,
+    right: Arm,
+}
+
+/// The terms of `l op r`: values against values, then the array on the
+/// right, then the array on the left. The one place terms are chosen;
+/// [`write_terms`] writes these and [`Arms::place_condition`] counts them.
+fn chosen_terms(l: &Arms, op: ComparisonOp, r: &Arms) -> Vec<Term> {
     let ordered = !matches!(op, ComparisonOp::Eq | ComparisonOp::Neq);
+    let scalars = SCALAR_PAIRS.map(|(left, right)| (Arm::Scalar(left), Arm::Scalar(right)));
+    let right_arrays =
+        ARRAY_PAIRS.map(|(class, element)| (Arm::Scalar(class), Arm::Array(element)));
+    let left_arrays = ARRAY_PAIRS.map(|(class, element)| (Arm::Array(element), Arm::Scalar(class)));
+    scalars
+        .into_iter()
+        .chain(right_arrays)
+        .chain(left_arrays)
+        .filter(|(left, right)| {
+            !ordered || (left.class().is_ordered() && right.class().is_ordered())
+        })
+        .filter(|(left, right)| l.read(*left).is_some() && r.read(*right).is_some())
+        .map(|(left, right)| Term { left, right })
+        .collect()
+}
+
+/// `terms` as SQL, ORed, or `false` when there is none.
+fn write_terms(terms: &[Term], l: &Arms, op: ComparisonOp, r: &Arms) -> String {
+    let sym = sql_op(op).expect("the caller has already excluded the regex operators");
     let coalesced = l.nullable || r.nullable;
-    let mut terms = Vec::new();
-    for (lc, rc) in SCALAR_PAIRS {
-        if ordered && !lc.is_ordered() {
-            continue;
-        }
-        let (Some(a), Some(b)) = (l.scalar(lc), r.scalar(rc)) else {
-            continue;
-        };
-        let c = format!("{} {sym} {}", pair_side(lc, rc, a), pair_side(rc, lc, b));
-        let term = if coalesced {
-            format!("coalesce({c}, false)")
-        } else {
-            c
-        };
-        terms.push(gated(term, l.scalar_gate(lc), r.scalar_gate(rc)));
-    }
-    // The array on the right, then the array on the left.
-    for (c, e) in ARRAY_PAIRS {
-        if ordered && !c.is_ordered() {
-            continue;
-        }
-        if let (Some(scalar), Some(array)) = (l.scalar(c), r.array(e)) {
-            let term = array_term(
-                op,
-                sym,
-                &pair_side(c, e, scalar),
-                &pair_side(e, c, "x"),
-                array,
-            );
-            terms.push(gated(term, l.scalar_gate(c), r.array_gate(e)));
-        }
-    }
-    for (c, e) in ARRAY_PAIRS {
-        if ordered && !c.is_ordered() {
-            continue;
-        }
-        if let (Some(array), Some(scalar)) = (l.array(e), r.scalar(c)) {
-            let term = array_term(
-                op,
-                sym,
-                &pair_side(e, c, "x"),
-                &pair_side(c, e, scalar),
-                array,
-            );
-            terms.push(gated(term, l.array_gate(e), r.scalar_gate(c)));
-        }
-    }
-    if terms.is_empty() {
+    let written: Vec<String> = terms
+        .iter()
+        .filter_map(|term| {
+            let (left, right) = (l.read(term.left)?, r.read(term.right)?);
+            let (left_class, right_class) = (term.left.class(), term.right.class());
+            let text = match (term.left, term.right) {
+                (Arm::Scalar(_), Arm::Scalar(_)) => {
+                    let compared = format!(
+                        "{} {sym} {}",
+                        pair_side(left_class, right_class, left),
+                        pair_side(right_class, left_class, right)
+                    );
+                    if coalesced {
+                        format!("coalesce({compared}, false)")
+                    } else {
+                        compared
+                    }
+                }
+                (_, Arm::Array(_)) => array_term(
+                    op,
+                    sym,
+                    &pair_side(left_class, right_class, left),
+                    &pair_side(right_class, left_class, "x"),
+                    right,
+                ),
+                (Arm::Array(_), _) => array_term(
+                    op,
+                    sym,
+                    &pair_side(left_class, right_class, "x"),
+                    &pair_side(right_class, left_class, right),
+                    left,
+                ),
+            };
+            Some(gated(text, l.arm_gate(term.left), r.arm_gate(term.right)))
+        })
+        .collect();
+    if written.is_empty() {
         "false".to_string()
     } else {
-        format!("({})", terms.join(" OR "))
+        format!("({})", written.join(" OR "))
     }
 }
 
@@ -3134,6 +3213,7 @@ fn element_arms(var: &str) -> Arms {
         types: None,
         s_on_span_row: false,
         binds: Vec::new(),
+        condition: None,
     }
 }
 
