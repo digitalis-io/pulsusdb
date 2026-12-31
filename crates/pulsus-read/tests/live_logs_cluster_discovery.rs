@@ -1321,3 +1321,116 @@ async fn the_example_is_one_statement_over_split_placement() {
     }
     assert_eq!(logged.len(), 1, "one statement: {logged:#?}");
 }
+
+/// One shard's own read of the rollup for a request.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug)]
+struct ShardReadRow {
+    projections: Vec<String>,
+    read_rows: u64,
+}
+
+/// **Issue #1108: a label list reads the rollup in time order on every
+/// shard.** Each shard holds 300 streams of its own for each tenant with a
+/// rollup row every 30 s for a day, in one part: 864,000 rows a tenant, 9,000
+/// of them in the fifteen minutes asked for. Ten more streams a shard are
+/// quiet after the day's first hour. The stream index lies whole on shard 1.
+///
+/// The initiator reads its own rollup inside the request's statement and the
+/// other shard in one it is sent; each must log the projection `by_time`.
+#[tokio::test]
+async fn a_label_list_reads_the_rollup_in_time_order_on_every_shard() {
+    skip_unless_live!();
+    let split = split_fixture(pulsus_testkit::test_db(
+        "pulsus_read_it_logs_cluster_label_list",
+    ))
+    .await;
+    const DAY_NS: i64 = 86_400_000_000_000;
+    let day = (split.ts.div_euclid(DAY_NS) - 1) * DAY_NS;
+    let month = month_of(day);
+    for name in ["", "t1"] {
+        for (shard, client) in [("a", &split.shard1), ("b", &split.shard2)] {
+            let stream = format!("toUInt128(cityHash64('{name}{shard}', number % 310))");
+            insert_on(
+                client,
+                &format!(
+                    "INSERT INTO log_metrics_5s (org_id, fingerprint, bucket_ns, count, bytes) \
+                     SELECT '{name}', {stream}, {day} + intDiv(number, 310) * 30000000000, 1, 1 \
+                     FROM numbers(310 * 2880) \
+                     WHERE number % 310 < 300 OR intDiv(number, 310) < 120"
+                ),
+            )
+            .await;
+            insert_on(
+                &split.shard1,
+                &format!(
+                    "INSERT INTO log_streams_idx (org_id, month, key, val, fingerprint) \
+                     SELECT '{name}', toDate({month}), 'unit', \
+                     concat('{shard}', leftPad(toString(number), 3, '0')), {stream} \
+                     FROM numbers(310)"
+                ),
+            )
+            .await;
+        }
+    }
+    for client in [&split.shard1, &split.shard2] {
+        exec_on(client, "OPTIMIZE TABLE log_metrics_5s FINAL").await;
+    }
+
+    let bounds = TimeBounds {
+        start_ns: day + DAY_NS / 2,
+        end_ns: day + DAY_NS / 2 + 900_000_000_000 - 1,
+    };
+    let want: Vec<String> = ["a", "b"]
+        .iter()
+        .flat_map(|shard| (0..300).map(move |stream| format!("{shard}{stream:03}")))
+        .collect();
+    let mut wrong = Vec::new();
+    for name in ["", "t1"] {
+        let header = (!name.is_empty()).then(|| http::HeaderValue::from_static(name));
+        let comment = format!("label-list-{}", uuid::Uuid::new_v4().simple());
+        let engine = LogQlEngine::new(
+            ChClient::new(shard1_config(&split.db))
+                .await
+                .expect("connect the engine's client"),
+            engine_config(&split.db),
+            pulsus_model::Tenant::from_header(header.as_ref(), false).expect("a tenant"),
+        )
+        .with_query_log_comment(comment.clone());
+        let values = engine
+            .label_values("unit", None, bounds)
+            .await
+            .unwrap_or_else(|e| panic!("label values of '{name}': {e}"));
+        if values.items != want {
+            wrong.push(format!("'{name}' answers {:?}", values.items));
+        }
+        let filter = format!("log_comment = '{comment}'");
+        settle_query_log(&[&split.shard1, &split.shard2], &filter, 2).await;
+        for (shard, client) in [("shard 1", &split.shard1), ("shard 2", &split.shard2)] {
+            let mut stream = client
+                .query_stream::<ShardReadRow>(
+                    &format!(
+                        "SELECT projections, read_rows FROM system.query_log \
+                         WHERE {filter} AND type = 'QueryFinish' \
+                         AND has(tables, '{}.log_metrics_5s')",
+                        split.db
+                    ),
+                    &QuerySettings::new(),
+                )
+                .await
+                .expect("read system.query_log");
+            let mut reads = Vec::new();
+            while let Some(row) = stream.next().await {
+                reads.push(row.expect("decode the shard's read"));
+            }
+            let in_time_order = matches!(
+                reads.as_slice(),
+                [read] if read.projections.iter().any(|used| used.ends_with(".by_time"))
+            );
+            if !in_time_order {
+                wrong.push(format!("{shard} reads for '{name}': {reads:?}"));
+            }
+        }
+    }
+    split.teardown(&[]).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

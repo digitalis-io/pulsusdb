@@ -887,9 +887,8 @@ pub fn activity_lower_bucket_ns(start_ns: i64, rollup_res_ns: u64) -> i64 {
 /// it reads PK point ranges; unscoped, only the `bucket_ns` range and the
 /// daily partitions bound it.
 ///
-/// `DISTINCT` on the PK prefix is a streaming distinct and is load-bearing:
-/// without it the result carries one row per bucket per stream. The lower
-/// bound is [`activity_lower_bucket_ns`], NOT `start_ns` — see that function.
+/// One row per stream by `GROUP BY`: `DISTINCT` keeps the server off `by_time`
+/// (issue #1108). The lower bound is [`activity_lower_bucket_ns`], NOT `start_ns`.
 pub fn active_fingerprints(
     tenant: &Tenant,
     rollup_table: &str,
@@ -900,7 +899,7 @@ pub fn active_fingerprints(
     let TimeWindow { start_ns, end_ns } = window;
     let lower = activity_lower_bucket_ns(start_ns, rollup_res_ns);
     let mut sql = format!(
-        "SELECT DISTINCT fingerprint FROM {rollup_table} WHERE org_id = {} AND ",
+        "SELECT fingerprint FROM {rollup_table} WHERE org_id = {} AND ",
         tenant.sql_literal()
     );
     match scope {
@@ -913,6 +912,7 @@ pub fn active_fingerprints(
         }
     }
     sql.push_str(&format!("bucket_ns >= {lower} AND bucket_ns <= {end_ns}"));
+    sql.push_str(" GROUP BY fingerprint");
     sql
 }
 
@@ -3451,7 +3451,7 @@ mod tests {
         end_ns: 1_751_331_600_000_000_000,
     };
     const RES_5S: u64 = 5_000_000_000;
-    const ACTIVE_ALL: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000";
+    const ACTIVE_ALL: &str = "SELECT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
     /// The discovery scope every builder test below renders (issue #399):
     /// the test constants above, unscoped unless `stage1_sql` is set.
@@ -3475,7 +3475,7 @@ mod tests {
                 &discovery_scope(None),
                 LIMIT
             ),
-            "SELECT DISTINCT key AS name\nFROM log_streams_idx\nWHERE org_id = '' AND month = '2026-07-01'\n  AND fingerprint GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000)\nORDER BY name\nLIMIT 100001"
+            "SELECT DISTINCT key AS name\nFROM log_streams_idx\nWHERE org_id = '' AND month = '2026-07-01'\n  AND fingerprint GLOBAL IN (SELECT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint)\nORDER BY name\nLIMIT 100001"
         );
     }
 
@@ -3542,26 +3542,25 @@ mod tests {
     /// rather than beside it.
     #[test]
     fn every_discovery_builder_nests_the_activity_read() {
-        let t = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
         let months = [month_literal(2026, 7)];
         let pos = [
             crate::logql::predicate::index_positive_branch("app", Some("api"), &[])
                 .expect("renders"),
         ];
-        let s1 = stage1(&t, "log_streams_idx", &months, &pos, &[]);
-        const ACTIVITY: &str =
-            "fingerprint GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s";
+        let s1 = stage1(&tenant, "log_streams_idx", &months, &pos, &[]);
+        const ACTIVITY: &str = "fingerprint GLOBAL IN (SELECT fingerprint FROM log_metrics_5s";
         for stage1_sql in [None, Some(s1.as_str())] {
             let scope = discovery_scope(stage1_sql);
             for (name, sql) in [
                 (
                     "label_names",
-                    label_names(&t, "log_streams_idx", &months, &scope, LIMIT),
+                    label_names(&tenant, "log_streams_idx", &months, &scope, LIMIT),
                 ),
                 (
                     "label_values",
                     label_values(
-                        &t,
+                        &tenant,
                         "log_streams_idx",
                         &months,
                         &literal("env"),
@@ -3571,7 +3570,7 @@ mod tests {
                 ),
                 (
                     "detected_labels",
-                    detected_labels(&t, "log_streams_idx", &months, &scope, LIMIT),
+                    detected_labels(&tenant, "log_streams_idx", &months, &scope, LIMIT),
                 ),
             ] {
                 assert_eq!(
@@ -3622,7 +3621,7 @@ mod tests {
     }
 
     #[test]
-    fn active_fingerprints_renders_a_streaming_distinct_over_the_rollup_pk() {
+    fn active_fingerprints_groups_the_rollup_rows_of_the_window_by_stream() {
         assert_eq!(
             active_fingerprints(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
@@ -3644,8 +3643,8 @@ mod tests {
                 DISCOVERY_WINDOW,
                 RES_5S
             ),
-            "SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE org_id = '' AND fingerprint IN ('101', '205') \
-             AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000"
+            "SELECT fingerprint FROM log_metrics_5s WHERE org_id = '' AND fingerprint IN ('101', '205') \
+             AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint"
         );
     }
 
