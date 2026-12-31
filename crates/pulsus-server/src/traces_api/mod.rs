@@ -57,7 +57,7 @@ mod tags;
 mod tags_response;
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{MethodRouter, get};
 
 use crate::app::AppState;
 
@@ -90,6 +90,19 @@ pub(crate) fn router() -> Router<AppState> {
             get(error_origins::error_origins),
         )
 }
+
+/// Where a route is mounted: under its own path, or as an alias.
+#[derive(Clone, Copy, PartialEq)]
+enum Surface {
+    Native,
+    Compat,
+}
+
+/// A path, where it is mounted, and its method and handler.
+type ByAccept = (&'static str, Surface, fn() -> MethodRouter<AppState>);
+
+/// The routes that serve a trace as JSON or protobuf by `Accept`.
+const BY_ACCEPT: &[ByAccept] = &[];
 
 /// `Vary: accept` on every answer, whichever layer makes it, of a route that
 /// serves a trace as JSON or protobuf by `Accept`: outside the deadline and
@@ -237,6 +250,29 @@ pub(crate) fn compat_router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #990: the routes that answer by `Accept` are mounted from
+    /// [`BY_ACCEPT`], which the header is read from as well; no route is
+    /// mounted beside it with a handler that negotiates.
+    #[test]
+    fn a_route_that_negotiates_is_declared_once() {
+        let of = |surface| {
+            let rows = BY_ACCEPT.iter().filter(move |(_, of, _)| *of == surface);
+            rows.map(|(path, ..)| *path).collect::<Vec<_>>()
+        };
+        let source = include_str!("mod.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let handlers = ["handlers::trace_by_id)", "handlers::trace_by_id_v2)"];
+        let named = handlers.map(|handler| code.matches(handler).count());
+        assert_eq!(named.iter().sum::<usize>(), BY_ACCEPT.len());
+        assert_eq!(of(Surface::Native), ["/api/traces/v1/trace/{traceId}"]);
+        let aliases = [
+            "/api/traces/{traceId}",
+            "/tempo/api/traces/{traceId}",
+            "/api/v2/traces/{traceId}",
+        ];
+        assert_eq!(of(Surface::Compat), aliases);
+    }
 
     #[test]
     fn router_constructs_without_panicking() {

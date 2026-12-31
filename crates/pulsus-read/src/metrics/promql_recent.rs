@@ -2252,9 +2252,8 @@ pub(super) mod tests {
                     .map(|merged| merged.1)
             })
         };
-        let merged = merge(&request).await.expect("a merge");
-        assert!(merged > 0);
-        let copies = size_of::<Sample>() as u64;
+        let held = merge(&request).await.expect("a merge");
+        assert!(held > 0);
         // Two selectors: each is asked for alone.
         let request = request_memory::Requests::default().enter("/q", "id");
         let asked = std::cell::RefCell::new(Vec::new());
@@ -2276,17 +2275,17 @@ pub(super) mod tests {
             merge_all(both, &two, fits).await
         });
         assert_eq!(merged.await.expect("a merge").0.get(1).len(), 1);
-        assert_eq!(*asked.borrow(), [copies, copies]);
+        assert_eq!(*asked.borrow(), [held, held]);
         request_memory::set_last(1);
         let admits = async { admitted(5, 10, 5) };
         let admitted = request_memory::scope(Arc::clone(&request), admits).await;
         assert!(!admitted && request.is_stopped() && request.needs_more());
         // The same before another server's rows are copied.
         let request = request_memory::Requests::default().enter("/q", "id");
-        let mut held = rows();
+        let mut taken = rows();
         let refused = request_memory::scope(Arc::clone(&request), async {
             let mut sink = PeerSink {
-                rows: &mut held,
+                rows: &mut taken,
                 of_read: &[0],
                 hist_rule: &[false],
                 unrequested: Vec::new(),
@@ -2308,6 +2307,58 @@ pub(super) mod tests {
         assert!(futures::poll!(&mut merging).is_pending(), "it merged");
         assert!(request.needs_more());
         request_memory::set_last(u64::MAX);
+    }
+
+    /// Issue #990: what a selector's merge asks for is what its series hold
+    /// afterwards, however few samples each has: labels, names, slots and
+    /// the spare room of the samples too.
+    #[tokio::test]
+    async fn a_merge_asks_for_all_it_will_hold() {
+        const SERIES: u128 = 8_000;
+        for samples in [1, 5, 240] {
+            let labels = (1..=SERIES).map(|id| {
+                let pairs = [
+                    ("instance".to_string(), format!("10.0.0.{id}:9100")),
+                    ("job".to_string(), "node".to_string()),
+                ];
+                let labels = LabelSet::from_normalized(pairs).0;
+                (Fingerprint::from_raw(id), labels)
+            });
+            let selected = Selected {
+                id: 0,
+                name: "node_load1".to_string(),
+                compiled: None,
+                ids: (1..=SERIES).map(Fingerprint::from_raw).collect(),
+                labels: labels.collect(),
+                lo: 0,
+                hi: 1_000,
+                hist_rule: false,
+                name_prefix: None,
+            };
+            let floats: Vec<_> = (1..=SERIES)
+                .flat_map(|id| (0..samples).map(move |at| q5_float(id, at, 1.0)))
+                .collect();
+            let rows = Rows {
+                floats_total: floats.len(),
+                rows: vec![(floats, Vec::new())],
+                sources: vec![vec![(0, 0)]],
+                unrequested: Vec::new(),
+                hist_heap: 0,
+                hists_total: 0,
+                peak: Arc::default(),
+            };
+            let asked = std::cell::Cell::new(0);
+            let fits = |bytes| {
+                asked.set(bytes);
+                true
+            };
+            let (_, held) = merge_all(rows, &[selected], fits).await.expect("a merge");
+            let asked = asked.get();
+            assert!(
+                (held..=held + held / 10).contains(&asked),
+                "{samples} samples a series: asked for {asked} bytes, holds {held}"
+            );
+        }
     }
 
     /// Issue #990: a merge told to stop makes no more series, from one

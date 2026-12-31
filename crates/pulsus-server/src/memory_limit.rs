@@ -702,6 +702,38 @@ mod tests {
         assert_eq!(rig.at(510, 1790), [0]);
     }
 
+    /// Giving memory back takes a while: who came meanwhile is looked at
+    /// too, and who went is not ended.
+    #[test]
+    fn the_requests_are_looked_at_again_after_memory_is_given_back() {
+        let mut rig = Rig::new(&[80, 5]);
+        let mut came = None;
+        let trim = || {
+            let request = rig.requests.enter("/came", "id");
+            request.handle().add((900 * MIB) as i64);
+            came = Some(request);
+        };
+        let used = || Some(1800 * MIB);
+        let checked = rig.check.once(rig.start, used, trim, &rig.requests);
+        let stopped = checked.stopped.expect("one is ended");
+        assert_eq!(stopped.name.path, "/came");
+        assert!(came.is_some_and(|request| request.is_stopped()));
+    }
+
+    /// One that stopped itself just before the check would is told once, by
+    /// itself.
+    #[test]
+    fn a_request_that_stopped_itself_is_not_told_twice() {
+        let mut rig = Rig::new(&[900, 5]);
+        rig.check.trimmed = Some(rig.start);
+        let used = || {
+            rig.all[0].as_ref().unwrap().stop();
+            Some(1800 * MIB)
+        };
+        let checked = rig.check.once(rig.start, used, || (), &rig.requests);
+        assert_eq!(checked.stopped, None);
+    }
+
     #[test]
     fn freed_memory_is_given_back_before_another_is_ended() {
         let mut rig = Rig::new(&[900, 800]);

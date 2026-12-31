@@ -3329,7 +3329,14 @@ mod tests {
         request_memory::scope(Arc::clone(&request), async {
             for one in [&answer, &mixed] {
                 let uncopied = Uncopied::of_answer(one, params.start_ms, params.end_ms, 0);
-                assert!(uncopied.expect("points").entry().series.is_empty());
+                let uncopied = uncopied.expect("points");
+                assert!(uncopied.float_series().is_empty());
+                assert!(uncopied.mixed_series().is_empty());
+                // Nor is the room for the copy made.
+                use crate::metrics::promql_recent::tests::alloc_meter;
+                alloc_meter::watch();
+                assert!(uncopied.entry().series.is_empty());
+                assert_eq!(alloc_meter::stop(), 0, "bytes made for a copy");
             }
             let merged = merge(&before, answer.clone(), params.start_ms, params.end_ms);
             assert_eq!(merged, Some(QueryResult::Matrix(Vec::new())));

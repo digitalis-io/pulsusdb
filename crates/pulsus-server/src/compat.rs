@@ -311,6 +311,7 @@ mod tests {
         ] {
             assert!(guarded("GET", path).await, "{path}");
         }
+        assert!(!guarded("GET", "/api/echo").await, "it reads nothing");
         for prefix in ["/api/profiles/v1", ""] {
             for path in [
                 "querier.v1.QuerierService/SelectSeries",

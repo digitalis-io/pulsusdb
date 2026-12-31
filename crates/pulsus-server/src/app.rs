@@ -1414,6 +1414,10 @@ mod tests {
         use std::time::Duration;
         use tower::ServiceExt;
         let stub = StubServer::start(Mode::Silent);
+        let by_accept = |answer: &axum::response::Response| {
+            let vary = answer.headers().get_all("vary");
+            vary.iter().any(|value| value == "accept")
+        };
         const ID: &str = "0af7651916cd43dd8448eb211c80319c";
         let label = "/api/logs/v1/label/{id}/values";
         let routes = [
@@ -1462,9 +1466,19 @@ mod tests {
             std::thread::sleep(wait);
             let answer = call.await.expect("answered");
             assert_eq!(answer.status().as_u16(), want, "{route}");
-            let vary = answer.headers().get_all("vary");
-            let accept = vary.iter().any(|value| value == "accept");
-            assert_eq!(accept, negotiates, "{route} {want}");
+            assert_eq!(by_accept(&answer), negotiates, "{route} {want}");
+        }
+        // A wrong method is answered the same whatever `Accept` says.
+        let config = Config {
+            compat_endpoints: true,
+            ..Config::default()
+        };
+        let router = build_router(test_state(), &config).expect("the router");
+        for (route, _) in routes.iter().filter(|(_, negotiates)| *negotiates) {
+            let path = route.replace("{id}", ID);
+            let answer = send(&router, "POST", &path, None, false).await;
+            assert_eq!(answer.status(), StatusCode::METHOD_NOT_ALLOWED, "{route}");
+            assert!(!by_accept(&answer), "{route}");
         }
         let path = format!("/api/traces/v1/trace/{ID}");
         let locked = admin_router(&pairs(true, false));
