@@ -276,6 +276,31 @@ const H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a membership call or reply body may hold.
 pub const MEMBERS_MAX_BYTES: u64 = 64 * 1024;
 
+/// The whole body of an answer, of at most `limit` bytes. The connection's
+/// task allocated its parts, for no request, so each is copied as it comes
+/// and freed for nobody: what has arrived counts for the request before the
+/// last part has (issue #990).
+async fn received(
+    answer: http::Response<hyper::body::Incoming>,
+    limit: usize,
+) -> Result<Vec<u8>, PeerFailure> {
+    let stated = http_body::Body::size_hint(answer.body())
+        .exact()
+        .unwrap_or(0);
+    let mut whole = Vec::with_capacity(limit.min(usize::try_from(stated).unwrap_or(limit)));
+    let mut parts = answer.into_body();
+    while let Some(part) = parts.frame().await {
+        let part = part.map_err(|_| PeerFailure::Transport)?;
+        if let Ok(data) = part.into_data().map(pulsus_meter::arrived) {
+            if data.len() > limit - whole.len() {
+                return Err(PeerFailure::OverLimit { would_hold: None });
+            }
+            whole.extend_from_slice(&data);
+        }
+    }
+    Ok(whole)
+}
+
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// Per [`Call`], per [`CallResult`], one member's calls.
@@ -890,7 +915,7 @@ impl Peers {
                             let req = http::Request::post(uri)
                                 .header(http::header::CONTENT_ENCODING, "gzip")
                                 .header(EXPIRY_HEADER, expiry_ms)
-                                .body(Full::new(body))
+                                .body(Full::new(pulsus_meter::lent(body)))
                                 .map_err(|_| PeerFailure::Transport)?;
                             let resp = client
                                 .request(req)
@@ -913,19 +938,7 @@ impl Peers {
                             }
                             // An answer past the limit is over it, zipped or
                             // not; only a failed read is a transport failure.
-                            let zipped = Limited::new(resp.into_body(), limit as usize)
-                                .collect()
-                                .await
-                                .map_err(|e| {
-                                    if e.downcast_ref::<http_body_util::LengthLimitError>()
-                                        .is_some()
-                                    {
-                                        PeerFailure::OverLimit { would_hold: None }
-                                    } else {
-                                        PeerFailure::Transport
-                                    }
-                                })?
-                                .to_bytes();
+                            let zipped = received(resp, limit as usize).await?;
                             counters
                                 .bytes_received
                                 .fetch_add(zipped.len() as u64, Ordering::Relaxed);
@@ -994,7 +1007,7 @@ impl Peers {
                         let sent = body.len() as u64;
                         let req = http::Request::post(uri)
                             .header(http::header::CONTENT_ENCODING, "gzip")
-                            .body(Full::new(body))
+                            .body(Full::new(pulsus_meter::lent(body)))
                             .map_err(|_| PeerFailure::Transport)?;
                         let resp = client
                             .request(req)
@@ -1022,17 +1035,7 @@ impl Peers {
                             .ok_or(PeerFailure::OverLimit { would_hold: None })?;
                         let cap = usize::try_from(len)
                             .map_err(|_| PeerFailure::OverLimit { would_hold: None })?;
-                        let mut zipped = Vec::with_capacity(cap);
-                        let mut stream = resp.into_body();
-                        while let Some(frame) = stream.frame().await {
-                            let frame = frame.map_err(|_| PeerFailure::Transport)?;
-                            if let Ok(data) = frame.into_data() {
-                                if zipped.len() + data.len() > cap {
-                                    return Err(PeerFailure::OverLimit { would_hold: None });
-                                }
-                                zipped.extend_from_slice(&data);
-                            }
-                        }
+                        let zipped = received(resp, cap).await?;
                         counters
                             .bytes_received
                             .fetch_add(zipped.len() as u64, Ordering::Relaxed);

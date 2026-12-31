@@ -1,64 +1,224 @@
 //! Issue #990: a read request that would take the process past its memory
 //! limit is ended with an error, so the process is not killed.
-//! Not built yet: the check ends nobody, and the layer calls the handler.
-#![cfg(test)]
+//!
+//! The process's own memory is measured, never summed from counts. The
+//! counts of `request_memory` only say which request to end.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::middleware::{self, DeadlineClass};
 use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
-use pulsus_clickhouse::request_memory::{self, Name, RequestMemory, Requests};
+use http_body::{Frame, SizeHint};
+use pulsus_clickhouse::request_memory::{self, LettingGo, Look, Name, RequestMemory, Requests};
+use pulsus_meter::Metered;
 
 const MIB: u64 = 1 << 20;
+/// The room kept free is never more than this, however large the limit.
+const MOST_ROOM: u64 = 2048 * MIB;
+/// The fastest the process is taken to grow, for how long to sleep.
+const GROWTH_PER_MS: u64 = 4 * MIB;
+const LONGEST_SLEEP: Duration = Duration::from_millis(100);
 const SHORTEST_SLEEP: Duration = Duration::from_millis(5);
+/// How long an ended request has to let go before another is ended, below
+/// the last mark; and the most above it, where [`Marks::wait`] says less.
+const RELEASE: Duration = request_memory::LATE;
+const RELEASE_LATE: Duration = Duration::from_millis(50);
+/// How often the allocator is told to give memory back.
+const TRIM_EVERY: Duration = Duration::from_secs(1);
 
-/// Tells the running requests of `path` to stop; how many.
-pub(crate) fn stop_running(_path: &str) -> usize {
-    1
+static LIMIT: OnceLock<u64> = OnceLock::new();
+
+fn requests() -> &'static Requests {
+    static REQUESTS: OnceLock<Requests> = OnceLock::new();
+    REQUESTS.get_or_init(Requests::default)
+}
+
+/// TEST SEAM: tells the running requests of `path` to stop; how many.
+#[cfg(test)]
+pub(crate) fn stop_running(path: &str) -> usize {
+    let running = requests().look(Instant::now()).running;
+    let of_path = running.iter().filter(|one| one.name().path == path);
+    of_path.filter(|one| one.stop()).count()
 }
 
 /// Where requests start to be ended, from the process's limit.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Marks {
+    /// Past it one line names the largest requests; they are served.
     warn: u64,
+    /// Past it the largest request is ended, if it holds more than a share.
     mark: u64,
+    /// Past it the largest request is ended whatever it holds.
     last: u64,
+    limit: u64,
 }
 
 impl Marks {
-    fn of(_limit: u64) -> Self {
-        Marks::default()
+    fn of(limit: u64) -> Self {
+        let room = (limit / 4).min(MOST_ROOM);
+        Marks {
+            warn: limit - 2 * room,
+            mark: limit - room,
+            last: limit - room / 2,
+            limit,
+        }
     }
 
-    /// How long to wait for a request that lets go, at `used` bytes.
-    fn wait(&self, _used: u64) -> Duration {
-        Duration::ZERO
+    /// How long to wait for a request that lets go, at `used` bytes. Above
+    /// the last mark no longer than what is left lasts at the fastest growth.
+    fn wait(&self, used: u64) -> Duration {
+        if used <= self.last {
+            return RELEASE;
+        }
+        let left = self.limit.saturating_sub(used) / GROWTH_PER_MS;
+        RELEASE_LATE.min(Duration::from_millis(left))
+    }
+
+    /// One running request's part of the room between the marks.
+    fn share(&self, running: usize) -> u64 {
+        (self.last - self.mark) / running.max(1) as u64
     }
 }
 
-/// The process's limit, where no setting gives it.
-fn found_limit(_read: impl Fn(&Path) -> Option<String>) -> Option<u64> {
-    None
+/// Where one version of the control groups tells a group's limit.
+struct Version {
+    /// The controllers in the process's own line of `/proc/self/cgroup`.
+    controller: &'static str,
+    /// The kind of its mount, and the option that names the controller.
+    kind: &'static str,
+    option: &'static str,
+    file: &'static str,
+}
+
+/// Version 1 mounts each controller apart, and tells a group without a limit
+/// by a number larger than any machine.
+const VERSIONS: [Version; 2] = [
+    Version {
+        controller: "",
+        kind: "cgroup2",
+        option: "",
+        file: "memory.max",
+    },
+    Version {
+        controller: "memory",
+        kind: "cgroup",
+        option: "memory",
+        file: "memory.limit_in_bytes",
+    },
+];
+
+/// The process's limit, where no setting gives it: the smallest of its
+/// control group's, the groups' above it, and the machine's memory.
+fn found_limit(read: impl Fn(&Path) -> Option<String>) -> Option<u64> {
+    let group = |version: &Version| {
+        let membership = read(Path::new("/proc/self/cgroup"))?;
+        let mounts = read(Path::new("/proc/self/mountinfo"))?;
+        let (mount, group) = group_path(version, &membership, &mounts)?;
+        group
+            .ancestors()
+            .take_while(|at| at.starts_with(&mount))
+            .filter_map(|at| read(&at.join(version.file))?.trim().parse().ok())
+            .min()
+    };
+    let machine = || {
+        let info = read(Path::new("/proc/meminfo"))?;
+        let total = info
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?;
+        let kib: u64 = total.split_whitespace().next()?.parse().ok()?;
+        Some(kib * 1024)
+    };
+    VERSIONS.iter().filter_map(group).chain(machine()).min()
+}
+
+/// Where `version`'s control groups are mounted, and the process's group
+/// there. A mount may show only part of the tree: the group is found from
+/// the part's root, and one outside it is taken to be the mount itself.
+fn group_path(version: &Version, membership: &str, mounts: &str) -> Option<(PathBuf, PathBuf)> {
+    let own = membership.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':').skip(1);
+        let controllers = fields.next()?;
+        let own = fields.next()?;
+        let named = controllers.split(',').any(|one| one == version.controller);
+        named.then_some(own)
+    })?;
+    let (root, mount) = mounts.lines().find_map(|line| {
+        let (fields, kind) = line.split_once(" - ")?;
+        let mut fields = fields.split(' ').skip(3);
+        let found = (fields.next()?, fields.next()?);
+        let mut kind = kind.split(' ');
+        let own_kind = kind.next() == Some(version.kind);
+        let option = |options: &str| options.split(',').any(|one| one == version.option);
+        let named = version.option.is_empty() || kind.nth(1).is_some_and(option);
+        (own_kind && named).then_some(found)
+    })?;
+    let below = Path::new(own)
+        .strip_prefix(root)
+        .ok()
+        .filter(|below| !below.components().any(|part| part == Component::ParentDir));
+    let mount = PathBuf::from(mount);
+    let group = below.map_or_else(|| mount.clone(), |below| mount.join(below));
+    Some((mount, group))
+}
+
+/// Starts the check, on a thread of its own: the request threads may all be
+/// busy when it is needed. `set` is the resolved setting.
+pub(crate) fn start(set: Option<u64>) {
+    let found = || found_limit(|path| std::fs::read_to_string(path).ok());
+    let Some(limit) = set.or_else(found) else {
+        tracing::warn!("no memory limit found: set PULSUS_MEMORY_LIMIT_BYTES");
+        return;
+    };
+    let _ = LIMIT.set(limit);
+    let marks = Marks::of(limit);
+    request_memory::set_last(marks.last);
+    tracing::info!(limit, mark = marks.mark, last = marks.last, "memory limit");
+    std::thread::spawn(move || {
+        let mut check = Check::new(marks);
+        loop {
+            // SAFETY: `malloc_trim` may be called at any time from any thread.
+            let trim = || {
+                unsafe { libc::malloc_trim(0) };
+            };
+            let checked = check.once(Instant::now(), request_memory::used, trim, requests());
+            checked.tell(limit);
+            std::thread::sleep(checked.sleep);
+        }
+    });
 }
 
 /// The check: what it did last.
-#[derive(Default)]
 struct Check {
+    marks: Marks,
     trimmed: Option<Instant>,
+    /// A request has let go since the last trim.
+    let_go: bool,
+    /// Memory could not be read, and that was told.
+    unread: bool,
+    /// Memory has not been below the first mark since the last warning.
+    warned: bool,
+    /// Since when nobody was ended because one is letting go.
+    waiting_from: Option<Instant>,
 }
 
 /// What one check has to say, and how long to sleep after it.
 #[derive(Debug, Default, PartialEq)]
 struct Checked {
     sleep: Duration,
+    /// None when memory could not be read.
     used: Option<u64>,
+    /// That it could not, once until it can.
     unread: bool,
+    /// Past the first mark: the three largest running, once.
     warn: Option<Vec<Named>>,
     stopped: Option<Named>,
     late: Vec<Name>,
@@ -71,38 +231,254 @@ struct Named {
     bytes: u64,
 }
 
+impl Named {
+    fn of(request: &RequestMemory) -> Self {
+        Named {
+            name: request.name().clone(),
+            bytes: request.held(),
+        }
+    }
+}
+
+/// One request was told to stop: by the check, or by itself because what it
+/// needs next does not fit.
+fn tell_stopped(query: &Named, why: &str) {
+    let Name { path, request_id } = &query.name;
+    let bytes = query.bytes;
+    tracing::warn!(
+        path,
+        request_id,
+        bytes,
+        why,
+        "query stopped: short of memory"
+    );
+    metrics::counter!("pulsus_memory_stopped_requests_total").increment(1);
+}
+
+const HELD_THE_MOST: &str = "held the most";
+const NEEDS_MORE: &str = "needs more than is left";
+
 impl Checked {
-    fn tell(&self, _limit: u64) {}
+    /// Writes the lines and the metrics, the limit each time: it may be told
+    /// before the metrics are collected.
+    fn tell(&self, limit: u64) {
+        metrics::gauge!("pulsus_memory_limit_bytes").set(limit as f64);
+        if let Some(used) = self.used {
+            metrics::gauge!("pulsus_memory_used_bytes").set(used as f64);
+        }
+        let (off, most_off) = pulsus_meter::off();
+        metrics::counter!("pulsus_memory_miscounted_requests_total").absolute(off);
+        metrics::gauge!("pulsus_memory_most_miscounted_bytes").set(most_off as f64);
+        if self.unread {
+            tracing::warn!("memory used cannot be read: no query is stopped for it");
+        }
+        if let Some(largest) = &self.warn {
+            let (used, last) = (self.used, Marks::of(limit).last);
+            tracing::warn!(used, last, ?largest, "memory is running short");
+        }
+        if let Some(query) = &self.stopped {
+            tell_stopped(query, HELD_THE_MOST);
+        }
+        for Name { path, request_id } in &self.late {
+            tracing::warn!(path, request_id, "a stopped query still holds its memory");
+        }
+    }
 }
 
 impl Check {
-    fn new(_marks: Marks) -> Self {
-        Check::default()
+    fn new(marks: Marks) -> Self {
+        Check {
+            marks,
+            trimmed: None,
+            let_go: false,
+            unread: false,
+            warned: false,
+            waiting_from: None,
+        }
     }
 
     /// One check at `now`: ends at most one request.
     fn once(
         &mut self,
-        _now: Instant,
-        _used: impl FnMut() -> Option<u64>,
-        _trim: impl FnOnce(),
-        _requests: &Requests,
+        now: Instant,
+        mut used: impl FnMut() -> Option<u64>,
+        trim: impl FnOnce(),
+        requests: &Requests,
     ) -> Checked {
-        Checked::default()
+        let look = requests.look(now);
+        self.let_go |= look.let_go;
+        let Some(mut bytes) = used() else {
+            return self.not_read(look);
+        };
+        let (mut chosen, mut waiting) = self.largest(now, bytes, &look);
+        // Memory freed by others stays with the process until it is given
+        // back: nobody is ended before that was done and memory read again.
+        let since_trim = self.trimmed.map(|at| now.duration_since(at));
+        let due = since_trim.is_none_or(|since| since >= TRIM_EVERY);
+        if bytes > self.marks.mark && (due || (self.let_go && chosen.is_some())) {
+            trim();
+            self.trimmed = Some(now);
+            self.let_go = false;
+            let Some(after) = used() else {
+                return self.not_read(look);
+            };
+            bytes = after;
+            (chosen, waiting) = self.largest(now, bytes, &look);
+        }
+        // From the reading that decides, not from one before memory was
+        // given back: the wait would start again.
+        self.waiting_from = waiting.filter(|_| chosen.is_none());
+        let stopped = chosen.map(|largest| {
+            largest.stop();
+            Named::of(largest)
+        });
+        self.unread = false;
+        let past = bytes > self.marks.warn;
+        let warn = (past && !self.warned).then(|| {
+            let mut largest: Vec<Named> = look.running.iter().map(|one| Named::of(one)).collect();
+            largest.sort_by_key(|one| std::cmp::Reverse(one.bytes));
+            largest.truncate(3);
+            largest
+        });
+        self.warned = past;
+        let away = self.marks.mark.saturating_sub(bytes) / GROWTH_PER_MS;
+        Checked {
+            sleep: Duration::from_millis(away).clamp(SHORTEST_SLEEP, LONGEST_SLEEP),
+            used: Some(bytes),
+            unread: false,
+            warn,
+            stopped,
+            late: look.late,
+        }
+    }
+
+    /// Either reading failed. Memory that cannot be read is no memory used
+    /// and no memory short: nobody is ended, and it is asked for again soon.
+    fn not_read(&mut self, look: Look) -> Checked {
+        Checked {
+            sleep: SHORTEST_SLEEP,
+            unread: !std::mem::replace(&mut self.unread, true),
+            late: look.late,
+            ..Checked::default()
+        }
+    }
+
+    /// The request to end at `bytes` used, if any: the largest running one,
+    /// unless those letting go are waited for. The wait is one for all of
+    /// them: a next one does not make it longer. Also since when they are
+    /// waited for, if they are; nothing is changed here.
+    fn largest<'look>(
+        &self,
+        now: Instant,
+        bytes: u64,
+        look: &'look Look,
+    ) -> (Option<&'look RequestMemory>, Option<Instant>) {
+        let too_much = bytes.saturating_sub(self.marks.mark);
+        if too_much == 0 {
+            return (None, None);
+        }
+        let wait = self.marks.wait(bytes);
+        let in_time = |one: &&LettingGo| now.duration_since(one.since) < wait;
+        let letting_go: Vec<_> = look.letting_go.iter().filter(in_time).collect();
+        let enough = letting_go.iter().map(|one| one.held).sum::<u64>() >= too_much;
+        let waits = enough || letting_go.iter().any(|one| one.stopped);
+        let waiting_from = waits.then(|| self.waiting_from.unwrap_or(now));
+        let waiting = waiting_from.is_some_and(|from| now.duration_since(from) < wait);
+        let share = self.marks.share(look.running.len());
+        let largest = look.running.iter().max_by_key(|request| request.held());
+        let large = |one: &&Arc<RequestMemory>| bytes > self.marks.last || one.held() > share;
+        let chosen = largest.filter(large).filter(|_| !waiting);
+        (chosen.map(|one| &**one), waiting_from)
     }
 }
 
-/// `reads` with every route behind [`stoppable`].
+/// `reads` with every route behind [`stoppable`]. Routes that store
+/// something are not passed here.
 pub(crate) fn guard<S: Clone + Send + Sync + 'static>(reads: Router<S>) -> Router<S> {
     reads.route_layer(from_fn(stoppable))
 }
 
+/// An answer's body: its work and what it holds are still the request's.
+struct Kept(Metered<Body>);
+
+impl HttpBody for Kept {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        // The connection's task frees each frame when it is sent.
+        self.0.with(|body| {
+            let frame = body.poll_frame(context);
+            frame.map_ok(|frame| frame.map_data(pulsus_meter::lent))
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.get().is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.0.get().size_hint()
+    }
+}
+
 /// On the answer of a guarded route, for the test of which are.
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct Guarded;
 
+/// Runs a read request where the check can end it: the same way the request
+/// deadline does, by dropping the work and answering an error.
 async fn stoppable(req: Request, next: Next) -> Response {
-    next.run(req).await
+    // It is not served and holds little: it is not counted, and never ended.
+    if middleware::explain_mode(req.headers()) == middleware::ExplainMode::Only {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_string();
+    // The id finds the query's text in the slow query log.
+    let request = requests().enter(&path, &crate::request_id::current_or_new());
+    let work = request_memory::scope(request.clone(), next.run(req));
+    let response = tokio::select! {
+        biased;
+        () = request.stopped() => None,
+        response = work => Some(response),
+    };
+    // An error of a stopped request, whatever it says, is of the stop's
+    // making or hides it; an answer that is ready is given.
+    let failed = |status: StatusCode| status.is_client_error() || status.is_server_error();
+    let response = match response {
+        Some(response) if !(request.is_stopped() && failed(response.status())) => {
+            response.map(|body| Body::new(Kept(Metered::new(request.handle(), body))))
+        }
+        _ if request.needs_more() => {
+            tell_stopped(&Named::of(&request), NEEDS_MORE);
+            refusal(&path, NEEDS_MORE)
+        }
+        _ => refusal(&path, HELD_THE_MOST),
+    };
+    #[cfg(test)]
+    let response = (axum::Extension(Guarded), response).into_response();
+    response
+}
+
+fn refusal(path: &str, why: &str) -> Response {
+    let message = format!(
+        "query stopped: the server is short of memory (limit {} bytes, PULSUS_MEMORY_LIMIT_BYTES) and this query {why}; select fewer series or a shorter range",
+        LIMIT.get().copied().unwrap_or(0)
+    );
+    match middleware::deadline_class(path) {
+        DeadlineClass::PromApiEnvelope => crate::prom_api::memory_response(message),
+        DeadlineClass::Connect => crate::profiles_api::connect::memory_response(&message),
+        DeadlineClass::ProfilesHttp => crate::profiles_api::connect::http_memory_response(&message),
+        // No push is behind this layer, and no gRPC route is a read.
+        DeadlineClass::Grpc | DeadlineClass::Push | DeadlineClass::Bare => {
+            crate::logs_api::error::memory_response(path, &message)
+                .unwrap_or_else(|| (StatusCode::UNPROCESSABLE_ENTITY, message).into_response())
+        }
+    }
 }
 
 #[cfg(test)]

@@ -94,6 +94,9 @@ zstd = [
 name = "clickhouse"
 path = "src/lib.rs"
 
+[dependencies.pulsus-meter]
+path = "../../crates/pulsus-meter"
+
 [dependencies.bnum]
 version = "0.13.0"
 

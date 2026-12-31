@@ -685,12 +685,19 @@ impl RegexCache {
         if let Some(entry) = guard.get(pattern) {
             return entry.verdict();
         }
-        let keep = guard.len() < self.capacity;
-        let entry = admit(pattern)?;
-        if keep {
-            guard.insert(pattern.to_string(), entry.clone());
+        if guard.len() >= self.capacity {
+            // This caller's alone, and freed by it.
+            drop(guard);
+            return admit(pattern)?.verdict();
         }
-        entry.verdict()
+        // The table outlives this request: it and what it keeps are no
+        // request's (issue #990).
+        pulsus_meter::outside(|| {
+            let entry = admit(pattern)?;
+            let verdict = entry.verdict();
+            guard.insert(pattern.to_string(), entry);
+            verdict
+        })
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedPattern>> {

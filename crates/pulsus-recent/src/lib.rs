@@ -12,3 +12,8 @@ pub mod peer;
 pub mod promql;
 pub mod stream;
 pub mod wire;
+
+/// The product's allocator, so the tests here can read a request's count.
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: pulsus_meter::Counting = pulsus_meter::Counting;

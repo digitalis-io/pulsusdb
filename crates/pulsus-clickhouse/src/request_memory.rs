@@ -1,14 +1,13 @@
 //! What one read request holds, told by the allocator, and the signal that
 //! ends it (issue #990). The counts only rank requests: whether the process
 //! is short of memory is read from the process itself.
-//! Not built yet: nobody is on the list or stopped, and everything fits.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use pulsus_meter::Meter;
+use pulsus_meter::{Count, Meter};
 
 tokio::task_local! {
     static MEMORY: Arc<RequestMemory>;
@@ -48,6 +47,7 @@ impl RequestMemory {
         &self.name
     }
 
+    /// The stop signal, for work that runs on another thread.
     pub fn stop_signal(&self) -> Arc<AtomicBool> {
         self.held.stop_signal()
     }
@@ -70,12 +70,25 @@ impl RequestMemory {
 
     /// Returns once the request is told to stop.
     pub async fn stopped(&self) {
-        std::future::pending().await
+        while !self.is_stopped() {
+            self.wake.notified().await;
+        }
     }
 }
 
 /// How long a stopped request may take to let go before it is reported.
 pub const LATE: Duration = Duration::from_millis(500);
+
+/// One request the check knows of.
+#[derive(Debug)]
+struct Known {
+    name: Name,
+    /// Gone once its handler has returned or was dropped.
+    request: Weak<RequestMemory>,
+    held: Weak<Count>,
+    ended: Option<Instant>,
+    told_late: bool,
+}
 
 /// A request that is stopped, or whose handler has gone, and whose memory is
 /// not free yet.
@@ -104,7 +117,9 @@ pub struct Requests(Mutex<List>);
 
 #[derive(Debug, Default)]
 struct List {
-    known: Vec<Name>,
+    known: Vec<Known>,
+    /// One was taken off since the last look.
+    let_go: bool,
 }
 
 impl Requests {
@@ -125,19 +140,61 @@ impl Requests {
             needs_more: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
         });
-        self.list().known.push(name);
+        let mut list = self.list();
+        // Without a limit nobody looks, so those gone are taken off here too.
+        let before = list.known.len();
+        list.known.retain(|one| one.held.strong_count() > 0);
+        list.let_go |= list.known.len() < before;
+        list.known.push(Known {
+            name,
+            request: Arc::downgrade(&request),
+            held: Arc::downgrade(&request.held),
+            ended: None,
+            told_late: false,
+        });
         request
     }
 
     /// Sorts the requests at `now`: running, letting go, gone.
-    pub fn look(&self, _now: Instant) -> Look {
-        Look::default()
+    pub fn look(&self, now: Instant) -> Look {
+        let mut list = self.list();
+        let mut look = Look {
+            let_go: std::mem::take(&mut list.let_go),
+            ..Look::default()
+        };
+        list.known.retain_mut(|one| {
+            let request = one.request.upgrade();
+            // The registry's own upgrade is not a holder.
+            let handle = one.held.upgrade();
+            let stopped = handle.as_ref().is_some_and(|held| held.is_stopped());
+            match (request, handle) {
+                (_, None) => {
+                    look.let_go = true;
+                    return false;
+                }
+                (Some(request), _) if !stopped => look.running.push(request),
+                (_, Some(held)) => {
+                    let since = *one.ended.get_or_insert(now);
+                    let late = stopped && now.duration_since(since) >= LATE;
+                    if late && !std::mem::replace(&mut one.told_late, true) {
+                        look.late.push(one.name.clone());
+                    }
+                    look.letting_go.push(LettingGo {
+                        since,
+                        held: held.bytes(),
+                        stopped,
+                    });
+                }
+            }
+            true
+        });
+        look
     }
 }
 
 /// Runs `work` for `request`: what it allocates is counted for it.
 pub fn scope<W: Future>(request: Arc<RequestMemory>, work: W) -> impl Future<Output = W::Output> {
-    MEMORY.scope(request, work)
+    pulsus_meter::Metered::new(request.handle(), MEMORY.scope(request, work))
 }
 
 /// The request in scope, if any.
@@ -148,12 +205,20 @@ pub fn current() -> Option<Arc<RequestMemory>> {
 /// Whether the request in scope was told to stop. Asked once for each
 /// series by the loops that fill memory without waiting for anything.
 pub fn stopped() -> bool {
-    false
+    // Not by the count: a copy for the cache is made while the thread works
+    // for no request.
+    MEMORY
+        .try_with(|request| request.is_stopped())
+        .unwrap_or(false)
 }
 
 /// Lets the request in scope end here if it was told to stop: this never
 /// returns then, and the layer drops the request.
-pub async fn pause() {}
+pub async fn pause() {
+    if stopped() {
+        std::future::pending::<()>().await;
+    }
+}
 
 /// The most the process may use before the largest request is ended
 /// whatever it holds; none until the check has started.
@@ -166,24 +231,38 @@ pub fn set_last(bytes: u64) {
 /// The process's own memory: resident pages that no file backs. `None` when
 /// the system does not say, which is not zero.
 pub fn used() -> Option<u64> {
-    None
+    // SAFETY: `sysconf` reads a constant of the system.
+    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    used_in(&std::fs::read_to_string("/proc/self/statm").ok()?, page)
 }
 
-#[cfg(test)]
-fn used_in(_statm: &str, _page: u64) -> Option<u64> {
-    None
+fn used_in(statm: &str, page: u64) -> Option<u64> {
+    let mut pages = statm
+        .split(' ')
+        .skip(1)
+        .map(|pages| pages.parse::<u64>().ok());
+    let (resident, shared) = (pages.next()??, pages.next()??);
+    (resident > 0).then(|| resident.saturating_sub(shared) * page)
 }
 
 /// Whether `bytes` more fit. If not, the request in scope is stopped, and
 /// says that it needs more than is left. Memory that cannot be read refuses
 /// nobody.
-pub fn fits(_bytes: u64) -> bool {
-    true
+pub fn fits(bytes: u64) -> bool {
+    fits_in(bytes, used, LAST.load(Ordering::Relaxed))
 }
 
-#[cfg(test)]
-fn fits_in(_bytes: u64, _used: impl FnOnce() -> Option<u64>, _last: u64) -> bool {
-    true
+fn fits_in(bytes: u64, used: impl FnOnce() -> Option<u64>, last: u64) -> bool {
+    let Some(request) = current() else {
+        return true;
+    };
+    if last == u64::MAX || used().is_none_or(|used| used.saturating_add(bytes) <= last) {
+        return true;
+    }
+    if request.stop() {
+        request.needs_more.store(true, Ordering::Relaxed);
+    }
+    false
 }
 
 #[cfg(test)]

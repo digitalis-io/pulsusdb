@@ -27,7 +27,7 @@
 mod detected;
 mod encode;
 mod engine;
-mod error;
+pub(crate) mod error;
 mod handlers;
 pub(crate) mod params;
 mod patterns;

@@ -91,14 +91,6 @@ pub(crate) fn router() -> Router<AppState> {
             post(app::settings_get),
         )
         .route(
-            "/api/profiles/v1/settings.v1.SettingsService/Set",
-            post(app::settings_set),
-        )
-        .route(
-            "/api/profiles/v1/settings.v1.SettingsService/Delete",
-            post(app::settings_delete),
-        )
-        .route(
             "/api/profiles/v1/querier.v1.QuerierService/GetProfileStats",
             post(app::profile_stats),
         )
@@ -111,10 +103,6 @@ pub(crate) fn router() -> Router<AppState> {
             post(app::recording_rules),
         )
         .route("/api/profiles/v1/vcs.v1.VCSService/{name}", post(app::vcs))
-        .route(
-            "/api/profiles/v1/adhocprofiles.v1.AdHocProfileService/Upload",
-            post(adhoc::upload),
-        )
         .route(
             "/api/profiles/v1/adhocprofiles.v1.AdHocProfileService/Get",
             post(adhoc::get),
@@ -161,6 +149,38 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/profiles/v1/pyroscope/label-values",
             get(render::label_values_get),
+        )
+}
+
+/// Issue #990: the native routes that store something, apart from
+/// [`router`]: a short memory never ends one of them.
+pub(crate) fn writes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/profiles/v1/settings.v1.SettingsService/Set",
+            post(app::settings_set),
+        )
+        .route(
+            "/api/profiles/v1/settings.v1.SettingsService/Delete",
+            post(app::settings_delete),
+        )
+        .route(
+            "/api/profiles/v1/adhocprofiles.v1.AdHocProfileService/Upload",
+            post(adhoc::upload),
+        )
+}
+
+/// [`writes`] at the root, beside [`compat_router`].
+pub(crate) fn compat_writes() -> Router<AppState> {
+    Router::new()
+        .route("/settings.v1.SettingsService/Set", post(app::settings_set))
+        .route(
+            "/settings.v1.SettingsService/Delete",
+            post(app::settings_delete),
+        )
+        .route(
+            "/adhocprofiles.v1.AdHocProfileService/Upload",
+            post(adhoc::upload),
         )
 }
 
@@ -402,11 +422,6 @@ pub(crate) fn compat_router() -> Router<AppState> {
             post(pprof::select_merge_profile),
         )
         .route("/settings.v1.SettingsService/Get", post(app::settings_get))
-        .route("/settings.v1.SettingsService/Set", post(app::settings_set))
-        .route(
-            "/settings.v1.SettingsService/Delete",
-            post(app::settings_delete),
-        )
         .route(
             "/querier.v1.QuerierService/GetProfileStats",
             post(app::profile_stats),
@@ -420,10 +435,6 @@ pub(crate) fn compat_router() -> Router<AppState> {
             post(app::recording_rules),
         )
         .route("/vcs.v1.VCSService/{name}", post(app::vcs))
-        .route(
-            "/adhocprofiles.v1.AdHocProfileService/Upload",
-            post(adhoc::upload),
-        )
         .route(
             "/adhocprofiles.v1.AdHocProfileService/Get",
             post(adhoc::get),

@@ -1,6 +1,5 @@
 //! Issue #990: a read's rows as series, built while they arrive.
 
-#[cfg(test)]
 use pulsus_clickhouse::request_memory;
 use pulsus_model::{Fingerprint, LabelSet};
 use pulsus_promql::value::{FetchedSeries, Labels, Sample};
@@ -130,6 +129,11 @@ fn both(floats: Vec<FetchedSeries>, hists: Vec<FetchedSeries>) -> Vec<FetchedSer
     let mut out = Vec::with_capacity(floats.len().max(hists.len()));
     let mut floats = floats.into_iter().peekable();
     for mut hist in hists {
+        // Issue #990: a request told to stop joins no more; it goes no
+        // further than its next wait, so the part is not used.
+        if request_memory::stopped() {
+            break;
+        }
         out.extend(std::iter::from_fn(|| {
             floats.next_if(|next| next.fingerprint < hist.fingerprint)
         }));

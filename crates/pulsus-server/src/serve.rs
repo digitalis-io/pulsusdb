@@ -170,6 +170,9 @@ pub async fn run(config: Config) -> ExitCode {
     // Issue #497: the retention the database states, set by the reconnect
     // loop before `pool_slot` publishes.
     let retention_slot: Arc<OnceLock<u32>> = Arc::new(OnceLock::new());
+    // Issue #990: the check of the process's memory runs before the listener
+    // takes the first request.
+    crate::memory_limit::start(config.memory_limit_bytes.map(|limit| limit.0));
     // Issue #917: the recent store, on the `all` role with `PULSUS_PEERS`
     // set and a budget above 0, built before the writer so it holds every
     // sample the writer commits; its expiry loop starts with it.

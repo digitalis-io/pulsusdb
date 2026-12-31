@@ -91,6 +91,33 @@ pub(crate) fn router() -> Router<AppState> {
         )
 }
 
+/// `Vary: accept` on every answer, whichever layer makes it, of a route that
+/// serves a trace as JSON or protobuf by `Accept`: outside the deadline and
+/// the authentication (issue #990).
+pub(crate) async fn vary_by_accept(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let route = req.extensions().get::<axum::extract::MatchedPath>();
+    let negotiates = route.is_some_and(|route| {
+        matches!(
+            route.as_str(),
+            "/api/traces/v1/trace/{traceId}"
+                | "/api/traces/{traceId}"
+                | "/tempo/api/traces/{traceId}"
+                | "/api/v2/traces/{traceId}"
+        )
+    });
+    let mut answer = next.run(req).await;
+    if negotiates {
+        let accept = axum::http::HeaderValue::from_static("accept");
+        answer
+            .headers_mut()
+            .insert(axum::http::header::VARY, accept);
+    }
+    answer
+}
+
 /// Issue #914: the routes of this surface that answer
 /// `X-Pulsus-Explain: only`, native and compatibility, all `GET`; not
 /// `/api/echo`, which reads nothing.

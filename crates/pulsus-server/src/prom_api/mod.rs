@@ -118,6 +118,12 @@ pub(crate) fn deadline_response(budget: std::time::Duration) -> axum::response::
     error::ApiError::Deadline(error::DeadlineProducer::ServerRequest(budget)).into_response()
 }
 
+/// Issue #990.
+pub(crate) fn memory_response(message: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    error::ApiError::Memory(message).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

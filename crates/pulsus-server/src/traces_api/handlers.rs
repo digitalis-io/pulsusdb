@@ -71,8 +71,6 @@ pub(crate) async fn trace_by_id(
         Err(e) => e.into_response(),
     };
     attach_query_id(&mut res, &stmt_prefix);
-    res.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("accept"));
     res
 }
 
@@ -293,8 +291,6 @@ pub(crate) async fn trace_by_id_v2(
         Err(e) => e.into_response(),
     };
     attach_query_id(&mut res, &stmt_prefix);
-    res.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("accept"));
     res
 }
 

@@ -409,6 +409,7 @@ dependencies = [
  "hyper-util",
  "lz4_flex",
  "polonius-the-crab",
+ "pulsus-meter",
  "rustls",
  "serde",
  "serde_json",

@@ -47,6 +47,8 @@ pub(crate) enum ApiError {
     /// Issue #471 M2: a request deadline expired. `503`/`timeout`, with a
     /// message naming which deadline it was — see [`DeadlineProducer`].
     Deadline(DeadlineProducer),
+    /// Issue #990
+    Memory(String),
 }
 
 /// Which deadline expired (issue #471 M2). One message per producer, each
@@ -133,6 +135,11 @@ impl IntoResponse for ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "clickhouse pool or label cache not yet established".to_string(),
+            ),
+            ApiError::Memory(message) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "execution",
+                message.clone(),
             ),
             ApiError::Deadline(producer) => (
                 StatusCode::SERVICE_UNAVAILABLE,

@@ -127,6 +127,7 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_TAIL_SEND_TIMEOUT",
     "PULSUS_TAIL_MAX_FETCH_LIMIT",
     "PULSUS_TAIL_CATCHUP_SLICE",
+    "PULSUS_MEMORY_LIMIT_BYTES",
     "PULSUS_READ_CACHE_BYTES",
     "PULSUS_READ_CACHE_TENANT_SHARE",
     "PULSUS_RECENT_METRICS_BYTES",
@@ -252,6 +253,9 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("PULSUS_SLOW_QUERY_THRESHOLD") {
         cfg.slow_query_threshold = crate::units::off_or_duration::parse(&v)
             .map_err(|e| env_err("PULSUS_SLOW_QUERY_THRESHOLD", e.to_string()))?;
+    }
+    if let Some(v) = read("PULSUS_MEMORY_LIMIT_BYTES") {
+        cfg.memory_limit_bytes = Some(parse_size("PULSUS_MEMORY_LIMIT_BYTES", &v)?);
     }
     if let Some(v) = read("PULSUS_TLS_CERT") {
         cfg.tls_cert = Some(v);

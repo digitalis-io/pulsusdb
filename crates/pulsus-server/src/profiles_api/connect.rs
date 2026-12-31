@@ -83,9 +83,23 @@ pub(crate) fn deadline_response() -> Response {
 /// same status and body as [`deadline_response`], `nosniff`, and the
 /// `json.Encoder`'s trailing newline.
 pub(crate) fn http_deadline_response() -> Response {
-    let body = error_json(Code::DeadlineExceeded, DEADLINE_MESSAGE);
+    http_error(Code::DeadlineExceeded, DEADLINE_MESSAGE)
+}
+
+/// Issue #990: the answer to a request ended for want of memory.
+pub(crate) fn memory_response(message: &str) -> Response {
+    ConnectError::new(Code::ResourceExhausted, message).into_response()
+}
+
+/// [`memory_response`] on the profiles `GET` routes.
+pub(crate) fn http_memory_response(message: &str) -> Response {
+    http_error(Code::ResourceExhausted, message)
+}
+
+fn http_error(code: Code, message: &str) -> Response {
+    let body = error_json(code, message);
     (
-        status_of(Code::DeadlineExceeded),
+        status_of(code),
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),

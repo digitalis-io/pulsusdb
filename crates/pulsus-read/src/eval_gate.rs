@@ -166,11 +166,17 @@ impl EvalGate {
         // clock read each side, only inside a slow-query record.
         let started = pulsus_clickhouse::request_record::current()
             .map(|record| (record, std::time::Instant::now()));
+        // Issue #990: the work is the request's, and it has not let go of its
+        // memory while this runs, caller or no caller.
+        let meter = pulsus_meter::current();
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            f()
+            // An output nobody waits for any more is dropped by the runtime,
+            // and freed for its request all the same.
+            pulsus_meter::Handed::new(meter, f)
         })
-        .await;
+        .await
+        .map(pulsus_meter::Handed::take);
         if let Some((record, started)) = started {
             let took = started.elapsed();
             record.note(|n| n.eval += took);

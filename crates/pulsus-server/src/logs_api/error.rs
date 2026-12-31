@@ -132,6 +132,16 @@ impl From<LogQlError> for ApiError {
     }
 }
 
+/// The answer of a log query ended for memory (issue #990), in the shape of
+/// the log API's own errors; none for another API's path.
+pub(crate) fn memory_response(path: &str, message: &str) -> Option<Response> {
+    let is_logs = |prefix| path.starts_with(prefix);
+    ["/api/logs/v1/", "/loki/api/v1/"]
+        .into_iter()
+        .any(is_logs)
+        .then(|| plain_text_error(StatusCode::UNPROCESSABLE_ENTITY, message.to_string()))
+}
+
 impl From<ReadError> for ApiError {
     fn from(e: ReadError) -> Self {
         ApiError::Read(e)

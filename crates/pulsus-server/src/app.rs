@@ -200,6 +200,10 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
         authed = authed.layer(auth);
     }
 
+    // Issue #990: on the deadline's answer, the refusals and the handlers'
+    // own alike.
+    authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept));
+
     // Issue #956: the slow query log, outside the deadline so a request it
     // ends is still logged, and inside the request id, which its statements'
     // `query_id`s are numbered under.

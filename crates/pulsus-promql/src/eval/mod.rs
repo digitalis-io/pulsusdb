@@ -70,7 +70,7 @@ impl<'a> EvalData<'a> {
     fn new(
         selectors: &[SelectorSpec],
         data: &'a SeriesData,
-        _cancel: &CancelToken,
+        cancel: &CancelToken,
     ) -> Result<Self, PromqlError> {
         let mut stats = HashMap::new();
         for spec in selectors {
@@ -79,18 +79,22 @@ impl<'a> EvalData<'a> {
                     spec.id,
                     data.get(spec.id)
                         .iter()
-                        .map(|fs| FetchedSeries {
-                            fingerprint: fs.fingerprint,
-                            metric_name: fs.metric_name.clone(),
-                            labels: fs.labels.clone(),
-                            samples: reduce_histogram_stats_samples(&fs.samples),
-                            // Issue #155: the stats reduction is 1:1 per
-                            // sample, so the aligned ST channel (if any)
-                            // carries over unchanged.
-                            start_ts: fs.start_ts.clone(),
-                            raw_overlay: None,
+                        .map(|fs| {
+                            cancel.check()?;
+                            let samples = reduce_histogram_stats_samples(&fs.samples);
+                            Ok(FetchedSeries {
+                                fingerprint: fs.fingerprint,
+                                metric_name: fs.metric_name.clone(),
+                                labels: fs.labels.clone(),
+                                samples,
+                                // Issue #155: the stats reduction is 1:1 per
+                                // sample, so the aligned ST channel (if any)
+                                // carries over unchanged.
+                                start_ts: fs.start_ts.clone(),
+                                raw_overlay: None,
+                            })
                         })
-                        .collect(),
+                        .collect::<Result<_, PromqlError>>()?,
                 );
             }
         }
@@ -302,6 +306,8 @@ impl ByteBound {
 pub struct CancelToken {
     flag: Option<Arc<AtomicBool>>,
     bound: Option<Arc<ByteBound>>,
+    /// Issue #990: set when the request itself is told to stop.
+    stopped: Option<Arc<AtomicBool>>,
     /// The asks left before this one says stop.
     #[cfg(test)]
     asks_left: Option<Arc<AtomicU64>>,
@@ -323,6 +329,7 @@ impl CancelToken {
         Self {
             flag: Some(flag),
             bound: None,
+            stopped: None,
             #[cfg(test)]
             asks_left: None,
         }
@@ -333,6 +340,7 @@ impl CancelToken {
         Self {
             flag: None,
             bound: None,
+            stopped: None,
             #[cfg(test)]
             asks_left: None,
         }
@@ -342,6 +350,12 @@ impl CancelToken {
     /// and cancelling once it is tripped.
     pub fn with_bound(mut self, bound: Arc<ByteBound>) -> Self {
         self.bound = Some(bound);
+        self
+    }
+
+    /// Issue #990: this token, also cancelled once `stopped` is set.
+    pub fn with_stop(mut self, stopped: Option<Arc<AtomicBool>>) -> Self {
+        self.stopped = stopped;
         self
     }
 
@@ -359,10 +373,20 @@ impl CancelToken {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less)
                 .is_err();
         }
-        self.flag
-            .as_deref()
-            .is_some_and(|f| f.load(Ordering::Relaxed))
+        let set = |flag: &Option<Arc<AtomicBool>>| {
+            flag.as_deref().is_some_and(|f| f.load(Ordering::Relaxed))
+        };
+        set(&self.flag)
+            || set(&self.stopped)
             || self.bound.as_deref().is_some_and(ByteBound::tripped)
+    }
+
+    /// An error once cancelled.
+    fn check(&self) -> Result<(), PromqlError> {
+        if self.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
+        Ok(())
     }
 
     /// Issue #917: charges one step's `bytes`; nothing without a bound.
@@ -802,17 +826,21 @@ fn evaluate_with<N: Nodes>(
             Some((at, held_value)) if fill.is_some() && *at == tau => match held_value {
                 Held::Vector(rows) => {
                     saw_vector = true;
-                    for (i, value, histogram) in rows {
-                        if let Some(histogram) = histogram {
-                            step_bytes += histogram.bytes();
+                    for group in rows.chunks(SERIES_AN_ASK) {
+                        caches.cancel.check()?;
+                        for (i, value, histogram) in group {
+                            if let Some(histogram) = histogram {
+                                step_bytes += histogram.bytes();
+                            }
+                            let cap = acc[*i].1.capacity();
+                            acc[*i].1.push(Point {
+                                t_ms,
+                                v: *value,
+                                h: histogram.clone(),
+                            });
+                            step_bytes +=
+                                (acc[*i].1.capacity() - cap) * std::mem::size_of::<Point>();
                         }
-                        let cap = acc[*i].1.capacity();
-                        acc[*i].1.push(Point {
-                            t_ms,
-                            v: *value,
-                            h: histogram.clone(),
-                        });
-                        step_bytes += (acc[*i].1.capacity() - cap) * std::mem::size_of::<Point>();
                     }
                 }
                 Held::Scalar(scalar) => {
@@ -834,43 +862,49 @@ fn evaluate_with<N: Nodes>(
                 StepValue::Vector(vector) => {
                     saw_vector = true;
                     let mut rows = Vec::new();
-                    for sample in vector {
-                        let (index_cap, acc_cap) = (index.capacity(), acc.capacity());
-                        let mut inserted = None;
-                        let i = match index.entry((sample.metric_name, sample.labels)) {
-                            Entry::Occupied(e) => *e.get(),
-                            // First step wins (the latch): later steps only
-                            // append points.
-                            Entry::Vacant(e) => {
-                                inserted = Some(held_label_bytes(&e.key().1, e.key().0.as_ref()));
-                                acc.push((sample.drop_name, Vec::new()));
-                                *e.insert(acc.len() - 1)
+                    let mut vector = vector.into_iter();
+                    while !vector.as_slice().is_empty() {
+                        caches.cancel.check()?;
+                        for sample in vector.by_ref().take(SERIES_AN_ASK) {
+                            let (index_cap, acc_cap) = (index.capacity(), acc.capacity());
+                            let mut inserted = None;
+                            let i = match index.entry((sample.metric_name, sample.labels)) {
+                                Entry::Occupied(e) => *e.get(),
+                                // First step wins (the latch): later steps only
+                                // append points.
+                                Entry::Vacant(e) => {
+                                    inserted =
+                                        Some(held_label_bytes(&e.key().1, e.key().0.as_ref()));
+                                    acc.push((sample.drop_name, Vec::new()));
+                                    *e.insert(acc.len() - 1)
+                                }
+                            };
+                            if let Some(labels) = inserted {
+                                let slot = std::mem::size_of::<(SeriesIdentity, usize)>();
+                                step_bytes += (acc.capacity() - acc_cap)
+                                    * std::mem::size_of::<(bool, Vec<Point>)>()
+                                    + map_table_bytes(index.capacity(), slot)
+                                    - map_table_bytes(index_cap, slot)
+                                    + labels;
                             }
-                        };
-                        if let Some(labels) = inserted {
-                            let slot = std::mem::size_of::<(SeriesIdentity, usize)>();
-                            step_bytes += (acc.capacity() - acc_cap)
-                                * std::mem::size_of::<(bool, Vec<Point>)>()
-                                + map_table_bytes(index.capacity(), slot)
-                                - map_table_bytes(index_cap, slot)
-                                + labels;
+                            if fill.is_some() {
+                                rows.push((i, sample.v, sample.h.clone()));
+                            }
+                            if let Some(histogram) = &sample.h {
+                                step_bytes += histogram.bytes();
+                            }
+                            // M7-A5a: the histogram channel rides the range
+                            // materialization step point (the second selection
+                            // site) verbatim; float steps carry `h: None`.
+                            let cap = acc[i].1.capacity();
+                            acc[i].1.push(Point {
+                                t_ms,
+                                v: sample.v,
+                                h: sample.h,
+                            });
+                            step_bytes +=
+                                (acc[i].1.capacity() - cap) * std::mem::size_of::<Point>();
                         }
-                        if fill.is_some() {
-                            rows.push((i, sample.v, sample.h.clone()));
-                        }
-                        if let Some(histogram) = &sample.h {
-                            step_bytes += histogram.bytes();
-                        }
-                        // M7-A5a: the histogram channel rides the range
-                        // materialization step point (the second selection
-                        // site) verbatim; float steps carry `h: None`.
-                        let cap = acc[i].1.capacity();
-                        acc[i].1.push(Point {
-                            t_ms,
-                            v: sample.v,
-                            h: sample.h,
-                        });
-                        step_bytes += (acc[i].1.capacity() - cap) * std::mem::size_of::<Point>();
                     }
                     if fill.is_some() {
                         held = Some((tau, Held::Vector(rows)));
@@ -1959,6 +1993,7 @@ fn prepare_info<N: Nodes>(
     let mut eligible_info: Vec<FetchedSeries> = Vec::new();
     if !id_lbl_values.is_empty() {
         for series in data.get(*info_selector) {
+            caches.cancel.check()?;
             let Some(metric_name) = series
                 .metric_name
                 .clone()
@@ -2090,34 +2125,38 @@ fn materialize_inner<N: Nodes, M: Nodes>(
         *inner_evals += 1;
         match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches, points)? {
             StepValue::Vector(vector) => {
-                for sample in vector {
-                    let mut histogram = sample.h;
-                    // Issue #125 — the pin's `evalSubquery` hint rule
-                    // (`engine.go:2036-2043`): NotCounterReset AND
-                    // CounterReset hints on subquery output samples
-                    // are reset to Unknown, "because we might
-                    // otherwise miss a counter reset happening in
-                    // samples not returned by the subquery, or we
-                    // might over-detect counter resets if the sample
-                    // with a counter reset is returned multiple
-                    // times". Gauge and Unknown pass through.
-                    if let Some(hist) = histogram.as_mut()
-                        && matches!(
-                            hist.counter_reset_hint,
-                            pulsus_model::CounterResetHint::NotCounterReset
-                                | pulsus_model::CounterResetHint::CounterReset
-                        )
-                    {
-                        hist.counter_reset_hint = pulsus_model::CounterResetHint::Unknown;
+                let mut vector = vector.into_iter();
+                while !vector.as_slice().is_empty() {
+                    caches.cancel.check()?;
+                    for sample in vector.by_ref().take(SERIES_AN_ASK) {
+                        let mut histogram = sample.h;
+                        // Issue #125 — the pin's `evalSubquery` hint rule
+                        // (`engine.go:2036-2043`): NotCounterReset AND
+                        // CounterReset hints on subquery output samples
+                        // are reset to Unknown, "because we might
+                        // otherwise miss a counter reset happening in
+                        // samples not returned by the subquery, or we
+                        // might over-detect counter resets if the sample
+                        // with a counter reset is returned multiple
+                        // times". Gauge and Unknown pass through.
+                        if let Some(hist) = histogram.as_mut()
+                            && matches!(
+                                hist.counter_reset_hint,
+                                pulsus_model::CounterResetHint::NotCounterReset
+                                    | pulsus_model::CounterResetHint::CounterReset
+                            )
+                        {
+                            hist.counter_reset_hint = pulsus_model::CounterResetHint::Unknown;
+                        }
+                        acc.entry((sample.metric_name, sample.labels))
+                            .or_insert_with(|| (sample.drop_name, Vec::new()))
+                            .1
+                            .push(Sample {
+                                t_ms: it,
+                                v: sample.v,
+                                h: histogram,
+                            });
                     }
-                    acc.entry((sample.metric_name, sample.labels))
-                        .or_insert_with(|| (sample.drop_name, Vec::new()))
-                        .1
-                        .push(Sample {
-                            t_ms: it,
-                            v: sample.v,
-                            h: histogram,
-                        });
                 }
             }
             // The vendored parser type-checks subqueries as
@@ -2882,49 +2921,54 @@ fn selector_range(
             step_bytes +=
                 slot.capacity().saturating_sub(cap) * std::mem::size_of::<Option<usize>>();
         }
-        for (position, series) in read.iter().enumerate() {
-            let Some(sample) = staleness::instant_value(&series.samples, eff_t, params.lookback_ms)
-            else {
-                continue;
-            };
-            let i = match slot[position] {
-                Some(i) => i,
-                None => {
-                    let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
-                    let (index_cap, out_cap) = (index.capacity(), out.capacity());
-                    let mut created = false;
-                    let i = *index.entry((name, &series.labels)).or_insert_with(|| {
-                        created = true;
-                        out.push(RangeSeries {
-                            labels: series.labels.clone(),
-                            metric_name: name.map(str::to_owned),
-                            drop_name: false,
-                            points: Vec::new(),
+        for (group, series) in read.chunks(SERIES_AN_ASK).enumerate() {
+            cancel.check()?;
+            let first = group * SERIES_AN_ASK;
+            for (position, series) in (first..).zip(series) {
+                let Some(sample) =
+                    staleness::instant_value(&series.samples, eff_t, params.lookback_ms)
+                else {
+                    continue;
+                };
+                let i = match slot[position] {
+                    Some(i) => i,
+                    None => {
+                        let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
+                        let (index_cap, out_cap) = (index.capacity(), out.capacity());
+                        let mut created = false;
+                        let i = *index.entry((name, &series.labels)).or_insert_with(|| {
+                            created = true;
+                            out.push(RangeSeries {
+                                labels: series.labels.clone(),
+                                metric_name: name.map(str::to_owned),
+                                drop_name: false,
+                                points: Vec::new(),
+                            });
+                            out.len() - 1
                         });
-                        out.len() - 1
-                    });
-                    if created {
-                        let entry = std::mem::size_of::<((Option<&str>, &Labels), usize)>();
-                        step_bytes += (out.capacity() - out_cap)
-                            * std::mem::size_of::<RangeSeries>()
-                            + map_table_bytes(index.capacity(), entry)
-                            - map_table_bytes(index_cap, entry)
-                            + held_label_bytes(&out[i].labels, out[i].metric_name.as_ref());
+                        if created {
+                            let entry = std::mem::size_of::<((Option<&str>, &Labels), usize)>();
+                            step_bytes += (out.capacity() - out_cap)
+                                * std::mem::size_of::<RangeSeries>()
+                                + map_table_bytes(index.capacity(), entry)
+                                - map_table_bytes(index_cap, entry)
+                                + held_label_bytes(&out[i].labels, out[i].metric_name.as_ref());
+                        }
+                        slot[position] = Some(i);
+                        i
                     }
-                    slot[position] = Some(i);
-                    i
+                };
+                if let Some(histogram) = &sample.h {
+                    step_bytes += histogram.bytes();
                 }
-            };
-            if let Some(histogram) = &sample.h {
-                step_bytes += histogram.bytes();
+                let cap = out[i].points.capacity();
+                out[i].points.push(Point {
+                    t_ms,
+                    v: sample.v,
+                    h: sample.h,
+                });
+                step_bytes += (out[i].points.capacity() - cap) * std::mem::size_of::<Point>();
             }
-            let cap = out[i].points.capacity();
-            out[i].points.push(Point {
-                t_ms,
-                v: sample.v,
-                h: sample.h,
-            });
-            step_bytes += (out[i].points.capacity() - cap) * std::mem::size_of::<Point>();
         }
         cancel.charge(step_bytes as u64);
         t_ms += params.step_ms;
@@ -2947,6 +2991,12 @@ struct WindowedSource {
     series: Vec<WindowedSeries>,
 }
 
+/// How many series one step's loop works through between two asks whether to
+/// stop: the loops that work through each series' window, and those that add
+/// to its points, whose lists all grow, and are moved, at the same step. The
+/// ask is outside the inner loop, where it made that loop slower.
+const SERIES_AN_ASK: usize = 64;
+
 fn windowed_range_source(
     source: &RangeSource,
     selectors: &[SelectorSpec],
@@ -2954,7 +3004,7 @@ fn windowed_range_source(
     subqueries: &SubqueryCache,
     t_ms: i64,
     lookback_ms: i64,
-    _cancel: &CancelToken,
+    cancel: &CancelToken,
 ) -> Result<WindowedSource, PromqlError> {
     let source_view = match source {
         RangeSource::Selector(id) => {
@@ -2979,54 +3029,55 @@ fn windowed_range_source(
                 RangeMode::Anchored => (lower_excl - lookback_ms, eff_t),
                 RangeMode::Smoothed => (lower_excl - lookback_ms, eff_t + lookback_ms),
             };
-            let series = data
-                .get_read(*id, tail)
-                .iter()
-                .map(|fetched| {
-                    #[cfg(test)]
-                    tests::windowed_visits::add(*id);
-                    // Issue #155: a series carrying the ST channel windows
-                    // sample/ST PAIRS (the stale filter drops the paired
-                    // ST too); the overwhelmingly common `None` case takes
-                    // the untouched pre-change path.
-                    let (samples, st) = match &fetched.start_ts {
-                        // Issue #18 part B (plan Q12): a window reaching
-                        // time no rollup level covers reads the raw samples.
-                        None => match &fetched.raw_overlay {
-                            Some(o) if o.touches(lower_excl, eff_t) => (
-                                windowed_non_stale(&o.samples, slice_lower, slice_upper),
-                                None,
-                            ),
-                            _ => (
-                                windowed_non_stale(&fetched.samples, slice_lower, slice_upper),
-                                None,
-                            ),
-                        },
-                        Some(st) => {
-                            let (samples, st) = windowed_non_stale_with_st(
-                                &fetched.samples,
-                                st,
-                                slice_lower,
-                                slice_upper,
-                            );
-                            (samples, Some(st))
-                        }
-                    };
-                    WindowedSeries {
-                        labels: fetched.labels.clone(),
-                        // Per-series name (issue #85), with the same
-                        // concrete-name-only fallback the `Selector` arm
-                        // documents.
-                        metric_name: fetched
-                            .metric_name
-                            .clone()
-                            .or_else(|| sel.metric_name.clone()),
-                        drop_name: false,
-                        samples,
-                        st,
+            let read = data.get_read(*id, tail);
+            // Collected from results, it would not know its length, and move
+            // its rows as it grows, at each step.
+            let mut series = Vec::with_capacity(read.len());
+            for fetched in read {
+                cancel.check()?;
+                #[cfg(test)]
+                tests::windowed_visits::add(*id);
+                // Issue #155: a series carrying the ST channel windows
+                // sample/ST PAIRS (the stale filter drops the paired
+                // ST too); the overwhelmingly common `None` case takes
+                // the untouched pre-change path.
+                let (samples, st) = match &fetched.start_ts {
+                    // Issue #18 part B (plan Q12): a window reaching
+                    // time no rollup level covers reads the raw samples.
+                    None => match &fetched.raw_overlay {
+                        Some(o) if o.touches(lower_excl, eff_t) => (
+                            windowed_non_stale(&o.samples, slice_lower, slice_upper),
+                            None,
+                        ),
+                        _ => (
+                            windowed_non_stale(&fetched.samples, slice_lower, slice_upper),
+                            None,
+                        ),
+                    },
+                    Some(st) => {
+                        let (samples, st) = windowed_non_stale_with_st(
+                            &fetched.samples,
+                            st,
+                            slice_lower,
+                            slice_upper,
+                        );
+                        (samples, Some(st))
                     }
-                })
-                .collect();
+                };
+                series.push(WindowedSeries {
+                    labels: fetched.labels.clone(),
+                    // Per-series name (issue #85), with the same
+                    // concrete-name-only fallback the `Selector` arm
+                    // documents.
+                    metric_name: fetched
+                        .metric_name
+                        .clone()
+                        .or_else(|| sel.metric_name.clone()),
+                    drop_name: false,
+                    samples,
+                    st,
+                });
+            }
             WindowedSource {
                 range_ms,
                 lower_excl,
@@ -3048,29 +3099,27 @@ fn windowed_range_source(
             // materialized grid — never re-evaluate the inner expression.
             // Materialized values are computed, never stale-marked, so a
             // plain slice (no stale filter) is exact.
-            let series = materialized
-                .series
-                .iter()
-                .map(|inner_series| {
-                    let start = inner_series
-                        .samples
-                        .partition_point(|p| p.t_ms <= lower_excl);
-                    let end = inner_series.samples.partition_point(|p| p.t_ms <= eff_t);
-                    WindowedSeries {
-                        labels: inner_series.labels.clone(),
-                        metric_name: inner_series.metric_name.clone(),
-                        drop_name: inner_series.drop_name,
-                        samples: inner_series.samples[start..end].to_vec(),
-                        // Issue #155: subqueries CUT start-timestamp
-                        // propagation — materialized inner series never
-                        // carry the channel (upstream: a materialized
-                        // `storageSeriesIterator.AtST` returns 0,
-                        // `promql/value.go:528-530`; witnessed by
-                        // `start_timestamps.test:35-40,:90-96`).
-                        st: None,
-                    }
-                })
-                .collect();
+            let mut series = Vec::with_capacity(materialized.series.len());
+            for inner_series in &materialized.series {
+                cancel.check()?;
+                let start = inner_series
+                    .samples
+                    .partition_point(|p| p.t_ms <= lower_excl);
+                let end = inner_series.samples.partition_point(|p| p.t_ms <= eff_t);
+                series.push(WindowedSeries {
+                    labels: inner_series.labels.clone(),
+                    metric_name: inner_series.metric_name.clone(),
+                    drop_name: inner_series.drop_name,
+                    samples: inner_series.samples[start..end].to_vec(),
+                    // Issue #155: subqueries CUT start-timestamp
+                    // propagation — materialized inner series never
+                    // carry the channel (upstream: a materialized
+                    // `storageSeriesIterator.AtST` returns 0,
+                    // `promql/value.go:528-530`; witnessed by
+                    // `start_timestamps.test:35-40,:90-96`).
+                    st: None,
+                });
+            }
             WindowedSource {
                 range_ms: sq.range_ms,
                 lower_excl,
@@ -3114,7 +3163,7 @@ fn eval_range_vector_root(
     data: &EvalData<'_>,
     t_ms: i64,
     lookback_ms: i64,
-    _cancel: &CancelToken,
+    cancel: &CancelToken,
 ) -> Result<QueryValue, PromqlError> {
     let RangeSource::Selector(id) = source else {
         // `plan()` only ever lifts a bare MATRIX selector into this
@@ -3144,6 +3193,7 @@ fn eval_range_vector_root(
     };
     let mut out: Vec<RangeSeries> = Vec::new();
     for series in data.get(*id) {
+        cancel.check()?;
         let samples = windowed_non_stale(&series.samples, slice_lower, slice_upper);
         let samples = match mode {
             RangeMode::Plain => samples,
@@ -3625,57 +3675,64 @@ fn eval_step<N: Nodes>(
             // instant selector is a no-op upstream (engine.go only widens for
             // `Smoothed` in the instant arm), so it falls through unchanged.
             if sel.smoothed {
-                for series in data.get_read(*id, tail) {
-                    let metric_name = series
-                        .metric_name
-                        .clone()
-                        .or_else(|| sel.metric_name.clone());
-                    let smoothed = {
-                        let mut annos = caches.annotations.borrow_mut();
-                        // Issue #128: the smoothed instant selector's
-                        // annotations carry the SELECTOR's own position
-                        // (`ev.smoothSeries(e.Series, e.Offset,
-                        // e.PositionRange())`, engine.go:2540).
-                        extended::smoothed_instant(
-                            &series.samples,
-                            eff_t,
-                            lookback_ms,
-                            metric_name.as_deref().unwrap_or(""),
-                            sel.pos_start,
-                            &mut annos,
-                        )
-                    };
-                    if let Some((float, histogram)) = smoothed {
-                        out.push(InstantSample {
-                            labels: series.labels.clone(),
-                            metric_name,
-                            drop_name: false,
-                            t_ms,
-                            v: float,
-                            h: histogram,
-                        });
+                for group in data.get_read(*id, tail).chunks(SERIES_AN_ASK) {
+                    caches.cancel.check()?;
+                    for series in group {
+                        let metric_name = series
+                            .metric_name
+                            .clone()
+                            .or_else(|| sel.metric_name.clone());
+                        let smoothed = {
+                            let mut annos = caches.annotations.borrow_mut();
+                            // Issue #128: the smoothed instant selector's
+                            // annotations carry the SELECTOR's own position
+                            // (`ev.smoothSeries(e.Series, e.Offset,
+                            // e.PositionRange())`, engine.go:2540).
+                            extended::smoothed_instant(
+                                &series.samples,
+                                eff_t,
+                                lookback_ms,
+                                metric_name.as_deref().unwrap_or(""),
+                                sel.pos_start,
+                                &mut annos,
+                            )
+                        };
+                        if let Some((float, histogram)) = smoothed {
+                            out.push(InstantSample {
+                                labels: series.labels.clone(),
+                                metric_name,
+                                drop_name: false,
+                                t_ms,
+                                v: float,
+                                h: histogram,
+                            });
+                        }
                     }
                 }
                 return Ok(StepValue::Vector(out));
             }
-            for series in data.get_read(*id, tail) {
-                if let Some(sample) = staleness::instant_value(&series.samples, eff_t, lookback_ms)
-                {
-                    // M7-A5a: a bare selector is the one selection site that
-                    // carries the native-histogram channel through to the
-                    // vector; every derived construct below produces floats
-                    // (`h: None`) until the A5b function set lands.
-                    out.push(InstantSample {
-                        labels: series.labels.clone(),
-                        metric_name: series
-                            .metric_name
-                            .clone()
-                            .or_else(|| sel.metric_name.clone()),
-                        drop_name: false,
-                        t_ms,
-                        v: sample.v,
-                        h: sample.h,
-                    });
+            for group in data.get_read(*id, tail).chunks(SERIES_AN_ASK) {
+                caches.cancel.check()?;
+                for series in group {
+                    if let Some(sample) =
+                        staleness::instant_value(&series.samples, eff_t, lookback_ms)
+                    {
+                        // M7-A5a: a bare selector is the one selection site that
+                        // carries the native-histogram channel through to the
+                        // vector; every derived construct below produces floats
+                        // (`h: None`) until the A5b function set lands.
+                        out.push(InstantSample {
+                            labels: series.labels.clone(),
+                            metric_name: series
+                                .metric_name
+                                .clone()
+                                .or_else(|| sel.metric_name.clone()),
+                            drop_name: false,
+                            t_ms,
+                            v: sample.v,
+                            h: sample.h,
+                        });
+                    }
                 }
             }
             Ok(StepValue::Vector(out))
@@ -3720,67 +3777,71 @@ fn eval_step<N: Nodes>(
                 _ => None,
             };
             let mut out = Vec::new();
-            for series in src.series {
-                let metric_name = series.metric_name.as_deref().unwrap_or("");
-                // Issue #155: the four-function gate (engine.go:2243-2246)
-                // — only `rate`/`irate`/`increase` consume the ST channel;
-                // `delta` is outside the name list and gets `None`.
-                let st = {
-                    use crate::plan::RangeFn;
-                    matches!(func, RangeFn::Rate | RangeFn::Irate | RangeFn::Increase)
-                        .then(|| series.st.as_deref())
-                        .flatten()
-                };
-                let result = {
-                    let mut annos = caches.annotations.borrow_mut();
-                    if src.mode == RangeMode::Plain {
-                        hist_range_fns::eval_range_fn_hist(
-                            *func,
-                            &series.samples,
-                            hist_range_fns::RangeWindow {
-                                range_ms: src.range_ms,
-                                start_ms: src.lower_excl,
-                                end_ms: src.upper_incl,
-                            },
-                            st,
-                            metric_name,
-                            *arg0_start,
-                            &mut annos,
-                        )
-                    } else {
-                        // Issue #150: `extrapolatedRate`'s extended branch
-                        // (functions.go:459-470). Plan gating guarantees only
-                        // Rate/Increase/Delta reach an anchored/smoothed
-                        // selector.
-                        eval_extended_range_fn(
-                            *func,
-                            &series.samples,
-                            src.range_ms,
-                            src.lower_excl,
-                            src.upper_incl,
-                            src.mode == RangeMode::Smoothed,
-                            metric_name,
-                            *arg0_start,
-                            &mut annos,
-                        )
-                    }
-                };
-                if let Some(value) = result {
-                    let (mut float, mut histogram) = range_value_to_sample_fields(value);
-                    if let Some(factor) = scale {
-                        float *= factor;
-                        if let Some(histogram) = histogram.as_mut() {
-                            histogram.mul(factor);
+            let mut windows = src.series.into_iter();
+            while !windows.as_slice().is_empty() {
+                caches.cancel.check()?;
+                for series in windows.by_ref().take(SERIES_AN_ASK) {
+                    let metric_name = series.metric_name.as_deref().unwrap_or("");
+                    // Issue #155: the four-function gate (engine.go:2243-2246)
+                    // — only `rate`/`irate`/`increase` consume the ST channel;
+                    // `delta` is outside the name list and gets `None`.
+                    let st = {
+                        use crate::plan::RangeFn;
+                        matches!(func, RangeFn::Rate | RangeFn::Irate | RangeFn::Increase)
+                            .then(|| series.st.as_deref())
+                            .flatten()
+                    };
+                    let result = {
+                        let mut annos = caches.annotations.borrow_mut();
+                        if src.mode == RangeMode::Plain {
+                            hist_range_fns::eval_range_fn_hist(
+                                *func,
+                                &series.samples,
+                                hist_range_fns::RangeWindow {
+                                    range_ms: src.range_ms,
+                                    start_ms: src.lower_excl,
+                                    end_ms: src.upper_incl,
+                                },
+                                st,
+                                metric_name,
+                                *arg0_start,
+                                &mut annos,
+                            )
+                        } else {
+                            // Issue #150: `extrapolatedRate`'s extended branch
+                            // (functions.go:459-470). Plan gating guarantees only
+                            // Rate/Increase/Delta reach an anchored/smoothed
+                            // selector.
+                            eval_extended_range_fn(
+                                *func,
+                                &series.samples,
+                                src.range_ms,
+                                src.lower_excl,
+                                src.upper_incl,
+                                src.mode == RangeMode::Smoothed,
+                                metric_name,
+                                *arg0_start,
+                                &mut annos,
+                            )
                         }
+                    };
+                    if let Some(value) = result {
+                        let (mut float, mut histogram) = range_value_to_sample_fields(value);
+                        if let Some(factor) = scale {
+                            float *= factor;
+                            if let Some(histogram) = histogram.as_mut() {
+                                histogram.mul(factor);
+                            }
+                        }
+                        out.push(InstantSample {
+                            labels: series.labels,
+                            metric_name: series.metric_name,
+                            drop_name: true,
+                            t_ms,
+                            v: float,
+                            h: histogram,
+                        });
                     }
-                    out.push(InstantSample {
-                        labels: series.labels,
-                        metric_name: series.metric_name,
-                        drop_name: true,
-                        t_ms,
-                        v: float,
-                        h: histogram,
-                    });
                 }
             }
             Ok(StepValue::Vector(out))
@@ -3823,70 +3884,74 @@ fn eval_step<N: Nodes>(
                 _ => None,
             };
             let mut out = Vec::new();
-            for series in src.series {
-                // M7-A5b-iii: `sum_over_time`/`avg_over_time`'s histogram
-                // (KahanAdd) path lands in `hist_range_fns::eval_over_time_hist`
-                // alongside every other `OverTimeFn` — no more A5a/A5b-ii
-                // early guard.
-                let metric_name = series.metric_name.as_deref().unwrap_or("");
-                // Issue #150: an anchored selector (only `resets`/`changes`
-                // reach here — the allow-list) prepends the anchor sample and
-                // drops everything before it (`pickFirstSampleIndices`); no
-                // anchor after the range start ⇒ no output for the series.
-                let anchored_samples = if src.mode == RangeMode::Anchored {
-                    match extended::anchor_trim(&series.samples, src.lower_excl) {
-                        Some(s) => Some(s),
-                        None => continue,
-                    }
-                } else {
-                    None
-                };
-                let windowed = anchored_samples.unwrap_or(&series.samples);
-                // Issue #155: only `resets` is in the four-function gate
-                // (engine.go:2243-2246) — every other `OverTimeFn` ignores
-                // the ST channel. `anchor_trim` keeps a SUFFIX of the
-                // windowed samples, so the paired channel is sliced by the
-                // same offset to preserve the 1:1 alignment.
-                let st = matches!(func, OverTimeFn::Resets)
-                    .then(|| series.st.as_deref())
-                    .flatten()
-                    .map(|st| &st[series.samples.len() - windowed.len()..]);
-                let result = {
-                    let mut annos = caches.annotations.borrow_mut();
-                    hist_range_fns::eval_over_time_hist(
-                        *func,
-                        windowed,
-                        st,
-                        metric_name,
-                        *arg0_start,
-                        &mut annos,
-                    )
-                };
-                if let Some(value) = result {
-                    let (mut float, mut histogram) = over_time_value_to_sample_fields(value);
-                    if let Some(factor) = sum_scale {
-                        float *= factor;
-                        if let Some(histogram) = histogram.as_mut() {
-                            histogram.mul(factor);
+            let mut windows = src.series.into_iter();
+            while !windows.as_slice().is_empty() {
+                caches.cancel.check()?;
+                for series in windows.by_ref().take(SERIES_AN_ASK) {
+                    // M7-A5b-iii: `sum_over_time`/`avg_over_time`'s histogram
+                    // (KahanAdd) path lands in `hist_range_fns::eval_over_time_hist`
+                    // alongside every other `OverTimeFn` — no more A5a/A5b-ii
+                    // early guard.
+                    let metric_name = series.metric_name.as_deref().unwrap_or("");
+                    // Issue #150: an anchored selector (only `resets`/`changes`
+                    // reach here — the allow-list) prepends the anchor sample and
+                    // drops everything before it (`pickFirstSampleIndices`); no
+                    // anchor after the range start ⇒ no output for the series.
+                    let anchored_samples = if src.mode == RangeMode::Anchored {
+                        match extended::anchor_trim(&series.samples, src.lower_excl) {
+                            Some(s) => Some(s),
+                            None => continue,
                         }
+                    } else {
+                        None
+                    };
+                    let windowed = anchored_samples.unwrap_or(&series.samples);
+                    // Issue #155: only `resets` is in the four-function gate
+                    // (engine.go:2243-2246) — every other `OverTimeFn` ignores
+                    // the ST channel. `anchor_trim` keeps a SUFFIX of the
+                    // windowed samples, so the paired channel is sliced by the
+                    // same offset to preserve the 1:1 alignment.
+                    let st = matches!(func, OverTimeFn::Resets)
+                        .then(|| series.st.as_deref())
+                        .flatten()
+                        .map(|st| &st[series.samples.len() - windowed.len()..]);
+                    let result = {
+                        let mut annos = caches.annotations.borrow_mut();
+                        hist_range_fns::eval_over_time_hist(
+                            *func,
+                            windowed,
+                            st,
+                            metric_name,
+                            *arg0_start,
+                            &mut annos,
+                        )
+                    };
+                    if let Some(value) = result {
+                        let (mut float, mut histogram) = over_time_value_to_sample_fields(value);
+                        if let Some(factor) = sum_scale {
+                            float *= factor;
+                            if let Some(histogram) = histogram.as_mut() {
+                                histogram.mul(factor);
+                            }
+                        }
+                        out.push(InstantSample {
+                            labels: series.labels,
+                            // Retained name always (issue #86: selector
+                            // source — the fetched series' own name, issue
+                            // #85; subquery source — the materialized inner
+                            // series' name); the verdict is the upstream OR:
+                            // the function's own drop (everything but
+                            // last/first_over_time) OR the input's (a
+                            // subquery whose inner expression dropped —
+                            // `name_label_dropping.test:50`,
+                            // `last_over_time(abs(m)[10m:])`).
+                            metric_name: series.metric_name,
+                            drop_name: !keeps_name || series.drop_name,
+                            t_ms,
+                            v: float,
+                            h: histogram,
+                        });
                     }
-                    out.push(InstantSample {
-                        labels: series.labels,
-                        // Retained name always (issue #86: selector
-                        // source — the fetched series' own name, issue
-                        // #85; subquery source — the materialized inner
-                        // series' name); the verdict is the upstream OR:
-                        // the function's own drop (everything but
-                        // last/first_over_time) OR the input's (a
-                        // subquery whose inner expression dropped —
-                        // `name_label_dropping.test:50`,
-                        // `last_over_time(abs(m)[10m:])`).
-                        metric_name: series.metric_name,
-                        drop_name: !keeps_name || series.drop_name,
-                        t_ms,
-                        v: float,
-                        h: histogram,
-                    });
                 }
             }
             Ok(StepValue::Vector(out))
@@ -3925,72 +3990,76 @@ fn eval_step<N: Nodes>(
                 &caches.cancel,
             )?;
             let mut out = Vec::new();
-            for series in src.series {
-                // Upstream engine.go only invokes a matrix-argument
-                // function for a series with at least one point in the
-                // step's window (`if len(ss.Floats)+len(ss.Histograms) >
-                // 0`), so per-invocation side effects — specifically
-                // `double_exponential_smoothing`'s factor-validation panic
-                // — never fire for an empty selection (#67 code review
-                // finding 2, resolved empirically against
-                // prom/prometheus:v3.13.0: invalid sf/tf over a
-                // no-match/no-metric/empty-window selector is HTTP 200
-                // with an empty result; the same factors over a selection
-                // with data are a 422 execution error). This skip is that
-                // engine-level guard; the validation itself stays inside
-                // `eval_over_time_param`, mirroring upstream's layering.
-                // It also keeps the at_modifier.test:227-255 empty-@
-                // subquery cases empty-not-panicking (issue #83).
-                if series.samples.is_empty() {
-                    continue;
-                }
-                // M7-A5b-ii: `quantile_over_time` gets the DROP-set
-                // histogram disposition (silent on a histogram-only
-                // window, `HistogramIgnoredInMixedRangeInfo` on a mixed
-                // one). M7-A5b-iii: `predict_linear`/
-                // `double_exponential_smoothing` get their pinned
-                // float-subset disposition too (`funcPredictLinear`/
-                // `funcDoubleExponentialSmoothing` — compute on the float
-                // subset, info on a mixed window, empty below 2 floats;
-                // the LAST A5a 422 histogram guard is gone).
-                let metric_name = series.metric_name.as_deref().unwrap_or("");
-                let computed = if *func == OverTimeParamFn::Quantile {
-                    let mut annos = caches.annotations.borrow_mut();
-                    hist_range_fns::eval_quantile_over_time_hist(
-                        scalars[0],
-                        &series.samples,
-                        metric_name,
-                        *arg0_start,
-                        &mut annos,
-                    )
-                } else {
-                    // `predict_linear`'s regression intercept stays the
-                    // outer evaluation STEP time `t_ms` — never the
-                    // `@`/offset-shifted window edge (the #67
-                    // adjudication; the offset golden lives in
-                    // proof/m6_08a_at_subquery.test).
-                    let mut annos = caches.annotations.borrow_mut();
-                    hist_range_fns::eval_over_time_param_hist(
-                        *func,
-                        &series.samples,
-                        &scalars,
-                        t_ms,
-                        metric_name,
-                        *arg0_start,
-                        &mut annos,
-                    )?
-                };
-                if let Some(computed) = computed {
-                    out.push(InstantSample {
-                        labels: series.labels,
-                        // Name-dropping class: retained name + verdict
-                        // (issue #86, delayed model).
-                        metric_name: series.metric_name,
-                        drop_name: true,
-                        t_ms,
-                        v: computed,
-                        h: None,
-                    });
+            let mut windows = src.series.into_iter();
+            while !windows.as_slice().is_empty() {
+                caches.cancel.check()?;
+                for series in windows.by_ref().take(SERIES_AN_ASK) {
+                    // Upstream engine.go only invokes a matrix-argument
+                    // function for a series with at least one point in the
+                    // step's window (`if len(ss.Floats)+len(ss.Histograms) >
+                    // 0`), so per-invocation side effects — specifically
+                    // `double_exponential_smoothing`'s factor-validation panic
+                    // — never fire for an empty selection (#67 code review
+                    // finding 2, resolved empirically against
+                    // prom/prometheus:v3.13.0: invalid sf/tf over a
+                    // no-match/no-metric/empty-window selector is HTTP 200
+                    // with an empty result; the same factors over a selection
+                    // with data are a 422 execution error). This skip is that
+                    // engine-level guard; the validation itself stays inside
+                    // `eval_over_time_param`, mirroring upstream's layering.
+                    // It also keeps the at_modifier.test:227-255 empty-@
+                    // subquery cases empty-not-panicking (issue #83).
+                    if series.samples.is_empty() {
+                        continue;
+                    }
+                    // M7-A5b-ii: `quantile_over_time` gets the DROP-set
+                    // histogram disposition (silent on a histogram-only
+                    // window, `HistogramIgnoredInMixedRangeInfo` on a mixed
+                    // one). M7-A5b-iii: `predict_linear`/
+                    // `double_exponential_smoothing` get their pinned
+                    // float-subset disposition too (`funcPredictLinear`/
+                    // `funcDoubleExponentialSmoothing` — compute on the float
+                    // subset, info on a mixed window, empty below 2 floats;
+                    // the LAST A5a 422 histogram guard is gone).
+                    let metric_name = series.metric_name.as_deref().unwrap_or("");
+                    let computed = if *func == OverTimeParamFn::Quantile {
+                        let mut annos = caches.annotations.borrow_mut();
+                        hist_range_fns::eval_quantile_over_time_hist(
+                            scalars[0],
+                            &series.samples,
+                            metric_name,
+                            *arg0_start,
+                            &mut annos,
+                        )
+                    } else {
+                        // `predict_linear`'s regression intercept stays the
+                        // outer evaluation STEP time `t_ms` — never the
+                        // `@`/offset-shifted window edge (the #67
+                        // adjudication; the offset golden lives in
+                        // proof/m6_08a_at_subquery.test).
+                        let mut annos = caches.annotations.borrow_mut();
+                        hist_range_fns::eval_over_time_param_hist(
+                            *func,
+                            &series.samples,
+                            &scalars,
+                            t_ms,
+                            metric_name,
+                            *arg0_start,
+                            &mut annos,
+                        )?
+                    };
+                    if let Some(computed) = computed {
+                        out.push(InstantSample {
+                            labels: series.labels,
+                            // Name-dropping class: retained name + verdict
+                            // (issue #86, delayed model).
+                            metric_name: series.metric_name,
+                            drop_name: true,
+                            t_ms,
+                            v: computed,
+                            h: None,
+                        });
+                    }
                 }
             }
             Ok(StepValue::Vector(out))

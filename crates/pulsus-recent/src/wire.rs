@@ -19,7 +19,6 @@
 
 use std::ops::ControlFlow;
 
-#[cfg(test)]
 use pulsus_clickhouse::request_memory;
 use pulsus_model::{Fingerprint, HistogramColumns};
 
@@ -497,6 +496,9 @@ pub fn decode_answer(
     for (i, (k, prefix)) in counts.iter().zip(prefixes).enumerate() {
         let (mut floats, mut hists) = (0usize, 0usize);
         for _ in 0..k.series {
+            if request_memory::stopped() {
+                return Ok(AnswerStatus::Declined);
+            }
             let id = c.id(*prefix)?;
             let mut t = 0i64;
             for _ in 0..c.count(9)? {
@@ -561,7 +563,12 @@ pub fn gunzip_reserved(
     let mut decoder = flate2::bufread::GzDecoder::new(body);
     let mut filled = 0;
     while filled < n {
-        match decoder.read(&mut out[filled..]) {
+        // Issue #990: a request told to stop does not unzip the rest.
+        if request_memory::stopped() {
+            return Err(PAST_LIMIT);
+        }
+        let end = n.min(filled + PIECE_BYTES as usize);
+        match decoder.read(&mut out[filled..end]) {
             Ok(0) => return Err(BAD),
             Ok(k) => filled += k,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -591,18 +598,25 @@ thread_local! {
 }
 
 /// What [`gunzip`] unzips between two looks at the stop signal.
-#[cfg(test)]
 const PIECE_BYTES: u64 = 1 << 20;
 
 /// `body` gunzipped; more than `limit` bytes out is [`PAST_LIMIT`].
 pub fn gunzip(body: &[u8], limit: u64) -> Result<Vec<u8>, WireError> {
     use std::io::Read as _;
     let mut out = Vec::new();
-    let read = flate2::read::GzDecoder::new(body)
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut out);
-    #[cfg(test)]
-    UNZIPPED.with(|u| u.set(out.len() as u64));
+    let mut decoder = flate2::read::GzDecoder::new(body).take(limit.saturating_add(1));
+    // A piece at a time, so a request told to stop does not unzip the rest.
+    let read = loop {
+        let read = decoder.by_ref().take(PIECE_BYTES).read_to_end(&mut out);
+        #[cfg(test)]
+        UNZIPPED.with(|unzipped| unzipped.set(out.len() as u64));
+        match read {
+            Ok(0) => break Ok(()),
+            Ok(_) if request_memory::stopped() => return Err(PAST_LIMIT),
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+    };
     read.map_err(|_| WireError("not gzip"))?;
     if out.len() as u64 > limit {
         return Err(PAST_LIMIT);

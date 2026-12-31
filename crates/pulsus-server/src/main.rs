@@ -135,8 +135,14 @@ pub(crate) mod probe_alloc {
     }
 }
 
-/// Test builds only: production binaries keep the platform allocator
-/// untouched.
+/// Issue #990: the system's allocator, which also counts what each read
+/// request holds.
+#[cfg(not(test))]
+#[global_allocator]
+static METER: pulsus_meter::Counting = pulsus_meter::Counting;
+
+/// Test builds only: the probe, around the allocator production binaries
+/// have.
 #[cfg(test)]
 #[global_allocator]
 static PROBE_ALLOC: probe_alloc::Counting = probe_alloc::Counting;

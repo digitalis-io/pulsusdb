@@ -103,14 +103,19 @@ fn plain_selector<'s>(
 }
 
 /// Whether every fetched series is plain floats: no start timestamps, no
-/// rollup overlay, no histogram sample.
+/// rollup overlay, no histogram sample. Asks before each series.
 pub(super) fn all_floats(
     read: &[FetchedSeries],
-    _cancel: &CancelToken,
+    cancel: &CancelToken,
 ) -> Result<bool, PromqlError> {
-    Ok(read.iter().all(|s| {
-        s.start_ts.is_none() && s.raw_overlay.is_none() && s.samples.iter().all(|x| x.h.is_none())
-    }))
+    for series in read {
+        cancel.check()?;
+        let plain = series.start_ts.is_none() && series.raw_overlay.is_none();
+        if !plain || series.samples.iter().any(|sample| sample.h.is_some()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A series' samples with the stale markers removed: what
