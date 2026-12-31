@@ -3542,25 +3542,25 @@ mod tests {
     /// rather than beside it.
     #[test]
     fn every_discovery_builder_nests_the_activity_read() {
-        let t = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
         let months = [month_literal(2026, 7)];
         let pos = [
             crate::logql::predicate::index_positive_branch("app", Some("api"), &[])
                 .expect("renders"),
         ];
-        let s1 = stage1(&t, "log_streams_idx", &months, &pos, &[]);
+        let s1 = stage1(&tenant, "log_streams_idx", &months, &pos, &[]);
         const ACTIVITY: &str = "fingerprint GLOBAL IN (SELECT fingerprint FROM log_metrics_5s";
         for stage1_sql in [None, Some(s1.as_str())] {
             let scope = discovery_scope(stage1_sql);
             for (name, sql) in [
                 (
                     "label_names",
-                    label_names(&t, "log_streams_idx", &months, &scope, LIMIT),
+                    label_names(&tenant, "log_streams_idx", &months, &scope, LIMIT),
                 ),
                 (
                     "label_values",
                     label_values(
-                        &t,
+                        &tenant,
                         "log_streams_idx",
                         &months,
                         &literal("env"),
@@ -3570,7 +3570,7 @@ mod tests {
                 ),
                 (
                     "detected_labels",
-                    detected_labels(&t, "log_streams_idx", &months, &scope, LIMIT),
+                    detected_labels(&tenant, "log_streams_idx", &months, &scope, LIMIT),
                 ),
             ] {
                 assert_eq!(

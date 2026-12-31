@@ -1340,15 +1340,15 @@ struct ShardReadRow {
 #[tokio::test]
 async fn a_label_list_reads_the_rollup_in_time_order_on_every_shard() {
     skip_unless_live!();
-    let f = split_fixture(pulsus_testkit::test_db(
+    let split = split_fixture(pulsus_testkit::test_db(
         "pulsus_read_it_logs_cluster_label_list",
     ))
     .await;
     const DAY_NS: i64 = 86_400_000_000_000;
-    let day = (f.ts.div_euclid(DAY_NS) - 1) * DAY_NS;
+    let day = (split.ts.div_euclid(DAY_NS) - 1) * DAY_NS;
     let month = month_of(day);
     for name in ["", "t1"] {
-        for (shard, client) in [("a", &f.shard1), ("b", &f.shard2)] {
+        for (shard, client) in [("a", &split.shard1), ("b", &split.shard2)] {
             let stream = format!("toUInt128(cityHash64('{name}{shard}', number % 310))");
             insert_on(
                 client,
@@ -1361,7 +1361,7 @@ async fn a_label_list_reads_the_rollup_in_time_order_on_every_shard() {
             )
             .await;
             insert_on(
-                &f.shard1,
+                &split.shard1,
                 &format!(
                     "INSERT INTO log_streams_idx (org_id, month, key, val, fingerprint) \
                      SELECT '{name}', toDate({month}), 'unit', \
@@ -1372,7 +1372,7 @@ async fn a_label_list_reads_the_rollup_in_time_order_on_every_shard() {
             .await;
         }
     }
-    for client in [&f.shard1, &f.shard2] {
+    for client in [&split.shard1, &split.shard2] {
         exec_on(client, "OPTIMIZE TABLE log_metrics_5s FINAL").await;
     }
 
@@ -1389,10 +1389,10 @@ async fn a_label_list_reads_the_rollup_in_time_order_on_every_shard() {
         let header = (!name.is_empty()).then(|| http::HeaderValue::from_static(name));
         let comment = format!("label-list-{}", uuid::Uuid::new_v4().simple());
         let engine = LogQlEngine::new(
-            ChClient::new(shard1_config(&f.db))
+            ChClient::new(shard1_config(&split.db))
                 .await
                 .expect("connect the engine's client"),
-            engine_config(&f.db),
+            engine_config(&split.db),
             pulsus_model::Tenant::from_header(header.as_ref(), false).expect("a tenant"),
         )
         .with_query_log_comment(comment.clone());
@@ -1404,15 +1404,15 @@ async fn a_label_list_reads_the_rollup_in_time_order_on_every_shard() {
             wrong.push(format!("'{name}' answers {:?}", values.items));
         }
         let filter = format!("log_comment = '{comment}'");
-        settle_query_log(&[&f.shard1, &f.shard2], &filter, 2).await;
-        for (shard, client) in [("shard 1", &f.shard1), ("shard 2", &f.shard2)] {
+        settle_query_log(&[&split.shard1, &split.shard2], &filter, 2).await;
+        for (shard, client) in [("shard 1", &split.shard1), ("shard 2", &split.shard2)] {
             let mut stream = client
                 .query_stream::<ShardReadRow>(
                     &format!(
                         "SELECT projections, read_rows FROM system.query_log \
                          WHERE {filter} AND type = 'QueryFinish' \
                          AND has(tables, '{}.log_metrics_5s')",
-                        f.db
+                        split.db
                     ),
                     &QuerySettings::new(),
                 )
@@ -1431,6 +1431,6 @@ async fn a_label_list_reads_the_rollup_in_time_order_on_every_shard() {
             }
         }
     }
-    f.teardown(&[]).await;
+    split.teardown(&[]).await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
