@@ -69,6 +69,7 @@ pulsusdb/
 ├── crates/
 │   ├── pulsus-server/         # binary: CLI, mode dispatch, router assembly
 │   ├── pulsus-config/         # typed configuration: env/YAML load, validation, redaction
+│   ├── pulsus-meter/          # the allocator that counts what each request holds (§5.7)
 │   ├── pulsus-model/          # labels, fingerprints, samples, series, time types
 │   ├── pulsus-clickhouse/     # client pool + columnar insert buffers (ADR 0001)
 │   ├── pulsus-schema/         # the DDL file's tokens, the server checks, the trace replay
@@ -368,6 +369,26 @@ Where those five actually get decided, stated exactly, because "above the charge
 | charge would **admit** | above the charge | below it — raised by the join, which is harmless, because the charge admitted and preempts nothing |
 | preflight scratch over its ceiling (skip) | above the charge | below it — **and the budget answers first, as it did before the fix.** Unreachable below ~6.75M combined series |
 
+### 5.7 Ending the largest query before memory runs out
+
+A budget holds one stage of one query. Several queries at once can still pass the process's memory limit, and the operating system would then kill the process and every query with it. One check stands above the budgets (`crates/pulsus-server/src/memory_limit.rs`).
+
+**The limit** is `PULSUS_MEMORY_LIMIT_BYTES`, or the smallest of the process's control groups' limits, version 1 or 2, and the machine's memory. A quarter of it, at most 2 GiB, is the `room`:
+
+| Mark | At | Past it |
+|---|---|---|
+| `warn` | limit - 2 x `room` | one log line names the three largest queries |
+| `mark` | limit - `room` | the largest query is ended, if it holds more than its share of the room between `mark` and `last` |
+| `last` | limit - `room` / 2 | the largest query is ended, whatever it holds |
+
+**The check** runs on a thread of its own, every 5 to 100 ms, more often the closer memory is to `mark`. It measures the memory of the process; it does not add up counts. Before it ends a query it gives freed memory back to the system and measures again, and it waits up to 500 ms, less above `last`, for a query that is already letting go. Where memory cannot be read, nobody is ended.
+
+**Ending a query** drops its handler, as the request deadline does: its ClickHouse statements are closed, and the client gets the refusal of [api.md](api.md#a-query-stopped-because-memory-is-short). `memory_limit::guard` puts every read route behind this. Work that does not wait asks whether it was stopped: the evaluation, the rows of each series that are joined, and copies of recent samples and of read cache entries. An answer that is complete is sent.
+
+**What each query holds** is counted where memory is allocated. The global allocator (`crates/pulsus-meter`) adds each block to the count of the request the thread works for, and takes it off when it is freed. A thread works for a request while it polls that request's future. Only where memory changes its owner does the code say so: the blocking worker of a query, the body of the answer, statements and answers of the ClickHouse client, questions to other servers and their answers, the read cache and the table of compiled patterns. **New code needs no counting of its own; it needs a mark only if it moves work to another thread or keeps memory longer than its request.** A forgotten mark shows in `pulsus_memory_miscounted_requests_total`, which a live test holds at 0 over every read route.
+
+**What is not promised.** There is no exact limit for one query: it can be answered at a quiet moment and refused at a busy one. Logs, traces and profiles are ended only while they read. Ingest, caches, connected live tails and answers to other servers are in the total and are never ended.
+
 ---
 
 ## 6. Ruler
@@ -396,7 +417,8 @@ Where those five actually get decided, stated exactly, because "above the charge
 
 ## 8. Observability of PulsusDB itself
 
-- `/metrics` exposes Prometheus metrics across eleven implemented families (names are exact):
+- `/metrics` exposes Prometheus metrics across twelve implemented families (names are exact):
+  - **Memory** (`pulsus_memory_*`) — every role, where a memory limit is found: `pulsus_memory_limit_bytes`/`_used_bytes`/`_most_miscounted_bytes` (gauges), `pulsus_memory_stopped_requests_total`, `pulsus_memory_miscounted_requests_total` (§5.7).
   - **Ingest** (`pulsus_ingest_*`) — bridged from the writers' atomics on scrape; present only on `writer`/`all` roles (a reader-only process fills no writer slot, so these series are absent). Per-table (label `table` ∈ `log_landing`, `metric_landing`, `trace_landing` — each signal reports one table, the landing table its pushes insert into, since issues #603 and #602): `pulsus_ingest_rows_total`, `pulsus_ingest_bytes_total`, `pulsus_ingest_flushes_total`, `pulsus_ingest_flush_latency_nanoseconds_total` (nanoseconds verbatim; `flushes_total` is the divisor for a mean), `pulsus_ingest_retries_total`, `pulsus_ingest_inflight` (gauge), `pulsus_ingest_spool_write_failures_total`. Per-signal (label `signal` ∈ `logs`, `metrics`, `traces`): `pulsus_ingest_queue_bytes` (gauge), `pulsus_ingest_backpressure_total`, `pulsus_ingest_spool_poison_total`, `pulsus_ingest_spool_uncertain_total`, `pulsus_ingest_rejected_total`. Registration/cache (logs+metrics signals): `pulsus_ingest_registrations_total`, `pulsus_ingest_registration_cache_hits_total`, `pulsus_ingest_registration_cache_misses_total`, `pulsus_ingest_collisions_total`, plus `pulsus_ingest_metadata_upserts_total{signal="metrics"}` and `pulsus_ingest_patterns_dropped_total{signal="logs"}`. Errors are attributed per **signal + error-class** (the counters above), not per ingest protocol — all protocols funnel into the same per-signal atomics. Which route, reason and sender a refusal came from is in the server's log instead: one `WARN` line for a push stored in part, at most one a minute per route and reason ([api.md §1.4](api.md)).
   - **Label cache** (`pulsus_label_cache_*`) — reader/all: `pulsus_label_cache_series_count`/`_oversize`/`_age_ms` (gauges), `pulsus_label_cache_hits_total`, `pulsus_label_cache_misses_total{reason}`, `pulsus_label_cache_refreshes_total`, `pulsus_label_cache_refresh_failures_total`, `pulsus_label_cache_copies_total{kind}` (`full`, `delta`).
   - **Read cache** (`pulsus_read_cache_*`, issue #778) — reader/all: `pulsus_read_cache_requests_total{outcome}`, `pulsus_read_cache_bypass_total{reason}`, `pulsus_read_cache_bytes`/`_entries` (gauges), `pulsus_read_cache_evictions_total`, `pulsus_read_cache_clears_total`, `pulsus_read_cache_poll_failures_total`, `pulsus_read_cache_copies_total` (kept answers copied from another member), `pulsus_read_cache_peer_lookup_seconds` (histogram, one observation per lookup attempt, also when no other server is ready, from its start to the copy or the fallback). Background statements carry `log_comment` `background:read-cache-poll`, `background:label-cache-sweep` or `background:rollup-levels`; a request's statements carry its `X-Pulsus-Query-Id`.
