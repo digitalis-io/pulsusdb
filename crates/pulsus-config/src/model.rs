@@ -47,6 +47,11 @@ pub struct Config {
     /// (`off`) writes none.
     #[serde(with = "crate::units::off_or_duration")]
     pub slow_query_threshold: Option<HumanDuration>,
+    /// `PULSUS_MEMORY_LIMIT_BYTES` (issue #990): the most memory the process
+    /// may use; past most of it the largest read request is ended with an
+    /// error. `None`: the smallest of its control groups' limits and
+    /// the machine's memory.
+    pub memory_limit_bytes: Option<ByteSize>,
     /// `PULSUS_TLS_CERT` (issue #174): path to a PEM certificate chain
     /// (leaf first) for the HTTP listener. Both `tls_cert` and `tls_key`
     /// set ⇒ the single `host:port` listener terminates TLS; both unset ⇒
@@ -179,6 +184,7 @@ impl Default for Config {
             cors_origin: "*".to_string(),
             query_timeout: HumanDuration(Duration::from_secs(120)),
             slow_query_threshold: Some(HumanDuration(Duration::from_secs(2))),
+            memory_limit_bytes: None,
             tls_cert: None,
             tls_key: None,
             storage_policy: None,

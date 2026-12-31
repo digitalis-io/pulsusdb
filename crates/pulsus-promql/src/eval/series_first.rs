@@ -104,10 +104,13 @@ fn plain_selector<'s>(
 
 /// Whether every fetched series is plain floats: no start timestamps, no
 /// rollup overlay, no histogram sample.
-fn all_floats(read: &[FetchedSeries]) -> bool {
-    read.iter().all(|s| {
+pub(super) fn all_floats(
+    read: &[FetchedSeries],
+    _cancel: &CancelToken,
+) -> Result<bool, PromqlError> {
+    Ok(read.iter().all(|s| {
         s.start_ts.is_none() && s.raw_overlay.is_none() && s.samples.iter().all(|x| x.h.is_none())
-    })
+    }))
 }
 
 /// A series' samples with the stale markers removed: what
@@ -419,7 +422,7 @@ fn aggregate_with<A: Fold>(
     #[cfg(test)]
     super::tests::sf_probe::prepared();
     let read = data.get_read(sel.id, false);
-    if !all_floats(read) {
+    if !all_floats(read, cancel)? {
         return Ok(None);
     }
     let steps = step_count(params);
@@ -645,7 +648,7 @@ pub(super) fn root_range(
     #[cfg(test)]
     super::tests::sf_probe::prepared();
     let read = data.get_read(sel.id, false);
-    if !all_floats(read) {
+    if !all_floats(read, cancel)? {
         return Ok(None);
     }
     let steps = step_count(params);

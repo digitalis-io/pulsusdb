@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt;
+use pulsus_clickhouse::request_memory;
 use pulsus_clickhouse::request_record::{self, Decision, PeerCalls};
 use pulsus_model::{Fingerprint, HistogramColumns, LabelSet, Tenant};
 use pulsus_promql::{
@@ -411,6 +412,39 @@ impl Rows {
             .sum();
         (rows + ids) as u64 + self.hist_heap
     }
+
+    /// One sample of this server's store, for selector `of.0`. Before each
+    /// next series: past the limit, or told to stop (issue #990), no more.
+    fn copy_in(
+        &mut self,
+        last: &mut Option<(usize, Fingerprint)>,
+        limit: u64,
+        of: (usize, Fingerprint),
+        unix_milli: i64,
+        value: Value<'_>,
+    ) -> ControlFlow<()> {
+        if *last != Some(of) {
+            if self.counted() > limit || request_memory::stopped() {
+                return ControlFlow::Break(());
+            }
+            *last = Some(of);
+        }
+        let (selector, fingerprint) = of;
+        let (floats, hists) = &mut self.rows[selector];
+        match value {
+            Value::Float(bits) => floats.push(SampleRow {
+                fingerprint,
+                unix_milli,
+                value: f64::from_bits(bits),
+            }),
+            Value::Hist(columns) => {
+                let row = hist_row(fingerprint, unix_milli, columns);
+                self.hist_heap += hist_row_heap(&row);
+                hists.push(row);
+            }
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// One peer's answer, decoded into [`Rows`]: read `i` is selector
@@ -453,7 +487,7 @@ impl AnswerSink for PeerSink<'_> {
             })
             .sum();
         let would_hold = self.rows.counted() + adds as u64;
-        if would_hold > self.limit {
+        if !admitted(would_hold, self.limit, adds as u64) {
             self.over = Some(would_hold);
             return false;
         }
@@ -508,6 +542,55 @@ impl AnswerSink for PeerSink<'_> {
         self.rows.hist_heap += hist_row_heap(&row);
         self.rows.rows[self.of_read[read]].1.push(row);
     }
+}
+
+/// Whether a request that would hold `would_hold` bytes, `adds` of them
+/// new, may take them: within its own limit, and within what is left of the
+/// process's memory (issue #990). Asked before anything is copied.
+fn admitted(would_hold: u64, limit: u64, adds: u64) -> bool {
+    would_hold <= limit && request_memory::fits(adds)
+}
+
+/// Every selector's rows as its series, and the series' bytes. Asked of
+/// `fits` one selector at a time: a selector's rows are gone when the next
+/// one is merged. A merge that does not fit in what is left of the process's
+/// memory, or is told to stop, goes no further than its next pause (issue
+/// #990).
+async fn merge_all(
+    mut rows: Rows,
+    selected: &[Selected<'_>],
+    fits: impl Fn(u64) -> bool,
+) -> Result<(SeriesData, u64), ReadError> {
+    let per_selector = std::mem::take(&mut rows.rows);
+    let sources = std::mem::take(&mut rows.sources);
+    drop(rows);
+    let mut data = SeriesData::new();
+    let mut merged: u64 = 0;
+    for ((sel, rows), sources) in selected.iter().zip(per_selector).zip(sources) {
+        let (floats, hists) = rows;
+        let copies = ((floats.len() + hists.len()) * size_of::<Sample>()) as u64
+            + hists.iter().map(hist_row_heap).sum::<u64>();
+        fits(copies);
+        request_memory::pause().await;
+        let series = merge_selector(floats, hists, &sources, &sel.labels, &sel.name)?;
+        merged += sized(&series).await;
+        data.insert(sel.id, series);
+    }
+    Ok((data, merged))
+}
+
+/// The merged series' bytes (§6.3): the vector's own slots, by its
+/// capacity, and each series' samples, histograms, labels and name. A merge
+/// told to stop ends before the next series: its part is not used (issue
+/// #990).
+#[allow(clippy::ptr_arg)] // the vector's capacity is part of the charge
+async fn sized(series: &Vec<FetchedSeries>) -> u64 {
+    let mut bytes = (series.capacity() * size_of::<FetchedSeries>()) as u64;
+    for one in series {
+        request_memory::pause().await;
+        bytes += series_bytes(one);
+    }
+    bytes
 }
 
 /// Step 11 for one selector: its rows from every source, each source's
@@ -697,20 +780,13 @@ fn hist_row(fingerprint: Fingerprint, unix_milli: i64, c: &HistogramColumns) -> 
     }
 }
 
-/// The merged series' bytes (§6.3): the vector's own slots, by its
-/// capacity, and each series' samples, histograms, labels and name.
-#[allow(clippy::ptr_arg)] // the vector's capacity is part of the charge
-fn merged_bytes(series: &Vec<FetchedSeries>) -> u64 {
-    (series.capacity() * size_of::<FetchedSeries>()) as u64
-        + series
-            .iter()
-            .map(|s| {
-                (s.samples.capacity() * size_of::<Sample>()) as u64
-                    + s.samples.iter().map(|x| hist_opt_bytes(&x.h)).sum::<u64>()
-                    + label_bytes(&s.labels)
-                    + name_bytes(&s.metric_name)
-            })
-            .sum::<u64>()
+/// One merged series' bytes, its slot aside.
+fn series_bytes(one: &FetchedSeries) -> u64 {
+    let histograms = one.samples.iter().map(|sample| hist_opt_bytes(&sample.h));
+    (one.samples.capacity() * size_of::<Sample>()) as u64
+        + histograms.sum::<u64>()
+        + label_bytes(&one.labels)
+        + name_bytes(&one.metric_name)
 }
 
 /// The evaluated result's bytes (§6.3).
@@ -1299,7 +1375,7 @@ impl MetricsEngine {
         // first attempt is reused.
         let mut first_send: Option<std::time::Instant> = None;
         let mut again = false;
-        let (selected, mut rows) = 'attempt: loop {
+        let (selected, rows) = 'attempt: loop {
             // 5 and 6: the selectors resolved, and this server's bound.
             route.resolutions.fetch_add(1, Ordering::Relaxed);
             let Checked {
@@ -1439,7 +1515,7 @@ impl MetricsEngine {
                                 + slot_bytes;
                             let p = (rows.counted() + rows_bytes(c)).max(merged_pred);
                             predicted = Some(p);
-                            if p > limit {
+                            if !admitted(p, limit, rows_bytes(c)) {
                                 return false;
                             }
                             rows.floats_total += nf;
@@ -1455,29 +1531,8 @@ impl MetricsEngine {
                             true
                         },
                         |i, fp, t, v| {
-                            let mut guard = cell.borrow_mut();
-                            let rows: &mut Rows = &mut guard;
-                            // After each id: past the limit, stop.
-                            if last != Some((i, fp)) {
-                                if rows.counted() > limit {
-                                    return ControlFlow::Break(());
-                                }
-                                last = Some((i, fp));
-                            }
-                            let (floats, hists) = &mut rows.rows[of_read[i]];
-                            match v {
-                                Value::Float(bits) => floats.push(SampleRow {
-                                    fingerprint: fp,
-                                    unix_milli: t,
-                                    value: f64::from_bits(bits),
-                                }),
-                                Value::Hist(c) => {
-                                    let row = hist_row(fp, t, c);
-                                    rows.hist_heap += hist_row_heap(&row);
-                                    hists.push(row);
-                                }
-                            }
-                            ControlFlow::Continue(())
+                            let mut rows = cell.borrow_mut();
+                            rows.copy_in(&mut last, limit, (of_read[i], fp), t, v)
                         },
                     );
                     let counted = rows.counted();
@@ -1688,20 +1743,11 @@ impl MetricsEngine {
         // 11: merged per selector by the read path's own rule; rows from
         // more than one source are put in order first, by merging each
         // source's ordered run (issue #917, D6).
-        let mut data = SeriesData::new();
-        let mut merged: u64 = 0;
         route.note_held(rows.counted());
-        let per_selector = std::mem::take(&mut rows.rows);
-        let sources = std::mem::take(&mut rows.sources);
-        drop(rows);
-        for ((sel, (floats, hists)), sources) in selected.iter().zip(per_selector).zip(sources) {
-            let series = match merge_selector(floats, hists, &sources, &sel.labels, &sel.name) {
-                Ok(series) => series,
-                Err(e) => return fail(e),
-            };
-            merged += merged_bytes(&series);
-            data.insert(sel.id, series);
-        }
+        let (data, merged) = match merge_all(rows, &selected, request_memory::fits).await {
+            Ok(merged) => merged,
+            Err(e) => return fail(e),
+        };
         drop(selected);
         observed.saw(merged);
         if merged > limit {
@@ -2110,12 +2156,187 @@ pub(super) mod tests {
         }
     }
 
+    fn merged_bytes(series: &Vec<FetchedSeries>) -> u64 {
+        use futures::FutureExt;
+        sized(series).now_or_never().expect("nobody stops it")
+    }
+
+    /// Issue #990: the sizes of merged series are taken no further than the
+    /// next series, one after the stop.
+    #[tokio::test]
+    async fn a_stopped_merge_sizes_no_more_series() {
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let series = Vec::new();
+        let none = request_memory::scope(Arc::clone(&request), sized(&series));
+        request.stop();
+        assert_eq!(none.await, 0, "no series, nothing to ask before");
+        let labels = HashMap::from([(Fingerprint::from_raw(1), LabelSet::default())]);
+        let rows = vec![q5_float(1, 10, 1.0)];
+        let series = merge_selector(rows, Vec::new(), &[(0, 0)], &labels, "m").expect("a merge");
+        let one = request_memory::scope(Arc::clone(&request), sized(&series));
+        assert!(futures::poll!(std::pin::pin!(one)).is_pending());
+    }
+
+    /// Issue #990: a copy out of this server's store that was let in ends at
+    /// the next series when the request is told to stop, or is past its
+    /// own limit.
+    #[tokio::test]
+    async fn a_stopped_copy_takes_no_next_series() {
+        for (limit, stop) in [(u64::MAX, true), (0, false)] {
+            let request = request_memory::Requests::default().enter("/q", "id");
+            let copied = request_memory::scope(Arc::clone(&request), async {
+                let mut rows = Rows {
+                    rows: vec![Default::default()],
+                    sources: vec![Vec::new()],
+                    unrequested: Vec::new(),
+                    hist_heap: 0,
+                    floats_total: 0,
+                    hists_total: 0,
+                    peak: Arc::default(),
+                };
+                let mut last = None;
+                let mut copy = |series, at| {
+                    let of = (0, Fingerprint::from_raw(series));
+                    rows.copy_in(&mut last, limit, of, at, Value::Float(0))
+                };
+                assert!(copy(1, 10).is_continue());
+                if stop {
+                    request.stop();
+                }
+                assert!(copy(1, 20).is_continue(), "the series it is at");
+                assert!(copy(2, 10).is_break());
+                rows.rows[0].0.len()
+            });
+            assert_eq!(copied.await, 2);
+        }
+    }
+
+    /// Issue #990: rows are not copied, and not merged, when what is left of
+    /// the process's memory is less; the request is told that it needs more.
+    /// Its own limit is asked first.
+    #[tokio::test]
+    async fn a_copy_that_does_not_fit_is_refused_before_it_starts() {
+        assert!(admitted(10, 10, 5) && !admitted(11, 10, 5), "its own limit");
+        let selected = || Selected {
+            id: 0,
+            name: "m".to_string(),
+            compiled: None,
+            ids: vec![Fingerprint::from_raw(1)],
+            labels: HashMap::from([(Fingerprint::from_raw(1), LabelSet::default())]),
+            lo: 0,
+            hi: 100,
+            hist_rule: false,
+            name_prefix: None,
+        };
+        let rows = || Rows {
+            rows: vec![(vec![q5_float(1, 10, 1.0)], Vec::new())],
+            sources: vec![vec![(0, 0)]],
+            unrequested: Vec::new(),
+            hist_heap: 0,
+            floats_total: 1,
+            hists_total: 0,
+            peak: Arc::default(),
+        };
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let merge = |request: &Arc<request_memory::RequestMemory>| {
+            let request = Arc::clone(request);
+            request_memory::scope(request, async move {
+                merge_all(rows(), &[selected()], request_memory::fits)
+                    .await
+                    .map(|merged| merged.1)
+            })
+        };
+        let merged = merge(&request).await.expect("a merge");
+        assert!(merged > 0);
+        let copies = size_of::<Sample>() as u64;
+        // Two selectors: each is asked for alone.
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let fits = |bytes| {
+            asked.borrow_mut().push(bytes);
+            true
+        };
+        let merged = request_memory::scope(Arc::clone(&request), async {
+            let mut both = rows();
+            both.rows.push(both.rows[0].clone());
+            both.sources.push(both.sources[0].clone());
+            let two = [
+                selected(),
+                Selected {
+                    id: 1,
+                    ..selected()
+                },
+            ];
+            merge_all(both, &two, fits).await
+        });
+        assert_eq!(merged.await.expect("a merge").0.get(1).len(), 1);
+        assert_eq!(*asked.borrow(), [copies, copies]);
+        request_memory::set_last(1);
+        let admits = async { admitted(5, 10, 5) };
+        let admitted = request_memory::scope(Arc::clone(&request), admits).await;
+        assert!(!admitted && request.is_stopped() && request.needs_more());
+        // The same before another server's rows are copied.
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let mut held = rows();
+        let refused = request_memory::scope(Arc::clone(&request), async {
+            let mut sink = PeerSink {
+                rows: &mut held,
+                of_read: &[0],
+                hist_rule: &[false],
+                unrequested: Vec::new(),
+                limit: u64::MAX,
+                hist_refused: false,
+                over: None,
+            };
+            let counts = wire::ReadCounts {
+                floats: 1,
+                hists: 0,
+                series: 1,
+                unrequested: 0,
+            };
+            !sink.counts(&[counts])
+        });
+        assert!(refused.await && request.needs_more());
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let mut merging = std::pin::pin!(merge(&request));
+        assert!(futures::poll!(&mut merging).is_pending(), "it merged");
+        assert!(request.needs_more());
+        request_memory::set_last(u64::MAX);
+    }
+
+    /// Issue #990: a merge told to stop makes no more series, from one
+    /// source or several, with histograms or without.
+    #[tokio::test]
+    async fn a_stopped_merge_makes_no_more_series() {
+        let labels: HashMap<_, _> = (1..=2u128)
+            .map(|raw| (Fingerprint::from_raw(raw), LabelSet::default()))
+            .collect();
+        for sources in [vec![(0, 0)], vec![(0, 0), (1, 1)]] {
+            for with_hists in [false, true] {
+                let merge = || {
+                    let floats = vec![q5_float(1, 10, 1.0), q5_float(2, 10, 2.0)];
+                    let hists = if with_hists {
+                        vec![q5_hist(1, 20, 1), q5_hist(2, 20, 1)]
+                    } else {
+                        Vec::new()
+                    };
+                    merge_selector(floats, hists, &sources, &labels, "m").expect("merge")
+                };
+                assert_eq!(merge().len(), 2);
+                let request = request_memory::Requests::default().enter("/q", "id");
+                request.stop();
+                let stopped = request_memory::scope(request, async { merge() }).await;
+                assert!(stopped.is_empty(), "{sources:?} histograms {with_hists}");
+            }
+        }
+    }
+
     /// Issue #917: the bytes this thread holds beyond what it held when
     /// watching began, at their most. Per thread: the allocator serves every
     /// thread of the test binary, and the merge measured runs on the test's
     /// own.
     pub(crate) mod alloc_meter {
-        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::alloc::{GlobalAlloc, Layout};
         use std::cell::Cell;
         use std::sync::atomic::Ordering::Relaxed;
         use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
@@ -2162,7 +2383,7 @@ pub(super) mod tests {
         // thread-local counters, which allocate nothing.
         unsafe impl GlobalAlloc for Meter {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                let p = unsafe { System.alloc(layout) };
+                let p = unsafe { pulsus_meter::Counting.alloc(layout) };
                 if !p.is_null() {
                     counted();
                     add(layout.size() as i64);
@@ -2171,7 +2392,7 @@ pub(super) mod tests {
                 p
             }
             unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-                let p = unsafe { System.alloc_zeroed(layout) };
+                let p = unsafe { pulsus_meter::Counting.alloc_zeroed(layout) };
                 if !p.is_null() {
                     counted();
                     add(layout.size() as i64);
@@ -2182,10 +2403,10 @@ pub(super) mod tests {
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
                 add(-(layout.size() as i64));
                 joined(|s| s.add(-(layout.size() as i64), false, task_key(), 0));
-                unsafe { System.dealloc(ptr, layout) }
+                unsafe { pulsus_meter::Counting.dealloc(ptr, layout) }
             }
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-                let p = unsafe { System.realloc(ptr, layout, new_size) };
+                let p = unsafe { pulsus_meter::Counting.realloc(ptr, layout, new_size) };
                 if !p.is_null() {
                     counted();
                     add(new_size as i64 - layout.size() as i64);

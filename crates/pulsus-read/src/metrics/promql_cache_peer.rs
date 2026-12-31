@@ -26,6 +26,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
+use pulsus_clickhouse::request_memory;
+use pulsus_meter::Unowned;
 use pulsus_model::Tenant;
 use pulsus_recent::members::View;
 use pulsus_recent::peer::{
@@ -485,7 +487,13 @@ pub fn decode_entry(
     raw: &[u8],
     key: &CacheKey,
     reserve: &Reserve,
-) -> Result<(Entry, Hold), WireError> {
+) -> Result<(Unowned<Entry>, Hold), WireError> {
+    // Issue #990: an entry is no request's memory.
+    let (entry, hold) = pulsus_meter::outside(|| decoded(raw, key, reserve))?;
+    Ok((Unowned::new(|| entry), hold))
+}
+
+fn decoded(raw: &[u8], key: &CacheKey, reserve: &Reserve) -> Result<(Entry, Hold), WireError> {
     // Pass 1: the shape and the charge, nothing allocated.
     let mut cursor = Cursor { rest: raw };
     let (c0_ms, c1_ms, first_fill_ms, reads, n_series) = entry_head(&mut cursor)?;
@@ -521,6 +529,10 @@ pub fn decode_entry(
     entry_head(&mut cursor)?;
     let mut at = 0usize;
     for _ in 0..n_series {
+        // Issue #990: before `assume_init` below, which needs every slot.
+        if request_memory::stopped() {
+            return Err(PAST_LIMIT);
+        }
         let count = cursor.count()?;
         let mut labels = Vec::with_capacity(count);
         for _ in 0..count {
@@ -673,10 +685,7 @@ impl PeerLookup for PeerEntries {
     /// deadline; the first reply that decodes and that `accept` takes wins.
     /// No other reply ends the search, and the calls still running when one
     /// wins are dropped uncounted.
-    fn ask<'a>(
-        &'a self,
-        ask: PeerAsk<'a>,
-    ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>> {
+    fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, super::read_cache::PeerCopy> {
         Box::pin(async move {
             // Every buffer of this ask counted on its own, within this
             // server's limit; no pool is shared with other asks.
@@ -709,7 +718,7 @@ impl PeerEntries {
         &self,
         ask: PeerAsk<'_>,
         reserve: &Arc<Reserve>,
-    ) -> Result<Option<(Entry, Hold)>, CopyPastLimit> {
+    ) -> super::read_cache::PeerCopy {
         let past = CopyPastLimit { limit: self.limit };
         {
             let now = wall_ms();
@@ -1313,6 +1322,46 @@ mod tests {
             custom_values: vec![],
         }
         .to_float()
+    }
+
+    /// Issue #990: an entry made from another server's bytes is no request's,
+    /// while it is held and when it is dropped.
+    #[test]
+    fn an_entry_from_another_server_is_no_requests() {
+        let start = 1_700_000_000_000;
+        let points = (0..50_000).map(|at| (start + at * 15_000, 1.0)).collect();
+        let labels = vec![("job".to_string(), "a".to_string())];
+        let series = vec![MatrixSeries { labels, points }];
+        let c1 = start + 50_000 * 15_000;
+        let entry = keep(&QueryResult::Matrix(series), start, c1, start).expect("an entry");
+        let raw = encode_entry(&entry);
+        let meter = pulsus_meter::Meter::default();
+        pulsus_meter::within(&meter, || {
+            let made = decode_entry(&raw, &key("t1", 15_000), &free_reserve()).expect("decodes");
+            let held = pulsus_meter::outside(|| meter.signed());
+            assert!(held.unsigned_abs() < 4_096, "{held}");
+            drop(made);
+        });
+        let left = meter.signed();
+        assert!(left.unsigned_abs() < 4_096, "{left}");
+    }
+
+    /// Issue #990: a request told to stop builds no entry from another
+    /// server's bytes, and leaves no slot unwritten.
+    #[tokio::test]
+    async fn a_stopped_request_builds_no_entry() {
+        let start = 1_700_000_000_000;
+        let entry = three_series(start, 15_000, start + 120_000, start);
+        let key = key("t1", 15_000);
+        let raw = encode_entry(&entry);
+        assert!(decode_entry(&raw, &key, &free_reserve()).is_ok());
+        let request = request_memory::Requests::default().enter("/q", "id");
+        request.stop();
+        request_memory::scope(request, async {
+            let stopped = decode_entry(&raw, &key, &free_reserve());
+            assert_eq!(stopped.err(), Some(PAST_LIMIT));
+        })
+        .await;
     }
 
     /// **E3**: one pool, each ask its own allowance, each buffer its own

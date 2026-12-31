@@ -67,7 +67,11 @@ struct EvalData<'a> {
 }
 
 impl<'a> EvalData<'a> {
-    fn new(selectors: &[SelectorSpec], data: &'a SeriesData) -> Self {
+    fn new(
+        selectors: &[SelectorSpec],
+        data: &'a SeriesData,
+        _cancel: &CancelToken,
+    ) -> Result<Self, PromqlError> {
         let mut stats = HashMap::new();
         for spec in selectors {
             if spec.histogram_stats {
@@ -90,11 +94,11 @@ impl<'a> EvalData<'a> {
                 );
             }
         }
-        EvalData {
+        Ok(EvalData {
             base: data,
             stats,
             local: HashMap::new(),
-        }
+        })
     }
 
     fn get(&self, id: SelectorId) -> &[FetchedSeries] {
@@ -298,15 +302,29 @@ impl ByteBound {
 pub struct CancelToken {
     flag: Option<Arc<AtomicBool>>,
     bound: Option<Arc<ByteBound>>,
+    /// The asks left before this one says stop.
+    #[cfg(test)]
+    asks_left: Option<Arc<AtomicU64>>,
 }
 
 impl CancelToken {
+    /// A token that says stop once it was asked `asks` times.
+    #[cfg(test)]
+    fn stopping_after(asks: u64) -> Self {
+        CancelToken {
+            asks_left: Some(Arc::new(AtomicU64::new(asks))),
+            ..CancelToken::never()
+        }
+    }
+
     /// Wraps a caller-owned flag: the read path sets it when the awaiting
     /// request future is dropped (client disconnect / timeout).
     pub fn new(flag: Arc<AtomicBool>) -> Self {
         Self {
             flag: Some(flag),
             bound: None,
+            #[cfg(test)]
+            asks_left: None,
         }
     }
 
@@ -315,6 +333,8 @@ impl CancelToken {
         Self {
             flag: None,
             bound: None,
+            #[cfg(test)]
+            asks_left: None,
         }
     }
 
@@ -332,6 +352,13 @@ impl CancelToken {
     /// `false` without touching an atomic.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
+        #[cfg(test)]
+        if let Some(left) = &self.asks_left {
+            let less = |left: u64| left.checked_sub(1);
+            return left
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, less)
+                .is_err();
+        }
         self.flag
             .as_deref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
@@ -559,7 +586,7 @@ fn evaluate_with<N: Nodes>(
     // Issue #125: build the per-flagged-selector stats-reduced view ONCE,
     // before any stepping. Unflagged selectors (and every query with no
     // `histogram_stats` flag at all) borrow `data` untouched.
-    let mut eval_data = EvalData::new(&plan.selectors, data);
+    let mut eval_data = EvalData::new(&plan.selectors, data, &cancel)?;
     let data = &eval_data;
 
     // Issue #154: a top-level matrix selector of an INSTANT query
@@ -580,6 +607,7 @@ fn evaluate_with<N: Nodes>(
             data,
             params.start_ms,
             params.lookback_ms,
+            &cancel,
         )?;
         return Ok((value, EvalCounts::default(), Annotations::default()));
     }
@@ -2926,6 +2954,7 @@ fn windowed_range_source(
     subqueries: &SubqueryCache,
     t_ms: i64,
     lookback_ms: i64,
+    _cancel: &CancelToken,
 ) -> Result<WindowedSource, PromqlError> {
     let source_view = match source {
         RangeSource::Selector(id) => {
@@ -3085,6 +3114,7 @@ fn eval_range_vector_root(
     data: &EvalData<'_>,
     t_ms: i64,
     lookback_ms: i64,
+    _cancel: &CancelToken,
 ) -> Result<QueryValue, PromqlError> {
     let RangeSource::Selector(id) = source else {
         // `plan()` only ever lifts a bare MATRIX selector into this
@@ -3677,6 +3707,7 @@ fn eval_step<N: Nodes>(
                 &caches.subqueries,
                 t_ms,
                 lookback_ms,
+                &caches.cancel,
             )?;
             // Issue #18: the reader rounds a `rate` or `increase` range up
             // to whole level buckets; a rounded `increase` is scaled back to
@@ -3780,6 +3811,7 @@ fn eval_step<N: Nodes>(
                 &caches.subqueries,
                 t_ms,
                 lookback_ms,
+                &caches.cancel,
             )?;
             let keeps_name = func.keeps_name();
             // Issue #18: a `sum_over_time` read over whole level buckets
@@ -3890,6 +3922,7 @@ fn eval_step<N: Nodes>(
                 &caches.subqueries,
                 t_ms,
                 lookback_ms,
+                &caches.cancel,
             )?;
             let mut out = Vec::new();
             for series in src.series {
@@ -3982,6 +4015,7 @@ fn eval_step<N: Nodes>(
                 &caches.subqueries,
                 t_ms,
                 lookback_ms,
+                &caches.cancel,
             )?;
             let present = src.series.iter().any(|s| !s.samples.is_empty());
             if present {
@@ -9217,6 +9251,207 @@ mod tests {
         );
     }
 
+    /// Issue #990: each loop that copies every series' window asks whether
+    /// the query was cancelled before each series.
+    #[test]
+    fn a_cancelled_query_copies_no_window() {
+        let expr = crate::parser::parse("up[5m]").unwrap();
+        let mut planned = plan(&expr, params(600_000, 600_000, 0)).unwrap();
+        let mut data = SeriesData::new();
+        data.insert(
+            0,
+            vec![series(1, &[("job", "a")], vec![float_at(500_000, 1.0)])],
+        );
+        let cancelled = CancelToken::new(Arc::new(AtomicBool::new(true)));
+        let live = EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap();
+        let PlanExpr::RangeVector { source } = &planned.root else {
+            panic!("a matrix selector");
+        };
+        let is_cancelled =
+            |error: Option<PromqlError>| matches!(error, Some(PromqlError::Cancelled));
+        assert!(is_cancelled(
+            eval_range_vector_root(source, &planned.selectors, &live, 600_000, 0, &cancelled).err()
+        ));
+        assert!(is_cancelled(
+            windowed_range_source(
+                source,
+                &planned.selectors,
+                &live,
+                &SubqueryCache::default(),
+                600_000,
+                0,
+                &cancelled
+            )
+            .err()
+        ));
+        planned.selectors[0].histogram_stats = true;
+        assert!(is_cancelled(
+            EvalData::new(&planned.selectors, &data, &cancelled).err()
+        ));
+    }
+
+    /// Issue #990: a selector's step ends at the next series, smoothed or not.
+    #[test]
+    fn a_cancelled_selector_looks_at_no_more_series() {
+        for smoothed in [false, true] {
+            let expr = crate::parser::parse("m").unwrap();
+            let mut planned = plan(&expr, params(600_000, 600_000, 0)).unwrap();
+            planned.selectors[0].smoothed = smoothed;
+            let one = |id: u64| {
+                let job = id.to_string();
+                series(id, &[("job", job.as_str())], vec![float_at(590_000, 1.0)])
+            };
+            let mut data = SeriesData::new();
+            data.insert(0, (1..=65).map(one).collect());
+            let live = EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap();
+            for (cancel, answered) in [
+                (CancelToken::never(), true),
+                (CancelToken::stopping_after(1), false),
+            ] {
+                let caches = EvalCaches {
+                    cancel,
+                    ..EvalCaches::default()
+                };
+                let (root, selectors) = (&planned.root, &planned.selectors);
+                let step = eval_step(root, selectors, &live, 600_000, 0, &caches, NoNodes);
+                assert_eq!(step.is_ok(), answered, "smoothed {smoothed}");
+            }
+        }
+    }
+
+    /// Issue #990: each loop that adds to every series' points asks at
+    /// each 64th: the asks a 65th series adds, with those of the step's own
+    /// loops.
+    #[test]
+    fn the_points_of_a_step_are_added_series_by_series() {
+        let asks = |query: &str, held: bool, count: u64| {
+            let expr = crate::parser::parse(query).unwrap();
+            let mut planned = plan(&expr, params(601_000, 602_000, 1_000)).unwrap();
+            if held {
+                planned.selectors[0].fill = Some(crate::plan::SelectorFill {
+                    width_ms: 60_000,
+                    until_ms: 660_000,
+                    tail_range_ms: None,
+                });
+            }
+            let all = (1..=count).map(|id| {
+                let job = id.to_string();
+                series(id, &[("job", job.as_str())], vec![float_at(590_000, 1.0)])
+            });
+            let mut data = SeriesData::new();
+            data.insert(0, all.collect());
+            let ends = |asks: &u64| {
+                evaluate_cancellable(&planned, &data, CancelToken::stopping_after(*asks)).is_ok()
+            };
+            (0..1_000).find(ends).expect("it ends")
+        };
+        for (query, held, a_series) in [
+            // At each of two steps: the points.
+            ("m", false, 2),
+            // The selector, and the points.
+            ("m + 0", false, 4),
+            // Both steps in one bucket: the selector once, the points twice.
+            ("m + 0", true, 3),
+            // The inner steps at 540 s, without a sample, and at 600 s: the
+            // selector at both, the points at one. Then at each step the
+            // window copied, reduced, and its point.
+            ("last_over_time((m + 0)[2m:1m])", false, 9),
+        ] {
+            let more = asks(query, held, 65) - asks(query, held, 64);
+            assert_eq!(more, a_series, "{query}");
+        }
+    }
+
+    /// Issue #990: the look for histograms ends at the next series.
+    #[test]
+    fn a_cancelled_look_for_histograms_ends_at_the_next_series() {
+        let one = |id| series(id, &[("job", "a")], vec![float_at(0, 1.0)]);
+        let read = [one(1), one(2)];
+        let look = |cancel| series_first::all_floats(&read, &cancel);
+        assert!(matches!(look(CancelToken::never()), Ok(true)));
+        let stopped = look(CancelToken::stopping_after(1));
+        assert!(matches!(stopped, Err(PromqlError::Cancelled)));
+    }
+
+    /// Issue #990: a query stopped after its windows are copied reduces none
+    /// of them.
+    #[test]
+    fn a_cancelled_step_reduces_no_window() {
+        for query in [
+            "quantile_over_time(0.9, m[5m])",
+            "sum_over_time(m[5m])",
+            "rate(m[5m])",
+        ] {
+            let expr = crate::parser::parse(query).unwrap();
+            let planned = plan(&expr, params(600_000, 600_000, 0)).unwrap();
+            let mut data = SeriesData::new();
+            let samples = vec![float_at(500_000, 1.0), float_at(560_000, 2.0)];
+            data.insert(0, vec![series(1, &[("job", "a")], samples)]);
+            let live = EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap();
+            // Asked before the one window is copied, and before it is reduced.
+            for asked_before_the_stop in [0, 1] {
+                let caches = EvalCaches {
+                    cancel: CancelToken::stopping_after(asked_before_the_stop),
+                    ..EvalCaches::default()
+                };
+                let step = eval_step(
+                    &planned.root,
+                    &planned.selectors,
+                    &live,
+                    600_000,
+                    0,
+                    &caches,
+                    NoNodes,
+                );
+                assert!(
+                    matches!(step, Err(PromqlError::Cancelled)),
+                    "{query}, {asked_before_the_stop}"
+                );
+            }
+        }
+    }
+
+    /// Issue #990: `info()` asks before each step it evaluates and before
+    /// each info series it copies, so one more series is one more ask.
+    #[test]
+    fn a_cancelled_info_copies_no_next_series() {
+        let ends = |more: u64, asks: u64| {
+            let expr = crate::parser::parse("info(m)").unwrap();
+            let planned = plan(&expr, experimental(params(0, 240_000, 60_000))).unwrap();
+            let mut data = SeriesData::new();
+            let labels = [("instance", "a"), ("job", "1"), ("data", "x")];
+            for (at, selector) in planned.selectors.iter().enumerate() {
+                let one = |id| series(id, &labels[..at + 2], vec![float_at(0, 1.0)]);
+                let read = (0..=at as u64 * more).map(|id| one(10 * at as u64 + id));
+                data.insert(selector.id, read.collect());
+            }
+            let mut caches = EvalCaches {
+                cancel: CancelToken::stopping_after(asks),
+                ..EvalCaches::default()
+            };
+            let live = EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap();
+            prepare_subqueries(
+                &planned.root,
+                &planned.selectors,
+                &live,
+                StepGrid::Dense(Horizon {
+                    start_ms: 0,
+                    end_ms: 240_000,
+                    step_ms: 60_000,
+                }),
+                planned.params.lookback_ms,
+                &mut caches,
+                &mut 0,
+                &mut crate::plan::StepInvariance::new(&planned.selectors),
+                NoNodes,
+            )
+            .is_ok()
+        };
+        let asked = |more| (0..1_000).find(|&asks| ends(more, asks)).expect("it ends");
+        assert!(asked(1) > 5, "each of five steps, and each series");
+        assert_eq!(asked(2) - asked(1), 1);
+    }
+
     /// AC2 (materialized-length half): the per-series materialized
     /// sample count is exactly the live points that resolve to a real
     /// sample — 19, not 21. Two of the union's 21 grid points (the first
@@ -9245,7 +9480,7 @@ mod tests {
         prepare_subqueries(
             &planned.root,
             &planned.selectors,
-            &EvalData::new(&planned.selectors, &data),
+            &EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap(),
             StepGrid::Dense(Horizon {
                 start_ms: planned.params.start_ms,
                 end_ms: planned.params.end_ms,
@@ -9588,7 +9823,7 @@ mod tests {
         prepare_subquery(
             sq,
             &planned.selectors,
-            &EvalData::new(&planned.selectors, &data),
+            &EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap(),
             StepGrid::Sparse {
                 envelope: Horizon {
                     start_ms: 0,
@@ -9655,7 +9890,7 @@ mod tests {
         prepare_subquery(
             sq,
             &planned.selectors,
-            &EvalData::new(&planned.selectors, &data),
+            &EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap(),
             StepGrid::Sparse {
                 envelope,
                 live: &live,
@@ -10184,7 +10419,7 @@ mod tests {
         prepare_step_invariant(
             &planned.root,
             &planned.selectors,
-            &EvalData::new(&planned.selectors, &data),
+            &EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap(),
             0,
             300_000,
             &mut caches,
@@ -10563,7 +10798,7 @@ mod tests {
         let step = eval_step(
             &planned.root,
             &planned.selectors,
-            &EvalData::new(&planned.selectors, &data),
+            &EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap(),
             0,
             crate::plan::DEFAULT_LOOKBACK_MS,
             &EvalCaches::default(),
@@ -10873,7 +11108,7 @@ mod tests {
         let err = prepare_subqueries(
             &sq_plan.root,
             &sq_plan.selectors,
-            &EvalData::new(&sq_plan.selectors, &sq_data),
+            &EvalData::new(&sq_plan.selectors, &sq_data, &CancelToken::never()).unwrap(),
             StepGrid::Dense(Horizon {
                 start_ms: sq_plan.params.start_ms,
                 end_ms: sq_plan.params.end_ms,
@@ -11929,7 +12164,7 @@ mod tests {
     /// builds them.
     fn p1_step_loop_charges(plan: &QueryPlan, data: &SeriesData) -> Vec<u64> {
         let plan_params = plan.params;
-        let eval_data = EvalData::new(&plan.selectors, data);
+        let eval_data = EvalData::new(&plan.selectors, data, &CancelToken::never()).unwrap();
         let caches = EvalCaches::default();
         let mut index: HashMap<SeriesIdentity, usize> = HashMap::new();
         let mut acc: Vec<(bool, Vec<Point>)> = Vec::new();
@@ -11990,7 +12225,7 @@ mod tests {
     fn p1_selector_range_charges(plan: &QueryPlan, data: &SeriesData) -> Vec<u64> {
         let plan_params = plan.params;
         let sel = &plan.selectors[0];
-        let eval_data = EvalData::new(&plan.selectors, data);
+        let eval_data = EvalData::new(&plan.selectors, data, &CancelToken::never()).unwrap();
         let read = eval_data.get_read(sel.id, false);
         let mut index: HashMap<(Option<&str>, &Labels), usize> = HashMap::new();
         let mut out: Vec<RangeSeries> = Vec::new();
@@ -12738,7 +12973,8 @@ mod tests {
                     else {
                         panic!("{query}: an aggregate root");
                     };
-                    let eval_data = EvalData::new(&planned.selectors, &data);
+                    let eval_data =
+                        EvalData::new(&planned.selectors, &data, &CancelToken::never()).unwrap();
                     let caches = EvalCaches::default();
                     let nodes = series_first::prepare_nodes(
                         &planned.root,

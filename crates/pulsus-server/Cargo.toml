@@ -11,6 +11,7 @@ name = "pulsusdb"
 path = "src/main.rs"
 
 [dependencies]
+pulsus-meter = { path = "../pulsus-meter" }
 # Issue #587: the fetch routes' statement-id prefix — 32 hex chars per
 # request, read from the operating system's own source. The workspace entry
 # says why this crate and not `rand`, and why not `uuid`: the one opaque

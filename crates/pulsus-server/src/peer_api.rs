@@ -872,7 +872,7 @@ mod tests {
             u64::MAX,
         );
         let (got, _hold) = decode_entry(&raw, &key, &reserve).expect("an entry");
-        assert_eq!(got, e, "the entry sent");
+        assert_eq!(*got, e, "the entry sent");
         assert_eq!(st.peers.served_total(ServedResult::Ok), 1);
     }
 

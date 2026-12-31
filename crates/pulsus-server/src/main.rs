@@ -18,6 +18,7 @@ mod explain_only;
 mod grpc;
 mod ingest;
 mod logs_api;
+mod memory_limit;
 mod middleware;
 mod modes;
 mod ops;
@@ -38,7 +39,7 @@ mod traces_api;
 // ---- issue #312: the thread-local allocation gate (TEST BUILDS ONLY) ----
 #[cfg(test)]
 pub(crate) mod probe_alloc {
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
     use std::cell::Cell;
 
     // The house convention gives allocator gates their own test binary
@@ -95,11 +96,11 @@ pub(crate) mod probe_alloc {
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
             grew(l.size() as i64);
-            unsafe { System.alloc(l) }
+            unsafe { pulsus_meter::Counting.alloc(l) }
         }
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
             shrank(l.size() as i64);
-            unsafe { System.dealloc(p, l) }
+            unsafe { pulsus_meter::Counting.dealloc(p, l) }
         }
         unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
             // Both blocks are live for the copy, then the old one is
@@ -107,7 +108,7 @@ pub(crate) mod probe_alloc {
             // honestly.
             grew(new as i64);
             shrank(l.size() as i64);
-            unsafe { System.realloc(p, l, new) }
+            unsafe { pulsus_meter::Counting.realloc(p, l, new) }
         }
     }
 

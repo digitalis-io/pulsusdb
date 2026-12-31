@@ -1330,10 +1330,11 @@ mod tests {
         let three: Vec<Committed<'_>> = (0..3)
             .flat_map(|k| minute("t", 1, base + k * MIN))
             .collect();
-        // The budget: exactly what three minutes cost.
+        // The budget: what three minutes cost. The allocator may hand out up to
+        // 16 bytes more than asked for a series' block, by what else ran.
         let probe = store(1 << 30);
         probe.commit(&three);
-        let budget = probe.bytes();
+        let budget = probe.bytes() + 16;
         let s = store(budget);
         s.commit(&three);
         assert_eq!(s.evictions_total(), 0, "three minutes fit");
@@ -1368,7 +1369,7 @@ mod tests {
         let probe = store(1 << 30);
         probe.commit(&x_three);
         probe.commit(&y_rows);
-        let budget = probe.bytes();
+        let budget = probe.bytes() + 9 * 16;
         // What the store would hold with x's fourth minute and no budget:
         // x is past half the budget and holds at least 70 % of it all.
         let over = store(1 << 30);

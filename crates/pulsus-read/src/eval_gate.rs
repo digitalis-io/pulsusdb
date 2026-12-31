@@ -572,4 +572,95 @@ mod tests {
             "the wait is noted: {waited:?}"
         );
     }
+
+    /// Issue #990: what a worker allocates is its request's, and is freed
+    /// from its count by the caller; also when the worker panics.
+    #[tokio::test]
+    async fn a_worker_counts_for_its_request() {
+        const MIB: usize = 1 << 20;
+        let gate = EvalGate::new(1);
+        let request = pulsus_clickhouse::request_memory::Requests::default().enter("/q", "id");
+        let meter = request.handle();
+        let work = async {
+            let output = gate.run_blocking(|| vec![1u8; MIB]).await.expect("ends");
+            assert!(meter.signed() >= MIB as i64, "{}", meter.signed());
+            drop(output);
+            let fails = gate.run_blocking(|| {
+                let held = vec![1u8; MIB];
+                assert!(held.is_empty(), "the worker panics");
+            });
+            assert!(fails.await.is_err());
+        };
+        pulsus_clickhouse::request_memory::scope(request, work).await;
+        let left = meter.signed().unsigned_abs();
+        assert!(left < 16 << 10, "{left}");
+    }
+
+    /// Issue #990: an output whose caller has gone is dropped by the runtime,
+    /// on a thread that works for nobody, and is freed for its request.
+    #[tokio::test]
+    async fn an_output_nobody_waits_for_is_freed_for_its_request() {
+        let gate = EvalGate::new(1);
+        let meter = pulsus_meter::Meter::default();
+        let release = Arc::new(AtomicBool::new(false));
+        let release_in = Arc::clone(&release);
+        {
+            let run = gate.run_blocking(move || {
+                spin_until(&release_in);
+                vec![1u8; 4 << 20]
+            });
+            let mut run = std::pin::pin!(pulsus_meter::Metered::new(Arc::clone(&meter), run));
+            assert!(futures::poll!(&mut run).is_pending());
+        }
+        release.store(true, Ordering::SeqCst);
+        while Arc::strong_count(&meter) > 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let left = meter.signed();
+        assert!(left.unsigned_abs() < 16 << 10, "{left}");
+    }
+
+    /// Issue #990: a worker whose caller has gone still holds its request's
+    /// memory, until it has dropped its output.
+    #[tokio::test]
+    async fn a_worker_without_its_caller_has_not_let_go() {
+        use pulsus_clickhouse::request_memory::{self, Requests};
+        let requests = Requests::default();
+        let request = requests.enter("/q", "id");
+        let held = Arc::downgrade(&request.handle());
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        /// Notes whether the request still counted as holding when dropped.
+        struct Output(std::sync::Weak<pulsus_meter::Count>, Arc<AtomicUsize>);
+        impl Drop for Output {
+            fn drop(&mut self) {
+                self.1.store(self.0.strong_count(), Ordering::SeqCst);
+            }
+        }
+        let left = Arc::new(AtomicUsize::new(9));
+        let output = Output(held.clone(), Arc::clone(&left));
+        let gate = EvalGate::new(1);
+        let (entered_in, release_in) = (Arc::clone(&entered), Arc::clone(&release));
+        {
+            let run = gate.run_blocking(move || {
+                entered_in.store(true, Ordering::SeqCst);
+                spin_until(&release_in);
+                output
+            });
+            let mut run = std::pin::pin!(request_memory::scope(request, run));
+            assert!(futures::poll!(&mut run).is_pending());
+        }
+        let look = || requests.look(std::time::Instant::now());
+        let while_it_runs = look();
+        // Before the assertions: the runtime waits for the worker.
+        release.store(true, Ordering::SeqCst);
+        assert!(while_it_runs.running.is_empty());
+        assert_eq!(while_it_runs.letting_go.len(), 1, "the worker holds it");
+        while held.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(left.load(Ordering::SeqCst), 1, "dropped before the handle");
+        assert!(look().letting_go.is_empty());
+        assert!(entered.load(Ordering::SeqCst));
+    }
 }

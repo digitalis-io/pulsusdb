@@ -3873,10 +3873,11 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
     // Re-pinned for issue #838: the request-metrics layer joins the outer router layer.
     // Re-pinned for issue #914: the explain-only refusal joins as a route layer.
     // Re-pinned for issue #956: the slow query log wraps the authenticated routes.
+    // Re-pinned for issue #990: `Vary` on every answer of the routes that answer by `Accept`.
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/app.rs",
         function: "build_router",
-        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
+        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept)); authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
     },
     // Issue #746 part B: the admin UI's router, merged ahead of the
     // data-plane router in `build_router`. Re-pinned when it became always
@@ -3901,12 +3902,16 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
         // Connect paths join the Reader block. (Previously re-pinned for
         // issue #75's Zipkin receiver, #77's Loki push mount, and #61's Tempo
         // trace-alias merge in the Reader block.)
-        body: "if !cfg.compat_endpoints {return router;} let mut router = router; if modes::mounted(cfg).contains(&Subsystem::Reader) {router = router.merge(crate::logs_api::compat_router()); router = router.merge(crate::traces_api::compat_router()); router = router.merge(crate::profiles_api::compat_router());} if modes::mounted(cfg).contains(&Subsystem::Writer) {router = router.merge(crate::ingest::loki_push_compat_router()); router = router.merge(crate::ingest::zipkin_compat_router()); router = router.merge(crate::ingest::profiles_compat_router());} router",
+        // Re-pinned for issue #990: the reads behind the memory guard, the
+        // profile routes that store something beside it.
+        body: "if !cfg.compat_endpoints {return router;} let mut router = router; if modes::mounted(cfg).contains(&Subsystem::Reader) {let reads = crate::logs_api::compat_router().merge(crate::traces_api::compat_router()).merge(crate::profiles_api::compat_router()); router = router.merge(crate::memory_limit::guard(reads)).merge(crate::profiles_api::compat_writes());} if modes::mounted(cfg).contains(&Subsystem::Writer) {router = router.merge(crate::ingest::loki_push_compat_router()); router = router.merge(crate::ingest::zipkin_compat_router()); router = router.merge(crate::ingest::profiles_compat_router());} router",
     },
+    // Re-pinned for issue #990: the reads behind the memory guard, the profile
+    // routes that store something beside it.
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/subsystems.rs",
         function: "reader_router",
-        body: "crate::logs_api::router().merge(crate::prom_api::router()).merge(crate::traces_api::router()).merge(crate::profiles_api::router())",
+        body: "let reads = crate::logs_api::router().merge(crate::prom_api::router()).merge(crate::traces_api::router()).merge(crate::profiles_api::router()); crate::memory_limit::guard(reads).merge(crate::profiles_api::writes())",
     },
     // Re-pinned for issue #406 Part B2: `/stats`, `/volume` and
     // `/patterns` gained a `POST` binding on both surfaces. (Previously

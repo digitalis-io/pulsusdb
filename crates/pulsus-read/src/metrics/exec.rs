@@ -37,6 +37,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 
 use futures::future::{join, join_all};
+#[cfg(test)]
+use pulsus_clickhouse::request_memory;
 use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings};
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, NativeHistogram, Tenant};
 use pulsus_promql::parser::Expr;
@@ -7970,6 +7972,36 @@ mod tests {
             1,
             "the eval permit is returned after the blocking eval finishes"
         );
+    }
+
+    /// Issue #990: a request told to stop ends its worker though its caller
+    /// is not polled again: no thread may be free to do that.
+    #[tokio::test]
+    async fn a_worker_ends_while_its_caller_waits_for_a_thread() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let gate = crate::eval_gate::EvalGate::new(1);
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let (plan, data) = heavy_eval_fixture();
+        let (told, hears) = mpsc::channel();
+        let eval = move |_: &_, _: &_, cancel: pulsus_promql::CancelToken| {
+            told.send(false).expect("the test waits");
+            let started = Instant::now();
+            while !cancel.is_cancelled() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            told.send(cancel.is_cancelled()).expect("the test waits");
+            Err(pulsus_promql::PromqlError::Cancelled)
+        };
+        let caller = evaluate_offloaded(&gate, plan, data, eval);
+        let mut caller = std::pin::pin!(request_memory::scope(
+            std::sync::Arc::clone(&request),
+            caller
+        ));
+        assert!(futures::poll!(&mut caller).is_pending());
+        assert!(!hears.recv().expect("the worker started"));
+        request.stop();
+        assert!(hears.recv().expect("the worker ended"), "it ran on");
     }
 
     /// Issue #101 (AC6, strengthened per code-review round 1, then

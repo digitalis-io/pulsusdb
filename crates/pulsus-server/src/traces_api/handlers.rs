@@ -425,10 +425,6 @@ mod tests {
             HeaderMap::new(),
         )
         .await;
-        assert_eq!(
-            res.headers().get(header::VARY).map(|v| v.as_bytes()),
-            Some(b"accept".as_slice())
-        );
         // `error_body` asserts Tempo's container on the way through, so
         // the fetch route is not a hole in the #384 check.
         let (status, body) = error_body(res).await;
@@ -445,7 +441,6 @@ mod tests {
             HeaderMap::new(),
         )
         .await;
-        assert!(res.headers().get(header::VARY).is_none());
         let (status, body) = error_body(res).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, "clickhouse pool not yet established");

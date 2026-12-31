@@ -34,8 +34,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use futures::future::BoxFuture;
 use pulsus_clickhouse::{
-    Attempt, ChClient, ChError, QuerySettings, Row, replica_connect_timeout_clause,
+    Attempt, ChClient, ChError, QuerySettings, Row, replica_connect_timeout_clause, request_memory,
 };
+use pulsus_meter::Unowned;
 use pulsus_model::{FloatHistogram, Tenant};
 use pulsus_promql::plan::RangeSource;
 use pulsus_promql::{AggOp, Annotations, FillValues, PlanExpr, QueryPlan, SelectorSpec, SetOp};
@@ -141,30 +142,12 @@ pub enum Points {
     Flat(Arc<[(i64, f64)]>, Range<usize>),
 }
 
-impl Points {
-    fn shrink(&mut self) {
-        match self {
-            Points::Float(v) => v.shrink_to_fit(),
-            Points::Flat(..) => {}
-            Points::Mixed(points) => {
-                points.shrink_to_fit();
-                for (_, point) in points.iter_mut() {
-                    if let HistOrFloat::Hist(hist) = point {
-                        shrink_histogram(hist);
-                    }
-                }
-            }
-        }
-    }
-}
+/// Another server's copy of an entry, with the hold of its bytes.
+pub type PeerCopy = Result<Option<(Unowned<Entry>, Hold)>, CopyPastLimit>;
 
-fn shrink_histogram(hist: &mut FloatHistogram) {
-    hist.positive_spans.shrink_to_fit();
-    hist.negative_spans.shrink_to_fit();
-    hist.positive_buckets.shrink_to_fit();
-    hist.negative_buckets.shrink_to_fit();
-    hist.custom_values.shrink_to_fit();
-}
+/// An entry as the cache keeps it and gives it out: no request's memory,
+/// whoever drops it last (issue #990).
+pub type Kept = Arc<Unowned<Entry>>;
 
 /// A kept answer: its series' points in `[c0, c1]` and when it was first
 /// filled. A kept answer has no annotation (#835).
@@ -294,10 +277,7 @@ impl Default for ReadCacheMetrics {
 pub trait PeerLookup: Send + Sync {
     /// The entry and the [`Hold`] of its charge, dropped once the cache
     /// stores or rejects it.
-    fn ask<'a>(
-        &'a self,
-        ask: PeerAsk<'a>,
-    ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>>;
+    fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, PeerCopy>;
 
     /// Issue #914: whether [`Self::ask`] would ask any other member now,
     /// for a request carrying `view` (`None` takes the current one): the
@@ -415,7 +395,7 @@ impl PollState {
 
 #[derive(Debug, Default)]
 struct Store {
-    map: HashMap<CacheKey, (Arc<Entry>, u64)>,
+    map: HashMap<CacheKey, (Kept, u64)>,
     /// LRU order: tick to key.
     lru: BTreeMap<u64, CacheKey>,
     tick: u64,
@@ -424,7 +404,7 @@ struct Store {
 }
 
 impl Store {
-    fn remove(&mut self, key: &CacheKey) -> Option<Arc<Entry>> {
+    fn remove(&mut self, key: &CacheKey) -> Option<Kept> {
         let (entry, tick) = self.map.remove(key)?;
         self.lru.remove(&tick);
         self.total = self.total.saturating_sub(entry.bytes);
@@ -606,39 +586,47 @@ impl ReadCache {
         self.generation.load(Ordering::SeqCst)
     }
 
+    /// The one way to change the table. It grows for whoever stores next and
+    /// is freed by whoever clears, so it and the keys in it are no request's
+    /// (issue #990).
+    fn change<T>(&self, work: impl FnOnce(&mut Store) -> T) -> T {
+        pulsus_meter::outside(|| work(&mut lock(&self.store)))
+    }
+
     /// Empties the store and moves the generation, so a request that
     /// started before neither serves nor stores.
     pub fn clear(&self) {
-        let mut store = lock(&self.store);
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        store.clear();
+        self.change(|store| {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            store.clear();
+        });
         self.metrics.clears.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The entry under `key`, made most recently used.
-    pub fn lookup(&self, key: &CacheKey) -> Option<Arc<Entry>> {
+    pub fn lookup(&self, key: &CacheKey) -> Option<Kept> {
         self.lookup_at(key).map(|(e, _)| e)
     }
 
     /// Issue #810 (D14): [`Self::lookup`] and the generation read under the
     /// store's lock, which [`Self::clear`] holds while it moves it.
-    pub fn lookup_at(&self, key: &CacheKey) -> Option<(Arc<Entry>, u64)> {
-        let mut store = lock(&self.store);
-        let generation = self.generation();
-        let store = &mut *store;
-        store.tick += 1;
-        let tick = store.tick;
-        let (entry, old) = store.map.get_mut(key)?;
-        let entry = Arc::clone(entry);
-        let old_tick = std::mem::replace(old, tick);
-        store.lru.remove(&old_tick);
-        store.lru.insert(tick, key.clone());
-        Some((entry, generation))
+    pub fn lookup_at(&self, key: &CacheKey) -> Option<(Kept, u64)> {
+        self.change(|store| {
+            let generation = self.generation();
+            store.tick += 1;
+            let tick = store.tick;
+            let (entry, old) = store.map.get_mut(key)?;
+            let entry = Arc::clone(entry);
+            let old_tick = std::mem::replace(old, tick);
+            store.lru.remove(&old_tick);
+            store.lru.insert(tick, key.clone());
+            Some((entry, generation))
+        })
     }
 
     /// Issue #914: [`Self::lookup_at`] without making the entry recent: the
     /// entry and the generation read under the store's lock.
-    pub fn peek_at(&self, key: &CacheKey) -> Option<(Arc<Entry>, u64)> {
+    pub fn peek_at(&self, key: &CacheKey) -> Option<(Kept, u64)> {
         let store = lock(&self.store);
         let generation = self.generation();
         let (entry, _) = store.map.get(key)?;
@@ -662,27 +650,34 @@ impl ReadCache {
     /// order growing and copies of the key; an allocation failure there
     /// aborts the process, as anywhere in it, and nothing in the step
     /// panics, so no hold ends with the store half changed.
-    pub fn store(&self, key: CacheKey, mut entry: Entry, generation: u64) -> StoreOutcome {
-        entry.bytes = charge(&key, &entry);
-        self.store_shared(key, Arc::new(entry), generation)
+    pub fn store(&self, key: CacheKey, entry: Entry, generation: u64) -> StoreOutcome {
+        self.keep_copy(key, Unowned::new(|| entry), generation).1
     }
 
     /// [`Self::store`] of an entry already charged.
-    fn store_shared(&self, key: CacheKey, entry: Arc<Entry>, generation: u64) -> StoreOutcome {
-        let mut store = lock(&self.store);
-        let store = &mut *store;
+    fn store_shared(&self, key: &CacheKey, entry: Kept, generation: u64) -> StoreOutcome {
+        self.change(|store| self.store_in(store, key, entry, generation))
+    }
+
+    fn store_in(
+        &self,
+        store: &mut Store,
+        key: &CacheKey,
+        entry: Kept,
+        generation: u64,
+    ) -> StoreOutcome {
         if self.generation() != generation {
             return StoreOutcome::Stale;
         }
         let budget = self.config.budget_bytes;
-        let stored_through = |store: &Store| store.map.get(&key).map(|(e, _)| e.c1_ms);
+        let stored_through = |store: &Store| store.map.get(key).map(|(e, _)| e.c1_ms);
         if !self.fits_share(entry.bytes) {
-            return self.too_large(store, &key);
+            return self.too_large(store, key);
         }
         let share = self.share_bytes();
         // What `key`'s tenant would hold with the entry in place of `key`'s.
         let tenant_with_entry = |store: &Store| {
-            let own = store.map.get(&key).map_or(0, |(e, _)| e.bytes);
+            let own = store.map.get(key).map_or(0, |(e, _)| e.bytes);
             store
                 .per_tenant
                 .get(&key.tenant)
@@ -702,11 +697,11 @@ impl ReadCache {
             let over = store
                 .lru
                 .values()
-                .find(|k| **k != key && held(store, &k.tenant) > share)
+                .find(|k| *k != key && held(store, &k.tenant) > share)
                 .cloned();
             let victim = over
-                .or_else(|| store.lru.values().find(|k| **k != key).cloned())
-                .or_else(|| store.map.contains_key(&key).then(|| key.clone()));
+                .or_else(|| store.lru.values().find(|k| *k != key).cloned())
+                .or_else(|| store.map.contains_key(key).then(|| key.clone()));
             let Some(victim) = victim else {
                 break;
             };
@@ -718,14 +713,14 @@ impl ReadCache {
                 through: stored_through(store),
             };
         }
-        store.remove(&key);
+        store.remove(key);
         let through = entry.c1_ms;
         store.tick += 1;
         let tick = store.tick;
         store.total += entry.bytes;
         *store.per_tenant.entry(key.tenant.clone()).or_insert(0) += entry.bytes;
         store.lru.insert(tick, key.clone());
-        store.map.insert(key, (entry, tick));
+        store.map.insert(key.clone(), (entry, tick));
         StoreOutcome::Published {
             through: Some(through),
         }
@@ -737,12 +732,12 @@ impl ReadCache {
     pub fn keep_copy(
         &self,
         key: CacheKey,
-        mut entry: Entry,
+        mut entry: Unowned<Entry>,
         generation: u64,
-    ) -> (Arc<Entry>, StoreOutcome) {
+    ) -> (Kept, StoreOutcome) {
         entry.bytes = charge(&key, &entry);
-        let entry = Arc::new(entry);
-        let out = self.store_shared(key, Arc::clone(&entry), generation);
+        let entry = pulsus_meter::outside(|| Arc::new(entry));
+        let out = self.store_shared(&key, Arc::clone(&entry), generation);
         (entry, out)
     }
 
@@ -761,13 +756,15 @@ impl ReadCache {
     }
 
     /// Issue #990: the copy of `uncopied`, made only when it will be within
-    /// the tenant's share.
-    fn copy(&self, key: &CacheKey, uncopied: &Uncopied<'_>) -> Copied {
-        if self.fits_share(uncopied.bytes(key)) {
-            Copied::Entry(uncopied.entry())
-        } else {
-            Copied::TooLarge
+    /// the tenant's share. A request told to stop goes no further, so a part
+    /// of a copy is never kept.
+    async fn copy(&self, key: &CacheKey, uncopied: &Uncopied<'_>) -> Copied {
+        if !self.fits_share(uncopied.bytes(key)) {
+            return Copied::TooLarge;
         }
+        let entry = Unowned::new(|| uncopied.entry());
+        request_memory::pause().await;
+        Copied::Entry(entry)
     }
 
     /// [`Self::store`] of what [`Self::copy`] made.
@@ -779,7 +776,10 @@ impl ReadCache {
         generation: u64,
     ) -> StoreOutcome {
         match copied {
-            Copied::Entry(entry) => self.store(key, Entry { reads, ..entry }, generation),
+            Copied::Entry(mut entry) => {
+                entry.reads = reads;
+                self.keep_copy(key, entry, generation).1
+            }
             Copied::TooLarge => {
                 let store = lock(&self.store);
                 if self.generation() != generation {
@@ -1063,7 +1063,7 @@ fn kept_range<P>(points: &[(i64, P)], start_ms: i64, c1_ms: i64) -> Range<usize>
 
 /// What [`ReadCache::copy`] made.
 enum Copied {
-    Entry(Entry),
+    Entry(Unowned<Entry>),
     /// Past the tenant's share: nothing was copied.
     TooLarge,
 }
@@ -1170,37 +1170,43 @@ impl<'a> Uncopied<'a> {
 
     /// The copy. Float points go in one allocation every series holds a
     /// range of; with a histogram point each series' points are in a vector
-    /// of its own, at its length.
+    /// of its own, at its length. Cut short when the request was told to
+    /// stop.
     fn entry(&self) -> Entry {
         let series = if self.mixed {
-            self.series
-                .iter()
-                .map(|(labels, runs)| {
-                    let mut points = Vec::with_capacity(runs.iter().map(Run::len).sum());
-                    for run in runs {
-                        match run {
-                            Run::Float(run) => {
-                                points.extend(run.iter().map(|&(t, v)| (t, HistOrFloat::Float(v))))
-                            }
-                            Run::Mixed(run) => points.extend(run.iter().cloned()),
-                        }
-                    }
-                    ((*labels).clone(), Points::Mixed(points))
-                })
-                .collect()
+            self.mixed_series()
         } else {
             self.float_series()
         };
-        let mut entry = Entry {
+        Entry {
             series,
             c0_ms: self.c0_ms,
             c1_ms: self.c1_ms,
             first_fill_ms: self.first_fill_ms,
             bytes: 0,
             reads: ReadMix::Unrouted,
-        };
-        shrink_entry(&mut entry);
-        entry
+        }
+    }
+
+    /// Every series' points in a vector of its own, at its length.
+    fn mixed_series(&self) -> Vec<(Vec<(String, String)>, Points)> {
+        let mut series = Vec::with_capacity(self.series.len());
+        for (labels, runs) in &self.series {
+            if request_memory::stopped() {
+                return Vec::new();
+            }
+            let mut points = Vec::with_capacity(runs.iter().map(Run::len).sum());
+            for run in runs {
+                match run {
+                    Run::Float(run) => {
+                        points.extend(run.iter().map(|&(t, v)| (t, HistOrFloat::Float(v))))
+                    }
+                    Run::Mixed(run) => points.extend(run.iter().cloned()),
+                }
+            }
+            series.push(((*labels).clone(), Points::Mixed(points)));
+        }
+        series
     }
 
     /// Every series' float points in one allocation, filled in place.
@@ -1211,6 +1217,9 @@ impl<'a> Uncopied<'a> {
         let mut at = 0;
         let mut ranges = Vec::with_capacity(self.series.len());
         for (_, runs) in &self.series {
+            if request_memory::stopped() {
+                return Vec::new();
+            }
             let from = at;
             for run in runs {
                 let into = &mut slots[at..at + run.len()];
@@ -1245,19 +1254,6 @@ pub(crate) fn keep(
     first_fill_ms: i64,
 ) -> Option<Entry> {
     Uncopied::of_answer(result, start_ms, c1_ms, first_fill_ms).map(|uncopied| uncopied.entry())
-}
-
-/// `shrink_to_fit` on every vector and string an entry keeps.
-pub fn shrink_entry(entry: &mut Entry) {
-    entry.series.shrink_to_fit();
-    for (labels, points) in &mut entry.series {
-        labels.shrink_to_fit();
-        for (name, value) in labels.iter_mut() {
-            name.shrink_to_fit();
-            value.shrink_to_fit();
-        }
-        points.shrink();
-    }
 }
 
 /// An entry's bytes but for its labels and points: `slots` series.
@@ -1459,6 +1455,9 @@ pub fn merge(
     let new_lengths: Vec<usize> = new.iter().map(|(_, run)| run.len()).collect();
     let mut out = Output::new(any_hist, order.len());
     for one in order {
+        if request_memory::stopped() {
+            break;
+        }
         let kept = one.kept.map(|at| kept[at]);
         let length = kept.map_or(0, |(_, run)| run.len()) + one.new.map_or(0, |at| new_lengths[at]);
         let mut series = out.series(length);
@@ -1831,7 +1830,7 @@ where
         && let Some(uncopied) = Uncopied::of_answer(&result, params.start_ms, c1, now)
         && let StoreOutcome::Published { through } = cache.store_copied(
             req.key.clone(),
-            cache.copy(&req.key, &uncopied),
+            cache.copy(&req.key, &uncopied).await,
             full_facts.reads,
             generation,
         )
@@ -1902,15 +1901,20 @@ where
     // Copied before the merge takes the tail's points.
     let grown = through
         .filter(|_| keepable)
-        .and_then(|c1| Uncopied::grown(entry, &tail_result, c1))
-        .map(|uncopied| cache.copy(&req.key, &uncopied))
-        .filter(|copied| matches!(copied, Copied::Entry(_)));
+        .and_then(|c1| Uncopied::grown(entry, &tail_result, c1));
+    let grown = match grown {
+        Some(uncopied) => Some(cache.copy(&req.key, &uncopied).await),
+        None => None,
+    }
+    .filter(|copied| matches!(copied, Copied::Entry(_)));
     let answer = if matrix {
         merge(entry, tail_result, params.start_ms, params.end_ms)
             .unwrap_or(QueryResult::Matrix(Vec::new()))
     } else {
         tail_result
     };
+    // Issue #990: a merge told to stop is not used.
+    request_memory::pause().await;
     #[cfg(test)]
     if let Some(hook) = &cache.after_merge {
         hook(cache);
@@ -1921,11 +1925,15 @@ where
         && cache.identity_fresh()
         && let Some(c1) = through
         && c1 > entry.c1_ms
-        && let Some(copied) = grown.or_else(|| {
-            Uncopied::of_answer(&answer, params.start_ms, c1, entry.first_fill_ms)
-                .map(|uncopied| cache.copy(&req.key, &uncopied))
-        }) {
-        Some(cache.store_copied(req.key.clone(), copied, entry.reads, g0))
+    {
+        let copied = match grown {
+            Some(copied) => Some(copied),
+            None => match Uncopied::of_answer(&answer, params.start_ms, c1, entry.first_fill_ms) {
+                Some(uncopied) => Some(cache.copy(&req.key, &uncopied).await),
+                None => None,
+            },
+        };
+        copied.map(|copied| cache.store_copied(req.key.clone(), copied, entry.reads, g0))
     } else {
         None
     };
@@ -2017,11 +2025,11 @@ fn refusal(req: &RangeRequest<'_>) -> Option<BypassReason> {
 /// request's start, with the generation read under the lookup's lock and
 /// the tail evaluated after the kept points.
 fn hit_candidate(
-    found: Option<(Arc<Entry>, u64)>,
+    found: Option<(Kept, u64)>,
     cache: &ReadCache,
     params: &MetricQueryParams,
     now: i64,
-) -> Option<(Arc<Entry>, u64, MetricQueryParams)> {
+) -> Option<(Kept, u64, MetricQueryParams)> {
     let (entry, eg) = found?;
     let usable = entry.c0_ms <= params.start_ms
         && params.start_ms <= entry.c1_ms + params.step_ms
@@ -2760,8 +2768,7 @@ mod tests {
         let key = |tenant_name: &str, query: &str| {
             CacheKey::new(tenant(tenant_name), query, &range, 300_000, None)
         };
-        let mut entry = small_entry();
-        shrink_entry(&mut entry);
+        let entry = small_entry();
         let unit = charge(&key("a", "q1"), &entry);
         assert!(unit > 0, "an entry is charged");
         // Budget 1,000 for entries of 300, share 50 %, in the same ratio.
@@ -3270,6 +3277,156 @@ mod tests {
         rig.cache.clear();
         assert_eq!(refused(before), StoreOutcome::Stale);
         assert_eq!(rig.cache.snapshot().evictions_total, 1);
+    }
+
+    /// Issue #990: a request told to stop makes no copy to keep, no merge,
+    /// and goes no further; nothing is kept of it.
+    #[tokio::test]
+    async fn a_stopped_request_keeps_no_part_of_an_entry() {
+        let rig = rig();
+        let query = "rate(x[5m])";
+        let params = window(&rig, 0);
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let eval = |params: MetricQueryParams| {
+            request.stop();
+            async move {
+                let facts = EvalFacts::unrouted(1);
+                Ok::<_, ()>((wide_matrix(&params), Annotations::new(), facts))
+            }
+        };
+        let ask = |params: MetricQueryParams| {
+            let answer = answer_range(
+                &rig.cache,
+                self::request(query, params),
+                eval,
+                eval,
+                &always,
+            );
+            request_memory::scope(Arc::clone(&request), answer)
+        };
+        {
+            let mut miss = std::pin::pin!(ask(params.clone()));
+            assert!(futures::poll!(&mut miss).is_pending());
+        }
+        assert_eq!(rig.cache.usage().0, 0, "a part was kept");
+        let kept = wide_request(&rig, params.clone()).await.0;
+        assert_eq!(kept.header, Header::Miss);
+        let key = key_for(query, &params);
+        let before = rig.cache.lookup(&key).expect("kept");
+        rig.advance(60_000);
+        rig.refresh_identity();
+        {
+            let mut hit = std::pin::pin!(ask(shifted(&params, 60_000)));
+            assert!(futures::poll!(&mut hit).is_pending());
+        }
+        assert_eq!(*rig.cache.lookup(&key).expect("kept"), *before);
+        // Each loop alone.
+        let answer = wide_matrix(&params);
+        let mixed = QueryResult::MatrixHist(vec![HistMatrixSeries {
+            labels: labels("h"),
+            points: vec![(params.start_ms, HistOrFloat::Hist(hist()))],
+        }]);
+        request_memory::scope(Arc::clone(&request), async {
+            for one in [&answer, &mixed] {
+                let uncopied = Uncopied::of_answer(one, params.start_ms, params.end_ms, 0);
+                assert!(uncopied.expect("points").entry().series.is_empty());
+            }
+            let merged = merge(&before, answer.clone(), params.start_ms, params.end_ms);
+            assert_eq!(merged, Some(QueryResult::Matrix(Vec::new())));
+        })
+        .await;
+    }
+
+    /// Issue #990: a request that fills the cache, and one that makes an
+    /// entry longer, leave nothing on their counts, and what is kept is on
+    /// none of them.
+    #[tokio::test]
+    async fn a_filled_and_a_longer_entry_leave_nothing_on_a_count() {
+        let rig = rig();
+        for minutes in [0, 1, 2] {
+            let meter = pulsus_meter::Meter::default();
+            let ask = wide_request(&rig, shifted(&window(&rig, 0), 0));
+            let answer = pulsus_meter::Metered::new(Arc::clone(&meter), ask).await;
+            assert!(meter.signed() > 1 << 20, "the answer itself");
+            let kept = matches!(answer.0.outcome, Outcome::Hit);
+            assert_eq!(kept, minutes > 0, "{minutes}");
+            pulsus_meter::within(&meter, || drop(answer));
+            let left = meter.signed();
+            assert!(left.unsigned_abs() < 64 << 10, "{minutes}: {left}");
+            rig.advance(60_000);
+            rig.refresh_identity();
+        }
+    }
+
+    /// Issue #990: an answer that is kept is the cache's, not the request's;
+    /// what it takes the place of is not freed for the request; and one that
+    /// is refused leaves nothing.
+    #[test]
+    fn what_the_cache_keeps_is_no_requests() {
+        const POINTS: i64 = 50_000;
+        let range = params(0, 0, 15_000);
+        let key = |query: &str| CacheKey::new(tenant("a"), query, &range, 300_000, None);
+        let wide = |points: i64| Entry {
+            series: vec![(
+                labels("a"),
+                Points::Float((0..points).map(|at| (at, 1.0)).collect()),
+            )],
+            ..small_entry()
+        };
+        // Room for one of them, and none for one of twice the size.
+        let unit = charge(&key("q1"), &wide(POINTS));
+        let rig = rig_with(unit * 3 / 2, 100, false);
+        rig.cache.record_identity(VIEW_MS, vec!["db".to_string()]);
+        for (query, points, kept) in [
+            ("q1", POINTS, true),
+            ("q2", POINTS, true),
+            ("q3", 2 * POINTS, false),
+        ] {
+            let meter = pulsus_meter::Meter::default();
+            let stored = pulsus_meter::within(&meter, || {
+                let (entry, generation) = (|| wide(points), rig.cache.generation());
+                let entry = Unowned::new(entry);
+                rig.cache.keep_copy(key(query), entry, generation).1
+            });
+            let published = matches!(stored, StoreOutcome::Published { .. });
+            assert_eq!(published, kept, "{query}");
+            let left = meter.signed();
+            assert!(left.unsigned_abs() < 4_096, "{query}: {left}");
+        }
+    }
+
+    /// Issue #990: the table of the cache grows for the request that stores
+    /// next, and is freed by the one that clears or evicts: on none of their
+    /// counts. Its keys are the cache's own copies.
+    #[test]
+    fn the_table_of_the_cache_is_no_requests() {
+        const ENTRIES: usize = 8_000;
+        let range = params(0, 0, 15_000);
+        let rig = rig_with(1 << 30, 100, false);
+        rig.cache.record_identity(VIEW_MS, vec!["db".to_string()]);
+        let left_by = |work: &dyn Fn()| {
+            let meter = pulsus_meter::Meter::default();
+            pulsus_meter::within(&meter, work);
+            meter.signed()
+        };
+        let key = |at: usize| CacheKey::new(tenant("a"), &format!("q{at}"), &range, 300_000, None);
+        for at in 0..ENTRIES {
+            let left = left_by(&|| {
+                let generation = rig.cache.generation();
+                assert!(published(rig.cache.store(
+                    key(at),
+                    small_entry(),
+                    generation
+                )));
+            });
+            // The entry itself was made for the request and is the cache's
+            // now: `small_entry` is not made as a query makes its copy.
+            assert!(left.unsigned_abs() < 1_024, "entry {at}: {left}");
+        }
+        let hit = left_by(&|| drop(rig.cache.lookup(&key(1)).expect("kept")));
+        assert!(hit.unsigned_abs() < 1_024, "a hit: {hit}");
+        let cleared = left_by(&|| rig.cache.clear());
+        assert!(cleared.unsigned_abs() < 1_024, "cleared: {cleared}");
     }
 
     /// T4 (#835): an hour of refreshes stays answerable: each hit is
@@ -4575,10 +4732,7 @@ mod tests {
     }
 
     impl PeerLookup for StubPeers {
-        fn ask<'a>(
-            &'a self,
-            ask: PeerAsk<'a>,
-        ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>> {
+        fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, PeerCopy> {
             Box::pin(async move {
                 if self.refuse {
                     self.asks.fetch_add(1, Ordering::SeqCst);
@@ -4594,7 +4748,7 @@ mod tests {
     }
 
     impl StubPeers {
-        async fn answer(&self, ask: PeerAsk<'_>) -> Option<(Entry, Hold)> {
+        async fn answer(&self, ask: PeerAsk<'_>) -> Option<(Unowned<Entry>, Hold)> {
             {
                 self.asks.fetch_add(1, Ordering::SeqCst);
                 if let Some((asked, release)) = &self.gate {
@@ -4611,7 +4765,7 @@ mod tests {
                     u64::MAX,
                 )
                 .take(0)?;
-                Some((entry, hold))
+                Some((Unowned::new(|| entry), hold))
             }
         }
     }
@@ -4631,7 +4785,7 @@ mod tests {
         let calls = Calls::default();
         let answer = run(&filler, &calls, request(query, params.clone())).await;
         assert_eq!(answer.outcome, Outcome::Miss, "F fills");
-        (*filler
+        (**filler
             .cache
             .lookup(&key_for(query, &params))
             .expect("F keeps it"))
@@ -4825,13 +4979,12 @@ mod tests {
         let c1 = 40 * step;
         let range = params(0, c1 + 2 * step, step);
         let key = |query: &str| key_for(query, &range);
-        let mut entry = Entry {
+        let entry = Entry {
             c0_ms: 0,
             c1_ms: c1,
             first_fill_ms: VIEW_MS,
             ..small_entry()
         };
-        shrink_entry(&mut entry);
         let unit = charge(&key("qa"), &entry);
         // Room for two entries and not three.
         let rig = rig_with(unit * 5 / 2, 100, false);

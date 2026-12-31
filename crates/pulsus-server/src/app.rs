@@ -1398,6 +1398,77 @@ mod tests {
         }
     }
 
+    /// Issue #990, the whole router: a query stopped for memory while it
+    /// waits for the database answers `422`. The deadline is outside that:
+    /// one that has passed as well is the answer, as it is before every
+    /// other error of the query.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_query_answers_422_unless_its_deadline_has_passed() {
+        use crate::peer_api::stub_server::{Mode, StubServer};
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::time::Duration;
+        use tower::ServiceExt;
+        let stub = StubServer::start(Mode::Silent);
+        const ID: &str = "0af7651916cd43dd8448eb211c80319c";
+        let label = "/api/logs/v1/label/{id}/values";
+        let routes = [
+            (label, false),
+            ("/api/traces/v1/trace/{id}", true),
+            ("/api/traces/{id}", true),
+            ("/tempo/api/traces/{id}", true),
+            ("/api/v2/traces/{id}", true),
+            ("/api/traces/v1/trace/{id}/json", false),
+            ("/api/traces/{id}/json", false),
+        ];
+        let cases = routes.iter().flat_map(|one| [(one, 422), (one, 408)]);
+        for (&(route, negotiates), want) in cases {
+            let (deadline, wait) = match want {
+                422 => (Duration::from_secs(30), Duration::ZERO),
+                _ => (Duration::from_millis(200), Duration::from_millis(300)),
+            };
+            let pool = pulsus_clickhouse::ChPool::connect(pulsus_clickhouse::ChConnConfig {
+                endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    http_port: stub.addr.port(),
+                    zone: None,
+                }],
+                database: "default".to_string(),
+                pool_size: 1,
+                query_timeout: Duration::from_secs(30),
+                ..pulsus_clickhouse::ChConnConfig::default()
+            })
+            .await
+            .expect("a pool over the stub");
+            let state = test_state();
+            *state.pool.write().await = Some(Arc::new(pool));
+            let config = Config {
+                query_timeout: pulsus_config::HumanDuration(deadline),
+                compat_endpoints: true,
+                ..Config::default()
+            };
+            let router = build_router(state, &config).expect("the router");
+            let path = route.replace("{id}", ID);
+            let request = Request::builder().uri(&path).body(Body::empty()).unwrap();
+            let mut call = Box::pin(router.oneshot(request));
+            while crate::memory_limit::stop_running(&path) == 0 {
+                assert!(futures::poll!(&mut call).is_pending(), "{route}");
+            }
+            // Nobody polls meanwhile: both are due at the next poll.
+            std::thread::sleep(wait);
+            let answer = call.await.expect("answered");
+            assert_eq!(answer.status().as_u16(), want, "{route}");
+            let vary = answer.headers().get_all("vary");
+            let accept = vary.iter().any(|value| value == "accept");
+            assert_eq!(accept, negotiates, "{route} {want}");
+        }
+        let path = format!("/api/traces/v1/trace/{ID}");
+        let locked = admin_router(&pairs(true, false));
+        let answer = send(&locked, "GET", &path, None, false).await;
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(answer.headers()["vary"], "accept");
+    }
+
     /// U4 (issue #914): `X-Pulsus-Explain: only` is refused `400` on every
     /// route that cannot withhold its statements yet, after authentication.
     #[tokio::test]

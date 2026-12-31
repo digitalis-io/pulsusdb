@@ -22,7 +22,6 @@ use pulsus_read::metrics::promql_cache_peer::{
 };
 use pulsus_read::metrics::read_cache::{
     CacheKey, Entry, Points, PollRead, ReadCache, ReadCacheConfig, StoreOutcome, charge,
-    shrink_entry,
 };
 use pulsus_recent::peer::{Reserve, pool_held};
 use pulsus_recent::wire::{DECODER_BYTES, gunzip_reserved, gzip};
@@ -125,7 +124,7 @@ fn entry_of(points: usize) -> Entry {
         ));
     }
     let all: Arc<[(i64, f64)]> = Arc::from(all);
-    let mut e = Entry {
+    let e = Entry {
         series: series
             .into_iter()
             .map(|(l, r)| (l, Points::Flat(Arc::clone(&all), r)))
@@ -136,9 +135,8 @@ fn entry_of(points: usize) -> Entry {
         bytes: 0,
         reads: ReadMix::Unrouted,
     };
-    // As the cache keeps it: every string and vector at its length.
-    shrink_entry(&mut e);
-    e
+    // As the cache keeps it: a clone's strings and vectors are at their length.
+    e.clone()
 }
 
 fn entry() -> Entry {

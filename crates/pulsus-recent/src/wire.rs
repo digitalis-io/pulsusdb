@@ -19,6 +19,8 @@
 
 use std::ops::ControlFlow;
 
+#[cfg(test)]
+use pulsus_clickhouse::request_memory;
 use pulsus_model::{Fingerprint, HistogramColumns};
 
 use crate::promql::{GatherCounts, Read, Value};
@@ -588,6 +590,10 @@ thread_local! {
     static UNZIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// What [`gunzip`] unzips between two looks at the stop signal.
+#[cfg(test)]
+const PIECE_BYTES: u64 = 1 << 20;
+
 /// `body` gunzipped; more than `limit` bytes out is [`PAST_LIMIT`].
 pub fn gunzip(body: &[u8], limit: u64) -> Result<Vec<u8>, WireError> {
     use std::io::Read as _;
@@ -814,5 +820,35 @@ mod tests {
             unzipped <= 1_025,
             "{unzipped} bytes unzipped before the refusal, past the 1,024-byte limit"
         );
+    }
+
+    /// Issue #990: a request told to stop unzips one piece of an answer and
+    /// copies none of its series.
+    #[tokio::test]
+    async fn a_stopped_request_does_not_take_in_an_answer() {
+        use pulsus_clickhouse::request_memory::Requests;
+        let request = Requests::default().enter("/q", "id");
+        request.stop();
+        let zipped = gzip(&vec![0u8; 8 << 20]);
+        let mut raw = vec![COMPLETE];
+        for count in [1u8, 0, 1, 0] {
+            raw.push(count);
+        }
+        raw.extend([0; 40]);
+        let mut got = Got::default();
+        request_memory::scope(request, async {
+            assert!(gunzip(&zipped, 64 << 20).is_err());
+            let unzipped = UNZIPPED.with(std::cell::Cell::get);
+            assert!(unzipped <= PIECE_BYTES, "{unzipped} bytes unzipped");
+            let pool = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let reserve = crate::peer::Reserve::new(pool, u64::MAX, u64::MAX);
+            assert!(gunzip_reserved(&zipped, &reserve).is_err());
+            assert_eq!(
+                decode_answer(&raw, &[1], &mut got),
+                Ok(AnswerStatus::Declined)
+            );
+        })
+        .await;
+        assert_eq!(gunzip(&zipped, 64 << 20).map(|out| out.len()), Ok(8 << 20));
     }
 }

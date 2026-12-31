@@ -1413,6 +1413,18 @@ mod tests {
     /// `headers` and `body` over HTTP/2, as a peer listener does, and the
     /// peers of a server `a` with a view that asks it as `b`.
     async fn answering(status: &str, headers: &str, body: Vec<u8>) -> (Arc<Peers>, View) {
+        let stated = Some(body.len());
+        answering_part(status, headers, body, stated).await
+    }
+
+    /// [`answering`], which says that its answer has `stated` bytes. Unless
+    /// that is the length of `body`, the answer stays open after it.
+    async fn answering_part(
+        status: &str,
+        headers: &str,
+        body: Vec<u8>,
+        stated: Option<usize>,
+    ) -> (Arc<Peers>, View) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1433,14 +1445,23 @@ mod tests {
                 let service = hyper::service::service_fn(move |_req| {
                     let (body, extra) = (body.clone(), extra.clone());
                     async move {
-                        let mut resp = http::Response::builder()
-                            .status(code)
-                            .header(http::header::CONTENT_LENGTH, body.len());
+                        let mut resp = http::Response::builder().status(code);
+                        if let Some(stated) = stated {
+                            resp = resp.header(http::header::CONTENT_LENGTH, stated);
+                        }
                         for (k, v) in &extra {
                             resp = resp.header(k.as_str(), v.as_str());
                         }
-                        Ok::<_, std::convert::Infallible>(
-                            resp.body(Full::new(Bytes::from(body))).expect("a response"),
+                        use futures::StreamExt;
+                        let open = usize::from(stated != Some(body.len()));
+                        let sent = Ok::<_, std::convert::Infallible>(http_body::Frame::data(
+                            Bytes::from(body),
+                        ));
+                        let rest = futures::stream::pending().take(open);
+                        let parts = futures::stream::iter([sent]).chain(rest);
+                        let body = http_body_util::StreamBody::new(parts);
+                        Ok::<http::Response<_>, std::convert::Infallible>(
+                            resp.body(body).expect("a response"),
                         )
                     }
                 });
@@ -1511,6 +1532,90 @@ mod tests {
             Some(PeerFailure::OverLimit { would_hold: None }),
             "unzipped"
         );
+    }
+
+    /// Issue #990: what another server is sent and answers is freed for whom
+    /// it was allocated: the question for the request, the answer for the
+    /// connection, by either way to ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_and_its_answer_leave_nothing_on_the_count() {
+        use futures::StreamExt;
+        const MANY: usize = 4 << 20;
+        let mut state = 1_u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let noise: Vec<u8> = (0..MANY).map(|_| noise()).collect();
+        for (asked, answered) in [(noise.clone(), b"few".to_vec()), (Vec::new(), noise)] {
+            for by_cache in [false, true] {
+                let whole = answered.len();
+                let (peers, view) = answering("200 OK", "", crate::wire::gzip(&answered)).await;
+                let meter = pulsus_meter::Meter::default();
+                let asks = pulsus_meter::within(&meter, || asked.clone());
+                let (asked_peers, asked_view) = (Arc::clone(&peers), view.clone());
+                let answer = pulsus_meter::Metered::new(Arc::clone(&meter), async move {
+                    let (peers, view, asks) = (asked_peers, asked_view, Bytes::from(asks));
+                    if by_cache {
+                        let pool = Arc::new(AtomicU64::new(0));
+                        let reserve = Arc::new(Reserve::new(pool, u64::MAX, u64::MAX));
+                        let mut calls = peers.cache(&view, asks, reserve, &[0]);
+                        let answer = calls.next().await.expect("one call").1;
+                        answer.expect("an answer").expect("an entry").0.len()
+                    } else {
+                        let mut calls = peers.samples(&view, asks, u64::MAX, wall_ms() + 5_000);
+                        let answer = calls.next().await.expect("one call").1;
+                        answer.expect("an answer").len()
+                    }
+                });
+                assert_eq!(answer.await, whole);
+                let left = async {
+                    while meter.signed().unsigned_abs() > 64 << 10 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let left = tokio::time::timeout(Duration::from_secs(2), left).await;
+                assert!(left.is_ok(), "{by_cache} {whole}: {}", meter.signed());
+            }
+        }
+    }
+
+    /// Issue #990: an answer is the request's as it arrives, before its last
+    /// part is in, so the check sees who holds it; and a request that ends
+    /// there leaves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_counts_before_its_last_part_is_in() {
+        use futures::StreamExt;
+        const SENT: usize = 4 << 20;
+        for by_cache in [false, true] {
+            // Samples may come without a length: then nothing but what has
+            // arrived can be counted. A cache entry always states it.
+            let stated = by_cache.then_some(SENT + 1);
+            let (peers, view) = answering_part("200 OK", "", vec![7; SENT], stated).await;
+            let received = Arc::clone(&peers);
+            let meter = pulsus_meter::Meter::default();
+            let asks = pulsus_meter::Metered::new(Arc::clone(&meter), async move {
+                if by_cache {
+                    let reserve = Reserve::new(Arc::default(), u64::MAX, u64::MAX);
+                    let mut calls = peers.cache(&view, Bytes::new(), Arc::new(reserve), &[0]);
+                    calls.next().await.is_some()
+                } else {
+                    let mut calls = peers.samples(&view, Bytes::new(), u64::MAX, wall_ms() + 5_000);
+                    calls.next().await.is_some()
+                }
+            });
+            let early = tokio::time::timeout(Duration::from_millis(500), asks);
+            let mut early = std::pin::pin!(early);
+            let mut most = 0;
+            let ended = std::future::poll_fn(|context| {
+                let ended = early.as_mut().poll(context);
+                most = most.max(meter.bytes());
+                ended
+            });
+            assert!(ended.await.is_err(), "the last part never comes");
+            assert!(most >= SENT as u64, "{by_cache}: {most}");
+            drop(received);
+        }
     }
 
     /// **Review round 2**: a `413` carrying what the asking server would
