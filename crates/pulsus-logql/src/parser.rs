@@ -117,10 +117,10 @@ fn kw(name: &str) -> String {
 /// fold).
 fn is_kw(name: &str, want: &str) -> bool {
     debug_assert_eq!(want, want.to_ascii_lowercase(), "keyword must be lowercase");
-    let mut n = name.chars();
-    let mut w = want.chars();
+    let mut name_chars = name.chars();
+    let mut want_chars = want.chars();
     loop {
-        match (n.next(), w.next()) {
+        match (name_chars.next(), want_chars.next()) {
             (None, None) => return true,
             (Some(a), Some(b)) if crate::unicode_ident::fold_keyword_char(a) == b => {}
             _ => return false,
@@ -239,6 +239,22 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// `NUMBER`, `+NUMBER` or `-NUMBER`: the one rule for a signed number,
+    /// in a label filter and as an operand of a metric query (issue #1116).
+    /// The text carries the minus and drops the plus.
+    fn expect_signed_number(&mut self, expected: &str) -> Result<String, LogQlError> {
+        let negative = matches!(self.peek().kind, TokenKind::Minus);
+        if negative || matches!(self.peek().kind, TokenKind::Plus) {
+            self.advance();
+        }
+        let (magnitude, _) = self.expect_number(expected)?;
+        Ok(if negative {
+            format!("-{magnitude}")
+        } else {
+            magnitude
+        })
+    }
+
     fn expect_number(
         &mut self,
         expected: &str,
@@ -301,13 +317,17 @@ fn describe(kind: &TokenKind) -> String {
 
 /// `Expr := LogExpr | MetricBinaryExpr`. A query starting with `{` is
 /// always a log expression; a query starting with an identifier, a
-/// number, or `(` is always a metric expression — an aggregation call, a
+/// number, its sign, or `(` is always a metric expression — an aggregation call, a
 /// scalar literal, or a parenthesized/binary combination of those (issue
 /// M6-10).
 fn parse_expr(cursor: &mut Cursor<'_>, depth: usize) -> Result<Expr, LogQlError> {
     match &cursor.peek().kind {
         TokenKind::LBrace => Ok(Expr::Log(parse_log_expr(cursor)?)),
-        TokenKind::Ident(_) | TokenKind::Number(_) | TokenKind::LParen => {
+        TokenKind::Ident(_)
+        | TokenKind::Number(_)
+        | TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::LParen => {
             let metric = parse_binary_expr(cursor, depth, 0, true)?;
             check_no_stray_filter_op(cursor)?;
             Ok(Expr::Metric(metric))
@@ -548,11 +568,9 @@ fn parse_metric_primary(
             cursor.expect(&TokenKind::RParen, "')'")?;
             Ok(inner)
         }
-        TokenKind::Number(raw) => {
-            let raw = raw.clone();
-            cursor.advance();
-            Ok(MetricExpr::Literal(raw))
-        }
+        TokenKind::Number(_) | TokenKind::Plus | TokenKind::Minus => Ok(MetricExpr::Literal(
+            cursor.expect_signed_number("a number")?,
+        )),
         _ => parse_metric_expr(cursor, depth, allow_variants),
     }
 }
@@ -724,8 +742,8 @@ fn parse_pipe_stage(cursor: &mut Cursor<'_>) -> Result<Stage, LogQlError> {
             }
             "pattern" => {
                 cursor.advance();
-                let (p, _) = cursor.expect_string()?;
-                Ok(Stage::Parser(ParserStage::Pattern(p)))
+                let (pattern, _) = cursor.expect_string()?;
+                Ok(Stage::Parser(ParserStage::Pattern(pattern)))
             }
             "line_format" => {
                 cursor.advance();
@@ -1019,7 +1037,10 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
     enum OpForms {
         /// `=`/`!=`: legal with both a string RHS (matcher) and a numeric
         /// RHS (comparison).
-        Both { m: MatchOp, c: CompareOp },
+        Both {
+            match_op: MatchOp,
+            compare_op: CompareOp,
+        },
         /// `=~`/`!~`: string RHS only.
         StringOnly(MatchOp),
         /// `==`/`>`/`>=`/`<`/`<=`: numeric RHS only.
@@ -1028,12 +1049,12 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
 
     let forms = match op_tok.kind {
         TokenKind::Eq => OpForms::Both {
-            m: MatchOp::Eq,
-            c: CompareOp::Eq,
+            match_op: MatchOp::Eq,
+            compare_op: CompareOp::Eq,
         },
         TokenKind::Neq => OpForms::Both {
-            m: MatchOp::Neq,
-            c: CompareOp::Neq,
+            match_op: MatchOp::Neq,
+            compare_op: CompareOp::Neq,
         },
         TokenKind::Re => OpForms::StringOnly(MatchOp::Re),
         TokenKind::Nre => OpForms::StringOnly(MatchOp::Nre),
@@ -1062,10 +1083,19 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
     let numeric_rhs = |cursor: &mut Cursor<'_>| -> Result<NumericLiteral, LogQlError> {
         let tok = cursor.peek().clone();
         match tok.kind {
-            TokenKind::Number(raw) => {
+            // A minus written against a duration belongs to it; with a space
+            // between them the reference refuses the pair (issue #1116).
+            TokenKind::Minus
+                if matches!(&cursor.peek2().kind, TokenKind::Duration(_))
+                    && cursor.peek2().span.start == tok.span.end =>
+            {
                 cursor.advance();
-                Ok(NumericLiteral::Number(raw))
+                let (magnitude, _) = cursor.expect_duration()?;
+                Ok(NumericLiteral::DurationOrBytes(format!("-{magnitude}")))
             }
+            TokenKind::Number(_) | TokenKind::Plus | TokenKind::Minus => cursor
+                .expect_signed_number("a number, duration, or bytes literal")
+                .map(NumericLiteral::Number),
             TokenKind::Duration(raw) => {
                 cursor.advance();
                 Ok(NumericLiteral::DurationOrBytes(raw))
@@ -1083,10 +1113,17 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
     };
 
     match forms {
-        OpForms::Both { m, c } => match &rhs_tok.kind {
+        OpForms::Both {
+            match_op,
+            compare_op,
+        } => match &rhs_tok.kind {
             TokenKind::String(_) => {
                 let (value, _) = cursor.expect_string()?;
-                Ok(LabelFilterExpr::Match(Matcher { name, op: m, value }))
+                Ok(LabelFilterExpr::Match(Matcher {
+                    name,
+                    op: match_op,
+                    value,
+                }))
             }
             // `name = ip("…")` / `name != ip("…")` (M8-LQ2 `labelfilter.ip`).
             // Only `=`/`!=` accept an `ip()` RHS; `=~`/`!~`/numeric ops keep
@@ -1101,12 +1138,16 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
                 Ok(LabelFilterExpr::Ip {
                     name,
                     value,
-                    negated: matches!(m, MatchOp::Neq),
+                    negated: matches!(match_op, MatchOp::Neq),
                 })
             }
             _ => {
                 let rhs = numeric_rhs(cursor)?;
-                Ok(LabelFilterExpr::Compare { name, op: c, rhs })
+                Ok(LabelFilterExpr::Compare {
+                    name,
+                    op: compare_op,
+                    rhs,
+                })
             }
         },
         OpForms::StringOnly(m) => {
@@ -1738,7 +1779,9 @@ fn parse_grouping(cursor: &mut Cursor<'_>) -> Result<Grouping, LogQlError> {
 #[cfg(test)]
 mod tests {
     use super::{MAX_QUERY_SPAN_HOURS, MAX_QUERY_SPAN_NS};
+    use crate::ast::{BinOp, CompareOp, Expr, LabelFilterExpr, MetricExpr, NumericLiteral, Stage};
     use crate::error::LogQlError;
+    use crate::walk::Child;
 
     /// [`is_kw`] compares `name` case-insensitively against a `want` that
     /// must already be lowercase — a mixed-case `want` would silently
@@ -1754,7 +1797,7 @@ mod tests {
         let src = include_str!("parser.rs");
         let mut offenders = Vec::new();
         let mut found = 0usize;
-        for (n, line) in src.lines().enumerate() {
+        for (line_index, line) in src.lines().enumerate() {
             // Strip comments first: this very test documents the shape
             // `is_kw(..., "By")` in prose, and a census that flagged its
             // own documentation would be noise, not a finding.
@@ -1769,7 +1812,7 @@ mod tests {
                 let literal = &after[..close];
                 found += 1;
                 if literal != literal.to_ascii_lowercase() {
-                    offenders.push(format!("{}: is_kw(..., {literal:?})", n + 1));
+                    offenders.push(format!("{}: is_kw(..., {literal:?})", line_index + 1));
                 }
                 rest = &after[close + 1..];
             }
@@ -1785,6 +1828,108 @@ mod tests {
             "keyword literals must be lowercase (is_kw folds the INPUT, not the expectation):\n{}",
             offenders.join("\n")
         );
+    }
+
+    /// Issue #1116: a label filter's number may carry a sign, and its
+    /// duration a minus written directly against it.
+    #[test]
+    fn a_label_filter_takes_a_signed_number() {
+        let number = |raw: &str| NumericLiteral::Number(raw.to_string());
+        let duration = |raw: &str| NumericLiteral::DurationOrBytes(raw.to_string());
+        let mut cases: Vec<(String, CompareOp, NumericLiteral)> = [
+            ("==", CompareOp::Eq),
+            ("=", CompareOp::Eq),
+            ("!=", CompareOp::Neq),
+            (">", CompareOp::Gt),
+            (">=", CompareOp::Gte),
+            ("<", CompareOp::Lt),
+            ("<=", CompareOp::Lte),
+        ]
+        .into_iter()
+        .map(|(written, op)| (format!("{written} -5"), op, number("-5")))
+        .collect();
+        for (written, literal) in [
+            ("< -5.5", number("-5.5")),
+            ("< +5", number("5")),
+            ("< - 5", number("-5")),
+            ("<-5", number("-5")),
+            ("< -5s", duration("-5s")),
+            ("< -1m30s", duration("-1m30s")),
+        ] {
+            cases.push((written.to_string(), CompareOp::Lt, literal));
+        }
+        for (written, want_op, want_literal) in cases {
+            let query = format!(r#"{{app="freezer"}} | json | temperature {written}"#);
+            let parsed = crate::parse(&query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            let Expr::Log(log) = &parsed else {
+                panic!("{query}: not a log query")
+            };
+            let Some(Stage::LabelFilter(LabelFilterExpr::Compare { op, rhs, .. })) =
+                log.pipeline.last()
+            else {
+                panic!("{query}: no comparison")
+            };
+            assert_eq!((op, rhs), (&want_op, &want_literal), "{query}");
+            let rendered = parsed.to_string();
+            let again =
+                crate::parse(&rendered).unwrap_or_else(|error| panic!("{rendered}: {error}"));
+            assert_eq!(again, parsed, "{rendered}");
+        }
+    }
+
+    /// Issue #1116: the same sign on a bare number of a metric query, which
+    /// may also be the first thing written.
+    #[test]
+    fn a_metric_query_takes_a_signed_number() {
+        let count = r#"count_over_time({app="freezer"}[1h])"#;
+        let literal = |raw: &str| MetricExpr::Literal(raw.to_string());
+        let parsed_count = || match crate::parse(count) {
+            Ok(Expr::Metric(metric)) => metric,
+            other => panic!("{count}: {other:?}"),
+        };
+        for (query, want_op, want_left, want_right) in [
+            (format!("{count} * -1"), BinOp::Mul, None, Some("-1")),
+            (format!("-1 * {count}"), BinOp::Mul, Some("-1"), None),
+            (format!("{count} < -5"), BinOp::Lt, None, Some("-5")),
+            (format!("{count} + +5"), BinOp::Add, None, Some("5")),
+            ("5 - -3".to_string(), BinOp::Sub, Some("5"), Some("-3")),
+            // No sign here: the minus is the operator.
+            (format!("{count} -5"), BinOp::Sub, None, Some("5")),
+        ] {
+            let operand = |raw: Option<&str>| Child::new(raw.map_or_else(parsed_count, literal));
+            let parsed = crate::parse(&query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            let want = Expr::Metric(MetricExpr::Binary {
+                op: want_op,
+                modifier: Default::default(),
+                lhs: operand(want_left),
+                rhs: operand(want_right),
+            });
+            assert_eq!(parsed, want, "{query}");
+            let rendered = parsed.to_string();
+            let again =
+                crate::parse(&rendered).unwrap_or_else(|error| panic!("{rendered}: {error}"));
+            assert_eq!(again, parsed, "{rendered}");
+        }
+        let alone = crate::parse("-5").unwrap_or_else(|error| panic!("-5: {error}"));
+        assert_eq!(alone, Expr::Metric(literal("-5")));
+    }
+
+    /// Issue #1116: where a sign has no meaning it stays refused.
+    #[test]
+    fn a_sign_stays_refused_where_the_reference_refuses_it() {
+        for query in [
+            r#"{app="freezer"} | json | delay < - 5s"#,
+            r#"{app="freezer"} | json | delay < +5s"#,
+            r#"{app="freezer"} | json | temperature < --5"#,
+            r#"{app="freezer"} | json | temperature < -(5)"#,
+            "vector(-1)",
+            r#"-sum(count_over_time({app="freezer"}[1h]))"#,
+        ] {
+            assert!(
+                matches!(crate::parse(query), Err(LogQlError::UnexpectedToken { .. })),
+                "{query}"
+            );
+        }
     }
 
     /// **The 5-year rule on both duration literals** (issue #343, owner

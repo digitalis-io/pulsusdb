@@ -40,8 +40,8 @@ fn manifest_path(rel: &str) -> PathBuf {
 }
 
 fn read(rel: &str) -> String {
-    let p = manifest_path(rel);
-    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {p:?}: {e}"))
+    let path = manifest_path(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"))
 }
 
 // ---------------------------------------------------------------------
@@ -107,14 +107,14 @@ fn corpus_msg_exact_values() -> Vec<(String, usize, String)> {
         .filter(|p| p.extension().is_some_and(|x| x == "test"))
         .collect();
     files.sort();
-    for f in &files {
-        let text = std::fs::read_to_string(f).expect("read corpus file");
+    for file in &files {
+        let text = std::fs::read_to_string(file).expect("read corpus file");
         for (i, line) in text.lines().enumerate() {
-            if let Some(v) = line.trim().strip_prefix("msg_exact:") {
+            if let Some(value) = line.trim().strip_prefix("msg_exact:") {
                 out.push((
-                    f.file_name().unwrap().to_string_lossy().to_string(),
+                    file.file_name().unwrap().to_string_lossy().to_string(),
                     i + 1,
-                    v.trim().to_string(),
+                    value.trim().to_string(),
                 ));
             }
         }
@@ -142,12 +142,12 @@ fn check_a_and_b_capture_rows_and_msg_exact_values_are_the_same_set() {
         }
     }
     // B (reverse): every corpus `msg_exact:` value appears as some row.
-    for (file, line, v) in &corpus {
-        if !rows.iter().any(|r| r.value == *v && r.file == *file) {
+    for (file, line, value) in &corpus {
+        if !rows.iter().any(|r| r.value == *value && r.file == *file) {
             let _ = writeln!(
                 errors,
                 "check B: {file}:{line} pins a `msg_exact:` value with no \
-                 pulsus-240-bodies capture row: {v:?}"
+                 pulsus-240-bodies capture row: {value:?}"
             );
         }
     }
@@ -167,15 +167,15 @@ fn blank_comments_and_strings(file: &str, src: &str) -> String {
     for (i, line) in src.lines().enumerate() {
         let mut blanked = String::with_capacity(line.len());
         let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
+        while let Some(character) = chars.next() {
+            match character {
                 '/' if chars.peek() == Some(&'/') => break, // line comment
                 '/' if chars.peek() == Some(&'*') => {
                     chars.next();
                     // must close on the SAME line
                     let mut closed = false;
-                    while let Some(d) = chars.next() {
-                        if d == '*' && chars.peek() == Some(&'/') {
+                    while let Some(inner) = chars.next() {
+                        if inner == '*' && chars.peek() == Some(&'/') {
                             chars.next();
                             closed = true;
                             break;
@@ -190,10 +190,10 @@ fn blank_comments_and_strings(file: &str, src: &str) -> String {
                 }
                 '"' => {
                     blanked.push('_');
-                    while let Some(d) = chars.next() {
-                        if d == '\\' {
+                    while let Some(inner) = chars.next() {
+                        if inner == '\\' {
                             chars.next();
-                        } else if d == '"' {
+                        } else if inner == '"' {
                             break;
                         }
                     }
@@ -219,9 +219,13 @@ fn logql_source_files() -> Vec<(String, String)> {
     assert!(files.len() >= 10, "logql sources: {files:?}");
     files
         .into_iter()
-        .map(|p| {
-            let name = p.strip_prefix(&dir).unwrap().to_string_lossy().to_string();
-            let text = std::fs::read_to_string(&p).expect("read");
+        .map(|path| {
+            let name = path
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let text = std::fs::read_to_string(&path).expect("read");
             (name, text)
         })
         .collect()
@@ -528,11 +532,14 @@ fn check_d_escape_rs_surface_is_allowlisted_and_fail_closed() {
     // export_name/path and every proc-macro attribute WITHOUT enumerating
     // them).
     for (i, line) in text.lines().enumerate() {
-        let t = line.trim();
-        if (t.starts_with("#[") || t.starts_with("#![")) && t != "#[cfg(test)]" && t != "#[test]" {
+        let trimmed = line.trim();
+        if (trimmed.starts_with("#[") || trimmed.starts_with("#!["))
+            && trimmed != "#[cfg(test)]"
+            && trimmed != "#[test]"
+        {
             let _ = writeln!(
                 errors,
-                "D2 {file}:{}: attribute {t:?} is not on the allowlist \
+                "D2 {file}:{}: attribute {trimmed:?} is not on the allowlist \
                      (#[cfg(test)] / #[test]). {D1_RULE}",
                 i + 1
             );
@@ -553,10 +560,10 @@ fn check_d_escape_rs_surface_is_allowlisted_and_fail_closed() {
     let mut pending: Option<(usize, String)> = None; // multi-line signature
     let mut tests_depth: Option<i64> = None; // depth at which `mod tests` opened
     for (i, raw) in blanked_full.lines().enumerate() {
-        let t = raw.trim();
+        let trimmed = raw.trim();
         let depth_before = depth;
-        for c in raw.chars() {
-            match c {
+        for character in raw.chars() {
+            match character {
                 '{' | '(' | '[' => depth += 1,
                 '}' | ')' | ']' => depth -= 1,
                 _ => {}
@@ -571,9 +578,9 @@ fn check_d_escape_rs_surface_is_allowlisted_and_fail_closed() {
         let item_scope_depth = if in_tests { 1 } else { 0 };
         if pending.is_none() {
             if depth_before == item_scope_depth
-                && !t.is_empty()
-                && !t.starts_with("#[")
-                && !t.starts_with('}')
+                && !trimmed.is_empty()
+                && !trimmed.starts_with("#[")
+                && !trimmed.starts_with('}')
             {
                 pending = Some((i + 1, String::new()));
             } else {
@@ -584,13 +591,13 @@ fn check_d_escape_rs_surface_is_allowlisted_and_fail_closed() {
             if !sig.is_empty() {
                 sig.push(' ');
             }
-            sig.push_str(t);
+            sig.push_str(trimmed);
             // The item's signature ends where its body opens (`{`), the
             // declaration ends (`;`), or a one-line item closes its own
             // body (`… { … }` returning to the scope depth).
-            let done = t.ends_with('{')
-                || t.ends_with(';')
-                || (t.ends_with('}') && depth == item_scope_depth);
+            let done = trimmed.ends_with('{')
+                || trimmed.ends_with(';')
+                || (trimmed.ends_with('}') && depth == item_scope_depth);
             if done {
                 let start = *start;
                 let mut normalized = sig.trim_end_matches(['{', ';']).trim().to_string();
@@ -768,8 +775,9 @@ fn check_d7_exemption_call_sites_match_the_committed_table() {
     for (rel, needle, want_prod, want_test) in cases {
         let text = read(rel);
         let split = text.find("mod tests {").unwrap_or(text.len());
-        let count_in = |s: &str| {
-            s.lines()
+        let count_in = |source: &str| {
+            source
+                .lines()
                 .filter(|l| !l.trim_start().starts_with("//"))
                 .map(|l| l.matches(needle).count())
                 .sum::<usize>()
@@ -823,11 +831,11 @@ enum Provenance {
 }
 
 fn parse_provenance(value: &str) -> Result<Provenance, String> {
-    let v = value.trim();
-    if v == "captured" {
+    let marker = value.trim();
+    if marker == "captured" {
         return Ok(Provenance::Captured);
     }
-    if v == "derived" {
+    if marker == "derived" {
         return Ok(Provenance::Derived);
     }
     for (prefix, ctor) in [
@@ -837,7 +845,7 @@ fn parse_provenance(value: &str) -> Result<Provenance, String> {
         ),
         ("ported(", Provenance::Ported as fn(String) -> Provenance),
     ] {
-        if let Some(rest) = v.strip_prefix(prefix)
+        if let Some(rest) = marker.strip_prefix(prefix)
             && let Some(inner) = rest.strip_suffix(')')
             && !inner.is_empty()
         {
@@ -845,7 +853,7 @@ fn parse_provenance(value: &str) -> Result<Provenance, String> {
         }
     }
     Err(format!(
-        "unknown provenance {v:?} (expected captured | derived | \
+        "unknown provenance {marker:?} (expected captured | derived | \
          divergence(<ledger-id>) | ported(<source>))"
     ))
 }
@@ -877,20 +885,21 @@ fn corpus_directive_provenance() -> Vec<(String, usize, String, Option<Provenanc
         let mut pending: Option<Provenance> = None;
         for (i, raw) in lines.iter().enumerate() {
             if let Some(rest) = raw.trim().strip_prefix("# provenance:") {
-                let p = parse_provenance(rest).unwrap_or_else(|e| panic!("{name}:{}: {e}", i + 1));
+                let provenance =
+                    parse_provenance(rest).unwrap_or_else(|e| panic!("{name}:{}: {e}", i + 1));
                 let next_is_directive = lines.get(i + 1).is_some_and(|l| l.starts_with("eval"));
                 if next_is_directive {
-                    pending = Some(p);
+                    pending = Some(provenance);
                 } else if file_default.is_none() {
-                    file_default = Some(p);
+                    file_default = Some(provenance);
                 } else {
                     panic!("{name}:{}: a second file-level provenance marker", i + 1);
                 }
                 continue;
             }
             if raw.starts_with("eval") {
-                let p = pending.take().or_else(|| file_default.clone());
-                out.push((name.clone(), i + 1, raw.trim().to_string(), p));
+                let provenance = pending.take().or_else(|| file_default.clone());
+                out.push((name.clone(), i + 1, raw.trim().to_string(), provenance));
             }
         }
     }
@@ -937,9 +946,9 @@ fn check_e_every_corpus_directive_carries_a_counted_provenance_marker() {
     );
 
     // (2) Pinned totals, so a class silently changing size fails.
-    let count = |f: &dyn Fn(&Provenance) -> bool| {
+    let count = |wanted: &dyn Fn(&Provenance) -> bool| {
         rows.iter()
-            .filter(|(_, _, _, p)| p.as_ref().is_some_and(f))
+            .filter(|(_, _, _, p)| p.as_ref().is_some_and(wanted))
             .count()
     };
     let captured = count(&|p| matches!(p, Provenance::Captured));
@@ -956,11 +965,11 @@ fn check_e_every_corpus_directive_carries_a_counted_provenance_marker() {
     // (3) Every `divergence(<id>)` names a REAL ledger row. A marker
     // pointing at nothing is the drift this check exists to stop.
     let ids = ledger_ids();
-    for (f, n, _, p) in &rows {
-        if let Some(Provenance::Divergence(id)) = p {
+    for (file, line_number, _, provenance) in &rows {
+        if let Some(Provenance::Divergence(id)) = provenance {
             assert!(
                 ids.contains(id),
-                "{f}:{n}: provenance names ledger row {id:?}, which does not exist \
+                "{file}:{line_number}: provenance names ledger row {id:?}, which does not exist \
                  in docs/benchmarks/logs-differential-ledger.md (have: {ids:?})"
             );
         }
@@ -976,8 +985,8 @@ fn check_e_ledger_rows_claiming_corpus_gating_are_named_by_a_marker() {
     let rows = corpus_directive_provenance();
     let marked: Vec<(&String, &String)> = rows
         .iter()
-        .filter_map(|(f, _, _, p)| match p {
-            Some(Provenance::Divergence(id)) => Some((f, id)),
+        .filter_map(|(file, _, _, provenance)| match provenance {
+            Some(Provenance::Divergence(id)) => Some((file, id)),
             _ => None,
         })
         .collect();
@@ -1142,11 +1151,11 @@ const INEXACT_QUANTITY_WORDS: &[&str] = &["dozen", "score", "couple", "handful"]
 /// resolve like their singulars.
 fn is_number_word(tok: &str) -> bool {
     let lower = tok.to_ascii_lowercase();
-    let known = |p: &str| {
-        let p = p.strip_suffix('s').unwrap_or(p);
-        CARDINAL_NUMERALS.contains(&p)
-            || NUMERAL_VARIANTS.contains(&p)
-            || INEXACT_QUANTITY_WORDS.contains(&p)
+    let known = |phrase: &str| {
+        let singular = phrase.strip_suffix('s').unwrap_or(phrase);
+        CARDINAL_NUMERALS.contains(&singular)
+            || NUMERAL_VARIANTS.contains(&singular)
+            || INEXACT_QUANTITY_WORDS.contains(&singular)
     };
     let mut parts = lower.split('-').filter(|p| !p.is_empty()).peekable();
     parts.peek().is_some() && parts.all(known)
@@ -1198,14 +1207,14 @@ fn files_under(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
     };
     let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            files_under(&p, exts, out);
-        } else if p
+    for path in entries {
+        if path.is_dir() {
+            files_under(&path, exts, out);
+        } else if path
             .extension()
             .is_some_and(|e| exts.iter().any(|x| *x == e.to_string_lossy()))
         {
-            out.push(p);
+            out.push(path);
         }
     }
 }
@@ -1339,8 +1348,8 @@ fn marked_regions(path: &Path, text: &str) -> Vec<MarkedRegion> {
         // Blank lines are not prose: a region gutted down to its markers
         // and a blank line would otherwise clear the "still has text"
         // floor below (it did, on the first run of the mutant battery).
-        if let Some(p) = prose.map(str::trim).filter(|p| !p.is_empty()) {
-            region.prose.push((i + 1, p.to_string()));
+        if let Some(sentence) = prose.map(str::trim).filter(|p| !p.is_empty()) {
+            region.prose.push((i + 1, sentence.to_string()));
             region.body_lines += 1;
         }
     }
@@ -1371,19 +1380,20 @@ fn strip_code_spans(line: &str) -> String {
     }
     out.push_str(rest);
     let mut cleaned = String::with_capacity(out.len());
-    for c in out.chars() {
-        if c == '`' {
+    for character in out.chars() {
+        if character == '`' {
             in_tick = !in_tick;
             cleaned.push(' ');
         } else if !in_tick {
-            cleaned.push(c);
+            cleaned.push(character);
         }
     }
     cleaned
 }
 
-fn trimmed_token(t: &str) -> &str {
-    t.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '#')
+fn trimmed_token(token: &str) -> &str {
+    token
+        .trim_start_matches(|c: char| !c.is_alphanumeric() && c != '#')
         .trim_end_matches(|c: char| !c.is_alphanumeric())
 }
 
@@ -1699,7 +1709,7 @@ fn every_count_form_known_to_have_evaded_this_guard_is_detected() {
 /// second.
 #[test]
 fn spelling_uses_only_this_set() {
-    fn spell(n: u128, out: &mut Vec<&'static str>) {
+    fn spell(number: u128, out: &mut Vec<&'static str>) {
         const UNITS: [&str; 20] = [
             "zero",
             "one",
@@ -1735,21 +1745,21 @@ fn spelling_uses_only_this_set() {
             (100, "hundred"),
         ];
         for (value, name) in SCALES {
-            if n >= value {
-                spell(n / value, out);
+            if number >= value {
+                spell(number / value, out);
                 out.push(name);
-                if !n.is_multiple_of(value) {
-                    spell(n % value, out);
+                if !number.is_multiple_of(value) {
+                    spell(number % value, out);
                 }
                 return;
             }
         }
-        if n < 20 {
-            out.push(UNITS[n as usize]);
+        if number < 20 {
+            out.push(UNITS[number as usize]);
         } else {
-            out.push(TENS[(n / 10) as usize]);
-            if !n.is_multiple_of(10) {
-                out.push(UNITS[(n % 10) as usize]);
+            out.push(TENS[(number / 10) as usize]);
+            if !number.is_multiple_of(10) {
+                out.push(UNITS[(number % 10) as usize]);
             }
         }
     }
@@ -1765,13 +1775,13 @@ fn spelling_uses_only_this_set() {
         1_000_000_000_000_000_000,
         999_999_999_999_999_999_999,
     ];
-    for n in (0u128..=1_000).chain(anchors) {
+    for number in (0u128..=1_000).chain(anchors) {
         let mut spelled = Vec::new();
-        spell(n, &mut spelled);
+        spell(number, &mut spelled);
         for tok in spelled {
             assert!(
                 CARDINAL_NUMERALS.contains(&tok),
-                "{n} spells with `{tok}`, which CARDINAL_NUMERALS does not carry"
+                "{number} spells with `{tok}`, which CARDINAL_NUMERALS does not carry"
             );
             reached.insert(tok);
         }
@@ -1812,26 +1822,29 @@ fn check_f_quoted_template_corpus_counts_match_the_corpus() {
         .expect("corpus dir")
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
+        .filter(|path| {
+            path.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with('t'))
-                && p.extension().is_some_and(|e| e == "test")
+                && path.extension().is_some_and(|e| e == "test")
         })
         .collect();
     entries.sort();
-    for p in &entries {
-        let text = std::fs::read_to_string(p).expect("read t-file");
-        let e = text
+    for path in &entries {
+        let text = std::fs::read_to_string(path).expect("read t-file");
+        let file_evals = text
             .lines()
             .filter(|l| l.starts_with("eval") && !l.starts_with("eval_fail"))
             .count();
-        let f = text.lines().filter(|l| l.starts_with("eval_fail")).count();
+        let file_fails = text.lines().filter(|l| l.starts_with("eval_fail")).count();
         per_file.push((
-            p.file_name().expect("name").to_string_lossy().into_owned(),
-            e,
+            path.file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned(),
+            file_evals,
         ));
-        evals += e;
-        fails += f;
+        evals += file_evals;
+        fails += file_fails;
     }
     assert!(
         per_file.len() >= 6,
@@ -2024,7 +2037,7 @@ fn check_f_quoted_template_corpus_counts_match_the_corpus() {
 /// `b11_rate_divisor.test` and `b6_combinations.test` off their files'
 /// `captured` default onto `divergence(rate-counter-window-anchored)`:
 /// their values are derived from that ledger entry's arithmetic.
-const CAPTURED: usize = 1_655;
+const CAPTURED: usize = 1_667;
 /// Issue #343 added `b19_offset.test`: hand-derived from the semantics
 /// measured on that issue, over a fixture authored here rather than taken
 /// from the container, so they are `derived` and not `captured`. Its
@@ -2063,8 +2076,10 @@ const PORTED: usize = 26;
 /// #277 by `b21_variant_series_cap.test`'s, issue #400's second stage by
 /// `b25_re2_reject_parity.test`'s, and issue #388 by the rows of
 /// `b25_pattern_expr_reject.test` and `b26_json_expr.test`, and issue #507
-/// by `b27_logfmt_token_scan.test` and `b28_reserved_names.test`.
-const TOTAL: usize = 1_817;
+/// by `b27_logfmt_token_scan.test` and `b28_reserved_names.test`, and issue
+/// #1116 by signed-number rows in `b1_parsers_filters.test`,
+/// `b3_metric_range.test` and `b5_binops.test`.
+const TOTAL: usize = 1_829;
 // corpus-counts: end (provenance-corpus-constants)
 
 // ---------------------------------------------------------------------
@@ -2180,28 +2195,28 @@ const MATCH_RENDER_TOTAL: usize = 167;
 /// inside the phantom "literal". A lifetime (`'a`) has no closing quote and
 /// must not be lexed as a char.
 fn string_literal_contents(src: &str) -> Vec<String> {
-    let b: Vec<char> = src.chars().collect();
-    let n = b.len();
+    let chars: Vec<char> = src.chars().collect();
+    let char_count = chars.len();
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < n {
-        let c = b[i];
+    while i < char_count {
+        let current = chars[i];
         // `//` line comment
-        if c == '/' && i + 1 < n && b[i + 1] == '/' {
-            while i < n && b[i] != '\n' {
+        if current == '/' && i + 1 < char_count && chars[i + 1] == '/' {
+            while i < char_count && chars[i] != '\n' {
                 i += 1;
             }
             continue;
         }
         // `/* … */`, nesting
-        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+        if current == '/' && i + 1 < char_count && chars[i + 1] == '*' {
             let mut depth = 1usize;
             i += 2;
-            while i < n && depth > 0 {
-                if i + 1 < n && b[i] == '/' && b[i + 1] == '*' {
+            while i < char_count && depth > 0 {
+                if i + 1 < char_count && chars[i] == '/' && chars[i + 1] == '*' {
                     depth += 1;
                     i += 2;
-                } else if i + 1 < n && b[i] == '*' && b[i + 1] == '/' {
+                } else if i + 1 < char_count && chars[i] == '*' && chars[i + 1] == '/' {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -2211,54 +2226,56 @@ fn string_literal_contents(src: &str) -> Vec<String> {
             continue;
         }
         // raw string: optional `b`, `r`, `#`*, `"`
-        let raw_at = if c == 'b' { i + 1 } else { i };
-        if raw_at < n
-            && b[raw_at] == 'r'
-            && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+        let raw_at = if current == 'b' { i + 1 } else { i };
+        if raw_at < char_count
+            && chars[raw_at] == 'r'
+            && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
         {
-            let mut k = raw_at + 1;
-            let hash_start = k;
-            while k < n && b[k] == '#' {
-                k += 1;
+            let mut cursor = raw_at + 1;
+            let hash_start = cursor;
+            while cursor < char_count && chars[cursor] == '#' {
+                cursor += 1;
             }
-            if k < n && b[k] == '"' {
-                let hashes = k - hash_start;
-                let start = k + 1;
+            if cursor < char_count && chars[cursor] == '"' {
+                let hashes = cursor - hash_start;
+                let start = cursor + 1;
                 let mut j = start;
                 let end = loop {
-                    if j >= n {
-                        break n;
+                    if j >= char_count {
+                        break char_count;
                     }
-                    if b[j] == '"' && (j + 1..=j + hashes).all(|h| h < n && b[h] == '#') {
+                    if chars[j] == '"'
+                        && (j + 1..=j + hashes).all(|h| h < char_count && chars[h] == '#')
+                    {
                         break j;
                     }
                     j += 1;
                 };
-                out.push(b[start..end.min(n)].iter().collect());
+                out.push(chars[start..end.min(char_count)].iter().collect());
                 i = end + 1 + hashes;
                 continue;
             }
         }
         // char / byte-char literal
-        let ch_at = if c == 'b' && i + 1 < n && b[i + 1] == '\'' {
+        let ch_at = if current == 'b' && i + 1 < char_count && chars[i + 1] == '\'' {
             i + 1
-        } else if c == '\'' {
+        } else if current == '\'' {
             i
         } else {
             usize::MAX
         };
         if ch_at != usize::MAX {
             let j = ch_at + 1;
-            if j < n && b[j] == '\\' {
-                let mut k = j + 2;
-                while k < n && b[k] != '\'' {
-                    k += 1;
+            if j < char_count && chars[j] == '\\' {
+                let mut cursor = j + 2;
+                while cursor < char_count && chars[cursor] != '\'' {
+                    cursor += 1;
                 }
-                if k < n {
-                    i = k + 1;
+                if cursor < char_count {
+                    i = cursor + 1;
                     continue;
                 }
-            } else if j + 1 < n && b[j + 1] == '\'' {
+            } else if j + 1 < char_count && chars[j + 1] == '\'' {
                 i = j + 2;
                 continue;
             }
@@ -2267,9 +2284,9 @@ fn string_literal_contents(src: &str) -> Vec<String> {
             continue;
         }
         // ordinary / byte string
-        let str_at = if c == 'b' && i + 1 < n && b[i + 1] == '"' {
+        let str_at = if current == 'b' && i + 1 < char_count && chars[i + 1] == '"' {
             i + 1
-        } else if c == '"' {
+        } else if current == '"' {
             i
         } else {
             usize::MAX
@@ -2277,15 +2294,15 @@ fn string_literal_contents(src: &str) -> Vec<String> {
         if str_at != usize::MAX {
             let mut j = str_at + 1;
             let mut buf = String::new();
-            while j < n {
-                if b[j] == '\\' {
+            while j < char_count {
+                if chars[j] == '\\' {
                     j += 2;
                     continue;
                 }
-                if b[j] == '"' {
+                if chars[j] == '"' {
                     break;
                 }
-                buf.push(b[j]);
+                buf.push(chars[j]);
                 j += 1;
             }
             out.push(buf);
@@ -2300,18 +2317,18 @@ fn string_literal_contents(src: &str) -> Vec<String> {
 /// `(?<![A-Za-z0-9_])match\s*\(` over one literal's content — whitespace
 /// normalised, so `match (` counts and `is_match(` does not.
 fn count_match_renders(text: &str) -> usize {
-    let b: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
     let mut total = 0usize;
     let mut i = 0usize;
-    while i + 5 <= b.len() {
-        if b[i..i + 5].iter().collect::<String>() == "match" {
-            let preceded = i > 0 && (b[i - 1].is_alphanumeric() || b[i - 1] == '_');
+    while i + 5 <= chars.len() {
+        if chars[i..i + 5].iter().collect::<String>() == "match" {
+            let preceded = i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_');
             if !preceded {
                 let mut j = i + 5;
-                while j < b.len() && b[j].is_whitespace() {
+                while j < chars.len() && chars[j].is_whitespace() {
                     j += 1;
                 }
-                if j < b.len() && b[j] == '(' {
+                if j < chars.len() && chars[j] == '(' {
                     total += 1;
                 }
             }
@@ -2330,8 +2347,8 @@ fn workspace_src_files() -> Vec<(String, String)> {
         .filter(|p| p.is_dir())
         .collect();
     crates.sort();
-    for c in crates {
-        let src = c.join("src");
+    for crate_dir in crates {
+        let src = crate_dir.join("src");
         if !src.is_dir() {
             continue;
         }
@@ -2342,16 +2359,16 @@ fn workspace_src_files() -> Vec<(String, String)> {
                 .map(|e| e.expect("entry").path())
                 .collect();
             entries.sort();
-            for p in entries {
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    let rel = p
+            for path in entries {
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let rel = path
                         .strip_prefix(&crates_dir)
                         .expect("under crates/")
                         .to_string_lossy()
                         .replace('\\', "/");
-                    out.push((rel, std::fs::read_to_string(&p).expect("read")));
+                    out.push((rel, std::fs::read_to_string(&path).expect("read")));
                 }
             }
         }
@@ -2385,12 +2402,12 @@ fn check_g_match_render_inventory() {
     );
     let mut found: BTreeMap<String, usize> = BTreeMap::new();
     for (rel, src) in workspace_src_files() {
-        let n: usize = string_literal_contents(&src)
+        let renders: usize = string_literal_contents(&src)
             .iter()
             .map(|l| count_match_renders(l))
             .sum();
-        if n > 0 {
-            found.insert(rel, n);
+        if renders > 0 {
+            found.insert(rel, renders);
         }
     }
     let found_pairs: Vec<(&str, usize)> = found.iter().map(|(k, v)| (k.as_str(), *v)).collect();
@@ -2802,9 +2819,12 @@ fn item_kind(head: &str) -> Option<&'static str> {
 }
 
 fn normalize_signature(sig: &str) -> String {
-    let n = sig.trim_end_matches(['{', ';']).trim().to_string();
-    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
-    n.replace("( ", "(").replace(", )", ")").replace(" )", ")")
+    let number = sig.trim_end_matches(['{', ';']).trim().to_string();
+    let flattened = number.split_whitespace().collect::<Vec<_>>().join(" ");
+    flattened
+        .replace("( ", "(")
+        .replace(", )", ")")
+        .replace(" )", ")")
 }
 
 /// The skeleton census's scanner. Its domain, stated where the claim is:
@@ -2848,10 +2868,10 @@ fn predicate_skeleton(file: &str, src: &str) -> Vec<SkeletonEntry> {
     let mut pending: Option<(i64, String)> = None;
 
     for raw in blanked.lines() {
-        let t = raw.trim();
+        let trimmed = raw.trim();
         let depth_before = depth;
-        for c in raw.chars() {
-            match c {
+        for character in raw.chars() {
+            match character {
                 '{' | '(' | '[' => depth += 1,
                 '}' | ')' | ']' => depth -= 1,
                 _ => {}
@@ -2868,9 +2888,10 @@ fn predicate_skeleton(file: &str, src: &str) -> Vec<SkeletonEntry> {
             if !sig.is_empty() {
                 sig.push(' ');
             }
-            sig.push_str(t);
-            let done =
-                t.ends_with('{') || t.ends_with(';') || (t.ends_with('}') && depth == *scope);
+            sig.push_str(trimmed);
+            let done = trimmed.ends_with('{')
+                || trimmed.ends_with(';')
+                || (trimmed.ends_with('}') && depth == *scope);
             if done {
                 let scope = *scope;
                 let own = normalize_signature(sig);
@@ -2881,34 +2902,34 @@ fn predicate_skeleton(file: &str, src: &str) -> Vec<SkeletonEntry> {
                     own: own.clone(),
                     kind,
                 });
-                if t.ends_with('{') && depth == scope + 1 {
+                if trimmed.ends_with('{') && depth == scope + 1 {
                     let fielded = matches!(kind, "struct" | "enum" | "union");
                     open.push((depth, own, fielded));
                 }
                 pending = None;
             }
-        } else if !t.is_empty() && !t.starts_with('}') && !t.starts_with(')') {
+        } else if !trimmed.is_empty() && !trimmed.starts_with('}') && !trimmed.starts_with(')') {
             let inside_fielded = open.last().is_some_and(|(_, _, f)| *f);
             if inside_fielded {
                 out.push(SkeletonEntry {
                     path: path_of(&open),
-                    own: normalize_signature(t),
+                    own: normalize_signature(trimmed),
                     kind: "field",
                 });
-            } else if t.starts_with("#[") || t.starts_with("#![") {
+            } else if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
                 out.push(SkeletonEntry {
                     path: path_of(&open),
-                    own: normalize_signature(t),
+                    own: normalize_signature(trimmed),
                     kind: "attr",
                 });
-            } else if item_kind(strip_item_modifiers(t)).is_some() {
+            } else if item_kind(strip_item_modifiers(trimmed)).is_some() {
                 pending = Some((depth_before, String::new()));
                 // re-run the accumulation for THIS line
                 if let Some((scope, sig)) = &mut pending {
-                    sig.push_str(t);
-                    let done = t.ends_with('{')
-                        || t.ends_with(';')
-                        || (t.ends_with('}') && depth == *scope);
+                    sig.push_str(trimmed);
+                    let done = trimmed.ends_with('{')
+                        || trimmed.ends_with(';')
+                        || (trimmed.ends_with('}') && depth == *scope);
                     if done {
                         let scope = *scope;
                         let own = normalize_signature(sig);
@@ -2919,7 +2940,7 @@ fn predicate_skeleton(file: &str, src: &str) -> Vec<SkeletonEntry> {
                             own: own.clone(),
                             kind,
                         });
-                        if t.ends_with('{') && depth == scope + 1 {
+                        if trimmed.ends_with('{') && depth == scope + 1 {
                             let fielded = matches!(kind, "struct" | "enum" | "union");
                             open.push((depth, own, fielded));
                         }
@@ -2939,25 +2960,25 @@ fn predicate_skeleton(file: &str, src: &str) -> Vec<SkeletonEntry> {
 fn skeleton_lines(entries: &[SkeletonEntry]) -> Vec<String> {
     entries
         .iter()
-        .map(|e| {
-            if e.path.is_empty() {
-                e.own.clone()
+        .map(|entry| {
+            if entry.path.is_empty() {
+                entry.own.clone()
             } else {
-                format!("{} :: {}", e.path, e.own)
+                format!("{} :: {}", entry.path, entry.own)
             }
         })
         .collect()
 }
 
 /// The mint-shape predicate of `MINT_COUNT`'s doc, applied to one entry.
-fn is_mint(e: &SkeletonEntry) -> bool {
-    if e.kind != "fn" {
+fn is_mint(entry: &SkeletonEntry) -> bool {
+    if entry.kind != "fn" {
         return false;
     }
-    if NEWTYPES.iter().any(|t| e.own.contains(t)) {
+    if NEWTYPES.iter().any(|t| entry.own.contains(t)) {
         return true;
     }
-    e.own.contains("Self") && NEWTYPES.iter().any(|t| e.path.contains(t))
+    entry.own.contains("Self") && NEWTYPES.iter().any(|t| entry.path.contains(t))
 }
 
 fn mint_count(entries: &[SkeletonEntry]) -> usize {
@@ -3000,11 +3021,11 @@ fn check_h_predicate_rs_surface_is_allowlisted() {
     let entries = predicate_skeleton(file, &text);
 
     // (d) attribute allowlist.
-    for e in entries.iter().filter(|e| e.kind == "attr") {
+    for entry in entries.iter().filter(|e| e.kind == "attr") {
         assert!(
-            PREDICATE_ATTRIBUTES.contains(&e.own.as_str()),
+            PREDICATE_ATTRIBUTES.contains(&entry.own.as_str()),
             "H {file}: attribute {:?} is not on PREDICATE_ATTRIBUTES",
-            e.own
+            entry.own
         );
     }
 
@@ -3124,11 +3145,11 @@ enum Signal {
 /// M7/M8 are the same shape on the two later newtypes; M9 is the disclosed
 /// residual.
 fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
-    let b = FIXTURE_BASELINE;
+    let baseline = FIXTURE_BASELINE;
     vec![
         (
             "M1 — `from_unchecked_sql` added inside the permitted `impl CheckedFragment`",
-            b.replacen(
+            baseline.replacen(
                 "impl CheckedFragment {\n    pub fn as_sql(&self) -> &str {\n        &self.sql\n    }\n}",
                 "impl CheckedFragment {\n    pub fn as_sql(&self) -> &str {\n        &self.sql\n    }\n\n    pub fn from_unchecked_sql(sql: String) -> Self {\n        Self { sql }\n    }\n}",
                 1,
@@ -3137,7 +3158,7 @@ fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
         ),
         (
             "M2 — the sealed field made `pub`",
-            b.replacen(
+            baseline.replacen(
                 "pub struct CheckedFragment {\n    sql: String,\n}",
                 "pub struct CheckedFragment {\n    pub sql: String,\n}",
                 1,
@@ -3146,7 +3167,7 @@ fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
         ),
         (
             "M3 — `Default` added to the derive",
-            b.replacen(
+            baseline.replacen(
                 "#[derive(Debug, Clone, PartialEq, Eq)]\npub struct CheckedFragment {",
                 "#[derive(Debug, Clone, PartialEq, Eq, Default)]\npub struct CheckedFragment {",
                 1,
@@ -3156,14 +3177,14 @@ fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
         (
             "M4 — a nested `pub mod` minting from inside the leaf",
             format!(
-                "{b}\npub mod escape_hatch {{\n    use super::CheckedFragment;\n    pub fn mint(sql: String) -> CheckedFragment {{\n        CheckedFragment {{ sql }}\n    }}\n}}\n"
+                "{baseline}\npub mod escape_hatch {{\n    use super::CheckedFragment;\n    pub fn mint(sql: String) -> CheckedFragment {{\n        CheckedFragment {{ sql }}\n    }}\n}}\n"
             ),
             Signal::TableAndMintCount,
         ),
         (
             "M5 — `impl From<String> for CheckedFragment`",
             format!(
-                "{b}\nimpl From<String> for CheckedFragment {{\n    fn from(sql: String) -> Self {{\n        Self {{ sql }}\n    }}\n}}\n"
+                "{baseline}\nimpl From<String> for CheckedFragment {{\n    fn from(sql: String) -> Self {{\n        Self {{ sql }}\n    }}\n}}\n"
             ),
             Signal::TableAndMintCount,
         ),
@@ -3172,7 +3193,7 @@ fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
             // also adds a new top-level `fn` would be caught at depth 0 for
             // the wrong reason, and the point of this row is that it is not.
             "M6 — an `impl CheckedFragment` block nested inside an existing function body",
-            b.replacen(
+            baseline.replacen(
                 "pub fn line_filter(v: &str) -> CheckedFragment {\n    CheckedFragment { sql: v.to_string() }\n}",
                 "pub fn line_filter(v: &str) -> CheckedFragment {\n    impl CheckedFragment {\n        pub fn forge(sql: String) -> Self {\n            Self { sql }\n        }\n    }\n    CheckedFragment { sql: v.to_string() }\n}",
                 1,
@@ -3181,7 +3202,7 @@ fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
         ),
         (
             "M7 — `from_unchecked_literal` added inside `impl CheckedLiteral` (AC23)",
-            b.replacen(
+            baseline.replacen(
                 "impl CheckedLiteral {\n    pub fn as_sql(&self) -> &str {\n        &self.sql\n    }\n}",
                 "impl CheckedLiteral {\n    pub fn as_sql(&self) -> &str {\n        &self.sql\n    }\n\n    pub fn from_unchecked_literal(sql: String) -> Self {\n        Self { sql }\n    }\n}",
                 1,
@@ -3190,7 +3211,7 @@ fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
         ),
         (
             "M8 — `from_unchecked_month` added inside `impl MonthLiteral` (AC26)",
-            b.replacen(
+            baseline.replacen(
                 "impl MonthLiteral {\n    pub fn as_sql(&self) -> &str {\n        &self.sql\n    }\n}",
                 "impl MonthLiteral {\n    pub fn as_sql(&self) -> &str {\n        &self.sql\n    }\n\n    pub fn from_unchecked_month(sql: String) -> Self {\n        Self { sql }\n    }\n}",
                 1,
@@ -3200,7 +3221,7 @@ fn bypass_fixtures() -> Vec<(&'static str, String, Signal)> {
         (
             "M9 — a SIBLING macro invoked here, expanding to a mint (Residual 1, \
              DISCLOSED as not detected)",
-            format!("{b}\nsuper::forge_mint!(CheckedFragment);\n"),
+            format!("{baseline}\nsuper::forge_mint!(CheckedFragment);\n"),
             Signal::NotDetected,
         ),
     ]

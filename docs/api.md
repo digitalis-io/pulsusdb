@@ -791,6 +791,58 @@ owner reverses the ruling.
 
 **Metric binary operations & vector matching (issue #91).** LogQL metric expressions support binary operations between range vectors — arithmetic, comparison (with `bool`), and the `and`/`or`/`unless` set operators — with the full `on(...)`/`ignoring(...)` and `group_left(...)`/`group_right(...)` vector-matching modifiers (semantics oracle-verified against `grafana/loki:3.4.2`). One-to-one matches output the reduced (`on`/`ignoring`) signature; `group_left`/`group_right` pass the many side's labels through whole and copy the include labels from the one side. A cardinality violation is a `400` carrying the reference store's exact message (`multiple matches for labels: many-to-one matching must be explicit …` / `… many-to-many matching not allowed: matching labels must be unique on one side`); a bare `group_left`/`group_right` with no preceding `on`/`ignoring` is a parse-time `400`. Matrix (range) binops apply the vector match independently per step. Note: the reference store returns HTTP `500` for these runtime matching errors while PulsusDB returns `400` (the semantically correct bad-request code); the error bodies agree. Streams-path error series carry both `__error__` and its human-readable `__error_details__` companion (issue #99), byte-exact against the reference where feasible; the metric pipeline-error path is unchanged.
 
+**`and on (…)`, `unless on (…)` and `or on (…)`, worked.** These combine two metric queries by the labels named in `on (…)`. They keep or drop whole series; they never add values together. Two services write JSON lines, all within the last five minutes:
+
+```
+{app="checkout"}  {"region":"eu","path":"/pay","status":500}
+{app="checkout"}  {"region":"eu","path":"/cart","status":500}
+{app="checkout"}  {"region":"us","path":"/pay","status":500}
+{app="checkout"}  {"region":"us","path":"/pay","status":200}
+
+{app="payments"}  {"region":"eu","msg":"bank timeout"}
+{app="payments"}  {"region":"eu","msg":"bank timeout"}
+{app="payments"}  {"region":"ap","msg":"bank timeout"}
+{app="payments"}  {"region":"us","msg":"paid"}
+```
+
+*Example 1: which checkout errors come from a region where the bank is timing out, and which do not?*
+
+```logql
+sum by (region, path) (count_over_time({app="checkout"} | json | status=500 [5m]))
+and on (region)
+sum by (region) (count_over_time({app="payments"} |= "timeout" | json [5m]))
+```
+
+| region | path | value |
+|---|---|---|
+| eu | /cart | 1 |
+| eu | /pay | 1 |
+
+The labels and the value are those of the left side. `eu` has two timeouts on the right, and the answer is still 1. Write `unless on (region)` in place of `and on (region)` for the other errors, the ones with no timeout in their region:
+
+| region | path | value |
+|---|---|---|
+| us | /pay | 1 |
+
+*Example 2: every region with trouble on either side.*
+
+```logql
+sum by (region, path) (count_over_time({app="checkout"} | json | status=500 [5m]))
+or on (region)
+sum by (region) (count_over_time({app="payments"} |= "timeout" | json [5m]))
+```
+
+| region | path | value |
+|---|---|---|
+| eu | /cart | 1 |
+| eu | /pay | 1 |
+| us | /pay | 1 |
+| ap | | 1 |
+
+Every series of the left side is kept. A series of the right side is added only when its region is not on the left: `ap` is added with its own labels, so it has no `path`, and the right side's `eu` is not.
+
+**Signed numbers (issue #1116).** A number in a label filter or a metric expression may carry a sign (`temperature < -5`, `sum(…) * -1`). A duration filter takes a minus written directly before the duration (`delay < -5s`, not `- 5s` or `+5s`). A size takes no sign. `-0` is read as zero, where the reference reads it as a duration (`label-filter-negative-zero` in docs/benchmarks/logs-differential-ledger.md).
+
 ### 2.2 `GET|POST /api/logs/v1/query`
 
 Instant evaluation at `time` (unix s / ns / fractional s / RFC3339 per §2's preamble, default now). `since` is **not** read here and `end < start` cannot apply — an instant query has no range, and both are the reference's own exemptions. Returns `vector` (`result: [{"metric":{...},"value":[<unix_seconds>, "<value>"]}, ...]`) or `streams`, plus `stats`/`explain`/`warnings` per §2.1's shapes. `POST` accepts the same param names as an `application/x-www-form-urlencoded` body (same rationale as `query_range`).
@@ -993,7 +1045,7 @@ and 91 levels; the reference serves far deeper, probed to
 (`((((… ))))`), and label-filter parentheses
 (`{app="x"} | ((((… (status="500") …))))`, the 91 limit). **A long binary
 chain does not**: `parse_binary_expr`
-(`crates/pulsus-logql/src/parser.rs:405-425`) loops over same-precedence
+(`crates/pulsus-logql/src/parser.rs:425-445`) loops over same-precedence
 operands and recurses only on a right operand at *higher* precedence, so
 `a + b + c + …` over fifty series stays shallow. That is why this is
 accepted — the machine sources that emit LogQL at scale (dashboard
@@ -1197,7 +1249,7 @@ GET|POST /api/v1/query_exemplars           ?query=&start=&end=
 
 **A `U__`-escaped label name is unescaped before any storage lookup** (`/api/v1/label/{name}/values`). Clients escape a label name into the URL path when it is not legacy-legal: a `U__` prefix, `_` → `__`, valid legacy runes kept, anything else `_<hex>_` (at most five hex digits). The unescape happens at the HTTP boundary, so `/api/v1/label/U__job/values` answers exactly what `/api/v1/label/job/values` answers. Any malformed escape — a non-hex byte, a missing closing `_`, a six-digit hex escape, a surrogate — returns the path segment **unchanged** rather than erroring, and reaches the engine as written. `U__` alone unescapes to the empty string and is `400 bad_data` with `invalid label name: ""`; a name that is merely not legacy-legal (`a-b`, no prefix) is not rejected at all.
 
-`match[]` selectors accept the full discovery selector surface: a concrete metric name (`up`), a matcher-only selector (`{job="api"}`), and a regex/negated `__name__` matcher (`{__name__=~"up.*"}`, `{__name__!="up",job="api"}`) — the last at parity with the query path. A regex/negated-`__name__` selector resolves its candidate metric names through the resident label cache under `PULSUS_PROMQL_MAX_METRIC_FANOUT`, then reads those names' and IDs' lookup rows, `metric_name IN (…) AND fingerprint IN (…)`, keeping the series the activity table finds in the request window (docs/schemas.md §2.1, statement 2). When the resident cache is **degraded/cold** (cold / stale / out-of-window / regex-cache-full) the discovery path falls back to a bounded two-stage read: a `SELECT DISTINCT metric_name` probe (the name matchers run on the lookup, `LIMIT PULSUS_PROMQL_MAX_METRIC_FANOUT + 1`) followed by the same read scoped to `metric_name IN (…)` with the label matchers applied in SQL — so a degraded regex/negated-`__name__` selector now **resolves** rather than returning a named `422`. A resolved (warm) or probed (degraded) candidate-name set past the cap is `422 execution` (`QueryTooBroad`), never an unbounded scan. The degraded probe caps on **names matching the name predicate** — a superset of the warm cap, which counts names with ≥1 label-matching series — so at the cap boundary the degraded path may `422` where warm would serve; below the cap the two results are byte-identical. A non-vector-selector `match[]` value (e.g. `sum(up)`) or brace-level `or` remains a parse-time rejection (`422 execution` / `400 bad_data` respectively). A broad regex/negated-`__name__` discovery selector can also independently exceed `PULSUS_PROMQL_MAX_CACHE_SCAN` (a selector whose matchers match few or no metric names can still *examine* the entire resident label cache) — this is `422 execution` too, on a **warm** cache, and never falls back to the degraded-cache probe; narrow the `__name__` matcher or use a metric-scoped/matcher-only selector instead.
+`match[]` selectors accept the full discovery selector surface: a concrete metric name (`up`), a matcher-only selector (`{job="api"}`), and a regex/negated `__name__` matcher (`{__name__=~"up.*"}`, `{__name__!="up",job="api"}`) — the last at parity with the query path. A regex/negated-`__name__` selector resolves its candidate metric names through the resident label cache under `PULSUS_PROMQL_MAX_METRIC_FANOUT`, then reads those names' and IDs' lookup rows, `metric_name IN (…) AND fingerprint IN (…)`, keeping the series the activity table finds in the request window (docs/schemas.md §2.1, statement 2). When the resident cache is **degraded/cold** (cold / stale / out-of-window / regex-cache-full) the discovery path falls back to a bounded two-stage read: a `SELECT DISTINCT metric_name` probe (the name matchers run on the lookup, `LIMIT PULSUS_PROMQL_MAX_METRIC_FANOUT + 1`) followed by the same read scoped to `metric_name IN (…)` with the label matchers applied in SQL — so a degraded regex/negated-`__name__` selector now **resolves** rather than returning a named `422`. A resolved (warm) or probed (degraded) candidate-name set past the cap is `422 execution` (`QueryTooBroad`), never an unbounded scan. The degraded probe caps on **names matching the name predicate** — a superset of the warm cap, which counts names with ≥1 label-matching series — so at the cap boundary the degraded path may `422` where warm would serve; below the cap the two results are byte-identical. A non-vector-selector `match[]` value (e.g. `sum(up)`) or brace-level `or` remains a parse-time rejection (`422 execution` / `400 bad_data` respectively). A broad regex/negated-`__name__` discovery selector can also independently exceed `PULSUS_PROMQL_MAX_CACHE_SCAN` (a selector whose matchers match few or no metric names can still *examine* the entire resident label cache) — this is `422 execution` too, on a **warm** cache, and never falls back to the degraded-cache probe; narrow the `__name__` matcher or use a metric-scoped/matcher-only selector instead. On `/series`, `/labels` and `/label/{name}/values` other than `__name__`, the `match[]` values that give a metric name, no other `__name__` matcher and the same label matchers are read by one statement. ClickHouse's limits on one statement, a result-row limit set in a database profile included, then apply to all their series together.
 
 `/api/v1/label/__name__/values` reads a **narrow name projection**, not the series' label sets: for a concrete-name or matcher-only `match[]` (and for no `match[]` at all) it issues `SELECT DISTINCT metric_name` over the activity rows the ordinary discovery query would have read (docs/schemas.md §2.1, statement 3), whose window is the day mask. The answer is unchanged. With no `match[]` the `labels` column is not referenced at all; with a **label** matcher it is still read to evaluate the filter, and the gain there is transport and parse count (one row per metric name instead of one per series) rather than bytes read. The regex/negated-`__name__` routes above are unchanged and keep their own projections.
 

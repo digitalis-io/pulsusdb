@@ -264,8 +264,8 @@ fn classify() -> Vec<Row> {
         // The load set in force, exactly as the runner maintains it:
         // `load` accumulates, `clear` resets.
         let mut load: Vec<StreamSpec> = Vec::new();
-        for c in &cmds {
-            match c {
+        for command in &cmds {
+            match command {
                 Command::Clear => {
                     load.clear();
                     continue;
@@ -276,7 +276,9 @@ fn classify() -> Vec<Row> {
                 }
                 Command::Eval(_) => {}
             }
-            let Command::Eval(e) = c else { unreachable!() };
+            let Command::Eval(eval) = command else {
+                unreachable!()
+            };
             let mark = marks.get(mi).cloned().unwrap_or_default();
             mi += 1;
             let provenance = if let Some(id) = mark
@@ -284,7 +286,7 @@ fn classify() -> Vec<Row> {
                 .and_then(|s| s.strip_suffix(')'))
             {
                 Err(Unreplayed::PinnedDivergence(id.to_string()))
-            } else if e.mode == EvalMode::Fail {
+            } else if eval.mode == EvalMode::Fail {
                 Err(Unreplayed::OurErrorText)
             } else if mark == "derived" {
                 Err(Unreplayed::NotCaptured("derived"))
@@ -295,10 +297,10 @@ fn classify() -> Vec<Row> {
             } else {
                 Ok(())
             };
-            let reach = reachability(e, &load);
+            let reach = reachability(eval, &load);
             out.push(Row {
                 file: name.clone(),
-                line: e.line,
+                line: eval.line,
                 provenance,
                 reach,
             });
@@ -311,18 +313,18 @@ fn classify() -> Vec<Row> {
 /// if so. Ordered most-specific first so each row lands in exactly one
 /// bucket.
 fn reachability(
-    e: &logqltest::runner::EvalCmd,
+    eval: &logqltest::runner::EvalCmd,
     load: &[StreamSpec],
 ) -> Result<ReplayCase, Unreachable> {
-    if e.detected.is_some() {
+    if eval.detected.is_some() {
         return Err(Unreachable::DetectedFields);
     }
-    if e.range.is_some() {
+    if eval.range.is_some() {
         return Err(Unreachable::RangeMatrix);
     }
     // The result kind is decided by the query, exactly as the hermetic
     // runner decides it (`evaluate`): `Expr::Log` is the streams class.
-    if !matches!(parse(&e.query), Ok(Expr::Log(_))) {
+    if !matches!(parse(&eval.query), Ok(Expr::Log(_))) {
         return Err(Unreachable::MetricQuery);
     }
     if load.is_empty() || load.iter().all(|s| s.samples.is_empty()) {
@@ -343,13 +345,13 @@ fn reachability(
     }
     Ok(ReplayCase {
         load: load.to_vec(),
-        query: e.query.clone(),
-        expected: e.expected.clone(),
+        query: eval.query.clone(),
+        expected: eval.expected.clone(),
     })
 }
 
-fn unreachable_key(u: &Unreachable) -> &'static str {
-    match u {
+fn unreachable_key(reason: &Unreachable) -> &'static str {
+    match reason {
         Unreachable::AbsoluteTimestamp => "absolute-timestamp (template corpus)",
         Unreachable::MetricQuery => "metric query (slice: streams only)",
         Unreachable::RangeMatrix => "range/matrix eval (slice: instant only)",
@@ -367,11 +369,11 @@ fn provenance_by_directive(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (i, raw) in lines.iter().enumerate() {
         if let Some(rest) = raw.trim().strip_prefix("# provenance:") {
-            let v = rest.trim().to_string();
+            let marker = rest.trim().to_string();
             if lines.get(i + 1).is_some_and(|l| l.starts_with("eval")) {
-                pending = Some(v);
+                pending = Some(marker);
             } else if file_default.is_empty() {
-                file_default = v;
+                file_default = marker;
             }
             continue;
         }
@@ -382,8 +384,8 @@ fn provenance_by_directive(text: &str) -> Vec<String> {
     out
 }
 
-fn reason_key(u: &Unreplayed) -> String {
-    match u {
+fn reason_key(reason: &Unreplayed) -> String {
+    match reason {
         Unreplayed::PinnedDivergence(_) => "pinned-divergence".to_string(),
         Unreplayed::OurErrorText => "our-error-text (eval_fail)".to_string(),
         Unreplayed::ConfigDelta(_) => "config-delta file".to_string(),
@@ -413,33 +415,35 @@ fn coverage_is_pinned_and_names_every_exclusion_at_both_levels() {
 
     let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
     let mut example: BTreeMap<String, String> = BTreeMap::new();
-    let mut note = |k: String, r: &Row, by: &mut BTreeMap<String, usize>| {
-        *by.entry(k.clone()).or_default() += 1;
+    let mut note = |key: String, row: &Row, by: &mut BTreeMap<String, usize>| {
+        *by.entry(key.clone()).or_default() += 1;
         example
-            .entry(k)
-            .or_insert_with(|| format!("{}:{}", r.file, r.line));
+            .entry(key)
+            .or_insert_with(|| format!("{}:{}", row.file, row.line));
     };
     let mut unreach: BTreeMap<String, usize> = BTreeMap::new();
-    for r in &rows {
-        match &r.provenance {
-            Err(u) => note(reason_key(u), r, &mut by_reason),
+    for row in &rows {
+        match &row.provenance {
+            Err(u) => note(reason_key(u), row, &mut by_reason),
             Ok(()) => {
-                if let Err(u) = &r.reach {
-                    note(unreachable_key(u).to_string(), r, &mut unreach);
+                if let Err(u) = &row.reach {
+                    note(unreachable_key(u).to_string(), row, &mut unreach);
                 }
             }
         }
     }
-    let fmt = |m: &BTreeMap<String, usize>| {
-        m.iter()
+    let fmt = |counts: &BTreeMap<String, usize>| {
+        counts
+            .iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join(", ")
     };
     // A count with no locator is the kind of figure this issue exists to
     // stop, so every reason carries an example row.
-    let detail = |m: &BTreeMap<String, usize>| {
-        m.iter()
+    let detail = |counts: &BTreeMap<String, usize>| {
+        counts
+            .iter()
             .map(|(k, v)| format!("{k}={v} (e.g. {})", example[k]))
             .collect::<Vec<_>>()
             .join(", ")
@@ -491,9 +495,9 @@ fn the_template_corpus_is_the_largest_unreachable_bucket() {
     let rows = classify();
     let mut unreach: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut reachable = 0usize;
-    for r in &rows {
-        if r.provenance.is_ok() {
-            match &r.reach {
+    for row in &rows {
+        if row.provenance.is_ok() {
+            match &row.reach {
                 Ok(_) => reachable += 1,
                 Err(u) => *unreach.entry(unreachable_key(u)).or_default() += 1,
             }
@@ -502,10 +506,10 @@ fn the_template_corpus_is_the_largest_unreachable_bucket() {
     let template = unreach
         .remove(unreachable_key(&Unreachable::AbsoluteTimestamp))
         .expect("the template corpus must still be an unreachable bucket");
-    for (k, v) in &unreach {
+    for (reason, count) in &unreach {
         assert!(
-            template > *v,
-            "{k} ({v}) is no longer smaller than the template-corpus bucket ({template}) — \
+            template > *count,
+            "{reason} ({count}) is no longer smaller than the template-corpus bucket ({template}) — \
              the 'single largest lever' claim in Unreachable::AbsoluteTimestamp's docs and in \
              PROVENANCE.md is now false"
         );
@@ -548,14 +552,14 @@ fn a_ledgered_divergence_row_is_never_replayed() {
     );
     // The set the live leg actually iterates — same filter, so this
     // cannot drift away from what is replayed.
-    for r in &excluded {
+    for row in &excluded {
         assert!(
-            r.provenance.is_err(),
+            row.provenance.is_err(),
             "{}:{} is marked divergence({LEDGERED}) yet the provenance filter admits it — \
              replaying it would compare the reference against a value defined as not-the-\
              reference, and a re-capture would erase the divergence",
-            r.file,
-            r.line
+            row.file,
+            row.line
         );
     }
     let replayed: Vec<String> = rows
@@ -563,8 +567,8 @@ fn a_ledgered_divergence_row_is_never_replayed() {
         .filter(|r| r.provenance.is_ok() && r.reach.is_ok())
         .map(|r| format!("{}:{}", r.file, r.line))
         .collect();
-    for r in &excluded {
-        let key = format!("{}:{}", r.file, r.line);
+    for row in &excluded {
+        let key = format!("{}:{}", row.file, row.line);
         assert!(
             !replayed.contains(&key),
             "{key} carries a ledgered divergence and is in the replayed set"
@@ -702,7 +706,7 @@ fn the_placement_fits_the_measured_served_horizon() {
     let rows = classify();
     let cases: Vec<&ReplayCase> = rows
         .iter()
-        .filter_map(|r| match (&r.provenance, &r.reach) {
+        .filter_map(|row| match (&row.provenance, &row.reach) {
             (Ok(()), Ok(c)) => Some(c),
             _ => None,
         })
@@ -765,14 +769,14 @@ fn the_placement_fits_the_measured_served_horizon() {
     // earlier one's LAST entry to the later one's FIRST is at least
     // MIN_GAP_SECS, and at least the earlier case's own span.
     for pair in slots.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        let gap = b.offset_secs - (a.offset_secs + a.span_secs);
+        let (earlier, later) = (pair[0], pair[1]);
+        let gap = later.offset_secs - (earlier.offset_secs + earlier.span_secs);
         assert!(
-            gap >= MIN_GAP_SECS && gap >= a.span_secs,
+            gap >= MIN_GAP_SECS && gap >= earlier.span_secs,
             "a case spanning {}s at offset {}s is followed by a gap of only {gap}s — the \
              separation rule is max(MIN_GAP_SECS, the case's own span)",
-            a.span_secs,
-            a.offset_secs,
+            earlier.span_secs,
+            earlier.offset_secs,
         );
     }
 
@@ -821,12 +825,12 @@ fn the_placement_fits_the_measured_served_horizon() {
 fn the_config_delta_file_list_matches_the_corpus_headers() {
     let dir = logqltest::corpus_dir();
     let mut headers_mentioning: Vec<String> = Vec::new();
-    for e in std::fs::read_dir(&dir).expect("corpus dir").flatten() {
-        let p = e.path();
-        if p.extension().is_none_or(|x| x != "test") {
+    for entry in std::fs::read_dir(&dir).expect("corpus dir").flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "test") {
             continue;
         }
-        let text = logqltest::read_file(&p);
+        let text = logqltest::read_file(&path);
         let head: String = text
             .lines()
             .take_while(|l| l.starts_with('#'))
@@ -838,7 +842,12 @@ fn the_config_delta_file_list_matches_the_corpus_headers() {
             || head.contains("config delta")
             || head.contains("CONFIG DELTA")
         {
-            headers_mentioning.push(p.file_name().expect("name").to_string_lossy().into_owned());
+            headers_mentioning.push(
+                path.file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
     headers_mentioning.sort();
@@ -986,15 +995,16 @@ fn the_config_delta_file_list_matches_the_corpus_headers() {
 /// unreachable, and its `eval_fail` rows land under `our-error-text`. And
 /// it moves the `b23_json_raw_read.test` rows whose
 /// line is not a JSON text from permitted to `pinned-divergence`.
-const TOTAL_DIRECTIVES: usize = 1_817;
+const TOTAL_DIRECTIVES: usize = 1_829;
 
 /// What the provenance markers ALLOW a replay to compare. Named
 /// `REPLAYABLE` until the live leg existed, which was wrong: most of
 /// these cannot be reached at all. See the module docs.
 /// Issue #624 moved the `rate_counter` rows of `b3_metric_range.test`,
 /// `b11_rate_divisor.test` and `b6_combinations.test` from permitted to
-/// `pinned-divergence`.
-const PROVENANCE_PERMITS: usize = 1_301;
+/// `pinned-divergence`. Issue #1116 added captured rows to
+/// `b1_parsers_filters.test`, `b3_metric_range.test` and `b5_binops.test`.
+const PROVENANCE_PERMITS: usize = 1_313;
 
 /// What the live leg can PHYSICALLY compare today. The gap to
 /// `PROVENANCE_PERMITS` is enumerated by
@@ -1041,7 +1051,7 @@ const PROVENANCE_PERMITS: usize = 1_301;
 /// states no quantity in prose, by
 /// `check_f_marked_regions_state_no_corpus_count` — and lives in
 /// `PROVENANCE.md`'s issue #388 section instead.
-const REACHABLE: usize = 324;
+const REACHABLE: usize = 329;
 
 /// Issue #406 moved `differential_metric_reducers.test`'s `eval_ordered`
 /// rows off that file's `ported(...)` default onto
@@ -1078,7 +1088,7 @@ not a capture claim (ported)=23, our-error-text (eval_fail)=175, pinned-divergen
 /// `b3_metric_range.test`, `b11_rate_divisor.test` and
 /// `b6_combinations.test`, all metric queries, out of this gap.
 const UNREACHABLE_BY_REASON: &str = "absolute-timestamp (template corpus)=689, \
-metric query (slice: streams only)=277, range/matrix eval (slice: instant only)=11";
+metric query (slice: streams only)=284, range/matrix eval (slice: instant only)=11";
 // corpus-counts: end (replay-coverage-constants)
 
 /// **How far back the reference will still SERVE a pushed entry** —
@@ -1173,8 +1183,8 @@ const MIN_GAP_SECS: u64 = 20;
 /// added `b27_logfmt_token_scan.test`'s and `b28_reserved_names.test`'s
 /// streams cases, single-entry cases each costing `MIN_GAP_SECS`, and
 /// removed the `b23_json_raw_read.test` rows that became divergences.
-/// Against [`PLACEMENT_BUDGET_SECS`] that is now 7365/9400 s, i.e.
-/// 78.4% occupied.
+/// Against [`PLACEMENT_BUDGET_SECS`] that is now 7478/9400 s, i.e.
+/// 79.6% occupied.
 ///
 /// **What it replaces, and why the unit changed.** The retired
 /// `MAX_REACHABLE_ROWS` was a ROW ceiling,
@@ -1183,7 +1193,7 @@ const MIN_GAP_SECS: u64 = 20;
 /// scarce resource: seconds were, and a fixed slot billed 146 zero-span
 /// cases at the widest case's rate. Counting the seconds directly is
 /// what turned thirteen rows over a ceiling into 38% of a budget free.
-const PLACED_SPAN_SECS: u64 = 7_365;
+const PLACED_SPAN_SECS: u64 = 7_478;
 
 /// What the measured horizon holds once the run's own wall clock and one
 /// trailing gap are set aside — the same shape as the retired
@@ -1215,7 +1225,7 @@ const REMAINING_SECS: u64 = PLACEMENT_BUDGET_SECS - PLACED_SPAN_SECS;
 /// The free budget expressed in the cheapest row there is, because that
 /// is the question a corpus author actually asks. A zero-span row costs
 /// [`MIN_GAP_SECS`] and nothing else, so the free budget buys
-/// 101 more zero-span rows; a wide row costs twice its own span
+/// 96 more zero-span rows; a wide row costs twice its own span
 /// and buys fewer.
 ///
 /// The retired `REMAINING_SLOTS` doc said, of the fixed-slot scheme:
@@ -1398,8 +1408,8 @@ fn query_case(
             .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
             .collect();
         labels.sort();
-        for v in stream["values"].as_array().expect("values") {
-            let ts: i64 = v[0]
+        for value in stream["values"].as_array().expect("values") {
+            let ts: i64 = value[0]
                 .as_str()
                 .expect("ts string")
                 .parse()
@@ -1407,7 +1417,7 @@ fn query_case(
             out.push((
                 labels.clone(),
                 ts - slot_start_ns + case_min_ns,
-                v[1].as_str().expect("line").to_string(),
+                value[1].as_str().expect("line").to_string(),
             ));
         }
     }
@@ -1428,8 +1438,8 @@ fn live_replay_of_the_reachable_rows_against_the_reference() {
     let rows = classify();
     let cases: Vec<(&Row, &ReplayCase)> = rows
         .iter()
-        .filter_map(|r| match (&r.provenance, &r.reach) {
-            (Ok(()), Ok(c)) => Some((r, c)),
+        .filter_map(|row| match (&row.provenance, &row.reach) {
+            (Ok(()), Ok(c)) => Some((row, c)),
             _ => None,
         })
         .collect();
@@ -1548,7 +1558,7 @@ fn live_replay_of_the_reachable_rows_against_the_reference() {
                             .expect("the runner rendered this metadata JSON")
                             .0
                             .into_iter()
-                            .map(|(k, v)| (k, serde_json::Value::String(v)))
+                            .map(|(name, v)| (name, serde_json::Value::String(v)))
                             .collect();
                         serde_json::json!([ts, body.clone(), map])
                     }
@@ -1636,8 +1646,8 @@ fn live_replay_of_the_reachable_rows_against_the_reference() {
         let mut want: Vec<StreamEntry> = case
             .expected
             .iter()
-            .map(|l| {
-                logqltest::runner::parse_expected_stream(l)
+            .map(|line| {
+                logqltest::runner::parse_expected_stream(line)
                     .unwrap_or_else(|e| panic!("{}:{}: bad expectation: {e}", row.file, row.line))
             })
             .collect();
@@ -1718,8 +1728,8 @@ fn live_replay_of_the_reachable_rows_against_the_reference() {
 fn fmt_entries(items: &[StreamEntry]) -> String {
     items
         .iter()
-        .map(|(l, ts, line)| {
-            let ls = l
+        .map(|(labels, ts, line)| {
+            let ls = labels
                 .iter()
                 .map(|(k, v)| format!("{k}={v:?}"))
                 .collect::<Vec<_>>()

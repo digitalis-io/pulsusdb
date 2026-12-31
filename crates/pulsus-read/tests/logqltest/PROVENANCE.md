@@ -1337,9 +1337,11 @@ with 3575 s free at that merge.
 
 Issue #507 moved it: `b27_logfmt_token_scan.test` and
 `b28_reserved_names.test` add single-entry streams cases, and the
-`b23_json_raw_read.test` rows that became divergences left the slice. The
-placement now occupies **7365/9400 s**, i.e. **78.4% occupied**, with 2035 s
-free — about **101 more zero-span rows** before anything has to be
+`b23_json_raw_read.test` rows that became divergences left the slice.
+Issue #1116 moved it again, with the signed-number cases of
+`b1_parsers_filters.test`. The
+placement now occupies **7478/9400 s**, i.e. **79.6% occupied**, with 1922 s
+free — about **96 more zero-span rows** before anything has to be
 narrowed (`cargo test -p pulsus-read --test logqltest_replay the_placement
 -- --nocapture` prints the line).
 

@@ -169,3 +169,55 @@ eval instant at 60s sum by(status,tier)(count_over_time({service_name="svc-json"
   {method="POST", status="200", tier="web"} 10
 
 clear
+
+# --- set operators with on(), as documented in docs/api.md §2.1 ---------
+# Two services. The runner does not apply the selectors; `status=500` and
+# `|= "timeout"` each leave one service's lines.
+load
+  {app="checkout"} service=checkout
+  0s  {"region":"eu","path":"/pay","status":500}
+  1s  {"region":"eu","path":"/cart","status":500}
+  2s  {"region":"us","path":"/pay","status":500}
+  3s  {"region":"us","path":"/pay","status":200}
+  {app="payments"} service=payments
+  0s  {"region":"eu","msg":"bank timeout"}
+  1s  {"region":"eu","msg":"bank timeout"}
+  2s  {"region":"ap","msg":"bank timeout"}
+  3s  {"region":"us","msg":"paid"}
+
+eval instant at 60s sum by (region, path) (count_over_time({app="checkout"} | json | status=500 [5m])) and on (region) sum by (region) (count_over_time({app="payments"} |= "timeout" | json [5m]))
+  {path="/cart", region="eu"} 1
+  {path="/pay", region="eu"} 1
+
+eval instant at 60s sum by (region, path) (count_over_time({app="checkout"} | json | status=500 [5m])) unless on (region) sum by (region) (count_over_time({app="payments"} |= "timeout" | json [5m]))
+  {path="/pay", region="us"} 1
+
+eval instant at 60s sum by (region, path) (count_over_time({app="checkout"} | json | status=500 [5m])) or on (region) sum by (region) (count_over_time({app="payments"} |= "timeout" | json [5m]))
+  {path="/cart", region="eu"} 1
+  {path="/pay", region="eu"} 1
+  {path="/pay", region="us"} 1
+  {region="ap"} 1
+
+clear
+
+# --- a signed number beside a vector (issue #1116) ----------------------
+load
+  {env="prod", service_name="freezer"} service=freezer
+  5s  {"id":"a","temperature":-10}
+  10s  {"id":"b","temperature":-5}
+  15s  {"id":"c","temperature":5}
+
+eval instant at 60s sum by (id) (sum_over_time({service_name="freezer"} | json | unwrap temperature [1m])) < -5
+  {id="a"} -10
+
+eval instant at 60s sum by (id) (sum_over_time({service_name="freezer"} | json | unwrap temperature [1m])) * -1
+  {id="a"} 10
+  {id="b"} 5
+  {id="c"} -5
+
+eval instant at 60s -1 * sum by (id) (sum_over_time({service_name="freezer"} | json | unwrap temperature [1m]))
+  {id="a"} 10
+  {id="b"} 5
+  {id="c"} -5
+
+clear

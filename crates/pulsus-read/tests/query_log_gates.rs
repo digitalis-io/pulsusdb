@@ -4293,8 +4293,9 @@ async fn label_stages_answer_as_todays_route() {
 
     // Non-vacuous: a stage drops a group, `drop` merges two fingerprints,
     // and a filter is the only reason an absent point is 1.
-    let total = |a: &[AnswerSeries]| -> f64 {
-        a.iter()
+    let total = |answer: &[AnswerSeries]| -> f64 {
+        answer
+            .iter()
             .flat_map(|(_, p)| p.iter().map(|(_, v)| f64::from_bits(*v)))
             .sum()
     };
@@ -6009,8 +6010,8 @@ fn load_group_key_cases(path: &str) -> Vec<GroupKeyCase> {
             };
             let entries = fields[2]
                 .split(',')
-                .map(|e| {
-                    let (body, sm) = e.split_once(':').expect("body:metadata");
+                .map(|entry| {
+                    let (body, sm) = entry.split_once(':').expect("body:metadata");
                     (unhex_utf8(body), unhex_utf8(sm))
                 })
                 .collect();
@@ -6167,9 +6168,13 @@ fn group_key_answer(res: Result<(QueryResult, pulsus_read::Warnings), ReadError>
         Ok((QueryResult::Matrix(series_list), _)) => {
             let mut lines: Vec<String> = series_list
                 .iter()
-                .map(|x| {
-                    let pts: Vec<String> = x.points.iter().map(|(_, v)| format!("{v:?}")).collect();
-                    format!("{} {}", group_key_labels(&x.labels), pts.join(","))
+                .map(|series| {
+                    let pts: Vec<String> = series
+                        .points
+                        .iter()
+                        .map(|(_, v)| format!("{v:?}"))
+                        .collect();
+                    format!("{} {}", group_key_labels(&series.labels), pts.join(","))
                 })
                 .collect();
             lines.sort();
@@ -6179,9 +6184,9 @@ fn group_key_answer(res: Result<(QueryResult, pulsus_read::Warnings), ReadError>
         Ok((QueryResult::Streams { items, .. }, _)) => {
             let mut lines: Vec<String> = items
                 .iter()
-                .map(|x| {
+                .map(|stream| {
                     let sorted_labels: std::collections::BTreeMap<String, String> =
-                        serde_json::from_str(&x.labels_json).expect("stream labels json");
+                        serde_json::from_str(&stream.labels_json).expect("stream labels json");
                     group_key_labels(&sorted_labels.into_iter().collect::<Vec<_>>())
                 })
                 .collect();
@@ -6983,9 +6988,9 @@ async fn every_refusal_lands_as_the_table_says() {
             Plan::Metric(mp) if matches!(mp.value, sql::MetricValue::Reduced(_))
         )
     };
-    let sum_by = |svc: &str, extra: &str, r: &str| {
+    let sum_by = |svc: &str, extra: &str, window: &str| {
         format!(
-            r#"sum by (service_name) (sum_over_time({{service_name="{svc}"}} | json | unwrap latency{extra} [{r}]))"#
+            r#"sum by (service_name) (sum_over_time({{service_name="{svc}"}} | json | unwrap latency{extra} [{window}]))"#
         )
     };
     let short = |res: Result<(QueryResult, pulsus_read::Warnings), ReadError>| -> String {
@@ -6997,10 +7002,13 @@ async fn every_refusal_lands_as_the_table_says() {
             Err(e) => format!("error {e}"),
             Ok((QueryResult::Matrix(series_list), _)) => series_list
                 .iter()
-                .map(|s| {
-                    let vals: Vec<String> =
-                        s.points.iter().map(|(_, v)| format!("{v:?}")).collect();
-                    format!("{} {}", group_key_labels(&s.labels), vals.join(","))
+                .map(|series| {
+                    let vals: Vec<String> = series
+                        .points
+                        .iter()
+                        .map(|(_, v)| format!("{v:?}"))
+                        .collect();
+                    format!("{} {}", group_key_labels(&series.labels), vals.join(","))
                 })
                 .collect::<Vec<_>>()
                 .join("; "),
@@ -9391,10 +9399,13 @@ async fn a_regexp_count_out_of_memory_answers_on_todays_route() {
         .position(|r| is_lowered_624(&r.query) && r.exception_code == 241)
         .unwrap_or_else(|| panic!("the lowered statement failed for memory: {rows:#?}"));
     assert!(
-        rows[failed + 1..].iter().any(|r| is_todays_624(&r.query)
-            && r.query.contains("extractGroups")
-            && r.query
-                .contains("ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC")),
+        rows[failed + 1..]
+            .iter()
+            .any(|row| is_todays_624(&row.query)
+                && row.query.contains("extractGroups")
+                && row
+                    .query
+                    .contains("ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC")),
         "then today's sliding read, with the captures column: {rows:#?}"
     );
     drop_db_624(&admin, &db).await;
@@ -9447,9 +9458,9 @@ fn label_values_624p3(streams: &[pulsus_read::logql::StreamResult], name: &str) 
     let mut out: Vec<String> = streams
         .iter()
         .filter(|s| !s.entries.is_empty())
-        .filter_map(|s| {
+        .filter_map(|stream| {
             let labels: std::collections::BTreeMap<String, String> =
-                serde_json::from_str(&s.labels_json).expect("labels json");
+                serde_json::from_str(&stream.labels_json).expect("labels json");
             labels.get(name).cloned()
         })
         .collect();
@@ -9982,8 +9993,11 @@ async fn pushed_line_filters_equal_the_unindexed_answer() {
         "{H}x{M}({A}denied|refused)y",
         "{H}{M}({A}denied)|(refused)",
     ];
-    let fill = |shape: &str, h: &str, m: &str, a: &str| {
-        shape.replace("{H}", h).replace("{M}", m).replace("{A}", a)
+    let fill = |shape: &str, h: &str, m: &str, alternatives: &str| {
+        shape
+            .replace("{H}", h)
+            .replace("{M}", m)
+            .replace("{A}", alternatives)
     };
     let mut patterns: Vec<String> = Vec::new();
     for shape in shapes {
@@ -10299,9 +10313,9 @@ async fn two_regexp_stages_read_two_columns() {
     };
     let mut pairs: Vec<(String, String)> = items
         .iter()
-        .map(|s| {
+        .map(|stream| {
             let labels: std::collections::BTreeMap<String, String> =
-                serde_json::from_str(&s.labels_json).expect("labels json");
+                serde_json::from_str(&stream.labels_json).expect("labels json");
             (labels["a"].clone(), labels["b"].clone())
         })
         .collect();
@@ -10426,10 +10440,10 @@ async fn an_instant_regexp_count_reads_captures_from_the_database() {
         logged[&comment]
     );
     assert!(
-        logged[&todays_comment].iter().any(|r| r
+        logged[&todays_comment].iter().any(|row| row
             .query
             .contains("ORDER BY timestamp_ns ASC, fingerprint ASC, body ASC")
-            && r.query.contains("extractGroups")),
+            && row.query.contains("extractGroups")),
         "metric_raw_samples with the captures column: {:#?}",
         logged[&todays_comment]
     );
@@ -10610,10 +10624,10 @@ async fn a_brace_pattern_answers_on_every_database_route() {
         // it: a decline to today's route would answer the same.
         if let Some(extract) = lowered {
             assert!(
-                rows.iter().any(|r| is_lowered_624(&r.query)
-                    && r.query.contains(extract.as_str())
-                    && r.query.contains("matched, caps")
-                    && r.exception_code == 0),
+                rows.iter().any(|row| is_lowered_624(&row.query)
+                    && row.query.contains(extract.as_str())
+                    && row.query.contains("matched, caps")
+                    && row.exception_code == 0),
                 "{query}: the lowered statement with `{extract}` in its group key: {rows:#?}"
             );
             assert!(
@@ -10915,10 +10929,10 @@ async fn a_json_count_answers_as_todays_route() {
         let rows = logged
             .get(comment)
             .unwrap_or_else(|| panic!("{comment}: no statement logged"));
-        let lowered = rows.iter().any(|r| {
-            is_lowered_624(&r.query)
-                && r.query.contains("throwIf(decided = 0)") != *no_label
-                && r.exception_code == 0
+        let lowered = rows.iter().any(|row| {
+            is_lowered_624(&row.query)
+                && row.query.contains("throwIf(decided = 0)") != *no_label
+                && row.exception_code == 0
         });
         assert_eq!(lowered, *lowers, "{comment}: {rows:#?}");
     }
@@ -11057,10 +11071,10 @@ async fn a_json_count_out_of_memory_answers_on_todays_route() {
     assert!(todays.as_ref().is_ok_and(|a| !a.is_empty()));
     let logged = logged_624(&admin, std::slice::from_ref(&comment)).await;
     let rows = &logged[&comment];
-    let oom = rows.iter().position(|r| {
-        is_lowered_624(&r.query)
-            && r.query.contains("throwIf(decided = 0)")
-            && r.exception_code == 241
+    let oom = rows.iter().position(|row| {
+        is_lowered_624(&row.query)
+            && row.query.contains("throwIf(decided = 0)")
+            && row.exception_code == 241
     });
     let todays_at = rows.iter().position(|r| is_todays_624(&r.query));
     assert!(
@@ -12509,10 +12523,13 @@ fn answer_624p3d<W>(got: &Result<(QueryResult, W), ReadError>) -> String {
         Ok((QueryResult::Matrix(series), _)) => {
             let mut series_texts: Vec<String> = series
                 .iter()
-                .map(|s| {
-                    let mut labels = s.labels.clone();
+                .map(|stream| {
+                    let mut labels = stream.labels.clone();
                     labels.sort();
-                    format!("{labels:?}={}", s.points.iter().map(|p| p.1).sum::<f64>())
+                    format!(
+                        "{labels:?}={}",
+                        stream.points.iter().map(|p| p.1).sum::<f64>()
+                    )
                 })
                 .collect();
             series_texts.sort();
@@ -13090,6 +13107,111 @@ async fn a_filter_after_a_targeted_parser_returns_what_the_evaluator_returns() {
     drop_db_624(&admin, &db).await;
 }
 
+/// **Issue #1116: a duration filter keeps a plain JSON number, and a
+/// negative threshold is judged in the database.** The lines are stored
+/// without metadata, the one case in which the statement's condition can
+/// remove a row. `{"delay":1}` has no unit, so the line comes back with its
+/// error whatever the comparison.
+#[tokio::test]
+async fn a_duration_filter_keeps_a_plain_number() {
+    skip_unless_live!();
+    let (admin, db) = fresh_db_624(pulsus_testkit::test_db(&format!(
+        "pulsus_read_it_qlg_1116_{}",
+        uuid::Uuid::new_v4().simple()
+    )))
+    .await;
+    let base_ns = ((now_ns() - 3_600_000_000_000) / 60_000_000_000) * 60_000_000_000;
+    let sec = 1_000_000_000i64;
+    let fingerprint = 9700u64;
+    let labels = r#"{"app":"freezer","service_name":"freezer"}"#;
+    land_stream_624(&admin, &db, base_ns, fingerprint, "freezer", labels).await;
+    let stored = [
+        r#"{"delay":1}"#,
+        r#"{"delay":10}"#,
+        r#"{"delay":"9ms"}"#,
+        r#"{"temperature":-10}"#,
+        r#"{"temperature":-5}"#,
+        r#"{"temperature":5}"#,
+    ];
+    for (index, line) in stored.iter().enumerate() {
+        // A read leaves out its own start, so no line is there.
+        let at_ns = base_ns + (index as i64 + 1) * sec;
+        land_line_624(&admin, &db, fingerprint, "freezer", at_ns, line, "").await;
+    }
+    let params = QueryParams {
+        spec: QuerySpec::Range {
+            start_ns: base_ns,
+            end_ns: base_ns + 120 * sec,
+            step_ns: 60_000_000_000,
+        },
+        limit: 100,
+        direction: Direction::Forward,
+    };
+    let unreadable = [(0, true), (1, true)];
+    // The filter, the lines it answers with the error or without, its condition.
+    type Case<'a> = (&'a str, &'a [(usize, bool)], Option<&'a str>);
+    let cases: [Case<'_>; 4] = [
+        ("delay > 5s", &unreadable, None),
+        ("delay < -5s", &unreadable, None),
+        ("delay == 9ms", &[(0, true), (1, true), (2, false)], None),
+        (
+            "temperature < -5",
+            &[(3, false)],
+            Some("JSONExtractFloat(body, 'temperature') < -5.0"),
+        ),
+    ];
+    let mut wrong: Vec<String> = Vec::new();
+    let mut comments: Vec<String> = Vec::new();
+    for (filter, want, _) in &cases {
+        let comment = format!("c1116-{}", uuid::Uuid::new_v4().simple());
+        comments.push(comment.clone());
+        let query = format!(r#"{{app="freezer"}} | json | {filter}"#);
+        let expr = match parse(&query) {
+            Ok(expr) => expr,
+            Err(error) => {
+                wrong.push(format!("{query}: {error}"));
+                continue;
+            }
+        };
+        let engine = LogQlEngine::new(
+            data_client(&db).await,
+            engine_config(&db, 64 * 1024 * 1024),
+            pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+        )
+        .with_query_log_comment(comment);
+        let items = match engine.query(&expr, &params).await {
+            Ok((QueryResult::Streams { items, .. }, _)) => items,
+            other => panic!("{query}: {:?}", other.map(|_| ())),
+        };
+        let mut got: Vec<(usize, bool)> = items
+            .iter()
+            .flat_map(|item| {
+                let failed = item.labels_json.contains(r#""__error__":"LabelFilterErr""#);
+                item.entries.iter().map(move |(_, body)| {
+                    let index = stored.iter().position(|line| line == body);
+                    (index.expect("a stored line"), failed)
+                })
+            })
+            .collect();
+        got.sort_unstable();
+        if got != *want {
+            wrong.push(format!("{query}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let logged = logged_624(&admin, &comments).await;
+    for ((filter, _, condition), comment) in cases.iter().zip(&comments) {
+        let statements = logged.get(comment).cloned().unwrap_or_default();
+        assert!(!statements.is_empty(), "{filter}: no statement logged");
+        let has = |text: &str| statements.iter().any(|row| row.query.contains(text));
+        match condition {
+            Some(text) => assert!(has(text), "{filter}: no statement holds {text}"),
+            None => assert!(!has("JSONExtractFloat"), "{filter}: a condition was sent"),
+        }
+    }
+    drop_db_624(&admin, &db).await;
+}
+
 // ---------------------------------------------------------------------
 // Issue #624, parts 4 and 5: the `| unwrap` reducers, and instant queries
 // with a pipeline, in the database.
@@ -13142,10 +13264,10 @@ async fn run_instant_624p4(
     };
     let mut out: InstantAnswer624p4 = samples
         .into_iter()
-        .map(|s| {
-            let mut labels = s.labels;
+        .map(|stream| {
+            let mut labels = stream.labels;
             labels.sort();
-            (labels, s.value.to_bits())
+            (labels, stream.value.to_bits())
         })
         .collect();
     out.sort();
@@ -16256,8 +16378,8 @@ async fn a_line_filter_that_cannot_exclude_a_line_is_not_sent() {
         ("app".to_string(), "e".to_string()),
         ("service_name".to_string(), "c624e".to_string()),
     ];
-    let one = |labels: Vec<(String, String)>, v: f64| -> Vec<AnswerSeries> {
-        vec![(labels, vec![(base_ns, v.to_bits())])]
+    let one = |labels: Vec<(String, String)>, value: f64| -> Vec<AnswerSeries> {
+        vec![(labels, vec![(base_ns, value.to_bits())])]
     };
     // (id, range query, answer, statements)
     let range_rows: Vec<(&str, String, Vec<AnswerSeries>, Logged624p7)> = vec![

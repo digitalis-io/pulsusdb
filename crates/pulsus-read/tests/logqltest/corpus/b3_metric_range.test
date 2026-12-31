@@ -169,6 +169,18 @@ eval instant at 60s sum_over_time({service_name="sum_dense"} | logfmt | unwrap v
 
 clear
 
+# a negative filter after `unwrap` (issue #1116)
+load
+  {env="prod", service_name="sum_negative"}
+  5s  v=-10
+  10s  v=-5
+  15s  v=5
+
+eval instant at 60s sum_over_time({service_name="sum_negative"} | logfmt | unwrap v | v <= -5 [1m])
+  {env="prod", service_name="sum_negative"} -15
+
+clear
+
 # single unwrapped sample
 load
   {env="prod", service_name="sum_single"}

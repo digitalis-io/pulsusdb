@@ -4266,7 +4266,7 @@ unexplained.
 
   **The escape is the PUSHDOWN, not the construct**, which the first
   version of this correction got wrong by writing "line filter" flat.
-  `VariantSpec::try_new` (`crates/pulsus-read/src/logql/plan.rs:3605`) does compile the variant's
+  `VariantSpec::try_new` (`crates/pulsus-read/src/logql/plan.rs:3621`) does compile the variant's
   discarded prefix, but `compile_stage` returns `Ok(None)` for a pushable
   line filter (`pipeline.rs:1175-1180`) before it reaches `compile_regex_as_database` at
   `:1200`; a pushable filter's regex is validated on the SQL-rendering
@@ -7093,6 +7093,19 @@ gated by
   `tests/fixtures/unwrap_parsers/undecided.tsv` holds `14  10` and
   `15  10` (the line `{"x":1e3, …}`), so the reduced statement hands it to
   today's route.
+
+## Issue #1116 — signed numbers in a label filter
+
+### `label-filter-negative-zero` (deliberate divergence)
+
+- **Example.** Lines `{"temperature":-10}`, `{"temperature":5}` and
+  `{"temperature":"n/a"}`, query `{app="freezer"} | json | temperature < -0`.
+  PulsusDB returns the line with `-10`, and the unreadable one marked
+  `LabelFilterErr`. The reference returns all three marked `LabelFilterErr`.
+- **Why.** The reference's lexer tries `-0` as a duration first and succeeds,
+  so these values are read as durations, and none of them has a unit.
+  PulsusDB reads `-0` as the number zero. `temperature < 0` answers the same
+  on both.
 
 ## Issue #605 — partial results at the series cap for the drilldown app
 
