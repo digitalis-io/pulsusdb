@@ -51,6 +51,7 @@ use super::charge::{LabelledClass, Meter, Metered};
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::explain::{Round, Trace};
 use super::grouped::{LeafValue, OnHistogram};
+use super::grouping::{Grouping, Kept, hists_win};
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::pair_table::NumberedSide;
@@ -58,10 +59,7 @@ use super::promql_recent::Recent;
 use super::render::names::LabelSource;
 use super::render::sample::{self, MultiSql, listed_statements, multi_statements};
 use super::render::{self, Continuation, Statement, Then};
-use super::sample_rows::{
-    HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
-    SampleRow,
-};
+use super::sample_rows::{HistSampleRow, LabelledPairedRow, PairedSampleRow, SampleRow};
 use super::series::{
     ByIndex, MultiAnswer, Naming, Route, Taken, multi_answer, name_accepts, route,
 };
@@ -743,7 +741,7 @@ pub enum PeerEvent {
 pub type RecentEvalHook = std::sync::Arc<dyn Fn(EvalPhase) + Send + Sync>;
 
 /// TEST SEAM (issue #904 part 4): see [`MetricsEngine::with_split_probe`].
-pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &[PairedSampleRow]) + Send + Sync>;
+pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &PairedSampleRow) + Send + Sync>;
 
 /// TEST SEAM (issue #989 step 3.2): a hook `read_selectors` calls.
 #[cfg(test)]
@@ -1181,8 +1179,8 @@ impl MetricsEngine {
     }
 
     /// TEST SEAM (issue #904 part 4): told each listed selector's paired
-    /// rows after the merged statement is split, or after its own
-    /// statement; never called by `pulsus-server`.
+    /// rows, one at a time as it takes them, from the merged statement or
+    /// its own; never called by `pulsus-server`.
     #[doc(hidden)]
     pub fn with_split_probe(mut self, probe: SplitProbe) -> Self {
         self.split_probe = Some(probe);
@@ -2447,7 +2445,7 @@ impl MetricsEngine {
         nameless: bool,
     ) -> Result<Labelled, ReadError> {
         let mut got = Labelled {
-            paired: Vec::new(),
+            samples: Grouping::default(),
             labels: Vec::new(),
             ids_seen: None,
         };
@@ -2463,11 +2461,15 @@ impl MetricsEngine {
                         got.ids_seen = Some(u64::try_from(id_count).unwrap_or(0));
                     }
                     LabelledClass::Label => {
-                        let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
-                            ReadError::NamelessSelectorUnresolvable {
-                                reason: "issue #904 part 5: a label row without its text".into(),
-                            }
-                        })?;
+                        let text =
+                            row.hists
+                                .into_iter()
+                                .next()
+                                .map(|x| x.labels)
+                                .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                                    reason: "issue #904 part 5: a label row without its text"
+                                        .into(),
+                                })?;
                         // Parsed as it arrives, overlapping the decode of the
                         // rows still to come (addendum 1).
                         let (name, labels) = if nameless {
@@ -2480,13 +2482,15 @@ impl MetricsEngine {
                         };
                         got.labels.push((row.fingerprint, name, labels));
                     }
-                    LabelledClass::Sample => got.paired.push(PairedSampleRow {
-                        arm: row.arm,
-                        fingerprint: row.fingerprint,
-                        t: row.t,
-                        v: row.v,
-                        h: row.h.into_iter().map(|x| x.hist).collect(),
-                    }),
+                    LabelledClass::Sample => {
+                        got.samples.paired(PairedSampleRow {
+                            arm: row.arm,
+                            fingerprint: row.fingerprint,
+                            unix_milli: row.unix_milli,
+                            value: row.value,
+                            hists: row.hists.into_iter().map(|x| x.hist).collect(),
+                        });
+                    }
                 }
                 Ok(())
             },
@@ -2497,21 +2501,20 @@ impl MetricsEngine {
 
     /// Issue #904 part 4: a request's listed reads as one statement
     /// ([`merged_listed_read`]). One entry per plan: `None` for a read sent
-    /// as today, else the read's paired rows, in the statement's order —
-    /// `Some` and empty for a read that returned none, so it is not sent
-    /// again. Every row is charged to `budget`, a row two reads hold twice.
+    /// as today, else the read's samples — `Some` and empty for a read that
+    /// returned none, so it is not sent again. Every row is charged to `budget`, a row two reads hold twice.
     async fn read_listed_together(
         &self,
         together: Option<(Vec<SelectorId>, Statement)>,
         plans: &[SelectorFetchPlan],
         budget: &SampleBudget,
-    ) -> Result<Vec<Option<Vec<PairedSampleRow>>>, ReadError> {
-        let mut out: Vec<Option<Vec<PairedSampleRow>>> = (0..plans.len()).map(|_| None).collect();
+    ) -> Result<Vec<Option<Grouping>>, ReadError> {
+        let mut out: Vec<Option<Grouping>> = (0..plans.len()).map(|_| None).collect();
         let Some((selectors, sql)) = together else {
             return Ok(out);
         };
         for &selector in &selectors {
-            out[selector] = Some(Vec::new());
+            out[selector] = Some(Grouping::default());
         }
         // Issue #989 step 5.1: each delivered copy is charged, by the one
         // charger made before the drain; step 6.3a: the statement's own
@@ -2567,7 +2570,7 @@ impl MetricsEngine {
                     let read_index = rest.trailing_zeros() as usize;
                     rest &= rest - 1;
                     let (lo, hi) = windows[read_index];
-                    if paired.t > lo && paired.t <= hi {
+                    if paired.unix_milli > lo && paired.unix_milli <= hi {
                         mask |= 1u64 << read_index;
                     }
                 }
@@ -2580,7 +2583,10 @@ impl MetricsEngine {
                         .and_then(|&selector| out[selector].as_mut())
                         .ok_or_else(unnamed)?;
                     copies.charge()?;
-                    read.push(row);
+                    if let Some(probe) = &self.split_probe {
+                        probe(selectors[read_index], &row);
+                    }
+                    read.paired(row);
                     Ok(())
                 };
                 let last = 63 - mask.leading_zeros() as usize;
@@ -2613,7 +2619,7 @@ impl MetricsEngine {
         &self,
         sel: &SelectorSpec,
         fetch_plan: SelectorFetchPlan,
-        read: Option<Vec<PairedSampleRow>>,
+        read: Option<Grouping>,
         budget: &SampleBudget,
         scope: &HistScope,
     ) -> Result<Fetched, ReadError> {
@@ -2644,40 +2650,17 @@ impl MetricsEngine {
                 // text limit the chunks run concurrently, merged in
                 // dispatch order, which is fingerprint order. Issue #904
                 // part 4: or the request's merged statement read them.
-                let read_was_merged = read.is_some();
-                let paired = match read {
-                    Some(rows) => rows,
+                let named = |fp| labels_by_fp.get(&fp).map(|labels| (metric_name, labels));
+                match read {
+                    Some(grouping) => grouping.finish(named),
                     None => {
                         fetch_all_concurrently(sqls, |stmt| async move {
-                            let (stmt, mut meter) = self.charged(stmt, budget)?;
-                            self.fetch_charged::<PairedSampleRow>(stmt, &mut meter)
-                                .await
-                        })
-                        .await?
-                    }
-                };
-                if let Some(probe) = &self.split_probe {
-                    probe(sel.id, &paired)
-                }
-                if read_was_merged {
-                    let name = metric_name.to_string();
-                    // Issue #904 part 4: each merged read groups on its own
-                    // blocking thread, all at once, behind the process eval
-                    // gate.
-                    match self
-                        .eval_gate
-                        .run_blocking(move || {
-                            let (rows, hist_rows) = split_paired(paired);
-                            group_merged_rows(rows, hist_rows, &labels_by_fp, &name)
+                            self.fetch_grouped(sel.id, stmt, budget)
+                                .await?
+                                .finish(named)
                         })
                         .await
-                    {
-                        Ok(series) => series,
-                        Err(join) => std::panic::resume_unwind(join.into_panic()),
                     }
-                } else {
-                    let (rows, hist_rows) = split_paired(paired);
-                    group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
                 }
             }
             SelectorFetchPlan::Fallback { sql, info } => {
@@ -2697,8 +2680,7 @@ impl MetricsEngine {
                         return Err(ReadError::QueryTooBroad(reason));
                     }
                 }
-                let (rows, hist_rows) = split_paired(got.paired);
-                if rows.is_empty() && hist_rows.is_empty() {
+                if got.samples.is_empty() {
                     return Ok((Vec::new(), None));
                 }
                 let labels_by_fp: HashMap<Fingerprint, LabelSet> = got
@@ -2706,7 +2688,9 @@ impl MetricsEngine {
                     .into_iter()
                     .map(|(fp, _, labels)| (fp, labels))
                     .collect();
-                group_merged_rows(rows, hist_rows, &labels_by_fp, concrete_name(sel)?)
+                let name = concrete_name(sel)?;
+                got.samples
+                    .finish(|fp| labels_by_fp.get(&fp).map(|labels| (name, labels)))
             }
             SelectorFetchPlan::Nameless { sql, cap, info } => {
                 // Issue #904 part 5: the samples and the series' names and
@@ -2720,49 +2704,57 @@ impl MetricsEngine {
                 nameless_series(got)
             }
             SelectorFetchPlan::Multi { sql, labels_by, .. } => {
-                // Issue #904 part 4: a merged read groups on its own blocking
-                // thread, all at once, behind the process eval gate.
-                if let (None, Some(paired)) = (&sql.histograms, read) {
-                    return match self
-                        .eval_gate
-                        .run_blocking(move || {
-                            let (rows, hist_rows) = split_paired_multi(paired);
-                            let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
-                            sort_fan_out(&mut series);
-                            Ok(series)
-                        })
-                        .await
-                    {
-                        Ok(series) => series.map(|s| (s, None)),
-                        Err(join) => std::panic::resume_unwind(join.into_panic()),
-                    };
-                }
-                let (rows, hist_rows): (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) = match sql {
+                let grouping = match (sql, read) {
+                    (_, Some(grouping)) => grouping,
                     // #835 addendum: both parts in one statement.
-                    MultiSql {
-                        samples,
-                        histograms: None,
-                    } => {
-                        let (sql, mut meter) = self.charged(samples, budget)?;
-                        let paired: Vec<PairedSampleRow> =
-                            self.fetch_charged(sql, &mut meter).await?;
-                        split_paired_multi(paired)
-                    }
+                    (
+                        MultiSql {
+                            samples,
+                            histograms: None,
+                        },
+                        None,
+                    ) => self.fetch_grouped(sel.id, samples, budget).await?,
                     // Past the text limit: today's two, concurrently.
-                    MultiSql {
-                        samples,
-                        histograms: Some(histograms),
-                    } => {
+                    (
+                        MultiSql {
+                            samples,
+                            histograms: Some(histograms),
+                        },
+                        None,
+                    ) => {
                         let (sql, mut floats) = self.charged(samples, budget)?;
                         let (hist_sql, mut hists) = self.charged(histograms, budget)?;
+                        let mut grouping = Grouping::default();
+                        let mut hist_grouping = Grouping::default();
                         fetch_dual_concurrently(
-                            self.fetch_charged(sql, &mut floats),
-                            self.fetch_charged(hist_sql, &mut hists),
+                            self.fetch_each_charged::<SampleRow, _>(
+                                sql,
+                                &mut floats,
+                                clickhouse::query::NoTables,
+                                |row, ()| {
+                                    grouping.float(row.fingerprint, row.unix_milli, row.value);
+                                    Ok(())
+                                },
+                            ),
+                            self.fetch_each_charged::<HistSampleRow, _>(
+                                hist_sql,
+                                &mut hists,
+                                clickhouse::query::NoTables,
+                                |row, ()| {
+                                    hist_grouping.hist(row);
+                                    Ok(())
+                                },
+                            ),
                         )
-                        .await?
+                        .await?;
+                        grouping.with_hists(hist_grouping)
                     }
                 };
-                let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
+                let mut series = grouping.finish(|fp| {
+                    labels_by
+                        .get(&fp)
+                        .map(|(name, labels)| (name.as_str(), labels))
+                })?;
                 sort_fan_out(&mut series);
                 Ok(series)
             }
@@ -2989,9 +2981,25 @@ impl MetricsEngine {
             let text = explained.then(|| stmt.sql().to_string());
             (text, self.charged(stmt, budget)?)
         };
-        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &mut meter).await?;
-        let labels = routed_labels(&rows, again.named.as_ref().labels_from(), again.labels);
-        let series = raw_routed_series(&rows, &labels, metric_name)?;
+        let mut arrived = RoutedRows::default();
+        self.fetch_each_charged::<RoutedRow, _>(
+            sent,
+            &mut meter,
+            clickhouse::query::NoTables,
+            |row, ()| {
+                arrived.push(row);
+                Ok(())
+            },
+        )
+        .await?;
+        let labels = routed_labels(
+            arrived.labels,
+            again.named.as_ref().labels_from(),
+            again.labels,
+        );
+        let series = arrived
+            .raw
+            .finish(|fp| labels.get(&fp).map(|labels| (metric_name, labels)))?;
         Ok((series, text.map(|text| (text, again.raw_window))))
     }
 
@@ -3006,83 +3014,46 @@ impl MetricsEngine {
         budget: &SampleBudget,
         scope: &HistScope,
     ) -> Result<Fetched, ReadError> {
-        use super::rollup::{RoutedRow, Tagged, assemble};
+        use super::rollup::RoutedRow;
         let metric_name = concrete_name(sel)?;
         // Issue #989 step 9a: whether its level answer is read again raw is
         // its recorded continuation; its rows say whether it was a level
         // answer.
         let reread = plan.sql.then().has(Continuation::Reread);
         let (sent, mut meter) = self.charged(plan.sql, budget)?;
-        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &mut meter).await?;
-        let hist_n = rows
-            .iter()
-            .find(|r| super::rollup::routed_is_hist_n(r))
-            .map_or(0, |r| r.time_or_count);
-        if hist_n > 0 {
+        let mut arrived = RoutedRows {
+            level: Some((plan.route.use_, plan.route.res_ms)),
+            ..RoutedRows::default()
+        };
+        self.fetch_each_charged::<RoutedRow, _>(
+            sent,
+            &mut meter,
+            clickhouse::query::NoTables,
+            |row, ()| {
+                arrived.push(row);
+                Ok(())
+            },
+        )
+        .await?;
+        arrived.end_series();
+        let labels_by_fp = routed_labels(
+            arrived.labels,
+            plan.named.as_ref().labels_from(),
+            plan.pairs
+                .map(|p| p.into_iter().collect())
+                .unwrap_or_default(),
+        );
+        let named = |fp| labels_by_fp.get(&fp).map(|labels| (metric_name, labels));
+        if arrived.hist_n > 0 {
             scope.saw_histograms();
-            let labels = routed_labels(
-                &rows,
-                plan.named.as_ref().labels_from(),
-                plan.pairs
-                    .map(|p| p.into_iter().collect())
-                    .unwrap_or_default(),
-            );
-            let series = raw_routed_series(&rows, &labels, metric_name)?;
+            let series = arrived.raw.finish(named)?;
             let reply = RoutedReply {
                 again: None,
                 built: None,
             };
             return Ok((series, Some(reply)));
         }
-        let labels_by_fp = routed_labels(
-            &rows,
-            plan.named.as_ref().labels_from(),
-            plan.pairs
-                .map(|p| p.into_iter().collect())
-                .unwrap_or_default(),
-        );
-        let use_ = plan.route.use_;
-        let res_ms = plan.route.res_ms;
-        let mut points = Vec::new();
-        let mut seq: Vec<Tagged> = Vec::new();
-        let mut at: Option<Fingerprint> = None;
-        let flush = |fp: Fingerprint, seq: &mut Vec<Tagged>, points: &mut Vec<SampleRow>| {
-            let (pts, _) = assemble(use_, res_ms, seq, &Vec::new());
-            points.extend(pts.into_iter().map(|s| SampleRow {
-                fingerprint: fp,
-                unix_milli: s.t_ms,
-                value: s.v,
-            }));
-            seq.clear();
-        };
-        for row in rows
-            .iter()
-            .filter(|row| super::rollup::routed_is_level(row))
-        {
-            if at.is_some_and(|fp| fp != row.fingerprint) {
-                flush(at.expect("a series"), &mut seq, &mut points);
-            }
-            at = Some(row.fingerprint);
-            seq.push(Tagged::Level {
-                res_ms,
-                row: super::rollup::LevelRow {
-                    fingerprint: row.fingerprint,
-                    t_end: row.time_or_count,
-                    t_last: row.t_last,
-                    last: row.last,
-                    min: row.min,
-                    max: row.max,
-                    sum: row.sum,
-                    count: row.count,
-                    inc: row.inc,
-                    flags: row.flags,
-                },
-            });
-        }
-        if let Some(fp) = at {
-            flush(fp, &mut seq, &mut points);
-        }
-        let series = group_merged_rows(points, Vec::new(), &labels_by_fp, metric_name)?;
+        let series = arrived.points.finish(named)?;
         // Addendum r6: read again in the form this read took.
         let again = Again {
             labels: labels_by_fp,
@@ -3091,12 +3062,7 @@ impl MetricsEngine {
         };
         let lo = plan.window.0;
         // Issue #836: the newest bucket every shard has built.
-        let runs: Vec<(u32, i64)> = rows
-            .iter()
-            .filter(|r| super::rollup::routed_is_run(r))
-            .map(|r| (r.shard, r.time_or_count))
-            .collect();
-        let built = super::rollup::built_point(&runs, plan.shards, lo);
+        let built = super::rollup::built_point(&arrived.runs, plan.shards, lo);
         let reply = RoutedReply {
             again: reread.then(|| Box::new(again)),
             built: Some(built),
@@ -3239,6 +3205,7 @@ impl MetricsEngine {
     }
 
     /// Issue #989 step 6.3a: `stmt`, charged by `meter`, its rows collected.
+    #[cfg(test)]
     async fn fetch_charged<R: ChRow + Metered>(
         &self,
         stmt: Statement,
@@ -3251,6 +3218,32 @@ impl MetricsEngine {
         })
         .await?;
         Ok(out)
+    }
+
+    /// Issue #990: a paired read as its series' samples, built as its rows
+    /// arrive.
+    async fn fetch_grouped(
+        &self,
+        selector: SelectorId,
+        stmt: Statement,
+        budget: &SampleBudget,
+    ) -> Result<Grouping, ReadError> {
+        let (stmt, mut meter) = self.charged(stmt, budget)?;
+        let mut grouping = Grouping::default();
+        self.fetch_each_charged::<PairedSampleRow, _>(
+            stmt,
+            &mut meter,
+            clickhouse::query::NoTables,
+            |row, ()| {
+                if let Some(probe) = &self.split_probe {
+                    probe(selector, &row);
+                }
+                grouping.paired(row);
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(grouping)
     }
 
     /// Issue #989 step 6.3a: the one charged send: `stmt`, sent with its
@@ -5492,7 +5485,7 @@ pub(super) enum SelectorFetchPlan {
     /// name and labels pre-resolved (an ID names one series, issue #623),
     /// its float and histogram parts in one statement, or today's two past
     /// the text limit (#835 addendum). Labels are never fabricated empty —
-    /// see [`group_multi_rows`].
+    /// see [`Grouping::finish`].
     ///
     /// Issue #635 part 3: `nested` when the read takes the IDs by
     /// statement 1 as a sub-query rather than a literal list — it then
@@ -5651,10 +5644,9 @@ pub(super) struct Again {
 
 /// Issue #810 (D11): a routed statement's series labels, from where its
 /// form says (issue #989 step 6.2b): from the list, the labels `given`; from
-/// the rows, `given` and each labels-arm row's labels where its series has
-/// none.
+/// the rows, `given` and, where a series has none, its labels-arm row's.
 fn routed_labels(
-    rows: &[super::rollup::RoutedRow],
+    from_rows: HashMap<Fingerprint, LabelSet>,
     from: LabelSource,
     mut given: HashMap<Fingerprint, LabelSet>,
 ) -> HashMap<Fingerprint, LabelSet> {
@@ -5663,56 +5655,88 @@ fn routed_labels(
         // carriers' own sources hold theirs already.
         LabelSource::List | LabelSource::Groups | LabelSource::PerRead => given,
         LabelSource::Rows => {
-            for row in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
-                given.entry(row.fingerprint).or_insert_with(|| {
-                    crate::canonical_labels::parse_canonical_label_set(&row.labels)
-                });
+            for (fingerprint, labels) in from_rows {
+                given.entry(fingerprint).or_insert(labels);
             }
             given
         }
     }
 }
 
-/// Issue #810 (D9): a routed statement's raw arms as series: its floats
-/// (arm 3) and native histograms (arm 1).
-fn raw_routed_series(
-    rows: &[super::rollup::RoutedRow],
-    labels: &HashMap<Fingerprint, LabelSet>,
-    metric_name: &str,
-) -> Result<Vec<FetchedSeries>, ReadError> {
-    let floats: Vec<SampleRow> = rows
-        .iter()
-        .filter(|r| super::rollup::routed_is_raw_float(r))
-        .map(|r| SampleRow {
-            fingerprint: r.fingerprint,
-            unix_milli: r.time_or_count,
-            value: r.last,
-        })
-        .collect();
-    let hists: Vec<HistSampleRow> = rows
-        .iter()
-        .filter(|r| super::rollup::routed_is_raw_hist(r))
-        .filter_map(|row| {
-            row.hists.first().map(|hist| HistSampleRow {
-                fingerprint: row.fingerprint,
-                unix_milli: row.time_or_count,
-                schema: hist.schema,
-                zero_threshold: hist.zero_threshold,
-                zero_count: hist.zero_count,
-                count: hist.count,
-                sum: hist.sum,
-                pos_span_offsets: hist.pos_span_offsets.clone(),
-                pos_span_lengths: hist.pos_span_lengths.clone(),
-                pos_bucket_deltas: hist.pos_bucket_deltas.clone(),
-                neg_span_offsets: hist.neg_span_offsets.clone(),
-                neg_span_lengths: hist.neg_span_lengths.clone(),
-                neg_bucket_deltas: hist.neg_bucket_deltas.clone(),
-                custom_values: hist.custom_values.clone(),
-                counter_reset_hint: hist.counter_reset_hint,
-            })
-        })
-        .collect();
-    group_merged_rows(floats, hists, labels, metric_name)
+/// Issue #990: a routed statement's rows, each arm kept as what it becomes.
+#[derive(Default)]
+struct RoutedRows {
+    /// The labels arm, parsed once for each series.
+    labels: HashMap<Fingerprint, LabelSet>,
+    /// The raw arms' samples.
+    raw: Grouping,
+    /// The level's use and width, for a statement with a level arm.
+    level: Option<(pulsus_promql::RollupUse, i64)>,
+    /// The level rows of the series arriving, until it ends.
+    at: Option<Fingerprint>,
+    seq: Vec<super::rollup::Tagged>,
+    /// The level's points, of the series that have ended.
+    points: Grouping,
+    /// Each shard's newest built bucket, `(shard, time)`.
+    runs: Vec<(u32, i64)>,
+    /// The window's histogram count: above 0 the answer is `raw`.
+    hist_n: i64,
+}
+
+impl RoutedRows {
+    fn push(&mut self, mut row: super::rollup::RoutedRow) {
+        use super::rollup;
+        if rollup::routed_is_run(&row) {
+            self.runs.push((row.shard, row.time_or_count));
+        } else if rollup::routed_is_level(&row) {
+            if self.at != Some(row.fingerprint) {
+                self.end_series();
+                self.at = Some(row.fingerprint);
+            }
+            if let Some((_, res_ms)) = self.level {
+                self.seq.push(rollup::Tagged::Level {
+                    res_ms,
+                    row: rollup::LevelRow {
+                        fingerprint: row.fingerprint,
+                        t_end: row.time_or_count,
+                        t_last: row.t_last,
+                        last: row.last,
+                        min: row.min,
+                        max: row.max,
+                        sum: row.sum,
+                        count: row.count,
+                        inc: row.inc,
+                        flags: row.flags,
+                    },
+                });
+            }
+        } else if rollup::routed_is_hist_n(&row) {
+            self.hist_n = row.time_or_count;
+        } else if rollup::routed_is_labels(&row) {
+            self.labels
+                .entry(row.fingerprint)
+                .or_insert_with(|| crate::canonical_labels::parse_canonical_label_set(&row.labels));
+        } else if rollup::routed_is_raw_float(&row) {
+            self.raw.float(row.fingerprint, row.time_or_count, row.last);
+        } else if rollup::routed_is_raw_hist(&row)
+            && let Some(hist) = row.hists.pop()
+        {
+            self.raw
+                .hist(hist_row(row.fingerprint, row.time_or_count, hist));
+        }
+    }
+
+    /// The level rows held, as their series' points. Called when the series
+    /// changes and after the last row.
+    fn end_series(&mut self) {
+        if let (Some(fp), Some((use_, res_ms))) = (self.at.take(), self.level) {
+            let (points, _) = super::rollup::assemble(use_, res_ms, &self.seq, &Vec::new());
+            for point in points {
+                self.points.float(fp, point.t_ms, point.v);
+            }
+            self.seq.clear();
+        }
+    }
 }
 
 /// Issue #18 part B: what a routed read's rows say beside its series.
@@ -5981,9 +6005,9 @@ pub(super) fn text_len(text: std::fmt::Arguments<'_>) -> u64 {
 }
 
 /// Issue #904 part 5: what [`MetricsEngine::read_labelled`] read: the
-/// sample rows and each series' label text.
+/// samples and each series' labels.
 struct Labelled {
-    paired: Vec<PairedSampleRow>,
+    samples: Grouping,
     /// Each series' name (empty for a concrete-name read) and labels,
     /// parsed as its row arrived.
     labels: Vec<(Fingerprint, String, LabelSet)>,
@@ -6017,8 +6041,11 @@ fn nameless_series(got: Labelled) -> Result<Vec<FetchedSeries>, ReadError> {
         .into_iter()
         .map(|(fp, name, labels)| (fp, (name, labels)))
         .collect();
-    let (rows, hist_rows) = split_paired_multi(got.paired);
-    let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
+    let mut series = got.samples.finish(|fp| {
+        labels_by
+            .get(&fp)
+            .map(|(name, labels)| (name.as_str(), labels))
+    })?;
     sort_fan_out(&mut series);
     Ok(series)
 }
@@ -6038,84 +6065,43 @@ fn nameless_label_row(text: &str) -> Result<(String, LabelSet), ReadError> {
     ))
 }
 
-/// [`split_paired`] for the multi-name read's grouping.
-fn split_paired_multi(
-    rows: Vec<PairedSampleRow>,
-) -> (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) {
-    let (floats, hists) = split_paired(rows);
-    (
-        floats
-            .into_iter()
-            .map(|r| MultiSampleRow {
-                fingerprint: r.fingerprint,
-                unix_milli: r.unix_milli,
-                value: r.value,
-            })
-            .collect(),
-        hists
-            .into_iter()
-            .map(|hist_row| MultiHistSampleRow {
-                fingerprint: hist_row.fingerprint,
-                unix_milli: hist_row.unix_milli,
-                schema: hist_row.schema,
-                zero_threshold: hist_row.zero_threshold,
-                zero_count: hist_row.zero_count,
-                count: hist_row.count,
-                sum: hist_row.sum,
-                pos_span_offsets: hist_row.pos_span_offsets,
-                pos_span_lengths: hist_row.pos_span_lengths,
-                pos_bucket_deltas: hist_row.pos_bucket_deltas,
-                neg_span_offsets: hist_row.neg_span_offsets,
-                neg_span_lengths: hist_row.neg_span_lengths,
-                neg_bucket_deltas: hist_row.neg_bucket_deltas,
-                custom_values: hist_row.custom_values,
-                counter_reset_hint: hist_row.counter_reset_hint,
-            })
-            .collect(),
-    )
-}
-
 /// Issue #989 step 5.1: whether a paired row is a histogram sample (arm
 /// 1), else a float.
-fn paired_is_hist(row: &PairedSampleRow) -> bool {
+pub(super) fn paired_is_hist(row: &PairedSampleRow) -> bool {
     row.arm == 1
 }
 
-/// #835 addendum: a paired read's rows split by part, each part's order
-/// kept.
-fn split_paired(rows: Vec<PairedSampleRow>) -> (Vec<SampleRow>, Vec<HistSampleRow>) {
-    let mut floats = Vec::new();
-    let mut hists = Vec::new();
-    for row in rows {
-        if paired_is_hist(&row) {
-            if let Some(hist) = row.h.into_iter().next() {
-                hists.push(HistSampleRow {
-                    fingerprint: row.fingerprint,
-                    unix_milli: row.t,
-                    schema: hist.schema,
-                    zero_threshold: hist.zero_threshold,
-                    zero_count: hist.zero_count,
-                    count: hist.count,
-                    sum: hist.sum,
-                    pos_span_offsets: hist.pos_span_offsets,
-                    pos_span_lengths: hist.pos_span_lengths,
-                    pos_bucket_deltas: hist.pos_bucket_deltas,
-                    neg_span_offsets: hist.neg_span_offsets,
-                    neg_span_lengths: hist.neg_span_lengths,
-                    neg_bucket_deltas: hist.neg_bucket_deltas,
-                    custom_values: hist.custom_values,
-                    counter_reset_hint: hist.counter_reset_hint,
-                });
-            }
-        } else {
-            floats.push(SampleRow {
-                fingerprint: row.fingerprint,
-                unix_milli: row.t,
-                value: row.v,
-            });
-        }
+/// A paired row's histogram sample.
+pub(super) fn paired_hist(row: PairedSampleRow) -> Option<HistSampleRow> {
+    let (fingerprint, unix_milli) = (row.fingerprint, row.unix_milli);
+    row.hists
+        .into_iter()
+        .next()
+        .map(|hist| hist_row(fingerprint, unix_milli, hist))
+}
+
+fn hist_row(
+    fingerprint: Fingerprint,
+    unix_milli: i64,
+    hist: super::rollup::HistTuple,
+) -> HistSampleRow {
+    HistSampleRow {
+        fingerprint,
+        unix_milli,
+        schema: hist.schema,
+        zero_threshold: hist.zero_threshold,
+        zero_count: hist.zero_count,
+        count: hist.count,
+        sum: hist.sum,
+        pos_span_offsets: hist.pos_span_offsets,
+        pos_span_lengths: hist.pos_span_lengths,
+        pos_bucket_deltas: hist.pos_bucket_deltas,
+        neg_span_offsets: hist.neg_span_offsets,
+        neg_span_lengths: hist.neg_span_lengths,
+        neg_bucket_deltas: hist.neg_bucket_deltas,
+        custom_values: hist.custom_values,
+        counter_reset_hint: hist.counter_reset_hint,
     }
-    (floats, hists)
 }
 
 /// Fetches every already-built SQL string concurrently via `join_all`,
@@ -6172,19 +6158,15 @@ fn decode_hist(
     Ok(NativeHistogram::from_columns(cols)?.to_float())
 }
 
-/// The float half of a mergeable sample row (`SampleRow`/`MultiSampleRow`).
-trait FloatPoint {
+/// The float half of a mergeable sample row (`SampleRow`).
+pub(super) trait FloatPoint {
     fn unix_milli(&self) -> i64;
     fn value(&self) -> f64;
 }
 
-/// The histogram half of a mergeable sample row
-/// (`HistSampleRow`/`MultiHistSampleRow`).
-/// Compares two histogram rows column by column, floats by `to_bits()`.
-/// A macro rather than a generic function because the two row types share
-/// no trait carrying their columns, and cloning them through
-/// `to_columns()` to compare would allocate seven vectors per comparison
-/// on a read path.
+/// Compares two histogram rows column by column, floats by `to_bits()`:
+/// cloning them through `to_columns()` to compare would allocate seven
+/// vectors per comparison on a read path.
 macro_rules! same_stored_histogram {
     ($left:expr, $right:expr) => {
         $left.schema == $right.schema
@@ -6247,7 +6229,8 @@ macro_rules! stored_histogram_identity {
     }};
 }
 
-trait HistPoint {
+/// The histogram half of a mergeable sample row (`HistSampleRow`).
+pub(super) trait HistPoint {
     fn unix_milli(&self) -> i64;
     fn decode(&self) -> Result<pulsus_model::FloatHistogram, ReadError>;
     /// Whether two rows at one `(series, millisecond)` carry the same
@@ -6272,15 +6255,6 @@ impl FloatPoint for SampleRow {
     }
 }
 
-impl FloatPoint for MultiSampleRow {
-    fn unix_milli(&self) -> i64 {
-        self.unix_milli
-    }
-    fn value(&self) -> f64 {
-        self.value
-    }
-}
-
 impl HistPoint for HistSampleRow {
     fn unix_milli(&self) -> i64 {
         self.unix_milli
@@ -6296,61 +6270,6 @@ impl HistPoint for HistSampleRow {
     }
 }
 
-impl HistPoint for MultiHistSampleRow {
-    fn unix_milli(&self) -> i64 {
-        self.unix_milli
-    }
-    fn decode(&self) -> Result<pulsus_model::FloatHistogram, ReadError> {
-        decode_hist(&self.to_columns())
-    }
-    fn same_stored_value(&self, other: &Self) -> bool {
-        same_stored_histogram!(self, other)
-    }
-    fn identity(&self) -> u128 {
-        stored_histogram_identity!(self)
-    }
-}
-
-/// Issue #494 §7, the rule this read path implements at one
-/// `(series, millisecond)`:
-///
-/// > **If any histogram is present the answer is a histogram and no float
-/// > survives; otherwise the answer is each distinct float value-bit
-/// > identity, in value-bits order.**
-///
-/// The comparison is over the whole timestamp RUN, not the previous row.
-/// Float rows arrive ordered by `(fingerprint, unix_milli, value bits)`
-/// (the fetch `ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)`
-/// contract, issue #18 part 3), so a run is contiguous and its floats are
-/// in value-bits order, and in the ordinary case a run is one row long and
-/// the loops below do one comparison each.
-///
-/// Two floats and one histogram at one millisecond used to leave a stray
-/// float behind — the tie-break consumed ONE float and one histogram, and
-/// the tail loop then emitted the second float, so `count_over_time`
-/// answered `"2"` where the histogram alone is the answer.
-///
-/// Identity is bits, never `==`: `0.0` and `-0.0` are equal under `==` and
-/// are two different samples the client sent, while `NaN != NaN` would make
-/// a repeated stale marker two samples. Histogram identity is likewise the
-/// stored columns compared bitwise.
-fn emit_timestamp_run<F: FloatPoint, H: HistPoint>(
-    out: &mut Vec<Sample>,
-    t_ms: i64,
-    floats: &[F],
-    hists: &[H],
-    run: &mut RunDedup,
-) -> Result<(), ReadError> {
-    if !hists.is_empty() {
-        emit_histogram_run(out, t_ms, hists)?;
-        return Ok(());
-    }
-    for float in floats {
-        run.push_float(out, t_ms, float.value());
-    }
-    Ok(())
-}
-
 /// One timestamp run's histograms: each distinct stored value once, in
 /// arrival order. The histogram fetch orders by `fingerprint, unix_milli`
 /// alone; only floats are ordered by value bits.
@@ -6360,7 +6279,7 @@ fn emit_timestamp_run<F: FloatPoint, H: HistPoint>(
 /// Past that the run indexes by a 128-bit digest of the stored columns and
 /// **verifies structurally on a hit**, so a digest collision cannot drop a
 /// sample the client sent; it can only cost one extra comparison.
-fn emit_histogram_run<H: HistPoint>(
+pub(super) fn emit_histogram_run<H: HistPoint>(
     out: &mut Vec<Sample>,
     t_ms: i64,
     hists: &[H],
@@ -6440,7 +6359,7 @@ fn count_examined(_n: u64) {}
 impl RunDedup {
     /// Appends `value` unless the run at `t_ms` already holds a sample with
     /// the same bits. A different `t_ms` starts a new run.
-    fn push_float(&mut self, out: &mut Vec<Sample>, t_ms: i64, value: f64) {
+    pub(super) fn push_float(&mut self, out: &mut Vec<Sample>, t_ms: i64, value: f64) {
         if self.len == 0 || self.t_ms != t_ms {
             self.t_ms = t_ms;
             self.len = 0;
@@ -6480,13 +6399,13 @@ impl RunDedup {
 
     /// Ends the current run. Two series can start at the same millisecond,
     /// and the second must not be read against the first's samples.
-    fn end_run(&mut self) {
+    pub(super) fn end_run(&mut self) {
         self.len = 0;
         self.seen.clear();
     }
 }
 
-/// Per-series merge by `unix_milli` under [`emit_timestamp_run`]'s rule.
+/// Per-series merge by `unix_milli` under [`hists_win`]'s rule.
 /// Both inputs are ascending by `unix_milli` (the fetch `ORDER BY`
 /// contract). Stale markers are PRESERVED here (not filtered) so
 /// `windowed_non_stale`/`staleness` own staleness exactly as the float path
@@ -6506,31 +6425,28 @@ fn merge_series<F: FloatPoint, H: HistPoint>(
 
 /// [`merge_series`] against a `RunDedup` the caller owns, so a grouping
 /// walking many series allocates the set at most once.
-fn merge_series_with<F: FloatPoint, H: HistPoint>(
+pub(super) fn merge_series_with<F: FloatPoint, H: HistPoint>(
     float: &[F],
     hist: &[H],
     run: &mut RunDedup,
 ) -> Result<Vec<Sample>, ReadError> {
     run.end_run();
     let mut out = Vec::with_capacity(float.len() + hist.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < float.len() || j < hist.len() {
-        let t_ms = match (float.get(i), hist.get(j)) {
-            (Some(f), Some(h)) => f.unix_milli().min(h.unix_milli()),
-            (Some(f), None) => f.unix_milli(),
-            (None, Some(h)) => h.unix_milli(),
-            (None, None) => break,
-        };
-        let f_start = i;
-        while i < float.len() && float[i].unix_milli() == t_ms {
-            i += 1;
-        }
-        let h_start = j;
-        while j < hist.len() && hist[j].unix_milli() == t_ms {
-            j += 1;
-        }
-        emit_timestamp_run(&mut out, t_ms, &float[f_start..i], &hist[h_start..j], run)?;
-    }
+    hists_win(
+        float.iter(),
+        |row| row.unix_milli(),
+        hist.chunk_by(|a, b| a.unix_milli() == b.unix_milli()),
+        |at_one_time| at_one_time[0].unix_milli(),
+        |kept| match kept {
+            Kept::Float(row) => {
+                run.push_float(&mut out, row.unix_milli(), row.value());
+                Ok(())
+            }
+            Kept::Hist(at_one_time) => {
+                emit_histogram_run(&mut out, at_one_time[0].unix_milli(), at_one_time)
+            }
+        },
+    )?;
     Ok(out)
 }
 
@@ -6580,56 +6496,6 @@ pub(super) fn group_rows(
                 });
                 // Through `RunDedup` like every other row, so the run it
                 // starts is one the next row can be read against.
-                let last = out.last_mut().expect("just pushed");
-                run.push_float(&mut last.samples, row.unix_milli, row.value);
-                true
-            }
-            None => false,
-        };
-    }
-    out
-}
-
-/// Issue #85 (M6-08c): [`group_rows`]'s multi-metric counterpart — rows
-/// arrive `ORDER BY fingerprint, unix_milli`, so consecutive grouping on the
-/// series ID yields one [`FetchedSeries`] per matched series. The ID names
-/// one series (issue #623), so each takes its name and its labels from its
-/// own entry in `labels_by`, the cache's resolution the fetch was scoped
-/// to. Order stays deterministic (ascending IDs) without any re-sort here.
-///
-/// **Labels are never fabricated:** an ID with no entry is skipped, rows
-/// and all, so an empty-labels series never reaches the evaluator.
-fn group_multi_rows(
-    rows: Vec<MultiSampleRow>,
-    labels_by: &HashMap<Fingerprint, (String, LabelSet)>,
-) -> Vec<FetchedSeries> {
-    let mut out: Vec<FetchedSeries> = Vec::new();
-    let mut run = RunDedup::default();
-    let mut current: Option<Fingerprint> = None;
-    // Whether `current` produced an output series (false = the ID was
-    // skipped, so its remaining rows must not attach to `out.last_mut()`,
-    // which belongs to an earlier ID).
-    let mut current_kept = false;
-    for row in rows {
-        if current == Some(row.fingerprint) {
-            // Issue #494 §7, as in `group_rows`.
-            if current_kept && let Some(last) = out.last_mut() {
-                run.push_float(&mut last.samples, row.unix_milli, row.value);
-            }
-            continue;
-        }
-        run.end_run();
-        current = Some(row.fingerprint);
-        current_kept = match labels_by.get(&row.fingerprint) {
-            Some((name, labels)) => {
-                out.push(FetchedSeries {
-                    fingerprint: row.fingerprint,
-                    metric_name: Some(name.clone()),
-                    labels: to_promql_labels(labels),
-                    samples: Vec::new(),
-                    start_ts: None,
-                    raw_overlay: None,
-                });
                 let last = out.last_mut().expect("just pushed");
                 run.push_float(&mut last.samples, row.unix_milli, row.value);
                 true
@@ -6777,54 +6643,6 @@ pub(super) fn group_merged_runs(
         out.push(FetchedSeries {
             fingerprint: fp,
             metric_name: Some(metric_name.to_string()),
-            labels: to_promql_labels(labels),
-            samples,
-            start_ts: None,
-            raw_overlay: None,
-        });
-    }
-    Ok(out)
-}
-
-/// M7-A5a: [`group_multi_rows`]'s dual-read counterpart. Both reads arrive
-/// `ORDER BY fingerprint, unix_milli`; a two-cursor walk over consecutive
-/// IDs 2-way merges each series (histogram-wins). The label rule is
-/// [`group_multi_rows`]'s exactly (an ID with no entry is skipped). When
-/// `hist` is empty this reduces to the float-only [`group_multi_rows`] fast
-/// path (byte-identical).
-fn group_merged_multi_rows(
-    float: Vec<MultiSampleRow>,
-    hist: Vec<MultiHistSampleRow>,
-    labels_by: &HashMap<Fingerprint, (String, LabelSet)>,
-) -> Result<Vec<FetchedSeries>, ReadError> {
-    if hist.is_empty() {
-        return Ok(group_multi_rows(float, labels_by));
-    }
-    let mut run = RunDedup::default();
-    let mut out: Vec<FetchedSeries> = Vec::new();
-    let (mut fi, mut hi) = (0usize, 0usize);
-    while fi < float.len() || hi < hist.len() {
-        let next_fp = match (float.get(fi), hist.get(hi)) {
-            (Some(f), Some(h)) => f.fingerprint.min(h.fingerprint),
-            (Some(f), None) => f.fingerprint,
-            (None, Some(h)) => h.fingerprint,
-            (None, None) => break,
-        };
-        let f_start = fi;
-        while fi < float.len() && float[fi].fingerprint == next_fp {
-            fi += 1;
-        }
-        let h_start = hi;
-        while hi < hist.len() && hist[hi].fingerprint == next_fp {
-            hi += 1;
-        }
-        let Some((name, labels)) = labels_by.get(&next_fp) else {
-            continue;
-        };
-        let samples = merge_series_with(&float[f_start..fi], &hist[h_start..hi], &mut run)?;
-        out.push(FetchedSeries {
-            fingerprint: next_fp,
-            metric_name: Some(name.clone()),
             labels: to_promql_labels(labels),
             samples,
             start_ts: None,
@@ -7840,32 +7658,26 @@ mod tests {
             .into_iter()
             .map(|(fp, v)| (Fingerprint::from_raw(fp), v))
             .collect();
-        let make_rows = |fps: &[Fingerprint]| -> Vec<SampleRow> {
-            fps.iter()
-                .map(|&fp| SampleRow {
-                    fingerprint: fp,
-                    unix_milli: 0,
-                    value: values[&fp],
-                })
-                .collect()
+        let labels = ls(&[("job", "a")]);
+        // One chunk's series, grouped as `fetch_grouped`'s are.
+        let make_series = |raw_ids: &[u128]| {
+            let mut grouping = Grouping::default();
+            for fingerprint in raw_ids.iter().copied().map(Fingerprint::from_raw) {
+                grouping.float(fingerprint, 0, values[&fingerprint]);
+            }
+            grouping.finish(|_| Some(("m", &labels)))
         };
 
         // Chunked (2 chunks of 2), fetched concurrently with reversed
         // completion order (mirrors the test above).
         let chunked_sqls = vec!["chunk_a(1,2)".to_string(), "chunk_b(3,4)".to_string()];
-        let chunked_rows = fetch_all_concurrently(chunked_sqls, |sql| async move {
+        let chunked_series = fetch_all_concurrently(chunked_sqls, |sql| async move {
             if sql.starts_with("chunk_a") {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                Ok(make_rows(&[
-                    Fingerprint::from_raw(1),
-                    Fingerprint::from_raw(2),
-                ]))
+                make_series(&[1, 2])
             } else {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                Ok(make_rows(&[
-                    Fingerprint::from_raw(3),
-                    Fingerprint::from_raw(4),
-                ]))
+                make_series(&[3, 4])
             }
         })
         .await
@@ -7874,22 +7686,13 @@ mod tests {
         // Reference: a single "chunk" covering every fingerprint, no
         // concurrency, no reordering possible.
         let reference_sqls = vec!["single_chunk(1,2,3,4)".to_string()];
-        let reference_rows = fetch_all_concurrently(reference_sqls, |_sql| async move {
-            Ok(make_rows(&[
-                Fingerprint::from_raw(1),
-                Fingerprint::from_raw(2),
-                Fingerprint::from_raw(3),
-                Fingerprint::from_raw(4),
-            ]))
-        })
-        .await
-        .unwrap();
-
-        let labels_by_fp: HashMap<Fingerprint, LabelSet> = (1..=4)
-            .map(|fp| (Fingerprint::from_raw(fp), ls(&[("job", "a")])))
-            .collect();
-        let chunked_series = group_rows(chunked_rows, &labels_by_fp, "m");
-        let reference_series = group_rows(reference_rows, &labels_by_fp, "m");
+        let reference_series =
+            fetch_all_concurrently(
+                reference_sqls,
+                |_sql| async move { make_series(&[1, 2, 3, 4]) },
+            )
+            .await
+            .unwrap();
 
         let to_vector = |series: &[FetchedSeries]| -> Vec<InstantSample> {
             series
@@ -8392,7 +8195,29 @@ mod tests {
         assert!(group_rows(Vec::new(), &HashMap::new(), "up").is_empty());
     }
 
-    // --- group_multi_rows (issue #85, M6-08c) ---
+    /// `Grouping` over rows whose series each have a name and labels.
+    fn grouped(
+        floats: &[SampleRow],
+        hists: Vec<HistSampleRow>,
+        labels_by: &HashMap<Fingerprint, (String, LabelSet)>,
+    ) -> Vec<FetchedSeries> {
+        let mut grouping = Grouping::default();
+        for row in floats {
+            grouping.float(row.fingerprint, row.unix_milli, row.value);
+        }
+        for row in hists {
+            grouping.hist(row);
+        }
+        grouping
+            .finish(|fp| {
+                labels_by
+                    .get(&fp)
+                    .map(|(name, labels)| (name.as_str(), labels))
+            })
+            .unwrap()
+    }
+
+    // --- several names in one read (issue #85, M6-08c) ---
 
     /// F11 (issue #623): one multi fetch returns two IDs under two
     /// names. The rows carry no name; each series takes its name and its
@@ -8401,14 +8226,14 @@ mod tests {
     fn a_multi_fetch_gives_each_id_its_own_name_and_labels() {
         let (first_id, second_id) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
         let rows = vec![
-            multi_float_row(first_id, 0, 1.0),
-            multi_float_row(first_id, 1_000, 2.0),
-            multi_float_row(second_id, 0, 9.0),
+            float_row(first_id, 0, 1.0),
+            float_row(first_id, 1_000, 2.0),
+            float_row(second_id, 0, 9.0),
         ];
         let mut labels_by = HashMap::new();
         labels_by.insert(first_id, ("aaa".to_string(), ls(&[("job", "a")])));
         labels_by.insert(second_id, ("bbb".to_string(), ls(&[("job", "b")])));
-        let series = group_multi_rows(rows.clone(), &labels_by);
+        let series = grouped(&rows, Vec::new(), &labels_by);
         assert_eq!(series.len(), 2, "{series:?}");
         assert_eq!(series[0].fingerprint, first_id);
         assert_eq!(series[0].metric_name.as_deref(), Some("aaa"));
@@ -8419,8 +8244,8 @@ mod tests {
         assert_eq!(series[1].labels, to_promql_labels(&ls(&[("job", "b")])));
         assert_eq!(series[1].samples.len(), 1);
 
-        let hist = vec![multi_hist_row(second_id, 5)];
-        let merged = group_merged_multi_rows(rows, hist, &labels_by).unwrap();
+        let hist = vec![hist_row(second_id, 5, &single_histogram())];
+        let merged = grouped(&rows, hist, &labels_by);
         assert_eq!(merged.len(), 2, "{merged:?}");
         assert_eq!(merged[0].metric_name.as_deref(), Some("aaa"));
         assert_eq!(merged[1].metric_name.as_deref(), Some("bbb"));
@@ -8429,8 +8254,8 @@ mod tests {
     }
 
     #[test]
-    fn group_multi_rows_of_an_empty_input_is_empty() {
-        assert!(group_multi_rows(Vec::new(), &HashMap::new()).is_empty());
+    fn grouping_nothing_is_empty() {
+        assert!(grouped(&[], Vec::new(), &HashMap::new()).is_empty());
     }
 
     /// U9 (issue #623): a fingerprint the hydration found no label row for
@@ -8456,16 +8281,16 @@ mod tests {
     /// An ID with no label entry is skipped whole, including its
     /// follow-on rows, which must not attach to the preceding series.
     #[test]
-    fn group_multi_rows_skips_a_wholly_unknown_id_and_all_its_rows() {
+    fn grouping_skips_a_wholly_unknown_id_and_all_its_rows() {
         let (known, unknown) = (Fingerprint::from_raw(7), Fingerprint::from_raw(9));
         let rows = vec![
-            multi_float_row(known, 0, 1.0),
-            multi_float_row(unknown, 0, 2.0),
-            multi_float_row(unknown, 1_000, 3.0),
+            float_row(known, 0, 1.0),
+            float_row(unknown, 0, 2.0),
+            float_row(unknown, 1_000, 3.0),
         ];
         let mut labels_by = HashMap::new();
         labels_by.insert(known, ("aaa".to_string(), ls(&[("job", "a")])));
-        let series = group_multi_rows(rows, &labels_by);
+        let series = grouped(&rows, Vec::new(), &labels_by);
         assert_eq!(series.len(), 1, "unknown ID never surfaces: {series:?}");
         assert_eq!(series[0].metric_name.as_deref(), Some("aaa"));
         assert_eq!(
@@ -8675,35 +8500,6 @@ mod tests {
         HashMap::from([(Fingerprint::from_raw(fp), ls(&[("job", "a")]))])
     }
 
-    fn multi_float_row(fp: Fingerprint, at_ms: i64, value: f64) -> MultiSampleRow {
-        MultiSampleRow {
-            fingerprint: fp,
-            unix_milli: at_ms,
-            value,
-        }
-    }
-
-    fn multi_hist_row(fp: Fingerprint, at_ms: i64) -> MultiHistSampleRow {
-        let row = hist_row(fp, at_ms, &single_histogram());
-        MultiHistSampleRow {
-            fingerprint: fp,
-            unix_milli: at_ms,
-            schema: row.schema,
-            zero_threshold: row.zero_threshold,
-            zero_count: row.zero_count,
-            count: row.count,
-            sum: row.sum,
-            pos_span_offsets: row.pos_span_offsets,
-            pos_span_lengths: row.pos_span_lengths,
-            pos_bucket_deltas: row.pos_bucket_deltas,
-            neg_span_offsets: row.neg_span_offsets,
-            neg_span_lengths: row.neg_span_lengths,
-            neg_bucket_deltas: row.neg_bucket_deltas,
-            custom_values: row.custom_values,
-            counter_reset_hint: row.counter_reset_hint,
-        }
-    }
-
     fn hist_row(fp: Fingerprint, at_ms: i64, hist: &NativeHistogram) -> HistSampleRow {
         let columns = hist.to_columns().expect("to_columns");
         HistSampleRow {
@@ -8843,16 +8639,17 @@ mod tests {
     }
 
     #[test]
-    fn group_multi_rows_keeps_one_sample_per_distinct_value_at_one_millisecond() {
+    fn grouping_keeps_one_sample_per_distinct_value_at_one_millisecond() {
         let fp = Fingerprint::from_raw(1);
         let rows = vec![
-            multi_float_row(fp, 1, 5.0),
-            multi_float_row(fp, 1, 7.0),
-            multi_float_row(fp, 1, 5.0),
+            float_row(fp, 1, 5.0),
+            float_row(fp, 1, 7.0),
+            float_row(fp, 1, 5.0),
         ];
         let mut labels_by = HashMap::new();
         labels_by.insert(fp, ("m".to_string(), ls(&[("job", "a")])));
-        let series = group_multi_rows(rows, &labels_by);
+        let series = grouped(&rows, Vec::new(), &labels_by);
+        assert_eq!(series.len(), 1);
         let values: Vec<f64> = series[0].samples.iter().map(|s| s.v).collect();
         assert_eq!(values, vec![5.0, 7.0]);
     }
@@ -9021,11 +8818,11 @@ mod tests {
         let (bf, bh) = (barrier.clone(), barrier.clone());
         let float_fut = async move {
             bf.wait().await;
-            Ok::<_, ReadError>(Vec::<MultiSampleRow>::new())
+            Ok::<_, ReadError>(Vec::<SampleRow>::new())
         };
         let hist_fut = async move {
             bh.wait().await;
-            Ok::<_, ReadError>(Vec::<MultiHistSampleRow>::new())
+            Ok::<_, ReadError>(Vec::<HistSampleRow>::new())
         };
         let out = tokio::time::timeout(
             Duration::from_secs(5),
@@ -9531,8 +9328,9 @@ mod timestamp_run_cost {
         let mut out = Vec::new();
         let mut run = RunDedup::default();
         RUN_SAMPLES_EXAMINED.with(|c| c.set(0));
-        emit_timestamp_run::<SampleRow, HistSampleRow>(&mut out, 1, &floats, &[], &mut run)
-            .expect("float-only run");
+        for row in &floats {
+            run.push_float(&mut out, row.unix_milli, row.value);
+        }
         assert_eq!(out.len(), distinct, "the rule's answer is unchanged");
         (RUN_SAMPLES_EXAMINED.with(Cell::get), out.len())
     }
@@ -9708,8 +9506,9 @@ mod timestamp_run_cost {
             let mut run = RunDedup::default();
             RUN_SAMPLES_EXAMINED.with(|c| c.set(0));
             let started = std::time::Instant::now();
-            emit_timestamp_run::<SampleRow, HistSampleRow>(&mut out, 1, &floats, &[], &mut run)
-                .expect("float-only run");
+            for row in &floats {
+                run.push_float(&mut out, row.unix_milli, row.value);
+            }
             let elapsed = started.elapsed();
             println!(
                 "TIMING n={run_len} elapsed={elapsed:?} samples_examined={}",
@@ -10484,17 +10283,80 @@ mod routed_form_tests {
     fn t62b_3_labels_come_from_where_the_form_says() {
         let rows = vec![label_row(7, &set("row7")), label_row(5, &set("row5"))];
         let given = || HashMap::from([(Fingerprint::from_raw(5), set("given5"))]);
-        assert_eq!(
-            routed_labels(&rows, LabelSource::List, given()),
-            given(),
-            "from the list"
-        );
+        let all = |from| {
+            let mut arrived = RoutedRows::default();
+            for row in rows.clone() {
+                arrived.push(row);
+            }
+            routed_labels(arrived.labels, from, given())
+        };
+        assert_eq!(all(LabelSource::List), given(), "from the list");
         let mut want = given();
         want.insert(Fingerprint::from_raw(7), set("row7"));
+        assert_eq!(all(LabelSource::Rows), want, "from the rows");
+    }
+
+    /// Issue #990: a routed statement's raw rows, floats and histograms
+    /// mixed, become its series; its histogram count is kept.
+    #[test]
+    fn a_routed_statement_keeps_its_raw_rows_as_samples() {
+        let labels = set("a");
+        let raw = |arm: u8, at_ms: i64, value: f64| RoutedRow {
+            arm,
+            time_or_count: at_ms,
+            last: value,
+            hists: Vec::new(),
+            ..label_row(7, &labels)
+        };
+        let hist = super::super::rollup::HistTuple {
+            schema: 0,
+            zero_threshold: 0.,
+            zero_count: 0,
+            count: 4,
+            sum: 5.,
+            pos_span_offsets: vec![0],
+            pos_span_lengths: vec![1],
+            pos_bucket_deltas: vec![4],
+            neg_span_offsets: vec![],
+            neg_span_lengths: vec![],
+            neg_bucket_deltas: vec![],
+            custom_values: vec![],
+            counter_reset_hint: 0,
+        };
+        let mut arrived = RoutedRows::default();
+        for row in [
+            raw(4, 1, 0.),
+            raw(3, 10, 1.5),
+            RoutedRow {
+                hists: vec![hist],
+                ..raw(1, 20, 0.)
+            },
+            raw(3, 20, 2.5),
+            raw(3, 30, -0.),
+        ] {
+            arrived.push(row);
+        }
+        assert_eq!(arrived.hist_n, 1);
+        let series = arrived.raw.finish(|_| Some(("m", &labels))).unwrap();
+        assert_eq!(series.len(), 1);
+        let got: Vec<(i64, Option<u64>, f64)> = series[0]
+            .samples
+            .iter()
+            .map(|sample| {
+                (
+                    sample.t_ms,
+                    sample.h.is_none().then(|| sample.v.to_bits()),
+                    sample.h.as_ref().map_or(0., |hist| hist.count),
+                )
+            })
+            .collect();
         assert_eq!(
-            routed_labels(&rows, LabelSource::Rows, given()),
-            want,
-            "from the rows"
+            got,
+            vec![
+                (10, Some(1.5f64.to_bits()), 0.),
+                (20, None, 4.),
+                (30, Some((-0.0f64).to_bits()), 0.),
+            ]
         );
     }
 

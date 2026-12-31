@@ -1244,6 +1244,7 @@ CREATE TABLE IF NOT EXISTS {{db}}.error_spans{{on_cluster}}
     org_id LowCardinality(String),
     trace_id FixedString(16) CODEC(ZSTD(1)),
     span_id FixedString(8) CODEC(ZSTD(1)),
+    parent_span_id FixedString(8) CODEC(ZSTD(1)),
     start_ns Int64 CODEC(Delta(8), ZSTD(1)),
     duration_ns Int64 CODEC(T64, ZSTD(1)),
     end_ns UInt64 CODEC(Delta(8), ZSTD(1)),
@@ -1269,7 +1270,7 @@ TTL toDateTime(least(intDiv(start_ns, 1000000000) + ({{retention_days}} * 86400)
 --@cluster SETTINGS fsync_after_insert = 1, fsync_directories = 1;
 
 CREATE MATERIALIZED VIEW {{db}}.error_spans_mv{{on_cluster}} TO {{db}}.error_spans{{route_suffix}}
-AS SELECT org_id, trace_id, span_id, start_ns, duration_ns, end_ns, service, service_type, resource_id, name, kind,
+AS SELECT org_id, trace_id, span_id, parent_span_id, start_ns, duration_ns, end_ns, service, service_type, resource_id, name, kind,
           status_code, status_message
 FROM {{db}}.trace_landing
 WHERE row_kind = 0 AND status_code = 2;

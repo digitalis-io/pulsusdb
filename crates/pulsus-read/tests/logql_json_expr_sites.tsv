@@ -429,9 +429,9 @@ Site	Literal	crates/pulsus-read/tests/query_log_gates.rs:6505	-	-	latency	accept
 Site	Literal	crates/pulsus-read/tests/query_log_gates.rs:6523	-	-	latency	accept	accept	-	-	
 Site	Literal	crates/pulsus-server/tests/categorize_labels_differential.rs:203	-	-	lvl	accept	accept	-	-	
 Site	Literal	crates/pulsus-server/tests/categorize_labels_differential.rs:203	-	-	tid	accept	accept	-	-	
-Site	Literal	docs/api.md:589	-	-	path	accept	accept	-	-	
-Site	Literal	docs/api.md:598	-	-	latency	accept	accept	-	-	
-Site	Literal	docs/api.md:601	-	-	latency	accept	accept	-	-	
+Site	Literal	docs/api.md:590	-	-	path	accept	accept	-	-	
+Site	Literal	docs/api.md:599	-	-	latency	accept	accept	-	-	
+Site	Literal	docs/api.md:602	-	-	latency	accept	accept	-	-	
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:2689	-	-	a	accept	accept	-	-	
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:2690	-	-	o	accept	accept	-	-	
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:2692	-	-	a	accept	accept	-	-	
