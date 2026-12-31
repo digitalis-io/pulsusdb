@@ -117,10 +117,10 @@ fn kw(name: &str) -> String {
 /// fold).
 fn is_kw(name: &str, want: &str) -> bool {
     debug_assert_eq!(want, want.to_ascii_lowercase(), "keyword must be lowercase");
-    let mut n = name.chars();
-    let mut w = want.chars();
+    let mut name_chars = name.chars();
+    let mut want_chars = want.chars();
     loop {
-        match (n.next(), w.next()) {
+        match (name_chars.next(), want_chars.next()) {
             (None, None) => return true,
             (Some(a), Some(b)) if crate::unicode_ident::fold_keyword_char(a) == b => {}
             _ => return false,
@@ -742,8 +742,8 @@ fn parse_pipe_stage(cursor: &mut Cursor<'_>) -> Result<Stage, LogQlError> {
             }
             "pattern" => {
                 cursor.advance();
-                let (p, _) = cursor.expect_string()?;
-                Ok(Stage::Parser(ParserStage::Pattern(p)))
+                let (pattern, _) = cursor.expect_string()?;
+                Ok(Stage::Parser(ParserStage::Pattern(pattern)))
             }
             "line_format" => {
                 cursor.advance();
@@ -1037,7 +1037,10 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
     enum OpForms {
         /// `=`/`!=`: legal with both a string RHS (matcher) and a numeric
         /// RHS (comparison).
-        Both { m: MatchOp, c: CompareOp },
+        Both {
+            match_op: MatchOp,
+            compare_op: CompareOp,
+        },
         /// `=~`/`!~`: string RHS only.
         StringOnly(MatchOp),
         /// `==`/`>`/`>=`/`<`/`<=`: numeric RHS only.
@@ -1046,12 +1049,12 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
 
     let forms = match op_tok.kind {
         TokenKind::Eq => OpForms::Both {
-            m: MatchOp::Eq,
-            c: CompareOp::Eq,
+            match_op: MatchOp::Eq,
+            compare_op: CompareOp::Eq,
         },
         TokenKind::Neq => OpForms::Both {
-            m: MatchOp::Neq,
-            c: CompareOp::Neq,
+            match_op: MatchOp::Neq,
+            compare_op: CompareOp::Neq,
         },
         TokenKind::Re => OpForms::StringOnly(MatchOp::Re),
         TokenKind::Nre => OpForms::StringOnly(MatchOp::Nre),
@@ -1110,10 +1113,17 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
     };
 
     match forms {
-        OpForms::Both { m, c } => match &rhs_tok.kind {
+        OpForms::Both {
+            match_op,
+            compare_op,
+        } => match &rhs_tok.kind {
             TokenKind::String(_) => {
                 let (value, _) = cursor.expect_string()?;
-                Ok(LabelFilterExpr::Match(Matcher { name, op: m, value }))
+                Ok(LabelFilterExpr::Match(Matcher {
+                    name,
+                    op: match_op,
+                    value,
+                }))
             }
             // `name = ip("…")` / `name != ip("…")` (M8-LQ2 `labelfilter.ip`).
             // Only `=`/`!=` accept an `ip()` RHS; `=~`/`!~`/numeric ops keep
@@ -1128,12 +1138,16 @@ fn parse_label_filter_predicate(cursor: &mut Cursor<'_>) -> Result<LabelFilterEx
                 Ok(LabelFilterExpr::Ip {
                     name,
                     value,
-                    negated: matches!(m, MatchOp::Neq),
+                    negated: matches!(match_op, MatchOp::Neq),
                 })
             }
             _ => {
                 let rhs = numeric_rhs(cursor)?;
-                Ok(LabelFilterExpr::Compare { name, op: c, rhs })
+                Ok(LabelFilterExpr::Compare {
+                    name,
+                    op: compare_op,
+                    rhs,
+                })
             }
         },
         OpForms::StringOnly(m) => {
@@ -1783,7 +1797,7 @@ mod tests {
         let src = include_str!("parser.rs");
         let mut offenders = Vec::new();
         let mut found = 0usize;
-        for (n, line) in src.lines().enumerate() {
+        for (line_index, line) in src.lines().enumerate() {
             // Strip comments first: this very test documents the shape
             // `is_kw(..., "By")` in prose, and a census that flagged its
             // own documentation would be noise, not a finding.
@@ -1798,7 +1812,7 @@ mod tests {
                 let literal = &after[..close];
                 found += 1;
                 if literal != literal.to_ascii_lowercase() {
-                    offenders.push(format!("{}: is_kw(..., {literal:?})", n + 1));
+                    offenders.push(format!("{}: is_kw(..., {literal:?})", line_index + 1));
                 }
                 rest = &after[close + 1..];
             }

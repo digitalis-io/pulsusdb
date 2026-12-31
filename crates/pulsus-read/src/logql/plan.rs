@@ -175,9 +175,9 @@ impl LabelReplaceSpec {
         // Issue #291: routed through the shared compile budget. The
         // message prefix and the WRAPPED-form reporting are unchanged —
         // `RegexCompileError::Display` renders the engine error verbatim.
-        let re = pulsus_re2::compile_user_regex_anchored(&translated).map_err(|e| {
+        let re = pulsus_re2::compile_user_regex_anchored(&translated).map_err(|error| {
             ReadError::PipelineInvalid {
-                reason: format!("invalid regex in label_replace: {e}"),
+                reason: format!("invalid regex in label_replace: {error}"),
             }
         })?;
         Ok(LabelReplaceSpec {
@@ -555,7 +555,7 @@ impl MetricNode {
     /// same nodes in the same order the recursion did, so the leaf
     /// sequence is unchanged.
     fn collect_leaves<'a>(&'a self, out: &mut Vec<&'a MetricPlan>) {
-        walk::preorder::<MetricNodeScc>(self, |n| match n {
+        walk::preorder::<MetricNodeScc>(self, |node| match node {
             MetricNode::Leaf(mp) => out.push(mp),
             MetricNode::Scalar(_) => {}
             // A `vector(n)` literal is series-producing but reads no DB
@@ -582,7 +582,7 @@ impl MetricNode {
     /// short-circuit the `||` gave is preserved — the walk stops at the
     /// first series-producing node.
     pub fn produces_series(&self) -> bool {
-        walk::find_preorder::<MetricNodeScc, ()>(self, |n| match n {
+        walk::find_preorder::<MetricNodeScc, ()>(self, |node| match node {
             MetricNode::Leaf(_) | MetricNode::VectorLit { .. } | MetricNode::Variants { .. } => {
                 ControlFlow::Break(())
             }
@@ -621,43 +621,43 @@ impl walk::Scc for MetricNodeScc {
     type Val = MetricNode;
 
     #[inline]
-    fn wrap<'a>(n: &'a MetricNode) -> walk::Ref<'a, MetricNode>
+    fn wrap<'a>(node: &'a MetricNode) -> walk::Ref<'a, MetricNode>
     where
         Self: 'a,
     {
-        walk::Ref::new(n)
+        walk::Ref::new(node)
     }
 
     #[inline]
-    fn open<'a>(r: walk::Ref<'a, MetricNode>, w: &walk::Walk) -> &'a MetricNode
+    fn open<'a>(node_ref: walk::Ref<'a, MetricNode>, walker: &walk::Walk) -> &'a MetricNode
     where
         Self: 'a,
     {
-        r.open(w)
+        node_ref.open(walker)
     }
 
     #[inline]
-    fn open_slot<'a>(s: walk::Slot<'a, MetricNode>, w: &walk::Walk) -> &'a mut MetricNode
+    fn open_slot<'a>(slot: walk::Slot<'a, MetricNode>, walker: &walk::Walk) -> &'a mut MetricNode
     where
         Self: 'a,
     {
-        s.open(w)
+        slot.open(walker)
     }
 
     #[inline]
-    fn slot_node_ref<'x>(s: &'x &mut MetricNode) -> &'x MetricNode
+    fn slot_node_ref<'x>(slot: &'x &mut MetricNode) -> &'x MetricNode
     where
         Self: 'x,
     {
-        s
+        slot
     }
 
     #[inline]
-    fn child<'a>(n: &'a MetricNode, i: usize) -> Option<walk::Ref<'a, MetricNode>>
+    fn child<'a>(node: &'a MetricNode, i: usize) -> Option<walk::Ref<'a, MetricNode>>
     where
         Self: 'a,
     {
-        match n {
+        match node {
             MetricNode::Leaf(_)
             | MetricNode::Scalar(_)
             | MetricNode::VectorLit { .. }
@@ -678,8 +678,8 @@ impl walk::Scc for MetricNodeScc {
         }
     }
 
-    fn shallow_eq(a: &MetricNode, b: &MetricNode) -> bool {
-        match (a, b) {
+    fn shallow_eq(left: &MetricNode, right: &MetricNode) -> bool {
+        match (left, right) {
             (MetricNode::Leaf(a), MetricNode::Leaf(b)) => a == b,
             (MetricNode::Scalar(a), MetricNode::Scalar(b)) => a == b,
             (
@@ -735,8 +735,8 @@ impl walk::Scc for MetricNodeScc {
         }
     }
 
-    fn rebuild(n: &MetricNode, kids: &mut Vec<MetricNode>) -> MetricNode {
-        match n {
+    fn rebuild(node: &MetricNode, kids: &mut Vec<MetricNode>) -> MetricNode {
+        match node {
             MetricNode::Leaf(mp) => MetricNode::Leaf(mp.clone()),
             MetricNode::Scalar(v) => MetricNode::Scalar(*v),
             MetricNode::VectorLit { value, window } => MetricNode::VectorLit {
@@ -780,8 +780,8 @@ impl walk::Scc for MetricNodeScc {
         }
     }
 
-    fn take_own_fields(s: &mut &mut MetricNode) {
-        match &mut **s {
+    fn take_own_fields(slot: &mut &mut MetricNode) {
+        match &mut **slot {
             MetricNode::Leaf(_)
             | MetricNode::Scalar(_)
             | MetricNode::VectorLit { .. }
@@ -799,8 +799,8 @@ impl walk::Scc for MetricNodeScc {
         }
     }
 
-    fn steal_children(s: &mut &mut MetricNode, out: &mut walk::ChunkStack<MetricNode>) {
-        match &mut **s {
+    fn steal_children(slot: &mut &mut MetricNode, out: &mut walk::ChunkStack<MetricNode>) {
+        match &mut **slot {
             MetricNode::Leaf(_)
             | MetricNode::Scalar(_)
             | MetricNode::VectorLit { .. }
@@ -820,13 +820,13 @@ impl walk::Scc for MetricNodeScc {
     }
 
     #[inline]
-    fn val_ref(v: &MetricNode) -> walk::Ref<'_, MetricNode> {
-        walk::Ref::new(v)
+    fn val_ref(value: &MetricNode) -> walk::Ref<'_, MetricNode> {
+        walk::Ref::new(value)
     }
 
     #[inline]
-    fn val_slot(v: &mut MetricNode) -> walk::Slot<'_, MetricNode> {
-        walk::Slot::new(v)
+    fn val_slot(value: &mut MetricNode) -> walk::Slot<'_, MetricNode> {
+        walk::Slot::new(value)
     }
 }
 
@@ -867,8 +867,8 @@ pub(crate) fn metric_node_postorder_charged<'a>(
 pub(crate) fn postorder_peak(nodes: Vec<&MetricNode>) -> (Vec<&MetricNode>, usize) {
     let mut live = 0usize;
     let mut peak = 0usize;
-    for n in &nodes {
-        let arity = walk::arity::<MetricNodeScc>(n);
+    for node in &nodes {
+        let arity = walk::arity::<MetricNodeScc>(node);
         live -= arity;
         live += 1;
         peak = peak.max(live);
@@ -907,7 +907,7 @@ impl fmt::Debug for MetricNode {
     /// Byte-equivalent to the deleted `#[derive(Debug)]` in both modes.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let alt = f.alternate();
-        walk::emit::<MetricNodeScc, fmt::Error>(self, |n, step, level| match n {
+        walk::emit::<MetricNodeScc, fmt::Error>(self, |node, step, level| match node {
             MetricNode::Leaf(mp) => {
                 walk::dbg_open_tuple(f, "Leaf", alt, level)?;
                 walk::dbg_own(f, mp, alt, level + 1)?;
@@ -1054,11 +1054,11 @@ pub struct ProbePlan {
 
 /// Plans `expr` into a [`Plan`]. See the module docs for the two-phase
 /// split with stage 2/3 SQL generation.
-pub fn plan(expr: &Expr, p: &QueryParams, ctx: &PlanCtx<'_>) -> Result<Plan, ReadError> {
-    check_query_span(p)?;
+pub fn plan(expr: &Expr, params: &QueryParams, ctx: &PlanCtx<'_>) -> Result<Plan, ReadError> {
+    check_query_span(params)?;
     match expr {
-        Expr::Log(log_expr) => Ok(Plan::Streams(streams_plan(log_expr, p, ctx)?)),
-        Expr::Metric(metric_expr) => plan_metric_expr(metric_expr, p, ctx),
+        Expr::Log(log_expr) => Ok(Plan::Streams(streams_plan(log_expr, params, ctx)?)),
+        Expr::Metric(metric_expr) => plan_metric_expr(metric_expr, params, ctx),
     }
 }
 
@@ -1078,10 +1078,10 @@ pub fn plan(expr: &Expr, p: &QueryParams, ctx: &PlanCtx<'_>) -> Result<Plan, Rea
 /// is left alone here (an empty grid, handled downstream); only the
 /// MAGNITUDE is bounded, computed in `i128` so the subtraction cannot
 /// overflow before it is judged.
-fn check_query_span(p: &QueryParams) -> Result<(), ReadError> {
+fn check_query_span(params: &QueryParams) -> Result<(), ReadError> {
     let QuerySpec::Range {
         start_ns, end_ns, ..
-    } = p.spec
+    } = params.spec
     else {
         return Ok(());
     };
@@ -1124,12 +1124,12 @@ pub fn check_query_span_ns(start_ns: i64, end_ns: i64) -> Result<(), ReadError> 
 /// (issue M6-10).
 fn plan_metric_expr(
     metric_expr: &MetricExpr,
-    p: &QueryParams,
+    params: &QueryParams,
     ctx: &PlanCtx<'_>,
 ) -> Result<Plan, ReadError> {
     let (base, _) = unwrap_vector_aggs(metric_expr);
     match base {
-        MetricExpr::Range { .. } => Ok(Plan::Metric(metric_plan(metric_expr, p, ctx, false)?)),
+        MetricExpr::Range { .. } => Ok(Plan::Metric(metric_plan(metric_expr, params, ctx, false)?)),
         _ => {
             // The step-domain guard normally lives in `metric_plan` (run per
             // leaf); a leaf-LESS tree (`2 + 2`, `vector(1)`) has no leaf to
@@ -1138,13 +1138,17 @@ fn plan_metric_expr(
             // `materialize_vector_lit`'s grid math unvalidated (issue #227
             // review round 2). A zero step keeps its dedicated `InvalidStep`
             // error for request-shape consistency.
-            if let QuerySpec::Range { step_ns, .. } = p.spec {
+            if let QuerySpec::Range { step_ns, .. } = params.spec {
                 if step_ns == 0 {
                     return Err(ReadError::InvalidStep);
                 }
                 validate_duration_ns(step_ns, "step")?;
             }
-            Ok(Plan::MetricBinary(build_metric_node(metric_expr, p, ctx)?))
+            Ok(Plan::MetricBinary(build_metric_node(
+                metric_expr,
+                params,
+                ctx,
+            )?))
         }
     }
 }
@@ -1189,11 +1193,11 @@ pub(crate) enum PlanOp {
 /// emitted program. Neither costs a machine-stack frame per node.
 fn build_metric_node(
     metric_expr: &MetricExpr,
-    p: &QueryParams,
+    params: &QueryParams,
     ctx: &PlanCtx<'_>,
 ) -> Result<MetricNode, ReadError> {
     let mut ops: Vec<PlanOp> = Vec::new();
-    match emit_plan_ops(metric_expr, p, ctx, &mut ops) {
+    match emit_plan_ops(metric_expr, params, ctx, &mut ops) {
         Some(err) => Err(err),
         None => fold_plan_ops(ops),
     }
@@ -1216,24 +1220,24 @@ fn build_metric_node(
 /// its layers are already collected) or the chain's base, which flushes.
 fn emit_plan_ops(
     root: &MetricExpr,
-    p: &QueryParams,
+    params: &QueryParams,
     ctx: &PlanCtx<'_>,
     ops: &mut Vec<PlanOp>,
 ) -> Option<ReadError> {
-    let is_range = matches!(p.spec, QuerySpec::Range { .. });
+    let is_range = matches!(params.spec, QuerySpec::Range { .. });
     let mut pending_aggs: Vec<RawVectorAggSpec<'_>> = Vec::new();
 
     walk::find_preorder::<pulsus_logql::MetricScc, ReadError>(
         pulsus_logql::MeNode::Expr(root),
-        |n| {
-            let expr = match n {
+        |node| {
+            let expr = match node {
                 pulsus_logql::MeNode::Expr(e) => e,
                 // Reached ONLY as the sole child of
                 // `MetricExpr::Variants`, whose arm descends one link
                 // rather than reaching into the slot itself — which is
                 // why this walk needs no child accessor of its own.
                 pulsus_logql::MeNode::Var(v) => {
-                    return match build_variants_node(v, p, ctx) {
+                    return match build_variants_node(v, params, ctx) {
                         Ok(node) => {
                             ops.push(PlanOp::Node(node));
                             ControlFlow::Continue(walk::Step::Prune)
@@ -1252,7 +1256,7 @@ fn emit_plan_ops(
                         MetricExpr::Range { .. } => {
                             // The whole chain plans as one ordinary leaf.
                             pending_aggs.clear();
-                            return match metric_plan(expr, p, ctx, false) {
+                            return match metric_plan(expr, params, ctx, false) {
                                 Ok(mp) => {
                                     ops.push(PlanOp::Node(MetricNode::Leaf(Box::new(mp))));
                                     ControlFlow::Continue(walk::Step::Prune)
@@ -1301,7 +1305,7 @@ fn emit_plan_ops(
                         Ok(v) => v,
                         Err(err) => return ControlFlow::Break(err),
                     };
-                    match window_from(p) {
+                    match window_from(params) {
                         Ok(window) => {
                             ops.push(PlanOp::Node(MetricNode::VectorLit { value, window }));
                             ControlFlow::Continue(walk::Step::Prune)
@@ -1326,7 +1330,7 @@ fn emit_plan_ops(
                     });
                     ControlFlow::Continue(walk::Step::Descend)
                 }
-                MetricExpr::Range { .. } => match metric_plan(expr, p, ctx, false) {
+                MetricExpr::Range { .. } => match metric_plan(expr, params, ctx, false) {
                     Ok(mp) => {
                         ops.push(PlanOp::Node(MetricNode::Leaf(Box::new(mp))));
                         ControlFlow::Continue(walk::Step::Prune)
@@ -1467,11 +1471,11 @@ fn pop_operand(vals: &mut Vec<(MetricNode, bool)>) -> (MetricNode, bool) {
 /// is `step_ns: None` (a single `{} => n` sample), range carries the
 /// spec's `start_ns`/`end_ns`/`step_ns` so exec materializes the constant
 /// `{}` matrix on the shared bucket grid.
-fn window_from(p: &QueryParams) -> Result<GridWindow, ReadError> {
+fn window_from(params: &QueryParams) -> Result<GridWindow, ReadError> {
     // A `vector(n)` literal has no `[range]`; its constant `{}` series is
     // emitted at every start-anchored grid point regardless of window, so
     // `range_ns` is immaterial (0).
-    match p.spec {
+    match params.spec {
         QuerySpec::Instant { at_ns } => Ok(GridWindow {
             start_ns: at_ns,
             end_ns: at_ns,
@@ -1588,7 +1592,7 @@ fn parse_vector_agg_params(
 ///   probe `zz_print_dedup_grouping_timings` reproduces the
 ///   measurement; it prints, and never asserts wall time (CI gates stay
 ///   scale-invariant).
-fn dedup_grouping(mut g: Grouping) -> Grouping {
+fn dedup_grouping(mut grouping: Grouping) -> Grouping {
     /// ≤ 16 names ⇒ ≤ 120 short-string comparisons — cheaper than one
     /// hash-set allocation, and allocation-free where the alloc gates
     /// look.
@@ -1596,44 +1600,44 @@ fn dedup_grouping(mut g: Grouping) -> Grouping {
     fn first_occurrence_before(labels: &[String], i: usize) -> bool {
         labels[..i].iter().any(|l| *l == labels[i])
     }
-    if g.labels.len() <= DEDUP_LINEAR_SCAN_MAX {
-        if !(0..g.labels.len()).any(|i| first_occurrence_before(&g.labels, i)) {
-            return g;
+    if grouping.labels.len() <= DEDUP_LINEAR_SCAN_MAX {
+        if !(0..grouping.labels.len()).any(|i| first_occurrence_before(&grouping.labels, i)) {
+            return grouping;
         }
         let mut i = 0;
-        while i < g.labels.len() {
-            if first_occurrence_before(&g.labels, i) {
-                g.labels.remove(i);
+        while i < grouping.labels.len() {
+            if first_occurrence_before(&grouping.labels, i) {
+                grouping.labels.remove(i);
             } else {
                 i += 1;
             }
         }
-        return g;
+        return grouping;
     }
     // The big-list tier: one keep-mask pass over a borrowed set (no
     // per-name clones), then an order-preserving in-place retain.
-    let mut keep = Vec::with_capacity(g.labels.len());
+    let mut keep = Vec::with_capacity(grouping.labels.len());
     {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(g.labels.len());
-        for name in &g.labels {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(grouping.labels.len());
+        for name in &grouping.labels {
             keep.push(seen.insert(name.as_str()));
         }
     }
     if keep.iter().all(|k| *k) {
-        return g;
+        return grouping;
     }
     let mut kept = keep.iter();
-    g.labels.retain(|_| *kept.next().unwrap_or(&false));
-    g
+    grouping.labels.retain(|_| *kept.next().unwrap_or(&false));
+    grouping
 }
 
 fn streams_plan(
     log_expr: &LogExpr,
-    p: &QueryParams,
+    params: &QueryParams,
     ctx: &PlanCtx<'_>,
 ) -> Result<StreamsPlan, ReadError> {
     let log_expr: &LogExpr = &*effective_log_expr(log_expr)?;
-    let (start_ns, end_ns) = window_bounds_for_streams(&p.spec);
+    let (start_ns, end_ns) = window_bounds_for_streams(&params.spec);
     let normalized = normalize_matchers(&log_expr.selector)?;
     let months = months_overlapping(start_ns, end_ns);
     let stage1_sql = super::sql::stage1(
@@ -1660,7 +1664,7 @@ fn streams_plan(
     }
 
     let line_filters = compile_line_filters(&log_expr.pipeline)?;
-    let result_limit = p.limit;
+    let result_limit = params.limit;
     let fetch_until_limit = has_unpushed_dropping_stage(&log_expr.pipeline);
     let scan_limit = if fetch_until_limit {
         result_limit.saturating_mul(ctx.pipeline_scan_factor)
@@ -1674,7 +1678,7 @@ fn streams_plan(
         samples_table: ctx.samples.to_string(),
         start_ns,
         end_ns,
-        direction: p.direction,
+        direction: params.direction,
         scan_limit,
         result_limit,
         fetch_until_limit,
@@ -1959,7 +1963,7 @@ pub(in crate::logql) fn json_count_route(
         let Stage::LabelFilter(expr) = stage else {
             return None;
         };
-        pulsus_logql::for_each_label_filter(expr, |e| match e {
+        pulsus_logql::for_each_label_filter(expr, |filter| match filter {
             LabelFilterExpr::Match(m) => filter_names.push(m.name.clone()),
             LabelFilterExpr::Compare { name, .. } | LabelFilterExpr::Ip { name, .. } => {
                 filter_names.push(name.clone())
@@ -1990,19 +1994,19 @@ pub(in crate::logql) fn json_count_route(
             form: sql::UnwrapForm::Bare,
             keys: names
                 .into_iter()
-                .map(|n| sql::UnwrapKeyLabel {
-                    label: n.clone(),
-                    source: n,
+                .map(|name| sql::UnwrapKeyLabel {
+                    label: name.clone(),
+                    source: name,
                 })
                 .collect(),
         });
     }
     let mut keys: Vec<sql::UnwrapKeyLabel> = Vec::new();
-    for e in extractions {
-        if is_reserved_key_name(&e.label) {
+    for extraction in extractions {
+        if is_reserved_key_name(&extraction.label) {
             return None;
         }
-        let segs = super::json_expr::parse_json_expr(&e.expression).ok()?;
+        let segs = super::json_expr::parse_json_expr(&extraction.expression).ok()?;
         let [super::pipeline::JsonPathSeg::Field(source)] = segs.as_slice() else {
             return None;
         };
@@ -2010,15 +2014,16 @@ pub(in crate::logql) fn json_count_route(
             return None;
         }
         keys.push(sql::UnwrapKeyLabel {
-            label: e.label.clone(),
+            label: extraction.label.clone(),
             source: source.clone(),
         });
     }
     let mut destinations: Vec<&str> = keys.iter().map(|k| k.label.as_str()).collect();
     destinations.sort_unstable();
-    for (i, d) in destinations.iter().enumerate() {
-        let renamed = format!("{d}_extracted");
-        if destinations[i + 1..].iter().any(|o| o == d) || destinations.contains(&renamed.as_str())
+    for (i, destination) in destinations.iter().enumerate() {
+        let renamed = format!("{destination}_extracted");
+        if destinations[i + 1..].iter().any(|o| o == destination)
+            || destinations.contains(&renamed.as_str())
         {
             return None;
         }
@@ -2077,7 +2082,7 @@ pub(in crate::logql) fn logfmt_count_route(
         for stage in after {
             match stage {
                 Stage::LabelFilter(expr) => {
-                    pulsus_logql::for_each_label_filter(expr, |e| match e {
+                    pulsus_logql::for_each_label_filter(expr, |filter| match filter {
                         LabelFilterExpr::Match(m) => names.push(m.name.clone()),
                         LabelFilterExpr::Compare { name, .. }
                         | LabelFilterExpr::Ip { name, .. } => names.push(name.clone()),
@@ -2099,9 +2104,9 @@ pub(in crate::logql) fn logfmt_count_route(
         // The targeted parser reads a field only when its sanitised key is a
         // source or a destination (`logfmt_target_for`), so no other field
         // can set a label, whatever the later stages read.
-        for e in extractions {
-            names.push(e.label.clone());
-            names.push(super::logfmt_expr::parse_logfmt_expr(&e.expression).ok()?);
+        for extraction in extractions {
+            names.push(extraction.label.clone());
+            names.push(super::logfmt_expr::parse_logfmt_expr(&extraction.expression).ok()?);
         }
     }
     names.sort_unstable();
@@ -2216,8 +2221,8 @@ fn reduced_unwrap_route(
         Some("bytes") => sql::UnwrapConversion::Bytes,
         Some(_) => return None,
     };
-    let x = unwrap.label.as_str();
-    if is_reserved_key_name(x) || x.ends_with("_extracted") {
+    let unwrap_label = unwrap.label.as_str();
+    if is_reserved_key_name(unwrap_label) || unwrap_label.ends_with("_extracted") {
         return None;
     }
     let named = match grouping {
@@ -2226,7 +2231,7 @@ fn reduced_unwrap_route(
     };
     if named
         .iter()
-        .any(|n| n == x || is_reserved_key_name(n) || n.ends_with("_extracted"))
+        .any(|n| n == unwrap_label || is_reserved_key_name(n) || n.ends_with("_extracted"))
     {
         return None;
     }
@@ -2234,21 +2239,21 @@ fn reduced_unwrap_route(
         Some(RangeGrouping::Singleton) => sql::KeyMode::Keep(Vec::new()),
         Some(RangeGrouping::By(l)) => sql::KeyMode::Keep(l.clone()),
         None | Some(RangeGrouping::Without(_)) => {
-            let mut e: Vec<String> = named.to_vec();
-            e.push(x.to_string());
-            e.sort_unstable();
-            e.dedup();
-            sql::KeyMode::Drop(e)
+            let mut excluded: Vec<String> = named.to_vec();
+            excluded.push(unwrap_label.to_string());
+            excluded.sort_unstable();
+            excluded.dedup();
+            sql::KeyMode::Drop(excluded)
         }
     };
     let parser = match parser_stage {
-        Some(stage) => Some(reduced_parser(stage, x, &mode)?),
+        Some(stage) => Some(reduced_parser(stage, unwrap_label, &mode)?),
         None => None,
     };
     let lowered = metadata_filter_flags(pipeline);
     for (i, expr) in &filters {
         let mut names: Vec<&str> = Vec::new();
-        pulsus_logql::for_each_label_filter(expr, |e| match e {
+        pulsus_logql::for_each_label_filter(expr, |filter| match filter {
             LabelFilterExpr::Match(m) => names.push(m.name.as_str()),
             LabelFilterExpr::Compare { name, .. } | LabelFilterExpr::Ip { name, .. } => {
                 names.push(name.as_str())
@@ -2261,9 +2266,9 @@ fn reduced_unwrap_route(
         if lowered[*i] {
             continue;
         }
-        let in_key = |n: &str| match &mode {
-            sql::KeyMode::Keep(l) => n == ERROR_LABEL || l.iter().any(|k| k == n),
-            sql::KeyMode::Drop(_) => n != x && !named.iter().any(|k| k == n),
+        let in_key = |name: &str| match &mode {
+            sql::KeyMode::Keep(l) => name == ERROR_LABEL || l.iter().any(|k| k == name),
+            sql::KeyMode::Drop(_) => name != unwrap_label && !named.iter().any(|k| k == name),
         };
         if !names.iter().all(|n| in_key(n)) {
             return None;
@@ -2278,7 +2283,7 @@ fn reduced_unwrap_route(
     Some(sql::ReducedUnwrap {
         reducer: op,
         quantile,
-        label: x.to_string(),
+        label: unwrap_label.to_string(),
         conversion,
         mode,
         key_stages,
@@ -2311,7 +2316,11 @@ fn reduced_unwrap_route(
 /// never                    a reserved or repeated destination; a key of pk that is
 ///                          x's source; an expression the count routes do not lower
 /// ```
-fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<sql::ReducedParser> {
+fn reduced_parser(
+    stage: &ParserStage,
+    unwrap_label: &str,
+    mode: &sql::KeyMode,
+) -> Option<sql::ReducedParser> {
     let keep: Option<&[String]> = match mode {
         sql::KeyMode::Keep(l) => Some(l.as_slice()),
         sql::KeyMode::Drop(_) => None,
@@ -2319,7 +2328,7 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
     // A name the key holds: in `L` (keep mode), or any but `x` (drop mode).
     let in_pk = |label: &str| match keep {
         Some(l) => l.iter().any(|n| n == label),
-        None => label != x,
+        None => label != unwrap_label,
     };
     let sanitised = |name: &str| {
         if super::pipeline::key_needs_sanitizing(name) {
@@ -2330,17 +2339,17 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
     };
     match stage {
         ParserStage::Json { extractions } if extractions.is_empty() => {
-            let l = keep?;
+            let kept = keep?;
             Some(sql::ReducedParser::Json {
                 form: sql::UnwrapForm::Bare,
-                keys: l
+                keys: kept
                     .iter()
-                    .map(|n| sql::UnwrapKeyLabel {
-                        label: n.clone(),
-                        source: n.clone(),
+                    .map(|name| sql::UnwrapKeyLabel {
+                        label: name.clone(),
+                        source: name.clone(),
                     })
                     .collect(),
-                x_path: vec![x.to_string()],
+                x_path: vec![unwrap_label.to_string()],
             })
         }
         ParserStage::Json { extractions } => {
@@ -2350,9 +2359,9 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
                 return None;
             }
             destinations.sort_unstable();
-            for (i, d) in destinations.iter().enumerate() {
-                let renamed = format!("{d}_extracted");
-                if destinations[i + 1..].iter().any(|o| o == d)
+            for (i, destination) in destinations.iter().enumerate() {
+                let renamed = format!("{destination}_extracted");
+                if destinations[i + 1..].iter().any(|o| o == destination)
                     || destinations.contains(&renamed.as_str())
                 {
                     return None;
@@ -2367,16 +2376,21 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
                     })
                     .collect()
             };
-            let x_path = field_path(&extractions.iter().find(|e| e.label == x)?.expression)?;
+            let x_path = field_path(
+                &extractions
+                    .iter()
+                    .find(|e| e.label == unwrap_label)?
+                    .expression,
+            )?;
             if x_path.is_empty() {
                 return None;
             }
             let mut keys = Vec::new();
-            for e in extractions
+            for extraction in extractions
                 .iter()
-                .filter(|e| e.label != x && in_pk(&e.label))
+                .filter(|e| e.label != unwrap_label && in_pk(&e.label))
             {
-                let path = field_path(&e.expression)?;
+                let path = field_path(&extraction.expression)?;
                 let [source] = path.as_slice() else {
                     return None;
                 };
@@ -2384,7 +2398,7 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
                     return None;
                 }
                 keys.push(sql::UnwrapKeyLabel {
-                    label: e.label.clone(),
+                    label: extraction.label.clone(),
                     source: source.clone(),
                 });
             }
@@ -2395,22 +2409,22 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
             })
         }
         ParserStage::Logfmt { extractions, .. } if extractions.is_empty() => {
-            let l = keep?;
+            let kept = keep?;
             Some(sql::ReducedParser::Logfmt {
-                names: l.to_vec(),
-                x_source: x.to_string(),
+                names: kept.to_vec(),
+                x_source: unwrap_label.to_string(),
                 x_destination: None,
             })
         }
         ParserStage::Logfmt { extractions, .. } => {
             let mut sourced: Vec<(&str, String)> = Vec::new();
-            for e in extractions {
+            for extraction in extractions {
                 sourced.push((
-                    e.label.as_str(),
-                    super::logfmt_expr::parse_logfmt_expr(&e.expression).ok()?,
+                    extraction.label.as_str(),
+                    super::logfmt_expr::parse_logfmt_expr(&extraction.expression).ok()?,
                 ));
             }
-            let mut xs = sourced.iter().filter(|(d, _)| *d == x);
+            let mut xs = sourced.iter().filter(|(d, _)| *d == unwrap_label);
             let (_, x_source) = xs.next()?;
             if xs.next().is_some()
                 || sanitised(x_source) != *x_source
@@ -2421,12 +2435,12 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
                 return None;
             }
             let mut names: Vec<String> = Vec::new();
-            for (d, src) in sourced.iter().filter(|(d, _)| *d != x) {
-                if *src == *x_source || *d == x_source.as_str() {
+            for (destination, src) in sourced.iter().filter(|(d, _)| *d != unwrap_label) {
+                if *src == *x_source || *destination == x_source.as_str() {
                     return None;
                 }
-                if in_pk(d) {
-                    names.push(d.to_string());
+                if in_pk(destination) {
+                    names.push(destination.to_string());
                     names.push(src.clone());
                 }
             }
@@ -2435,7 +2449,7 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
             Some(sql::ReducedParser::Logfmt {
                 names,
                 x_source: x_source.clone(),
-                x_destination: Some(x.to_string()),
+                x_destination: Some(unwrap_label.to_string()),
             })
         }
         ParserStage::Regexp(pattern) | ParserStage::Pattern(pattern) => {
@@ -2464,10 +2478,10 @@ fn reduced_parser(stage: &ParserStage, x: &str, mode: &sql::KeyMode) -> Option<s
                     )
                 }
             };
-            let x_index = named.iter().find(|(n, _)| sanitised(n) == x)?.1;
+            let x_index = named.iter().find(|(n, _)| sanitised(n) == unwrap_label)?.1;
             let groups = named
                 .into_iter()
-                .filter(|(n, _)| sanitised(n) != x && in_pk(&sanitised(n)))
+                .filter(|(n, _)| sanitised(n) != unwrap_label && in_pk(&sanitised(n)))
                 .collect();
             Some(sql::ReducedParser::Capture {
                 parser,
@@ -2503,7 +2517,7 @@ pub(in crate::logql) fn range_step_rules(
     own: Option<&RangeGrouping>,
     vector_aggs: &[VectorAggSpec],
 ) -> RangeStepRules {
-    let unwrap_label = pipeline.iter().find_map(|s| match s {
+    let unwrap_label = pipeline.iter().find_map(|stage| match stage {
         Stage::Unwrap(u) => Some(u.label.as_str()),
         _ => None,
     });
@@ -2661,7 +2675,7 @@ fn each_required_label(op: RangeAggOp, pipeline: &[Stage], each: &mut dyn FnMut(
     for (at, stage) in pipeline.iter().enumerate() {
         match stage {
             Stage::LabelFilter(expr) => {
-                pulsus_logql::for_each_label_filter(expr, |e| match e {
+                pulsus_logql::for_each_label_filter(expr, |filter| match filter {
                     LabelFilterExpr::Match(m) => {
                         let match_all = m.op == MatchOp::Re
                             && matches!(m.value.as_str(), "" | ".*" | "(.*)" | "(?:.*)");
@@ -2676,8 +2690,8 @@ fn each_required_label(op: RangeAggOp, pipeline: &[Stage], each: &mut dyn FnMut(
                 });
             }
             Stage::LabelFormat(fmts) => {
-                for f in fmts {
-                    match f {
+                for label_fmt in fmts {
+                    match label_fmt {
                         pulsus_logql::LabelFmt::Rename { src, .. } => each(src),
                         pulsus_logql::LabelFmt::Template { tmpl, .. } => {
                             for reserved in [ERROR_LABEL, PRESERVE_ERROR_LABEL] {
@@ -2710,7 +2724,7 @@ fn each_required_label(op: RangeAggOp, pipeline: &[Stage], each: &mut dyn FnMut(
 /// snapshot is byte-identical.
 fn metric_plan(
     metric_expr: &MetricExpr,
-    p: &QueryParams,
+    params: &QueryParams,
     ctx: &PlanCtx<'_>,
     force_client: bool,
 ) -> Result<MetricPlan, ReadError> {
@@ -2722,7 +2736,7 @@ fn metric_plan(
     // making `intDiv(_, 0)` structurally unreachable regardless of what
     // request-level validation #13 later adds (task-manager resolution #4
     // on issue #12: "defense in depth, one cheap branch").
-    if let QuerySpec::Range { step_ns: 0, .. } = p.spec {
+    if let QuerySpec::Range { step_ns: 0, .. } = params.spec {
         return Err(ReadError::InvalidStep);
     }
 
@@ -2740,8 +2754,10 @@ fn metric_plan(
         unreachable!("metric_plan is only called on Vector-chains bottoming at MetricExpr::Range")
     };
     let range: &LogRange = &*effective_range(range)?;
-    let vector_aggs =
-        parse_vector_agg_params(&raw_vector_aggs, matches!(p.spec, QuerySpec::Range { .. }))?;
+    let vector_aggs = parse_vector_agg_params(
+        &raw_vector_aggs,
+        matches!(params.spec, QuerySpec::Range { .. }),
+    )?;
 
     // Issue M6-10: metric pipelines now execute in-engine. Classify the
     // query into the SQL-aggregated mode (the four count/bytes ops,
@@ -2808,8 +2824,8 @@ fn metric_plan(
     let grouping = match &own_grouping {
         Some(g) => Some(g.clone()),
         None if has_unwrap && matches!(op, RangeAggOp::SumOverTime | RangeAggOp::Rate) => {
-            parent_sum_grouping(*op, false, &vector_aggs).map(|g| {
-                Box::new(match g {
+            parent_sum_grouping(*op, false, &vector_aggs).map(|parent_grouping| {
+                Box::new(match parent_grouping {
                     None => RangeGrouping::Singleton,
                     Some(g) => RangeGrouping::from_ast(g),
                 })
@@ -2837,7 +2853,7 @@ fn metric_plan(
     // retired for range reads (the 5s rollup cannot reproduce Loki's
     // per-event `(t-range, t]` boundary; only raw `log_samples` can).
     // Instant queries keep their existing routing (rollup/SQL-raw).
-    let is_range = matches!(p.spec, QuerySpec::Range { .. });
+    let is_range = matches!(params.spec, QuerySpec::Range { .. });
     // Issue #344: a grouping is a client-path trigger in its own right.
     // Today it is subsumed — all eight ops that admit a grouping also
     // REQUIRE unwrap, so `client_only_op` is already true — but the
@@ -2933,7 +2949,7 @@ fn metric_plan(
     // built from the substituted bounds unchanged, so a consumer that
     // never reads the flag still produces nothing.
     let (start_ns, scan_lower, end_ns, step_ns, grid_start_ns, rate_window_ns, empty_domain) =
-        match p.spec {
+        match params.spec {
             QuerySpec::Instant { at_ns } => match shift_by_offset(at_ns, offset_ns) {
                 Some(at_ns) => {
                     let (start, lower) = widen_scan_start(at_ns, range_ns);
@@ -3131,9 +3147,9 @@ fn metric_plan(
             client.as_ref().and_then(|c| c.grouping.as_deref()),
             quantile,
         )
-        .map(|mut r| {
-            r.instant = lowers_instant;
-            r
+        .map(|mut reduced| {
+            reduced.instant = lowers_instant;
+            reduced
         })
     } else {
         None
@@ -3237,7 +3253,7 @@ fn metric_plan(
             },
         }
     } else {
-        match p.spec {
+        match params.spec {
             QuerySpec::Instant { .. } => RoutingDecision {
                 chosen: RouteChoice::Raw,
                 reason: "raw: instant query".to_string(),
@@ -3348,9 +3364,9 @@ fn metric_plan(
         // is the pair on which omitting a fragment would change the
         // ANSWER rather than the bytes. On the raw range route `client`
         // is still `Some` and re-filters, so there is nothing to restore.
-        metadata_lowering: metadata_filters.map(|f| {
+        metadata_lowering: metadata_filters.map(|filters| {
             Box::new(MetadataLowering {
-                stages: f.stages,
+                stages: filters.stages,
                 client_without_lowering: if lowering_removed_the_client_stage {
                     client_full
                 } else {
@@ -3452,9 +3468,9 @@ fn unwrap_vector_aggs_into<'a>(
     // Issue #272: an ALLOCATION-FREE spine descent — one loop variable,
     // no `ChunkStack`, no heap on any path — so the only allocations in
     // this window remain `out`'s own growth.
-    let d = walk::descend_spine::<pulsus_logql::MetricScc, &'a MetricExpr>(
+    let descent = walk::descend_spine::<pulsus_logql::MetricScc, &'a MetricExpr>(
         pulsus_logql::MeNode::Expr(expr),
-        |n| match n {
+        |node| match node {
             pulsus_logql::MeNode::Expr(MetricExpr::Vector {
                 op,
                 grouping,
@@ -3475,7 +3491,7 @@ fn unwrap_vector_aggs_into<'a>(
             }
         },
     );
-    match d {
+    match descent {
         walk::Descent::Broke(base) => base,
         // Unreachable: `Vector` always has arity 1, so descent cannot
         // exhaust while `f` continues. Not a `debug_assert` — a release
@@ -3646,14 +3662,14 @@ mod variant_spec {
                 // and re-duplicating here would re-open the emitted-dupe
                 // defect (live-probed: the reference returns a single
                 // `__variant__` for that shape).
-                let g = grouping.get_or_insert_with(|| Grouping {
+                let wanted = grouping.get_or_insert_with(|| Grouping {
                     kind: GroupingKind::By,
                     labels: Vec::new(),
                 });
                 let variant_label = super::super::variants::VARIANT_LABEL;
-                if !g.labels.iter().any(|l| l == variant_label) {
-                    g.labels.push(variant_label.to_string());
-                    g.labels.sort_unstable();
+                if !wanted.labels.iter().any(|l| l == variant_label) {
+                    wanted.labels.push(variant_label.to_string());
+                    wanted.labels.sort_unstable();
                 }
             }
             // `absent_over_time`'s synthetic labels come from the
@@ -3801,14 +3817,14 @@ mod variant_spec {
 /// shape gate (no allocation) → charge (`VariantSpec::try_new`) →
 /// materialize → push.
 fn build_variants_node(
-    v: &VariantsExpr,
-    p: &QueryParams,
+    variants_expr: &VariantsExpr,
+    params: &QueryParams,
     ctx: &PlanCtx<'_>,
 ) -> Result<MetricNode, ReadError> {
-    let n = v.variants.len() as u64;
-    if n > MAX_VARIANT_SUB_STATES {
+    let count = variants_expr.variants.len() as u64;
+    if count > MAX_VARIANT_SUB_STATES {
         return Err(ReadError::QueryTooBroad(TooBroadReason::VariantSubStates {
-            count: n,
+            count,
             cap: MAX_VARIANT_SUB_STATES,
         }));
     }
@@ -3819,13 +3835,13 @@ fn build_variants_node(
     // plan-time list.
     crate::logql::variants::charge_fanout_bytes(
         &mut charged,
-        super::variants::vec_buffer_bytes::<VariantSpec>(n),
+        super::variants::vec_buffer_bytes::<VariantSpec>(count),
         cap,
     )
     .map_err(|(bytes, cap)| {
         ReadError::QueryTooBroad(TooBroadReason::VariantSpecBytes { bytes, cap })
     })?;
-    let mut variants: Vec<VariantSpec> = Vec::with_capacity(v.variants.len());
+    let mut variants: Vec<VariantSpec> = Vec::with_capacity(variants_expr.variants.len());
 
     // The ONE scan, planned from the COMMON log range alone (its pipeline
     // truncated at the first `unwrap` — Δ1). `Rate` is the deliberate
@@ -3840,28 +3856,31 @@ fn build_variants_node(
         op: RangeAggOp::Rate,
         range: LogRange {
             selector: LogExpr {
-                selector: v.range.selector.selector.clone(),
-                pipeline: common_stages(&v.range.selector.pipeline).to_vec(),
+                selector: variants_expr.range.selector.selector.clone(),
+                pipeline: common_stages(&variants_expr.range.selector.pipeline).to_vec(),
             },
-            range: v.range.range,
+            range: variants_expr.range.range,
             unwrap: None,
             // Issue #343: the variants scan expression inherits the
             // source range selector's offset, so the guard above sees it
             // rather than this synthesised node silently dropping it.
-            offset_ns: v.range.offset_ns,
+            offset_ns: variants_expr.range.offset_ns,
         },
         param: None,
         // The synthesised common-range scan carries no grouping: the
         // emitted SQL is op- and grouping-independent (issue #344).
         grouping: None,
     };
-    let scan = metric_plan(&scan_expr, p, ctx, /*force_client=*/ true)?;
+    let scan = metric_plan(&scan_expr, params, ctx, /*force_client=*/ true)?;
 
-    let is_range = matches!(p.spec, QuerySpec::Range { .. });
+    let is_range = matches!(params.spec, QuerySpec::Range { .. });
     // ONE raw handle buffer, reused (cleared) across the variant loop —
     // never the allocating wrapper here (issue #221 member M5).
     let mut raw_buf: Vec<RawVectorAggSpec<'_>> = Vec::new();
-    for (index, variant) in walk::slice_of(v.variants.peek()).iter().enumerate() {
+    for (index, variant) in walk::slice_of(variants_expr.variants.peek())
+        .iter()
+        .enumerate()
+    {
         let base = unwrap_vector_aggs_into(variant, &mut raw_buf);
         // One rejection for every non-conforming shape — the reference
         // 500s (three different texts plus a nil-pointer panic), which is
@@ -4083,7 +4102,7 @@ fn build_variants_node(
         // never whole-plan. A variant whose own shift leaves the axis gets
         // the empty window and its siblings are untouched — a whole-plan
         // refusal here would 400 a query the reference serves 200.
-        let (window, instant_lower_inclusive) = match p.spec {
+        let (window, instant_lower_inclusive) = match params.spec {
             QuerySpec::Instant { at_ns } => match shift_by_offset(at_ns, offset_ns) {
                 Some(at_ns) => {
                     let (lo, bound) = widen_scan_start(at_ns, range_ns);
@@ -4304,10 +4323,10 @@ fn normalize_matchers(selector: &StreamSelector) -> Result<NormalizedMatchers, R
     for key in &positive_order {
         let group = &positive_groups[key];
         let mut group_matches_empty = group.eq_value.as_deref().is_none_or(str::is_empty);
-        for p in &group.re_patterns {
+        for pattern in &group.re_patterns {
             // Every pattern is compiled, no short-circuit, so a bad pattern
             // is reported wherever it sits.
-            group_matches_empty &= super::pipeline::anchored_regex_matches_empty(p)?;
+            group_matches_empty &= super::pipeline::anchored_regex_matches_empty(pattern)?;
         }
         if !group_matches_empty || required_by_negative.contains(key) {
             positive_branches.push(super::predicate::index_positive_branch(
@@ -4319,13 +4338,15 @@ fn normalize_matchers(selector: &StreamSelector) -> Result<NormalizedMatchers, R
             if group.eq_value.is_some() {
                 negative_branches.push(super::predicate::index_eq_empty_failure_branch(&group.key));
             }
-            for p in &group.re_patterns {
+            for pattern in &group.re_patterns {
                 // Issue #839: a pattern that matches every string gives a
                 // branch that is never true, so it is not sent.
-                if pulsus_re2::anchored_matches_every_string(p) {
+                if pulsus_re2::anchored_matches_every_string(pattern) {
                     continue;
                 }
-                negative_branches.push(super::predicate::index_re_failure_branch(&group.key, p)?);
+                negative_branches.push(super::predicate::index_re_failure_branch(
+                    &group.key, pattern,
+                )?);
             }
         }
     }
@@ -4447,16 +4468,20 @@ const NANOS_PER_DAY: i64 = 86_400_000_000_000;
 /// Howard Hinnant's public-domain civil-calendar algorithm
 /// (<http://howardhinnant.github.io/date_algorithms.html#civil_from_days>),
 /// correct for the full `i64` day range.
-fn civil_from_days(z: i64) -> (i64, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
+fn civil_from_days(days: i64) -> (i64, u32) {
+    let shifted_days = days + 719_468;
+    let era = if shifted_days >= 0 {
+        shifted_days
+    } else {
+        shifted_days - 146_096
+    } / 146_097;
+    let doe = shifted_days - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
+    let year = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (if m <= 2 { y + 1 } else { y }, m)
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if month <= 2 { year + 1 } else { year }, month)
 }
 
 /// The `(year, month)` UTC calendar month a nanosecond instant falls in.
@@ -4482,19 +4507,19 @@ pub(crate) fn year_month(ts_ns: i64) -> (i64, u32) {
 /// a property rustc holds up, not an observation about this function's
 /// callers.
 pub fn months_overlapping(start_ns: i64, end_ns: i64) -> Vec<MonthLiteral> {
-    let (mut y, mut m) = year_month(start_ns);
+    let (mut year, mut month) = year_month(start_ns);
     let (end_y, end_m) = year_month(end_ns.max(start_ns));
     let mut out = Vec::new();
     loop {
-        out.push(super::predicate::month_literal(y, m));
-        if (y, m) == (end_y, end_m) {
+        out.push(super::predicate::month_literal(year, month));
+        if (year, month) == (end_y, end_m) {
             break;
         }
-        if m == 12 {
-            y += 1;
-            m = 1;
+        if month == 12 {
+            year += 1;
+            month = 1;
         } else {
-            m += 1;
+            month += 1;
         }
     }
     out
@@ -4781,11 +4806,13 @@ pub(crate) fn compile_parsed_label_filters(pipeline: &[Stage]) -> Vec<ProvisoPre
                 parser = Some(p);
             }
             Stage::LabelFilter(expr) => {
-                let Some(p) = parser else { return out };
+                let Some(active_parser) = parser else {
+                    return out;
+                };
                 // A filter this cell cannot serve still RUNS in the
                 // evaluator, and it rewrites nothing and renames nothing,
                 // so the walk continues past it.
-                if let Some(pred) = compile_one_parsed_filter(expr, p) {
+                if let Some(pred) = compile_one_parsed_filter(expr, active_parser) {
                     out.push(pred);
                 }
             }
@@ -4866,7 +4893,7 @@ pub(crate) enum LineFilterEffect<'a> {
 /// the pattern and never refuses one.
 pub(crate) fn line_filter_effect(lf: &LineFilter) -> LineFilterEffect<'_> {
     use pulsus_logql::{LineFilterOp, LineMatch};
-    let keeps = |m: &LineMatch| match (m, lf.op) {
+    let keeps = |line_match: &LineMatch| match (line_match, lf.op) {
         (LineMatch::Text(v), LineFilterOp::Contains | LineFilterOp::NotContains) => v.is_empty(),
         (LineMatch::Text(v), LineFilterOp::Regex | LineFilterOp::NotRegex) => {
             pulsus_re2::reference_true_filter(v)
@@ -4958,9 +4985,9 @@ pub(crate) fn effective_pipeline(
         };
         match (replacement, &mut out) {
             (Some(next), None) => {
-                let mut v: Vec<Stage> = stages[..i].to_vec();
-                v.extend(next);
-                out = Some(v);
+                let mut stages_left: Vec<Stage> = stages[..i].to_vec();
+                stages_left.extend(next);
+                out = Some(stages_left);
             }
             (Some(next), Some(v)) => v.extend(next),
             (None, Some(v)) => v.push(stage.clone()),
@@ -5025,14 +5052,14 @@ mod tests {
     #[test]
     fn range_step_rules_follow_the_reference_sample_extractor() {
         use super::super::pipeline::{ParentSum, ParserHints};
-        let p = |keeps_error, keeps_preserve, keeps_unwrapped| {
+        let parent_sum = |keeps_error, keeps_preserve, keeps_unwrapped| {
             Some(ParentSum {
                 keeps_error,
                 keeps_preserve,
                 keeps_unwrapped,
             })
         };
-        let h = |active, requires_error, requires_preserve| ParserHints {
+        let hints_for = |active, requires_error, requires_preserve| ParserHints {
             active,
             requires_error,
             requires_preserve,
@@ -5045,33 +5072,33 @@ mod tests {
         let cases = [
             (
                 r#"sum by (service_name) (count_over_time({a="b"} | json [5m]))"#,
-                p(false, false, false),
-                h(true, false, false),
+                parent_sum(false, false, false),
+                hints_for(true, false, false),
             ),
             (
                 r#"sum(count_over_time({a="b"} | json [5m]))"#,
-                p(false, false, false),
+                parent_sum(false, false, false),
                 no_labels,
             ),
             (
                 r#"sum without (__error__) (count_over_time({a="b"} | json [5m]))"#,
-                p(false, true, false),
-                h(false, false, false),
+                parent_sum(false, true, false),
+                hints_for(false, false, false),
             ),
             (
                 r#"sum by (service_name) (rate({a="b"} | json [5m]))"#,
-                p(false, false, false),
-                h(true, false, false),
+                parent_sum(false, false, false),
+                hints_for(true, false, false),
             ),
             (
                 r#"sum by (service_name) (bytes_rate({a="b"} | json [5m]))"#,
-                p(false, false, false),
-                h(true, false, false),
+                parent_sum(false, false, false),
+                hints_for(true, false, false),
             ),
             (
                 r#"sum by (service_name) (bytes_over_time({a="b"} | json [5m]))"#,
-                p(false, false, false),
-                h(true, false, false),
+                parent_sum(false, false, false),
+                hints_for(true, false, false),
             ),
             // Issue #624, part 4 (F3): under a parent `sum`, `sum_over_time`
             // and `rate` over an unwrapped range take the sum's grouping as
@@ -5080,87 +5107,87 @@ mod tests {
             (
                 r#"sum by (service_name) (sum_over_time({a="b"} | json | unwrap latency [5m]))"#,
                 None,
-                h(true, false, false),
+                hints_for(true, false, false),
             ),
             (
                 r#"max by (service_name) (count_over_time({a="b"} | json [5m]))"#,
                 None,
-                h(false, false, false),
+                hints_for(false, false, false),
             ),
             (
                 r#"sum by (service_name) (max_over_time({a="b"} | json | unwrap latency [5m]))"#,
                 None,
-                h(false, false, false),
+                hints_for(false, false, false),
             ),
             (
                 r#"sum by (service_name) (rate_counter({a="b"} | json | unwrap latency [5m]))"#,
                 None,
-                h(false, false, false),
+                hints_for(false, false, false),
             ),
             (
                 r#"sum by (__error__) (count_over_time({a="b"} | json [5m]))"#,
-                p(true, false, false),
-                h(true, true, false),
+                parent_sum(true, false, false),
+                hints_for(true, true, false),
             ),
             (
                 r#"sum by (__error___extracted) (count_over_time({a="b"} | json [5m]))"#,
-                p(false, false, false),
-                h(true, true, false),
+                parent_sum(false, false, false),
+                hints_for(true, true, false),
             ),
             (
                 r#"sum by (service_name) (count_over_time({a="b"} | json | __error__!="" [5m]))"#,
-                p(false, false, false),
-                h(true, true, false),
+                parent_sum(false, false, false),
+                hints_for(true, true, false),
             ),
             (
                 r#"sum(count_over_time({a="b"} | json | __error__!="" [5m]))"#,
-                p(false, false, false),
-                h(true, true, false),
+                parent_sum(false, false, false),
+                hints_for(true, true, false),
             ),
             (
                 r#"sum by (latency) (sum_over_time({a="b"} | json | unwrap latency [5m]))"#,
                 None,
-                h(true, false, false),
+                hints_for(true, false, false),
             ),
             (
                 r#"sum without (service_name) (sum_over_time({a="b"} | json | unwrap latency [5m]))"#,
                 None,
-                h(false, false, false),
+                hints_for(false, false, false),
             ),
             (
                 r#"avg_over_time({a="b"} | json | unwrap latency [5m]) by (x)"#,
                 None,
-                h(true, false, false),
+                hints_for(true, false, false),
             ),
             (
                 r#"sum by (service_name) (count_over_time({a="b"} | logfmt | __preserve_error__="true" [5m]))"#,
-                p(false, false, false),
-                h(true, false, true),
+                parent_sum(false, false, false),
+                hints_for(true, false, true),
             ),
             (
                 r#"sum by (service_name) (count_over_time({a="b"} | logfmt | label_format x=__preserve_error__ [5m]))"#,
-                p(false, false, false),
-                h(true, false, true),
+                parent_sum(false, false, false),
+                hints_for(true, false, true),
             ),
             (
                 r#"sum by (service_name) (count_over_time({a="b"} | logfmt | line_format "{{.__error__}}" [5m]))"#,
-                p(false, false, false),
-                h(true, false, false),
+                parent_sum(false, false, false),
+                hints_for(true, false, false),
             ),
             (
                 r#"sum by (service_name) (count_over_time({a="b"} | line_format "{{.__error__}}" | logfmt [5m]))"#,
-                p(false, false, false),
-                h(true, true, false),
+                parent_sum(false, false, false),
+                hints_for(true, true, false),
             ),
             (
                 r#"sum by (service_name) (bytes_over_time({a="b"} | logfmt | line_format "{{.__error__}}" [5m]))"#,
-                p(false, false, false),
-                h(true, true, false),
+                parent_sum(false, false, false),
+                hints_for(true, true, false),
             ),
             (
                 r#"sum by (service_name) (count_over_time({a="b"} | logfmt | __error__=~".*" [5m]))"#,
-                p(false, false, false),
-                h(true, false, false),
+                parent_sum(false, false, false),
+                hints_for(true, false, false),
             ),
         ];
         for (query, parent, hints) in cases {
@@ -5331,19 +5358,22 @@ mod tests {
     #[test]
     fn big_grouping_lists_dedupe_through_the_hash_set_tier() {
         let dup: Vec<String> = (0..40).map(|i| format!("l{}", i % 10)).collect();
-        let g = dedup_grouping(Grouping {
+        let deduped = dedup_grouping(Grouping {
             kind: GroupingKind::By,
             labels: dup,
         });
         let want: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
-        assert_eq!(g.labels, want, "first occurrence, order preserved");
+        assert_eq!(deduped.labels, want, "first occurrence, order preserved");
 
         let distinct: Vec<String> = (0..40).map(|i| format!("l{i}")).collect();
-        let g = dedup_grouping(Grouping {
+        let deduped = dedup_grouping(Grouping {
             kind: GroupingKind::By,
             labels: distinct.clone(),
         });
-        assert_eq!(g.labels, distinct, "a duplicate-free big list is untouched");
+        assert_eq!(
+            deduped.labels, distinct,
+            "a duplicate-free big list is untouched"
+        );
     }
 
     /// Fix round 1, U5 — the reproduction probe for the reviewer's
@@ -5375,33 +5405,33 @@ mod tests {
             n_distinct += 1;
         }
         query.push_str(suffix);
-        let t = Instant::now();
+        let started = Instant::now();
         let expr = parse(&query).expect("maximal query parses");
-        let parse_ms = t.elapsed().as_secs_f64() * 1e3;
+        let parse_ms = started.elapsed().as_secs_f64() * 1e3;
         let Expr::Metric(MetricExpr::Vector { ref grouping, .. }) = expr else {
             panic!("expected a vector aggregation");
         };
-        let g = grouping.clone().expect("grouping");
+        let maximal = grouping.clone().expect("grouping");
         println!("distinct names: {n_distinct}; parse: {parse_ms:.1} ms");
-        let t = Instant::now();
-        let out = dedup_grouping(g);
+        let started = Instant::now();
+        let out = dedup_grouping(maximal);
         println!(
             "dedup (all-distinct): {:.3} ms -> {} names",
-            t.elapsed().as_secs_f64() * 1e3,
+            started.elapsed().as_secs_f64() * 1e3,
             out.labels.len()
         );
 
         // The widest all-duplicate list the cap admits (`fp,` = 3 bytes).
         let n_dup = (pulsus_logql::MAX_QUERY_BYTES - 1 - 8 - suffix.len()) / 3;
-        let g = Grouping {
+        let doubled = Grouping {
             kind: GroupingKind::By,
             labels: vec!["fp".to_string(); n_dup],
         };
-        let t = Instant::now();
-        let out = dedup_grouping(g);
+        let started = Instant::now();
+        let out = dedup_grouping(doubled);
         println!(
             "dedup (all-duplicate, {n_dup} names): {:.3} ms -> {} names",
-            t.elapsed().as_secs_f64() * 1e3,
+            started.elapsed().as_secs_f64() * 1e3,
             out.labels.len()
         );
     }
@@ -5575,16 +5605,16 @@ mod tests {
         let instant = QuerySpec::Instant {
             at_ns: 1_000_000_000_000,
         };
-        for q in [
+        for query in [
             r#"label_replace(2, "d", "r", "s", ".*")"#,
             r#"label_replace(1 + 1, "d", "r", "s", ".*")"#,
         ] {
-            match plan_at(q, instant) {
+            match plan_at(query, instant) {
                 Err(ReadError::PipelineInvalid { reason }) => assert_eq!(
                     reason, "label_replace requires a vector operand, got a scalar expression",
-                    "{q}"
+                    "{query}"
                 ),
-                other => panic!("{q}: expected the scalar-operand rejection, got {other:?}"),
+                other => panic!("{query}: expected the scalar-operand rejection, got {other:?}"),
             }
         }
         assert!(
@@ -5681,22 +5711,22 @@ mod tests {
     /// Guards over-rejection: the same queries at `Instant` plan fine.
     #[test]
     fn instant_approx_topk_over_a_bare_range_agg_plans() {
-        let p = plan_at(
+        let planned = plan_at(
             r#"approx_topk(2, rate({app="x"}[5m]))"#,
             QuerySpec::Instant {
                 at_ns: 1_000_000_000_000,
             },
         )
         .expect("instant approx_topk must plan");
-        assert!(matches!(p, Plan::Metric(_)));
-        let p = plan_at(
+        assert!(matches!(planned, Plan::Metric(_)));
+        let planned = plan_at(
             r#"approx_topk(2, rate({app="x"}[5m]) + rate({app="y"}[5m]))"#,
             QuerySpec::Instant {
                 at_ns: 1_000_000_000_000,
             },
         )
         .expect("instant approx_topk over a binary tree must plan");
-        assert!(matches!(p, Plan::MetricBinary(_)));
+        assert!(matches!(planned, Plan::MetricBinary(_)));
     }
 
     /// Issue #221 AC 20: every `VectorAggSpec` carrying `ApproxTopk` has
@@ -5724,7 +5754,7 @@ mod tests {
             assert_eq!(*param, Some(3.0));
         }
         // The binary-tree route carries the same invariant.
-        let p = plan_at(
+        let planned = plan_at(
             r#"approx_topk(2, rate({app="x"}[5m]) + rate({app="y"}[5m]))"#,
             QuerySpec::Instant {
                 at_ns: 1_000_000_000_000,
@@ -5732,7 +5762,7 @@ mod tests {
         )
         .expect("plan");
         // Issue #272: E0509 — re-bind through a reference.
-        let Plan::MetricBinary(MetricNode::VectorAgg { aggs, .. }) = &p else {
+        let Plan::MetricBinary(MetricNode::VectorAgg { aggs, .. }) = &planned else {
             panic!("expected a VectorAgg node");
         };
         assert!(
@@ -6135,7 +6165,7 @@ mod tests {
                 scan.end_ns,
                 variants
                     .iter()
-                    .map(|v| match v.window() {
+                    .map(|variant| match variant.window() {
                         ClientWindow::Instant { start_ns, end_ns } => (start_ns, end_ns),
                         ClientWindow::Range {
                             grid_start_ns,
@@ -6188,32 +6218,32 @@ mod tests {
 
         // UNIFORM: scan and variant move together, and the variant's
         // window sits inside the scan — the case that answers 3.
-        let (s0, s1, w) = variants_windows(
+        let (s0, s1, windows) = variants_windows(
             r#"variants(count_over_time({env="prod"}[5m] offset 1h)) of ({env="prod"}[5m] offset 1h)"#,
             spec,
         );
         assert_eq!((s0, s1), (at - HOUR_NS - FIVE_MIN_NS, at - HOUR_NS));
-        assert_eq!(w, vec![(at - HOUR_NS - FIVE_MIN_NS, at - HOUR_NS)]);
+        assert_eq!(windows, vec![(at - HOUR_NS - FIVE_MIN_NS, at - HOUR_NS)]);
 
         // The COMMON range carries the offset and the variant does not:
         // the scan moves, the variant window does not.
-        let (s0, s1, w) = variants_windows(
+        let (s0, s1, windows) = variants_windows(
             r#"variants(count_over_time({env="prod"}[5m])) of ({env="prod"}[5m] offset 1h)"#,
             spec,
         );
         assert_eq!((s0, s1), (at - HOUR_NS - FIVE_MIN_NS, at - HOUR_NS));
-        assert_eq!(w, vec![(at - FIVE_MIN_NS, at)]);
+        assert_eq!(windows, vec![(at - FIVE_MIN_NS, at)]);
 
         // TWO variants, only the first offset: each gets its own window
         // off ONE scan. The reference returns only the second one's
         // series for exactly this shape.
-        let (s0, s1, w) = variants_windows(
+        let (s0, s1, windows) = variants_windows(
             r#"variants(count_over_time({env="prod"}[5m] offset 1h), count_over_time({env="prod"}[5m])) of ({env="prod"}[5m])"#,
             spec,
         );
         assert_eq!((s0, s1), (at - FIVE_MIN_NS, at));
         assert_eq!(
-            w,
+            windows,
             vec![
                 (at - HOUR_NS - FIVE_MIN_NS, at - HOUR_NS),
                 (at - FIVE_MIN_NS, at),
@@ -6498,22 +6528,22 @@ mod tests {
 
     #[test]
     fn single_positive_matcher_collapses_to_one_branch() {
-        let n = normalize_matchers(&selector(r#"{service_name="checkout"}"#)).unwrap();
+        let normalized = normalize_matchers(&selector(r#"{service_name="checkout"}"#)).unwrap();
         assert_eq!(
-            frags(&n.positive_branches),
+            frags(&normalized.positive_branches),
             vec!["(key = 'service_name' AND val = 'checkout')"]
         );
-        assert!(n.negative_branches.is_empty());
-        assert!(n.probe_keys.is_empty());
+        assert!(normalized.negative_branches.is_empty());
+        assert!(normalized.probe_keys.is_empty());
     }
 
     #[test]
     fn duplicate_eq_on_the_same_key_and_value_dedups_to_one_branch() {
-        let n = normalize_matchers(&selector(
+        let normalized = normalize_matchers(&selector(
             r#"{service_name="checkout", service_name="checkout"}"#,
         ))
         .unwrap();
-        assert_eq!(n.positive_branches.len(), 1);
+        assert_eq!(normalized.positive_branches.len(), 1);
     }
 
     #[test]
@@ -6527,13 +6557,14 @@ mod tests {
 
     #[test]
     fn eq_and_re_on_the_same_key_and_both_conditions_into_one_branch() {
-        let n = normalize_matchers(&selector(r#"{env="prod", env=~"prod|staging"}"#)).unwrap();
-        assert_eq!(n.positive_branches.len(), 1);
+        let normalized =
+            normalize_matchers(&selector(r#"{env="prod", env=~"prod|staging"}"#)).unwrap();
+        assert_eq!(normalized.positive_branches.len(), 1);
         assert_eq!(
-            n.positive_branches[0].as_sql(),
+            normalized.positive_branches[0].as_sql(),
             "(key = 'env' AND val = 'prod' AND match(val, '^(?:prod|staging)$'))"
         );
-        assert_eq!(n.probe_keys, vec!["env".to_string()]);
+        assert_eq!(normalized.probe_keys, vec!["env".to_string()]);
     }
 
     #[test]
@@ -6544,11 +6575,11 @@ mod tests {
 
     #[test]
     fn negative_matchers_are_not_collapsed_per_key() {
-        let n = normalize_matchers(&selector(
+        let normalized = normalize_matchers(&selector(
             r#"{service_name="checkout", team!="qa", team!="staging"}"#,
         ))
         .unwrap();
-        assert_eq!(n.negative_branches.len(), 2);
+        assert_eq!(normalized.negative_branches.len(), 2);
     }
 
     #[test]
@@ -6611,8 +6642,9 @@ mod tests {
             Expr::Log(l) => l.pipeline.clone(),
             Expr::Metric(_) => panic!("{query}: a log query"),
         };
-        compile_metadata_label_filters(&pipeline).map(|p| {
-            p.stages
+        compile_metadata_label_filters(&pipeline).map(|metadata| {
+            metadata
+                .stages
                 .iter()
                 .map(|st| match st {
                     Stage::LabelFilter(e) => e.to_string(),
@@ -6843,7 +6875,7 @@ mod tests {
             end_ns: 600_000_000_000,
             step_ns: 60_000_000_000,
         };
-        let q = r#"count_over_time({service_name="sm"} | trace_id="x" [5m])"#;
+        let query = r#"count_over_time({service_name="sm"} | trace_id="x" [5m])"#;
         for (spec, want_client, want_restored, what) in [
             (instant, false, true, "instant, database-aggregated"),
             (bucketed, false, true, "range, bucketed"),
@@ -6851,7 +6883,7 @@ mod tests {
             // statement counts it in the database too.
             (raw_range, false, true, "range, sliding"),
         ] {
-            let mp = metric_mp(q, spec).expect("plans");
+            let mp = metric_mp(query, spec).expect("plans");
             assert_eq!(mp.client.is_some(), want_client, "{what}: client");
             let restored = mp
                 .metadata_lowering
@@ -6861,7 +6893,7 @@ mod tests {
                 .is_some();
             assert_eq!(restored, want_restored, "{what}: restored stage");
             if want_restored {
-                let c = mp
+                let client = mp
                     .metadata_lowering
                     .as_ref()
                     .unwrap()
@@ -6869,7 +6901,7 @@ mod tests {
                     .as_ref()
                     .unwrap();
                 assert_eq!(
-                    c.pipeline.len(),
+                    client.pipeline.len(),
                     1,
                     "{what}: the restored stage carries the WHOLE pipeline, filter included"
                 );
@@ -6909,8 +6941,8 @@ mod tests {
             "the control: with no rewrite between them, the filter compiles"
         );
         for rewrite in [r#"| line_format "{{.msg}}""#, "| decolorize", "| unpack"] {
-            let q = format!(r#"{{service_name="a"}} | json {rewrite} | level="error""#);
-            assert_eq!(parsed_count(&q), 0, "{q}");
+            let query = format!(r#"{{service_name="a"}} | json {rewrite} | level="error""#);
+            assert_eq!(parsed_count(&query), 0, "{query}");
         }
     }
 
@@ -6950,8 +6982,8 @@ mod tests {
     #[test]
     fn a_filter_after_a_rename_or_a_drop_does_not_compile() {
         for stage in ["| label_format lvl=level", "| drop level", "| keep level"] {
-            let q = format!(r#"{{service_name="a"}} | json {stage} | level="error""#);
-            assert_eq!(parsed_count(&q), 0, "{q}");
+            let query = format!(r#"{{service_name="a"}} | json {stage} | level="error""#);
+            assert_eq!(parsed_count(&query), 0, "{query}");
         }
     }
 
@@ -6970,12 +7002,12 @@ mod tests {
         );
         // Unserved shapes: an ambiguous name, an operator with no cell, a
         // conjunction, and an address filter.
-        for q in [
+        for query in [
             r#"{service_name="a"} | json | trace_id="x""#,
             r#"{service_name="a"} | json | level="error" and app="x""#,
             r#"{service_name="a"} | json | level=ip("10.0.0.0/8")"#,
         ] {
-            assert_eq!(parsed_count(q), 0, "{q}");
+            assert_eq!(parsed_count(query), 0, "{query}");
         }
         // `!=` is served on the key-precise route.
         assert_eq!(
@@ -7404,13 +7436,13 @@ mod tests {
 
     #[test]
     fn a_binary_metric_expression_plans_to_a_node_tree_with_ordinary_leaves() {
-        let p = plan_of(
+        let planned = plan_of(
             r#"rate({env="prod"}[5m]) + rate({env="staging"}[5m])"#,
             range_spec(),
         )
         .unwrap();
-        let Plan::MetricBinary(node) = p else {
-            panic!("expected a MetricBinary plan, got {p:?}");
+        let Plan::MetricBinary(node) = planned else {
+            panic!("expected a MetricBinary plan, got {planned:?}");
         };
         let MetricNode::Binary {
             op, return_bool, ..
@@ -7433,8 +7465,8 @@ mod tests {
 
     #[test]
     fn a_scalar_only_binary_expression_plans_leafless() {
-        let p = plan_of("2 ^ 2 ^ 3", range_spec()).unwrap();
-        let Plan::MetricBinary(node) = p else {
+        let planned = plan_of("2 ^ 2 ^ 3", range_spec()).unwrap();
+        let Plan::MetricBinary(node) = planned else {
             panic!("expected a MetricBinary plan");
         };
         assert!(node.leaves().is_empty());
@@ -7456,12 +7488,12 @@ mod tests {
 
     #[test]
     fn a_vector_aggregation_over_a_binary_operand_plans_as_a_vector_agg_node() {
-        let p = plan_of(
+        let planned = plan_of(
             r#"sum by (service_name) (rate({a="b"}[5m]) + rate({a="c"}[5m]))"#,
             range_spec(),
         )
         .unwrap();
-        let Plan::MetricBinary(node) = p else {
+        let Plan::MetricBinary(node) = planned else {
             panic!("expected a MetricBinary plan");
         };
         let MetricNode::VectorAgg { aggs, inner } = &node else {
@@ -7583,7 +7615,7 @@ mod tests {
     /// time with the single named message.
     #[test]
     fn variants_rejects_every_nonconforming_variant_shape() {
-        for q in [
+        for query in [
             r#"variants(count_over_time({a="b"}[5m]) + 1) of ({a="b"}[5m])"#,
             r#"variants(1) of ({a="b"}[5m])"#,
             r#"variants(vector(1)) of ({a="b"}[5m])"#,
@@ -7592,16 +7624,16 @@ mod tests {
             r#"variants(label_replace(count_over_time({a="b"}[5m]), "d", "r", "s", ".*")) of ({a="b"}[5m])"#,
         ] {
             match variants_plan_of(
-                q,
+                query,
                 QuerySpec::Instant {
                     at_ns: 60_000_000_000,
                 },
             ) {
                 Err(ReadError::PipelineInvalid { reason }) => assert!(
                     reason.contains("must be a range aggregation"),
-                    "{q}: {reason}"
+                    "{query}: {reason}"
                 ),
-                other => panic!("{q}: expected the variant-shape rejection, got {other:?}"),
+                other => panic!("{query}: expected the variant-shape rejection, got {other:?}"),
             }
         }
     }
@@ -7642,12 +7674,12 @@ mod tests {
         );
 
         // `variants(...)`: per variant, each carrying its OWN clause.
-        const V: &str = concat!(
+        const VARIANTS_QUERY: &str = concat!(
             r#"variants(max_over_time({a="b"} | logfmt | unwrap v [5m]) by (fp), "#,
             r#"min_over_time({a="b"} | logfmt | unwrap v [5m]) without (region), "#,
             r#"count_over_time({a="b"}[5m])) of ({a="b"}[5m])"#,
         );
-        let (_, variants, _) = variants_parts(V, spec);
+        let (_, variants, _) = variants_parts(VARIANTS_QUERY, spec);
         assert_eq!(variants.len(), 3);
         assert_eq!(
             variants[0].client().grouping,
@@ -7779,10 +7811,10 @@ mod tests {
 
         // The reachability verdict, computed — never assumed.
         const VARIANT: &str = r#"count_over_time({a="b"}[5m])"#;
-        let text_bytes = |n: usize| {
+        let text_bytes = |count: usize| {
             "variants(".len()
-                + n * VARIANT.len()
-                + n.saturating_sub(1) * 2
+                + count * VARIANT.len()
+                + count.saturating_sub(1) * 2
                 + ") of ({a=\"b\"}[5m])".len()
         };
         let reachable = text_bytes(cap as usize + 1) < pulsus_logql::MAX_QUERY_BYTES;
@@ -8120,8 +8152,8 @@ mod tests {
     /// `LabelFilterExpr`, `MatchOp` and `CompareOp` alike — so adding a
     /// label-filter form to the AST fails to COMPILE here, and the swept
     /// enumeration cannot silently fall behind it.
-    fn label_filter_form_id(e: &LabelFilterExpr) -> &'static str {
-        match e {
+    fn label_filter_form_id(filter: &LabelFilterExpr) -> &'static str {
+        match filter {
             LabelFilterExpr::Match(m) => match m.op {
                 MatchOp::Eq => "match-eq",
                 MatchOp::Neq => "match-neq",
@@ -8256,9 +8288,9 @@ mod tests {
         ];
 
         let mut swept: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
-        for q in queries {
-            let mp = metric_mp(q, range_spec_for_filters()).unwrap_or_else(|e| {
-                panic!("{q} must plan, got {e:?}");
+        for query in queries {
+            let mp = metric_mp(query, range_spec_for_filters()).unwrap_or_else(|e| {
+                panic!("{query} must plan, got {e:?}");
             });
             // Issue #624: a filter that lowers into the statement leaves the
             // range read counted in the database, with the stage it would
@@ -8280,23 +8312,23 @@ mod tests {
                 .clone()
                 .or(restored)
                 .or(staged)
-                .unwrap_or_else(|| panic!("{q}: a label filter keeps a client stage"));
+                .unwrap_or_else(|| panic!("{query}: a label filter keeps a client stage"));
             let filters = label_filters(&client.pipeline);
-            assert_eq!(filters.len(), 1, "{q}: exactly one label filter");
-            for f in &filters {
-                swept.insert(label_filter_form_id(f));
+            assert_eq!(filters.len(), 1, "{query}: exactly one label filter");
+            for filter in &filters {
+                swept.insert(label_filter_form_id(filter));
             }
             // (i) the line-filter compiler produces nothing for it...
             assert!(
                 compile_line_filters(&client.pipeline)
                     .expect("compiles")
                     .is_empty(),
-                "{q}: a label filter must compile to NO pushed predicate"
+                "{query}: a label filter must compile to NO pushed predicate"
             );
             // (ii) ...and the plan carries no extra predicate...
             assert!(
                 mp.extra_predicates.is_empty(),
-                "{q}: a label filter must add no SQL predicate, got {:?}",
+                "{query}: a label filter must add no SQL predicate, got {:?}",
                 mp.extra_predicates
             );
             // (iii) ...so the rendered SQL is byte-identical to the
@@ -8305,7 +8337,7 @@ mod tests {
             assert_eq!(
                 range_read_sql(&mp),
                 baseline_sql,
-                "{q}: the rendered scan must be BYTE-IDENTICAL to the same query \
+                "{query}: the rendered scan must be BYTE-IDENTICAL to the same query \
                  without the label filter"
             );
         }
@@ -8489,10 +8521,10 @@ mod tests {
             .map(|a| crate::logql::compile::parsed_stage(a))
             .collect();
         let mut out = Vec::with_capacity(atoms.len().pow(3));
-        for a in &atoms {
-            for b in &atoms {
-                for c in &atoms {
-                    out.push(vec![a.clone(), b.clone(), c.clone()]);
+        for first in &atoms {
+            for second in &atoms {
+                for third in &atoms {
+                    out.push(vec![first.clone(), second.clone(), third.clone()]);
                 }
             }
         }
@@ -8865,7 +8897,7 @@ mod tests {
             };
             let got: Vec<Kind> = lf
                 .alternatives()
-                .map(|m| match m {
+                .map(|line_match| match line_match {
                     pulsus_logql::LineMatch::Text(_) => Kind::Text,
                     pulsus_logql::LineMatch::Ip(_) => Kind::Ip,
                     pulsus_logql::LineMatch::Words(_) => Kind::Words,
@@ -9169,10 +9201,10 @@ mod tests {
                 ));
             }
             let mut lowered: Vec<String> = Vec::new();
-            for q in &inner {
-                lowered.push(format!("sum by (proc) ({q})"));
-                lowered.push(format!("topk(10, sum by (proc) ({q}))"));
-                lowered.push(format!("count by (proc) ({q})"));
+            for inner_query in &inner {
+                lowered.push(format!("sum by (proc) ({inner_query})"));
+                lowered.push(format!("topk(10, sum by (proc) ({inner_query}))"));
+                lowered.push(format!("count by (proc) ({inner_query})"));
             }
             lowered.push(format!(
                 r#"topk(10, sum by (proc) (count_over_time({sel} | regexp `(?P<proc>[a-zA-Z0-9_.-]+)\[[0-9]+\]` | proc != "" [{range}])))"#
@@ -9253,11 +9285,11 @@ mod tests {
                 r#"count_over_time({sel} |= "x" {parser} [{range}])"#
             ));
             let mut lowered: Vec<String> = Vec::new();
-            for q in &inner {
-                lowered.push(format!("sum by (proc) ({q})"));
-                lowered.push(format!("topk(10, sum by (proc) ({q}))"));
-                lowered.push(format!("count by (proc) ({q})"));
-                lowered.push(q.clone());
+            for inner_query in &inner {
+                lowered.push(format!("sum by (proc) ({inner_query})"));
+                lowered.push(format!("topk(10, sum by (proc) ({inner_query}))"));
+                lowered.push(format!("count by (proc) ({inner_query})"));
+                lowered.push(inner_query.clone());
             }
             for query in &lowered {
                 let mp = metric_mp(query, spec).unwrap_or_else(|e| panic!("{query}: {e}"));
@@ -9325,38 +9357,40 @@ mod tests {
                 other => panic!("{query}: {other:?}"),
             }
         };
-        let g = |v: &[(&str, usize)]| -> Vec<(String, usize)> {
+        let named = |v: &[(&str, usize)]| -> Vec<(String, usize)> {
             v.iter().map(|(n, i)| (n.to_string(), *i)).collect()
         };
-        let p = r#"{x="y"} | pattern "<a> <_> <b>""#;
+        let query = r#"{x="y"} | pattern "<a> <_> <b>""#;
         assert_eq!(
-            groups(&format!("sum by (a) (count_over_time({p} [1m]))")),
-            g(&[("a", 1)])
+            groups(&format!("sum by (a) (count_over_time({query} [1m]))")),
+            named(&[("a", 1)])
         );
         assert_eq!(
-            groups(&format!("sum by (b) (count_over_time({p} [1m]))")),
-            g(&[("b", 2)])
+            groups(&format!("sum by (b) (count_over_time({query} [1m]))")),
+            named(&[("b", 2)])
         );
         assert_eq!(
             groups(&format!(
-                r#"sum by (a) (count_over_time({p} | b != "" [1m]))"#
+                r#"sum by (a) (count_over_time({query} | b != "" [1m]))"#
             )),
-            g(&[("a", 1), ("b", 2)])
+            named(&[("a", 1), ("b", 2)])
         );
         assert_eq!(
-            groups(&format!("count by (a) (count_over_time({p} [1m]))")),
-            g(&[("a", 1), ("b", 2)])
+            groups(&format!("count by (a) (count_over_time({query} [1m]))")),
+            named(&[("a", 1), ("b", 2)])
         );
         assert_eq!(
-            groups(&format!("count_over_time({p} [1m])")),
-            g(&[("a", 1), ("b", 2)])
+            groups(&format!("count_over_time({query} [1m])")),
+            named(&[("a", 1), ("b", 2)])
         );
         assert_eq!(
-            groups(&format!("sum by (a_extracted) (count_over_time({p} [1m]))")),
-            g(&[("a", 1)])
+            groups(&format!(
+                "sum by (a_extracted) (count_over_time({query} [1m]))"
+            )),
+            named(&[("a", 1)])
         );
         // D7: a bare `sum` needs no labels; the `pattern` does nothing.
-        let bare = metric_mp(&format!("sum(count_over_time({p} [1m]))"), spec).expect("plans");
+        let bare = metric_mp(&format!("sum(count_over_time({query} [1m]))"), spec).expect("plans");
         assert_eq!(bare.routing.reason, NO_LABEL_STAGED);
     }
 
@@ -9550,10 +9584,10 @@ mod tests {
         ];
         let mut cells = 0usize;
         let mut wrong: Vec<String> = Vec::new();
-        for r in RANGES {
+        for range in RANGES {
             for (template, names) in ABSENT {
                 cells += 1;
-                let query = template.replace("<r>", r);
+                let query = template.replace("<r>", range);
                 let mp = metric_mp(&query, spec).unwrap_or_else(|e| panic!("{query}: {e}"));
                 let got = match &mp.value {
                     sql::MetricValue::Staged(s) => s.logfmt.as_ref().map(|l| l.names.clone()),
@@ -9581,7 +9615,7 @@ mod tests {
             for op in OPS {
                 for (template, names) in LOWERED {
                     cells += 1;
-                    let query = template.replace("<op>", op).replace("<r>", r);
+                    let query = template.replace("<op>", op).replace("<r>", range);
                     let mp = metric_mp(&query, spec).unwrap_or_else(|e| panic!("{query}: {e}"));
                     let got = match &mp.value {
                         sql::MetricValue::Staged(s) => s.logfmt.as_ref().map(|l| l.names.clone()),
@@ -9606,7 +9640,7 @@ mod tests {
                 }
                 for template in STAYS {
                     cells += 1;
-                    let query = template.replace("<op>", op).replace("<r>", r);
+                    let query = template.replace("<op>", op).replace("<r>", range);
                     let mp = metric_mp(&query, spec).unwrap_or_else(|e| panic!("{query}: {e}"));
                     if mp.client.is_none() {
                         wrong.push(format!("{query}: lowered, today's route expected"));
@@ -9890,30 +9924,30 @@ mod tests {
                 let mp = metric_mp(query, spec).unwrap_or_else(|e| panic!("{query}: {e}"));
                 assert!(mp.client.is_none(), "{query} ({spec:?}): must lower");
                 assert_eq!(mp.routing.reason, REDUCED, "{query} ({spec:?})");
-                let sql::MetricValue::Reduced(r) = &mp.value else {
+                let sql::MetricValue::Reduced(reduced) = &mp.value else {
                     panic!(
                         "{query} ({spec:?}): expected a reduced plan, got {:?}",
                         mp.value
                     );
                 };
-                assert_eq!(&r.mode, mode, "{query} ({spec:?})");
-                assert_eq!(r.reducer, *reducer, "{query}");
-                assert_eq!(r.label, "x", "{query}");
-                assert_eq!(r.conversion, conversion, "{query}");
+                assert_eq!(&reduced.mode, mode, "{query} ({spec:?})");
+                assert_eq!(reduced.reducer, *reducer, "{query}");
+                assert_eq!(reduced.label, "x", "{query}");
+                assert_eq!(reduced.conversion, conversion, "{query}");
                 assert_eq!(
-                    r.quantile,
+                    reduced.quantile,
                     (*reducer == RangeAggOp::QuantileOverTime).then_some(0.9),
                     "{query}"
                 );
                 match spec {
                     QuerySpec::Instant { at_ns } => {
-                        assert!(r.instant, "{query}: an instant payload");
+                        assert!(reduced.instant, "{query}: an instant payload");
                         assert!(mp.answers_instant(), "{query}");
                         assert_eq!(mp.step_ns.map(|s| s.get()), Some(300_000_000_000));
                         assert_eq!((mp.grid_start_ns, mp.end_ns), (at_ns, at_ns), "{query}");
                     }
                     QuerySpec::Range { .. } => {
-                        assert!(!r.instant, "{query}");
+                        assert!(!reduced.instant, "{query}");
                         assert!(!mp.answers_instant(), "{query}");
                     }
                 }
@@ -10111,21 +10145,21 @@ mod tests {
                         continue;
                     }
                     assert!(mp.client.is_none(), "{query} ({spec:?}): must lower");
-                    let sql::MetricValue::Reduced(r) = &mp.value else {
+                    let sql::MetricValue::Reduced(reduced) = &mp.value else {
                         panic!(
                             "{query} ({spec:?}): expected a reduced plan, got {:?}",
                             mp.value
                         );
                     };
-                    assert_eq!(r.parser.as_ref(), Some(parser), "{query} ({spec:?})");
-                    assert_eq!(r.label, "latency", "{query}");
+                    assert_eq!(reduced.parser.as_ref(), Some(parser), "{query} ({spec:?})");
+                    assert_eq!(reduced.label, "latency", "{query}");
                     assert_eq!(
-                        matches!(r.mode, sql::KeyMode::Keep(_)),
+                        matches!(reduced.mode, sql::KeyMode::Keep(_)),
                         *keep,
                         "{query} ({spec:?}): {:?}",
-                        r.mode
+                        reduced.mode
                     );
-                    assert_eq!(r.instant, matches!(spec, QuerySpec::Instant { .. }));
+                    assert_eq!(reduced.instant, matches!(spec, QuerySpec::Instant { .. }));
                     lowered += 1;
                 }
             }
@@ -10229,11 +10263,11 @@ mod tests {
         }
 
         fn range() -> QueryParams {
-            const S: i64 = 1_000_000_000;
+            const SECOND_NS: i64 = 1_000_000_000;
             QueryParams {
                 spec: QuerySpec::Range {
-                    start_ns: 1_800_000 * S,
-                    end_ns: 1_803_600 * S,
+                    start_ns: 1_800_000 * SECOND_NS,
+                    end_ns: 1_803_600 * SECOND_NS,
                     step_ns: 60_000_000_000,
                 },
                 limit: 100,
@@ -10323,85 +10357,100 @@ mod tests {
         #[test]
         fn a_line_filter_that_keeps_every_line_is_not_planned() {
             let mut failures = Vec::new();
-            let f = &mut failures;
-            let q = |stages: &str| format!(r#"{{a="b"}} {stages}"#);
+            let sink = &mut failures;
+            let query_of = |stages: &str| format!(r#"{{a="b"}} {stages}"#);
             let bt = |p: &str| format!("`{p}`");
 
-            check(&q(r#"|= """#), &Want::Exactly(vec![]), "", f);
-            for p in YES {
-                check(&q(&format!("|~ {}", bt(p))), &Want::Exactly(vec![]), "", f);
+            check(&query_of(r#"|= """#), &Want::Exactly(vec![]), "", sink);
+            for pattern in YES {
+                check(
+                    &query_of(&format!("|~ {}", bt(pattern))),
+                    &Want::Exactly(vec![]),
+                    "",
+                    sink,
+                );
                 for query in [
-                    q(&format!(r#"|~ {} or "x""#, bt(p))),
-                    q(&format!(r#"|~ "x" or {}"#, bt(p))),
+                    query_of(&format!(r#"|~ {} or "x""#, bt(pattern))),
+                    query_of(&format!(r#"|~ "x" or {}"#, bt(pattern))),
                 ] {
-                    check(&query, &Want::OneMatch, r#"|~ "x""#, f);
+                    check(&query, &Want::OneMatch, r#"|~ "x""#, sink);
                 }
-                let negative = q(&format!(r#"!~ {} or "a""#, bt(p)));
+                let negative = query_of(&format!(r#"!~ {} or "a""#, bt(pattern)));
                 let unchanged = as_written(&negative);
-                check(&negative, &Want::Exactly(vec!["0"]), &unchanged, f);
+                check(&negative, &Want::Exactly(vec!["0"]), &unchanged, sink);
             }
-            check(&q(r#"!= """#), &Want::Exactly(vec!["0"]), r#"!= """#, f);
             check(
-                &q(r#"!~ ".*|.*""#),
+                &query_of(r#"!= """#),
+                &Want::Exactly(vec!["0"]),
+                r#"!= """#,
+                sink,
+            );
+            check(
+                &query_of(r#"!~ ".*|.*""#),
                 &Want::Exactly(vec!["0"]),
                 r#"!~ ".*|.*""#,
-                f,
+                sink,
             );
-            for query in [q(r#"|= "" or "x""#), q(r#"|= "x" or """#)] {
+            for query in [query_of(r#"|= "" or "x""#), query_of(r#"|= "x" or """#)] {
                 check(
                     &query,
                     &Want::Exactly(vec!["body LIKE '%x%'"]),
                     r#"|= "x""#,
-                    f,
+                    sink,
                 );
             }
-            for query in [q(r#"|= "" or """#), q(r#"|~ ".*" or "|""#)] {
-                check(&query, &Want::Exactly(vec![]), "", f);
+            for query in [query_of(r#"|= "" or """#), query_of(r#"|~ ".*" or "|""#)] {
+                check(&query, &Want::Exactly(vec![]), "", sink);
             }
             check(
-                &q(r#"!= "" or "x""#),
+                &query_of(r#"!= "" or "x""#),
                 &Want::Exactly(vec!["0"]),
                 r#"!= "" or "x""#,
-                f,
+                sink,
             );
             check(
-                &q(r#"|= "" |= "x""#),
+                &query_of(r#"|= "" |= "x""#),
                 &Want::Exactly(vec!["body LIKE '%x%'"]),
                 r#"|= "x""#,
-                f,
+                sink,
             );
-            check(&q(r#"| json |= """#), &Want::Exactly(vec![]), "| json", f);
             check(
-                &q(r#"| line_format "{{.m}}" |= """#),
+                &query_of(r#"| json |= """#),
+                &Want::Exactly(vec![]),
+                "| json",
+                sink,
+            );
+            check(
+                &query_of(r#"| line_format "{{.m}}" |= """#),
                 &Want::Exactly(vec![]),
                 r#"| line_format "{{.m}}""#,
-                f,
+                sink,
             );
             // Controls: every other pattern is evaluated as written.
-            for p in NO {
-                let query = q(&format!("|~ {}", bt(p)));
+            for pattern in NO {
+                let query = query_of(&format!("|~ {}", bt(pattern)));
                 let unchanged = as_written(&query);
-                check(&query, &Want::OneMatch, &unchanged, f);
-                let query = q(&format!(r#"|~ {} or "x""#, bt(p)));
+                check(&query, &Want::OneMatch, &unchanged, sink);
+                let query = query_of(&format!(r#"|~ {} or "x""#, bt(pattern)));
                 let unchanged = as_written(&query);
-                check(&query, &Want::TwoDisjuncts, &unchanged, f);
+                check(&query, &Want::TwoDisjuncts, &unchanged, sink);
             }
-            let query = q(r#"!~ "(?s).*" or "a""#);
+            let query = query_of(r#"!~ "(?s).*" or "a""#);
             let unchanged = as_written(&query);
-            check(&query, &Want::NotTwo, &unchanged, f);
-            let query = q(r#"|= ".*""#);
+            check(&query, &Want::NotTwo, &unchanged, sink);
+            let query = query_of(r#"|= ".*""#);
             let unchanged = as_written(&query);
             check(
                 &query,
                 &Want::Exactly(vec!["body LIKE '%.*%'"]),
                 &unchanged,
-                f,
+                sink,
             );
-            let query = q(r#"|= ip("10.0.0.0/8") or """#);
+            let query = query_of(r#"|= ip("10.0.0.0/8") or """#);
             let unchanged = as_written(&query);
-            check(&query, &Want::Exactly(vec![]), &unchanged, f);
+            check(&query, &Want::Exactly(vec![]), &unchanged, sink);
             // Guard: `(?x)` is refused before it is classified, as today.
-            for query in [q(r#"|~ "(?x)""#), q(r#"|~ "(?x)" or "y""#)] {
+            for query in [query_of(r#"|~ "(?x)""#), query_of(r#"|~ "(?x)" or "y""#)] {
                 match streams(&query) {
                     Err(e) if e.contains("(?x)") => {}
                     other => failures.push(format!("{query}: must be refused, got {other:?}")),

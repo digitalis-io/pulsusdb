@@ -171,13 +171,13 @@ impl<'a> ErrorSlots<'a> {
     /// `SetErr`/`ResetError` (`labels.go:234`, `:249`) are ONE operation:
     /// assignment. Assigning "" clears, exactly as `Add` does for an empty
     /// reserved SM value (`labels.go:399-407`).
-    fn set_err(&mut self, v: Cow<'a, str>) {
-        self.err = v;
+    fn set_err(&mut self, value: Cow<'a, str>) {
+        self.err = value;
     }
 
     /// `SetErrorDetails`/`ResetErrorDetails` (`labels.go:255`, `:259`).
-    fn set_details(&mut self, v: Cow<'a, str>) {
-        self.details = v;
+    fn set_details(&mut self, value: Cow<'a, str>) {
+        self.details = value;
     }
 
     fn reset_err(&mut self) {
@@ -625,9 +625,9 @@ impl CompiledLabelFilter {
         let mut kids: Vec<(usize, usize)> = vec![(0, 0); self.ops.len()];
         for (i, op) in self.ops.iter().enumerate() {
             if matches!(op, LfOp::And | LfOp::Or) {
-                let r = pending.pop().unwrap_or(0);
-                let l = pending.pop().unwrap_or(0);
-                kids[i] = (l, r);
+                let right = pending.pop().unwrap_or(0);
+                let left = pending.pop().unwrap_or(0);
+                kids[i] = (left, right);
             }
             pending.push(i);
         }
@@ -664,17 +664,17 @@ impl fmt::Debug for CompiledLabelFilter {
                     } else {
                         "Or"
                     };
-                    let (l, r) = kids[i];
+                    let (left, right) = kids[i];
                     match step {
                         0 => {
                             walk::dbg_open_tuple(f, name, alt, level)?;
                             stack.push((i, 1, level));
-                            stack.push((l, 0, level + 1));
+                            stack.push((left, 0, level + 1));
                         }
                         1 => {
                             walk::dbg_sep(f, alt, level)?;
                             stack.push((i, 2, level));
-                            stack.push((r, 0, level + 1));
+                            stack.push((right, 0, level + 1));
                         }
                         _ => walk::dbg_close_tuple(f, alt, level)?,
                     }
@@ -940,10 +940,10 @@ impl ParentSum {
         if self.keeps_error && self.keeps_preserve {
             return;
         }
-        labels.retain(|(k, _)| {
-            let k = k.as_ref();
-            (self.keeps_error || k != ERROR_LABEL)
-                && (self.keeps_preserve || k != PRESERVE_ERROR_LABEL)
+        labels.retain(|(key, _)| {
+            let key = key.as_ref();
+            (self.keeps_error || key != ERROR_LABEL)
+                && (self.keeps_preserve || key != PRESERVE_ERROR_LABEL)
         });
     }
 }
@@ -1007,14 +1007,14 @@ impl RangeGrouping {
     /// plan-time cost paid once, so the per-row projection is a
     /// `binary_search` rather than a linear scan of a client-supplied
     /// list.
-    pub fn from_ast(g: &pulsus_logql::Grouping) -> Self {
-        if matches!(g.kind, pulsus_logql::GroupingKind::By) && g.labels.is_empty() {
+    pub fn from_ast(grouping: &pulsus_logql::Grouping) -> Self {
+        if matches!(grouping.kind, pulsus_logql::GroupingKind::By) && grouping.labels.is_empty() {
             return RangeGrouping::Singleton;
         }
-        let mut names = g.labels.clone();
+        let mut names = grouping.labels.clone();
         names.sort_unstable();
         names.dedup();
-        match g.kind {
+        match grouping.kind {
             pulsus_logql::GroupingKind::By => RangeGrouping::By(names),
             pulsus_logql::GroupingKind::Without => RangeGrouping::Without(names),
         }
@@ -1038,7 +1038,7 @@ impl RangeGrouping {
             // the group list, so a name the label set does not carry is
             // simply absent — never materialized as `name=""`. A retain
             // over the label set has exactly that property.
-            RangeGrouping::By(names) => labels.retain(|(k, _)| Self::contains(names, k)),
+            RangeGrouping::By(names) => labels.retain(|(key, _)| Self::contains(names, key)),
             // `withoutResult`, `labels.go:723-769`: every base and added
             // label except the group names survives.
             RangeGrouping::Without(names) => labels.retain(|(k, _)| {
@@ -1491,7 +1491,7 @@ impl CompiledPipeline {
     /// The `rx` elements this pipeline's database stages read (issue #624,
     /// part 3c): one slot per `regexp` or `pattern` stage that has one.
     pub fn rx_slots(&self) -> impl Iterator<Item = usize> + '_ {
-        self.stages.iter().filter_map(|s| match s {
+        self.stages.iter().filter_map(|stage| match stage {
             CompiledStage::Regexp { rx, .. } | CompiledStage::Pattern { rx, .. } => *rx,
             _ => None,
         })
@@ -1534,17 +1534,18 @@ impl CompiledPipeline {
 
     #[doc(hidden)]
     pub fn label_filter_programs_eq(&self, other: &Self) -> bool {
-        fn programs(p: &CompiledPipeline) -> Vec<&CompiledLabelFilter> {
-            p.stages
+        fn programs(pipeline: &CompiledPipeline) -> Vec<&CompiledLabelFilter> {
+            pipeline
+                .stages
                 .iter()
-                .filter_map(|s| match s {
+                .filter_map(|stage| match stage {
                     CompiledStage::LabelFilter(f) => Some(f),
                     _ => None,
                 })
                 .collect()
         }
-        fn op_eq(a: &LfOp, b: &LfOp) -> bool {
-            match (a, b) {
+        fn op_eq(left: &LfOp, right: &LfOp) -> bool {
+            match (left, right) {
                 (
                     LfOp::Match {
                         name: an,
@@ -1605,15 +1606,22 @@ impl CompiledPipeline {
                 | (LfOp::Or, _) => false,
             }
         }
-        let (a, b) = (programs(self), programs(other));
-        a.len() == b.len()
-            && a.iter().zip(b.iter()).all(|(x, y)| {
-                x.max_stack == y.max_stack
-                    && x.has_compare == y.has_compare
-                    && x.or_jumps == y.or_jumps
-                    && x.ops.len() == y.ops.len()
-                    && x.ops.iter().zip(y.ops.iter()).all(|(p, q)| op_eq(p, q))
-            })
+        let (own, others) = (programs(self), programs(other));
+        own.len() == others.len()
+            && own
+                .iter()
+                .zip(others.iter())
+                .all(|(left_filter, right_filter)| {
+                    left_filter.max_stack == right_filter.max_stack
+                        && left_filter.has_compare == right_filter.has_compare
+                        && left_filter.or_jumps == right_filter.or_jumps
+                        && left_filter.ops.len() == right_filter.ops.len()
+                        && left_filter
+                            .ops
+                            .iter()
+                            .zip(right_filter.ops.iter())
+                            .all(|(p, q)| op_eq(p, q))
+                })
     }
 
     /// Overrides the template execution environment (tests + the
@@ -2102,7 +2110,7 @@ impl CompiledPipeline {
                     // line bytes. `ip("…")` alternatives scan the line for an
                     // in-range address; literal/regex alternatives use the
                     // substring/regex test.
-                    let hit = matchers.iter().any(|m| match m {
+                    let hit = matchers.iter().any(|line_matcher| match line_matcher {
                         LineMatcher::Literal(lit) => line.contains(lit.as_str()),
                         LineMatcher::Regex(re) => re.is_match(&line),
                         LineMatcher::Ip(matcher) => line_has_ip_in(matcher, &line),
@@ -2151,7 +2159,7 @@ impl CompiledPipeline {
                             labels,
                             &mut st,
                             &mut errs,
-                            |c| c,
+                            |captured| captured,
                         ),
                         Cow::Owned(text) => run_logfmt(
                             text,
@@ -2265,7 +2273,7 @@ impl CompiledPipeline {
                     // (`pattern.Matcher.Matches`) — the named captures it
                     // sets, in order; a missing literal ends the walk, the
                     // capture before it taking the rest of the line (F1).
-                    let names = tokens.iter().filter_map(|t| match t {
+                    let names = tokens.iter().filter_map(|token| match token {
                         PatternTok::Capture(name) => Some(name.as_str()),
                         _ => None,
                     });
@@ -2396,13 +2404,14 @@ impl CompiledPipeline {
                         match tmpl {
                             Template::Simple(name) => {
                                 let errors_visible = errs.dirty || errs.has_err();
-                                let v = if *reads_err && errors_visible {
+                                let stored = if *reads_err && errors_visible {
                                     errs.raw_slot(name)
                                 } else {
                                     None
                                 };
-                                let v = v.or_else(|| get_label(labels, name)).unwrap_or("");
-                                match template::Retained::copy(&render_budget, v) {
+                                let current =
+                                    stored.or_else(|| get_label(labels, name)).unwrap_or("");
+                                match template::Retained::copy(&render_budget, current) {
                                     Ok(r) => Ok(r),
                                     Err(template::BudgetExhausted) => {
                                         return Err(RowBudgetExceeded::template());
@@ -2421,9 +2430,9 @@ impl CompiledPipeline {
                                 let lookup = move |name: &str| -> &str {
                                     if *reads_err
                                         && errors_visible
-                                        && let Some(v) = read_errs.raw_slot(name)
+                                        && let Some(raw) = read_errs.raw_slot(name)
                                     {
-                                        return v;
+                                        return raw;
                                     }
                                     get_label(read_labels, name).unwrap_or("")
                                 };
@@ -2514,8 +2523,8 @@ impl CompiledPipeline {
                     // template-execution failure path — `fmt.go:426-429` is
                     // unreachable by type, U5). Only `dirty` changes.
                     let mut map: Option<StageMap<'a>> = None;
-                    for f in fmts {
-                        match f {
+                    for label_fmt in fmts {
+                        match label_fmt {
                             CompiledLabelFmt::Rename { dst, src } => {
                                 // Loki `LabelsFormatter.Process` (fmt.go:414-419):
                                 // the rename runs only when the source resolves
@@ -2625,10 +2634,10 @@ impl CompiledPipeline {
                                         } else {
                                             None
                                         };
-                                        let v = slot
+                                        let value = slot
                                             .or_else(|| get_label(render_labels, name))
                                             .unwrap_or("");
-                                        match template::Retained::copy(&render_budget, v) {
+                                        match template::Retained::copy(&render_budget, value) {
                                             Ok(r) => Ok(r),
                                             Err(template::BudgetExhausted) => {
                                                 return Err(RowBudgetExceeded::template());
@@ -2636,14 +2645,14 @@ impl CompiledPipeline {
                                         }
                                     }
                                     Template::Parts(parts) => {
-                                        let lookup = move |n: &str| -> &str {
+                                        let lookup = move |wanted: &str| -> &str {
                                             if *reads_err
-                                                && let Some(v) =
-                                                    frozen_slot(n, pair_err, pair_details)
+                                                && let Some(frozen) =
+                                                    frozen_slot(wanted, pair_err, pair_details)
                                             {
-                                                return v;
+                                                return frozen;
                                             }
-                                            get_label(render_labels, n).unwrap_or("")
+                                            get_label(render_labels, wanted).unwrap_or("")
                                         };
                                         match template::Retained::concat(
                                             &render_budget,
@@ -2840,15 +2849,15 @@ impl CompiledPipeline {
                     // `labels` while `is_extracted` reads it.
                     let dropped: Vec<Cow<'a, str>> = labels
                         .iter()
-                        .filter(|(k, v)| {
-                            !(k == ERROR_LABEL
-                                || k == ERROR_DETAILS_LABEL
-                                || k == PRESERVE_ERROR_LABEL
+                        .filter(|(key, value)| {
+                            !(key == ERROR_LABEL
+                                || key == ERROR_DETAILS_LABEL
+                                || key == PRESERVE_ERROR_LABEL
                                 || elems.iter().any(|elem| {
-                                    elem.label == k.as_ref()
+                                    elem.label == key.as_ref()
                                         && match &elem.matcher {
                                             None => true,
-                                            Some(m) => m.matches(v),
+                                            Some(m) => m.matches(value),
                                         }
                                 }))
                         })
@@ -2858,15 +2867,15 @@ impl CompiledPipeline {
                         let was = st.is_extracted(labels, &name);
                         st.note_removed(was, name);
                     }
-                    labels.retain(|(k, v)| {
-                        k == ERROR_LABEL
-                            || k == ERROR_DETAILS_LABEL
-                            || k == PRESERVE_ERROR_LABEL
+                    labels.retain(|(key, value)| {
+                        key == ERROR_LABEL
+                            || key == ERROR_DETAILS_LABEL
+                            || key == PRESERVE_ERROR_LABEL
                             || elems.iter().any(|elem| {
-                                elem.label == k.as_ref()
+                                elem.label == key.as_ref()
                                     && match &elem.matcher {
                                         None => true,
-                                        Some(m) => m.matches(v),
+                                        Some(m) => m.matches(value),
                                     }
                             })
                     });
@@ -3000,20 +3009,20 @@ fn bad_regex(user_pattern: &str, observed: &regex::Error) -> PipelineError {
 /// Validation-only entry for [`super::escape::ch_regex_unanchored_checked`]
 /// (issue #240): every path that turns a user regex into SQL compiles
 /// exactly the form it will emit, first.
-pub(super) fn validate_unanchored_regex(p: &str) -> Result<(), PipelineError> {
-    compile_regex(p).map(|_| ())
+pub(super) fn validate_unanchored_regex(pattern: &str) -> Result<(), PipelineError> {
+    compile_regex(pattern).map(|_| ())
 }
 
 /// Validation-only entry for [`super::escape::ch_regex_capture_checked`]
 /// (issue #624, part 3a): a `regexp` stage's pattern, accepted as the
 /// database reads it, because the database is what runs it.
-pub(super) fn validate_regex_as_database(p: &str) -> Result<(), PipelineError> {
-    compile_regex_as_database(p).map(|_| ())
+pub(super) fn validate_regex_as_database(pattern: &str) -> Result<(), PipelineError> {
+    compile_regex_as_database(pattern).map(|_| ())
 }
 
 /// Validation-only entry for [`super::escape::ch_regex_anchored_checked`].
-pub(super) fn validate_anchored_regex(p: &str) -> Result<(), PipelineError> {
-    compile_anchored_regex(p).map(|_| ())
+pub(super) fn validate_anchored_regex(pattern: &str) -> Result<(), PipelineError> {
+    compile_anchored_regex(pattern).map(|_| ())
 }
 
 /// **Issue #400 Stage 2: the constructs RE2 decidably rejects, refused
@@ -3055,7 +3064,7 @@ fn re2_reject_precheck(pattern: &str) -> Result<(), PipelineError> {
 /// [`bad_regex`], and only the new over-budget refusal is a new message.
 fn compile_regex(pattern: &str) -> Result<regex::Regex, PipelineError> {
     re2_reject_precheck(pattern)?;
-    pulsus_re2::compile_user_regex(pattern).map_err(|e| match e {
+    pulsus_re2::compile_user_regex(pattern).map_err(|error| match error {
         pulsus_re2::RegexCompileError::Engine(e) => bad_regex(pattern, &e),
         e @ pulsus_re2::RegexCompileError::TooLarge { .. } => {
             PipelineError::BadRegex(e.to_string())
@@ -3102,8 +3111,8 @@ const DECOLORIZE_PATTERN: &str = r"\x1b\[[0-9;]*m";
 fn compile_drop_keep(elems: &[DropKeepElem]) -> Result<Vec<CompiledDropKeep>, PipelineError> {
     elems
         .iter()
-        .map(|e| {
-            let matcher = match &e.matcher {
+        .map(|error| {
+            let matcher = match &error.matcher {
                 None => None,
                 Some(LabelMatch { op, value }) => Some(CompiledDropKeepMatch {
                     op: *op,
@@ -3115,7 +3124,7 @@ fn compile_drop_keep(elems: &[DropKeepElem]) -> Result<Vec<CompiledDropKeep>, Pi
                 }),
             };
             Ok(CompiledDropKeep {
-                label: e.label.clone(),
+                label: error.label.clone(),
                 matcher,
             })
         })
@@ -3129,7 +3138,7 @@ fn compile_anchored_regex(pattern: &str) -> Result<regex::Regex, PipelineError> 
     re2_reject_precheck(pattern)?;
     // Issue #291: the ANCHORED string is what gets compiled, so it is the
     // one the budget estimates.
-    pulsus_re2::compile_user_regex_anchored(pattern).map_err(|e| match e {
+    pulsus_re2::compile_user_regex_anchored(pattern).map_err(|error| match error {
         pulsus_re2::RegexCompileError::Engine(e) => bad_regex(pattern, &e),
         e @ pulsus_re2::RegexCompileError::TooLarge { .. } => {
             PipelineError::BadRegex(e.to_string())
@@ -3160,20 +3169,23 @@ pub(super) fn logfmt_targets(
     extractions: &[pulsus_logql::LabelExtraction],
 ) -> Result<Vec<(String, String)>, PipelineError> {
     let mut compiled: Vec<(String, String)> = Vec::with_capacity(extractions.len());
-    for e in extractions {
-        let key = logfmt_expr::parse_logfmt_expr(&e.expression).map_err(|msg| {
-            PipelineError::BadParserExpr(format!("logfmt expression {:?}: {msg}", e.expression))
+    for extraction in extractions {
+        let key = logfmt_expr::parse_logfmt_expr(&extraction.expression).map_err(|msg| {
+            PipelineError::BadParserExpr(format!(
+                "logfmt expression {:?}: {msg}",
+                extraction.expression
+            ))
         })?;
-        match compiled.iter_mut().find(|(id, _)| *id == e.label) {
+        match compiled.iter_mut().find(|(id, _)| *id == extraction.label) {
             Some(slot) => slot.1 = key,
-            None => compiled.push((e.label.clone(), key)),
+            None => compiled.push((extraction.label.clone(), key)),
         }
     }
     Ok(compiled)
 }
 
-fn compile_parser(p: &ParserStage) -> Result<CompiledStage, PipelineError> {
-    match p {
+fn compile_parser(parser: &ParserStage) -> Result<CompiledStage, PipelineError> {
+    match parser {
         ParserStage::Json { extractions } => {
             // Issue #394 (folded into #388): an extraction EXPRESSION has
             // its own grammar in the reference (`pkg/logql/log/jsonexpr/
@@ -3182,15 +3194,15 @@ fn compile_parser(p: &ParserStage) -> Result<CompiledStage, PipelineError> {
             // point runs before any I/O. A bare `| json` has no
             // extractions, so the loop body never runs.
             let mut compiled = Vec::with_capacity(extractions.len());
-            for e in extractions {
-                let path = json_expr::parse_json_expr(&e.expression).map_err(|err| {
+            for extraction in extractions {
+                let path = json_expr::parse_json_expr(&extraction.expression).map_err(|err| {
                     PipelineError::BadParserExpr(format!(
                         "json expression {:?}: {}",
-                        e.expression,
+                        extraction.expression,
                         err.message()
                     ))
                 })?;
-                compiled.push((e.label.clone(), path));
+                compiled.push((extraction.label.clone(), path));
             }
             Ok(CompiledStage::Json {
                 extractions: compiled,
@@ -3284,8 +3296,8 @@ fn compile_label_filter(
     let mut has_compare = false;
     let mut live: u32 = 0;
     let mut max_stack: u32 = 0;
-    for n in nodes {
-        let op = match n {
+    for node in nodes {
+        let op = match node {
             LabelFilterExpr::Match(m) => LfOp::Match {
                 name: m.name.clone(),
                 op: m.op,
@@ -3376,9 +3388,9 @@ fn build_or_jumps(ops: &[LfOp]) -> Vec<u32> {
             // post-order program built by `compile_label_filter` always
             // has both operands on the stack.
             pending.pop();
-            let l = pending.pop().unwrap_or(0);
+            let left = pending.pop().unwrap_or(0);
             if matches!(op, LfOp::Or) {
-                jumps[l] = (i + 1) as u32;
+                jumps[left] = (i + 1) as u32;
             }
         }
         pending.push(i);
@@ -3400,10 +3412,10 @@ fn build_or_jumps(ops: &[LfOp]) -> Vec<u32> {
 fn classify_numeric_literal(lit: &NumericLiteral) -> Result<(UnitKind, f64), PipelineError> {
     match lit {
         NumericLiteral::Number(raw) => {
-            let n: f64 = raw.parse().map_err(|_| {
+            let number: f64 = raw.parse().map_err(|_| {
                 PipelineError::BadParserExpr(format!("invalid numeric literal {raw:?}"))
             })?;
-            Ok((UnitKind::Number, n))
+            Ok((UnitKind::Number, number))
         }
         NumericLiteral::DurationOrBytes(raw) => {
             // The label value's own reader first, so a duration equals itself
@@ -3493,14 +3505,14 @@ pub(crate) fn parse_duration_seconds(raw: &str) -> Option<f64> {
         if num_end == 0 {
             return None;
         }
-        let n: f64 = rest[..num_end].parse().ok()?;
+        let number: f64 = rest[..num_end].parse().ok()?;
         rest = &rest[num_end..];
         // Longest unit first: `ms` before `m`, `ns`/`us` before `s`.
         let (unit, factor) = DURATION_UNITS
             .iter()
             .filter(|(u, _)| rest.starts_with(u))
             .max_by_key(|(u, _)| u.len())?;
-        total += n * factor;
+        total += number * factor;
         rest = &rest[unit.len()..];
         matched = true;
     }
@@ -3523,51 +3535,51 @@ pub(crate) fn go_duration_seconds(raw: &str) -> Option<f64> {
         ("m", 60_000_000_000),
         ("h", 3_600_000_000_000),
     ];
-    const L: u64 = 1 << 63;
-    let (neg, mut s) = match raw.as_bytes().first() {
+    const LIMIT: u64 = 1 << 63;
+    let (neg, mut rest) = match raw.as_bytes().first() {
         Some(b'-') => (true, &raw[1..]),
         Some(b'+') => (false, &raw[1..]),
         _ => (false, raw),
     };
-    if s == "0" {
+    if rest == "0" {
         return Some(0.0);
     }
-    if s.is_empty() {
+    if rest.is_empty() {
         return None;
     }
-    let mut d: u64 = 0;
-    while !s.is_empty() {
-        let b = s.as_bytes();
-        if !(b[0] == b'.' || b[0].is_ascii_digit()) {
+    let mut total: u64 = 0;
+    while !rest.is_empty() {
+        let bytes = rest.as_bytes();
+        if !(bytes[0] == b'.' || bytes[0].is_ascii_digit()) {
             return None;
         }
-        let (mut i, mut v) = (0, 0u64);
-        while i < b.len() && b[i].is_ascii_digit() {
-            if v > L / 10 {
+        let (mut i, mut whole) = (0, 0u64);
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            if whole > LIMIT / 10 {
                 return None;
             }
-            v = v * 10 + u64::from(b[i] - b'0');
-            if v > L {
+            whole = whole * 10 + u64::from(bytes[i] - b'0');
+            if whole > LIMIT {
                 return None;
             }
             i += 1;
         }
         let pre = i > 0;
-        s = &s[i..];
-        let (mut f, mut scale, mut post) = (0u64, 1.0f64, false);
-        if s.starts_with('.') {
-            s = &s[1..];
-            let (b, mut j, mut over) = (s.as_bytes(), 0, false);
-            while j < b.len() && b[j].is_ascii_digit() {
+        rest = &rest[i..];
+        let (mut fraction, mut scale, mut post) = (0u64, 1.0f64, false);
+        if rest.starts_with('.') {
+            rest = &rest[1..];
+            let (digits, mut j, mut over) = (rest.as_bytes(), 0, false);
+            while j < digits.len() && digits[j].is_ascii_digit() {
                 if !over {
-                    if f > (L - 1) / 10 {
+                    if fraction > (LIMIT - 1) / 10 {
                         over = true;
                     } else {
-                        let y = f * 10 + u64::from(b[j] - b'0');
-                        if y > L {
+                        let next = fraction * 10 + u64::from(digits[j] - b'0');
+                        if next > LIMIT {
                             over = true;
                         } else {
-                            f = y;
+                            fraction = next;
                             scale *= 10.0;
                         }
                     }
@@ -3575,44 +3587,44 @@ pub(crate) fn go_duration_seconds(raw: &str) -> Option<f64> {
                 j += 1;
             }
             post = j > 0;
-            s = &s[j..];
+            rest = &rest[j..];
         }
         if !pre && !post {
             return None;
         }
-        let end = s
+        let end = rest
             .find(|c: char| c == '.' || c.is_ascii_digit())
-            .unwrap_or(s.len());
+            .unwrap_or(rest.len());
         if end == 0 {
             return None;
         }
-        let unit = UNITS.iter().find(|(n, _)| *n == &s[..end])?.1;
-        s = &s[end..];
-        if v > L / unit {
+        let unit = UNITS.iter().find(|(n, _)| *n == &rest[..end])?.1;
+        rest = &rest[end..];
+        if whole > LIMIT / unit {
             return None;
         }
-        v *= unit;
-        if f > 0 {
-            v += (f as f64 * (unit as f64 / scale)) as u64;
-            if v > L {
+        whole *= unit;
+        if fraction > 0 {
+            whole += (fraction as f64 * (unit as f64 / scale)) as u64;
+            if whole > LIMIT {
                 return None;
             }
         }
-        // Each component is at most `L`, so two can pass `u64::MAX`: an
+        // Each component is at most `LIMIT`, so two can pass `u64::MAX`: an
         // overflow is out of range, as Go's `d > 1<<63` rejects it.
-        d = match d.checked_add(v) {
-            Some(d) if d <= L => d,
+        total = match total.checked_add(whole) {
+            Some(d) if d <= LIMIT => d,
             _ => return None,
         };
     }
-    let d = if neg {
-        (d as i64).wrapping_neg()
-    } else if d > L - 1 {
+    let nanos = if neg {
+        (total as i64).wrapping_neg()
+    } else if total > LIMIT - 1 {
         return None;
     } else {
-        d as i64
+        total as i64
     };
-    Some((d / 1_000_000_000) as f64 + (d % 1_000_000_000) as f64 / 1e9)
+    Some((nanos / 1_000_000_000) as f64 + (nanos % 1_000_000_000) as f64 / 1e9)
 }
 
 /// Parses a bytes quantity to f64 bytes — a faithful port of
@@ -3699,10 +3711,10 @@ pub(crate) fn parse_bytes_value(raw: &str) -> Option<f64> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
         .unwrap_or(raw.len());
     let num = raw[..num_end].replace(',', "");
-    let n: f64 = num.parse().ok()?;
+    let number: f64 = num.parse().ok()?;
     let unit = raw[num_end..].trim().to_lowercase();
     let (_, factor) = BYTES_UNITS.iter().find(|(u, _)| *u == unit)?;
-    let product = n * factor;
+    let product = number * factor;
     if product >= BYTES_MAX_UINT64_F64 {
         return None;
     }
@@ -3911,22 +3923,22 @@ fn logfmt_byte_pos(byte_off: usize) -> usize {
 /// `Simple`/`Parts` fast paths (the reference keeps the same `simpleKey`
 /// shortcut, `fmt.go:218-228`).
 fn compile_template(text: &str, kind: TemplateKind) -> Result<Template, PipelineError> {
-    template::compile(text, kind).map_err(|e| {
+    template::compile(text, kind).map_err(|error| {
         let prefix = match kind {
             TemplateKind::Line => "invalid line template: ".to_string(),
             // The label prefix is built at the call site (needs the
             // destination name); pass through unprefixed here.
             TemplateKind::Label => String::new(),
         };
-        PipelineError::InvalidTemplate(format!("{prefix}{e}"))
+        PipelineError::InvalidTemplate(format!("{prefix}{error}"))
     })
 }
 
 fn compile_label_format(fmts: &[LabelFmt]) -> Result<CompiledStage, PipelineError> {
     let mut out = Vec::with_capacity(fmts.len());
     let mut dsts: Vec<&str> = Vec::new();
-    for f in fmts {
-        let dst = match f {
+    for label_fmt in fmts {
+        let dst = match label_fmt {
             LabelFmt::Rename { dst, .. } | LabelFmt::Template { dst, .. } => dst.as_str(),
         };
         // `__error__` is not assignable — the reference rejects the whole
@@ -3956,7 +3968,7 @@ fn compile_label_format(fmts: &[LabelFmt]) -> Result<CompiledStage, PipelineErro
             )));
         }
         dsts.push(dst);
-        out.push(match f {
+        out.push(match label_fmt {
             // The self-rename (`x=x`) splits at COMPILE time: the reference
             // runs `Set(dst, v)` then `Del(src)` (`fmt.go:417-418`), so equal
             // names net-DELETE a resolved source (issue #238). The reserved-
@@ -3971,10 +3983,10 @@ fn compile_label_format(fmts: &[LabelFmt]) -> Result<CompiledStage, PipelineErro
                 src: src.clone(),
             },
             LabelFmt::Template { dst, tmpl } => {
-                let compiled = compile_template(tmpl, TemplateKind::Label).map_err(|e| {
+                let compiled = compile_template(tmpl, TemplateKind::Label).map_err(|error| {
                     // `fmt.go:381`: invalid template for label '<dst>': <err>
-                    let PipelineError::InvalidTemplate(inner) = &e else {
-                        return e;
+                    let PipelineError::InvalidTemplate(inner) = &error else {
+                        return error;
                     };
                     PipelineError::InvalidTemplate(format!(
                         "invalid template for label '{dst}': {inner}"
@@ -4011,8 +4023,8 @@ fn label_format_needs_snapshot(fmts: &[CompiledLabelFmt]) -> bool {
     // Names mutated at or after the first template assignment.
     let mut mutated: Vec<&str> = Vec::new();
     let mut seen_template = false;
-    for f in fmts {
-        match f {
+    for label_fmt in fmts {
+        match label_fmt {
             CompiledLabelFmt::Template { dst, tmpl, .. } => {
                 // A Full template's read set is unknowable statically
                 // (dot map, dynamic `index`) — treat it as reading
@@ -4139,12 +4151,12 @@ struct LabelIndex {
 /// FNV-1a over the key bytes — the same bytes the comparison walks, so a
 /// name that hashes equal costs one extra `str` compare and nothing else.
 fn hash_label_name(name: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in name.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    h
+    hash
 }
 
 impl LabelIndex {
@@ -4756,12 +4768,12 @@ pub(in crate::logql) fn key_needs_sanitizing(key: &str) -> bool {
 /// outside `[a-zA-Z0-9_]` become `_`; a leading digit gains a `_` prefix.
 pub(in crate::logql) fn sanitize_label_key(key: &str) -> String {
     let mut out = String::with_capacity(key.len() + 1);
-    for (i, c) in key.chars().enumerate() {
-        if i == 0 && c.is_ascii_digit() {
+    for (i, character) in key.chars().enumerate() {
+        if i == 0 && character.is_ascii_digit() {
             out.push('_');
         }
-        out.push(if c.is_ascii_alphanumeric() || c == '_' {
-            c
+        out.push(if character.is_ascii_alphanumeric() || character == '_' {
+            character
         } else {
             '_'
         });
@@ -4895,7 +4907,7 @@ fn eval_label_filter<'v>(
         // fix. Recomputed per op because a `Compare` to its left may have
         // set it since the last read.
         let has_err = pre_err || failed.is_some();
-        let v = match &filter.ops[i] {
+        let outcome = match &filter.ops[i] {
             LfOp::Match {
                 name,
                 op,
@@ -4909,7 +4921,7 @@ fn eval_label_filter<'v>(
                 // != ""` matches nothing on an errored line). Prometheus
                 // matcher semantics otherwise: a missing label matches as the
                 // empty string — which an unset slot also reads as.
-                let v = if name == ERROR_LABEL {
+                let stored = if name == ERROR_LABEL {
                     // `GetErr()` reads the slot the reference has ALREADY
                     // written, including one written by a `Compare` to the
                     // left of this leaf in this same filter — measured:
@@ -4926,10 +4938,10 @@ fn eval_label_filter<'v>(
                     get_label(labels, name).unwrap_or("")
                 };
                 match op {
-                    MatchOp::Eq => v == value,
-                    MatchOp::Neq => v != value,
-                    MatchOp::Re => re.as_ref().is_some_and(|re| re.is_match(v)),
-                    MatchOp::Nre => !re.as_ref().is_some_and(|re| re.is_match(v)),
+                    MatchOp::Eq => stored == value,
+                    MatchOp::Neq => stored != value,
+                    MatchOp::Re => re.as_ref().is_some_and(|re| re.is_match(stored)),
+                    MatchOp::Nre => !re.as_ref().is_some_and(|re| re.is_match(stored)),
                 }
             }
             LfOp::Compare {
@@ -5019,9 +5031,9 @@ fn eval_label_filter<'v>(
                 lhs || rhs
             }
         };
-        vals[top] = v;
+        vals[top] = outcome;
         top += 1;
-        if v && let Some(target) = filter.or_jump(i) {
+        if outcome && let Some(target) = filter.or_jump(i) {
             // The skipped region is exactly this `or`'s right operand plus
             // the `Or` op(s) it feeds, which together consume one verdict
             // and push one — so leaving the left operand's `true` in place
@@ -5427,36 +5439,39 @@ impl<'de> serde::de::Visitor<'de> for WireJsonVisitor {
         f.write_str("any valid JSON value")
     }
 
-    fn visit_bool<E>(self, v: bool) -> Result<WireJson, E> {
-        Ok(WireJson::Leaf(serde_json::Value::Bool(v)))
+    fn visit_bool<E>(self, value: bool) -> Result<WireJson, E> {
+        Ok(WireJson::Leaf(serde_json::Value::Bool(value)))
     }
 
-    fn visit_i64<E>(self, v: i64) -> Result<WireJson, E> {
-        Ok(WireJson::Leaf(serde_json::Value::from(v)))
+    fn visit_i64<E>(self, value: i64) -> Result<WireJson, E> {
+        Ok(WireJson::Leaf(serde_json::Value::from(value)))
     }
 
-    fn visit_u64<E>(self, v: u64) -> Result<WireJson, E> {
-        Ok(WireJson::Leaf(serde_json::Value::from(v)))
+    fn visit_u64<E>(self, value: u64) -> Result<WireJson, E> {
+        Ok(WireJson::Leaf(serde_json::Value::from(value)))
     }
 
-    fn visit_f64<E>(self, v: f64) -> Result<WireJson, E> {
-        Ok(WireJson::Leaf(serde_json::Value::from(v)))
+    fn visit_f64<E>(self, value: f64) -> Result<WireJson, E> {
+        Ok(WireJson::Leaf(serde_json::Value::from(value)))
     }
 
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<WireJson, E> {
-        Ok(WireJson::Leaf(serde_json::Value::String(v.to_owned())))
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<WireJson, E> {
+        Ok(WireJson::Leaf(serde_json::Value::String(value.to_owned())))
     }
 
-    fn visit_string<E>(self, v: String) -> Result<WireJson, E> {
-        Ok(WireJson::Leaf(serde_json::Value::String(v)))
+    fn visit_string<E>(self, value: String) -> Result<WireJson, E> {
+        Ok(WireJson::Leaf(serde_json::Value::String(value)))
     }
 
     fn visit_none<E>(self) -> Result<WireJson, E> {
         Ok(WireJson::Leaf(serde_json::Value::Null))
     }
 
-    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<WireJson, D::Error> {
-        d.deserialize_any(self)
+    fn visit_some<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<WireJson, D::Error> {
+        deserializer.deserialize_any(self)
     }
 
     fn visit_unit<E>(self) -> Result<WireJson, E> {
@@ -5482,8 +5497,8 @@ impl<'de> serde::de::Visitor<'de> for WireJsonVisitor {
 }
 
 impl<'de> serde::Deserialize<'de> for WireJson {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(WireJsonVisitor)
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WireJsonVisitor)
     }
 }
 
@@ -5497,8 +5512,8 @@ impl<'de> serde::Deserialize<'de> for WireJson {
 /// `| unpack` arm here skips it (issue #507; the difference is recorded in
 /// `docs/reference-defects-we-do-not-copy.md`).
 fn json_text_start(line: &str) -> &str {
-    let s = line.strip_prefix('\u{feff}').unwrap_or(line);
-    s.trim_start_matches([' ', '\t', '\n', '\r'])
+    let text = line.strip_prefix('\u{feff}').unwrap_or(line);
+    text.trim_start_matches([' ', '\t', '\n', '\r'])
 }
 
 /// ONE JSON text: a value, then nothing but JSON whitespace (issue #507).
@@ -5518,9 +5533,9 @@ fn json_text_start(line: &str) -> &str {
 /// the same limit — see [`WireJson`] and `tests/recursion_census.rs`.
 fn parse_wire_json_prefix(line: &str) -> Result<WireJson, serde_json::Error> {
     let mut de = serde_json::Deserializer::from_str(line);
-    let v: WireJson = serde::Deserialize::deserialize(&mut de)?;
+    let document: WireJson = serde::Deserialize::deserialize(&mut de)?;
     de.end()?;
-    Ok(v)
+    Ok(document)
 }
 
 /// Owned key/value output by design: extracted values live inside the
@@ -5775,8 +5790,8 @@ impl<'a> TargetWalk<'a, '_> {
             self.flagged[i] = true;
             self.flagged_count += 1;
             self.fired += 1;
-            let v = self.target_value(i, value);
-            self.write(i, v, labels, st, dirty);
+            let text = self.target_value(i, value);
+            self.write(i, text, labels, st, dirty);
         }
     }
 
@@ -5849,8 +5864,8 @@ impl<'a> TargetWalk<'a, '_> {
                     continue;
                 };
                 self.fired += 1;
-                let v = self.target_value(i, found);
-                self.write(i, v, labels, st, dirty);
+                let text = self.target_value(i, found);
+                self.write(i, text, labels, st, dirty);
             }
         }
         // An index past the end resolves to nothing but is still spent.
@@ -6054,8 +6069,8 @@ struct SameAs<'n>(&'n WireJson);
 impl<'de> serde::de::DeserializeSeed<'de> for SameAs<'_> {
     type Value = bool;
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
-        d.deserialize_any(self)
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -6066,42 +6081,46 @@ impl<'de> serde::de::Visitor<'de> for SameAs<'_> {
         f.write_str("the JSON value the walk resolved to")
     }
 
-    fn visit_bool<E>(self, v: bool) -> Result<bool, E> {
-        Ok(matches!(self.0, WireJson::Leaf(serde_json::Value::Bool(b)) if *b == v))
+    fn visit_bool<E>(self, value: bool) -> Result<bool, E> {
+        Ok(matches!(self.0, WireJson::Leaf(serde_json::Value::Bool(b)) if *b == value))
     }
 
     // The number arms read the leaf's own accessor rather than building a
     // `Value` to compare against: both sides decode the SAME bytes with
     // the same deserializer, so they take the same arm of `Number`, and
     // reading it back costs nothing.
-    fn visit_i64<E>(self, v: i64) -> Result<bool, E> {
-        Ok(matches!(self.0, WireJson::Leaf(serde_json::Value::Number(n)) if n.as_i64() == Some(v)))
+    fn visit_i64<E>(self, value: i64) -> Result<bool, E> {
+        Ok(
+            matches!(self.0, WireJson::Leaf(serde_json::Value::Number(n)) if n.as_i64() == Some(value)),
+        )
     }
 
-    fn visit_u64<E>(self, v: u64) -> Result<bool, E> {
-        Ok(matches!(self.0, WireJson::Leaf(serde_json::Value::Number(n)) if n.as_u64() == Some(v)))
+    fn visit_u64<E>(self, value: u64) -> Result<bool, E> {
+        Ok(
+            matches!(self.0, WireJson::Leaf(serde_json::Value::Number(n)) if n.as_u64() == Some(value)),
+        )
     }
 
-    fn visit_f64<E>(self, v: f64) -> Result<bool, E> {
+    fn visit_f64<E>(self, value: f64) -> Result<bool, E> {
         // `to_bits`, not `==`: a float is compared for IDENTITY here, and
         // `-0.0 == 0.0` would let a wrong node through.
         Ok(matches!(
             self.0,
             WireJson::Leaf(serde_json::Value::Number(n))
-                if n.as_f64().map(f64::to_bits) == Some(v.to_bits())
+                if n.as_f64().map(f64::to_bits) == Some(value.to_bits())
         ))
     }
 
-    fn visit_str<E>(self, v: &str) -> Result<bool, E> {
-        Ok(matches!(self.0, WireJson::Leaf(serde_json::Value::String(s)) if s == v))
+    fn visit_str<E>(self, value: &str) -> Result<bool, E> {
+        Ok(matches!(self.0, WireJson::Leaf(serde_json::Value::String(s)) if s == value))
     }
 
     fn visit_none<E>(self) -> Result<bool, E> {
         Ok(matches!(self.0, WireJson::Leaf(serde_json::Value::Null)))
     }
 
-    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
-        d.deserialize_any(self)
+    fn visit_some<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
     }
 
     fn visit_unit<E>(self) -> Result<bool, E> {
@@ -6164,23 +6183,23 @@ impl<'de> serde::de::Visitor<'de> for SameAs<'_> {
 /// Consumes the rest of a sequence, returning how many elements were
 /// left. Every visitor that stops early owes `serde_json` this.
 fn drain_seq<'de, A: serde::de::SeqAccess<'de>>(mut seq: A) -> Result<usize, A::Error> {
-    let mut n = 0;
+    let mut count = 0;
     while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-        n += 1;
+        count += 1;
     }
-    Ok(n)
+    Ok(count)
 }
 
 /// [`drain_seq`] for a map.
 fn drain_map<'de, A: serde::de::MapAccess<'de>>(mut map: A) -> Result<usize, A::Error> {
-    let mut n = 0;
+    let mut count = 0;
     while map
         .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
         .is_some()
     {
-        n += 1;
+        count += 1;
     }
-    Ok(n)
+    Ok(count)
 }
 
 /// The raw span of the value `path` selects in `line`, resolved the way
@@ -6231,9 +6250,9 @@ fn raw_span_for_path<'l>(line: &'l str, path: &[JsonPathSeg]) -> Option<&'l str>
     frames.push((line, 0));
     loop {
         let (span, occ) = *frames.last()?;
-        let d = frames.len() - 1;
-        if d < head {
-            let JsonPathSeg::Field(name) = &path[d] else {
+        let depth = frames.len() - 1;
+        if depth < head {
+            let JsonPathSeg::Field(name) = &path[depth] else {
                 return None;
             };
             if let Some(child) = field_nth(span, name, occ) {
@@ -6337,18 +6356,18 @@ struct KeyIs<'k>(&'k str);
 impl<'de> serde::de::DeserializeSeed<'de> for KeyIs<'_> {
     type Value = bool;
 
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
         struct V<'k>(&'k str);
         impl<'de> serde::de::Visitor<'de> for V<'_> {
             type Value = bool;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a JSON object key")
             }
-            fn visit_str<E>(self, v: &str) -> Result<bool, E> {
-                Ok(v == self.0)
+            fn visit_str<E>(self, value: &str) -> Result<bool, E> {
+                Ok(value == self.0)
             }
         }
-        d.deserialize_str(V(self.0))
+        deserializer.deserialize_str(V(self.0))
     }
 }
 
@@ -6461,8 +6480,8 @@ fn map_rune_error(span: &str) -> String {
 /// decodes to)` — `unescapeToUTF8`'s table plus `decodeUnicodeEscape`
 /// (`escape.go:64-121 @ v3.7.4`). `None` is the reference's `(-1, -1)`.
 fn unescape_one(bytes: &[u8], at: usize) -> Option<(usize, char)> {
-    let e = *bytes.get(at + 1)?;
-    let simple = match e {
+    let escaped = *bytes.get(at + 1)?;
+    let simple = match escaped {
         b'"' => '"',
         b'\\' => '\\',
         b'/' => '/',
@@ -6486,15 +6505,18 @@ fn unescape_one(bytes: &[u8], at: usize) -> Option<(usize, char)> {
 /// of range — both reproduced, and both unreachable through
 /// `serde_json`, which refuses such a document outright.
 fn decode_unicode_escape(bytes: &[u8], at: usize) -> Option<(usize, char)> {
-    let r = decode_single_unicode_escape(bytes, at)?;
-    if !(0xD800..=0xDFFF).contains(&r) {
-        return Some((6, char::from_u32(r).unwrap_or(char::REPLACEMENT_CHARACTER)));
+    let unit = decode_single_unicode_escape(bytes, at)?;
+    if !(0xD800..=0xDFFF).contains(&unit) {
+        return Some((
+            6,
+            char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER),
+        ));
     }
     let low = decode_single_unicode_escape(bytes, at + 6)?;
     if low < 0xDC00 {
         return None;
     }
-    let combined = 0x10000 + ((r - 0xD800) << 10) + (low - 0xDC00);
+    let combined = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
     Some((
         12,
         char::from_u32(combined).unwrap_or(char::REPLACEMENT_CHARACTER),
@@ -6506,18 +6528,18 @@ fn decode_unicode_escape(bytes: &[u8], at: usize) -> Option<(usize, char)> {
 fn decode_single_unicode_escape(bytes: &[u8], at: usize) -> Option<u32> {
     let hex = bytes.get(at + 2..at + 6)?;
     let mut out = 0u32;
-    for b in hex {
-        out = (out << 4) | hex_val(*b)?;
+    for digit in hex {
+        out = (out << 4) | hex_val(*digit)?;
     }
     Some(out)
 }
 
 /// `h2I` (`escape.go:24-34 @ v3.7.4`).
-fn hex_val(b: u8) -> Option<u32> {
-    match b {
-        b'0'..=b'9' => Some(u32::from(b - b'0')),
-        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
-        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+fn hex_val(digit: u8) -> Option<u32> {
+    match digit {
+        b'0'..=b'9' => Some(u32::from(digit - b'0')),
+        b'A'..=b'F' => Some(u32::from(digit - b'A' + 10)),
+        b'a'..=b'f' => Some(u32::from(digit - b'a' + 10)),
         _ => None,
     }
 }
@@ -6599,9 +6621,9 @@ fn flatten_json<'v>(
     mut capture: Option<&mut JsonPathCapture<'v, '_>>,
 ) -> Result<(), RowBudgetExceeded> {
     if let WireJson::Object(map) = value {
-        for (k, v) in map {
+        for (field, member) in map {
             if matches!(
-                v,
+                member,
                 WireJson::Array(_) | WireJson::Leaf(serde_json::Value::Null)
             ) {
                 continue;
@@ -6609,12 +6631,12 @@ fn flatten_json<'v>(
             // `bytes.TrimSpace` per part. Rust's `str::trim` and Go's
             // `unicode.IsSpace` are both the Unicode `White_Space`
             // property, so the trimmed part is the reference's.
-            let part = k.trim();
+            let part = field.trim();
             if part.is_empty() {
                 // The reference's `buildSanitizedPrefixFromBuffer`
                 // `continue`s on a part that trims empty, so it
                 // contributes neither characters NOR a separator.
-                match v {
+                match member {
                     // Transparent: the child is named by the prefix alone.
                     WireJson::Object(_) => {
                         // The reference pushes the raw key onto
@@ -6623,12 +6645,12 @@ fn flatten_json<'v>(
                         // empty-trimming ancestor still occupies a path
                         // slot; `parseObject` pops it on the way out.
                         if let Some(c) = capture.as_deref_mut() {
-                            c.push(k, budget)?;
+                            c.push(field, budget)?;
                         }
                         let res = flatten_json(
                             prefix,
                             Depth::Nested,
-                            v,
+                            member,
                             sink,
                             budget,
                             capture.as_deref_mut(),
@@ -6651,7 +6673,7 @@ fn flatten_json<'v>(
                             sink,
                             prefix.to_string(),
                             prefix,
-                            k,
+                            field,
                             Depth::Nested,
                             json_scalar_to_string(scalar),
                             budget,
@@ -6671,13 +6693,19 @@ fn flatten_json<'v>(
                 len,
                 "the charged length must be the built length"
             );
-            match v {
+            match member {
                 WireJson::Object(_) => {
                     if let Some(c) = capture.as_deref_mut() {
-                        c.push(k, budget)?;
+                        c.push(field, budget)?;
                     }
-                    let res =
-                        flatten_json(&key, Depth::Nested, v, sink, budget, capture.as_deref_mut());
+                    let res = flatten_json(
+                        &key,
+                        Depth::Nested,
+                        member,
+                        sink,
+                        budget,
+                        capture.as_deref_mut(),
+                    );
                     if let Some(c) = capture.as_deref_mut() {
                         c.pop();
                     }
@@ -6687,7 +6715,7 @@ fn flatten_json<'v>(
                     sink,
                     key,
                     prefix,
-                    k,
+                    field,
                     depth,
                     json_scalar_to_string(scalar),
                     budget,
@@ -6785,20 +6813,24 @@ fn insert_flattened<'v>(
             Depth::Root => {
                 let len = key.len() + DUPLICATE_SUFFIX.len();
                 budget.charge_key(len)?;
-                let mut s = String::with_capacity(len);
-                s.push_str(&key);
-                s.push_str(DUPLICATE_SUFFIX);
-                s
+                let mut duplicate_name = String::with_capacity(len);
+                duplicate_name.push_str(&key);
+                duplicate_name.push_str(DUPLICATE_SUFFIX);
+                duplicate_name
             }
             // Nested: suffix the RAW final part and rebuild the sanitized
             // path (`parser.go:183-187`).
             Depth::Nested => {
                 let len = suffixed_part_len(prefix, raw_part);
                 budget.charge_key(len)?;
-                let mut s = String::with_capacity(len);
-                push_suffixed_part(&mut s, prefix, raw_part);
-                debug_assert_eq!(s.len(), len, "the charged length must be the built length");
-                s
+                let mut duplicate_name = String::with_capacity(len);
+                push_suffixed_part(&mut duplicate_name, prefix, raw_part);
+                debug_assert_eq!(
+                    duplicate_name.len(),
+                    len,
+                    "the charged length must be the built length"
+                );
+                duplicate_name
             }
         }
     } else {
@@ -6875,9 +6907,9 @@ fn push_sanitized_part(out: &mut String, prefix: &str, part: &str) {
         out.push_str(part);
         return;
     }
-    for c in part.chars() {
-        out.push(if c.is_ascii_alphanumeric() || c == '_' {
-            c
+    for character in part.chars() {
+        out.push(if character.is_ascii_alphanumeric() || character == '_' {
+            character
         } else {
             '_'
         });
@@ -6925,9 +6957,9 @@ fn push_suffixed_part(out: &mut String, prefix: &str, raw_part: &str) {
     if is_clean_label_part(part) {
         out.push_str(part);
     } else {
-        for c in part.chars() {
-            out.push(if c.is_ascii_alphanumeric() || c == '_' {
-                c
+        for character in part.chars() {
+            out.push(if character.is_ascii_alphanumeric() || character == '_' {
+                character
             } else {
                 '_'
             });
@@ -6938,8 +6970,8 @@ fn push_suffixed_part(out: &mut String, prefix: &str, raw_part: &str) {
 
 /// Scalars stringify without quotes; a targeted extraction that lands on
 /// an object/array renders it as compact JSON (pinned semantics).
-fn json_scalar_to_string(v: &serde_json::Value) -> String {
-    match v {
+fn json_scalar_to_string(value: &serde_json::Value) -> String {
+    match value {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Null => String::new(),
         serde_json::Value::Bool(b) => b.to_string(),
@@ -7097,8 +7129,8 @@ struct UnpackObject<'r, 's, 'a, 'b>(&'r mut UnpackAcc<'s, 'a, 'b>);
 
 impl<'de> serde::de::DeserializeSeed<'de> for UnpackObject<'_, '_, '_, '_> {
     type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_map(self)
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
     }
 }
 
@@ -7121,21 +7153,21 @@ impl<'de> serde::de::Visitor<'de> for UnpackObject<'_, '_, '_, '_> {
 struct UnpackKey<'de>(Cow<'de, str>);
 
 impl<'de> serde::Deserialize<'de> for UnpackKey<'de> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
         impl<'de> serde::de::Visitor<'de> for V {
             type Value = UnpackKey<'de>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a string")
             }
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(UnpackKey(Cow::Borrowed(v)))
+            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+                Ok(UnpackKey(Cow::Borrowed(value)))
             }
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(UnpackKey(Cow::Owned(v.to_string())))
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UnpackKey(Cow::Owned(value.to_string())))
             }
         }
-        d.deserialize_str(V)
+        deserializer.deserialize_str(V)
     }
 }
 
@@ -7145,8 +7177,11 @@ struct StringOrSkip;
 
 impl<'de> serde::de::DeserializeSeed<'de> for StringOrSkip {
     type Value = Option<String>;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Option<String>, D::Error> {
-        d.deserialize_any(self)
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Option<String>, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -7155,8 +7190,8 @@ impl<'de> serde::de::Visitor<'de> for StringOrSkip {
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
-    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(Some(v.to_string()))
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(Some(value.to_string()))
     }
     fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
         Ok(None)
@@ -7191,8 +7226,8 @@ struct SkipValue;
 
 impl<'de> serde::de::DeserializeSeed<'de> for SkipValue {
     type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_any(self)
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
@@ -7280,9 +7315,9 @@ fn sanitized_key_eq(raw: &str, target: &str) -> bool {
     if raw.as_bytes()[0].is_ascii_digit() && want.next() != Some('_') {
         return false;
     }
-    for c in raw.chars() {
-        let mapped = if c.is_ascii_alphanumeric() || c == '_' {
-            c
+    for character in raw.chars() {
+        let mapped = if character.is_ascii_alphanumeric() || character == '_' {
+            character
         } else {
             '_'
         };
@@ -7402,17 +7437,17 @@ fn run_logfmt<'a, 't>(
     let LogfmtFlags { strict, keep_empty } = flags;
     let result = if extractions.is_empty() {
         let mut index: Option<LabelIndex> = None;
-        walk_logfmt(text, strict, &mut |k, v| {
-            if !keep_empty && v.is_empty() {
+        walk_logfmt(text, strict, &mut |key, value| {
+            if !keep_empty && value.is_empty() {
                 return;
             }
             add_extracted_indexed(
                 labels,
                 st,
                 &mut index,
-                to_cow(Cow::Borrowed(k)),
+                to_cow(Cow::Borrowed(key)),
                 KeyOrigin::Line,
-                to_cow(v),
+                to_cow(value),
                 OnAlreadyExtracted::Skip,
                 &mut errs.dirty,
             );
@@ -7483,18 +7518,18 @@ fn skip_malformed_token(bytes: &[u8], from: usize, quoted: bool) -> usize {
     let mut in_quote = false;
     let mut i = from;
     while i < len {
-        let b = bytes[i];
+        let byte = bytes[i];
         if in_quote {
-            if b == b'\\' {
+            if byte == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == b'"' {
+            if byte == b'"' {
                 in_quote = false;
             }
-        } else if b <= b' ' {
+        } else if byte <= b' ' {
             return i;
-        } else if b == b'"' && (quoted || (i > 0 && bytes[i - 1] == b'=')) {
+        } else if byte == b'"' && (quoted || (i > 0 && bytes[i - 1] == b'=')) {
             in_quote = true;
             quoted = true;
         }
@@ -7545,11 +7580,11 @@ fn walk_logfmt<'t>(
         // here).
         let mut high = 0u8;
         while key_end < len {
-            let b = bytes[key_end];
-            if b == b'=' || b == b'"' || b <= b' ' {
+            let byte = bytes[key_end];
+            if byte == b'=' || byte == b'"' || byte <= b' ' {
                 break;
             }
-            high |= b;
+            high |= byte;
             key_end += 1;
         }
         let key = &text[key_start..key_end];
@@ -7576,26 +7611,26 @@ fn walk_logfmt<'t>(
             err = Some((key_end, LogfmtErrKind::InvalidKeyRune));
             pos = skip(key_end, false);
         } else {
-            let v = key_end + 1;
-            if v == len || bytes[v] <= b' ' {
+            let value_start = key_end + 1;
+            if value_start == len || bytes[value_start] <= b' ' {
                 sink(key, Cow::Borrowed(""));
-                pos = v;
-            } else if bytes[v] == b'"' {
+                pos = value_start;
+            } else if bytes[value_start] == b'"' {
                 // Quoted value: the closing quote, honouring `\`.
-                let mut k = v + 1;
+                let mut cursor = value_start + 1;
                 let mut has_esc = false;
                 let mut close = None;
-                while k < len {
-                    match bytes[k] {
+                while cursor < len {
+                    match bytes[cursor] {
                         b'\\' => {
                             has_esc = true;
-                            k += 2;
+                            cursor += 2;
                         }
                         b'"' => {
-                            close = Some(k);
+                            close = Some(cursor);
                             break;
                         }
-                        _ => k += 1,
+                        _ => cursor += 1,
                     }
                 }
                 match close {
@@ -7610,9 +7645,9 @@ fn walk_logfmt<'t>(
                         // malformed, so nothing from it is emitted.
                         let adjacent = pos < len && bytes[pos] > b' ';
                         let value = if has_esc {
-                            unquote_logfmt_value(&text[v + 1..close]).map(Cow::Owned)
+                            unquote_logfmt_value(&text[value_start + 1..close]).map(Cow::Owned)
                         } else {
-                            Some(Cow::Borrowed(&text[v + 1..close]))
+                            Some(Cow::Borrowed(&text[value_start + 1..close]))
                         };
                         match value {
                             None => err = Some((pos, LogfmtErrKind::InvalidQuotedValue)),
@@ -7634,10 +7669,10 @@ fn walk_logfmt<'t>(
                 }
             } else {
                 // Unquoted value: a `=` or `"` inside it spoils the token.
-                let mut val_end = v;
+                let mut val_end = value_start;
                 while val_end < len {
-                    let b = bytes[val_end];
-                    if b == b'=' || b == b'"' || b <= b' ' {
+                    let byte = bytes[val_end];
+                    if byte == b'=' || byte == b'"' || byte <= b' ' {
                         break;
                     }
                     val_end += 1;
@@ -7651,7 +7686,7 @@ fn walk_logfmt<'t>(
                     err = Some((val_end, kind));
                     pos = skip(val_end, false);
                 } else {
-                    sink(key, Cow::Borrowed(&text[v..val_end]));
+                    sink(key, Cow::Borrowed(&text[value_start..val_end]));
                     pos = val_end;
                 }
             }
@@ -7680,27 +7715,27 @@ fn walk_logfmt<'t>(
 /// `\uXXXX` (a surrogate pair decodes to one scalar, a lone surrogate to
 /// U+FFFD); any other escape makes the value invalid.
 fn unquote_logfmt_value(raw: &str) -> Option<String> {
-    let b = raw.as_bytes();
+    let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
     let hex4 = |at: usize| -> Option<u32> {
-        if at + 6 <= b.len() && b[at] == b'\\' && b[at + 1] == b'u' {
-            u32::from_str_radix(std::str::from_utf8(&b[at + 2..at + 6]).ok()?, 16).ok()
+        if at + 6 <= bytes.len() && bytes[at] == b'\\' && bytes[at + 1] == b'u' {
+            u32::from_str_radix(std::str::from_utf8(&bytes[at + 2..at + 6]).ok()?, 16).ok()
         } else {
             None
         }
     };
-    while i < b.len() {
-        if b[i] != b'\\' {
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
             let ch = raw[i..].chars().next()?;
             out.push(ch);
             i += ch.len_utf8();
             continue;
         }
-        let e = *b.get(i + 1)?;
-        match e {
+        let escaped = *bytes.get(i + 1)?;
+        match escaped {
             b'"' | b'\\' | b'/' | b'\'' => {
-                out.push(e as char);
+                out.push(escaped as char);
                 i += 2;
             }
             b'b' => {
@@ -7724,22 +7759,22 @@ fn unquote_logfmt_value(raw: &str) -> Option<String> {
                 i += 2;
             }
             b'u' => {
-                let r = hex4(i)?;
+                let unit = hex4(i)?;
                 i += 6;
-                if (0xD800..0xE000).contains(&r) {
+                if (0xD800..0xE000).contains(&unit) {
                     if let Some(r2) = hex4(i)
-                        && (0xD800..0xDC00).contains(&r)
+                        && (0xD800..0xDC00).contains(&unit)
                         && (0xDC00..0xE000).contains(&r2)
                     {
                         out.push(char::from_u32(
-                            0x10000 + ((r - 0xD800) << 10) + (r2 - 0xDC00),
+                            0x10000 + ((unit - 0xD800) << 10) + (r2 - 0xDC00),
                         )?);
                         i += 6;
                     } else {
                         out.push(char::REPLACEMENT_CHARACTER);
                     }
                 } else {
-                    out.push(char::from_u32(r)?);
+                    out.push(char::from_u32(unit)?);
                 }
             }
             _ => return None,
@@ -7760,7 +7795,7 @@ pub(in crate::logql) fn pattern_capture_names(pattern: &str) -> Result<Vec<Strin
     })?;
     Ok(toks
         .into_iter()
-        .filter_map(|t| match t {
+        .filter_map(|token| match token {
             PatternTok::Capture(name) => Some(name),
             _ => None,
         })
@@ -7880,10 +7915,10 @@ fn effective_matchers(
             Some(
                 lf.alternatives()
                     .zip(matchers)
-                    .filter_map(|(alt, m)| {
+                    .filter_map(|(alt, member)| {
                         if kept.peek().is_some_and(|k| *k == alt) {
                             kept.next();
-                            Some(m)
+                            Some(member)
                         } else {
                             None
                         }
@@ -7915,8 +7950,8 @@ mod tests {
         include_str!("../../tests/fixtures/pattern_matcher/reference_fixtures.tsv")
             .lines()
             .filter(|l| !l.starts_with('#') && !l.is_empty())
-            .map(|l| {
-                let cols: Vec<&str> = l.split('\t').collect();
+            .map(|line| {
+                let cols: Vec<&str> = line.split('\t').collect();
                 (
                     serde_json::from_str(cols[0]).expect("pattern"),
                     serde_json::from_str(cols[1]).expect("line"),
@@ -7984,8 +8019,9 @@ mod tests {
             out.sort();
             out
         };
-        let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
-            p.iter()
+        let pairs = |entries: &[(&str, &str)]| -> Vec<(String, String)> {
+            entries
+                .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect()
         };
@@ -8223,12 +8259,12 @@ mod tests {
             // The walk's Err is irrelevant here: the sink fires for every
             // pair decoded BEFORE any error, and those are exactly the
             // keys a targeted extraction compares against.
-            let _ = walk_logfmt(line, false, &mut |k, _v| {
+            let _ = walk_logfmt(line, false, &mut |key, _v| {
                 seen += 1;
-                assert!(!k.is_empty(), "{line:?} emitted an EMPTY key");
+                assert!(!key.is_empty(), "{line:?} emitted an EMPTY key");
                 assert!(
-                    !k.bytes().any(|b| b.is_ascii_whitespace()),
-                    "{line:?} emitted key {k:?}, which contains ASCII whitespace"
+                    !key.bytes().any(|b| b.is_ascii_whitespace()),
+                    "{line:?} emitted key {key:?}, which contains ASCII whitespace"
                 );
             });
         }
@@ -8267,12 +8303,12 @@ mod tests {
             compiled
                 .run_into(LINE, &[], 0, &mut out)
                 .expect("within budget");
-            let a = out
+            let first = out
                 .iter()
                 .find(|(k, _)| k == "a")
                 .map(|(_, v)| v.to_string());
             assert_eq!(
-                a,
+                first,
                 Some(String::new()),
                 "{query} must extract nothing — visible as an EMPTY label, which since #393 is \
                  what a targeted miss emits with or without `--keep-empty`"
@@ -8739,13 +8775,13 @@ mod tests {
             .chain('0'..='9')
             .chain(['_'])
             .collect();
-        for &l in &lead {
+        for &lead_char in &lead {
             assert!(
-                !key_needs_sanitizing(&l.to_string()),
-                "{l:?} is a legal pre-#392 identifier and must not need sanitizing"
+                !key_needs_sanitizing(&lead_char.to_string()),
+                "{lead_char:?} is a legal pre-#392 identifier and must not need sanitizing"
             );
-            for &r in &rest {
-                let name = format!("{l}{r}");
+            for &rest_char in &rest {
+                let name = format!("{lead_char}{rest_char}");
                 assert!(
                     !key_needs_sanitizing(&name),
                     "{name:?} is a legal pre-#392 identifier and must not need sanitizing"
@@ -9165,11 +9201,11 @@ mod tests {
             "memcached.local resolved",
             "naïve «memcached» quote",
         ];
-        fn kept(p: &CompiledPipeline) -> Vec<usize> {
+        fn kept(pipeline: &CompiledPipeline) -> Vec<usize> {
             MARKERS
                 .iter()
                 .enumerate()
-                .filter(|(_, body)| p.run(body, &[], 0).expect("no budget").is_some())
+                .filter(|(_, body)| pipeline.run(body, &[], 0).expect("no budget").is_some())
                 .map(|(i, _)| i)
                 .collect()
         }
@@ -9239,18 +9275,18 @@ mod tests {
             "took=abc level=warn", // would FAIL conversion on the metric path
             "level=error",         // unwrap label missing entirely
         ] {
-            let a = without
+            let without_answer = without
                 .run(body, &base, 0)
                 .expect("no budget breach")
                 .expect("kept");
-            let b = with
+            let with_answer = with
                 .run(body, &base, 0)
                 .expect("no budget breach")
                 .expect("kept");
-            assert_eq!(a.line, b.line, "body {body:?}");
-            assert_eq!(a.labels, b.labels, "body {body:?}");
+            assert_eq!(without_answer.line, with_answer.line, "body {body:?}");
+            assert_eq!(without_answer.labels, with_answer.labels, "body {body:?}");
             assert!(
-                !b.labels.iter().any(|(k, _)| k == ERROR_LABEL),
+                !with_answer.labels.iter().any(|(k, _)| k == ERROR_LABEL),
                 "streams path must never tag an unwrap error: {body:?}"
             );
         }
@@ -9566,17 +9602,17 @@ mod tests {
         for depth in 1..400usize {
             // `x="0" and (x="1" and (x="2" and …))` — full right
             // nesting, the worst case for the verdict stack.
-            let mut q = String::from(r#"{a="b"} | "#);
+            let mut query = String::from(r#"{a="b"} | "#);
             for i in 0..depth {
-                q.push_str(&format!("x=\"{i}\""));
+                query.push_str(&format!("x=\"{i}\""));
                 if i + 1 < depth {
-                    q.push_str(" and (");
+                    query.push_str(" and (");
                 }
             }
             for _ in 0..depth.saturating_sub(1) {
-                q.push(')');
+                query.push(')');
             }
-            let Ok(expr) = pulsus_logql::parse(&q) else {
+            let Ok(expr) = pulsus_logql::parse(&query) else {
                 break; // the parser's own depth guard rejected it
             };
             let stages = match &expr {
@@ -9587,7 +9623,7 @@ mod tests {
             let ms = compiled
                 .stages
                 .iter()
-                .filter_map(|s| match s {
+                .filter_map(|stage| match stage {
                     CompiledStage::LabelFilter(f) => Some(f.max_stack),
                     _ => None,
                 })
@@ -9900,7 +9936,7 @@ mod tests {
         ] {
             let stages = stages_of(query);
             let compiled = CompiledPipeline::compile(&stages).expect(query);
-            let got = compiled.stages.iter().find_map(|s| match s {
+            let got = compiled.stages.iter().find_map(|stage| match stage {
                 CompiledStage::LabelFormat { needs_snapshot, .. } => Some(*needs_snapshot),
                 _ => None,
             });
@@ -10551,11 +10587,13 @@ mod tests {
             (r#"{a="b"} | label_format x="{{.__error_details__}}""#, true),
         ] {
             let compiled = CompiledPipeline::compile(&stages_of(query)).expect(query);
-            let got = compiled.stages.iter().find_map(|s| match s {
-                CompiledStage::LabelFormat { fmts, .. } => fmts.iter().find_map(|f| match f {
-                    CompiledLabelFmt::Template { reads_err, .. } => Some(*reads_err),
-                    _ => None,
-                }),
+            let got = compiled.stages.iter().find_map(|stage| match stage {
+                CompiledStage::LabelFormat { fmts, .. } => {
+                    fmts.iter().find_map(|label_fmt| match label_fmt {
+                        CompiledLabelFmt::Template { reads_err, .. } => Some(*reads_err),
+                        _ => None,
+                    })
+                }
                 _ => None,
             });
             assert_eq!(got, Some(want), "{query}");
@@ -10566,7 +10604,7 @@ mod tests {
             (r#"{a="b"} | line_format "{{.__error_details__}}""#, true),
         ] {
             let compiled = CompiledPipeline::compile(&stages_of(query)).expect(query);
-            let got = compiled.stages.iter().find_map(|s| match s {
+            let got = compiled.stages.iter().find_map(|stage| match stage {
                 CompiledStage::LineFormat { reads_err, .. } => Some(*reads_err),
                 _ => None,
             });
@@ -10583,7 +10621,7 @@ mod tests {
         let fmts = compiled
             .stages
             .iter()
-            .find_map(|s| match s {
+            .find_map(|stage| match stage {
                 CompiledStage::LabelFormat { fmts, .. } => Some(fmts),
                 _ => None,
             })
@@ -11027,7 +11065,7 @@ mod tests {
             compiled
                 .stages
                 .iter()
-                .find_map(|s| match s {
+                .find_map(|stage| match stage {
                     CompiledStage::LabelFilter(f) => Some(f.clone()),
                     _ => None,
                 })
@@ -11042,14 +11080,14 @@ mod tests {
         }
         // `a or b or c` -> [a, b, Or, c, Or]: `a` chains past BOTH ops to
         // the end, and the inner `Or` (index 2) jumps past the outer one.
-        let f = program(r#"{x="y"} | logfmt | b = "x" or c = "q" or n > 1"#);
-        assert_eq!(f.ops.len(), 5);
-        assert_eq!(f.or_jumps, vec![5, NO_JUMP, 5, NO_JUMP, NO_JUMP]);
+        let filter = program(r#"{x="y"} | logfmt | b = "x" or c = "q" or n > 1"#);
+        assert_eq!(filter.ops.len(), 5);
+        assert_eq!(filter.or_jumps, vec![5, NO_JUMP, 5, NO_JUMP, NO_JUMP]);
         // `a or (b or c)` -> [a, b, c, Or, Or]: the inner `Or` is a RIGHT
         // operand, so its left child jumps only past the inner op.
-        let f = program(r#"{x="y"} | logfmt | b = "x" or (c = "q" or n > 1)"#);
-        assert_eq!(f.ops.len(), 5);
-        assert_eq!(f.or_jumps, vec![5, 4, NO_JUMP, NO_JUMP, NO_JUMP]);
+        let filter = program(r#"{x="y"} | logfmt | b = "x" or (c = "q" or n > 1)"#);
+        assert_eq!(filter.ops.len(), 5);
+        assert_eq!(filter.or_jumps, vec![5, 4, NO_JUMP, NO_JUMP, NO_JUMP]);
     }
 
     // -----------------------------------------------------------------
@@ -11190,10 +11228,10 @@ mod tests {
         let mut state: u64 = 0x2545_F491_4F6C_DD1D;
         let mut next = move || {
             state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
+            let mut mixed = state;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            mixed ^ (mixed >> 31)
         };
         let alphabet = [
             "a",
@@ -11207,17 +11245,17 @@ mod tests {
             "\u{e9}x",
         ];
         for trial in 0..300 {
-            let n = (next() % 40) as usize;
-            let labels: Vec<(Cow<'_, str>, Cow<'_, str>)> = (0..n)
+            let count = (next() % 40) as usize;
+            let labels: Vec<(Cow<'_, str>, Cow<'_, str>)> = (0..count)
                 .map(|i| {
-                    let k = alphabet[(next() as usize) % alphabet.len()];
+                    let key = alphabet[(next() as usize) % alphabet.len()];
                     // Half borrowed, half owned, so the Cow variants mix.
-                    let k: Cow<'_, str> = if i % 2 == 0 {
-                        Cow::Borrowed(k)
+                    let key: Cow<'_, str> = if i % 2 == 0 {
+                        Cow::Borrowed(key)
                     } else {
-                        Cow::Owned(k.to_string())
+                        Cow::Owned(key.to_string())
                     };
-                    (k, Cow::Borrowed("v"))
+                    (key, Cow::Borrowed("v"))
                 })
                 .collect();
             let index = LabelIndex::build(&labels);
@@ -11492,7 +11530,7 @@ mod tests {
                     (merge_buf.as_slice(), &sm),
                 ] {
                     let mut l1 = Vec::new();
-                    let a = in_process
+                    let evaluated = in_process
                         .run_metric_step_into(
                             body,
                             run_base,
@@ -11503,7 +11541,7 @@ mod tests {
                             &mut l1,
                         )
                         .expect("budget");
-                    let want = outcome_624p3(a, &l1);
+                    let want = outcome_624p3(evaluated, &l1);
                     let found = re.captures(body);
                     let matched = found.is_some();
                     matched_any += usize::from(matched);
@@ -11518,7 +11556,7 @@ mod tests {
                         .collect();
                     let caps = if matched { caps } else { Vec::new() };
                     let mut l2 = Vec::new();
-                    let b = lowered
+                    let from_lowered = lowered
                         .run_metric_step_into_with_captures(
                             "",
                             run_base,
@@ -11534,7 +11572,7 @@ mod tests {
                             &mut l2,
                         )
                         .expect("budget");
-                    let got = outcome_624p3(b, &l2);
+                    let got = outcome_624p3(from_lowered, &l2);
                     assert_eq!(got, want, "{pattern} over {body:?}");
                 }
             }
