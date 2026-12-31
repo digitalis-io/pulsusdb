@@ -58,8 +58,8 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
      "a single 32-char trace-id hex string per exemplar (bounded by the total exemplar budget); metrics carve-out"),
     ("exec.rs", "hex16", "format!", 1,
      "per-byte hex formatting of the 16-byte trace id (32 chars total); metrics carve-out"),
-    ("exec.rs", "service_graph", "Vec::new", 1,
-     "service-graph edges (issue #173) - same class as list_tag_names: outside the search ByteBudget by design (no ByteBudget on this path); hard-bounded by the SQL LIMIT to SERVICE_GRAPH_MAX_EDGES + 1 rows"),
+    ("exec.rs", "capped_graph", "Vec::new", 1,
+     "service-graph edges (issues #173 and #870) - same class as list_tag_names: outside the search ByteBudget by design (no ByteBudget on this path); hard-bounded by the SQL LIMIT to the caller's cap + 1 rows, at most SERVICE_GRAPH_MAX_EDGES + 1, a stepped row holding at most the window's steps; the rows decoded count the one extra edge that sets `truncated`, so 70 edges of 1,440 steps are 100,800 points for a day by minute, and the answer without it holds at most SERVICE_GRAPH_MAX_POINTS"),
     // ---- values.rs: the value types moved out of the deleted search_eval.rs ----
     ("values.rs", "new", "HashSet::", 1,
      "GroupCardinalityCounter::new: the empty distinct-group set (HashSet::new allocates nothing; each distinct tuple is charged group_tuple_bytes in observe() BEFORE insert, released on the success path)"),
@@ -94,11 +94,11 @@ fn blank_comments_and_strings(src: &str) -> String {
     );
     let mut out = String::with_capacity(src.len());
     let mut chars = src.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
+    while let Some(current) = chars.next() {
+        match current {
             '/' if chars.peek() == Some(&'/') => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
+                for inner in chars.by_ref() {
+                    if inner == '\n' {
                         out.push('\n');
                         break;
                     }
@@ -106,12 +106,12 @@ fn blank_comments_and_strings(src: &str) -> String {
             }
             '"' => {
                 out.push('_');
-                while let Some(d) = chars.next() {
-                    if d == '\\' {
+                while let Some(inner) = chars.next() {
+                    if inner == '\\' {
                         chars.next();
-                    } else if d == '"' {
+                    } else if inner == '"' {
                         break;
-                    } else if d == '\n' {
+                    } else if inner == '\n' {
                         out.push('\n');
                     }
                 }

@@ -1222,9 +1222,16 @@ async fn process_edges(client: &ChClient, marker_ns: i64, until_ns: i64) {
     run_edges_until(client, until_ns).await;
 }
 
-/// `calls` calls of `svc-a → server`, both halves stored on this node's
-/// own `spans`, from `at` on.
-async fn place_calls(client: &ChClient, tag: &str, server: &str, calls: u64, at: i64) {
+/// `calls` calls of `svc-a → server`, both halves `duration_ns` long and
+/// stored on this node's own `spans`, from `at` on.
+async fn place_calls(
+    client: &ChClient,
+    tag: &str,
+    server: &str,
+    calls: u64,
+    at: i64,
+    duration_ns: i64,
+) {
     exec(
         client,
         &format!(
@@ -1234,9 +1241,9 @@ async fn place_calls(client: &ChClient, tag: &str, server: &str, calls: u64, at:
                     reinterpretAsFixedString(cityHash64(number, '{tag}', k)), \
                     if(k = 2, reinterpretAsFixedString(cityHash64(number, '{tag}', toUInt8(3))), \
                        toFixedString('', 8)), \
-                    {at} + toInt64(number) * 1000000 AS st, 1000000, \
+                    {at} + toInt64(number) * 1000000 AS st, {duration_ns}, \
                     if(k = 3, 'svc-a', '{server}'), 'op', k, CAST('{{}}', 'JSON'), \
-                    toUInt64(st + 1000000), 'string' \
+                    toUInt64(st + {duration_ns}), 'string' \
              FROM numbers({calls}) ARRAY JOIN [toUInt8(3), toUInt8(2)] AS k"
         ),
     )
@@ -1244,18 +1251,35 @@ async fn place_calls(client: &ChClient, tag: &str, server: &str, calls: u64, at:
 }
 
 /// C1's placement, #598 part 2a's R14 shape: one shard alone holds
-/// `svc-x`, the other alone `svc-z`, and both hold some `svc-y`. `again`
+/// `svc-x`, the other alone `svc-z`, and both hold some `svc-y`, one call of
+/// 8 ms on shard 1 and three of 1 ms on shard 2; the rest take 1 ms. `again`
 /// places shard 2's calls a second time under new ids: a byte-identical
 /// block would be dropped by the replicated table's block deduplication,
 /// which `TRUNCATE` does not reset.
 async fn place_c1(shard1: &ChClient, shard2: &ChClient, l: i64, again: bool) {
     let tag = if again { "again" } else { "first" };
     if !again {
-        place_calls(shard1, "c1x", "svc-x", 2, l + 10 * S).await;
-        place_calls(shard1, "c1y", "svc-y", 1, l + 20 * S).await;
+        place_calls(shard1, "c1x", "svc-x", 2, l + 10 * S, 1_000_000).await;
+        place_calls(shard1, "c1y", "svc-y", 1, l + 20 * S, 8_000_000).await;
     }
-    place_calls(shard2, &format!("c2y{tag}"), "svc-y", 3, l + 30 * S).await;
-    place_calls(shard2, &format!("c2z{tag}"), "svc-z", 1, l + 40 * S).await;
+    place_calls(
+        shard2,
+        &format!("c2y{tag}"),
+        "svc-y",
+        3,
+        l + 30 * S,
+        1_000_000,
+    )
+    .await;
+    place_calls(
+        shard2,
+        &format!("c2z{tag}"),
+        "svc-z",
+        1,
+        l + 40 * S,
+        1_000_000,
+    )
+    .await;
 }
 
 /// `(client, server, calls)` of a graph, in order.
@@ -1272,6 +1296,45 @@ fn c1_edges() -> Vec<(String, String, u64)> {
         .into_iter()
         .map(|(s, n)| ("svc-a".to_string(), s.to_string(), n))
         .collect()
+}
+
+/// C1 by five-minute steps (issue #870): `c1_edges`' calls, every one in
+/// the step starting at `step_start`, over a window of three steps. The
+/// percentiles of `svc-y` need both shards' calls: shard 1's alone are all
+/// 8 ms and shard 2's all 1 ms.
+async fn assert_c1_steps(engine: &pulsus_read::TraceEngine, step_start: i64, what: &str) {
+    let window = pulsus_read::GraphWindow {
+        start_ns: step_start - 5 * MINUTE,
+        end_ns: step_start + 10 * MINUTE,
+    };
+    let step = pulsus_read::GraphStep::from_ns(5 * MINUTE).expect("five minutes");
+    let graph = engine
+        .service_graph_steps(window, step)
+        .await
+        .unwrap_or_else(|e| panic!("{what} by step: {e}"));
+    let got: Vec<(&str, i64, u64, u64, &[f64])> = graph
+        .edges
+        .iter()
+        .flat_map(|edge| {
+            edge.steps.iter().map(|step| {
+                (
+                    edge.server.as_str(),
+                    step.start_ms,
+                    step.calls,
+                    step.failed,
+                    step.quantiles_ns.as_slice(),
+                )
+            })
+        })
+        .collect();
+    let start_ms = step_start / 1_000_000;
+    let even: &[f64] = &[1e6, 1e6, 1e6];
+    let want = [
+        ("svc-y", start_ms, 4, 0, &[1e6, 8e6, 8e6][..]),
+        ("svc-x", start_ms, 2, 0, even),
+        ("svc-z", start_ms, 1, 0, even),
+    ];
+    assert_eq!(got, want, "{what} by step");
 }
 
 /// C1, C3, C2 and C4 (issue #599 part A §5.3, part A2 §6): the graph over the two shards
@@ -1339,6 +1402,12 @@ async fn the_service_graph_answers_over_two_shards() {
     .await
     .expect("C1 from spans");
     assert_eq!(calls_of(&graph), c1_edges(), "C1 from spans");
+    assert_c1_steps(
+        &engine(&pulsus_testkit::test_ident(&format!("t870s_{}", now_ns()))).await,
+        l,
+        "C1 from spans",
+    )
+    .await;
 
     // C1, shard 2 one bucket behind shard 1: the answer is unchanged.
     process_edges(&shard1, l - 6 * MINUTE, l + 9 * MINUTE).await;
@@ -1361,6 +1430,12 @@ async fn the_service_graph_answers_over_two_shards() {
         c1_edges(),
         "C1, shard 2 one bucket behind"
     );
+    assert_c1_steps(
+        &engine(&pulsus_testkit::test_ident(&format!("t870b_{}", now_ns()))).await,
+        l,
+        "C1 one bucket behind",
+    )
+    .await;
 
     // C3: a reader database holding only a `spans_q` routing table onto the
     // storage database. Two engines over one target cache, as the server
@@ -1430,6 +1505,12 @@ async fn the_service_graph_answers_over_two_shards() {
         .await
         .expect("C1 from totals");
     assert_eq!(calls_of(&graph), c1_edges(), "C1 from totals");
+    assert_c1_steps(
+        &engine(&pulsus_testkit::test_ident(&format!("t870t_{}", now_ns()))).await,
+        l,
+        "C1 from totals",
+    )
+    .await;
     settle_query_log(
         &[&shard2],
         &format!("is_initial_query = 0 AND startsWith(initial_query_id, '{prefix}-')"),
@@ -1461,6 +1542,12 @@ async fn the_service_graph_answers_over_two_shards() {
         .await
         .expect("C2");
     assert_eq!(calls_of(&graph), c1_edges(), "C2");
+    assert_c1_steps(
+        &engine(&pulsus_testkit::test_ident(&format!("t870m_{}", now_ns()))).await,
+        l,
+        "C2",
+    )
+    .await;
 
     // C4 (part A2): each shard's span read keeps its primary-key pruning.
     // A million spans per shard in the window's UTC day but outside its
