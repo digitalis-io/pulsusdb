@@ -13,6 +13,7 @@ publish = false
 # the vendored, patched copy via the workspace root's [patch.crates-io]
 # (docs/decisions/0003-promql-parser-vendor-patch.md).
 promql-parser.workspace = true
+lrpar.workspace = true
 # `STALE_NAN_BITS`, `Fingerprint`, `LabelSet`, `LabelMatcher`/`MatchOp` — the
 # matcher type lives here (not `pulsus-read`) specifically so both
 # `pulsus-promql` and `pulsus-read` can depend on it without a cycle

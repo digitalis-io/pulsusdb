@@ -184,6 +184,9 @@ http-body-util = "0.1"
 # copy (docs/decisions/0003-promql-parser-vendor-patch.md), so every
 # `promql_parser::...` import path is unchanged.
 promql-parser = "=0.10.0"
+# The traits that read the vendored PromQL lexer's tokens; the parser itself
+# already depends on this crate.
+lrpar = "0.13.10"
 # `sha2` backs the corpus integrity check in `upstream_parser_corpus.rs`
 # (recomputes the vendored corpus's SHA-256 and asserts it against
 # `manifest.json` before running any case).

@@ -67,6 +67,9 @@
 //! Mirrors the vendored parser's own `ast::dismantle` (PATCHES.md #6),
 //! which is `pub(crate)` there and so cannot be reused.
 
+use lrpar::{Lexeme, Lexer};
+use promql_parser::parser::token;
+
 use crate::error::PromqlError;
 use crate::parser::Expr;
 
@@ -78,7 +81,31 @@ pub const MAX_EXPR_OPERATORS: usize = 2_000;
 /// Refuses a text with more than [`MAX_EXPR_OPERATORS`] operators and
 /// opening brackets. A label matcher's `!=` or `=~` is not one. A text the
 /// lexer refuses is left for the parser to report.
-pub(crate) fn check_operators(_query: &str) -> Result<(), PromqlError> {
+pub(crate) fn check_operators(query: &str) -> Result<(), PromqlError> {
+    // Every token is at least one byte.
+    if query.len() <= MAX_EXPR_OPERATORS {
+        return Ok(());
+    }
+    let Ok(lexer) = promql_parser::parser::lexer(query) else {
+        return Ok(());
+    };
+    let mut operators = 0usize;
+    let mut in_matchers = false;
+    for lexeme in lexer.iter().flatten() {
+        let id = lexeme.tok_id();
+        match id {
+            token::T_LEFT_BRACE => in_matchers = true,
+            token::T_RIGHT_BRACE => in_matchers = false,
+            token::T_LEFT_PAREN | token::T_LEFT_BRACKET => operators += 1,
+            _ if !in_matchers && token::TokenType::new(id).is_operator() => operators += 1,
+            _ => {}
+        }
+    }
+    if operators > MAX_EXPR_OPERATORS {
+        return Err(PromqlError::TooManyOperators {
+            limit: MAX_EXPR_OPERATORS,
+        });
+    }
     Ok(())
 }
 
