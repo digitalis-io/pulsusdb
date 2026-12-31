@@ -551,6 +551,24 @@ fn admitted(would_hold: u64, limit: u64, adds: u64) -> bool {
     would_hold <= limit && request_memory::fits(adds)
 }
 
+/// The capacity of a vector that `count` items were pushed to: it doubles
+/// from four.
+fn grown(count: usize) -> usize {
+    match count {
+        0 => 0,
+        _ => count.next_power_of_two().max(4),
+    }
+}
+
+/// The labels and names a selector's merged series will carry, counted as
+/// after the merge, and the slots their vector will take: it holds at most
+/// one series per resolved id.
+fn label_and_slot_bytes(sel: &Selected<'_>) -> u64 {
+    let named = |labels| resolved_label_bytes(labels) + sel.name.len() as u64;
+    (grown(sel.labels.len()) * size_of::<FetchedSeries>()) as u64
+        + sel.labels.values().map(named).sum::<u64>()
+}
+
 /// Every selector's rows as its series, and the series' bytes. Asked of
 /// `fits` one selector at a time: a selector's rows are gone when the next
 /// one is merged. A merge that does not fit in what is left of the process's
@@ -568,9 +586,18 @@ async fn merge_all(
     let mut merged: u64 = 0;
     for ((sel, rows), sources) in selected.iter().zip(per_selector).zip(sources) {
         let (floats, hists) = rows;
-        let copies = ((floats.len() + hists.len()) * size_of::<Sample>()) as u64
-            + hists.iter().map(hist_row_heap).sum::<u64>();
-        fits(copies);
+        // Samples of floats alone are pushed one by one, and counted as if
+        // each series had as many; with histograms, room is made for all.
+        let series = sel.labels.len().min(floats.len()).max(1);
+        let samples = if hists.is_empty() {
+            series * grown(floats.len().div_ceil(series))
+        } else {
+            floats.len() + hists.len()
+        };
+        let will_hold = (samples * size_of::<Sample>()) as u64
+            + hists.iter().map(hist_row_heap).sum::<u64>()
+            + label_and_slot_bytes(sel);
+        fits(will_hold);
         request_memory::pause().await;
         let series = merge_selector(floats, hists, &sources, &sel.labels, &sel.name)?;
         merged += sized(&series).await;
@@ -1413,26 +1440,7 @@ impl MetricsEngine {
                 })
                 .collect();
             let hist_rule: Vec<bool> = of_read.iter().map(|&i| selected[i].hist_rule).collect();
-            // The labels and names the merged series will carry, counted as
-            // after the merge; and the slots the merged vectors will take:
-            // `group_merged_rows` grows its vector by doubling from four, and
-            // holds at most one series per resolved id.
-            let label_bytes: u64 = selected
-                .iter()
-                .map(|sel| {
-                    sel.labels
-                        .values()
-                        .map(|ls| resolved_label_bytes(ls) + sel.name.len() as u64)
-                        .sum::<u64>()
-                })
-                .sum();
-            let slot_bytes: u64 = selected
-                .iter()
-                .map(|sel| match sel.labels.len() {
-                    0 => 0,
-                    n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
-                })
-                .sum();
+            let label_and_slot_bytes: u64 = selected.iter().map(label_and_slot_bytes).sum();
             let mut rows = Rows {
                 rows: selected.iter().map(|_| (Vec::new(), Vec::new())).collect(),
                 sources: vec![Vec::new(); selected.len()],
@@ -1516,8 +1524,7 @@ impl MetricsEngine {
                             // peers' rows join the prediction once they arrive.
                             let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
                                 + counts.hist_heap_bytes
-                                + label_bytes
-                                + slot_bytes;
+                                + label_and_slot_bytes;
                             let p = (rows.counted() + rows_bytes(counts)).max(merged_pred);
                             predicted = Some(p);
                             if !admitted(p, limit, rows_bytes(counts)) {
@@ -1707,8 +1714,7 @@ impl MetricsEngine {
                 let merged_pred = ((rows.floats_total + rows.hists_total) * size_of::<Sample>())
                     as u64
                     + rows.hist_heap
-                    + label_bytes
-                    + slot_bytes;
+                    + label_and_slot_bytes;
                 observed.saw(merged_pred);
                 if merged_pred > limit {
                     return decline(Outcome::OverLimit);

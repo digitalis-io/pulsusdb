@@ -31,6 +31,7 @@ pub(crate) fn apply_aliases(router: Router<AppState>, cfg: &Config) -> Router<Ap
             .merge(crate::profiles_api::compat_router());
         router = router
             .merge(crate::memory_limit::guard(reads))
+            .merge(crate::traces_api::echo_router())
             .merge(crate::profiles_api::compat_writes());
     }
     // The §8.2 WRITER-side compat receivers — the Loki push receiver

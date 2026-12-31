@@ -1173,7 +1173,9 @@ impl<'a> Uncopied<'a> {
     /// of its own, at its length. Cut short when the request was told to
     /// stop.
     fn entry(&self) -> Entry {
-        let series = if self.mixed {
+        let series = if request_memory::stopped() {
+            Vec::new()
+        } else if self.mixed {
             self.mixed_series()
         } else {
             self.float_series()
@@ -1212,7 +1214,7 @@ impl<'a> Uncopied<'a> {
     /// Every series' float points in one allocation, filled in place.
     fn float_series(&self) -> Vec<(Vec<(String, String)>, Points)> {
         let total: usize = self.runs().map(Run::len).sum();
-        let mut all: Arc<[(i64, f64)]> = std::iter::repeat_n((0, 0.0), total).collect();
+        let mut all = Arc::<[(i64, f64)]>::new_uninit_slice(total);
         let slots = Arc::get_mut(&mut all).expect("a new allocation");
         let mut at = 0;
         let mut ranges = Vec::with_capacity(self.series.len());
@@ -1224,12 +1226,17 @@ impl<'a> Uncopied<'a> {
             for run in runs {
                 let into = &mut slots[at..at + run.len()];
                 match run {
-                    Run::Float(run) => into.copy_from_slice(run),
+                    Run::Float(run) => {
+                        into.write_copy_of_slice(run);
+                    }
                     Run::Mixed(run) => {
                         for (slot, (at_ms, point)) in into.iter_mut().zip(*run) {
-                            if let HistOrFloat::Float(value) = point {
-                                *slot = (*at_ms, *value);
-                            }
+                            let value = match point {
+                                HistOrFloat::Float(value) => *value,
+                                // There is none: such points are not copied here.
+                                HistOrFloat::Hist(_) => f64::NAN,
+                            };
+                            slot.write((*at_ms, value));
                         }
                     }
                 }
@@ -1237,6 +1244,9 @@ impl<'a> Uncopied<'a> {
             }
             ranges.push(from..at);
         }
+        // SAFETY: `total` is the sum of every run's points, and the loop, not
+        // left early here, wrote a slot for each of them, in order.
+        let all: Arc<[(i64, f64)]> = unsafe { all.assume_init() };
         self.series
             .iter()
             .zip(ranges)

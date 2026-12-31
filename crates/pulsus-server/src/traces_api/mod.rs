@@ -66,8 +66,7 @@ use crate::app::AppState;
 /// representation. `.route`-only composition — like `writer_router`, this
 /// is not a pinned body in the #36 manifest.
 pub(crate) fn router() -> Router<AppState> {
-    Router::new()
-        .route("/api/traces/v1/trace/{traceId}", get(handlers::trace_by_id))
+    mount_by_accept(Router::new(), Surface::Native)
         .route(
             "/api/traces/v1/trace/{traceId}/json",
             get(handlers::trace_by_id_json),
@@ -102,27 +101,43 @@ enum Surface {
 type ByAccept = (&'static str, Surface, fn() -> MethodRouter<AppState>);
 
 /// The routes that serve a trace as JSON or protobuf by `Accept`.
-const BY_ACCEPT: &[ByAccept] = &[];
+/// They are mounted from here and [`vary_by_accept`] reads it: `route_inventory`
+/// allows no other route whose path is not written at its `.route(`.
+const BY_ACCEPT: &[ByAccept] = &[
+    ("/api/traces/v1/trace/{traceId}", Surface::Native, || {
+        get(handlers::trace_by_id)
+    }),
+    ("/api/traces/{traceId}", Surface::Compat, || {
+        get(handlers::trace_by_id)
+    }),
+    ("/tempo/api/traces/{traceId}", Surface::Compat, || {
+        get(handlers::trace_by_id)
+    }),
+    ("/api/v2/traces/{traceId}", Surface::Compat, || {
+        get(handlers::trace_by_id_v2)
+    }),
+];
 
-/// `Vary: accept` on every answer, whichever layer makes it, of a route that
-/// serves a trace as JSON or protobuf by `Accept`: outside the deadline and
-/// the authentication (issue #990).
+/// `router` with the routes of [`BY_ACCEPT`] that belong to `surface`.
+fn mount_by_accept(mut router: Router<AppState>, surface: Surface) -> Router<AppState> {
+    for (path, _, methods) in BY_ACCEPT.iter().filter(|(_, of, _)| *of == surface) {
+        router = router.route(path, methods());
+    }
+    router
+}
+
+/// `Vary: accept` on every answer, whichever layer makes it, of a route in
+/// [`BY_ACCEPT`]: outside the deadline and the authentication (issue #990).
+/// Not on a 405, which is the same whatever `Accept` says.
 pub(crate) async fn vary_by_accept(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let route = req.extensions().get::<axum::extract::MatchedPath>();
-    let negotiates = route.is_some_and(|route| {
-        matches!(
-            route.as_str(),
-            "/api/traces/v1/trace/{traceId}"
-                | "/api/traces/{traceId}"
-                | "/tempo/api/traces/{traceId}"
-                | "/api/v2/traces/{traceId}"
-        )
-    });
+    let negotiates =
+        route.is_some_and(|route| BY_ACCEPT.iter().any(|(path, ..)| *path == route.as_str()));
     let mut answer = next.run(req).await;
-    if negotiates {
+    if negotiates && answer.status() != axum::http::StatusCode::METHOD_NOT_ALLOWED {
         let accept = axum::http::HeaderValue::from_static("accept");
         answer
             .headers_mut()
@@ -218,14 +233,11 @@ pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
 /// coexists with native `/api/traces/v1/...`: the literal `v1` segment
 /// wins over the `{traceId}` param (docs/api.md §8.1's routing note).
 pub(crate) fn compat_router() -> Router<AppState> {
-    Router::new()
-        .route("/api/traces/{traceId}", get(handlers::trace_by_id))
+    mount_by_accept(Router::new(), Surface::Compat)
         .route(
             "/api/traces/{traceId}/json",
             get(handlers::trace_by_id_json),
         )
-        .route("/tempo/api/traces/{traceId}", get(handlers::trace_by_id))
-        .route("/api/v2/traces/{traceId}", get(handlers::trace_by_id_v2))
         .route("/api/search", get(search::search))
         .route("/api/search/tags", get(compat::tags_v1))
         .route("/api/search/tag/{tag}/values", get(compat::tag_values_v1))
@@ -234,7 +246,6 @@ pub(crate) fn compat_router() -> Router<AppState> {
             "/api/v2/search/tag/{tag}/values",
             get(compat::tag_values_v2),
         )
-        .route("/api/echo", get(compat::echo))
         .route(
             "/api/metrics/query_range",
             get(metrics::metrics_query_range),
@@ -245,6 +256,12 @@ pub(crate) fn compat_router() -> Router<AppState> {
             get(metrics::metrics_query_range),
         )
         .route("/tempo/api/metrics/query", get(metrics::metrics_query))
+}
+
+/// The compatibility echo: it reads nothing, so it is not behind the memory
+/// guard as [`compat_router`] is.
+pub(crate) fn echo_router() -> Router<AppState> {
+    Router::new().route("/api/echo", get(compat::echo))
 }
 
 #[cfg(test)]

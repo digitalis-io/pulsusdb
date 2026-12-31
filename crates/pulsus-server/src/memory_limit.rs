@@ -305,7 +305,7 @@ impl Check {
         trim: impl FnOnce(),
         requests: &Requests,
     ) -> Checked {
-        let look = requests.look(now);
+        let mut look = requests.look(now);
         self.let_go |= look.let_go;
         let Some(mut bytes) = used() else {
             return self.not_read(look);
@@ -323,15 +323,20 @@ impl Check {
                 return self.not_read(look);
             };
             bytes = after;
+            // Requests have come and gone meanwhile. A look keeps those it
+            // found alive, so the first is let go before the second.
+            let late = std::mem::take(&mut look).late;
+            look = requests.look(now);
+            look.late.extend(late);
+            self.let_go |= look.let_go;
             (chosen, waiting) = self.largest(now, bytes, &look);
         }
         // From the reading that decides, not from one before memory was
         // given back: the wait would start again.
         self.waiting_from = waiting.filter(|_| chosen.is_none());
-        let stopped = chosen.map(|largest| {
-            largest.stop();
-            Named::of(largest)
-        });
+        // One that has just stopped itself tells that itself.
+        let ended = chosen.filter(|largest| largest.stop());
+        let stopped = ended.map(Named::of);
         self.unread = false;
         let past = bytes > self.marks.warn;
         let warn = (past && !self.warned).then(|| {
@@ -703,12 +708,16 @@ mod tests {
     }
 
     /// Giving memory back takes a while: who came meanwhile is looked at
-    /// too, and who went is not ended.
+    /// too, and what the first look found is not lost.
     #[test]
     fn the_requests_are_looked_at_again_after_memory_is_given_back() {
-        let mut rig = Rig::new(&[80, 5]);
+        let mut rig = Rig::new(&[80, 5, 5]);
+        rig.all[1].as_ref().unwrap().stop();
+        rig.requests.look(rig.start - request_memory::LATE);
+        let goes = rig.all[2].take();
         let mut came = None;
         let trim = || {
+            drop(goes);
             let request = rig.requests.enter("/came", "id");
             request.handle().add((900 * MIB) as i64);
             came = Some(request);
@@ -718,6 +727,9 @@ mod tests {
         let stopped = checked.stopped.expect("one is ended");
         assert_eq!(stopped.name.path, "/came");
         assert!(came.is_some_and(|request| request.is_stopped()));
+        let late = checked.late.iter().map(|name| &name.path);
+        assert_eq!(late.collect::<Vec<_>>(), ["/1"], "seen by the first look");
+        assert!(rig.check.let_go, "what it frees is given back next time");
     }
 
     /// One that stopped itself just before the check would is told once, by

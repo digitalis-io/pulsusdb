@@ -3774,6 +3774,14 @@ pub fn route_manifest() -> &'static [RouteSpec] {
 /// called for both the native and `/loki/api/v1` prefixes).
 pub const ROUTE_MOUNTING_HELPERS: &[&str] = &["mount_log_query_routes", "mount_detected_routes"];
 
+/// Issue #990: the one helper that mounts its routes from a list of paths: its
+/// file, its name and the list's, which `route_inventory.rs` reads.
+pub const LIST_MOUNTING_HELPER: (&str, &str, &str) = (
+    "crates/pulsus-server/src/traces_api/mod.rs",
+    "mount_by_accept",
+    "BY_ACCEPT",
+);
+
 /// Functions pinned by NAME rather than by a body token (issue #474). The
 /// pair is `(workspace-relative file, function name)`; the file half is
 /// load-bearing, because `encode_protobuf` also exists in `assemble.rs`
@@ -3787,6 +3795,7 @@ pub const ROUTE_MOUNTING_HELPERS: &[&str] = &["mount_log_query_routes", "mount_d
 /// witness can separate the two. Pinning the body text is what separates
 /// them.
 pub const EXPLICITLY_PINNED_FUNCTIONS: &[(&str, &str)] = &[
+    (LIST_MOUNTING_HELPER.0, LIST_MOUNTING_HELPER.1),
     (
         "crates/pulsus-server/src/traces_api/fetch_v2.rs",
         "encode_protobuf",
@@ -3864,6 +3873,11 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
         function: "trace_by_id_impl",
         body: "let tenant = tenant.map_err(ApiError::Tenant)?; let hex32 = params::parse_trace_id(raw_trace_id)?; let window = params::parse_fetch_window(raw_query)?; let hex = &hex32; let fetched = with_engine(&state, &tenant, Some(stmt_prefix), |engine| async move {Ok(engine.fetch_by_id(hex, window).await?)}).await?; report_fetch_route(fetched.route); if fetched.spans.is_empty() {return Err(ApiError::NotFound);} let data = AssembledTrace::from_fetched(&trace_id_bytes(&hex32), fetched)?; report_missing_resources(&state, data.missing_resources()); let wants = match negotiate_headers {None => Wants::Json, Some(headers) => negotiate::negotiate_from_headers(headers)?,}; let (content_type, body) = write_trace(&data, wants, assemble::encode_json, assemble::encode_protobuf)?; Ok((StatusCode::OK, [(header::CONTENT_TYPE, content_type.to_string())], body).into_response())",
     },
+    PinnedFunctionBody {
+        file: LIST_MOUNTING_HELPER.0,
+        function: LIST_MOUNTING_HELPER.1,
+        body: "for (path, _, methods) in BY_ACCEPT.iter().filter(|(_, of, _)| *of == surface) {router = router.route(path, methods());} router",
+    },
     // Re-pinned for issue #956: the trace is written by `write_trace`, counted and timed.
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/traces_api/handlers.rs",
@@ -3903,8 +3917,8 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
         // issue #75's Zipkin receiver, #77's Loki push mount, and #61's Tempo
         // trace-alias merge in the Reader block.)
         // Re-pinned for issue #990: the reads behind the memory guard, the
-        // profile routes that store something beside it.
-        body: "if !cfg.compat_endpoints {return router;} let mut router = router; if modes::mounted(cfg).contains(&Subsystem::Reader) {let reads = crate::logs_api::compat_router().merge(crate::traces_api::compat_router()).merge(crate::profiles_api::compat_router()); router = router.merge(crate::memory_limit::guard(reads)).merge(crate::profiles_api::compat_writes());} if modes::mounted(cfg).contains(&Subsystem::Writer) {router = router.merge(crate::ingest::loki_push_compat_router()); router = router.merge(crate::ingest::zipkin_compat_router()); router = router.merge(crate::ingest::profiles_compat_router());} router",
+        // echo and the profile routes that store something beside it.
+        body: "if !cfg.compat_endpoints {return router;} let mut router = router; if modes::mounted(cfg).contains(&Subsystem::Reader) {let reads = crate::logs_api::compat_router().merge(crate::traces_api::compat_router()).merge(crate::profiles_api::compat_router()); router = router.merge(crate::memory_limit::guard(reads)).merge(crate::traces_api::echo_router()).merge(crate::profiles_api::compat_writes());} if modes::mounted(cfg).contains(&Subsystem::Writer) {router = router.merge(crate::ingest::loki_push_compat_router()); router = router.merge(crate::ingest::zipkin_compat_router()); router = router.merge(crate::ingest::profiles_compat_router());} router",
     },
     // Re-pinned for issue #990: the reads behind the memory guard, the profile
     // routes that store something beside it.
