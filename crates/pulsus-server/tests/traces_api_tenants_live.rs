@@ -730,36 +730,44 @@ fn series(v: &serde_json::Value) -> BTreeMap<String, f64> {
     out
 }
 
-/// `(client, server, connectionType, calls, failed)` per edge; a stepped
-/// answer's counts summed over its steps.
-fn edges(v: &serde_json::Value) -> BTreeSet<(String, String, String, u64, u64)> {
+/// `(client, server, connectionType, calls, failed)`.
+type CountedEdge = (String, String, String, u64, u64);
+
+/// An answer's edges, counted. With `stepped` the counts are the sums over the edge's steps, without it the edge's own;
+/// an answer of the other shape is an error.
+fn edges(v: &serde_json::Value, stepped: bool) -> Result<BTreeSet<CountedEdge>, String> {
     v["edges"]
         .as_array()
         .unwrap_or_else(|| panic!("edges: {v}"))
         .iter()
         .map(|e| {
-            let count = |field: &str| match e["steps"].as_array() {
-                Some(steps) => steps
-                    .iter()
-                    .map(|step| step[field].as_u64().expect("a count"))
-                    .sum(),
-                None => e[field].as_u64().expect("a count"),
+            let count = |field: &str| {
+                let found = if stepped {
+                    e["steps"]
+                        .as_array()
+                        .and_then(|steps| steps.iter().map(|step| step[field].as_u64()).sum())
+                } else {
+                    e[field].as_u64()
+                };
+                found.ok_or_else(|| {
+                    format!("no `{field}` where asked for (stepped: {stepped}): {e}")
+                })
             };
-            (
+            Ok((
                 e["client"].as_str().expect("client").to_string(),
                 e["server"].as_str().expect("server").to_string(),
                 e["connectionType"]
                     .as_str()
                     .expect("connectionType")
                     .to_string(),
-                count("calls"),
-                count("failed"),
-            )
+                count("calls")?,
+                count("failed")?,
+            ))
         })
         .collect()
 }
 
-fn edge(client: &str, server: &str, conn: &str) -> (String, String, String, u64, u64) {
+fn edge(client: &str, server: &str, conn: &str) -> CountedEdge {
     (
         client.to_string(),
         server.to_string(),
@@ -770,7 +778,7 @@ fn edge(client: &str, server: &str, conn: &str) -> (String, String, String, u64,
 }
 
 /// G1's witness for `tenant`.
-fn graph_witness(tenant: Option<&str>) -> BTreeSet<(String, String, String, u64, u64)> {
+fn graph_witness(tenant: Option<&str>) -> BTreeSet<CountedEdge> {
     match tenant {
         Some("a") => [edge("checkout", "payments", "rpc")].into(),
         Some("b") => [edge("checkout", "inventory", "messaging")].into(),
@@ -940,13 +948,10 @@ fn witness(id: &str, tenant: Option<&str>, r: &HttpResponse) -> Option<String> {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let stepped = v["edges"]
-                .as_array()
-                .is_some_and(|edges| edges.iter().all(|edge| edge["steps"].is_array()));
-            if id == "G2" && !stepped {
-                return fail("an edge without steps".to_string());
-            }
-            let got = edges(&v);
+            let got = match edges(&v, id == "G2") {
+                Ok(got) => got,
+                Err(what) => return fail(what),
+            };
             let want = graph_witness(tenant);
             (got != want).then(|| format!("{id} as {who}: edges {got:?}, want {want:?}"))
         }
@@ -1250,7 +1255,7 @@ async fn the_header_is_the_metrics_rule_on_every_trace_route() {
             // An ungrouped count answers its one series, its zero value
             // omitted (docs/api.md §4.4).
             Kind::Instant => series(&json(&r.body)).values().all(|v| *v == 0.0),
-            Kind::Graph => edges(&json(&r.body)).is_empty(),
+            Kind::Graph => json(&r.body)["edges"].as_array().is_some_and(Vec::is_empty),
         };
         if !empty {
             failures.push(format!("{id} {path}: {} {}", r.status, r.body));
