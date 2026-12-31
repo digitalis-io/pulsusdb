@@ -4106,6 +4106,8 @@ struct ExFrame {
     scalars: Vec<String>,
     /// The arithmetic sides' `a<n>` and their tuples.
     a_binds: Vec<(String, String)>,
+    /// A condition read in two terms.
+    conditions: Vec<(String, String)>,
     /// `!F`'s demands, `(condition, message)`.
     demands: Vec<(String, String)>,
 }
@@ -4285,17 +4287,13 @@ impl ExFrame {
             }
         }
         // 5. the chains' resource values (no lone resource field here).
-        let cr: Vec<(String, String)> = self
-            .occurrences
-            .iter()
-            .enumerate()
-            .filter_map(|(i, o)| {
-                o.chain
-                    .as_ref()
-                    .map(|(_, _, v)| (format!("cr{}", i + 1), v.clone()))
-            })
-            .collect();
-        ex_bind(&cr, text)
+        let chains = self.occurrences.iter().enumerate().filter_map(|(i, o)| {
+            o.chain
+                .as_ref()
+                .map(|(_, _, v)| (format!("cr{}", i + 1), v.clone()))
+        });
+        let bound: Vec<(String, String)> = self.conditions.iter().cloned().chain(chains).collect();
+        ex_bind(&bound, text)
     }
 }
 
@@ -4404,9 +4402,17 @@ fn ex_expected(
             (fr.arith_side(1, ax_neg(&leaf)), ex_literal("0"))
         }
         ExShape::VsBool => {
-            let l = fr.set_side(set);
-            let b = &format!("({})", numeric_pair_at("attrs.`b`", "=", "1"));
-            (l, ff_intrinsic(Intrinsic::Name, "b", b))
+            let left = fr.set_side(set);
+            // Opposite an attribute's elements the condition is read twice
+            // and so bound; an intrinsic's hold no boolean at all.
+            let condition = format!("({})", numeric_pair_at("attrs.`b`", "=", "1"));
+            let arm = if is_attr_or_chain {
+                fr.conditions.push(("b2".to_string(), condition));
+                "b2".to_string()
+            } else {
+                condition
+            };
+            (left, ff_intrinsic(Intrinsic::Name, "b", &arm))
         }
         ExShape::NotVsSpanA => {
             if !is_attr_or_chain {
@@ -6031,4 +6037,128 @@ fn empty_term() -> &'static pulsus_read::traces::tenant_scope::TenantTerm {
             pulsus_read::traces::tenant_scope::TenantTerm::of(&empty_tenant())
         });
     &TERM
+}
+
+/// The statements a filter reaches, each holding its predicate.
+fn statements_of(filter: &str) -> [(&'static str, String); 4] {
+    let search = |text: &str| {
+        let query = pulsus_traceql::parse(text).expect("the search parses");
+        compile_search(&query, &ctx(), "spans", "traces", 20, 3)
+            .unwrap_or_else(|error| panic!("{text} must compile: {error}"))
+            .sql()
+            .to_string()
+    };
+    let metrics = {
+        let query =
+            pulsus_traceql::parse(&format!("{{ {filter} }} | rate()")).expect("metrics parse");
+        let routed = plan_trace_metrics_routed(
+            &query,
+            &MetricsParams {
+                start_ns: START_NS,
+                end_ns: END_NS,
+                step_ms: STEP_MS,
+                exemplars: None,
+                floor_ns: i64::MIN,
+            },
+            &MetricsCtx {
+                scan_budget_rows: 1_000_000_000,
+                max_series: 1_000,
+                distributed: false,
+                skip_unavailable_shards: false,
+            },
+            &TABLES,
+        )
+        .expect("the metrics query plans");
+        routed.statement().range_sql().to_string()
+    };
+    let narrowing = narrowing_from_query(&format!("{{ {filter} }}"), &ctx());
+    let tag_values = name_values_sql(
+        empty_term(),
+        "spans",
+        "traces",
+        t_b1_window(),
+        &narrowing,
+        10_000,
+        TAG_VALUES_MAX + 1,
+    );
+    [
+        ("search", search(&format!("{{ {filter} }}"))),
+        ("by", search(&format!("{{ }} | by({filter})"))),
+        ("metrics", metrics),
+        ("tag values", tag_values),
+    ]
+}
+
+/// A condition compared with an attribute, again and again, is written once
+/// per level: every level adds the same text.
+#[test]
+fn a_condition_compared_with_attributes_grows_by_one_text_per_level() {
+    let attributes = [
+        "span.k",
+        "resource.k",
+        "resource.service.name",
+        "event.k",
+        "link.k",
+        ".k",
+        "instrumentation.k",
+    ];
+    let mut wrong = Vec::new();
+    for attribute in attributes {
+        for (shape, before, after) in [
+            ("equal", "", format!(" = {attribute}")),
+            ("different", "", format!(" != {attribute}")),
+            ("attribute first", attribute, " = ".to_string()),
+        ] {
+            let nested = |levels: usize| {
+                (0..levels).fold("span.a = true".to_string(), |inner, _| {
+                    if before.is_empty() {
+                        format!("({inner}){after}")
+                    } else {
+                        format!("{before}{after}({inner})")
+                    }
+                })
+            };
+            let sizes = [2, 4, 6].map(|levels| statements_of(&nested(levels)));
+            let [twos, fours, sixes] = &sizes;
+            for (((place, two), (_, four)), (_, six)) in twos.iter().zip(fours).zip(sixes) {
+                let [two, four, six] = [two, four, six].map(|text| text.len());
+                if six - four > four - two + 16 {
+                    wrong.push(format!("{place} {attribute} {shape}: {two}, {four}, {six}"));
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} grow:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Only a comparison that reads the condition in two terms binds it: every
+/// other one writes it in place, as before.
+#[test]
+fn a_condition_is_bound_only_where_it_is_read_twice() {
+    let condition = "coalesce(attrs.`a`.:Int64 = 1, false)";
+    for (query, times, bound) in [
+        ("{ (span.a = 1) = true }", 1, false),
+        ("{ (span.a = 1) = (span.b = 1) }", 1, false),
+        ("{ (span.a = 1) = (!span.b) }", 1, false),
+        ("{ !(span.a = 1) }", 1, false),
+        ("{ (span.a = 1) = span.b }", 1, true),
+        ("{ span.b != (span.a = 1) }", 1, true),
+        ("{ (span.a = 1) = event.b }", 1, true),
+        // No boolean is ordered, so no term reads it.
+        ("{ (span.a = 1) < span.b }", 0, false),
+    ] {
+        let text = rendered_in(query);
+        assert_eq!(text.matches(condition).count(), times, "{query}: {text}");
+        let variable = ["arrayExists(b1 -> ", "arrayExists(b2 -> "];
+        assert_eq!(
+            variable.iter().any(|head| text.contains(head)),
+            bound,
+            "{query}: {text}"
+        );
+    }
 }

@@ -1885,6 +1885,65 @@ mod tests {
         );
     }
 
+    /// Comparisons and arithmetic grow the tree by one node each, with or
+    /// without brackets, on either side: a path holds at most 64 and
+    /// 256 of them. The numbers and messages are written out, as they are in
+    /// the API document.
+    #[test]
+    fn a_path_holds_at_most_the_limit_of_comparisons_and_arithmetic() {
+        for (link, limit, message) in [
+            (" = .b", 64, "query nesting exceeds the 64 level limit"),
+            (
+                " + 1",
+                256,
+                "a chain of arithmetic exceeds the 256 operator limit",
+            ),
+        ] {
+            let plain = |count: usize| format!("{{ .a{} }}", link.repeat(count));
+            let bracketed = |count: usize| {
+                let inner = count / 2;
+                format!(
+                    "{{ (.a{}){} }}",
+                    link.repeat(inner),
+                    link.repeat(count - inner)
+                )
+            };
+            let on_the_right = |count: usize| {
+                let first = link.trim_end_matches(['.', 'b', '1']);
+                format!("{{ .c{first}(.a{}) }}", link.repeat(count - 1))
+            };
+            let negated = |count: usize| format!("{{ -(.a{}){link} }}", link.repeat(count - 1));
+            let texts: [(&str, &dyn Fn(usize) -> String); 4] = [
+                ("plain", &plain),
+                ("bracketed", &bracketed),
+                ("on the right", &on_the_right),
+                ("negated", &negated),
+            ];
+            for (name, text) in texts {
+                assert!(parse(&text(limit)).is_ok(), "{name}{link} at the limit");
+                let over = text(limit + 1);
+                let refused = parse(&over).expect_err(name);
+                assert_eq!(refused.to_string(), message, "{name}{link}");
+                // The operator that joins the longest path to the rest.
+                let at = if name == "on the right" {
+                    over.find(['=', '+'])
+                } else {
+                    over.rfind(['=', '+'])
+                };
+                assert_eq!(Some(refused.span().start), at, "{name}{link}");
+            }
+            // Neither `&&` nor the other kind adds to a path's count.
+            let joined = format!("{{ .a{} && .c = 1 }}", link.repeat(limit));
+            assert!(parse(&joined).is_ok(), "{link}: a join above the limit");
+            // A join keeps the counts below it.
+            let above = format!("{{ (.a{} && .c = 1){link} }}", link.repeat(limit));
+            let refused = parse(&above).expect_err("one more above the join");
+            assert_eq!(refused.to_string(), message, "{link}: above a join");
+        }
+        let both = format!("{{ .a{}{} }}", " + 1".repeat(256), " = .b".repeat(64));
+        assert!(parse(&both).is_ok(), "both limits on one path");
+    }
+
     #[test]
     fn a_just_under_limit_flat_field_chain_parses() {
         // The budget admits MAX_DEPTH - 1 binary nodes.
