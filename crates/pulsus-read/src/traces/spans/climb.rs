@@ -25,6 +25,7 @@
 use pulsus_traceql::{StructuralModifier, StructuralOp};
 
 use super::structural::mirror;
+use crate::traces::sql_text::names_a_parent;
 
 /// Per trace that `{need}` keeps: `nodes`, `(span_id, parent, …)`
 /// per span; `ids`, its span ids sorted; `hops`, one
@@ -32,7 +33,7 @@ use super::structural::mirror;
 /// parent that is empty or the span itself is no link; one not stored in the
 /// window is a link the chain ends at.
 const TRACES: &str = r"SELECT trace_id, nodes, arrayMap(x -> x.1, nodes) AS ids, {flags},
-       arrayMap((x, y) -> (y.2, toUInt32(x.2 != toFixedString('', 8) AND x.2 != x.1)), nodes,
+       arrayMap((x, y) -> (y.2, toUInt32({has_parent})), nodes,
                 arraySort(y -> y.1, arrayFilter(y -> y.1 > 0,
                   arrayMap((k, f) -> if(k.2 = 1 AND f.2 = 0 AND f.1 = k.1 AND k.1 != toFixedString('', 8), (k.3, f.3), (if(k.2 = 1, k.3, 0), 0)),
                            linked, arrayFill(z -> z.2 = 0, linked))))) AS hops
@@ -250,6 +251,7 @@ impl Walk {
                         )
                     }),
                 ),
+                ("has_parent", &names_a_parent("x.2", "x.1")),
                 ("spans", spans),
                 ("read", read),
                 ("need", &result.need),

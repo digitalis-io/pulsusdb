@@ -40,6 +40,7 @@ mod assemble;
 mod compat;
 mod engine;
 mod error;
+mod error_origins;
 mod fetch_v2;
 mod graph;
 mod handlers;
@@ -83,6 +84,11 @@ pub(crate) fn router() -> Router<AppState> {
         // NO Tempo-compat alias (the interop reference has no service-graph
         // HTTP endpoint), so it joins `router()` only, never `compat_router`.
         .route("/api/traces/v1/service_graph", get(graph::service_graph))
+        // Issue #871: PulsusDB's own, as the service graph is.
+        .route(
+            "/api/traces/v1/error_origins",
+            get(error_origins::error_origins),
+        )
 }
 
 /// Issue #914: the routes of this surface that answer
@@ -123,6 +129,11 @@ pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
             "/api/traces/v1/service_graph",
             Method::GET,
             Engine("service_graph"),
+        ),
+        (
+            "/api/traces/v1/error_origins",
+            Method::GET,
+            Engine("error_origins"),
         ),
         ("/api/traces/{traceId}", Method::GET, Engine("trace")),
         ("/api/traces/{traceId}/json", Method::GET, Engine("trace")),
@@ -207,7 +218,7 @@ mod tests {
 
     /// Issue #914 part 4: the routes that answer `X-Pulsus-Explain: only`,
     /// and each one's stage name.
-    const LISTED: [(&str, &str); 21] = [
+    const LISTED: [(&str, &str); 22] = [
         ("/api/traces/v1/trace/{traceId}", "trace"),
         ("/api/traces/v1/trace/{traceId}/json", "trace"),
         ("/api/traces/v1/search", "search"),
@@ -216,6 +227,7 @@ mod tests {
         ("/api/traces/v1/metrics/query_range", "metrics"),
         ("/api/traces/v1/metrics/query", "metrics"),
         ("/api/traces/v1/service_graph", "service_graph"),
+        ("/api/traces/v1/error_origins", "error_origins"),
         ("/api/traces/{traceId}", "trace"),
         ("/api/traces/{traceId}/json", "trace"),
         ("/tempo/api/traces/{traceId}", "trace"),
@@ -324,7 +336,7 @@ mod tests {
             let query = match name {
                 "search" => format!("q=%7B%7D&{window}"),
                 "metrics" => format!("q=%7B%7D%20%7C%20rate%28%29&{window}&step=60"),
-                "service_graph" => window.clone(),
+                "service_graph" | "error_origins" => window.clone(),
                 _ => String::new(),
             };
             let (status, body) = send(format!("{path}?{query}"), true).await;

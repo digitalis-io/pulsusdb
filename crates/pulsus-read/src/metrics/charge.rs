@@ -11,7 +11,7 @@
 use super::exec::{SampleBudget, StatementGuard, StatementProbe};
 use super::render::check::{Breach, Rule, UNCHECKED};
 use super::rollup::RoutedRow;
-use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
+use super::sample_rows::{HistSampleRow, LabelledPairedRow, PairedSampleRow, SampleRow};
 use crate::logql::error::ReadError;
 
 /// Whether `series_n` series are accepted at `cap`: read where a reply's
@@ -181,7 +181,7 @@ pub(super) enum LabelledClass {
 /// row, any other arm a sample.
 pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
     match row.arm {
-        4 => LabelledClass::IdCount(row.t),
+        4 => LabelledClass::IdCount(row.unix_milli),
         2 => LabelledClass::Label,
         _ => LabelledClass::Sample,
     }
@@ -276,7 +276,7 @@ macro_rules! every_row {
         }
     )*};
 }
-every_row!(MultiSampleRow, MultiHistSampleRow);
+every_row!(SampleRow, HistSampleRow);
 
 /// Issue #989 step 5.1, tests only: the rows each charged drain takes,
 /// counted for the statement probe its statement entered.
@@ -510,9 +510,9 @@ mod tests {
         LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(5),
-            t: at_ms,
-            v: value,
-            h: labels
+            unix_milli: at_ms,
+            value,
+            hists: labels
                 .map(|l| LabelledHistTuple {
                     hist: hist(),
                     labels: l.to_string(),
@@ -639,11 +639,8 @@ mod tests {
         // (c) the charged dispatch entries and the probe, each in its one
         // engine function.
         let exec = file("exec.rs");
-        for (call, owner) in [
-            ("self.dispatch.fetch_each_charged(", "fetch_each_charged"),
-            // Step 9c: a read whose rows are collected goes through it.
-            ("Vec::new();self.fetch_each_charged(", "fetch_charged"),
-        ] {
+        {
+            let (call, owner) = ("self.dispatch.fetch_each_charged(", "fetch_each_charged");
             let owners = blocks(exec, &|text_line: &str| {
                 text_line.starts_with(&format!("fn {owner}<"))
                     || text_line.starts_with(&format!("async fn {owner}<"))
@@ -739,16 +736,24 @@ mod tests {
                 }
             }
         }
-        // (g) the paired split's one predicate, called by `split_paired`.
-        let split = blocks(exec, &fn_named(&["split_paired"]));
-        let calls: Vec<usize> = (0..exec.len())
-            .filter(|&i| {
-                exec[i].contains("paired_is_hist(") && !exec[i].contains("fn paired_is_hist(")
-            })
-            .collect();
-        if calls.is_empty() || !calls.iter().all(|&i| within(&split, i)) {
+        // (g) the paired split's one predicate, called by `Grouping::paired`.
+        let mut calls = Vec::new();
+        let grouping = file("grouping.rs");
+        let owner = blocks(grouping, &fn_named(&["paired"]));
+        for (name, lines) in &files {
+            for (i, line) in lines.iter().enumerate() {
+                if line.contains("paired_is_hist(") && !line.contains("fn paired_is_hist(") {
+                    calls.push((name, i));
+                }
+            }
+        }
+        if calls.is_empty()
+            || !calls
+                .iter()
+                .all(|&(name, i)| name == "grouping.rs" && within(&owner, i))
+        {
             failures.push(format!(
-                "(g) `paired_is_hist(` at {calls:?}, want in `split_paired`"
+                "(g) `paired_is_hist(` at {calls:?}, want in `Grouping::paired`"
             ));
         }
         // (h) the copy charger, made once in the merged read before its
@@ -916,9 +921,9 @@ mod tests {
         let paired = PairedSampleRow {
             arm: 3,
             fingerprint: Fingerprint::from_raw(5),
-            t: 0,
-            v: 0.0,
-            h: Vec::new(),
+            unix_milli: 0,
+            value: 0.0,
+            hists: Vec::new(),
         };
         assert_eq!(takes(ChargeRule::PerCopy, &[paired]), vec![((), 0)]);
         let budget = SampleBudget::new(2);

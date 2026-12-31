@@ -57,59 +57,59 @@ pub fn lbl(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn fixture(t: i64) -> Vec<FixtureSeries> {
-    let m = "http_requests_total";
-    let mut v = vec![
+pub fn fixture(anchor_ms: i64) -> Vec<FixtureSeries> {
+    let requests_total = "http_requests_total";
+    let mut series = vec![
         FixtureSeries {
             fp: 1,
-            metric: m,
+            metric: requests_total,
             labels: lbl(&[("status", "200"), ("instance", "a")]),
             samples: vec![
-                (t - 60_000, 1.0f64.to_bits()),
-                (t - 30_000, 2.0f64.to_bits()),
-                (t, 3.0f64.to_bits()),
+                (anchor_ms - 60_000, 1.0f64.to_bits()),
+                (anchor_ms - 30_000, 2.0f64.to_bits()),
+                (anchor_ms, 3.0f64.to_bits()),
             ],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 2,
-            metric: m,
+            metric: requests_total,
             labels: lbl(&[("status", "200"), ("instance", "b")]),
             samples: vec![
-                (t - 60_000, 10.0f64.to_bits()),
-                (t - 30_000, 20.0f64.to_bits()),
-                (t, 30.5f64.to_bits()),
+                (anchor_ms - 60_000, 10.0f64.to_bits()),
+                (anchor_ms - 30_000, 20.0f64.to_bits()),
+                (anchor_ms, 30.5f64.to_bits()),
             ],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 3,
-            metric: m,
+            metric: requests_total,
             labels: lbl(&[("status", "500"), ("instance", "a")]),
             samples: vec![
-                (t - 60_000, 0.1f64.to_bits()),
-                (t - 30_000, 0.2f64.to_bits()),
-                (t, 0.3f64.to_bits()),
+                (anchor_ms - 60_000, 0.1f64.to_bits()),
+                (anchor_ms - 30_000, 0.2f64.to_bits()),
+                (anchor_ms, 0.3f64.to_bits()),
             ],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 4,
-            metric: m,
+            metric: requests_total,
             labels: lbl(&[("status", "500"), ("instance", "b")]),
             samples: vec![
-                (t - 60_000, (-0.0f64).to_bits()),
-                (t - 30_000, 0.0f64.to_bits()),
-                (t, (-0.0f64).to_bits()),
+                (anchor_ms - 60_000, (-0.0f64).to_bits()),
+                (anchor_ms - 30_000, 0.0f64.to_bits()),
+                (anchor_ms, (-0.0f64).to_bits()),
             ],
             hist_samples: Vec::new(),
         },
         // silent for longer than the 5-minute lookback
         FixtureSeries {
             fp: 5,
-            metric: m,
+            metric: requests_total,
             labels: lbl(&[("status", "404"), ("instance", "a")]),
-            samples: vec![(t - 600_000, 7.0f64.to_bits())],
+            samples: vec![(anchor_ms - 600_000, 7.0f64.to_bits())],
             hist_samples: Vec::new(),
         },
         // NaN group: one NaN, two numbers
@@ -117,21 +117,21 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
             fp: 10,
             metric: "gauge_nan",
             labels: lbl(&[("g", "one")]),
-            samples: vec![(t, NAN_BITS)],
+            samples: vec![(anchor_ms, NAN_BITS)],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 11,
             metric: "gauge_nan",
             labels: lbl(&[("g", "one")]),
-            samples: vec![(t, 3.0f64.to_bits())],
+            samples: vec![(anchor_ms, 3.0f64.to_bits())],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 12,
             metric: "gauge_nan",
             labels: lbl(&[("g", "one")]),
-            samples: vec![(t, 1.0f64.to_bits())],
+            samples: vec![(anchor_ms, 1.0f64.to_bits())],
             hist_samples: Vec::new(),
         },
         // all-NaN group
@@ -139,14 +139,14 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
             fp: 13,
             metric: "gauge_nan",
             labels: lbl(&[("g", "two")]),
-            samples: vec![(t, NAN_BITS)],
+            samples: vec![(anchor_ms, NAN_BITS)],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 14,
             metric: "gauge_nan",
             labels: lbl(&[("g", "two")]),
-            samples: vec![(t, NAN_BITS)],
+            samples: vec![(anchor_ms, NAN_BITS)],
             hist_samples: Vec::new(),
         },
         // stale marker as the most recent sample
@@ -154,7 +154,10 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
             fp: 15,
             metric: "gauge_nan",
             labels: lbl(&[("g", "three")]),
-            samples: vec![(t - 30_000, 5.0f64.to_bits()), (t, STALE_NAN_BITS)],
+            samples: vec![
+                (anchor_ms - 30_000, 5.0f64.to_bits()),
+                (anchor_ms, STALE_NAN_BITS),
+            ],
             hist_samples: Vec::new(),
         },
         // window bounds
@@ -162,21 +165,24 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
             fp: 20,
             metric: "edge_probe",
             labels: lbl(&[("edge", "upper")]),
-            samples: vec![(t - 1, 11.0f64.to_bits()), (t, 22.0f64.to_bits())],
+            samples: vec![
+                (anchor_ms - 1, 11.0f64.to_bits()),
+                (anchor_ms, 22.0f64.to_bits()),
+            ],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 21,
             metric: "edge_probe",
             labels: lbl(&[("edge", "lower_at")]),
-            samples: vec![(t - 300_000, 33.0f64.to_bits())],
+            samples: vec![(anchor_ms - 300_000, 33.0f64.to_bits())],
             hist_samples: Vec::new(),
         },
         FixtureSeries {
             fp: 22,
             metric: "edge_probe",
             labels: lbl(&[("edge", "lower_inside")]),
-            samples: vec![(t - 300_000 + 1, 44.0f64.to_bits())],
+            samples: vec![(anchor_ms - 300_000 + 1, 44.0f64.to_bits())],
             hist_samples: Vec::new(),
         },
         // second metric, for the multi-metric fan-out
@@ -184,26 +190,25 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
             fp: 30,
             metric: "http_request_errors_total",
             labels: lbl(&[("status", "500"), ("instance", "a")]),
-            samples: vec![(t, 9.0f64.to_bits())],
+            samples: vec![(anchor_ms, 9.0f64.to_bits())],
             hist_samples: Vec::new(),
         },
     ];
     // The fan-out's own dual-read member: a histogram sample and a later
     // float sample on one series of the second metric, so the fan-out's
-    // histogram fetch is non-empty and the whole fan-out takes the merge
-    // path (the `MultiSampleRow` copy of the float-half accessor).
-    v.push(FixtureSeries {
+    // histogram fetch is non-empty and its two parts are joined.
+    series.push(FixtureSeries {
         fp: 31,
         metric: "http_request_errors_total",
         labels: lbl(&[("status", "500"), ("instance", "c")]),
-        samples: vec![(t, 2.0f64.to_bits())],
-        hist_samples: vec![t - 30_000],
+        samples: vec![(anchor_ms, 2.0f64.to_bits())],
+        hist_samples: vec![anchor_ms - 30_000],
     });
     // The anchor probe: three samples one SECOND apart around the anchor
     // the modifier test names, so an `@`/`offset` that resolves even one
     // second early or late selects a different sample. The rest of the
     // fixture is 30 s apart and cannot see an error smaller than that.
-    v.push(FixtureSeries {
+    series.push(FixtureSeries {
         fp: 70,
         metric: "anchor_probe",
         labels: lbl(&[("a", "x")]),
@@ -213,9 +218,9 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
         // bare 31000-31999 literal in a live suite as a listener-port
         // declaration, and `31_000` would be one.
         samples: vec![
-            (t - 30_000 - 1_000, 101.0f64.to_bits()),
-            (t - 30_000, 102.0f64.to_bits()),
-            (t - 30_000 + 1_000, 103.0f64.to_bits()),
+            (anchor_ms - 30_000 - 1_000, 101.0f64.to_bits()),
+            (anchor_ms - 30_000, 102.0f64.to_bits()),
+            (anchor_ms - 30_000 + 1_000, 103.0f64.to_bits()),
         ],
         hist_samples: Vec::new(),
     });
@@ -224,15 +229,15 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
     // `status="404"` missing a 40-sample (10-minute) run. Over a 241-point
     // range query at the same 15 s step, that series is absent for exactly
     // 21 grid points -- see `GAP_FIRST_ABSENT`/`GAP_LAST_ABSENT`.
-    for (n, status) in ["200", "404", "500", "503"].iter().enumerate() {
+    for (index, status) in ["200", "404", "500", "503"].iter().enumerate() {
         for replica in ["a", "b"] {
-            let fp = 60 + (n as u64) * 2 + u64::from(replica == "b");
+            let fp = 60 + (index as u64) * 2 + u64::from(replica == "b");
             let gapped = *status == "404" && replica == "b";
             let samples = (0..=GRID_POINTS)
                 .filter(|i| !(gapped && (GAP_FIRST_MISSING..=GAP_LAST_MISSING).contains(i)))
-                .map(|i| (t - HOUR_MS + i * SCRAPE_MS, (i as f64).to_bits()))
+                .map(|i| (anchor_ms - HOUR_MS + i * SCRAPE_MS, (i as f64).to_bits()))
                 .collect();
-            v.push(FixtureSeries {
+            series.push(FixtureSeries {
                 fp,
                 metric: "scrape_gap",
                 labels: lbl(&[("status", status), ("replica", replica)]),
@@ -244,56 +249,62 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
     // Two series of one metric sharing a label set: the read path must
     // deliver them as two series (grouped by fingerprint), which the
     // evaluator then refuses to put in one vector.
-    v.push(FixtureSeries {
+    series.push(FixtureSeries {
         fp: 50,
         metric: "dup_labels",
         labels: lbl(&[("k", "v")]),
-        samples: vec![(t, 1.0f64.to_bits())],
+        samples: vec![(anchor_ms, 1.0f64.to_bits())],
         hist_samples: Vec::new(),
     });
-    v.push(FixtureSeries {
+    series.push(FixtureSeries {
         fp: 51,
         metric: "dup_labels",
         labels: lbl(&[("k", "v")]),
-        samples: vec![(t, 2.0f64.to_bits())],
+        samples: vec![(anchor_ms, 2.0f64.to_bits())],
         hist_samples: Vec::new(),
     });
     // The dual-read probe: one native-histogram series under the same
     // metric name as two float series, so the metric's histogram fetch
     // returns a row and every series of that metric goes through the
     // merge path instead of the float-only fast path.
-    v.push(FixtureSeries {
+    series.push(FixtureSeries {
         fp: 40,
         metric: "dual_probe",
         labels: lbl(&[("d", "x")]),
         samples: Vec::new(),
-        hist_samples: vec![t],
+        hist_samples: vec![anchor_ms],
     });
-    v.push(FixtureSeries {
+    series.push(FixtureSeries {
         fp: 41,
         metric: "dual_probe",
         labels: lbl(&[("d", "y")]),
-        samples: vec![(t - 30_000, 5.0f64.to_bits()), (t, 5.0f64.to_bits())],
+        samples: vec![
+            (anchor_ms - 30_000, 5.0f64.to_bits()),
+            (anchor_ms, 5.0f64.to_bits()),
+        ],
         hist_samples: Vec::new(),
     });
-    v.push(FixtureSeries {
+    series.push(FixtureSeries {
         fp: 42,
         metric: "dual_probe",
         labels: lbl(&[("d", "z")]),
-        samples: vec![(t - 30_000, 7.0f64.to_bits()), (t, 7.0f64.to_bits())],
+        samples: vec![
+            (anchor_ms - 30_000, 7.0f64.to_bits()),
+            (anchor_ms, 7.0f64.to_bits()),
+        ],
         hist_samples: Vec::new(),
     });
     // 501 series -> two fingerprint chunks (CHUNK_THRESHOLD = 500)
     for i in 0..501u64 {
-        v.push(FixtureSeries {
+        series.push(FixtureSeries {
             fp: 1000 + i,
             metric: "chunked_total",
             labels: lbl(&[("shard", &format!("s{i}"))]),
-            samples: vec![(t, (i as f64).to_bits())],
+            samples: vec![(anchor_ms, (i as f64).to_bits())],
             hist_samples: Vec::new(),
         });
     }
-    v
+    series
 }
 
 /// The queries the differential covers -- one per cell of the
@@ -309,10 +320,10 @@ pub fn fixture(t: i64) -> Vec<FixtureSeries> {
 ///                | range+anchor
 ///   row stream:  float only | float + histogram (dual read)
 ///
-/// Built against the fixture anchor `t` so `offset` and `@` carry real
+/// Built against the fixture anchor `anchor_ms` so `offset` and `@` carry real
 /// timestamps.
-pub fn differential_queries(t: i64) -> Vec<String> {
-    let at_s = (t - 30_000) / 1000;
+pub fn differential_queries(anchor_ms: i64) -> Vec<String> {
+    let at_s = (anchor_ms - 30_000) / 1000;
     [
         // warm concrete name, instant, float only -- the bare stream
         "http_requests_total",

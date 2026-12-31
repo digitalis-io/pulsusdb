@@ -109,15 +109,15 @@ impl CacheKey {
     pub fn new(
         tenant: Tenant,
         query: &str,
-        p: &MetricQueryParams,
+        params: &MetricQueryParams,
         lookback_ms: i64,
         resolution_ms: Option<i64>,
     ) -> Self {
         CacheKey {
             tenant,
             query: Arc::from(query),
-            step_ms: p.step_ms,
-            phase_ms: p.start_ms.rem_euclid(p.step_ms.max(1)),
+            step_ms: params.step_ms,
+            phase_ms: params.start_ms.rem_euclid(params.step_ms.max(1)),
             lookback_ms,
             resolution_ms: resolution_ms.unwrap_or(0),
             levels_id: 0,
@@ -146,11 +146,11 @@ impl Points {
         match self {
             Points::Float(v) => v.shrink_to_fit(),
             Points::Flat(..) => {}
-            Points::Mixed(v) => {
-                v.shrink_to_fit();
-                for (_, p) in v.iter_mut() {
-                    if let HistOrFloat::Hist(h) = p {
-                        shrink_histogram(h);
+            Points::Mixed(points) => {
+                points.shrink_to_fit();
+                for (_, point) in points.iter_mut() {
+                    if let HistOrFloat::Hist(hist) = point {
+                        shrink_histogram(hist);
                     }
                 }
             }
@@ -158,12 +158,12 @@ impl Points {
     }
 }
 
-fn shrink_histogram(h: &mut FloatHistogram) {
-    h.positive_spans.shrink_to_fit();
-    h.negative_spans.shrink_to_fit();
-    h.positive_buckets.shrink_to_fit();
-    h.negative_buckets.shrink_to_fit();
-    h.custom_values.shrink_to_fit();
+fn shrink_histogram(hist: &mut FloatHistogram) {
+    hist.positive_spans.shrink_to_fit();
+    hist.negative_spans.shrink_to_fit();
+    hist.positive_buckets.shrink_to_fit();
+    hist.negative_buckets.shrink_to_fit();
+    hist.custom_values.shrink_to_fit();
 }
 
 /// A kept answer: its series' points in `[c0, c1]` and when it was first
@@ -314,8 +314,8 @@ pub struct CopyPastLimit {
 }
 
 impl From<CopyPastLimit> for ReadError {
-    fn from(e: CopyPastLimit) -> Self {
-        ReadError::RecentMemoryLimit { limit: e.limit }
+    fn from(past: CopyPastLimit) -> Self {
+        ReadError::RecentMemoryLimit { limit: past.limit }
     }
 }
 
@@ -428,9 +428,9 @@ impl Store {
         let (entry, tick) = self.map.remove(key)?;
         self.lru.remove(&tick);
         self.total = self.total.saturating_sub(entry.bytes);
-        if let Some(t) = self.per_tenant.get_mut(&key.tenant) {
-            *t = t.saturating_sub(entry.bytes);
-            if *t == 0 {
+        if let Some(held) = self.per_tenant.get_mut(&key.tenant) {
+            *held = held.saturating_sub(entry.bytes);
+            if *held == 0 {
                 self.per_tenant.remove(&key.tenant);
             }
         }
@@ -494,8 +494,8 @@ fn wall_clock_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match m.lock() {
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
@@ -575,9 +575,9 @@ impl ReadCache {
     /// its entry now, by the tests [`answer_range`] and the ask make: other
     /// members are listed, this server's identity read is fresh, and `p`'s
     /// view has a member ready.
-    pub fn may_ask_peers(&self, p: &MetricQueryParams) -> bool {
+    pub fn may_ask_peers(&self, params: &MetricQueryParams) -> bool {
         self.peers.as_deref().is_some_and(|peers| {
-            self.fresh_identity().is_some() && peers.may_ask(p.peer_view.as_ref())
+            self.fresh_identity().is_some() && peers.may_ask(params.peer_view.as_ref())
         })
     }
 
@@ -675,14 +675,11 @@ impl ReadCache {
             return StoreOutcome::Stale;
         }
         let budget = self.config.budget_bytes;
-        let share = budget * u64::from(self.config.tenant_share_pct) / 100;
         let stored_through = |store: &Store| store.map.get(&key).map(|(e, _)| e.c1_ms);
-        if entry.bytes > share || entry.bytes > budget {
-            self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
-            return StoreOutcome::NotPublished {
-                through: stored_through(store),
-            };
+        if !self.fits_share(entry.bytes) {
+            return self.too_large(store, &key);
         }
+        let share = self.share_bytes();
         // What `key`'s tenant would hold with the entry in place of `key`'s.
         let tenant_with_entry = |store: &Store| {
             let own = store.map.get(&key).map_or(0, |(e, _)| e.bytes);
@@ -695,11 +692,11 @@ impl ReadCache {
                 + entry.bytes
         };
         while store.total + entry.bytes > budget {
-            let held = |store: &Store, t: &Tenant| {
-                if *t == key.tenant {
+            let held = |store: &Store, tenant: &Tenant| {
+                if *tenant == key.tenant {
                     tenant_with_entry(store)
                 } else {
-                    store.per_tenant.get(t).copied().unwrap_or(0)
+                    store.per_tenant.get(tenant).copied().unwrap_or(0)
                 }
             };
             let over = store
@@ -749,12 +746,48 @@ impl ReadCache {
         (entry, out)
     }
 
-    /// Whether `entry` is within the tenant share and the budget, the
-    /// test of [`Self::store`]'s step 2 (#835).
-    fn fits_share(&self, key: &CacheKey, entry: &Entry) -> bool {
-        let b = charge(key, entry);
-        let budget = self.config.budget_bytes;
-        b <= budget * u64::from(self.config.tenant_share_pct) / 100 && b <= budget
+    /// Whether an entry of `bytes` may be kept.
+    fn fits_share(&self, bytes: u64) -> bool {
+        bytes <= self.share_bytes()
+    }
+
+    /// [`Self::store`]'s step 2: an entry past the share is counted as an
+    /// eviction, and whatever is stored under `key` stays.
+    fn too_large(&self, store: &Store, key: &CacheKey) -> StoreOutcome {
+        self.metrics.evictions.fetch_add(1, Ordering::Relaxed);
+        StoreOutcome::NotPublished {
+            through: store.map.get(key).map(|(entry, _)| entry.c1_ms),
+        }
+    }
+
+    /// Issue #990: the copy of `uncopied`, made only when it will be within
+    /// the tenant's share.
+    fn copy(&self, key: &CacheKey, uncopied: &Uncopied<'_>) -> Copied {
+        if self.fits_share(uncopied.bytes(key)) {
+            Copied::Entry(uncopied.entry())
+        } else {
+            Copied::TooLarge
+        }
+    }
+
+    /// [`Self::store`] of what [`Self::copy`] made.
+    fn store_copied(
+        &self,
+        key: CacheKey,
+        copied: Copied,
+        reads: ReadMix,
+        generation: u64,
+    ) -> StoreOutcome {
+        match copied {
+            Copied::Entry(entry) => self.store(key, Entry { reads, ..entry }, generation),
+            Copied::TooLarge => {
+                let store = lock(&self.store);
+                if self.generation() != generation {
+                    return StoreOutcome::Stale;
+                }
+                self.too_large(&store, &key)
+            }
+        }
     }
 
     /// The `c1` of the entry stored under `key`, without making it recently
@@ -775,8 +808,8 @@ impl ReadCache {
             Header::Miss => self.metrics.misses.fetch_add(1, Ordering::Relaxed),
             Header::Bypass => self.metrics.bypasses.fetch_add(1, Ordering::Relaxed),
         };
-        if let Some(r) = reason {
-            self.metrics.bypass_reasons[r.index()].fetch_add(1, Ordering::Relaxed);
+        if let Some(reason) = reason {
+            self.metrics.bypass_reasons[reason.index()].fetch_add(1, Ordering::Relaxed);
         }
         // Issue #956: the request's outcome, for the slow query log.
         let decision = pulsus_clickhouse::request_record::Decision {
@@ -793,26 +826,26 @@ impl ReadCache {
 
     pub fn snapshot(&self) -> ReadCacheSnapshot {
         let (bytes, entries) = self.usage();
-        let m = &self.metrics;
+        let metrics = &self.metrics;
         ReadCacheSnapshot {
-            hits_total: m.hits.load(Ordering::Relaxed),
-            misses_total: m.misses.load(Ordering::Relaxed),
-            bypasses_total: m.bypasses.load(Ordering::Relaxed),
+            hits_total: metrics.hits.load(Ordering::Relaxed),
+            misses_total: metrics.misses.load(Ordering::Relaxed),
+            bypasses_total: metrics.bypasses.load(Ordering::Relaxed),
             bypass_total: BypassReason::ALL
                 .iter()
-                .map(|r| {
+                .map(|reason| {
                     (
-                        r.as_str(),
-                        m.bypass_reasons[r.index()].load(Ordering::Relaxed),
+                        reason.as_str(),
+                        metrics.bypass_reasons[reason.index()].load(Ordering::Relaxed),
                     )
                 })
                 .collect(),
             bytes,
             entries,
-            evictions_total: m.evictions.load(Ordering::Relaxed),
-            clears_total: m.clears.load(Ordering::Relaxed),
-            poll_failures_total: m.poll_failures.load(Ordering::Relaxed),
-            copies_total: m.copies.load(Ordering::Relaxed),
+            evictions_total: metrics.evictions.load(Ordering::Relaxed),
+            clears_total: metrics.clears.load(Ordering::Relaxed),
+            poll_failures_total: metrics.poll_failures.load(Ordering::Relaxed),
+            copies_total: metrics.copies.load(Ordering::Relaxed),
         }
     }
 
@@ -859,11 +892,11 @@ impl ReadCache {
     /// new identity beside the old store. Lock order: poll, then store.
     pub fn commit_poll(&self, read: PollRead) {
         let mut poll = self.poll_write();
-        if let Some((at, s)) = read.lag {
-            poll.push_lag(at, s);
+        if let Some((at, lag)) = read.lag {
+            poll.push_lag(at, lag);
         }
-        if let Some(w) = read.watermarks {
-            poll.watermarks = Some(w);
+        if let Some(watermarks) = read.watermarks {
+            poll.watermarks = Some(watermarks);
             poll.shard_watermarks = read.shard_watermarks;
         }
         let (started, ids) = read.identity;
@@ -945,11 +978,11 @@ impl ReadCache {
         // Gaps are between consecutive reads, the read before `V − 10 s`
         // included; with none before it, the first gap is from `V − 10 s`.
         let mut edge = covered[0].0.min(from);
-        for (t, lag) in &covered {
-            if *lag >= LAG_FILL_LIMIT_S || *t - edge > LAG_READ_MAX_AGE_MS {
+        for (at_ms, lag) in &covered {
+            if *lag >= LAG_FILL_LIMIT_S || *at_ms - edge > LAG_READ_MAX_AGE_MS {
                 return false;
             }
-            edge = edge.max(*t);
+            edge = edge.max(*at_ms);
         }
         now - edge <= LAG_READ_MAX_AGE_MS
     }
@@ -984,27 +1017,31 @@ impl ReadCache {
 pub fn keep_through(
     v_ms: i64,
     reach_ms: i64,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     res_ms: i64,
     watermark: Option<i64>,
 ) -> Option<i64> {
-    if p.step_ms <= 0 || p.end_ms < p.start_ms {
+    if params.step_ms <= 0 || params.end_ms < params.start_ms {
         return None;
     }
     let reach = reach_ms.max(0);
-    let t_last = p.start_ms + (p.end_ms - p.start_ms).div_euclid(p.step_ms) * p.step_ms;
-    let k = if res_ms == 0 {
+    let t_last = params.start_ms
+        + (params.end_ms - params.start_ms).div_euclid(params.step_ms) * params.step_ms;
+    let kept_through = if res_ms == 0 {
         v_ms - SETTLE_MS - reach
     } else {
-        let w = watermark?;
+        let watermark_ms = watermark?;
         let gl = t_last.div_euclid(res_ms) * res_ms;
-        (v_ms - SETTLE_MS).min(w).min(gl) - reach - res_ms
+        (v_ms - SETTLE_MS).min(watermark_ms).min(gl) - reach - res_ms
     };
-    let k = k.min(t_last);
-    if k < p.start_ms {
+    let kept_through = kept_through.min(t_last);
+    if kept_through < params.start_ms {
         return None;
     }
-    Some(p.start_ms + (k - p.start_ms).div_euclid(p.step_ms) * p.step_ms)
+    Some(
+        params.start_ms
+            + (kept_through - params.start_ms).div_euclid(params.step_ms) * params.step_ms,
+    )
 }
 
 /// Issue #836: the last step a matrix answer answers, `None` with no point.
@@ -1024,102 +1061,190 @@ fn kept_range<P>(points: &[(i64, P)], start_ms: i64, c1_ms: i64) -> Range<usize>
     lo..hi
 }
 
-/// The points of `result` in `[start, c1]`, as an entry; `None` when the
-/// result is not a matrix. A float answer's points go in one allocation
-/// every series holds a range of; an answer with a histogram point in that
-/// range keeps each series' points in a vector of its own, at its length.
+/// What [`ReadCache::copy`] made.
+enum Copied {
+    Entry(Entry),
+    /// Past the tenant's share: nothing was copied.
+    TooLarge,
+}
+
+/// One series' labels, its kept points and its new points.
+type UncopiedSeries<'a> = (&'a Vec<(String, String)>, [Run<'a>; 2]);
+
+/// Issue #990: an entry not copied yet: each series' labels and points where
+/// they lie, the kept points and then the new ones.
+struct Uncopied<'a> {
+    series: Vec<UncopiedSeries<'a>>,
+    /// A histogram point is among them: each series' points go in a vector
+    /// of its own, and otherwise all in one shared allocation.
+    mixed: bool,
+    c0_ms: i64,
+    c1_ms: i64,
+    first_fill_ms: i64,
+}
+
+impl<'a> Uncopied<'a> {
+    /// The points of `result` in `[start, c1]`; `None` when it has none
+    /// there or is not a matrix.
+    fn of_answer(
+        result: &'a QueryResult,
+        start_ms: i64,
+        c1_ms: i64,
+        first_fill_ms: i64,
+    ) -> Option<Self> {
+        let series = answer_runs(result, start_ms, c1_ms)?
+            .into_iter()
+            .filter(|(_, run)| run.len() > 0)
+            .map(|(labels, run)| (labels, [run, Run::Float(&[])]))
+            .collect();
+        Self::if_any(series, start_ms, c1_ms, first_fill_ms)
+    }
+
+    /// The entry's points, then the tail's in `(e.c1, c1]`, from `e.c0`
+    /// (#835); `None` when no point is added or the tail is not a matrix.
+    fn grown(entry: &'a Entry, tail: &'a QueryResult, c1_ms: i64) -> Option<Self> {
+        if c1_ms <= entry.c1_ms {
+            return None;
+        }
+        let kept = entry_runs(entry, entry.c0_ms, entry.c1_ms);
+        let new = answer_runs(tail, entry.c1_ms.saturating_add(1), c1_ms)?;
+        let none = Run::Float(&[]);
+        let series = joined(&kept, &new)
+            .into_iter()
+            .filter_map(|one| {
+                let kept = one.kept.map(|at| kept[at]);
+                let new = one.new.map(|at| new[at]);
+                let (labels, _) = kept.or(new)?;
+                Some((
+                    labels,
+                    [kept.map_or(none, |of| of.1), new.map_or(none, |of| of.1)],
+                ))
+            })
+            .collect();
+        Self::if_any(series, entry.c0_ms, c1_ms, entry.first_fill_ms)
+    }
+
+    /// An entry with no kept point stores nothing (§5.4): an answer with no
+    /// series in `[start, c1]` is evaluated in full again next time.
+    fn if_any(
+        series: Vec<UncopiedSeries<'a>>,
+        c0_ms: i64,
+        c1_ms: i64,
+        first_fill_ms: i64,
+    ) -> Option<Self> {
+        let mut runs = series.iter().flat_map(|(_, runs)| runs);
+        let mixed = runs.any(Run::any_hist);
+        (!series.is_empty()).then_some(Uncopied {
+            series,
+            mixed,
+            c0_ms,
+            c1_ms,
+            first_fill_ms,
+        })
+    }
+
+    fn runs(&self) -> impl Iterator<Item = &Run<'a>> {
+        self.series.iter().flat_map(|(_, runs)| runs)
+    }
+
+    /// What [`charge`] will say of the copy.
+    fn bytes(&self, key: &CacheKey) -> u64 {
+        let points: usize = self.runs().map(Run::len).sum();
+        let points = if self.mixed {
+            mixed_bytes(points, self.runs().map(Run::hist_bytes).sum())
+        } else {
+            shared_bytes(points)
+        };
+        let labels: usize = self
+            .series
+            .iter()
+            .map(|(labels, _)| {
+                labels_bytes(
+                    labels.len(),
+                    labels.iter().map(|(k, v)| k.len() + v.len()).sum(),
+                )
+            })
+            .sum();
+        entry_bytes(key, self.series.len()) + (labels + points) as u64
+    }
+
+    /// The copy. Float points go in one allocation every series holds a
+    /// range of; with a histogram point each series' points are in a vector
+    /// of its own, at its length.
+    fn entry(&self) -> Entry {
+        let series = if self.mixed {
+            self.series
+                .iter()
+                .map(|(labels, runs)| {
+                    let mut points = Vec::with_capacity(runs.iter().map(Run::len).sum());
+                    for run in runs {
+                        match run {
+                            Run::Float(run) => {
+                                points.extend(run.iter().map(|&(t, v)| (t, HistOrFloat::Float(v))))
+                            }
+                            Run::Mixed(run) => points.extend(run.iter().cloned()),
+                        }
+                    }
+                    ((*labels).clone(), Points::Mixed(points))
+                })
+                .collect()
+        } else {
+            self.float_series()
+        };
+        let mut entry = Entry {
+            series,
+            c0_ms: self.c0_ms,
+            c1_ms: self.c1_ms,
+            first_fill_ms: self.first_fill_ms,
+            bytes: 0,
+            reads: ReadMix::Unrouted,
+        };
+        shrink_entry(&mut entry);
+        entry
+    }
+
+    /// Every series' float points in one allocation, filled in place.
+    fn float_series(&self) -> Vec<(Vec<(String, String)>, Points)> {
+        let total: usize = self.runs().map(Run::len).sum();
+        let mut all: Arc<[(i64, f64)]> = std::iter::repeat_n((0, 0.0), total).collect();
+        let slots = Arc::get_mut(&mut all).expect("a new allocation");
+        let mut at = 0;
+        let mut ranges = Vec::with_capacity(self.series.len());
+        for (_, runs) in &self.series {
+            let from = at;
+            for run in runs {
+                let into = &mut slots[at..at + run.len()];
+                match run {
+                    Run::Float(run) => into.copy_from_slice(run),
+                    Run::Mixed(run) => {
+                        for (slot, (at_ms, point)) in into.iter_mut().zip(*run) {
+                            if let HistOrFloat::Float(value) = point {
+                                *slot = (*at_ms, *value);
+                            }
+                        }
+                    }
+                }
+                at += run.len();
+            }
+            ranges.push(from..at);
+        }
+        self.series
+            .iter()
+            .zip(ranges)
+            .map(|((labels, _), range)| ((*labels).clone(), Points::Flat(Arc::clone(&all), range)))
+            .collect()
+    }
+}
+
+/// The points of `result` in `[start, c1]`, as an entry.
+#[cfg(test)]
 pub(crate) fn keep(
     result: &QueryResult,
     start_ms: i64,
     c1_ms: i64,
     first_fill_ms: i64,
 ) -> Option<Entry> {
-    let series = match result {
-        QueryResult::Matrix(items) => {
-            let parts: Vec<(&MatrixSeries, &[(i64, f64)])> = items
-                .iter()
-                .map(|s| (s, &s.points[kept_range(&s.points, start_ms, c1_ms)]))
-                .filter(|(_, kept)| !kept.is_empty())
-                .collect();
-            flat_series(parts.iter().map(|(s, kept)| (&s.labels, *kept)), |p| *p)
-        }
-        QueryResult::MatrixHist(items) => {
-            let parts: Vec<(&HistMatrixSeries, &[(i64, HistOrFloat)])> = items
-                .iter()
-                .map(|s| (s, &s.points[kept_range(&s.points, start_ms, c1_ms)]))
-                .filter(|(_, kept)| !kept.is_empty())
-                .collect();
-            let any_hist = parts
-                .iter()
-                .any(|(_, kept)| kept.iter().any(|(_, x)| matches!(x, HistOrFloat::Hist(_))));
-            if any_hist {
-                parts
-                    .iter()
-                    .map(|(s, kept)| {
-                        let mut v = Vec::with_capacity(kept.len());
-                        v.extend(kept.iter().cloned());
-                        (s.labels.clone(), Points::Mixed(v))
-                    })
-                    .collect()
-            } else {
-                flat_series(
-                    parts.iter().map(|(s, kept)| (&s.labels, *kept)),
-                    |(t, x)| match x {
-                        HistOrFloat::Float(f) => (*t, *f),
-                        HistOrFloat::Hist(_) => unreachable!("no histogram point"),
-                    },
-                )
-            }
-        }
-        _ => return None,
-    };
-    // A store with no kept point stores nothing (§5.4): an answer with no
-    // series in `[start, c1]` is evaluated in full again next time.
-    if series.is_empty() {
-        return None;
-    }
-    let mut entry = Entry {
-        series,
-        c0_ms: start_ms,
-        c1_ms,
-        first_fill_ms,
-        bytes: 0,
-        reads: ReadMix::Unrouted,
-    };
-    shrink_entry(&mut entry);
-    Some(entry)
-}
-
-/// The entry's points, then the tail's in `(e.c1, c1]`, as one entry from
-/// `e.c0` (#835); `None` when no point is added or the tail is not a
-/// matrix.
-fn grown(e: &Entry, tail: &QueryResult, c1_ms: i64) -> Option<Entry> {
-    if c1_ms <= e.c1_ms {
-        return None;
-    }
-    let r = merge(e, tail.clone(), e.c0_ms, c1_ms)?;
-    keep(&r, e.c0_ms, c1_ms, e.first_fill_ms)
-}
-
-/// Every series' kept float points in one allocation, each series holding
-/// its range of it.
-fn flat_series<'a, P: 'a>(
-    parts: impl Iterator<Item = (&'a Vec<(String, String)>, &'a [P])> + Clone,
-    point: impl Fn(&P) -> (i64, f64),
-) -> Vec<(Vec<(String, String)>, Points)> {
-    let total: usize = parts.clone().map(|(_, kept)| kept.len()).sum();
-    let mut all: Vec<(i64, f64)> = Vec::with_capacity(total);
-    let mut ranges = Vec::new();
-    for (labels, kept) in parts {
-        let from = all.len();
-        all.extend(kept.iter().map(&point));
-        ranges.push((labels.clone(), from..all.len()));
-    }
-    let all: Arc<[(i64, f64)]> = Arc::from(all);
-    ranges
-        .into_iter()
-        .map(|(labels, r)| (labels, Points::Flat(Arc::clone(&all), r)))
-        .collect()
+    Uncopied::of_answer(result, start_ms, c1_ms, first_fill_ms).map(|uncopied| uncopied.entry())
 }
 
 /// `shrink_to_fit` on every vector and string an entry keeps.
@@ -1127,162 +1252,244 @@ pub fn shrink_entry(entry: &mut Entry) {
     entry.series.shrink_to_fit();
     for (labels, points) in &mut entry.series {
         labels.shrink_to_fit();
-        for (k, v) in labels.iter_mut() {
-            k.shrink_to_fit();
-            v.shrink_to_fit();
+        for (name, value) in labels.iter_mut() {
+            name.shrink_to_fit();
+            value.shrink_to_fit();
         }
         points.shrink();
     }
 }
 
+/// An entry's bytes but for its labels and points: `slots` series.
+pub(super) fn entry_bytes(key: &CacheKey, slots: usize) -> u64 {
+    use std::mem::size_of;
+    (size_of::<CacheKey>()
+        + key.query.len()
+        + key.tenant.as_str().len()
+        + size_of::<Entry>()
+        + ENTRY_OVERHEAD_BYTES as usize
+        + slots * size_of::<(Vec<(String, String)>, Points)>()) as u64
+}
+
+/// One series' labels: room for `slots` pairs, and `text` bytes in them.
+pub(super) fn labels_bytes(slots: usize, text: usize) -> usize {
+    slots * std::mem::size_of::<(String, String)>() + text
+}
+
+/// One series' own points: room for `slots` of them, and `histograms` bytes.
+pub(super) fn mixed_bytes(slots: usize, histograms: usize) -> usize {
+    slots * std::mem::size_of::<(i64, HistOrFloat)>() + histograms
+}
+
+/// The one allocation every float series shares, and its `Arc` counts.
+pub(super) fn shared_bytes(points: usize) -> usize {
+    points * std::mem::size_of::<(i64, f64)>() + 16
+}
+
 /// Every retained allocation of `key` and `entry`, by capacity (§5.6).
 pub fn charge(key: &CacheKey, entry: &Entry) -> u64 {
     use std::mem::size_of;
-    let mut bytes = size_of::<CacheKey>() + key.query.len() + key.tenant.as_str().len();
-    bytes += size_of::<Entry>() + ENTRY_OVERHEAD_BYTES as usize;
-    bytes += entry.series.capacity() * size_of::<(Vec<(String, String)>, Points)>();
+    let mut bytes = 0;
     for (labels, points) in &entry.series {
-        bytes += labels.capacity() * size_of::<(String, String)>();
-        bytes += labels
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity())
-            .sum::<usize>();
+        bytes += labels_bytes(
+            labels.capacity(),
+            labels
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum(),
+        );
         bytes += match points {
             Points::Float(v) => v.capacity() * size_of::<(i64, f64)>(),
-            // The one allocation every series shares, and its `Arc` counts,
-            // counted on the series whose range starts it.
-            Points::Flat(all, r) if r.start == 0 => all.len() * size_of::<(i64, f64)>() + 16,
+            // Counted on the series whose range starts the allocation.
+            Points::Flat(all, r) if r.start == 0 => shared_bytes(all.len()),
             Points::Flat(..) => 0,
-            Points::Mixed(v) => {
-                v.capacity() * size_of::<(i64, HistOrFloat)>()
-                    + v.iter()
-                        .map(|(_, p)| match p {
-                            HistOrFloat::Hist(h) => histogram_bytes(h),
-                            HistOrFloat::Float(_) => 0,
-                        })
-                        .sum::<usize>()
+            Points::Mixed(points) => {
+                let histograms = points.iter().map(|(_, point)| match point {
+                    HistOrFloat::Hist(hist) => histogram_bytes(hist),
+                    HistOrFloat::Float(_) => 0,
+                });
+                mixed_bytes(points.capacity(), histograms.sum())
             }
         };
     }
-    bytes as u64
+    entry_bytes(key, entry.series.capacity()) + bytes as u64
 }
 
-pub(crate) fn histogram_bytes(h: &FloatHistogram) -> usize {
-    h.bytes()
+pub(crate) fn histogram_bytes(hist: &FloatHistogram) -> usize {
+    hist.bytes()
 }
 
-/// A tail series' points.
-enum TailPoints {
-    Float(Vec<(i64, f64)>),
-    Mixed(Vec<(i64, HistOrFloat)>),
-}
-
-/// One series' kept points as the merge reads them.
-enum KeptPoints<'a> {
+/// One series' points in a window, where they lie.
+#[derive(Clone, Copy)]
+enum Run<'a> {
     Float(&'a [(i64, f64)]),
     Mixed(&'a [(i64, HistOrFloat)]),
 }
 
-fn kept_points(p: &Points) -> KeptPoints<'_> {
-    match p {
-        Points::Float(v) => KeptPoints::Float(v),
-        Points::Flat(all, r) => KeptPoints::Float(&all[r.clone()]),
-        Points::Mixed(v) => KeptPoints::Mixed(v),
+impl Run<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Run::Float(run) => run.len(),
+            Run::Mixed(run) => run.len(),
+        }
+    }
+
+    fn hists(&self) -> impl Iterator<Item = &FloatHistogram> {
+        let mixed = match self {
+            Run::Float(_) => &[][..],
+            Run::Mixed(run) => run,
+        };
+        mixed.iter().filter_map(|(_, point)| match point {
+            HistOrFloat::Hist(hist) => Some(&**hist),
+            HistOrFloat::Float(_) => None,
+        })
+    }
+
+    fn any_hist(&self) -> bool {
+        self.hists().next().is_some()
+    }
+
+    /// The bytes a copy of its histograms holds.
+    fn hist_bytes(&self) -> usize {
+        self.hists().map(FloatHistogram::clone_bytes).sum()
     }
 }
 
-/// The kept points in `[start, c1]`, then the tail's (§5.3). A series with
-/// no point in `[start, end]` is dropped; the answer is `MatrixHist` when a
-/// histogram point remains. `None` when the tail is not a matrix. Each
-/// output series is built once, at its length, and its labels cloned once.
-pub fn merge(entry: &Entry, tail: QueryResult, start_ms: i64, end_ms: i64) -> Option<QueryResult> {
-    let c1 = entry.c1_ms;
-    let kept_in = |t: i64| t >= start_ms && t <= end_ms && t <= c1;
-    let tail_in = |t: i64| t >= start_ms && t <= end_ms && t > c1;
-    let mut tails: Vec<(Vec<(String, String)>, TailPoints)> = match tail {
-        QueryResult::Matrix(items) => items
-            .into_iter()
-            .map(|s| (s.labels, TailPoints::Float(s.points)))
-            .collect(),
-        QueryResult::MatrixHist(items) => items
-            .into_iter()
-            .map(|s| (s.labels, TailPoints::Mixed(s.points)))
-            .collect(),
-        _ => return None,
-    };
-    let kept: Vec<(&Vec<(String, String)>, KeptPoints<'_>)> = entry
+type LabelledRun<'a> = (&'a Vec<(String, String)>, Run<'a>);
+
+fn float_run(points: &[(i64, f64)], from_ms: i64, to_ms: i64) -> Run<'_> {
+    Run::Float(&points[kept_range(points, from_ms, to_ms)])
+}
+
+fn mixed_run(points: &[(i64, HistOrFloat)], from_ms: i64, to_ms: i64) -> Run<'_> {
+    Run::Mixed(&points[kept_range(points, from_ms, to_ms)])
+}
+
+/// Every series of `entry` and its points in `[from, to]`.
+fn entry_runs(entry: &Entry, from_ms: i64, to_ms: i64) -> Vec<LabelledRun<'_>> {
+    entry
         .series
         .iter()
-        .map(|(labels, p)| (labels, kept_points(p)))
-        .collect();
-    let kept_count = |k: &KeptPoints<'_>| match k {
-        KeptPoints::Float(v) => v.iter().filter(|(t, _)| kept_in(*t)).count(),
-        KeptPoints::Mixed(v) => v.iter().filter(|(t, _)| kept_in(*t)).count(),
-    };
-    let tail_count = |p: &TailPoints| match p {
-        TailPoints::Float(v) => v.iter().filter(|(t, _)| tail_in(*t)).count(),
-        TailPoints::Mixed(v) => v.iter().filter(|(t, _)| tail_in(*t)).count(),
-    };
-    let any_hist = kept.iter().any(|(_, k)| match k {
-        KeptPoints::Mixed(v) => v
-            .iter()
-            .any(|(t, x)| kept_in(*t) && matches!(x, HistOrFloat::Hist(_))),
-        KeptPoints::Float(_) => false,
-    }) || tails.iter().any(|(_, p)| match p {
-        TailPoints::Mixed(v) => v
-            .iter()
-            .any(|(t, x)| tail_in(*t) && matches!(x, HistOrFloat::Hist(_))),
-        TailPoints::Float(_) => false,
-    });
-    // The tail series each kept series continues. A kept series with no
-    // point in range leaves its tail to be placed in the tail's order.
-    let mut used = vec![false; tails.len()];
-    let pairs: Vec<(usize, Option<usize>)> = {
-        let index: HashMap<&Vec<(String, String)>, usize> = tails
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, (labels, _))| (labels, i))
-            .collect();
-        kept.iter()
-            .enumerate()
-            .filter(|(_, (_, k))| kept_count(k) > 0)
-            .map(|(i, (labels, _))| {
-                let ti = index.get(*labels).copied().filter(|ti| !used[*ti]);
-                if let Some(ti) = ti {
-                    used[ti] = true;
-                }
-                (i, ti)
-            })
-            .collect()
-    };
-    let mut out = Output::new(any_hist, pairs.len() + used.iter().filter(|u| !**u).count());
-    for (i, ti) in pairs {
-        let (labels, k) = &kept[i];
-        let n = kept_count(k) + ti.map_or(0, |ti| tail_count(&tails[ti].1));
-        let mut series = out.series(n);
-        match k {
-            KeptPoints::Float(v) => series.floats(v.iter().filter(|(t, _)| kept_in(*t)).copied()),
-            KeptPoints::Mixed(v) => series.mixed(v.iter().filter(|(t, _)| kept_in(*t)).cloned()),
-        }
-        if let Some(ti) = ti {
-            series.tail(
-                std::mem::replace(&mut tails[ti].1, TailPoints::Float(Vec::new())),
-                tail_in,
-            );
-        }
-        out.push((*labels).clone(), series);
+        .map(|(labels, points)| {
+            let run = match points {
+                Points::Float(points) => float_run(points, from_ms, to_ms),
+                Points::Flat(all, range) => float_run(&all[range.clone()], from_ms, to_ms),
+                Points::Mixed(points) => mixed_run(points, from_ms, to_ms),
+            };
+            (labels, run)
+        })
+        .collect()
+}
+
+/// Every series of `result` and its points in `[from, to]`; `None` when it
+/// is not a matrix.
+fn answer_runs(result: &QueryResult, from_ms: i64, to_ms: i64) -> Option<Vec<LabelledRun<'_>>> {
+    match result {
+        QueryResult::Matrix(items) => Some(
+            items
+                .iter()
+                .map(|one| (&one.labels, float_run(&one.points, from_ms, to_ms)))
+                .collect(),
+        ),
+        QueryResult::MatrixHist(items) => Some(
+            items
+                .iter()
+                .map(|one| (&one.labels, mixed_run(&one.points, from_ms, to_ms)))
+                .collect(),
+        ),
+        _ => None,
     }
-    for (ti, (labels, points)) in tails.into_iter().enumerate() {
-        if used[ti] {
+}
+
+/// One series of a merge: where its kept and its new points are.
+struct Joined {
+    kept: Option<usize>,
+    new: Option<usize>,
+}
+
+/// The series of a merge, in order (§5.3): each kept series with a point,
+/// with the new series of the same labels, then each other new series with
+/// a point. A kept series with no point leaves its new points to be placed
+/// in the new series' order.
+fn joined(kept: &[LabelledRun<'_>], new: &[LabelledRun<'_>]) -> Vec<Joined> {
+    let mut used = vec![false; new.len()];
+    let index: HashMap<&Vec<(String, String)>, usize> = new
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(at, (labels, _))| (*labels, at))
+        .collect();
+    let mut out: Vec<Joined> = Vec::with_capacity(kept.len().max(new.len()));
+    for (at_kept, (labels, run)) in kept.iter().enumerate() {
+        if run.len() == 0 {
             continue;
         }
-        let n = tail_count(&points);
-        if n == 0 {
-            continue;
+        let at_new = index.get(*labels).copied().filter(|&at| !used[at]);
+        if let Some(at) = at_new {
+            used[at] = true;
         }
-        let mut series = out.series(n);
-        series.tail(points, tail_in);
+        out.push(Joined {
+            kept: Some(at_kept),
+            new: at_new,
+        });
+    }
+    let alone = (0..new.len()).filter(|&at| !used[at] && new[at].1.len() > 0);
+    out.extend(alone.map(|at| Joined {
+        kept: None,
+        new: Some(at),
+    }));
+    out
+}
+
+/// The kept points in `[start, c1]`, then the tail's (§5.3), in the order of
+/// [`joined`]. The answer is `MatrixHist` when a histogram point remains.
+/// `None` when the tail is not a matrix. Each output series is built once, at
+/// its length, its labels cloned once, and the tail's freed as it is read.
+pub fn merge(
+    entry: &Entry,
+    mut tail: QueryResult,
+    start_ms: i64,
+    end_ms: i64,
+) -> Option<QueryResult> {
+    let kept = entry_runs(entry, start_ms, end_ms.min(entry.c1_ms));
+    let from_ms = start_ms.max(entry.c1_ms.saturating_add(1));
+    let new = answer_runs(&tail, from_ms, end_ms)?;
+    let any_hist = kept.iter().chain(&new).any(|(_, run)| run.any_hist());
+    let order = joined(&kept, &new);
+    let new_lengths: Vec<usize> = new.iter().map(|(_, run)| run.len()).collect();
+    let mut out = Output::new(any_hist, order.len());
+    for one in order {
+        let kept = one.kept.map(|at| kept[at]);
+        let length = kept.map_or(0, |(_, run)| run.len()) + one.new.map_or(0, |at| new_lengths[at]);
+        let mut series = out.series(length);
+        match kept {
+            Some((_, Run::Float(run))) => series.floats(run.iter().copied()),
+            Some((_, Run::Mixed(run))) => series.mixed(run.iter().cloned()),
+            None => {}
+        }
+        let mut labels = Vec::new();
+        if let Some(at) = one.new {
+            match &mut tail {
+                QueryResult::Matrix(items) => {
+                    let added = &mut items[at];
+                    labels = std::mem::take(&mut added.labels);
+                    let points = std::mem::take(&mut added.points);
+                    let range = kept_range(&points, from_ms, end_ms);
+                    series.floats(points[range].iter().copied());
+                }
+                QueryResult::MatrixHist(items) => {
+                    let added = &mut items[at];
+                    labels = std::mem::take(&mut added.labels);
+                    let mut points = std::mem::take(&mut added.points);
+                    let range = kept_range(&points, from_ms, end_ms);
+                    series.mixed(points.drain(range));
+                }
+                _ => {}
+            }
+        }
+        if let Some((kept_labels, _)) = kept {
+            labels = kept_labels.clone();
+        }
         out.push(labels, series);
     }
     Some(out.finish())
@@ -1309,10 +1516,10 @@ impl Output {
         }
     }
 
-    fn series(&self, n: usize) -> OutSeries {
+    fn series(&self, length: usize) -> OutSeries {
         match self {
-            Output::Float(_) => OutSeries::Float(Vec::with_capacity(n)),
-            Output::Mixed(_) => OutSeries::Mixed(Vec::with_capacity(n)),
+            Output::Float(_) => OutSeries::Float(Vec::with_capacity(length)),
+            Output::Mixed(_) => OutSeries::Mixed(Vec::with_capacity(length)),
         }
     }
 
@@ -1353,13 +1560,6 @@ impl OutSeries {
             OutSeries::Mixed(v) => v.extend(points),
         }
     }
-
-    fn tail(&mut self, points: TailPoints, tail_in: impl Fn(i64) -> bool) {
-        match points {
-            TailPoints::Float(v) => self.floats(v.into_iter().filter(|(t, _)| tail_in(*t))),
-            TailPoints::Mixed(v) => self.mixed(v.into_iter().filter(|(t, _)| tail_in(*t))),
-        }
-    }
 }
 
 // -- the plan-shape gate (§5.9) ---------------------------------------------
@@ -1396,20 +1596,24 @@ pub mod shape_probe {
     }
 }
 
-fn selector_allowed(s: &SelectorSpec) -> bool {
-    s.fetch.at_ms.is_none() && s.at_ms.is_none() && !s.anchored && !s.smoothed && !s.in_subquery
+fn selector_allowed(selector: &SelectorSpec) -> bool {
+    selector.fetch.at_ms.is_none()
+        && selector.at_ms.is_none()
+        && !selector.anchored
+        && !selector.smoothed
+        && !selector.in_subquery
 }
 
-fn is_scalar(e: &PlanExpr) -> bool {
-    matches!(e, PlanExpr::Scalar(_))
+fn is_scalar(expr: &PlanExpr) -> bool {
+    matches!(expr, PlanExpr::Scalar(_))
 }
 
-fn operand_allowed(e: &PlanExpr) -> bool {
-    is_scalar(e) || node_allowed(e)
+fn operand_allowed(expr: &PlanExpr) -> bool {
+    is_scalar(expr) || node_allowed(expr)
 }
 
-fn node_allowed(e: &PlanExpr) -> bool {
-    match e {
+fn node_allowed(expr: &PlanExpr) -> bool {
+    match expr {
         PlanExpr::Selector(_) | PlanExpr::Scalar(_) => true,
         PlanExpr::RangeFn { source, .. } | PlanExpr::OverTime { source, .. } => {
             matches!(source, RangeSource::Selector(_))
@@ -1517,28 +1721,29 @@ where
     let g0 = cache.generation();
     // The generation the miss path stores under: `g0`, or the one read
     // after a hit found a clear had run.
-    let mut g = g0;
-    let p = req.params.clone();
+    let mut generation = g0;
+    let params = req.params.clone();
     let refuse = |reason: BypassReason| {
         cache.count(Header::Bypass, Some(reason));
     };
     if let Some(reason) = refusal(&req) {
         refuse(reason);
-        return bypass_full(full, p, reason).await;
+        return bypass_full(full, params, reason).await;
     }
     let now = cache.now_ms();
-    let v = now.min(req.sweep_time_ms.unwrap_or(now));
+    let view_ms = now.min(req.sweep_time_ms.unwrap_or(now));
     let res = req.key.resolution_ms;
     // `W`, read before the evaluation.
     let watermark = if res > 0 { cache.watermark(res) } else { None };
     // Issue #836: no point past the answer's last answered step is kept.
     let through = |answer: &QueryResult| {
-        keep_through(v, req.facts.reach_ms, &p, res, watermark)
+        keep_through(view_ms, req.facts.reach_ms, &params, res, watermark)
             .filter(|_| matches!(answer, QueryResult::Matrix(_) | QueryResult::MatrixHist(_)))
             .and_then(|c1| last_answered(answer).map(|t| c1.min(t)))
     };
 
-    if let Some((e, eg, tail_p)) = hit_candidate(cache.lookup_at(&req.key), cache, &p, now) {
+    if let Some((entry, eg, tail_p)) = hit_candidate(cache.lookup_at(&req.key), cache, &params, now)
+    {
         #[cfg(test)]
         if let Some(hook) = &cache.after_lookup {
             hook(cache);
@@ -1550,9 +1755,9 @@ where
             if let Some(hook) = &cache.after_check {
                 hook(cache);
             }
-            return hit(cache, &req, &e, eg, tail_p, tail, attempt_ok, v).await;
+            return hit(cache, &req, &entry, eg, tail_p, tail, attempt_ok, view_ms).await;
         }
-        g = cache.generation();
+        generation = cache.generation();
     }
 
     // Issue #917 stage 3: no usable entry here; another server's, copied.
@@ -1562,17 +1767,17 @@ where
         let started = std::time::Instant::now();
         let gp = cache.generation();
         let accept = |e: &Entry| {
-            e.c0_ms <= p.start_ms
-                && p.start_ms <= e.c1_ms
+            e.c0_ms <= params.start_ms
+                && params.start_ms <= e.c1_ms
                 && cache.now_ms() - e.first_fill_ms < ENTRY_MAX_AGE_MS
         };
         let ask = PeerAsk {
             key: &req.key,
-            start_ms: p.start_ms,
+            start_ms: params.start_ms,
             identity: &ids[..],
             allowance: cache.share_bytes(),
             accept: &accept,
-            view: p.peer_view.clone(),
+            view: params.peer_view.clone(),
         };
         let asked = peers.ask(ask).await;
         let asked = match asked {
@@ -1604,33 +1809,31 @@ where
         if let Some(entry) = copied {
             cache.metrics.copies.fetch_add(1, Ordering::Relaxed);
             let tail_p = MetricQueryParams {
-                start_ms: entry.c1_ms + p.step_ms,
-                end_ms: p.end_ms,
-                step_ms: p.step_ms,
-                peer_view: p.peer_view.clone(),
+                start_ms: entry.c1_ms + params.step_ms,
+                end_ms: params.end_ms,
+                step_ms: params.step_ms,
+                peer_view: params.peer_view.clone(),
             };
-            return hit(cache, &req, &entry, gp, tail_p, tail, attempt_ok, v).await;
+            return hit(cache, &req, &entry, gp, tail_p, tail, attempt_ok, view_ms).await;
         }
     }
 
-    let (result, annotations, full_facts) = full(p.clone()).await?;
+    let (result, annotations, full_facts) = full(params.clone()).await?;
     // #835: an answer is kept only with no annotation, when it was not read
     // raw, and when its reads are not mixed.
     let keepable = annotations.is_empty() && !full_facts.raw && full_facts.reads != ReadMix::Mixed;
     let mut stored_through = None;
     if attempt_ok()
         && keepable
-        && cache.fills_allowed(v)
+        && cache.fills_allowed(view_ms)
         && cache.identity_fresh()
         && let Some(c1) = through(&result)
-        && let Some(entry) = keep(&result, p.start_ms, c1, now)
-        && let StoreOutcome::Published { through } = cache.store(
+        && let Some(uncopied) = Uncopied::of_answer(&result, params.start_ms, c1, now)
+        && let StoreOutcome::Published { through } = cache.store_copied(
             req.key.clone(),
-            Entry {
-                reads: full_facts.reads,
-                ..entry
-            },
-            g,
+            cache.copy(&req.key, &uncopied),
+            full_facts.reads,
+            generation,
         )
     {
         stored_through = through;
@@ -1659,18 +1862,18 @@ where
 async fn hit<E, T, TF>(
     cache: &ReadCache,
     req: &RangeRequest<'_>,
-    e: &Entry,
+    entry: &Entry,
     eg: u64,
     tail_p: MetricQueryParams,
     tail: T,
     attempt_ok: &(dyn Fn() -> bool + Send + Sync),
-    v: i64,
+    view_ms: i64,
 ) -> Result<Answer, E>
 where
     T: FnOnce(MetricQueryParams) -> TF,
     TF: Future<Output = Result<Evaluated, E>>,
 {
-    let p = &req.params;
+    let params = &req.params;
     // The generation read with the entry under the store's lock: a clear at
     // any moment after the lookup makes the store `Stale`.
     let g0 = eg;
@@ -1691,16 +1894,20 @@ where
     );
     // Issue #836: no point past the request's last answered step, the
     // tail's last or, with none, the kept points' end.
-    let answered = last_answered(&tail_result).map_or(e.c1_ms, |t| t.max(e.c1_ms));
-    let through = keep_through(v, req.facts.reach_ms, p, res, watermark)
+    let answered = last_answered(&tail_result).map_or(entry.c1_ms, |t| t.max(entry.c1_ms));
+    let through = keep_through(view_ms, req.facts.reach_ms, params, res, watermark)
         .filter(|_| matrix)
         .map(|c1| c1.min(answered));
     let keepable = tail_ann.is_empty() && !tail_facts.raw;
-    let grown_entry = through
+    // Copied before the merge takes the tail's points.
+    let grown = through
         .filter(|_| keepable)
-        .and_then(|c1| grown(e, &tail_result, c1));
+        .and_then(|c1| Uncopied::grown(entry, &tail_result, c1))
+        .map(|uncopied| cache.copy(&req.key, &uncopied))
+        .filter(|copied| matches!(copied, Copied::Entry(_)));
     let answer = if matrix {
-        merge(e, tail_result, p.start_ms, p.end_ms).unwrap_or(QueryResult::Matrix(Vec::new()))
+        merge(entry, tail_result, params.start_ms, params.end_ms)
+            .unwrap_or(QueryResult::Matrix(Vec::new()))
     } else {
         tail_result
     };
@@ -1710,22 +1917,15 @@ where
     }
     let stored = if keepable
         && attempt_ok()
-        && cache.fills_allowed(v)
+        && cache.fills_allowed(view_ms)
         && cache.identity_fresh()
         && let Some(c1) = through
-        && c1 > e.c1_ms
-        && let Some(entry) = grown_entry
-            .filter(|g| cache.fits_share(&req.key, g))
-            .or_else(|| keep(&answer, p.start_ms, c1, e.first_fill_ms))
-    {
-        Some(cache.store(
-            req.key.clone(),
-            Entry {
-                reads: e.reads,
-                ..entry
-            },
-            g0,
-        ))
+        && c1 > entry.c1_ms
+        && let Some(copied) = grown.or_else(|| {
+            Uncopied::of_answer(&answer, params.start_ms, c1, entry.first_fill_ms)
+                .map(|uncopied| cache.copy(&req.key, &uncopied))
+        }) {
+        Some(cache.store_copied(req.key.clone(), copied, entry.reads, g0))
     } else {
         None
     };
@@ -1784,11 +1984,11 @@ pub fn preview_range(cache: &ReadCache, req: &RangeRequest<'_>) -> RangePreview 
     if let Some(reason) = refusal(req) {
         return RangePreview::Bypass(reason);
     }
-    let p = &req.params;
+    let params = &req.params;
     let now = cache.now_ms();
-    match hit_candidate(cache.peek_at(&req.key), cache, p, now) {
+    match hit_candidate(cache.peek_at(&req.key), cache, params, now) {
         Some((_, eg, tail)) if cache.identity_fresh() && cache.generation() == eg => {
-            if tail.start_ms > p.end_ms {
+            if tail.start_ms > params.end_ms {
                 RangePreview::Covered
             } else {
                 RangePreview::Hit { tail }
@@ -1819,24 +2019,24 @@ fn refusal(req: &RangeRequest<'_>) -> Option<BypassReason> {
 fn hit_candidate(
     found: Option<(Arc<Entry>, u64)>,
     cache: &ReadCache,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     now: i64,
 ) -> Option<(Arc<Entry>, u64, MetricQueryParams)> {
-    let (e, eg) = found?;
-    let usable = e.c0_ms <= p.start_ms
-        && p.start_ms <= e.c1_ms + p.step_ms
-        && now - e.first_fill_ms < ENTRY_MAX_AGE_MS
+    let (entry, eg) = found?;
+    let usable = entry.c0_ms <= params.start_ms
+        && params.start_ms <= entry.c1_ms + params.step_ms
+        && now - entry.first_fill_ms < ENTRY_MAX_AGE_MS
         && cache.identity_fresh();
     if !usable {
         return None;
     }
     let tail = MetricQueryParams {
-        start_ms: e.c1_ms + p.step_ms,
-        end_ms: p.end_ms,
-        step_ms: p.step_ms,
-        peer_view: p.peer_view.clone(),
+        start_ms: entry.c1_ms + params.step_ms,
+        end_ms: params.end_ms,
+        step_ms: params.step_ms,
+        peer_view: params.peer_view.clone(),
     };
-    Some((e, eg, tail))
+    Some((entry, eg, tail))
 }
 
 /// A range request through the cache, evaluated by `engine`. Nothing is
@@ -1850,14 +2050,14 @@ pub async fn answer_range_on(
     whole: &WholeRequest,
     req: RangeRequest<'_>,
 ) -> Result<Answer, ReadError> {
-    let eval = |q: MetricQueryParams| async move {
-        let (r, a, f) = engine.query_whole(tenant, expr, whole, &q).await?;
+    let eval = |asked: MetricQueryParams| async move {
+        let (result, annotations, facts) = engine.query_whole(tenant, expr, whole, &asked).await?;
         let facts = EvalFacts {
-            charged: f.charged_samples,
-            reads: f.reads,
-            raw: f.raw,
+            charged: facts.charged_samples,
+            reads: facts.reads,
+            raw: facts.raw,
         };
-        Ok::<_, ReadError>((r, a, facts))
+        Ok::<_, ReadError>((result, annotations, facts))
     };
     answer_range(cache, req, eval, eval, &|| {
         engine.server_failure().is_none()
@@ -1867,14 +2067,14 @@ pub async fn answer_range_on(
 
 async fn bypass_full<E, F, FF>(
     full: F,
-    p: MetricQueryParams,
+    params: MetricQueryParams,
     reason: BypassReason,
 ) -> Result<Answer, E>
 where
     F: FnOnce(MetricQueryParams) -> FF,
     FF: Future<Output = Result<Evaluated, E>>,
 {
-    let (result, annotations, _facts) = full(p).await?;
+    let (result, annotations, _facts) = full(params).await?;
     Ok(Answer {
         result,
         annotations,
@@ -1940,14 +2140,14 @@ pub fn watermark_sql(
 }
 
 /// Issue #989 step 6.1: one level's watermark arm of [`watermark_sql`].
-fn marker_arm(db: &str, i: usize, t: &str, from: Option<i64>, shard: &str) -> String {
+fn marker_arm(db: &str, i: usize, table: &str, from: Option<i64>, shard: &str) -> String {
     let from = std::fmt::from_fn(move |f| match from {
         Some(w) => write!(f, " AND t_end >= {w}"),
         None => Ok(()),
     });
     super::render::tenancy::sql_text(format_args!(
         "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
-         FROM {db}.{t} WHERE {}{from} GROUP BY level, shard",
+         FROM {db}.{table} WHERE {}{from} GROUP BY level, shard",
         super::render::tenancy::SHARED_MARKERS
     ))
 }
@@ -2065,7 +2265,7 @@ async fn poll_attempt(
                 .levels
                 .iter()
                 .enumerate()
-                .map(|(i, l)| {
+                .map(|(i, level)| {
                     let wm = (1..=shards)
                         .map(|s| {
                             rows.iter()
@@ -2074,7 +2274,7 @@ async fn poll_attempt(
                         })
                         .min()
                         .unwrap_or(0);
-                    (l.res_ms, wm)
+                    (level.res_ms, wm)
                 })
                 .collect();
             watermarks = Some((at, wms));
@@ -2151,7 +2351,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI64, AtomicUsize};
 
-    const V: i64 = 10_000_000_000;
+    const VIEW_MS: i64 = 10_000_000_000;
 
     struct Rig {
         cache: ReadCache,
@@ -2159,22 +2359,22 @@ mod tests {
     }
 
     fn rig_with(budget: u64, share: u8, clustered: bool) -> Rig {
-        let clock = Arc::new(AtomicI64::new(V));
-        let c = Arc::clone(&clock);
+        let clock = Arc::new(AtomicI64::new(VIEW_MS));
+        let clock_read = Arc::clone(&clock);
         let cache = ReadCache::new(ReadCacheConfig {
             budget_bytes: budget,
             tenant_share_pct: share,
             clustered,
         })
-        .with_clock(move || c.load(Ordering::SeqCst));
+        .with_clock(move || clock_read.load(Ordering::SeqCst));
         Rig { cache, clock }
     }
 
     /// A single-node cache with a fresh identity read.
     fn rig() -> Rig {
-        let r = rig_with(64 * 1024 * 1024, 50, false);
-        r.cache.record_identity(V, vec!["db".to_string()]);
-        r
+        let rig = rig_with(64 * 1024 * 1024, 50, false);
+        rig.cache.record_identity(VIEW_MS, vec!["db".to_string()]);
+        rig
     }
 
     impl Rig {
@@ -2190,17 +2390,17 @@ mod tests {
         }
     }
 
-    fn tenant(t: &str) -> Tenant {
-        if t.is_empty() {
+    fn tenant(name: &str) -> Tenant {
+        if name.is_empty() {
             Tenant::from_header(None, false).expect("the empty tenant")
         } else {
-            let h = axum_header(t);
-            Tenant::from_header(Some(&h), false).expect("a tenant")
+            let header = axum_header(name);
+            Tenant::from_header(Some(&header), false).expect("a tenant")
         }
     }
 
-    fn axum_header(t: &str) -> http::HeaderValue {
-        http::HeaderValue::from_str(t).expect("a header value")
+    fn axum_header(name: &str) -> http::HeaderValue {
+        http::HeaderValue::from_str(name).expect("a header value")
     }
 
     fn params(start: i64, end: i64, step: i64) -> MetricQueryParams {
@@ -2212,8 +2412,8 @@ mod tests {
         }
     }
 
-    fn key_for(q: &str, p: &MetricQueryParams) -> CacheKey {
-        CacheKey::new(tenant(""), q, p, 300_000, None)
+    fn key_for(query: &str, params: &MetricQueryParams) -> CacheKey {
+        CacheKey::new(tenant(""), query, params, 300_000, None)
     }
 
     fn allowed() -> PlanFacts {
@@ -2224,11 +2424,11 @@ mod tests {
         }
     }
 
-    fn request<'a>(q: &'a str, p: MetricQueryParams) -> RangeRequest<'a> {
+    fn request<'a>(query: &'a str, params: MetricQueryParams) -> RangeRequest<'a> {
         RangeRequest {
-            key: key_for(q, &p),
-            query: q,
-            params: p,
+            key: key_for(query, &params),
+            query,
+            params,
             facts: allowed(),
             retention_floor_ms: Some(i64::MIN),
             sweep_time_ms: None,
@@ -2236,12 +2436,12 @@ mod tests {
     }
 
     /// A one-series matrix over the grid of `p`, value `base + t / 1000`.
-    fn grid_matrix(p: &MetricQueryParams, base: f64) -> QueryResult {
+    fn grid_matrix(params: &MetricQueryParams, base: f64) -> QueryResult {
         let mut points = Vec::new();
-        let mut t = p.start_ms;
-        while t <= p.end_ms {
-            points.push((t, base + (t / 1000) as f64));
-            t += p.step_ms;
+        let mut at_ms = params.start_ms;
+        while at_ms <= params.end_ms {
+            points.push((at_ms, base + (at_ms / 1000) as f64));
+            at_ms += params.step_ms;
         }
         QueryResult::Matrix(vec![MatrixSeries {
             labels: vec![("job".to_string(), "x".to_string())],
@@ -2265,7 +2465,7 @@ mod tests {
     /// refuses it.
     #[allow(clippy::too_many_arguments)]
     async fn try_run_with(
-        r: &Rig,
+        rig: &Rig,
         calls: &Calls,
         req: RangeRequest<'_>,
         full_ann: Annotations,
@@ -2275,40 +2475,40 @@ mod tests {
         cap: u64,
         during_tail: impl FnOnce(),
     ) -> Result<Answer, ()> {
-        let full = |q: MetricQueryParams| {
+        let full = |asked: MetricQueryParams| {
             calls.full.fetch_add(1, Ordering::SeqCst);
             async move {
                 if full_charge > cap {
                     return Err(());
                 }
                 R::Ok((
-                    grid_matrix(&q, 0.0),
+                    grid_matrix(&asked, 0.0),
                     full_ann,
                     EvalFacts::unrouted(full_charge),
                 ))
             }
         };
-        let tail = |q: MetricQueryParams| {
+        let tail = |asked: MetricQueryParams| {
             calls.tail.fetch_add(1, Ordering::SeqCst);
-            lock(&calls.tail_starts).push(q.start_ms);
+            lock(&calls.tail_starts).push(asked.start_ms);
             during_tail();
             async move {
                 if tail_charge > cap {
                     return Err(());
                 }
                 R::Ok((
-                    grid_matrix(&q, 0.0),
+                    grid_matrix(&asked, 0.0),
                     tail_ann,
                     EvalFacts::unrouted(tail_charge),
                 ))
             }
         };
-        answer_range(&r.cache, req, full, tail, &always).await
+        answer_range(&rig.cache, req, full, tail, &always).await
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn run_with(
-        r: &Rig,
+        rig: &Rig,
         calls: &Calls,
         req: RangeRequest<'_>,
         full_ann: Annotations,
@@ -2318,7 +2518,7 @@ mod tests {
         during_tail: impl FnOnce(),
     ) -> Answer {
         try_run_with(
-            r,
+            rig,
             calls,
             req,
             full_ann,
@@ -2332,19 +2532,22 @@ mod tests {
         .expect("answered")
     }
 
-    fn counts(c: &Calls) -> (usize, usize) {
-        (c.tail.load(Ordering::SeqCst), c.full.load(Ordering::SeqCst))
+    fn counts(calls: &Calls) -> (usize, usize) {
+        (
+            calls.tail.load(Ordering::SeqCst),
+            calls.full.load(Ordering::SeqCst),
+        )
     }
 
     fn info(text: &str) -> Annotations {
-        let mut a = Annotations::new();
-        a.info_at(0, text);
-        a
+        let mut annotations = Annotations::new();
+        annotations.info_at(0, text);
+        annotations
     }
 
-    async fn run(r: &Rig, calls: &Calls, req: RangeRequest<'_>) -> Answer {
+    async fn run(rig: &Rig, calls: &Calls, req: RangeRequest<'_>) -> Answer {
         run_with(
-            r,
+            rig,
             calls,
             req,
             Annotations::new(),
@@ -2357,13 +2560,13 @@ mod tests {
     }
 
     /// A two-hour range at 15 s, ending `ago` before the rig's clock.
-    fn window(r: &Rig, ago: i64) -> MetricQueryParams {
-        let end = (r.now() - ago).div_euclid(15_000) * 15_000;
+    fn window(rig: &Rig, ago: i64) -> MetricQueryParams {
+        let end = (rig.now() - ago).div_euclid(15_000) * 15_000;
         params(end - 7_200_000, end, 15_000)
     }
 
-    fn shifted(p: &MetricQueryParams, by: i64) -> MetricQueryParams {
-        params(p.start_ms + by, p.end_ms + by, p.step_ms)
+    fn shifted(range: &MetricQueryParams, by: i64) -> MetricQueryParams {
+        params(range.start_ms + by, range.end_ms + by, range.step_ms)
     }
 
     /// The attempt guard of a request whose server never failed.
@@ -2371,44 +2574,47 @@ mod tests {
         true
     }
 
-    fn published(o: StoreOutcome) -> bool {
-        matches!(o, StoreOutcome::Published { .. })
+    fn published(outcome: StoreOutcome) -> bool {
+        matches!(outcome, StoreOutcome::Published { .. })
     }
 
     // --- §5.4: what is kept --------------------------------------------------
 
     #[test]
     fn u1_raw_keeps_to_the_last_grid_point_four_minutes_old() {
-        let p = params(0, V, 15_000);
-        let want = (V - 240_000).div_euclid(15_000) * 15_000;
-        assert_eq!(keep_through(V, 0, &p, 0, None), Some(want));
+        let range = params(0, VIEW_MS, 15_000);
+        let want = (VIEW_MS - 240_000).div_euclid(15_000) * 15_000;
+        assert_eq!(keep_through(VIEW_MS, 0, &range, 0, None), Some(want));
     }
 
     #[test]
     fn u2_a_level_keeps_to_its_watermark_less_reach_and_width() {
-        let p = params(0, V, 15_000);
-        let w = V - 400_000;
-        let want = (w - 300_000 - 60_000).div_euclid(15_000) * 15_000;
-        assert_eq!(keep_through(V, 300_000, &p, 60_000, Some(w)), Some(want));
+        let range = params(0, VIEW_MS, 15_000);
+        let watermark_ms = VIEW_MS - 400_000;
+        let want = (watermark_ms - 300_000 - 60_000).div_euclid(15_000) * 15_000;
+        assert_eq!(
+            keep_through(VIEW_MS, 300_000, &range, 60_000, Some(watermark_ms)),
+            Some(want)
+        );
     }
 
     #[test]
     fn u3_a_level_keeps_nothing_past_the_last_bucket_before_t_last() {
-        let p = params(0, V - 500_000, 600_000);
-        let t_last = (V - 500_000).div_euclid(600_000) * 600_000;
+        let range = params(0, VIEW_MS - 500_000, 600_000);
+        let t_last = (VIEW_MS - 500_000).div_euclid(600_000) * 600_000;
         let gl = t_last.div_euclid(60_000) * 60_000;
-        assert!(V - SETTLE_MS > gl, "V − S and W both exceed gl");
+        assert!(VIEW_MS - SETTLE_MS > gl, "V − S and W both exceed gl");
         let want = (gl - 60_000).div_euclid(600_000) * 600_000;
         assert_eq!(
-            keep_through(V, 0, &p, 60_000, Some(V - 100_000)),
+            keep_through(VIEW_MS, 0, &range, 60_000, Some(VIEW_MS - 100_000)),
             Some(want)
         );
     }
 
     // --- §5.3: the merge -----------------------------------------------------
 
-    fn labels(n: &str) -> Vec<(String, String)> {
-        vec![("s".to_string(), n.to_string())]
+    fn labels(name: &str) -> Vec<(String, String)> {
+        vec![("s".to_string(), name.to_string())]
     }
 
     #[test]
@@ -2442,12 +2648,12 @@ mod tests {
             matches!(merged, Some(QueryResult::Matrix(_))),
             "a float matrix: {merged:?}"
         );
-        let Some(QueryResult::Matrix(mut m)) = merged else {
+        let Some(QueryResult::Matrix(mut items)) = merged else {
             unreachable!()
         };
-        m.sort_by(|a, b| a.labels.cmp(&b.labels));
+        items.sort_by(|a, b| a.labels.cmp(&b.labels));
         assert_eq!(
-            m,
+            items,
             vec![
                 MatrixSeries {
                     labels: labels("a"),
@@ -2504,13 +2710,13 @@ mod tests {
             matches!(merged, Some(QueryResult::MatrixHist(_))),
             "MatrixHist, got {merged:?}"
         );
-        if let Some(QueryResult::MatrixHist(m)) = merged {
-            assert_eq!(m.len(), 1);
+        if let Some(QueryResult::MatrixHist(items)) = merged {
+            assert_eq!(items.len(), 1);
             assert_eq!(
-                m[0].points[..2],
+                items[0].points[..2],
                 [(0, HistOrFloat::Float(1.0)), (10, HistOrFloat::Float(2.0))]
             );
-            assert!(matches!(m[0].points[2], (20, HistOrFloat::Hist(_))));
+            assert!(matches!(items[0].points[2], (20, HistOrFloat::Hist(_))));
         }
         let mixed = Entry {
             series: vec![(
@@ -2550,78 +2756,103 @@ mod tests {
 
     #[test]
     fn u8_a_tenant_past_its_share_loses_its_own_oldest_first() {
-        let p = params(0, 0, 15_000);
-        let k = |t: &str, q: &str| CacheKey::new(tenant(t), q, &p, 300_000, None);
-        let mut e = small_entry();
-        shrink_entry(&mut e);
-        let unit = charge(&k("a", "q1"), &e);
+        let range = params(0, 0, 15_000);
+        let key = |tenant_name: &str, query: &str| {
+            CacheKey::new(tenant(tenant_name), query, &range, 300_000, None)
+        };
+        let mut entry = small_entry();
+        shrink_entry(&mut entry);
+        let unit = charge(&key("a", "q1"), &entry);
         assert!(unit > 0, "an entry is charged");
         // Budget 1,000 for entries of 300, share 50 %, in the same ratio.
-        let r = rig_with(unit * 10 / 3, 50, false);
-        let g = r.cache.generation();
-        assert!(published(r.cache.store(k("b", "q1"), e.clone(), g)));
-        assert!(published(r.cache.store(k("a", "q1"), e.clone(), g)));
-        assert!(published(r.cache.store(k("a", "q2"), e.clone(), g)));
-        assert_eq!(r.cache.snapshot().evictions_total, 0);
-        assert!(published(r.cache.store(k("a", "q3"), e.clone(), g)));
+        let rig = rig_with(unit * 10 / 3, 50, false);
+        let generation = rig.cache.generation();
+        assert!(published(rig.cache.store(
+            key("b", "q1"),
+            entry.clone(),
+            generation
+        )));
+        assert!(published(rig.cache.store(
+            key("a", "q1"),
+            entry.clone(),
+            generation
+        )));
+        assert!(published(rig.cache.store(
+            key("a", "q2"),
+            entry.clone(),
+            generation
+        )));
+        assert_eq!(rig.cache.snapshot().evictions_total, 0);
+        assert!(published(rig.cache.store(
+            key("a", "q3"),
+            entry.clone(),
+            generation
+        )));
         assert!(
-            r.cache.lookup(&k("a", "q1")).is_none(),
+            rig.cache.lookup(&key("a", "q1")).is_none(),
             "a's oldest evicted"
         );
-        assert!(r.cache.lookup(&k("b", "q1")).is_some(), "b kept");
-        assert!(r.cache.lookup(&k("a", "q3")).is_some());
-        let (total, _) = r.cache.usage();
+        assert!(rig.cache.lookup(&key("b", "q1")).is_some(), "b kept");
+        assert!(rig.cache.lookup(&key("a", "q3")).is_some());
+        let (total, _) = rig.cache.usage();
         assert!(total <= unit * 10 / 3, "total {total}");
-        assert_eq!(r.cache.snapshot().evictions_total, 1);
+        assert_eq!(rig.cache.snapshot().evictions_total, 1);
     }
 
     #[tokio::test]
     async fn u9_an_entry_first_filled_t_max_ago_is_evaluated_in_full() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p = window(&r, 1_800_000);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 1_800_000);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        r.advance(ENTRY_MAX_AGE_MS - 1);
-        r.refresh_identity();
+        rig.advance(ENTRY_MAX_AGE_MS - 1);
+        rig.refresh_identity();
         // Control: a millisecond inside T_max the entry still serves.
-        let a = run(&r, &c, request(q, p.clone())).await;
-        assert_eq!(a.outcome, Outcome::Hit, "control");
-        r.advance(1);
-        r.refresh_identity();
-        assert_eq!(run(&r, &c, request(q, p)).await.outcome, Outcome::Miss);
+        let answer = run(&rig, &calls, request(query, range.clone())).await;
+        assert_eq!(answer.outcome, Outcome::Hit, "control");
+        rig.advance(1);
+        rig.refresh_identity();
+        assert_eq!(
+            run(&rig, &calls, request(query, range)).await.outcome,
+            Outcome::Miss
+        );
     }
 
     fn warned(text: &str) -> Annotations {
-        let mut a = Annotations::new();
-        a.plain_warning(text);
-        a
+        let mut annotations = Annotations::new();
+        annotations.plain_warning(text);
+        annotations
     }
 
     /// T8 (#835): a tail with annotations is answered from it, and the
     /// merge is not kept.
     #[tokio::test]
     async fn u10_a_tail_with_annotations_is_answered_from_it_and_not_kept() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p = window(&r, 0);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 0);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        let key = key_for(q, &p);
-        let before = r.cache.lookup(&key).expect("kept");
-        r.advance(60_000);
-        r.refresh_identity();
-        let p2 = shifted(&p, 60_000);
-        let a = run_with(
-            &r,
-            &c,
-            request(q, p2),
+        let key = key_for(query, &range);
+        let before = rig.cache.lookup(&key).expect("kept");
+        rig.advance(60_000);
+        rig.refresh_identity();
+        let p2 = shifted(&range, 60_000);
+        let answer = run_with(
+            &rig,
+            &calls,
+            request(query, p2),
             Annotations::new(),
             10,
             warned("y"),
@@ -2629,40 +2860,40 @@ mod tests {
             || {},
         )
         .await;
-        assert_eq!(a.outcome, Outcome::Hit);
+        assert_eq!(answer.outcome, Outcome::Hit);
         assert_eq!(
-            a.annotations.base_messages(),
+            answer.annotations.base_messages(),
             warned("y").base_messages(),
             "the tail's annotations"
         );
-        assert_eq!(counts(&c), (1, 1), "(tail, full)");
-        assert_eq!(*r.cache.lookup(&key).expect("kept"), *before, "unchanged");
+        assert_eq!(counts(&calls), (1, 1), "(tail, full)");
+        assert_eq!(*rig.cache.lookup(&key).expect("kept"), *before, "unchanged");
     }
 
     /// T1 (#835): tenant and phase part the key; the range length does not.
     #[test]
     fn u11_tenant_and_phase_part_the_key_and_length_does_not() {
-        let k = |t: &str, phase: i64, span: i64| {
-            let p = params(1_000_000 + phase, 1_000_000 + phase + span, 15_000);
-            CacheKey::new(tenant(t), "up", &p, 300_000, None)
+        let key = |t: &str, phase: i64, span: i64| {
+            let range = params(1_000_000 + phase, 1_000_000 + phase + span, 15_000);
+            CacheKey::new(tenant(t), "up", &range, 300_000, None)
         };
         let keys: std::collections::HashSet<CacheKey> = [
-            k("a", 0, 7_200_000),
-            k("b", 0, 7_200_000),
-            k("a", 5_000, 7_200_000),
-            k("a", 0, 10_800_000),
-            k("b", 5_000, 10_800_000),
-            k("b", 0, 10_800_000),
+            key("a", 0, 7_200_000),
+            key("b", 0, 7_200_000),
+            key("a", 5_000, 7_200_000),
+            key("a", 0, 10_800_000),
+            key("b", 5_000, 10_800_000),
+            key("b", 0, 10_800_000),
         ]
         .into_iter()
         .collect();
         assert_eq!(keys.len(), 4);
-        assert_eq!(k("a", 0, 7_200_000), k("a", 0, 10_800_000));
+        assert_eq!(key("a", 0, 7_200_000), key("a", 0, 10_800_000));
         // Guard: the resolution still parts the key.
-        let p = params(1_000_000, 8_200_000, 15_000);
+        let range = params(1_000_000, 8_200_000, 15_000);
         assert_ne!(
-            CacheKey::new(tenant("a"), "up", &p, 300_000, Some(60_000)),
-            CacheKey::new(tenant("a"), "up", &p, 300_000, None)
+            CacheKey::new(tenant("a"), "up", &range, 300_000, Some(60_000)),
+            CacheKey::new(tenant("a"), "up", &range, 300_000, None)
         );
     }
 
@@ -2670,83 +2901,90 @@ mod tests {
     /// nothing.
     #[tokio::test]
     async fn u12_a_clear_during_the_tail_serves_the_merge_and_stores_nothing() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p = window(&r, 0);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 0);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
         // Control: a hit.
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.outcome,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .outcome,
             Outcome::Hit,
             "control"
         );
-        let a = run_with(
-            &r,
-            &c,
-            request(q, p.clone()),
+        let answer = run_with(
+            &rig,
+            &calls,
+            request(query, range.clone()),
             Annotations::new(),
             10,
             Annotations::new(),
             10,
-            || r.cache.clear(),
+            || rig.cache.clear(),
         )
         .await;
-        assert_eq!(a.outcome, Outcome::Hit);
-        assert_eq!(a.result, grid_matrix(&p, 0.0), "the merge");
-        assert_eq!(c.full.load(Ordering::SeqCst), 1, "the fill alone");
-        assert!(r.cache.lookup(&key_for(q, &p)).is_none(), "nothing stored");
-        assert_eq!(r.cache.usage().1, 0);
+        assert_eq!(answer.outcome, Outcome::Hit);
+        assert_eq!(answer.result, grid_matrix(&range, 0.0), "the merge");
+        assert_eq!(calls.full.load(Ordering::SeqCst), 1, "the fill alone");
+        assert!(
+            rig.cache.lookup(&key_for(query, &range)).is_none(),
+            "nothing stored"
+        );
+        assert_eq!(rig.cache.usage().1, 0);
     }
 
     /// The charge of an entry, summed here from the key, the entry and
     /// every allocation it keeps (§5.6, addendum 5 §2.2).
-    fn independent_charge(key: &CacheKey, e: &Entry) -> usize {
+    fn independent_charge(key: &CacheKey, entry: &Entry) -> usize {
         use std::mem::size_of;
-        let mut n = size_of::<CacheKey>() + key.query.len() + key.tenant.as_str().len();
-        n += size_of::<Entry>() + ENTRY_OVERHEAD_BYTES as usize;
-        n += e.series.capacity() * size_of::<(Vec<(String, String)>, Points)>();
+        let mut bytes = size_of::<CacheKey>() + key.query.len() + key.tenant.as_str().len();
+        bytes += size_of::<Entry>() + ENTRY_OVERHEAD_BYTES as usize;
+        bytes += entry.series.capacity() * size_of::<(Vec<(String, String)>, Points)>();
         let mut flat_counted = 0;
-        for (labels, points) in &e.series {
-            n += labels.capacity() * size_of::<(String, String)>();
-            n += labels
+        for (labels, points) in &entry.series {
+            bytes += labels.capacity() * size_of::<(String, String)>();
+            bytes += labels
                 .iter()
                 .map(|(k, v)| k.capacity() + v.capacity())
                 .sum::<usize>();
             match points {
-                Points::Flat(all, r) => {
-                    if r.start == 0 {
+                Points::Flat(all, range) => {
+                    if range.start == 0 {
                         flat_counted += 1;
-                        n += all.len() * size_of::<(i64, f64)>() + 16;
+                        bytes += all.len() * size_of::<(i64, f64)>() + 16;
                     }
                 }
-                Points::Float(v) => n += v.capacity() * size_of::<(i64, f64)>(),
-                Points::Mixed(v) => {
-                    n += v.capacity() * size_of::<(i64, HistOrFloat)>();
-                    for (_, x) in v {
-                        if let HistOrFloat::Hist(h) = x {
-                            n += size_of::<FloatHistogram>()
-                                + h.positive_buckets.capacity() * 8
-                                + h.negative_buckets.capacity() * 8
-                                + h.custom_values.capacity() * 8
-                                + h.positive_spans.capacity() * size_of::<pulsus_model::Span>()
-                                + h.negative_spans.capacity() * size_of::<pulsus_model::Span>();
+                Points::Float(v) => bytes += v.capacity() * size_of::<(i64, f64)>(),
+                Points::Mixed(points) => {
+                    bytes += points.capacity() * size_of::<(i64, HistOrFloat)>();
+                    for (_, point) in points {
+                        if let HistOrFloat::Hist(hist) = point {
+                            bytes += size_of::<FloatHistogram>()
+                                + hist.positive_buckets.capacity() * 8
+                                + hist.negative_buckets.capacity() * 8
+                                + hist.custom_values.capacity() * 8
+                                + hist.positive_spans.capacity() * size_of::<pulsus_model::Span>()
+                                + hist.negative_spans.capacity() * size_of::<pulsus_model::Span>();
                         }
                     }
                 }
             }
         }
         assert!(flat_counted <= 1, "one flat term per entry");
-        n
+        bytes
     }
 
     #[test]
     fn u13_keep_makes_one_float_allocation_and_charges_it_once() {
-        let p = params(0, 1_440 * 15_000, 15_000);
-        let key = CacheKey::new(tenant(""), "f", &p, 300_000, None);
+        let range = params(0, 1_440 * 15_000, 15_000);
+        let key = CacheKey::new(tenant(""), "f", &range, 300_000, None);
         // Float: three series of 1,441 points.
         let floats = QueryResult::Matrix(
             ["a", "b", "c"]
@@ -2757,9 +2995,9 @@ mod tests {
                 })
                 .collect(),
         );
-        let e = keep(&floats, p.start_ms, p.end_ms, 0).expect("a matrix");
-        assert_eq!(e.series.len(), 3);
-        let flats: Vec<&Arc<[(i64, f64)]>> = e
+        let entry = keep(&floats, range.start_ms, range.end_ms, 0).expect("a matrix");
+        assert_eq!(entry.series.len(), 3);
+        let flats: Vec<&Arc<[(i64, f64)]>> = entry
             .series
             .iter()
             .filter_map(|(_, pts)| match pts {
@@ -2774,23 +3012,26 @@ mod tests {
             flats.len(),
             3,
             "every float series is Flat: {:?}",
-            e.series[0].1
+            entry.series[0].1
         );
         assert!(
             flats.iter().all(|a| Arc::ptr_eq(a, flats[0])),
             "one allocation"
         );
         assert_eq!(flats[0].len(), 3 * 1_441);
-        assert_eq!(charge(&key, &e) as usize, independent_charge(&key, &e));
+        assert_eq!(
+            charge(&key, &entry) as usize,
+            independent_charge(&key, &entry)
+        );
         // Histogram: 100 points with 50-element bucket vectors, built with
         // spare capacity.
         let hist_points: Vec<(i64, HistOrFloat)> = (0..100)
             .map(|i| {
-                let mut h = *hist();
-                let mut b = Vec::with_capacity(200);
-                b.extend(std::iter::repeat_n(1.0, 50));
-                h.positive_buckets = b;
-                (i * 15_000, HistOrFloat::Hist(Box::new(h)))
+                let mut hist = *hist();
+                let mut buckets = Vec::with_capacity(200);
+                buckets.extend(std::iter::repeat_n(1.0, 50));
+                hist.positive_buckets = buckets;
+                (i * 15_000, HistOrFloat::Hist(Box::new(hist)))
             })
             .collect();
         let mut spare = Vec::with_capacity(400);
@@ -2799,35 +3040,250 @@ mod tests {
             labels: labels("h"),
             points: spare,
         }]);
-        let e = keep(&hists, p.start_ms, p.end_ms, 0).expect("a matrix");
-        let Points::Mixed(v) = &e.series[0].1 else {
-            panic!("a histogram series stays Mixed: {:?}", e.series[0].1)
+        let entry = keep(&hists, range.start_ms, range.end_ms, 0).expect("a matrix");
+        let Points::Mixed(points) = &entry.series[0].1 else {
+            panic!("a histogram series stays Mixed: {:?}", entry.series[0].1)
         };
-        assert_eq!(v.len(), 100);
-        assert_eq!(v.capacity(), v.len());
-        for (_, x) in v {
-            let HistOrFloat::Hist(h) = x else {
+        assert_eq!(points.len(), 100);
+        assert_eq!(points.capacity(), points.len());
+        for (_, point) in points {
+            let HistOrFloat::Hist(hist) = point else {
                 unreachable!()
             };
-            assert_eq!(h.positive_buckets.len(), 50);
-            assert_eq!(h.positive_buckets.capacity(), h.positive_buckets.len());
-            assert_eq!(h.positive_spans.capacity(), h.positive_spans.len());
+            assert_eq!(hist.positive_buckets.len(), 50);
+            assert_eq!(
+                hist.positive_buckets.capacity(),
+                hist.positive_buckets.len()
+            );
+            assert_eq!(hist.positive_spans.capacity(), hist.positive_spans.len());
         }
-        assert_eq!(charge(&key, &e) as usize, independent_charge(&key, &e));
+        assert_eq!(
+            charge(&key, &entry) as usize,
+            independent_charge(&key, &entry)
+        );
+    }
+
+    /// 200 series of a point each 15 s over the range of `params`.
+    fn wide_matrix(params: &MetricQueryParams) -> QueryResult {
+        let steps = (params.end_ms - params.start_ms) / params.step_ms + 1;
+        QueryResult::Matrix(
+            (0..200)
+                .map(|at| MatrixSeries {
+                    labels: labels(&at.to_string()),
+                    points: (0..steps)
+                        .map(|step| (params.start_ms + step * params.step_ms, step as f64))
+                        .collect(),
+                })
+                .collect(),
+        )
+    }
+
+    /// One request over [`wide_matrix`], and the most memory held during
+    /// it, in bytes of its answer's points.
+    async fn wide_request(rig: &Rig, params: MetricQueryParams) -> (Answer, f64) {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let points = ((params.end_ms - params.start_ms) / params.step_ms + 1) * 200;
+        let eval = |params: MetricQueryParams| async move {
+            Ok::<_, ()>((
+                wide_matrix(&params),
+                Annotations::new(),
+                EvalFacts::unrouted(1),
+            ))
+        };
+        let request = request("rate(x[5m])", params);
+        alloc_meter::watch();
+        let answer = answer_range(&rig.cache, request, eval, eval, &always).await;
+        let peak = alloc_meter::stop();
+        (
+            answer.expect("answered"),
+            peak as f64 / (points * 16) as f64,
+        )
+    }
+
+    /// Issue #990: what a request holds beside its answer is the entry,
+    /// once; an entry past the share is not copied at all.
+    #[tokio::test]
+    async fn a_request_holds_its_answer_and_one_copy_to_keep() {
+        const HOUR_MS: i64 = 3_600_000;
+        let sized = |budget: u64| async move {
+            let rig = rig_with(budget, 50, false);
+            rig.refresh_identity();
+            let end = rig.now().div_euclid(15_000) * 15_000;
+            let first = params(end - 6 * HOUR_MS, end - HOUR_MS, 15_000);
+            let longer = params(first.start_ms, end, 15_000);
+            let (miss, miss_peak) = wide_request(&rig, first.clone()).await;
+            let kept = rig.cache.usage().0;
+            let (hit, hit_peak) = wide_request(&rig, longer).await;
+            let after = rig.cache.usage().0;
+            let evictions = rig.cache.snapshot().evictions_total;
+            (
+                (miss.header, miss_peak),
+                (hit.outcome, hit_peak),
+                (kept, after, evictions),
+            )
+        };
+        // Room for both: the answer, and the one copy.
+        let (miss, hit, (kept, after, evictions)) = sized(256 << 20).await;
+        assert_eq!((miss.0, hit.0, evictions), (Header::Miss, Outcome::Hit, 0));
+        assert!(kept > 0 && after > kept, "the longer entry is kept");
+        assert!((2.0..2.1).contains(&miss.1), "a miss holds {}", miss.1);
+        assert!((2.0..2.1).contains(&hit.1), "a hit holds {}", hit.1);
+        // Room for the first only: the second's is refused uncopied.
+        let (_, hit, (same, after, evictions)) = sized(2 * kept + 1_024).await;
+        assert_eq!((hit.0, same, after), (Outcome::Hit, kept, kept));
+        assert_eq!(evictions, 1, "one refusal");
+        assert!(hit.1 < 1.1, "a refused entry was copied: {}", hit.1);
+        // Exactly the first's size is room for it.
+        let (miss, ..) = sized(2 * kept).await;
+        assert_eq!(miss.0, Header::Miss);
+        // Room for neither.
+        let (miss, _, (none, after, evictions)) = sized(2 * kept - 1_024).await;
+        assert_eq!((miss.0, none, after, evictions), (Header::Bypass, 0, 0, 2));
+        assert!(miss.1 < 1.1, "a refused entry was copied: {}", miss.1);
+    }
+
+    /// Issue #990: a merge's series are the kept ones in their order, then
+    /// the new ones in theirs; a series kept with no point in range takes
+    /// its place among the new.
+    #[test]
+    fn a_merge_places_kept_series_first_and_new_ones_after() {
+        let one = |name: &str, points: Vec<(i64, f64)>| (labels(name), Points::Float(points));
+        let entry = Entry {
+            series: vec![
+                one("b", vec![(10, 1.0)]),
+                one("a", vec![(0, 2.0)]),
+                one("c", vec![(10, 3.0)]),
+            ],
+            c1_ms: 10,
+            ..small_entry()
+        };
+        let new = |name: &str, points| MatrixSeries {
+            labels: labels(name),
+            points,
+        };
+        let tail = QueryResult::Matrix(vec![
+            new("e", vec![]),
+            new("a", vec![(20, 4.0)]),
+            new("d", vec![(20, 5.0)]),
+            new("b", vec![(20, 6.0)]),
+        ]);
+        assert_eq!(
+            merge(&entry, tail, 10, 20),
+            Some(QueryResult::Matrix(vec![
+                new("b", vec![(10, 1.0), (20, 6.0)]),
+                new("c", vec![(10, 3.0)]),
+                new("a", vec![(20, 4.0)]),
+                new("d", vec![(20, 5.0)]),
+            ]))
+        );
+    }
+
+    /// Issue #990: the size told before a copy is what the copy is charged,
+    /// for float and histogram points, from an answer and grown by a tail.
+    #[test]
+    fn the_size_told_before_a_copy_is_the_copy_s_charge() {
+        let key = key_for("rate(x[5m])", &params(0, 30, 10));
+        // Moved, not cloned: a clone has no spare capacity.
+        let spare = |points: Vec<(i64, HistOrFloat)>| {
+            let mut all = Vec::with_capacity(100);
+            all.extend(points);
+            all
+        };
+        let wide = || {
+            let mut wide = hist();
+            wide.positive_buckets = Vec::with_capacity(64);
+            wide.positive_buckets.extend([1.0, 2.0, 3.0]);
+            HistOrFloat::Hist(wide)
+        };
+        let mixed = |points: Vec<(i64, HistOrFloat)>| {
+            QueryResult::MatrixHist(vec![
+                HistMatrixSeries {
+                    labels: labels("a"),
+                    points: spare(points),
+                },
+                HistMatrixSeries {
+                    labels: labels("bb"),
+                    points: spare(vec![
+                        (10, HistOrFloat::Float(1.0)),
+                        (20, HistOrFloat::Float(2.0)),
+                    ]),
+                },
+            ])
+        };
+        let floats = QueryResult::Matrix(vec![MatrixSeries {
+            labels: labels("a"),
+            points: vec![(10, 1.0), (20, 2.0), (30, 3.0)],
+        }]);
+        let hists = mixed(vec![
+            (10, wide()),
+            (20, HistOrFloat::Float(5.0)),
+            (30, wide()),
+        ]);
+        let no_hists = mixed(vec![
+            (10, HistOrFloat::Float(4.0)),
+            (30, HistOrFloat::Float(5.0)),
+        ]);
+        for (what, first) in [("floats", &floats), ("hists", &hists), ("none", &no_hists)] {
+            let uncopied = Uncopied::of_answer(first, 0, 10, 0).expect("points");
+            let entry = uncopied.entry();
+            assert_eq!(uncopied.bytes(&key), charge(&key, &entry), "{what}");
+            let flat = matches!(entry.series[0].1, Points::Flat(..));
+            assert_eq!(flat, what != "hists", "{what}");
+            for (tail_is, tail) in [("floats", &floats), ("hists", &hists), ("none", &no_hists)] {
+                let uncopied = Uncopied::grown(&entry, tail, 30).expect("points");
+                let grown = uncopied.entry();
+                assert_eq!(
+                    uncopied.bytes(&key),
+                    charge(&key, &grown),
+                    "{what} then {tail_is}"
+                );
+                assert_eq!(
+                    independent_charge(&key, &grown) as u64,
+                    charge(&key, &grown),
+                    "{what} then {tail_is}"
+                );
+                let merged = merge(&entry, tail.clone(), 0, 30).expect("a matrix");
+                assert_eq!(
+                    Some(grown),
+                    keep(&merged, 0, 30, 0),
+                    "{what} then {tail_is}: what the merge answers"
+                );
+            }
+        }
+    }
+
+    /// Issue #990: a refused copy after a clear is stale, and not counted.
+    #[test]
+    fn a_refused_copy_after_a_clear_is_stale() {
+        let rig = rig();
+        let key = key_for("rate(x[5m])", &params(0, 30, 10));
+        let before = rig.cache.generation();
+        let refused = |generation| {
+            rig.cache
+                .store_copied(key.clone(), Copied::TooLarge, ReadMix::Unrouted, generation)
+        };
+        assert_eq!(
+            refused(before),
+            StoreOutcome::NotPublished { through: None }
+        );
+        assert_eq!(rig.cache.snapshot().evictions_total, 1);
+        rig.cache.clear();
+        assert_eq!(refused(before), StoreOutcome::Stale);
+        assert_eq!(rig.cache.snapshot().evictions_total, 1);
     }
 
     /// T4 (#835): an hour of refreshes stays answerable: each hit is
     /// judged by its own tail alone.
     #[tokio::test]
     async fn u14_an_hour_of_refreshes_stays_answerable() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let mut p = window(&r, 0);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let mut range = window(&rig, 0);
         let first = try_run_with(
-            &r,
-            &c,
-            request(q, p.clone()),
+            &rig,
+            &calls,
+            request(query, range.clone()),
             Annotations::new(),
             900,
             Annotations::new(),
@@ -2840,13 +3296,13 @@ mod tests {
         assert_eq!(first.header, Header::Miss);
         let mut hits = 0;
         loop {
-            r.advance(15_000);
-            r.refresh_identity();
-            p = shifted(&p, 15_000);
-            let a = try_run_with(
-                &r,
-                &c,
-                request(q, p.clone()),
+            rig.advance(15_000);
+            rig.refresh_identity();
+            range = shifted(&range, 15_000);
+            let answer = try_run_with(
+                &rig,
+                &calls,
+                request(query, range.clone()),
                 Annotations::new(),
                 900,
                 Annotations::new(),
@@ -2856,49 +3312,53 @@ mod tests {
             )
             .await
             .expect("answered");
-            if r.now() - V >= ENTRY_MAX_AGE_MS {
-                assert_eq!(a.outcome, Outcome::Miss, "at first_fill + 1 h");
+            if rig.now() - VIEW_MS >= ENTRY_MAX_AGE_MS {
+                assert_eq!(answer.outcome, Outcome::Miss, "at first_fill + 1 h");
                 break;
             }
-            assert_eq!(a.outcome, Outcome::Hit, "refresh {}", hits + 1);
+            assert_eq!(answer.outcome, Outcome::Hit, "refresh {}", hits + 1);
             hits += 1;
         }
         assert_eq!(hits, 239);
-        assert_eq!(c.full.load(Ordering::SeqCst), 2, "the fill and the miss");
+        assert_eq!(
+            calls.full.load(Ordering::SeqCst),
+            2,
+            "the fill and the miss"
+        );
     }
 
     /// T2 (#835): a growing range is one entry, and every request hits.
     #[tokio::test]
     async fn u23_a_growing_range_is_one_entry_and_hits() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p0 = window(&r, 0);
-        let (s, e) = (p0.start_ms, p0.end_ms);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let p0 = window(&rig, 0);
+        let (start_ms, end_ms) = (p0.start_ms, p0.end_ms);
         assert_eq!(
-            run(&r, &c, request(q, p0.clone())).await.header,
+            run(&rig, &calls, request(query, p0.clone())).await.header,
             Header::Miss
         );
-        for n in 1..=2 {
-            r.advance(60_000);
-            r.refresh_identity();
-            let pn = params(s, e + n * 60_000, 15_000);
-            let a = run(&r, &c, request(q, pn.clone())).await;
-            assert_eq!(a.outcome, Outcome::Hit, "request {n}");
-            assert_eq!(a.result, grid_matrix(&pn, 0.0), "answer {n}");
+        for turn in 1..=2 {
+            rig.advance(60_000);
+            rig.refresh_identity();
+            let pn = params(start_ms, end_ms + turn * 60_000, 15_000);
+            let answer = run(&rig, &calls, request(query, pn.clone())).await;
+            assert_eq!(answer.outcome, Outcome::Hit, "request {turn}");
+            assert_eq!(answer.result, grid_matrix(&pn, 0.0), "answer {turn}");
         }
-        assert_eq!(counts(&c), (2, 1), "(tail, full)");
-        assert_eq!(r.cache.usage().1, 1, "one entry");
-        let kept = r.cache.lookup(&key_for(q, &p0)).expect("kept");
-        assert_eq!(kept.c0_ms, s);
-        let QueryResult::Matrix(m) =
-            &merge(&kept, QueryResult::Matrix(Vec::new()), s, kept.c1_ms).expect("a matrix")
+        assert_eq!(counts(&calls), (2, 1), "(tail, full)");
+        assert_eq!(rig.cache.usage().1, 1, "one entry");
+        let kept = rig.cache.lookup(&key_for(query, &p0)).expect("kept");
+        assert_eq!(kept.c0_ms, start_ms);
+        let QueryResult::Matrix(items) =
+            &merge(&kept, QueryResult::Matrix(Vec::new()), start_ms, kept.c1_ms).expect("a matrix")
         else {
             panic!("a matrix")
         };
         assert_eq!(
-            m[0].points.len() as i64,
-            (kept.c1_ms - s) / 15_000 + 1,
+            items[0].points.len() as i64,
+            (kept.c1_ms - start_ms) / 15_000 + 1,
             "every kept point"
         );
     }
@@ -2907,49 +3367,53 @@ mod tests {
     /// range instead, with no eviction counted.
     #[tokio::test]
     async fn u24_a_grown_entry_past_the_share_keeps_the_request_s_range() {
-        let q = "rate(x[5m])";
+        let query = "rate(x[5m])";
         let six = |r: &Rig| {
             let end = r.now().div_euclid(15_000) * 15_000;
             params(end - 21_600_000, end, 15_000)
         };
         // The bytes of a 6 h fill.
         let probe = rig();
-        run(&probe, &Calls::default(), request(q, six(&probe))).await;
+        run(&probe, &Calls::default(), request(query, six(&probe))).await;
         let b6 = probe.cache.usage().0;
         assert!(b6 > 0, "a 6 h fill is stored");
-        let r = rig_with(2 * b6, 50, false);
-        r.refresh_identity();
-        let c = Calls::default();
-        let p6 = six(&r);
+        let rig = rig_with(2 * b6, 50, false);
+        rig.refresh_identity();
+        let calls = Calls::default();
+        let p6 = six(&rig);
         assert_eq!(
-            run(&r, &c, request(q, p6.clone())).await.header,
+            run(&rig, &calls, request(query, p6.clone())).await.header,
             Header::Miss
         );
-        let evictions = r.cache.snapshot().evictions_total;
-        r.advance(60_000);
-        r.refresh_identity();
+        let evictions = rig.cache.snapshot().evictions_total;
+        rig.advance(60_000);
+        rig.refresh_identity();
         let end = p6.end_ms + 60_000;
         let p3 = params(end - 10_800_000, end, 15_000);
-        let a = run(&r, &c, request(q, p3.clone())).await;
-        assert_eq!(a.outcome, Outcome::Hit);
-        let key = key_for(q, &p3);
-        let kept = r.cache.lookup(&key).expect("kept");
+        let answer = run(&rig, &calls, request(query, p3.clone())).await;
+        assert_eq!(answer.outcome, Outcome::Hit);
+        let key = key_for(query, &p3);
+        let kept = rig.cache.lookup(&key).expect("kept");
         assert_eq!(kept.c0_ms, p3.start_ms, "the request's range");
-        assert_eq!(r.cache.snapshot().evictions_total, evictions, "no eviction");
+        assert_eq!(
+            rig.cache.snapshot().evictions_total,
+            evictions,
+            "no eviction"
+        );
         assert_eq!(kept.bytes, charge(&key, &kept));
     }
 
     /// The 6 h fill and the 3 h request one minute later of T5 and T6.
     async fn shorter_after_longer(tail_charge: u64) -> (Result<Answer, ()>, Calls) {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let end = r.now().div_euclid(15_000) * 15_000;
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let end = rig.now().div_euclid(15_000) * 15_000;
         let p6 = params(end - 21_600_000, end, 15_000);
         let fill = try_run_with(
-            &r,
-            &c,
-            request(q, p6),
+            &rig,
+            &calls,
+            request(query, p6),
             Annotations::new(),
             900,
             Annotations::new(),
@@ -2960,13 +3424,13 @@ mod tests {
         .await
         .expect("the fill");
         assert_eq!(fill.header, Header::Miss);
-        r.advance(60_000);
-        r.refresh_identity();
+        rig.advance(60_000);
+        rig.refresh_identity();
         let p3 = params(end + 60_000 - 10_800_000, end + 60_000, 15_000);
-        let a = try_run_with(
-            &r,
-            &c,
-            request(q, p3),
+        let answer = try_run_with(
+            &rig,
+            &calls,
+            request(query, p3),
             Annotations::new(),
             900,
             Annotations::new(),
@@ -2975,38 +3439,38 @@ mod tests {
             || {},
         )
         .await;
-        (a, c)
+        (answer, calls)
     }
 
     /// T5 (#835): a shorter unrouted request on a longer entry is judged
     /// by its tail.
     #[tokio::test]
     async fn u25_a_shorter_unrouted_request_on_a_longer_entry_is_judged_by_its_tail() {
-        let (a, c) = shorter_after_longer(200).await;
-        assert_eq!(a.expect("answered").outcome, Outcome::Hit);
-        assert_eq!(counts(&c), (1, 1), "(tail, full)");
+        let (answer, calls) = shorter_after_longer(200).await;
+        assert_eq!(answer.expect("answered").outcome, Outcome::Hit);
+        assert_eq!(counts(&calls), (1, 1), "(tail, full)");
     }
 
     /// T6 (#835): a tail past the cap is refused, in one statement.
     #[tokio::test]
     async fn u27_a_tail_past_the_cap_is_refused_in_one_statement() {
-        let (a, c) = shorter_after_longer(1_001).await;
-        assert!(a.is_err(), "refused");
-        assert_eq!(counts(&c), (1, 1), "(tail, full): the fill alone");
+        let (answer, calls) = shorter_after_longer(1_001).await;
+        assert!(answer.is_err(), "refused");
+        assert_eq!(counts(&calls), (1, 1), "(tail, full): the fill alone");
     }
 
     /// T7 (#835): an answer with a warning or an info is not kept.
     #[tokio::test]
     async fn u26_an_answer_with_a_warning_or_info_is_not_kept() {
-        let q = "rate(x[5m])";
+        let query = "rate(x[5m])";
         for (what, ann) in [("warning", warned("w")), ("info", info("i"))] {
-            let r = rig();
-            let p = window(&r, 0);
-            let c = Calls::default();
-            let a = run_with(
-                &r,
-                &c,
-                request(q, p.clone()),
+            let rig = rig();
+            let range = window(&rig, 0);
+            let calls = Calls::default();
+            let answer = run_with(
+                &rig,
+                &calls,
+                request(query, range.clone()),
                 ann.clone(),
                 10,
                 ann.clone(),
@@ -3014,133 +3478,161 @@ mod tests {
                 || {},
             )
             .await;
-            assert_eq!(a.header, Header::Bypass, "{what}");
+            assert_eq!(answer.header, Header::Bypass, "{what}");
             assert!(
-                r.cache.lookup(&key_for(q, &p)).is_none(),
+                rig.cache.lookup(&key_for(query, &range)).is_none(),
                 "{what}: not kept"
             );
-            let c = Calls::default();
-            run_with(&r, &c, request(q, p), ann.clone(), 10, ann, 10, || {}).await;
-            assert_eq!(counts(&c), (0, 1), "{what}: the repeat is a full read");
+            let calls = Calls::default();
+            run_with(
+                &rig,
+                &calls,
+                request(query, range),
+                ann.clone(),
+                10,
+                ann,
+                10,
+                || {},
+            )
+            .await;
+            assert_eq!(counts(&calls), (0, 1), "{what}: the repeat is a full read");
         }
     }
 
     #[test]
     fn u15_fills_need_a_whole_lag_history_under_five_seconds() {
-        let r = rig_with(1 << 20, 50, true);
-        let now = r.now();
-        let v = now;
+        let rig = rig_with(1 << 20, 50, true);
+        let now = rig.now();
+        let view_ms = now;
         // A 12 s gap inside [V − 10 s, now].
-        r.cache.record_lag(now - 20_000, 0);
-        r.cache.record_lag(now - 15_000, 0);
-        r.cache.record_lag(now - 3_000, 0);
-        assert!(!r.cache.fills_allowed(v), "a 12 s gap");
-        let r = rig_with(1 << 20, 50, true);
-        for t in [20_000, 15_000, 10_000, 5_000, 0] {
-            r.cache.record_lag(now - t, if t == 5_000 { 5 } else { 0 });
+        rig.cache.record_lag(now - 20_000, 0);
+        rig.cache.record_lag(now - 15_000, 0);
+        rig.cache.record_lag(now - 3_000, 0);
+        assert!(!rig.cache.fills_allowed(view_ms), "a 12 s gap");
+        let rig = rig_with(1 << 20, 50, true);
+        for ago_ms in [20_000, 15_000, 10_000, 5_000, 0] {
+            rig.cache
+                .record_lag(now - ago_ms, if ago_ms == 5_000 { 5 } else { 0 });
         }
-        assert!(!r.cache.fills_allowed(v), "one read of 5");
-        let r = rig_with(1 << 20, 50, true);
-        for t in [20_000, 15_000, 10_000, 5_000, 0] {
-            r.cache.record_lag(now - t, 4);
+        assert!(!rig.cache.fills_allowed(view_ms), "one read of 5");
+        let rig = rig_with(1 << 20, 50, true);
+        for ago_ms in [20_000, 15_000, 10_000, 5_000, 0] {
+            rig.cache.record_lag(now - ago_ms, 4);
         }
-        assert!(r.cache.fills_allowed(v), "reads 5 s apart, all under 5");
+        assert!(
+            rig.cache.fills_allowed(view_ms),
+            "reads 5 s apart, all under 5"
+        );
     }
 
     #[test]
     fn u16_a_new_database_identity_clears_the_cache() {
-        let r = rig();
-        let p = params(0, 0, 15_000);
-        let g = r.cache.generation();
-        assert!(published(r.cache.store(
-            key_for("up", &p),
+        let rig = rig();
+        let range = params(0, 0, 15_000);
+        let generation = rig.cache.generation();
+        assert!(published(rig.cache.store(
+            key_for("up", &range),
             small_entry(),
-            g
+            generation
         )));
-        r.cache.record_identity(r.now(), vec!["other".to_string()]);
-        assert_eq!(r.cache.generation(), g + 1);
-        assert_eq!(r.cache.usage().1, 0);
-        assert_eq!(r.cache.snapshot().clears_total, 1);
+        rig.cache
+            .record_identity(rig.now(), vec!["other".to_string()]);
+        assert_eq!(rig.cache.generation(), generation + 1);
+        assert_eq!(rig.cache.usage().1, 0);
+        assert_eq!(rig.cache.snapshot().clears_total, 1);
     }
 
     #[tokio::test]
     async fn u17_a_hit_without_the_lag_gate_serves_but_keeps_no_more() {
-        let r = rig_with(64 * 1024 * 1024, 50, true);
-        r.refresh_identity();
+        let rig = rig_with(64 * 1024 * 1024, 50, true);
+        rig.refresh_identity();
         let lag = |r: &Rig, v: u64| {
-            for t in [20_000, 15_000, 10_000, 5_000, 0] {
-                r.cache.record_lag(r.now() - t, v);
+            for ago_ms in [20_000, 15_000, 10_000, 5_000, 0] {
+                r.cache.record_lag(r.now() - ago_ms, v);
             }
         };
-        lag(&r, 0);
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p = window(&r, 0);
+        lag(&rig, 0);
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 0);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        let before = r.cache.lookup(&key_for(q, &p)).expect("kept");
-        r.advance(60_000);
-        r.refresh_identity();
-        lag(&r, 9);
-        let p2 = shifted(&p, 60_000);
-        let a = run(&r, &c, request(q, p2.clone())).await;
-        assert_eq!(a.outcome, Outcome::Hit);
-        assert_eq!(a.through_ms, Some(before.c1_ms));
-        let after = r.cache.lookup(&key_for(q, &p2)).expect("still kept");
+        let before = rig.cache.lookup(&key_for(query, &range)).expect("kept");
+        rig.advance(60_000);
+        rig.refresh_identity();
+        lag(&rig, 9);
+        let p2 = shifted(&range, 60_000);
+        let answer = run(&rig, &calls, request(query, p2.clone())).await;
+        assert_eq!(answer.outcome, Outcome::Hit);
+        assert_eq!(answer.through_ms, Some(before.c1_ms));
+        let after = rig.cache.lookup(&key_for(query, &p2)).expect("still kept");
         assert_eq!(*after, *before, "the entry is unchanged");
     }
 
     #[tokio::test]
     async fn u18_identity_unread_for_ten_seconds_bypasses_until_read_again() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p = window(&r, 1_800_000);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 1_800_000);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        r.advance(11_000);
-        let a = run(&r, &c, request(q, p.clone())).await;
-        assert_eq!(a.header, Header::Bypass, "no hit and nothing stored");
-        assert_eq!(a.outcome, Outcome::Miss);
-        r.refresh_identity();
-        assert_eq!(run(&r, &c, request(q, p)).await.outcome, Outcome::Hit);
+        rig.advance(11_000);
+        let answer = run(&rig, &calls, request(query, range.clone())).await;
+        assert_eq!(answer.header, Header::Bypass, "no hit and nothing stored");
+        assert_eq!(answer.outcome, Outcome::Miss);
+        rig.refresh_identity();
+        assert_eq!(
+            run(&rig, &calls, request(query, range)).await.outcome,
+            Outcome::Hit
+        );
     }
 
     #[tokio::test]
     async fn u19_a_replacement_keeps_the_first_fill_time() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let mut p = window(&r, 0);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let mut range = window(&rig, 0);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        let first = r.cache.lookup(&key_for(q, &p)).expect("kept").first_fill_ms;
+        let first = rig
+            .cache
+            .lookup(&key_for(query, &range))
+            .expect("kept")
+            .first_fill_ms;
         let mut hits = 0;
         loop {
-            r.advance(60_000);
-            r.refresh_identity();
-            p = shifted(&p, 60_000);
-            let a = run(&r, &c, request(q, p.clone())).await;
-            if r.now() - first >= ENTRY_MAX_AGE_MS {
-                assert_eq!(a.outcome, Outcome::Miss, "at first_fill + T_max");
+            rig.advance(60_000);
+            rig.refresh_identity();
+            range = shifted(&range, 60_000);
+            let answer = run(&rig, &calls, request(query, range.clone())).await;
+            if rig.now() - first >= ENTRY_MAX_AGE_MS {
+                assert_eq!(answer.outcome, Outcome::Miss, "at first_fill + T_max");
                 break;
             }
-            assert_eq!(a.outcome, Outcome::Hit);
+            assert_eq!(answer.outcome, Outcome::Hit);
             hits += 1;
-            let e = r.cache.lookup(&key_for(q, &p)).expect("replaced");
-            assert_eq!(e.first_fill_ms, first);
+            let entry = rig.cache.lookup(&key_for(query, &range)).expect("replaced");
+            assert_eq!(entry.first_fill_ms, first);
         }
         assert_eq!(hits, 59);
     }
 
-    fn planned(q: &str, step: i64) -> QueryPlan {
-        let expr = pulsus_promql::parse(q).unwrap_or_else(|e| panic!("{q}: {e}"));
+    fn planned(query: &str, step: i64) -> QueryPlan {
+        let expr = pulsus_promql::parse(query).unwrap_or_else(|e| panic!("{query}: {e}"));
         let params = pulsus_promql::PlanParams {
             start_ms: 3_600_000,
             end_ms: if step == 0 { 3_600_000 } else { 10_800_000 },
@@ -3148,7 +3640,7 @@ mod tests {
             lookback_ms: 300_000,
             experimental_functions: true,
         };
-        pulsus_promql::plan(&expr, params).unwrap_or_else(|e| panic!("{q}: {e}"))
+        pulsus_promql::plan(&expr, params).unwrap_or_else(|e| panic!("{query}: {e}"))
     }
 
     #[test]
@@ -3217,79 +3709,89 @@ mod tests {
             ("RangeVector", "x[5m]", 0),
             ("StringLiteral", "\"s\"", 0),
         ];
-        for (row, q, step) in allowed {
-            assert!(shape_allowed(&planned(q, step)), "allowed row {row}: {q}");
+        for (row, query, step) in allowed {
+            assert!(
+                shape_allowed(&planned(query, step)),
+                "allowed row {row}: {query}"
+            );
         }
-        for (row, q, step) in refused {
-            assert!(!shape_allowed(&planned(q, step)), "refused row {row}: {q}");
+        for (row, query, step) in refused {
+            assert!(
+                !shape_allowed(&planned(query, step)),
+                "refused row {row}: {query}"
+            );
         }
     }
 
     /// T10 (#835): identity lapsing during the tail serves the merge.
     #[tokio::test]
     async fn u21_identity_lapsing_during_the_tail_serves_the_merge() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p = window(&r, 0);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 0);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        let key = key_for(q, &p);
-        let before = r.cache.lookup(&key).expect("kept");
-        let c = Calls::default();
-        let a = run_with(
-            &r,
-            &c,
-            request(q, p),
+        let key = key_for(query, &range);
+        let before = rig.cache.lookup(&key).expect("kept");
+        let calls = Calls::default();
+        let answer = run_with(
+            &rig,
+            &calls,
+            request(query, range),
             Annotations::new(),
             10,
             Annotations::new(),
             10,
-            || r.advance(11_000),
+            || rig.advance(11_000),
         )
         .await;
-        assert_eq!(counts(&c), (1, 0), "(tail, full)");
-        assert_eq!(a.outcome, Outcome::Hit);
-        assert_eq!(*r.cache.lookup(&key).expect("kept"), *before, "unchanged");
+        assert_eq!(counts(&calls), (1, 0), "(tail, full)");
+        assert_eq!(answer.outcome, Outcome::Hit);
+        assert_eq!(*rig.cache.lookup(&key).expect("kept"), *before, "unchanged");
     }
 
     fn forced() -> Annotations {
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut annotations = Annotations::new();
+        annotations.forced_monotonicity_info_at(
             0,
             "PromQL info: input to histogram_quantile needed to be fixed for monotonicity",
             pulsus_promql::ForcedMonotonicityDetail::single(1_000, 0.5, 1.0, 1.0),
         );
-        a
+        annotations
     }
 
     /// T11 (#835): a mergeable annotation is never kept, and a tail with
     /// one is answered from it.
     #[tokio::test]
     async fn u22_a_mergeable_annotation_is_never_kept_and_a_tail_with_one_is_answered() {
-        let q = "histogram_quantile(0.9, rate(h_bucket[5m]))";
+        let query = "histogram_quantile(0.9, rate(h_bucket[5m]))";
         // (a) control: a clean entry and tail: a hit.
-        let r = rig();
-        let p = window(&r, 0);
-        let c = Calls::default();
+        let filled = rig();
+        let range = window(&filled, 0);
+        let calls = Calls::default();
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&filled, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        let c = Calls::default();
-        let a = run(&r, &c, request(q, p.clone())).await;
-        assert_eq!(counts(&c), (1, 0), "(a) (tail, full)");
-        assert_eq!(a.outcome, Outcome::Hit, "(a)");
+        let calls = Calls::default();
+        let answer = run(&filled, &calls, request(query, range.clone())).await;
+        assert_eq!(counts(&calls), (1, 0), "(a) (tail, full)");
+        assert_eq!(answer.outcome, Outcome::Hit, "(a)");
         // (b) the clean entry; the tail carries a forced-monotonicity info.
-        let key = key_for(q, &p);
-        let before = r.cache.lookup(&key).expect("kept");
-        let c = Calls::default();
-        let a = run_with(
-            &r,
-            &c,
-            request(q, p.clone()),
+        let key = key_for(query, &range);
+        let before = filled.cache.lookup(&key).expect("kept");
+        let calls = Calls::default();
+        let answer = run_with(
+            &filled,
+            &calls,
+            request(query, range.clone()),
             Annotations::new(),
             10,
             forced(),
@@ -3297,21 +3799,24 @@ mod tests {
             || {},
         )
         .await;
-        assert_eq!(counts(&c), (1, 0), "(b) (tail, full)");
-        assert_eq!(a.outcome, Outcome::Hit, "(b)");
-        assert!(a.annotations.has_mergeable(), "(b) the tail's annotation");
+        assert_eq!(counts(&calls), (1, 0), "(b) (tail, full)");
+        assert_eq!(answer.outcome, Outcome::Hit, "(b)");
+        assert!(
+            answer.annotations.has_mergeable(),
+            "(b) the tail's annotation"
+        );
         assert_eq!(
-            *r.cache.lookup(&key).expect("kept"),
+            *filled.cache.lookup(&key).expect("kept"),
             *before,
             "(b) unchanged"
         );
         // (c) a miss whose answer carries one is not stored.
-        let r = rig();
-        let c = Calls::default();
-        let a = run_with(
-            &r,
-            &c,
-            request(q, p.clone()),
+        let rig = rig();
+        let calls = Calls::default();
+        let answer = run_with(
+            &rig,
+            &calls,
+            request(query, range.clone()),
             forced(),
             10,
             forced(),
@@ -3319,37 +3824,52 @@ mod tests {
             || {},
         )
         .await;
-        assert_eq!(a.header, Header::Bypass, "(c) not stored");
-        let c = Calls::default();
-        run_with(&r, &c, request(q, p), forced(), 10, forced(), 10, || {}).await;
-        assert_eq!(counts(&c), (0, 1), "(c) (tail, full)");
+        assert_eq!(answer.header, Header::Bypass, "(c) not stored");
+        let calls = Calls::default();
+        run_with(
+            &rig,
+            &calls,
+            request(query, range),
+            forced(),
+            10,
+            forced(),
+            10,
+            || {},
+        )
+        .await;
+        assert_eq!(counts(&calls), (0, 1), "(c) (tail, full)");
     }
 
     /// T15 (#835): a clear after the hit's generation check stores
     /// nothing; the merge is served.
     #[tokio::test]
     async fn u28_a_clear_after_the_check_stores_nothing() {
-        let r = rig();
-        let c = Calls::default();
-        let q = "rate(x[5m])";
-        let p = window(&r, 0);
+        let rig = rig();
+        let calls = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 0);
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        let Rig { cache, clock } = r;
-        let r = Rig {
+        let Rig { cache, clock } = rig;
+        let rig = Rig {
             cache: cache.with_after_check(|c| c.clear()),
             clock,
         };
-        r.advance(60_000);
-        r.refresh_identity();
-        let p2 = shifted(&p, 60_000);
-        let a = run(&r, &c, request(q, p2.clone())).await;
-        assert_eq!(a.outcome, Outcome::Hit);
-        assert_eq!(a.result, grid_matrix(&p2, 0.0), "the merge");
-        assert!(r.cache.lookup(&key_for(q, &p2)).is_none(), "nothing stored");
-        assert_eq!(r.cache.usage().1, 0);
+        rig.advance(60_000);
+        rig.refresh_identity();
+        let p2 = shifted(&range, 60_000);
+        let answer = run(&rig, &calls, request(query, p2.clone())).await;
+        assert_eq!(answer.outcome, Outcome::Hit);
+        assert_eq!(answer.result, grid_matrix(&p2, 0.0), "the merge");
+        assert!(
+            rig.cache.lookup(&key_for(query, &p2)).is_none(),
+            "nothing stored"
+        );
+        assert_eq!(rig.cache.usage().1, 0);
     }
 
     /// A request with the cache off never reaches a cache, so no bypass
@@ -3371,26 +3891,29 @@ mod tests {
         let series: Vec<MatrixSeries> = ["a", "b"]
             .iter()
             .enumerate()
-            .map(|(j, n)| MatrixSeries {
-                labels: labels(n),
+            .map(|(j, name)| MatrixSeries {
+                labels: labels(name),
                 points: (0..40)
                     .map(|i| (i * 10, specials[(i as usize + j) % specials.len()]))
                     .collect(),
             })
             .collect();
         let (start, c1) = (50, 300);
-        let e = keep(&QueryResult::Matrix(series.clone()), start, c1, 0).expect("a matrix");
+        let entry = keep(&QueryResult::Matrix(series.clone()), start, c1, 0).expect("a matrix");
         assert!(
-            e.series.iter().all(|(_, p)| matches!(p, Points::Flat(..))),
+            entry
+                .series
+                .iter()
+                .all(|(_, p)| matches!(p, Points::Flat(..))),
             "keep made the float series Flat: {:?}",
-            e.series[0].1
+            entry.series[0].1
         );
-        let merged = merge(&e, QueryResult::Matrix(Vec::new()), start, 390);
-        let Some(QueryResult::Matrix(m)) = merged else {
+        let merged = merge(&entry, QueryResult::Matrix(Vec::new()), start, 390);
+        let Some(QueryResult::Matrix(items)) = merged else {
             panic!("a float matrix: {merged:?}")
         };
-        assert_eq!(m.len(), 2);
-        for (got, want) in m.iter().zip(&series) {
+        assert_eq!(items.len(), 2);
+        for (got, want) in items.iter().zip(&series) {
             assert_eq!(got.labels, want.labels);
             let want: Vec<(i64, u64)> = want
                 .points
@@ -3413,7 +3936,7 @@ mod tests {
                 points: (0..1_441).map(|i| (i * step, (i + j) as f64)).collect(),
             })
             .collect();
-        let e = keep(&QueryResult::Matrix(entry_series.clone()), 0, c1, 0).expect("a matrix");
+        let entry = keep(&QueryResult::Matrix(entry_series.clone()), 0, c1, 0).expect("a matrix");
         let tail: Vec<MatrixSeries> = (0..10)
             .map(|j| MatrixSeries {
                 labels: labels(&format!("s{j}")),
@@ -3421,27 +3944,27 @@ mod tests {
             })
             .collect();
         let end = 1_460 * step;
-        let merged = merge(&e, QueryResult::Matrix(tail.clone()), 0, end);
-        let Some(QueryResult::Matrix(m)) = merged else {
+        let merged = merge(&entry, QueryResult::Matrix(tail.clone()), 0, end);
+        let Some(QueryResult::Matrix(items)) = merged else {
             panic!("a float matrix: {merged:?}")
         };
-        assert_eq!(m.len(), 10);
-        for (j, s) in m.iter().enumerate() {
-            assert_eq!(s.points.len(), 1_461);
-            assert_eq!(s.points.capacity(), s.points.len(), "series {j}");
+        assert_eq!(items.len(), 10);
+        for (j, one) in items.iter().enumerate() {
+            assert_eq!(one.points.len(), 1_461);
+            assert_eq!(one.points.capacity(), one.points.len(), "series {j}");
             let mut want = entry_series[j].points.clone();
             want.extend(tail[j].points.iter().copied());
-            assert_eq!(s.labels, entry_series[j].labels);
-            assert_eq!(s.points, want, "series {j}");
+            assert_eq!(one.labels, entry_series[j].labels);
+            assert_eq!(one.points, want, "series {j}");
         }
     }
 
     /// An entry of one series whose last kept point is `c1`.
-    fn entry_through(c1: i64, n: usize) -> Entry {
+    fn entry_through(c1: i64, points: usize) -> Entry {
         Entry {
             series: vec![(
                 labels("a"),
-                Points::Float((0..n as i64).map(|i| (i, 1.0)).collect()),
+                Points::Float((0..points as i64).map(|i| (i, 1.0)).collect()),
             )],
             c1_ms: c1,
             ..small_entry()
@@ -3450,40 +3973,48 @@ mod tests {
 
     #[test]
     fn u34_store_decides_publication_and_through_in_one_step() {
-        let r = rig_with(200_000, 50, false);
-        let p = params(0, 0, 15_000);
-        let k = key_for("up", &p);
-        let g = r.cache.generation();
+        let rig = rig_with(200_000, 50, false);
+        let range = params(0, 0, 15_000);
+        let key = key_for("up", &range);
+        let generation = rig.cache.generation();
         // Control.
         assert_eq!(
-            r.cache.store(k.clone(), entry_through(100, 1), g),
+            rig.cache
+                .store(key.clone(), entry_through(100, 1), generation),
             StoreOutcome::Published { through: Some(100) },
             "control"
         );
         assert_eq!(
-            r.cache.store(k.clone(), entry_through(200, 1), g),
+            rig.cache
+                .store(key.clone(), entry_through(200, 1), generation),
             StoreOutcome::Published { through: Some(200) }
         );
-        assert_eq!(r.cache.lookup(&k).expect("stored").c1_ms, 200);
-        r.cache.clear();
+        assert_eq!(rig.cache.lookup(&key).expect("stored").c1_ms, 200);
+        rig.cache.clear();
         assert_eq!(
-            r.cache.store(k.clone(), entry_through(250, 1), g),
+            rig.cache
+                .store(key.clone(), entry_through(250, 1), generation),
             StoreOutcome::Stale
         );
-        assert!(r.cache.lookup(&k).is_none(), "nothing stored");
-        let g = r.cache.generation();
+        assert!(rig.cache.lookup(&key).is_none(), "nothing stored");
+        let generation = rig.cache.generation();
         assert_eq!(
-            r.cache.store(k.clone(), entry_through(300, 1), g),
+            rig.cache
+                .store(key.clone(), entry_through(300, 1), generation),
             StoreOutcome::Published { through: Some(300) }
         );
         // 10,000 points: 160,000 bytes, above the 100,000-byte share.
-        let before = r.cache.snapshot().evictions_total;
+        let before = rig.cache.snapshot().evictions_total;
         assert_eq!(
-            r.cache.store(k.clone(), entry_through(400, 10_000), g),
+            rig.cache
+                .store(key.clone(), entry_through(400, 10_000), generation),
             StoreOutcome::NotPublished { through: Some(300) }
         );
-        assert_eq!(r.cache.snapshot().evictions_total, before + 1);
-        assert_eq!(r.cache.lookup(&k).expect("the 300 entry stays").c1_ms, 300);
+        assert_eq!(rig.cache.snapshot().evictions_total, before + 1);
+        assert_eq!(
+            rig.cache.lookup(&key).expect("the 300 entry stays").c1_ms,
+            300
+        );
     }
 
     /// U37: a fill made, then a request whose hook runs after the merge.
@@ -3492,55 +4023,63 @@ mod tests {
         fills: bool,
         clear: bool,
     ) -> (Answer, MetricQueryParams, usize) {
-        let r = rig_with(64 * 1024 * 1024, 50, clustered);
-        r.refresh_identity();
+        let rig = rig_with(64 * 1024 * 1024, 50, clustered);
+        rig.refresh_identity();
         let lag = |r: &Rig, v: u64| {
-            for t in [20_000, 15_000, 10_000, 5_000, 0] {
-                r.cache.record_lag(r.now() - t, v);
+            for ago_ms in [20_000, 15_000, 10_000, 5_000, 0] {
+                r.cache.record_lag(r.now() - ago_ms, v);
             }
         };
         if clustered {
-            lag(&r, 0);
+            lag(&rig, 0);
         }
-        let q = "rate(x[5m])";
-        let p = window(&r, 0);
-        let c = Calls::default();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 0);
+        let calls = Calls::default();
         assert_eq!(
-            run(&r, &c, request(q, p.clone())).await.header,
+            run(&rig, &calls, request(query, range.clone()))
+                .await
+                .header,
             Header::Miss
         );
-        let Rig { cache, clock } = r;
+        let Rig { cache, clock } = rig;
         let cache = if clear {
             cache.with_after_merge(|c| c.clear())
         } else {
             cache.with_after_merge(|_| {})
         };
-        let r = Rig { cache, clock };
+        let rig = Rig { cache, clock };
         if clustered && !fills {
-            lag(&r, 9);
+            lag(&rig, 9);
         }
         let full_calls = AtomicUsize::new(0);
-        let full = |q: MetricQueryParams| {
+        let full = |asked: MetricQueryParams| {
             full_calls.fetch_add(1, Ordering::SeqCst);
             async move {
                 R::Ok((
-                    grid_matrix(&q, 1_000.0),
+                    grid_matrix(&asked, 1_000.0),
                     Annotations::new(),
                     EvalFacts::unrouted(10),
                 ))
             }
         };
-        let tail = |q: MetricQueryParams| async move {
+        let tail = |asked: MetricQueryParams| async move {
             R::Ok((
-                grid_matrix(&q, 0.0),
+                grid_matrix(&asked, 0.0),
                 Annotations::new(),
                 EvalFacts::unrouted(10),
             ))
         };
-        let a = answer_range(&r.cache, request(q, p.clone()), full, tail, &always)
-            .await
-            .expect("answered");
-        (a, p, full_calls.load(Ordering::SeqCst))
+        let answer = answer_range(
+            &rig.cache,
+            request(query, range.clone()),
+            full,
+            tail,
+            &always,
+        )
+        .await
+        .expect("answered");
+        (answer, range, full_calls.load(Ordering::SeqCst))
     }
 
     /// U37, after #835: a clear after the merge serves the merge and
@@ -3548,22 +4087,22 @@ mod tests {
     #[tokio::test]
     async fn u37_a_clear_after_the_merge_serves_the_merge_and_stores_nothing() {
         // Control: no clear, a hit, the full closure not called.
-        let (a, _, full) = u37_case(false, true, false).await;
-        assert_eq!(a.header, Header::Hit, "control");
+        let (answer, _, full) = u37_case(false, true, false).await;
+        assert_eq!(answer.header, Header::Hit, "control");
         assert_eq!(full, 0, "control");
-        let (a, _, full) = u37_case(true, false, false).await;
-        assert_eq!(a.header, Header::Hit, "control, no fill");
+        let (answer, _, full) = u37_case(true, false, false).await;
+        assert_eq!(answer.header, Header::Hit, "control, no fill");
         assert_eq!(full, 0, "control, no fill");
         // (a) fills allowed: the store finds the generation moved.
-        let (a, _, full) = u37_case(false, true, true).await;
+        let (answer, _, full) = u37_case(false, true, true).await;
         assert_eq!(full, 0, "(a) full");
-        assert_eq!(a.header, Header::Hit, "(a)");
-        assert_eq!(a.through_ms, None, "(a) nothing stored");
+        assert_eq!(answer.header, Header::Hit, "(a)");
+        assert_eq!(answer.through_ms, None, "(a) nothing stored");
         // (b) fills not allowed: the final generation read finds it moved.
-        let (a, _, full) = u37_case(true, false, true).await;
+        let (answer, _, full) = u37_case(true, false, true).await;
         assert_eq!(full, 0, "(b) full");
-        assert_eq!(a.header, Header::Hit, "(b)");
-        assert_eq!(a.through_ms, None, "(b) nothing kept");
+        assert_eq!(answer.header, Header::Hit, "(b)");
+        assert_eq!(answer.through_ms, None, "(b) nothing kept");
     }
 
     // --- addendum 6 -------------------------------------------------------------
@@ -3603,10 +4142,10 @@ mod tests {
         }]);
         assert!(keep(&kept, 0, 100, 0).is_some(), "control");
         // (c) through `answer_range`: an empty answer, then 41 points.
-        let r = rig();
-        let end = r.now().div_euclid(15_000) * 15_000;
-        let p = params(end - 600_000, end, 15_000);
-        let q = "rate(x[1m])";
+        let rig = rig();
+        let end = rig.now().div_euclid(15_000) * 15_000;
+        let range = params(end - 600_000, end, 15_000);
+        let query = "rate(x[1m])";
         let full_calls = AtomicUsize::new(0);
         let tail_calls = AtomicUsize::new(0);
         let go = |answer: QueryResult| {
@@ -3614,34 +4153,40 @@ mod tests {
                 full_calls.fetch_add(1, Ordering::SeqCst);
                 async move { R::Ok((answer, Annotations::new(), EvalFacts::unrouted(0))) }
             };
-            let tail = |q: MetricQueryParams| {
+            let tail = |asked: MetricQueryParams| {
                 tail_calls.fetch_add(1, Ordering::SeqCst);
                 async move {
                     R::Ok((
-                        grid_matrix(&q, 0.0),
+                        grid_matrix(&asked, 0.0),
                         Annotations::new(),
                         EvalFacts::unrouted(0),
                     ))
                 }
             };
-            answer_range(&r.cache, request(q, p.clone()), full, tail, &always)
+            answer_range(
+                &rig.cache,
+                request(query, range.clone()),
+                full,
+                tail,
+                &always,
+            )
         };
         let first = go(QueryResult::Matrix(vec![])).await.expect("answered");
         assert_eq!(first.header, Header::Bypass, "(c) first header");
         assert_eq!(
-            r.cache.snapshot().bypass_total[4],
+            rig.cache.snapshot().bypass_total[4],
             ("no_fill", 1),
             "(c) no_fill"
         );
-        assert_eq!(r.cache.usage().1, 0, "(c) nothing stored");
-        let second = go(grid_matrix(&p, 0.0)).await.expect("answered");
+        assert_eq!(rig.cache.usage().1, 0, "(c) nothing stored");
+        let second = go(grid_matrix(&range, 0.0)).await.expect("answered");
         assert_eq!(full_calls.load(Ordering::SeqCst), 2, "(c) full twice");
         assert_eq!(tail_calls.load(Ordering::SeqCst), 0, "(c) no tail");
         assert_eq!(second.header, Header::Miss, "(c) second header");
-        let QueryResult::Matrix(m) = &second.result else {
+        let QueryResult::Matrix(items) = &second.result else {
             panic!("(c) a matrix")
         };
-        assert_eq!(m[0].points.len(), 41, "(c) 41 points");
+        assert_eq!(items[0].points.len(), 41, "(c) 41 points");
     }
 
     // --- the poll commit (#803) ---------------------------------------------------
@@ -3650,86 +4195,86 @@ mod tests {
     /// does and, when `flagging`, set `failed` when called; the guard reads
     /// `failed`.
     async fn run_guarded(
-        r: &Rig,
+        rig: &Rig,
         calls: &Calls,
         req: RangeRequest<'_>,
         failed: &std::sync::atomic::AtomicBool,
         flagging: bool,
     ) -> Answer {
-        let full = |q: MetricQueryParams| {
+        let full = |asked: MetricQueryParams| {
             calls.full.fetch_add(1, Ordering::SeqCst);
             if flagging {
                 failed.store(true, Ordering::SeqCst);
             }
             async move {
                 R::Ok((
-                    grid_matrix(&q, 0.0),
+                    grid_matrix(&asked, 0.0),
                     Annotations::new(),
                     EvalFacts::unrouted(10),
                 ))
             }
         };
-        let tail = |q: MetricQueryParams| {
+        let tail = |asked: MetricQueryParams| {
             calls.tail.fetch_add(1, Ordering::SeqCst);
             if flagging {
                 failed.store(true, Ordering::SeqCst);
             }
             async move {
                 R::Ok((
-                    grid_matrix(&q, 0.0),
+                    grid_matrix(&asked, 0.0),
                     Annotations::new(),
                     EvalFacts::unrouted(10),
                 ))
             }
         };
         let guard = || !failed.load(Ordering::SeqCst);
-        answer_range(&r.cache, req, full, tail, &guard)
+        answer_range(&rig.cache, req, full, tail, &guard)
             .await
             .expect("answered")
     }
 
     #[tokio::test]
     async fn u44_a_server_failure_during_the_evaluation_stores_no_fill() {
-        let r = rig();
-        let q = "rate(x[5m])";
-        let p = window(&r, 0);
+        let rig = rig();
+        let query = "rate(x[5m])";
+        let range = window(&rig, 0);
         let failed = std::sync::atomic::AtomicBool::new(false);
         // (a) a miss.
-        let c = Calls::default();
-        let a = run_guarded(&r, &c, request(q, p.clone()), &failed, true).await;
-        assert_eq!(a.header, Header::Bypass, "(a) flagged: header");
-        assert_eq!(a.outcome, Outcome::Miss, "(a) flagged: outcome");
-        assert_eq!(r.cache.usage().1, 0, "(a) flagged: nothing stored");
+        let calls = Calls::default();
+        let answer = run_guarded(&rig, &calls, request(query, range.clone()), &failed, true).await;
+        assert_eq!(answer.header, Header::Bypass, "(a) flagged: header");
+        assert_eq!(answer.outcome, Outcome::Miss, "(a) flagged: outcome");
+        assert_eq!(rig.cache.usage().1, 0, "(a) flagged: nothing stored");
         failed.store(false, Ordering::SeqCst);
-        let a = run_guarded(&r, &c, request(q, p.clone()), &failed, false).await;
-        assert_eq!(a.header, Header::Miss, "(a) control");
-        assert_eq!(r.cache.usage().1, 1, "(a) control: stored");
+        let answer = run_guarded(&rig, &calls, request(query, range.clone()), &failed, false).await;
+        assert_eq!(answer.header, Header::Miss, "(a) control");
+        assert_eq!(rig.cache.usage().1, 1, "(a) control: stored");
         // (b) a hit.
-        let before = r.cache.lookup(&key_for(q, &p)).expect("kept");
-        r.advance(60_000);
-        r.refresh_identity();
-        let p2 = shifted(&p, 60_000);
-        let c = Calls::default();
-        let a = run_guarded(&r, &c, request(q, p2.clone()), &failed, true).await;
-        assert_eq!(a.outcome, Outcome::Hit, "(b) flagged: outcome");
-        assert_eq!(c.tail.load(Ordering::SeqCst), 1, "(b) flagged: tail");
+        let before = rig.cache.lookup(&key_for(query, &range)).expect("kept");
+        rig.advance(60_000);
+        rig.refresh_identity();
+        let p2 = shifted(&range, 60_000);
+        let calls = Calls::default();
+        let answer = run_guarded(&rig, &calls, request(query, p2.clone()), &failed, true).await;
+        assert_eq!(answer.outcome, Outcome::Hit, "(b) flagged: outcome");
+        assert_eq!(calls.tail.load(Ordering::SeqCst), 1, "(b) flagged: tail");
         assert_eq!(
-            *r.cache.lookup(&key_for(q, &p2)).expect("kept"),
+            *rig.cache.lookup(&key_for(query, &p2)).expect("kept"),
             *before,
             "(b) flagged: the entry is unchanged"
         );
         failed.store(false, Ordering::SeqCst);
-        let a = run_guarded(&r, &c, request(q, p2.clone()), &failed, false).await;
-        assert_eq!(a.outcome, Outcome::Hit, "(b) control");
+        let answer = run_guarded(&rig, &calls, request(query, p2.clone()), &failed, false).await;
+        assert_eq!(answer.outcome, Outcome::Hit, "(b) control");
         assert!(
-            r.cache.lookup(&key_for(q, &p2)).expect("kept").c1_ms > before.c1_ms,
+            rig.cache.lookup(&key_for(query, &p2)).expect("kept").c1_ms > before.c1_ms,
             "(b) control: replaced"
         );
     }
 
     #[test]
     fn u45_commit_poll_saves_each_read_and_clears_on_new_ids() {
-        let r = rig_with(1 << 20, 50, true);
+        let rig = rig_with(1 << 20, 50, true);
         let read =
             |lag: Option<(i64, u64)>, wm: Option<(i64, Vec<(i64, i64)>)>, at: i64, ids: &str| {
                 PollRead {
@@ -3739,67 +4284,88 @@ mod tests {
                     identity: (at, vec![ids.to_string()]),
                 }
             };
-        r.cache.commit_poll(read(
-            Some((V - 5_000, 3)),
-            Some((V - 5_000, vec![(60_000, 777)])),
-            V - 5_000,
+        rig.cache.commit_poll(read(
+            Some((VIEW_MS - 5_000, 3)),
+            Some((VIEW_MS - 5_000, vec![(60_000, 777)])),
+            VIEW_MS - 5_000,
             "db",
         ));
-        let g = r.cache.generation();
-        let p = params(0, 0, 15_000);
-        assert!(published(r.cache.store(
-            key_for("up", &p),
+        let generation = rig.cache.generation();
+        let range = params(0, 0, 15_000);
+        assert!(published(rig.cache.store(
+            key_for("up", &range),
             small_entry(),
-            g
+            generation
         )));
-        r.cache.commit_poll(read(Some((V, 0)), None, V, "db"));
-        let v = r.cache.poll_view();
-        assert_eq!(v.lag, vec![(V - 5_000, 3), (V, 0)], "after 2: lag");
+        rig.cache
+            .commit_poll(read(Some((VIEW_MS, 0)), None, VIEW_MS, "db"));
+        let view = rig.cache.poll_view();
         assert_eq!(
-            v.watermarks,
-            Some((V - 5_000, vec![(60_000, 777)])),
+            view.lag,
+            vec![(VIEW_MS - 5_000, 3), (VIEW_MS, 0)],
+            "after 2: lag"
+        );
+        assert_eq!(
+            view.watermarks,
+            Some((VIEW_MS - 5_000, vec![(60_000, 777)])),
             "after 2: watermarks"
         );
-        assert_eq!(v.identity_ok_at, Some(V), "after 2: identity_ok_at");
-        assert_eq!(r.cache.generation(), g, "after 2: generation");
-        assert_eq!(r.cache.usage().1, 1, "after 2: kept");
-        r.cache
-            .commit_poll(read(None, Some((V, vec![(60_000, 5)])), V, "other"));
-        let v = r.cache.poll_view();
-        assert_eq!(v.lag, vec![(V - 5_000, 3), (V, 0)], "after 3: lag");
         assert_eq!(
-            v.watermarks,
-            Some((V, vec![(60_000, 5)])),
+            view.identity_ok_at,
+            Some(VIEW_MS),
+            "after 2: identity_ok_at"
+        );
+        assert_eq!(rig.cache.generation(), generation, "after 2: generation");
+        assert_eq!(rig.cache.usage().1, 1, "after 2: kept");
+        rig.cache.commit_poll(read(
+            None,
+            Some((VIEW_MS, vec![(60_000, 5)])),
+            VIEW_MS,
+            "other",
+        ));
+        let view = rig.cache.poll_view();
+        assert_eq!(
+            view.lag,
+            vec![(VIEW_MS - 5_000, 3), (VIEW_MS, 0)],
+            "after 3: lag"
+        );
+        assert_eq!(
+            view.watermarks,
+            Some((VIEW_MS, vec![(60_000, 5)])),
             "after 3: watermarks"
         );
         assert_eq!(
-            v.identity,
+            view.identity,
             Some(vec!["other".to_string()]),
             "after 3: identity"
         );
-        assert_eq!(r.cache.generation(), g + 1, "after 3: generation");
-        assert_eq!(r.cache.usage().1, 0, "after 3: emptied");
-        assert_eq!(r.cache.snapshot().clears_total, 1, "after 3: one clear");
+        assert_eq!(
+            rig.cache.generation(),
+            generation + 1,
+            "after 3: generation"
+        );
+        assert_eq!(rig.cache.usage().1, 0, "after 3: emptied");
+        assert_eq!(rig.cache.snapshot().clears_total, 1, "after 3: one clear");
     }
 
     #[tokio::test]
     async fn u46_a_new_identity_is_never_seen_beside_the_old_store() {
         use std::sync::atomic::AtomicBool;
         use std::sync::{Mutex as StdMutex, OnceLock, mpsc};
-        let clock = Arc::new(AtomicI64::new(V));
-        let c = Arc::clone(&clock);
+        let clock = Arc::new(AtomicI64::new(VIEW_MS));
+        let clock_read = Arc::clone(&clock);
         let slot: Arc<OnceLock<Arc<ReadCache>>> = Arc::new(OnceLock::new());
         let held = Arc::new(AtomicBool::new(false));
         let early = Arc::new(AtomicBool::new(false));
         let ran = Arc::new(AtomicBool::new(false));
         type Pending = (std::thread::JoinHandle<()>, mpsc::Receiver<(Answer, usize)>);
         let pending: Arc<StdMutex<Option<Pending>>> = Arc::new(StdMutex::new(None));
-        let q = "rate(x[5m])";
-        let p = {
-            let end = V.div_euclid(15_000) * 15_000;
+        let query = "rate(x[5m])";
+        let range = {
+            let end = VIEW_MS.div_euclid(15_000) * 15_000;
             params(end - 7_200_000, end, 15_000)
         };
-        let p2 = shifted(&p, 60_000);
+        let p2 = shifted(&range, 60_000);
         let hook = {
             let (slot, held, early, ran, pending, p2) = (
                 Arc::clone(&slot),
@@ -3823,24 +4389,24 @@ mod tests {
                         .expect("a runtime");
                     let full_calls = AtomicUsize::new(0);
                     let answer = rt.block_on(async {
-                        let full = |q: MetricQueryParams| {
+                        let full = |asked: MetricQueryParams| {
                             full_calls.fetch_add(1, Ordering::SeqCst);
                             async move {
                                 R::Ok((
-                                    grid_matrix(&q, 1_000.0),
+                                    grid_matrix(&asked, 1_000.0),
                                     Annotations::new(),
                                     EvalFacts::unrouted(10),
                                 ))
                             }
                         };
-                        let tail = |q: MetricQueryParams| async move {
+                        let tail = |asked: MetricQueryParams| async move {
                             R::Ok((
-                                grid_matrix(&q, 1_000.0),
+                                grid_matrix(&asked, 1_000.0),
                                 Annotations::new(),
                                 EvalFacts::unrouted(10),
                             ))
                         };
-                        answer_range(&shared, request(q, p2), full, tail, &always)
+                        answer_range(&shared, request(query, p2), full, tail, &always)
                             .await
                             .expect("answered")
                     });
@@ -3849,8 +4415,8 @@ mod tests {
                 let got = rx.recv_timeout(std::time::Duration::from_secs(2));
                 early.store(got.is_ok(), Ordering::SeqCst);
                 let (tx2, rx2) = mpsc::channel();
-                if let Ok(a) = got {
-                    let _ = tx2.send(a);
+                if let Ok(answer) = got {
+                    let _ = tx2.send(answer);
                     *pending.lock().expect("pending") = Some((thread, rx2));
                 } else {
                     *pending.lock().expect("pending") = Some((thread, rx));
@@ -3863,30 +4429,30 @@ mod tests {
                 tenant_share_pct: 50,
                 clustered: false,
             })
-            .with_clock(move || c.load(Ordering::SeqCst))
+            .with_clock(move || clock_read.load(Ordering::SeqCst))
             .with_before_identity_clear(hook),
         );
         let _ = slot.set(Arc::clone(&cache));
         let now = || clock.load(Ordering::SeqCst);
         cache.record_identity(now(), vec!["db".to_string()]);
-        let full = |q: MetricQueryParams| async move {
+        let full = |asked: MetricQueryParams| async move {
             R::Ok((
-                grid_matrix(&q, 0.0),
+                grid_matrix(&asked, 0.0),
                 Annotations::new(),
                 EvalFacts::unrouted(10),
             ))
         };
-        let tail = |q: MetricQueryParams| async move {
+        let tail = |asked: MetricQueryParams| async move {
             R::Ok((
-                grid_matrix(&q, 0.0),
+                grid_matrix(&asked, 0.0),
                 Annotations::new(),
                 EvalFacts::unrouted(10),
             ))
         };
-        let a = answer_range(&cache, request(q, p), full, tail, &always)
+        let answer = answer_range(&cache, request(query, range), full, tail, &always)
             .await
             .expect("answered");
-        assert_eq!(a.header, Header::Miss, "the fill");
+        assert_eq!(answer.header, Header::Miss, "the fill");
         clock.fetch_add(60_000, Ordering::SeqCst);
         cache.record_identity(now(), vec!["db".to_string()]);
         assert!(!ran.load(Ordering::SeqCst), "no clear for the same ids");
@@ -4035,8 +4601,8 @@ mod tests {
                     asked.notify_one();
                     release.notified().await;
                 }
-                let e = self.entry.clone()?;
-                if !(ask.accept)(&e) {
+                let entry = self.entry.clone()?;
+                if !(ask.accept)(&entry) {
                     return None;
                 }
                 let hold = pulsus_recent::peer::Reserve::new(
@@ -4045,7 +4611,7 @@ mod tests {
                     u64::MAX,
                 )
                 .take(0)?;
-                Some((e, hold))
+                Some((entry, hold))
             }
         }
     }
@@ -4060,52 +4626,60 @@ mod tests {
     }
 
     /// Server F's entry for `q` over `p`, filled by a miss.
-    async fn filled_elsewhere(q: &str, p: MetricQueryParams) -> Entry {
-        let f = rig();
+    async fn filled_elsewhere(query: &str, params: MetricQueryParams) -> Entry {
+        let filler = rig();
         let calls = Calls::default();
-        let a = run(&f, &calls, request(q, p.clone())).await;
-        assert_eq!(a.outcome, Outcome::Miss, "F fills");
-        (*f.cache.lookup(&key_for(q, &p)).expect("F keeps it")).clone()
+        let answer = run(&filler, &calls, request(query, params.clone())).await;
+        assert_eq!(answer.outcome, Outcome::Miss, "F fills");
+        (*filler
+            .cache
+            .lookup(&key_for(query, &params))
+            .expect("F keeps it"))
+        .clone()
     }
 
     /// **C1**: a miss with another server's usable entry is a hit on the
     /// copy: only the tail is evaluated, and the copy keeps its first fill.
     #[tokio::test]
     async fn c1_a_miss_copies_another_servers_entry_and_evaluates_its_tail() {
-        let q = "sum(rate(m[1m]))";
+        let query = "sum(rate(m[1m]))";
         let probe = rig();
         let p_f = window(&probe, 1_800_000);
-        let e = filled_elsewhere(q, p_f.clone()).await;
-        assert_eq!(e.c1_ms, p_f.end_ms, "c1");
+        let entry = filled_elsewhere(query, p_f.clone()).await;
+        assert_eq!(entry.c1_ms, p_f.end_ms, "c1");
         let peers = Arc::new(StubPeers {
-            entry: Some(e.clone()),
+            entry: Some(entry.clone()),
             ..StubPeers::default()
         });
-        let a = rig_asking(&peers);
-        a.advance(60_000);
-        a.refresh_identity();
+        let asking = rig_asking(&peers);
+        asking.advance(60_000);
+        asking.refresh_identity();
         let p_a = params(p_f.start_ms, p_f.end_ms + 15_000, 15_000);
         let calls = Calls::default();
-        let first = run(&a, &calls, request(q, p_a.clone())).await;
+        let first = run(&asking, &calls, request(query, p_a.clone())).await;
         assert_eq!(first.outcome, Outcome::Hit, "a hit on the copy");
         assert_eq!(counts(&calls), (1, 0), "(tail, full)");
         assert_eq!(
             *lock(&calls.tail_starts),
-            vec![e.c1_ms + 15_000],
+            vec![entry.c1_ms + 15_000],
             "the tail starts one step past the copy"
         );
         assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "one ask");
-        let kept = a.cache.lookup(&key_for(q, &p_a)).expect("A keeps it");
+        let kept = asking
+            .cache
+            .lookup(&key_for(query, &p_a))
+            .expect("A keeps it");
         assert_eq!(
-            kept.first_fill_ms, e.first_fill_ms,
+            kept.first_fill_ms, entry.first_fill_ms,
             "the first fill travels"
         );
-        assert_eq!(a.cache.snapshot().copies_total, 1, "one copy");
+        assert_eq!(asking.cache.snapshot().copies_total, 1, "one copy");
 
-        a.clock
-            .store(e.first_fill_ms + ENTRY_MAX_AGE_MS, Ordering::SeqCst);
-        a.refresh_identity();
-        let second = run(&a, &calls, request(q, p_a)).await;
+        asking
+            .clock
+            .store(entry.first_fill_ms + ENTRY_MAX_AGE_MS, Ordering::SeqCst);
+        asking.refresh_identity();
+        let second = run(&asking, &calls, request(query, p_a)).await;
         assert_eq!(second.outcome, Outcome::Miss, "the copy's hour is over");
         assert_eq!(counts(&calls), (1, 1), "(tail, full)");
     }
@@ -4113,120 +4687,124 @@ mod tests {
     /// **C2**: no ask before the local lookup, and none on a bypass.
     #[tokio::test]
     async fn c2_a_local_hit_and_a_bypass_send_no_ask() {
-        let q = "sum(rate(m[1m]))";
+        let query = "sum(rate(m[1m]))";
         let peers = Arc::new(StubPeers::default());
-        let r = rig_asking(&peers);
-        let p = window(&r, 1_800_000);
+        let rig = rig_asking(&peers);
+        let range = window(&rig, 1_800_000);
         let calls = Calls::default();
-        let a = run(&r, &calls, request(q, p.clone())).await;
-        assert_eq!(a.outcome, Outcome::Miss);
+        let answer = run(&rig, &calls, request(query, range.clone())).await;
+        assert_eq!(answer.outcome, Outcome::Miss);
         assert_eq!(
             (peers.asks.load(Ordering::SeqCst), counts(&calls).1),
             (1, 1),
             "(asks, full)"
         );
-        let a = run(&r, &calls, request(q, p.clone())).await;
-        assert_eq!(a.outcome, Outcome::Hit);
+        let answer = run(&rig, &calls, request(query, range.clone())).await;
+        assert_eq!(answer.outcome, Outcome::Hit);
         assert_eq!(
             peers.asks.load(Ordering::SeqCst),
             1,
             "a local hit asks no one"
         );
-        let mut req = request(q, p);
+        let mut req = request(query, range);
         req.facts.shape_allowed = false;
-        let a = run(&r, &calls, req).await;
-        assert_eq!(a.outcome, Outcome::Bypass(BypassReason::Shape));
+        let answer = run(&rig, &calls, req).await;
+        assert_eq!(answer.outcome, Outcome::Bypass(BypassReason::Shape));
         assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "a bypass asks no one");
     }
 
     /// **C3 (a)**: an entry past its hour on the asker is not copied.
     #[tokio::test]
     async fn c3a_an_entry_past_its_hour_is_not_copied() {
-        let q = "sum(rate(m[1m]))";
+        let query = "sum(rate(m[1m]))";
         let probe = rig();
-        let p = window(&probe, 1_800_000);
-        let e = filled_elsewhere(q, p.clone()).await;
+        let range = window(&probe, 1_800_000);
+        let entry = filled_elsewhere(query, range.clone()).await;
         let peers = Arc::new(StubPeers {
             entry: Some(Entry {
                 first_fill_ms: probe.now() - ENTRY_MAX_AGE_MS,
-                ..e
+                ..entry
             }),
             ..StubPeers::default()
         });
-        let r = rig_asking(&peers);
+        let rig = rig_asking(&peers);
         let calls = Calls::default();
-        let a = run(&r, &calls, request(q, p)).await;
-        assert_eq!(a.outcome, Outcome::Miss);
+        let answer = run(&rig, &calls, request(query, range)).await;
+        assert_eq!(answer.outcome, Outcome::Miss);
         assert_eq!(counts(&calls).1, 1, "full");
         assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "asked");
-        assert_eq!(r.cache.snapshot().copies_total, 0, "no copy");
+        assert_eq!(rig.cache.snapshot().copies_total, 0, "no copy");
     }
 
     /// **C3 (b)**: a clear during the ask: the copy is neither stored nor
     /// served.
     #[tokio::test]
     async fn c3b_a_clear_during_the_ask_drops_the_copy() {
-        let q = "sum(rate(m[1m]))";
+        let query = "sum(rate(m[1m]))";
         let probe = rig();
-        let p = window(&probe, 1_800_000);
-        let e = filled_elsewhere(q, p.clone()).await;
+        let range = window(&probe, 1_800_000);
+        let entry = filled_elsewhere(query, range.clone()).await;
         let (asked, release) = (
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(tokio::sync::Notify::new()),
         );
         let peers = Arc::new(StubPeers {
-            entry: Some(e),
+            entry: Some(entry),
             gate: Some((Arc::clone(&asked), Arc::clone(&release))),
             ..StubPeers::default()
         });
-        let r = rig_asking(&peers);
+        let rig = rig_asking(&peers);
         let calls = Calls::default();
-        let (a, ()) = tokio::join!(run(&r, &calls, request(q, p.clone())), async {
+        let (answer, ()) = tokio::join!(run(&rig, &calls, request(query, range.clone())), async {
             tokio::time::timeout(std::time::Duration::from_secs(5), asked.notified())
                 .await
                 .expect("the ask was sent");
-            r.cache.clear();
+            rig.cache.clear();
             release.notify_one();
         });
-        assert_eq!(a.outcome, Outcome::Miss);
+        assert_eq!(answer.outcome, Outcome::Miss);
         assert_eq!(counts(&calls).1, 1, "full");
-        assert_eq!(r.cache.snapshot().copies_total, 0, "no copy");
-        assert_eq!(r.cache.kept_through(&key_for(q, &p)), None, "nothing kept");
+        assert_eq!(rig.cache.snapshot().copies_total, 0, "no copy");
+        assert_eq!(
+            rig.cache.kept_through(&key_for(query, &range)),
+            None,
+            "nothing kept"
+        );
     }
 
     /// **C4**: a copy past `PULSUS_RECENT_REQUEST_LIMIT_BYTES` refuses the
     /// request with that error; it is not evaluated.
     #[tokio::test]
     async fn c4_a_copy_past_the_limit_refuses_the_request() {
-        let q = "sum(rate(m[1m]))";
+        let query = "sum(rate(m[1m]))";
         let peers = Arc::new(StubPeers {
             refuse: true,
             ..StubPeers::default()
         });
-        let r = rig_asking(&peers);
-        let p = window(&r, 1_800_000);
+        let rig = rig_asking(&peers);
+        let range = window(&rig, 1_800_000);
         let calls = Calls::default();
-        let full = |q: MetricQueryParams| {
+        let full = |asked: MetricQueryParams| {
             calls.full.fetch_add(1, Ordering::SeqCst);
             async move {
                 Ok::<Evaluated, ReadError>((
-                    grid_matrix(&q, 0.0),
+                    grid_matrix(&asked, 0.0),
                     Annotations::new(),
                     EvalFacts::unrouted(10),
                 ))
             }
         };
-        let tail = |q: MetricQueryParams| {
+        let tail = |asked: MetricQueryParams| {
             calls.tail.fetch_add(1, Ordering::SeqCst);
             async move {
                 Ok::<Evaluated, ReadError>((
-                    grid_matrix(&q, 0.0),
+                    grid_matrix(&asked, 0.0),
                     Annotations::new(),
                     EvalFacts::unrouted(10),
                 ))
             }
         };
-        let got = answer_range(&r.cache, request(q, p), full, tail, &always).await;
+        let got = answer_range(&rig.cache, request(query, range), full, tail, &always).await;
         assert!(
             matches!(got, Err(ReadError::RecentMemoryLimit { limit: 7 })),
             "the request's error carries the limit: {:?}",
@@ -4245,41 +4823,56 @@ mod tests {
     fn a_preview_decides_as_the_cache_and_changes_nothing() {
         let step = 15_000;
         let c1 = 40 * step;
-        let p = params(0, c1 + 2 * step, step);
-        let k = |q: &str| key_for(q, &p);
-        let mut e = Entry {
+        let range = params(0, c1 + 2 * step, step);
+        let key = |query: &str| key_for(query, &range);
+        let mut entry = Entry {
             c0_ms: 0,
             c1_ms: c1,
-            first_fill_ms: V,
+            first_fill_ms: VIEW_MS,
             ..small_entry()
         };
-        shrink_entry(&mut e);
-        let unit = charge(&k("qa"), &e);
+        shrink_entry(&mut entry);
+        let unit = charge(&key("qa"), &entry);
         // Room for two entries and not three.
-        let r = rig_with(unit * 5 / 2, 100, false);
-        r.cache.record_identity(V, vec!["db".to_string()]);
-        let g = r.cache.generation();
-        assert!(published(r.cache.store(k("qa"), e.clone(), g)));
-        assert!(published(r.cache.store(k("qb"), e.clone(), g)));
-        let counters = r.cache.snapshot();
+        let rig = rig_with(unit * 5 / 2, 100, false);
+        rig.cache.record_identity(VIEW_MS, vec!["db".to_string()]);
+        let generation = rig.cache.generation();
+        assert!(published(rig.cache.store(
+            key("qa"),
+            entry.clone(),
+            generation
+        )));
+        assert!(published(rig.cache.store(
+            key("qb"),
+            entry.clone(),
+            generation
+        )));
+        let counters = rig.cache.snapshot();
 
-        match preview_range(&r.cache, &request("qa", p.clone())) {
+        match preview_range(&rig.cache, &request("qa", range.clone())) {
             RangePreview::Hit { tail } => {
                 assert_eq!(tail.start_ms, c1 + step, "the tail starts after c1");
-                assert_eq!(tail.end_ms, p.end_ms);
+                assert_eq!(tail.end_ms, range.end_ms);
             }
             other => panic!("a hit: {other:?}"),
         }
         assert_eq!(
-            preview_range(&r.cache, &request("qa", params(0, c1, step))),
+            preview_range(&rig.cache, &request("qa", params(0, c1, step))),
             RangePreview::Covered,
             "a range ending at c1 is covered"
         );
-        assert_eq!(r.cache.snapshot(), counters, "no counter moved");
+        assert_eq!(rig.cache.snapshot(), counters, "no counter moved");
 
-        assert!(published(r.cache.store(k("qc"), e.clone(), g)));
-        assert!(r.cache.lookup(&k("qa")).is_none(), "A, the oldest, evicted");
-        assert!(r.cache.lookup(&k("qb")).is_some(), "B kept");
+        assert!(published(rig.cache.store(
+            key("qc"),
+            entry.clone(),
+            generation
+        )));
+        assert!(
+            rig.cache.lookup(&key("qa")).is_none(),
+            "A, the oldest, evicted"
+        );
+        assert!(rig.cache.lookup(&key("qb")).is_some(), "B kept");
     }
 
     /// **T6-4** (issue #989 step 6.1), read_cache.rs's site S33: one level's

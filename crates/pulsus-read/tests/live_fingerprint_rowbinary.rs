@@ -506,7 +506,7 @@ async fn every_fingerprint_row_struct_round_trips_the_uint128_column() {
         rows.into_iter().map(|r| r.fingerprint).collect(),
     );
 
-    // --- crates/pulsus-read/src/metrics/sample_rows.rs (4) ------------
+    // --- crates/pulsus-read/src/metrics/sample_rows.rs (2) ------------
     let rows: Vec<sample_rows::SampleRow> = read_all(
         &client,
         "metrics::SampleRow",
@@ -518,20 +518,6 @@ async fn every_fingerprint_row_struct_round_trips_the_uint128_column() {
     .await;
     assert_the_four_boundary_values(
         "metrics::sample_rows::SampleRow",
-        rows.into_iter().map(|r| r.fingerprint).collect(),
-    );
-
-    let rows: Vec<sample_rows::MultiSampleRow> = read_all(
-        &client,
-        "MultiSampleRow",
-        &format!(
-            "SELECT fingerprint, unix_milli, value FROM metric_samples \
-             WHERE fingerprint IN ({fps}) ORDER BY fingerprint"
-        ),
-    )
-    .await;
-    assert_the_four_boundary_values(
-        "MultiSampleRow",
         rows.into_iter().map(|r| r.fingerprint).collect(),
     );
 
@@ -550,20 +536,6 @@ async fn every_fingerprint_row_struct_round_trips_the_uint128_column() {
     .await;
     assert_the_four_boundary_values(
         "HistSampleRow",
-        rows.into_iter().map(|r| r.fingerprint).collect(),
-    );
-
-    let rows: Vec<sample_rows::MultiHistSampleRow> = read_all(
-        &client,
-        "MultiHistSampleRow",
-        &format!(
-            "SELECT fingerprint, unix_milli, {HIST_COLUMNS} \
-             FROM metric_hist_samples WHERE fingerprint IN ({fps}) ORDER BY fingerprint"
-        ),
-    )
-    .await;
-    assert_the_four_boundary_values(
-        "MultiHistSampleRow",
         rows.into_iter().map(|r| r.fingerprint).collect(),
     );
 
@@ -891,8 +863,7 @@ async fn a_list_of_100000_fingerprints_is_admitted() {
         100,
     );
     assert!(sql.is_ok(), "sample_fetch_multi builds: {sql:?}");
-    let samples =
-        try_read_all::<sample_rows::MultiSampleRow>(&client, &sql.unwrap(), &settings).await;
+    let samples = try_read_all::<sample_rows::SampleRow>(&client, &sql.unwrap(), &settings).await;
     assert!(samples.is_ok(), "sample_fetch_multi: {samples:?}");
     assert!(samples.unwrap().is_empty(), "sample_fetch_multi: zero rows");
 
