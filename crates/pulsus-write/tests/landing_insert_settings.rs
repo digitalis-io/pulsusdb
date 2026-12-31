@@ -44,7 +44,7 @@ async fn the_production_inserter_sends_the_landing_settings_on_the_wire() {
             .expect("connect to the mock"),
     );
     let inserter = ChBlockInserter::new(client);
-    let rows = vec![OneCol { v: 7 }];
+    let rows = vec![OneCol { value: 7 }];
 
     BlockInserter::<OneCol>::insert_with(&inserter, "t", &rows, &landing_settings())
         .await
@@ -132,7 +132,7 @@ async fn the_calls_settings_win_over_the_inserters_own() {
             .set("insert_deduplication_token", "inserter-wide")
             .set("log_comment", "from the inserter"),
     );
-    let rows = vec![OneCol { v: 7 }];
+    let rows = vec![OneCol { value: 7 }];
 
     BlockInserter::<OneCol>::insert_with(&inserter, "t", &rows, &landing_settings())
         .await
@@ -176,7 +176,7 @@ async fn a_server_exception_after_the_block_was_sent_is_uncertain() {
     let client = ChClient::new(mock.conn_config())
         .await
         .expect("connect to the mock");
-    let rows = vec![OneCol { v: 7 }];
+    let rows = vec![OneCol { value: 7 }];
 
     let err = client
         .insert_block_with("t", &rows, &landing_settings())
@@ -210,7 +210,7 @@ async fn an_insert_read_whole_and_never_answered_is_uncertain() {
         let client = ChClient::new(mock.conn_config())
             .await
             .expect("connect to the mock");
-        let block: Vec<OneCol> = (0..rows).map(|v| OneCol { v }).collect();
+        let block: Vec<OneCol> = (0..rows).map(|value| OneCol { value }).collect();
         let err = client
             .insert_block_with("t", &block, &landing_settings())
             .await
@@ -253,7 +253,7 @@ async fn a_retryable_failure_before_the_block_was_sent_keeps_its_own_class() {
     let client = ChClient::new(mock.conn_config())
         .await
         .expect("connect to the mock");
-    let rows = vec![OneCol { v: 7 }];
+    let rows = vec![OneCol { value: 7 }];
 
     let err = client
         .insert_block_with("t", &rows, &landing_settings())
@@ -295,7 +295,7 @@ async fn a_client_deadline_during_the_metadata_read_is_a_pre_send_failure() {
     let client = ChClient::new(mock.conn_config_with_timeout(Duration::from_millis(400)))
         .await
         .expect("connect to the mock");
-    let rows = vec![OneCol { v: 7 }];
+    let rows = vec![OneCol { value: 7 }];
 
     let err = client
         .insert_block_with("t", &rows, &landing_settings())
@@ -341,12 +341,12 @@ async fn an_insert_whose_connection_is_refused_was_never_sent() {
             .await
             .expect("connect to the mock");
         client
-            .insert_block_with("t", &[OneCol { v: 7 }], &landing_settings())
+            .insert_block_with("t", &[OneCol { value: 7 }], &landing_settings())
             .await
             .expect("the first insert is stored");
         drop(mock);
 
-        let block: Vec<OneCol> = (0..rows).map(|v| OneCol { v }).collect();
+        let block: Vec<OneCol> = (0..rows).map(|value| OneCol { value }).collect();
         let err = client
             .insert_block_with("t", &block, &landing_settings())
             .await
@@ -368,7 +368,7 @@ async fn a_client_deadline_after_the_insert_was_opened_is_uncertain() {
     let client = ChClient::new(mock.conn_config_with_timeout(Duration::from_millis(400)))
         .await
         .expect("connect to the mock");
-    let rows = vec![OneCol { v: 7 }];
+    let rows = vec![OneCol { value: 7 }];
 
     let err = client
         .insert_block_with("t", &rows, &landing_settings())
@@ -583,7 +583,7 @@ async fn the_production_inserter_sends_the_trace_landing_settings_on_the_wire() 
     // all. Whatever query parameters this request carries are the driver's
     // own plus the two the client pins for every insert it makes.
     let bare = ChBlockInserter::new(client.clone());
-    BlockInserter::<OneCol>::insert_with(&bare, "t", &[OneCol { v: 1 }], &QuerySettings::new())
+    BlockInserter::<OneCol>::insert_with(&bare, "t", &[OneCol { value: 1 }], &QuerySettings::new())
         .await
         .expect("the mock answers the insert with a 200");
     let baseline_keys = param_keys(&mock.insert_request().target);
@@ -592,9 +592,14 @@ async fn the_production_inserter_sends_the_trace_landing_settings_on_the_wire() 
     let token = "tok-trace-1";
     let expected = QuerySettings::trace_landing_insert(token, cfg.trace_landing_max_rows);
     let inserter = ChBlockInserter::new(client);
-    BlockInserter::<OneCol>::insert_with(&inserter, "trace_landing", &[OneCol { v: 7 }], &expected)
-        .await
-        .expect("the mock answers the insert with a 200");
+    BlockInserter::<OneCol>::insert_with(
+        &inserter,
+        "trace_landing",
+        &[OneCol { value: 7 }],
+        &expected,
+    )
+    .await
+    .expect("the mock answers the insert with a 200");
     let insert = mock
         .requests()
         .into_iter()

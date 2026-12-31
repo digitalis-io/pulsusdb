@@ -43,7 +43,8 @@ use pulsus_clickhouse::{ChConnConfig, ChProto, Row};
 /// client's own schema check passes.
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub struct OneCol {
-    pub v: u64,
+    #[serde(rename = "v")]
+    pub value: u64,
 }
 
 /// What the mock answers the `INSERT` request with.
@@ -78,12 +79,12 @@ pub enum DescribeAnswer {
 }
 
 /// LEB128, which is what RowBinary uses for string lengths.
-fn varint(mut n: usize) -> Vec<u8> {
+fn varint(mut value: usize) -> Vec<u8> {
     let mut out = Vec::new();
     loop {
-        let byte = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
             out.push(byte);
             return out;
         }

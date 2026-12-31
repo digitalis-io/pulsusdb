@@ -150,11 +150,11 @@ impl Unframing {
             match chunk {
                 Some(Ok(chunk)) if chunk.is_empty() => {}
                 Some(Ok(chunk)) => {
-                    let n = chunk.len() as u64;
-                    if n > self.remaining {
+                    let length = chunk.len() as u64;
+                    if length > self.remaining {
                         return Some(Err(self.fail(EXTRA_MESSAGE)));
                     }
-                    self.remaining -= n;
+                    self.remaining -= length;
                     return Some(Ok(chunk));
                 }
                 Some(Err(e)) => {
@@ -322,11 +322,11 @@ fn trailers_only(code: i32, message: &str) -> Response {
 pub(crate) fn encode_message(message: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(message.len());
-    for &b in message.as_bytes() {
-        if (0x20..=0x7E).contains(&b) && b != b'%' {
-            out.push(char::from(b));
+    for &byte in message.as_bytes() {
+        if (0x20..=0x7E).contains(&byte) && byte != b'%' {
+            out.push(char::from(byte));
         } else {
-            let _ = write!(out, "%{b:02X}");
+            let _ = write!(out, "%{byte:02X}");
         }
     }
     out

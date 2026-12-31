@@ -1216,10 +1216,10 @@ mod tests {
     #[test]
     fn two_minted_tokens_differ_and_are_version_7_uuids() {
         let mut rng = XorShift64::seeded();
-        let a = mint_landing_token(&mut rng);
-        let b = mint_landing_token(&mut rng);
-        assert_ne!(a, b, "two sealed blocks must not share a token");
-        for token in [&a, &b] {
+        let first = mint_landing_token(&mut rng);
+        let second = mint_landing_token(&mut rng);
+        assert_ne!(first, second, "two sealed blocks must not share a token");
+        for token in [&first, &second] {
             assert_eq!(token.len(), 36, "canonical hyphenated form: {token}");
             let bytes = token.as_bytes();
             assert_eq!(bytes[8], b'-');

@@ -156,12 +156,12 @@ fn the_chart_exposes_the_lookback_and_not_the_tuning_caps() {
 /// nested `properties`.
 fn schema_key_paths(node: &serde_norway::Value, prefix: &str, out: &mut BTreeSet<String>) {
     if let Some(props) = node.get("properties").and_then(|p| p.as_mapping()) {
-        for (k, child) in props {
-            let k = k.as_str().expect("schema property names are strings");
+        for (key, child) in props {
+            let key = key.as_str().expect("schema property names are strings");
             let path = if prefix.is_empty() {
-                k.to_string()
+                key.to_string()
             } else {
-                format!("{prefix}.{k}")
+                format!("{prefix}.{key}")
             };
             out.insert(path.clone());
             schema_key_paths(child, &path, out);
@@ -210,20 +210,24 @@ const CHART_OWNED_DEFAULTS: &[(&str, &str)] = &[("clickhouse.server", "")];
 /// its own, so a drifted key is named.
 #[test]
 fn every_chart_config_key_is_a_binary_key_at_the_binary_default() {
-    fn leaves(prefix: &str, v: &serde_norway::Value, out: &mut Vec<(String, serde_norway::Value)>) {
-        match v.as_mapping() {
-            Some(m) if !m.is_empty() => {
-                for (k, child) in m {
-                    let k = k.as_str().expect("string key");
+    fn leaves(
+        prefix: &str,
+        value: &serde_norway::Value,
+        out: &mut Vec<(String, serde_norway::Value)>,
+    ) {
+        match value.as_mapping() {
+            Some(map) if !map.is_empty() => {
+                for (key, child) in map {
+                    let key = key.as_str().expect("string key");
                     let path = if prefix.is_empty() {
-                        k.to_string()
+                        key.to_string()
                     } else {
-                        format!("{prefix}.{k}")
+                        format!("{prefix}.{key}")
                     };
                     leaves(&path, child, out);
                 }
             }
-            _ => out.push((prefix.to_string(), v.clone())),
+            _ => out.push((prefix.to_string(), value.clone())),
         }
     }
     let mut all = Vec::new();
@@ -334,17 +338,17 @@ fn the_chart_readme_values_table_matches_values_yaml() {
     );
     // Every values.yaml leaf lies under a named key (`a.*` names a's subtree).
     let mut leaves = Vec::new();
-    fn walk(prefix: &str, v: &serde_norway::Value, out: &mut Vec<String>) {
-        match v.as_mapping() {
-            Some(m) if !m.is_empty() => {
-                for (k, child) in m {
-                    let k = k.as_str().unwrap();
-                    let p = if prefix.is_empty() {
-                        k.to_string()
+    fn walk(prefix: &str, value: &serde_norway::Value, out: &mut Vec<String>) {
+        match value.as_mapping() {
+            Some(map) if !map.is_empty() => {
+                for (key, child) in map {
+                    let key = key.as_str().unwrap();
+                    let path = if prefix.is_empty() {
+                        key.to_string()
                     } else {
-                        format!("{prefix}.{k}")
+                        format!("{prefix}.{key}")
                     };
-                    walk(&p, child, out);
+                    walk(&path, child, out);
                 }
             }
             _ => out.push(prefix.to_string()),
@@ -418,19 +422,19 @@ fn every_mode_the_chart_passes_is_one_the_binary_accepts() {
 fn schema_accepts(
     root: &serde_norway::Value,
     node: &serde_norway::Value,
-    v: &serde_norway::Value,
+    value: &serde_norway::Value,
 ) -> bool {
     use serde_norway::Value as V;
     let map = node.as_mapping().expect("a schema node is a mapping");
-    for (k, rule) in map {
-        let ok = match k.as_str().expect("keyword") {
+    for (keyword, rule) in map {
+        let ok = match keyword.as_str().expect("keyword") {
             "description" | "$comment" => true,
             "$ref" => {
                 let name = rule
                     .as_str()
                     .and_then(|r| r.strip_prefix("#/definitions/"))
                     .expect("a local definition");
-                schema_accepts(root, get(root, &["definitions", name]), v)
+                schema_accepts(root, get(root, &["definitions", name]), value)
             }
             "type" => {
                 let types: Vec<&str> = match rule {
@@ -438,33 +442,33 @@ fn schema_accepts(
                     V::Sequence(ts) => ts.iter().filter_map(|t| t.as_str()).collect(),
                     _ => panic!("type is a string or a list"),
                 };
-                types.iter().any(|t| match *t {
-                    "null" => v.is_null(),
-                    "boolean" => v.is_bool(),
-                    "string" => v.is_string(),
-                    "integer" => v.is_i64() || v.is_u64(),
-                    "number" => v.is_number(),
-                    "array" => v.is_sequence(),
-                    "object" => v.is_mapping(),
+                types.iter().any(|kind| match *kind {
+                    "null" => value.is_null(),
+                    "boolean" => value.is_bool(),
+                    "string" => value.is_string(),
+                    "integer" => value.is_i64() || value.is_u64(),
+                    "number" => value.is_number(),
+                    "array" => value.is_sequence(),
+                    "object" => value.is_mapping(),
                     other => panic!("type {other}"),
                 })
             }
-            "enum" => rule.as_sequence().expect("enum list").contains(v),
-            "const" => rule == v,
-            "minItems" => v
+            "enum" => rule.as_sequence().expect("enum list").contains(value),
+            "const" => rule == value,
+            "minItems" => value
                 .as_sequence()
                 .is_none_or(|xs| xs.len() as u64 >= rule.as_u64().unwrap()),
             "if" => {
-                !schema_accepts(root, rule, v)
-                    || node.get("then").is_none_or(|t| schema_accepts(root, t, v))
+                !schema_accepts(root, rule, value)
+                    || node.get("then").is_none_or(|t| schema_accepts(root, t, value))
             }
             "then" => true,
-            "minimum" => v.as_f64().is_none_or(|x| x >= rule.as_f64().unwrap()),
-            "maximum" => v.as_f64().is_none_or(|x| x <= rule.as_f64().unwrap()),
-            "minLength" => v
+            "minimum" => value.as_f64().is_none_or(|x| x >= rule.as_f64().unwrap()),
+            "maximum" => value.as_f64().is_none_or(|x| x <= rule.as_f64().unwrap()),
+            "minLength" => value
                 .as_str()
                 .is_none_or(|s| s.chars().count() as u64 >= rule.as_u64().unwrap()),
-            "pattern" => v.as_str().is_none_or(|s| {
+            "pattern" => value.as_str().is_none_or(|given| {
                 thread_local! {
                     static COMPILED: std::cell::RefCell<std::collections::HashMap<String, regex::Regex>> =
                         Default::default();
@@ -474,19 +478,19 @@ fn schema_accepts(
                     c.borrow_mut()
                         .entry(text.to_string())
                         .or_insert_with(|| regex::Regex::new(text).expect("pattern"))
-                        .is_match(s)
+                        .is_match(given)
                 })
             }),
-            "items" => v
+            "items" => value
                 .as_sequence()
                 .is_none_or(|xs| xs.iter().all(|x| schema_accepts(root, rule, x))),
-            "required" => v.as_mapping().is_none_or(|m| {
+            "required" => value.as_mapping().is_none_or(|m| {
                 rule.as_sequence()
                     .unwrap()
                     .iter()
                     .all(|r| m.contains_key(r))
             }),
-            "properties" => v.as_mapping().is_none_or(|m| {
+            "properties" => value.as_mapping().is_none_or(|m| {
                 m.iter().all(|(key, x)| match rule.get(key) {
                     Some(p) => schema_accepts(root, p, x),
                     None => true,
@@ -494,7 +498,7 @@ fn schema_accepts(
             }),
             "additionalProperties" => {
                 assert_eq!(rule.as_bool(), Some(false), "only a closed object is read");
-                v.as_mapping().is_none_or(|m| {
+                value.as_mapping().is_none_or(|m| {
                     let props = node.get("properties").and_then(|p| p.as_mapping());
                     m.keys()
                         .all(|key| props.is_some_and(|p| p.contains_key(key)))
@@ -517,12 +521,12 @@ fn schema_leaves<'a>(
     out: &mut Vec<(String, &'a serde_norway::Value)>,
 ) {
     let props = node.get("properties").and_then(|p| p.as_mapping());
-    for (k, child) in props.into_iter().flatten() {
-        let k = k.as_str().unwrap();
+    for (key, child) in props.into_iter().flatten() {
+        let key = key.as_str().unwrap();
         let path = if prefix.is_empty() {
-            k.to_string()
+            key.to_string()
         } else {
-            format!("{prefix}.{k}")
+            format!("{prefix}.{key}")
         };
         if child.get("properties").is_some() {
             schema_leaves(child, &path, out);
@@ -550,9 +554,9 @@ fn probes() -> Vec<serde_norway::Value> {
 fn with_value(
     doc: &serde_norway::Value,
     path: &str,
-    v: &serde_norway::Value,
+    value: &serde_norway::Value,
 ) -> serde_norway::Value {
-    let v = v.clone();
+    let value = value.clone();
     let mut doc = doc.clone();
     let steps: Vec<&str> = path.split('.').collect();
     let mut cur = &mut doc;
@@ -565,14 +569,18 @@ fn with_value(
     }
     cur.as_mapping_mut()
         .expect("a mapping")
-        .insert((*steps.last().unwrap()).into(), v);
+        .insert((*steps.last().unwrap()).into(), value);
     doc
 }
 
 /// The server's verdict on one changed key: its defaults with that key set,
 /// parsed and validated, with the server's message when it refuses.
-fn server_verdict(path: &str, v: &serde_norway::Value) -> Result<(), String> {
-    let doc = with_value(&serde_norway::Value::Mapping(Default::default()), path, v);
+fn server_verdict(path: &str, value: &serde_norway::Value) -> Result<(), String> {
+    let doc = with_value(
+        &serde_norway::Value::Mapping(Default::default()),
+        path,
+        value,
+    );
     let mut cfg = serde_norway::from_value::<Config>(doc).map_err(|e| e.to_string())?;
     // The queue must hold the largest push (issue #1107), and a schema cannot
     // compare two keys: whichever is probed, the other is set to allow it.
@@ -633,11 +641,11 @@ const TRIMMED_DEFINITIONS: &[&str] = &[
 /// Unicode white space; the schema refuses it, which is the stricter side.
 const PAD: &str = r"[\t\n\v\f\r ]*";
 
-fn int(x: i128) -> serde_norway::Value {
-    if x < 0 {
-        (x as i64).into()
+fn int(number: i128) -> serde_norway::Value {
+    if number < 0 {
+        (number as i64).into()
     } else {
-        (x as u64).into()
+        (number as u64).into()
     }
 }
 
@@ -742,9 +750,9 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
         out: &mut Vec<serde_norway::Value>,
     ) {
         let node = resolve(root, node);
-        if let Some(m) = node.as_mapping() {
-            for (k, child) in m {
-                match k.as_str() {
+        if let Some(map) = node.as_mapping() {
+            for (key, child) in map {
+                match key.as_str() {
                     Some("enum") => out.extend(child.as_sequence().into_iter().flatten().cloned()),
                     Some("const") => out.push(child.clone()),
                     _ => members(root, child, out),
@@ -783,11 +791,11 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
         // The schema's own integer bounds, and the values one beyond them.
         let node = resolve(&schema, leaf_node(config_schema, path));
         for key in ["minimum", "maximum"] {
-            if let Some(m) = node
+            if let Some(limit) = node
                 .get(key)
                 .and_then(|m| m.as_i64().map(i128::from).or(m.as_u64().map(i128::from)))
             {
-                for x in [m - 1, m, m + 1] {
+                for x in [limit - 1, limit, limit + 1] {
                     if x >= i64::MIN as i128 && x <= u64::MAX as i128 {
                         candidates.push(int(x));
                     }
@@ -834,28 +842,28 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
         for probe in LEADING_ZERO_PROBES {
             reverse.push(serde_norway::Value::String(probe.to_string()));
         }
-        for v in candidates {
-            if schema_accepts(&schema, config_schema, &with_value(&values, path, &v))
-                && !server_accepts(path, &v)
+        for value in candidates {
+            if schema_accepts(&schema, config_schema, &with_value(&values, path, &value))
+                && !server_accepts(path, &value)
             {
                 refused.push(format!(
                     "{path} = {}",
-                    serde_norway::to_string(&v).unwrap().trim()
+                    serde_norway::to_string(&value).unwrap().trim()
                 ));
             }
         }
-        for v in reverse {
+        for value in reverse {
             // `null` never reaches the schema: the chart tool deletes a key
             // set to `null` before it validates. A byte size above 2^53 - 1
             // is refused by decision (`byteSize`).
-            let over_safe = serde_norway::from_value::<pulsus_config::ByteSize>(v.clone())
+            let over_safe = serde_norway::from_value::<pulsus_config::ByteSize>(value.clone())
                 .is_ok_and(|b| b.0 > JSON_SAFE_MAX);
-            if !v.is_null()
+            if !value.is_null()
                 && !over_safe
-                && server_accepts(path, &v)
-                && !schema_accepts(&schema, config_schema, &with_value(&values, path, &v))
+                && server_accepts(path, &value)
+                && !schema_accepts(&schema, config_schema, &with_value(&values, path, &value))
             {
-                rejected.push((path.clone(), v));
+                rejected.push((path.clone(), value));
             }
         }
     }
@@ -922,16 +930,16 @@ fn the_chart_holds_the_documented_log_rollup_resolution_boundaries() {
         if grammar != "log rollup resolution" {
             continue;
         }
-        for v in rows {
+        for value in rows {
             let doc = with_value(
                 &values,
                 "log_rollup_resolution",
-                &serde_norway::Value::String(v.clone()),
+                &serde_norway::Value::String(value.clone()),
             );
             assert_eq!(
                 schema_accepts(&schema, config_schema, &doc),
                 accepted,
-                "the chart schema at {v:?}"
+                "the chart schema at {value:?}"
             );
             checked += 1;
         }
@@ -954,31 +962,33 @@ const RENDER_REWRITES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-fn leaf_map(v: &serde_norway::Value) -> std::collections::BTreeMap<String, serde_norway::Value> {
+fn leaf_map(
+    value: &serde_norway::Value,
+) -> std::collections::BTreeMap<String, serde_norway::Value> {
     fn walk(
         prefix: &str,
-        v: &serde_norway::Value,
+        value: &serde_norway::Value,
         out: &mut std::collections::BTreeMap<String, serde_norway::Value>,
     ) {
-        match v.as_mapping() {
-            Some(m) if !m.is_empty() => {
-                for (k, child) in m {
-                    let k = k.as_str().unwrap();
-                    let p = if prefix.is_empty() {
-                        k.to_string()
+        match value.as_mapping() {
+            Some(map) if !map.is_empty() => {
+                for (key, child) in map {
+                    let key = key.as_str().unwrap();
+                    let path = if prefix.is_empty() {
+                        key.to_string()
                     } else {
-                        format!("{prefix}.{k}")
+                        format!("{prefix}.{key}")
                     };
-                    walk(&p, child, out);
+                    walk(&path, child, out);
                 }
             }
             _ => {
-                out.insert(prefix.to_string(), v.clone());
+                out.insert(prefix.to_string(), value.clone());
             }
         }
     }
     let mut out = std::collections::BTreeMap::new();
-    walk("", v, &mut out);
+    walk("", value, &mut out);
     out
 }
 
@@ -997,9 +1007,10 @@ fn the_rendered_config_is_values_yaml_with_the_listed_rewrites() {
                 <serde_norway::Value as serde::Deserialize>::deserialize(d)
                     .expect("a YAML document")
             })
-            .find(|d| {
-                d.get("kind").and_then(|k| k.as_str()) == Some("ConfigMap")
-                    && d.get("metadata")
+            .find(|document| {
+                document.get("kind").and_then(|k| k.as_str()) == Some("ConfigMap")
+                    && document
+                        .get("metadata")
                         .and_then(|m| m.get("name"))
                         .and_then(|n| n.as_str())
                         == Some("pulsusdb-config")
@@ -1075,10 +1086,10 @@ fn chart_prose() -> Vec<(String, String)> {
                 prose.push('\n');
             }
             for line in text.lines() {
-                if let Some((_, c)) = line.split_once("# ")
+                if let Some((_, comment)) = line.split_once("# ")
                     && line.trim_start().starts_with('#')
                 {
-                    prose.push_str(c);
+                    prose.push_str(comment);
                     prose.push('\n');
                 }
             }
@@ -1244,25 +1255,29 @@ const JSON_SAFE_MAX: u64 = 9_007_199_254_740_991;
 /// A regex (no anchors, no leading zeros) for the decimal integers `1..=hi`.
 fn count_regex(hi: u64) -> String {
     // Equal-length digit strings a <= b (leading zeros allowed).
-    fn same_len(a: &str, b: &str) -> Vec<String> {
-        if a == b {
-            return vec![a.to_string()];
+    fn same_len(low: &str, high: &str) -> Vec<String> {
+        if low == high {
+            return vec![low.to_string()];
         }
-        let i = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-        let (p, ra, rb) = (&a[..i], &a[i..], &b[i..]);
-        let n = ra.len();
-        if n == 1 {
-            return vec![format!("{p}[{ra}-{rb}]")];
+        let i = low
+            .bytes()
+            .zip(high.bytes())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let (prefix, ra, rb) = (&low[..i], &low[i..], &high[i..]);
+        let width = ra.len();
+        if width == 1 {
+            return vec![format!("{prefix}[{ra}-{rb}]")];
         }
         if ra.bytes().all(|c| c == b'0') && rb.bytes().all(|c| c == b'9') {
-            return vec![format!("{p}[0-9]{{{n}}}")];
+            return vec![format!("{prefix}[0-9]{{{width}}}")];
         }
-        let tail = n - 1;
-        let any = |t: usize| {
-            if t == 1 {
+        let tail = width - 1;
+        let any = |count: usize| {
+            if count == 1 {
                 "[0-9]".to_string()
             } else {
-                format!("[0-9]{{{t}}}")
+                format!("[0-9]{{{count}}}")
             }
         };
         let mut out = Vec::new();
@@ -1271,7 +1286,7 @@ fn count_regex(hi: u64) -> String {
             fa
         } else {
             for x in same_len(&ra[1..], &"9".repeat(tail)) {
-                out.push(format!("{p}{}{x}", &ra[..1]));
+                out.push(format!("{prefix}{}{x}", &ra[..1]));
             }
             fa + 1
         };
@@ -1286,11 +1301,11 @@ fn count_regex(hi: u64) -> String {
             } else {
                 format!("[{lo_first}-{hi_first}]")
             };
-            out.push(format!("{p}{class}{}", any(tail)));
+            out.push(format!("{prefix}{class}{}", any(tail)));
         }
         if !rb[1..].bytes().all(|c| c == b'9') {
             for x in same_len(&"0".repeat(tail), &rb[1..]) {
-                out.push(format!("{p}{}{x}", &rb[..1]));
+                out.push(format!("{prefix}{}{x}", &rb[..1]));
             }
         }
         out
@@ -1300,11 +1315,11 @@ fn count_regex(hi: u64) -> String {
     let mut digits = 1u32;
     while lo <= hi {
         let top = hi.min(10u64.saturating_pow(digits).saturating_sub(1));
-        let a = lo.to_string();
-        let b = top.to_string();
+        let first = lo.to_string();
+        let last = top.to_string();
         // A range of one digit count whose first digits differ splits as for
         // equal-length strings; `lo` has no leading zero by construction.
-        parts.extend(same_len(&a, &b));
+        parts.extend(same_len(&first, &last));
         lo = top + 1;
         digits += 1;
     }
@@ -1384,16 +1399,16 @@ fn every_byte_size_definition_is_bounded_by_its_ceiling() {
 /// No `maximum` anywhere in the schema exceeds 2^53 - 1.
 #[test]
 fn every_schema_maximum_is_a_json_safe_integer() {
-    fn walk(v: &serde_norway::Value, path: &str, out: &mut Vec<String>) {
-        if let Some(m) = v.as_mapping() {
-            for (k, child) in m {
-                let k = k.as_str().unwrap_or("?");
-                if k == "maximum" && child.as_u64().is_none_or(|x| x > JSON_SAFE_MAX) {
+    fn walk(value: &serde_norway::Value, path: &str, out: &mut Vec<String>) {
+        if let Some(map) = value.as_mapping() {
+            for (key, child) in map {
+                let key = key.as_str().unwrap_or("?");
+                if key == "maximum" && child.as_u64().is_none_or(|x| x > JSON_SAFE_MAX) {
                     out.push(format!("{path}: {child:?}"));
                 }
-                walk(child, &format!("{path}/{k}"), out);
+                walk(child, &format!("{path}/{key}"), out);
             }
-        } else if let Some(xs) = v.as_sequence() {
+        } else if let Some(xs) = value.as_sequence() {
             for (i, x) in xs.iter().enumerate() {
                 walk(x, &format!("{path}/{i}"), out);
             }
@@ -1430,16 +1445,16 @@ fn every_config_object_in_the_schema_is_closed() {
         let node = resolve(root, node);
         if node.get("properties").is_some() {
             out.push((path.to_string(), node));
-            for (k, child) in node.get("properties").unwrap().as_mapping().unwrap() {
-                let k = k.as_str().unwrap();
-                let p = if path.is_empty() {
-                    k.to_string()
+            for (key, child) in node.get("properties").unwrap().as_mapping().unwrap() {
+                let key = key.as_str().unwrap();
+                let child_path = if path.is_empty() {
+                    key.to_string()
                 } else {
-                    format!("{path}.{k}")
+                    format!("{path}.{key}")
                 };
-                objects(root, child, &p, out);
+                objects(root, child, &child_path, out);
                 if let Some(items) = child.get("items") {
-                    objects(root, items, &format!("{p}[]"), out);
+                    objects(root, items, &format!("{child_path}[]"), out);
                 }
             }
         }
@@ -1463,13 +1478,17 @@ fn every_config_object_in_the_schema_is_closed() {
         } else {
             format!("{path}.zz_unknown")
         };
-        let v = serde_norway::Value::from(1u64);
+        let value = serde_norway::Value::from(1u64);
         assert!(
-            !schema_accepts(&schema, config_schema, &with_value(&values, &member, &v)),
+            !schema_accepts(
+                &schema,
+                config_schema,
+                &with_value(&values, &member, &value)
+            ),
             "the schema accepts an extra member in {path:?}"
         );
         assert!(
-            !server_accepts(&member, &v),
+            !server_accepts(&member, &value),
             "the server accepts an extra member in {path:?}"
         );
     }

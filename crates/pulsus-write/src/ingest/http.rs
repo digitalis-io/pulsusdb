@@ -562,15 +562,15 @@ fn profiles_too_large(what: &str, max_body_bytes: u64) -> Response {
 /// A byte count as the reference's byte humanizer writes it: SI units, one
 /// decimal below 10 and none from 10 (`268435456` is `268 MB`, `1000` is
 /// `1.0 kB`), and a count below 10 in bytes.
-pub fn humanize_bytes(n: u64) -> String {
+pub fn humanize_bytes(bytes: u64) -> String {
     const SIZES: [&str; 7] = ["B", "kB", "MB", "GB", "TB", "PB", "EB"];
-    if n < 10 {
-        return format!("{n} B");
+    if bytes < 10 {
+        return format!("{bytes} B");
     }
     let base = 1000f64;
-    let e = ((n as f64).ln() / base.ln()).floor();
-    let suffix = SIZES[(e as usize).min(SIZES.len() - 1)];
-    let val = ((n as f64) / base.powf(e) * 10.0 + 0.5).floor() / 10.0;
+    let exponent = ((bytes as f64).ln() / base.ln()).floor();
+    let suffix = SIZES[(exponent as usize).min(SIZES.len() - 1)];
+    let val = ((bytes as f64) / base.powf(exponent) * 10.0 + 0.5).floor() / 10.0;
     if val < 10.0 {
         format!("{val:.1} {suffix}")
     } else {
@@ -1091,7 +1091,7 @@ fn otlp_data_point_count(request: &ExportMetricsServiceRequest) -> u64 {
         .iter()
         .flat_map(|r| &r.scope_metrics)
         .flat_map(|s| &s.metrics)
-        .map(|m| match &m.data {
+        .map(|metric| match &metric.data {
             Some(Data::Gauge(d)) => d.data_points.len(),
             Some(Data::Sum(d)) => d.data_points.len(),
             Some(Data::Histogram(d)) => d.data_points.len(),
@@ -3514,10 +3514,10 @@ mod tests {
         let total = MAX_EXPANDED_BYTES / 64 + MAX_SAMPLES_PER_SERIES;
         let series_count = total.div_ceil(MAX_SAMPLES_PER_SERIES);
         let timeseries: Vec<TimeSeries> = (0..series_count)
-            .map(|s| TimeSeries {
+            .map(|series| TimeSeries {
                 labels: vec![Label {
                     name: "__name__".to_string(),
-                    value: format!("m{s}"),
+                    value: format!("m{series}"),
                 }],
                 samples: vec![
                     Sample {
@@ -3952,9 +3952,10 @@ mod tests {
     #[tokio::test]
     async fn every_loki_push_error_carries_content_type_and_nosniff() {
         fn container_of(res: &Response) -> (Option<String>, Option<String>) {
-            let h = res.headers();
+            let headers = res.headers();
             let get = |n: &str| {
-                h.get(n)
+                headers
+                    .get(n)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_ascii_lowercase)
             };

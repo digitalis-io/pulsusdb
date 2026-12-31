@@ -243,14 +243,14 @@ fn http_get(port: u16, path: &str) -> HttpResponse {
     http_request_with(port, "GET", path, None, &[], &[]).expect("request reachable")
 }
 
-fn urlencode(s: &str) -> String {
+fn urlencode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        match b {
+    for byte in text.bytes() {
+        match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
+                out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
     out
@@ -477,7 +477,8 @@ fn push_metrics(port: u16, body: &[u8], extra: &[(&str, &str)]) -> HttpResponse 
 
 #[derive(Debug, Row, serde::Serialize, serde::Deserialize)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 #[derive(Debug, Row, serde::Serialize, serde::Deserialize)]
@@ -521,7 +522,7 @@ async fn scalar(client: &ChClient, sql: &str) -> u64 {
     collect::<CountRow>(client, sql)
         .await
         .first()
-        .map(|r| r.n)
+        .map(|r| r.count)
         .unwrap_or(0)
 }
 
@@ -569,8 +570,8 @@ fn instant_value(port: u16, query: &str, at_ms: i64) -> String {
 /// The `value[1]` of a result carrying exactly one series, or `None` while
 /// the result is still empty.
 fn single_value(body: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let result = v.get("data")?.get("result")?.as_array()?;
+    let answer: serde_json::Value = serde_json::from_str(body).ok()?;
+    let result = answer.get("data")?.get("result")?.as_array()?;
     if result.len() != 1 {
         return None;
     }
@@ -588,8 +589,11 @@ fn series_count(port: u16, query: &str, at_ms: i64) -> usize {
     );
     let response = http_get(port, &path);
     assert_eq!(response.status, 200, "{query}: {}", response.body);
-    let v: serde_json::Value = serde_json::from_str(&response.body).expect("JSON body");
-    v["data"]["result"].as_array().map(Vec::len).unwrap_or(0)
+    let answer: serde_json::Value = serde_json::from_str(&response.body).expect("JSON body");
+    answer["data"]["result"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------
@@ -1091,9 +1095,9 @@ async fn a_concurrent_descriptor_race_leaves_one_visible_row() {
             push_metrics(DESCRIPTOR_RACE_PORT, &body, &[]).status
         }));
     }
-    for h in handles {
+    for handle in handles {
         assert_eq!(
-            h.join().expect("push thread"),
+            handle.join().expect("push thread"),
             204,
             "every push is accepted"
         );

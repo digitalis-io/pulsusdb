@@ -125,10 +125,11 @@ fn our_rows(parsed: &ParsedMetrics) -> Vec<String> {
     let labels_of: BTreeMap<(&str, Fingerprint), Vec<(String, String)>> = parsed
         .series
         .iter()
-        .map(|s| {
+        .map(|series| {
             (
-                (s.metric_name.as_ref(), s.fingerprint),
-                s.labels
+                (series.metric_name.as_ref(), series.fingerprint),
+                series
+                    .labels
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
@@ -138,24 +139,24 @@ fn our_rows(parsed: &ParsedMetrics) -> Vec<String> {
     let mut rows: Vec<String> = parsed
         .samples
         .iter()
-        .map(|p| {
+        .map(|point| {
             let labels = labels_of
-                .get(&(p.metric_name.as_ref(), p.fingerprint))
+                .get(&(point.metric_name.as_ref(), point.fingerprint))
                 .expect("every sample's series is registered");
-            if p.value.is_nan() {
+            if point.value.is_nan() {
                 format!(
                     "{}{{{}}} = nan:{:#x} @ {}",
-                    p.metric_name,
+                    point.metric_name,
                     labels
                         .iter()
                         .map(|(k, v)| format!("{k}={v:?}"))
                         .collect::<Vec<_>>()
                         .join(", "),
-                    p.value.to_bits(),
-                    p.unix_milli
+                    point.value.to_bits(),
+                    point.unix_milli
                 )
             } else {
-                render(&p.metric_name, labels, p.value, p.unix_milli)
+                render(&point.metric_name, labels, point.value, point.unix_milli)
             }
         })
         .collect();
@@ -171,16 +172,16 @@ fn expected_rows(expect: &Value) -> Vec<String> {
         .as_array()
         .expect("expect.series")
         .iter()
-        .map(|s| {
-            let name = s["metric_name"].as_str().expect("metric_name");
-            let labels: Vec<(String, String)> = s["labels"]
+        .map(|series| {
+            let name = series["metric_name"].as_str().expect("metric_name");
+            let labels: Vec<(String, String)> = series["labels"]
                 .as_object()
                 .expect("labels")
                 .iter()
                 .map(|(k, v)| (k.clone(), v.as_str().expect("label value").to_string()))
                 .collect();
-            let unix_milli = REFERENCE_TS_MS + s["offset_ms"].as_i64().expect("offset_ms");
-            match s["value"].as_str() {
+            let unix_milli = REFERENCE_TS_MS + series["offset_ms"].as_i64().expect("offset_ms");
+            match series["value"].as_str() {
                 Some(v) => render(
                     name,
                     &labels,
@@ -529,8 +530,8 @@ fn ledgered_divergences_match_the_recorded_answers() {
             .as_array()
             .expect("series")
             .iter()
-            .map(|s| {
-                let labels: Vec<String> = s["labels"]
+            .map(|series| {
+                let labels: Vec<String> = series["labels"]
                     .as_object()
                     .expect("labels")
                     .iter()
@@ -538,7 +539,7 @@ fn ledgered_divergences_match_the_recorded_answers() {
                     .collect();
                 format!(
                     "{}{{{}}}",
-                    s["metric_name"].as_str().expect("name"),
+                    series["metric_name"].as_str().expect("name"),
                     labels.join(", ")
                 )
             })
@@ -572,8 +573,9 @@ fn ledgered_divergences_match_the_recorded_answers() {
 fn resource_attrs(case: &Value) -> Vec<(String, String)> {
     case["payload"]["resourceMetrics"][0]["resource"]["attributes"]
         .as_array()
-        .map(|a| {
-            a.iter()
+        .map(|attributes| {
+            attributes
+                .iter()
                 .map(|kv| {
                     (
                         kv["key"].as_str().expect("attr key").to_string(),
@@ -611,8 +613,9 @@ fn datapoint_attrs(case: &Value) -> Vec<(String, String)> {
         if let Some(dp) = metric[kind]["dataPoints"].get(0) {
             return dp["attributes"]
                 .as_array()
-                .map(|a| {
-                    a.iter()
+                .map(|attributes| {
+                    attributes
+                        .iter()
                         .map(|kv| {
                             (
                                 kv["key"].as_str().expect("attr key").to_string(),
@@ -634,8 +637,9 @@ fn datapoint_attrs(case: &Value) -> Vec<(String, String)> {
 fn scope_attrs(case: &Value) -> Vec<(String, String)> {
     case["payload"]["resourceMetrics"][0]["scopeMetrics"][0]["scope"]["attributes"]
         .as_array()
-        .map(|a| {
-            a.iter()
+        .map(|attributes| {
+            attributes
+                .iter()
                 .map(|kv| {
                     (
                         kv["key"].as_str().expect("scope attr key").to_string(),
@@ -676,10 +680,13 @@ fn captured_series(case: &Value) -> Vec<(String, BTreeMap<String, String>)> {
         .as_array()
         .unwrap_or_else(|| panic!("case {} has no captured series", case["id"]))
         .iter()
-        .map(|s| {
+        .map(|series| {
             (
-                s["metric_name"].as_str().expect("metric_name").to_string(),
-                s["labels"]
+                series["metric_name"]
+                    .as_str()
+                    .expect("metric_name")
+                    .to_string(),
+                series["labels"]
                     .as_object()
                     .expect("labels")
                     .iter()
@@ -719,33 +726,33 @@ fn captured_target_info(case: &Value) -> Vec<BTreeMap<String, String>> {
         .collect()
 }
 
-/// Every JSON path at which `a` and `b` differ. Used to prove a "minimal
+/// Every JSON path at which `left` and `right` differ. Used to prove a "minimal
 /// pair" really is minimal: exactly one input feature may differ, so a case
 /// cannot satisfy a predicate by dragging an unrelated change along.
-fn json_diff(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            let mut keys: Vec<&String> = x.keys().chain(y.keys()).collect();
+fn json_diff(left: &Value, right: &Value, path: &str, out: &mut Vec<String>) {
+    match (left, right) {
+        (Value::Object(left_map), Value::Object(right_map)) => {
+            let mut keys: Vec<&String> = left_map.keys().chain(right_map.keys()).collect();
             keys.sort();
             keys.dedup();
             for key in keys {
-                match (x.get(key), y.get(key)) {
+                match (left_map.get(key), right_map.get(key)) {
                     (Some(xv), Some(yv)) => json_diff(xv, yv, &format!("{path}.{key}"), out),
                     _ => out.push(format!("{path}.{key}")),
                 }
             }
         }
-        (Value::Array(x), Value::Array(y)) => {
-            if x.len() != y.len() {
+        (Value::Array(left_list), Value::Array(right_list)) => {
+            if left_list.len() != right_list.len() {
                 out.push(path.to_string());
                 return;
             }
-            for (i, (xv, yv)) in x.iter().zip(y).enumerate() {
+            for (i, (xv, yv)) in left_list.iter().zip(right_list).enumerate() {
                 json_diff(xv, yv, &format!("{path}[{i}]"), out);
             }
         }
         _ => {
-            if a != b {
+            if left != right {
                 out.push(path.to_string());
             }
         }
@@ -815,12 +822,12 @@ fn cases_json_binds_every_named_transformation() {
     // (1) name escaping: the variant stores the OTLP name verbatim, the
     // base stores it with every non-`[A-Za-z0-9:]` run replaced.
     {
-        let p = find_pair(&doc, "name-escaping");
+        let pair = find_pair(&doc, "name-escaping");
         assert_eq!(
-            captured_metric_names(p.variant),
-            input_metric_names(p.variant)
+            captured_metric_names(pair.variant),
+            input_metric_names(pair.variant)
         );
-        let escaped: Vec<String> = input_metric_names(p.base)
+        let escaped: Vec<String> = input_metric_names(pair.base)
             .iter()
             .map(|n| {
                 n.split(|c: char| !(c.is_ascii_alphanumeric() || c == ':'))
@@ -829,36 +836,44 @@ fn cases_json_binds_every_named_transformation() {
                     .join("_")
             })
             .collect();
-        assert_eq!(captured_metric_names(p.base), escaped);
+        assert_eq!(captured_metric_names(pair.base), escaped);
         assert_ne!(
-            captured_metric_names(p.base),
-            captured_metric_names(p.variant)
+            captured_metric_names(pair.base),
+            captured_metric_names(pair.variant)
         );
     }
 
     // (2) unit suffix: the variant's names are the base's plus exactly the
     // unit token, for two different units.
     for (pair_id, suffix) in [("unit-suffix", "_seconds"), ("unit-suffix-bytes", "_bytes")] {
-        let p = find_pair(&doc, pair_id);
-        let expected: Vec<String> = captured_metric_names(p.base)
+        let pair = find_pair(&doc, pair_id);
+        let expected: Vec<String> = captured_metric_names(pair.base)
             .iter()
             .map(|n| format!("{n}{suffix}"))
             .collect();
-        assert_eq!(captured_metric_names(p.variant), expected, "pair {pair_id}");
+        assert_eq!(
+            captured_metric_names(pair.variant),
+            expected,
+            "pair {pair_id}"
+        );
     }
 
     // (3) `_total`, (4) `_ratio`: same shape, and the base's own name must
     // not already end in the suffix (which is what made the round-4 mutant
     // pass a presence check).
     for (pair_id, suffix) in [("total-suffix", "_total"), ("ratio-suffix", "_ratio")] {
-        let p = find_pair(&doc, pair_id);
-        let base = captured_metric_names(p.base);
+        let pair = find_pair(&doc, pair_id);
+        let base = captured_metric_names(pair.base);
         assert!(
             base.iter().all(|n| !n.ends_with(suffix)),
             "pair {pair_id}: the base name already carries {suffix}"
         );
         let expected: Vec<String> = base.iter().map(|n| format!("{n}{suffix}")).collect();
-        assert_eq!(captured_metric_names(p.variant), expected, "pair {pair_id}");
+        assert_eq!(
+            captured_metric_names(pair.variant),
+            expected,
+            "pair {pair_id}"
+        );
     }
 
     // (5) label-name sanitization: the variant's differing attribute key
@@ -867,10 +882,10 @@ fn cases_json_binds_every_named_transformation() {
         ("label-sanitization-digit", "key_"),
         ("label-sanitization-underscore", "key"),
     ] {
-        let p = find_pair(&doc, pair_id);
-        let (base_key, _) = datapoint_attrs(p.base)[0].clone();
-        let (variant_key, variant_value) = datapoint_attrs(p.variant)[0].clone();
-        for labels in captured_metric_labels(p.base) {
+        let pair = find_pair(&doc, pair_id);
+        let (base_key, _) = datapoint_attrs(pair.base)[0].clone();
+        let (variant_key, variant_value) = datapoint_attrs(pair.variant)[0].clone();
+        for labels in captured_metric_labels(pair.base) {
             assert_eq!(
                 labels.get(&base_key),
                 Some(&variant_value),
@@ -878,7 +893,7 @@ fn cases_json_binds_every_named_transformation() {
             );
         }
         let expected_key = format!("{prefix}{}", sanitize(&variant_key));
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert_eq!(
                 labels.get(&expected_key),
                 Some(&variant_value),
@@ -895,18 +910,18 @@ fn cases_json_binds_every_named_transformation() {
     // labels; the variant's collide into one whose value is the two source
     // values joined with `;` in RAW-KEY byte order.
     {
-        let p = find_pair(&doc, "collision-merge");
-        let base_attrs = datapoint_attrs(p.base);
+        let pair = find_pair(&doc, "collision-merge");
+        let base_attrs = datapoint_attrs(pair.base);
         let mut base_keys: Vec<String> = base_attrs.iter().map(|(k, _)| sanitize(k)).collect();
         base_keys.sort();
         base_keys.dedup();
         assert_eq!(base_keys.len(), 2, "the base pair's keys must not collide");
-        for labels in captured_metric_labels(p.base) {
+        for labels in captured_metric_labels(pair.base) {
             for (key, value) in &base_attrs {
                 assert_eq!(labels.get(&sanitize(key)), Some(value));
             }
         }
-        let mut variant_attrs = datapoint_attrs(p.variant);
+        let mut variant_attrs = datapoint_attrs(pair.variant);
         let merged_key = sanitize(&variant_attrs[0].0);
         assert!(
             variant_attrs.iter().all(|(k, _)| sanitize(k) == merged_key),
@@ -919,21 +934,21 @@ fn cases_json_binds_every_named_transformation() {
             .collect::<Vec<_>>()
             .join(";");
         assert!(merged_value.contains(';'));
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert_eq!(labels.get(&merged_key), Some(&merged_value));
         }
     }
 
     // (7) empty-value delete.
     {
-        let p = find_pair(&doc, "empty-value-delete");
-        let (key, value) = datapoint_attrs(p.base)[0].clone();
+        let pair = find_pair(&doc, "empty-value-delete");
+        let (key, value) = datapoint_attrs(pair.base)[0].clone();
         assert!(!value.is_empty());
-        assert!(datapoint_attrs(p.variant)[0].1.is_empty());
-        for labels in captured_metric_labels(p.base) {
+        assert!(datapoint_attrs(pair.variant)[0].1.is_empty());
+        for labels in captured_metric_labels(pair.base) {
             assert_eq!(labels.get(&sanitize(&key)), Some(&value));
         }
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert!(!labels.contains_key(&sanitize(&key)));
         }
     }
@@ -941,22 +956,22 @@ fn cases_json_binds_every_named_transformation() {
     // (8) `job`/`instance`, bound to the values derived from the case's own
     // resource: `namespace + "/" + name`, or `name` alone.
     {
-        let p = find_pair(&doc, "job");
-        for labels in captured_metric_labels(p.base) {
+        let pair = find_pair(&doc, "job");
+        for labels in captured_metric_labels(pair.base) {
             assert!(
                 !labels.contains_key("job"),
                 "the base resource has no service.name"
             );
         }
-        let attrs = resource_attr_map(p.variant);
+        let attrs = resource_attr_map(pair.variant);
         let expected = attrs.get("service.name").expect("variant has service.name");
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert_eq!(labels.get("job"), Some(expected));
         }
     }
     {
-        let p = find_pair(&doc, "job-namespace");
-        for case in [p.base, p.variant] {
+        let pair = find_pair(&doc, "job-namespace");
+        for case in [pair.base, pair.variant] {
             let attrs = resource_attr_map(case);
             let name = attrs.get("service.name").expect("service.name");
             let expected = match attrs.get("service.namespace") {
@@ -968,20 +983,20 @@ fn cases_json_binds_every_named_transformation() {
             }
         }
         assert_ne!(
-            captured_metric_labels(p.base)[0].get("job"),
-            captured_metric_labels(p.variant)[0].get("job")
+            captured_metric_labels(pair.base)[0].get("job"),
+            captured_metric_labels(pair.variant)[0].get("job")
         );
     }
     {
-        let p = find_pair(&doc, "instance");
-        for labels in captured_metric_labels(p.base) {
+        let pair = find_pair(&doc, "instance");
+        for labels in captured_metric_labels(pair.base) {
             assert!(!labels.contains_key("instance"));
         }
-        let attrs = resource_attr_map(p.variant);
+        let attrs = resource_attr_map(pair.variant);
         let expected = attrs
             .get("service.instance.id")
             .expect("variant has service.instance.id");
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert_eq!(labels.get("instance"), Some(expected));
         }
     }
@@ -990,9 +1005,9 @@ fn cases_json_binds_every_named_transformation() {
     // resource attribute is absent from the metric series and present on
     // `target_info` carrying its own value.
     {
-        let p = find_pair(&doc, "resource-attrs-not-promoted");
+        let pair = find_pair(&doc, "resource-attrs-not-promoted");
         let identifying = ["service.name", "service.namespace", "service.instance.id"];
-        let extra: Vec<(String, String)> = resource_attrs(p.variant)
+        let extra: Vec<(String, String)> = resource_attrs(pair.variant)
             .into_iter()
             .filter(|(k, _)| !identifying.contains(&k.as_str()))
             .collect();
@@ -1000,18 +1015,18 @@ fn cases_json_binds_every_named_transformation() {
             !extra.is_empty(),
             "the variant must add a non-identifying attribute"
         );
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             for (key, _) in &extra {
                 assert!(!labels.contains_key(&sanitize(key)), "{key} was promoted");
             }
         }
-        let target = captured_target_info(p.variant);
+        let target = captured_target_info(pair.variant);
         assert_eq!(target.len(), 1);
         for (key, value) in &extra {
             assert_eq!(target[0].get(&sanitize(key)), Some(value));
         }
         assert!(
-            captured_target_info(p.base).is_empty(),
+            captured_target_info(pair.base).is_empty(),
             "the base resource carries only identifying attributes"
         );
     }
@@ -1023,14 +1038,14 @@ fn cases_json_binds_every_named_transformation() {
     // appears at all, and when it does both labels carry the scope's OWN
     // name and version — not a constant, and not one of the two.
     {
-        let p = find_pair(&doc, "scope-not-promoted");
-        for labels in captured_metric_labels(p.base) {
+        let pair = find_pair(&doc, "scope-not-promoted");
+        for labels in captured_metric_labels(pair.base) {
             assert!(
                 labels.keys().all(|k| !k.starts_with("otel_scope_")),
                 "scope metadata must not be promoted with the knob off"
             );
         }
-        let scope = &p.variant["payload"]["resourceMetrics"][0]["scopeMetrics"][0]["scope"];
+        let scope = &pair.variant["payload"]["resourceMetrics"][0]["scopeMetrics"][0]["scope"];
         let scope_name = scope["name"].as_str().expect("scope name");
         let scope_version = scope["version"].as_str().expect("scope version");
         assert!(!scope_name.is_empty() && !scope_version.is_empty());
@@ -1038,7 +1053,7 @@ fn cases_json_binds_every_named_transformation() {
             scope_name, scope_version,
             "the pair cannot tell the two labels apart if the scope's name and version are equal"
         );
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert_eq!(
                 labels.get("otel_scope_name").map(String::as_str),
                 Some(scope_name)
@@ -1067,24 +1082,24 @@ fn cases_json_binds_every_named_transformation() {
     // `9scope` lands as `otel_scope_9scope`. Sanitizing the key first and
     // prefixing after would give `otel_scope_key_9scope`.
     {
-        let p = find_pair(&doc, "scope-attributes");
-        let extra_key = scope_attrs(p.variant)
+        let pair = find_pair(&doc, "scope-attributes");
+        let extra_key = scope_attrs(pair.variant)
             .into_iter()
             .next()
             .expect("the variant's scope carries one attribute");
         assert!(
-            scope_attrs(p.base).is_empty(),
+            scope_attrs(pair.base).is_empty(),
             "the base's scope must carry no attributes"
         );
         let promoted = scope_label_key(&extra_key.0);
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert_eq!(
                 labels.get(&promoted),
                 Some(&extra_key.1),
                 "pair scope-attributes: the scope attribute must be promoted under {promoted}"
             );
         }
-        for labels in captured_metric_labels(p.base) {
+        for labels in captured_metric_labels(pair.base) {
             assert!(
                 !labels.contains_key(&promoted),
                 "pair scope-attributes: the base has no scope attribute to promote"
@@ -1140,9 +1155,10 @@ fn cases_json_binds_every_named_transformation() {
     // set). Predicates (10) and (10b) both pass an implementation that
     // emits the version and the attributes under an empty name.
     {
-        let p = find_pair(&doc, "scope-name-gates-all");
-        let base_scope = &p.base["payload"]["resourceMetrics"][0]["scopeMetrics"][0]["scope"];
-        let variant_scope = &p.variant["payload"]["resourceMetrics"][0]["scopeMetrics"][0]["scope"];
+        let pair = find_pair(&doc, "scope-name-gates-all");
+        let base_scope = &pair.base["payload"]["resourceMetrics"][0]["scopeMetrics"][0]["scope"];
+        let variant_scope =
+            &pair.variant["payload"]["resourceMetrics"][0]["scopeMetrics"][0]["scope"];
         assert!(!base_scope["name"].as_str().expect("name").is_empty());
         assert!(variant_scope["name"].as_str().expect("name").is_empty());
         assert_eq!(base_scope["version"], variant_scope["version"]);
@@ -1150,9 +1166,9 @@ fn cases_json_binds_every_named_transformation() {
             !base_scope["version"].as_str().expect("version").is_empty(),
             "the version must be non-empty in both, or its suppression proves nothing"
         );
-        assert_eq!(scope_attrs(p.base), scope_attrs(p.variant));
+        assert_eq!(scope_attrs(pair.base), scope_attrs(pair.variant));
         assert!(
-            !scope_attrs(p.base).is_empty(),
+            !scope_attrs(pair.base).is_empty(),
             "the attributes must be non-empty in both, or their suppression proves nothing"
         );
 
@@ -1161,8 +1177,12 @@ fn cases_json_binds_every_named_transformation() {
             "otel_scope_name".to_string(),
             "otel_scope_version".to_string(),
         ];
-        required.extend(scope_attrs(p.base).iter().map(|(k, _)| scope_label_key(k)));
-        for labels in captured_metric_labels(p.base) {
+        required.extend(
+            scope_attrs(pair.base)
+                .iter()
+                .map(|(k, _)| scope_label_key(k)),
+        );
+        for labels in captured_metric_labels(pair.base) {
             for key in &required {
                 assert!(
                     labels.contains_key(key),
@@ -1171,7 +1191,7 @@ fn cases_json_binds_every_named_transformation() {
             }
         }
         // Variant: NOT ONE `otel_scope_*` key survives.
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             let promoted: Vec<&String> = labels
                 .keys()
                 .filter(|k| k.starts_with("otel_scope_"))
@@ -1193,12 +1213,12 @@ fn cases_json_binds_every_named_transformation() {
     // non-identifying attribute, and its label set is exactly the sanitized
     // non-identifying attributes plus the derived `job`/`instance`.
     {
-        let p = find_pair(&doc, "target-info");
-        assert!(captured_target_info(p.base).is_empty());
-        let target = captured_target_info(p.variant);
+        let pair = find_pair(&doc, "target-info");
+        assert!(captured_target_info(pair.base).is_empty());
+        let target = captured_target_info(pair.variant);
         assert_eq!(target.len(), 1, "exactly one target_info series");
         let identifying = ["service.name", "service.namespace", "service.instance.id"];
-        let attrs = resource_attr_map(p.variant);
+        let attrs = resource_attr_map(pair.variant);
         let mut expected: BTreeMap<String, String> = attrs
             .iter()
             .filter(|(k, _)| !identifying.contains(&k.as_str()))
@@ -1252,15 +1272,15 @@ fn caller_supplied_job_and_instance_survive_when_the_derivation_is_empty() {
         ("job-override", "job", "DP-JOB", "svcp"),
         ("instance-override", "instance", "DP-INST", "pod-x"),
     ] {
-        let p = find_pair(&doc, pair_id);
-        for labels in captured_metric_labels(p.base) {
+        let pair = find_pair(&doc, pair_id);
+        for labels in captured_metric_labels(pair.base) {
             assert_eq!(
                 labels.get(label).map(String::as_str),
                 Some(caller_value),
                 "pair {pair_id}: with no service source the caller's {label} must survive"
             );
         }
-        for labels in captured_metric_labels(p.variant) {
+        for labels in captured_metric_labels(pair.variant) {
             assert_eq!(
                 labels.get(label).map(String::as_str),
                 Some(derived_value),
@@ -1508,10 +1528,10 @@ fn a_caller_supplied_instance_reaches_target_info_but_not_the_metric_series() {
 #[test]
 fn target_info_eligibility_counts_raw_keys_not_surviving_labels() {
     let doc = load_cases();
-    let p = find_pair(&doc, "target-info-empty-attr-gate");
+    let pair = find_pair(&doc, "target-info-empty-attr-gate");
 
     // Base: only identifying keys, so the first gate blocks outright.
-    let base_attrs = resource_attrs(p.base);
+    let base_attrs = resource_attrs(pair.base);
     let identifying_present = base_attrs
         .iter()
         .filter(|(k, _)| IDENTIFYING.contains(&k.as_str()))
@@ -1522,13 +1542,13 @@ fn target_info_eligibility_counts_raw_keys_not_surviving_labels() {
         "the base must carry nothing but identifying keys"
     );
     assert!(
-        captured_target_info(p.base).is_empty(),
+        captured_target_info(pair.base).is_empty(),
         "no non-identifying key means no target_info at all"
     );
 
     // Variant: one more key, whose VALUE is empty. Past the first gate,
     // then dropped by the label build.
-    let variant_attrs = resource_attrs(p.variant);
+    let variant_attrs = resource_attrs(pair.variant);
     let empty: Vec<&(String, String)> =
         variant_attrs.iter().filter(|(_, v)| v.is_empty()).collect();
     assert_eq!(
@@ -1536,7 +1556,7 @@ fn target_info_eligibility_counts_raw_keys_not_surviving_labels() {
         1,
         "the variant differs by exactly one empty-valued key"
     );
-    let target = captured_target_info(p.variant);
+    let target = captured_target_info(pair.variant);
     assert_eq!(
         target.len(),
         1,
@@ -1547,7 +1567,7 @@ fn target_info_eligibility_counts_raw_keys_not_surviving_labels() {
         "...and its label is then dropped, because the value is empty"
     );
     let expected_job =
-        reference_job(&resource_attr_map(p.variant)).expect("the variant derives a job");
+        reference_job(&resource_attr_map(pair.variant)).expect("the variant derives a job");
     assert_eq!(
         target[0],
         BTreeMap::from([("job".to_string(), expected_job)]),

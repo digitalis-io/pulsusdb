@@ -43,7 +43,8 @@ const RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 /// [`ChClient::query_strings`] decodes.
 #[derive(crate::Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct StringRow {
-    s: String,
+    #[serde(rename = "s")]
+    text: String,
 }
 
 /// How far one insert attempt had got when it failed — the only thing that
@@ -318,15 +319,15 @@ impl ChClient {
     /// after `async_insert` and before the deadline (issue #560: the span
     /// table's deduplication pins).
     fn insert_settings_with(
-        c: &ConsistencyConfig,
+        consistency: &ConsistencyConfig,
         timeout: Duration,
         extra: &QuerySettings,
     ) -> QuerySettings {
-        let mut s = c.insert_settings().set("async_insert", 0);
+        let mut settings = consistency.insert_settings().set("async_insert", 0);
         for (k, v) in extra.entries() {
-            s = s.set(k, v);
+            settings = settings.set(k, v);
         }
-        s.with_max_execution_time(timeout)
+        settings.with_max_execution_time(timeout)
     }
 
     /// The complete settings the read path attaches (issue #114): the
@@ -413,8 +414,8 @@ impl ChClient {
         self.refuse_withheld()?;
         let conn = self.pool.get(StatementClass::Write).await?;
         let settings = Self::insert_settings_with(&self.consistency, self.default_timeout, extra);
-        let q = settings.apply_to_query(conn.client().query(sql));
-        let result = tokio::time::timeout(self.default_timeout, q.execute())
+        let query = settings.apply_to_query(conn.client().query(sql));
+        let result = tokio::time::timeout(self.default_timeout, query.execute())
             .await
             .map_err(|_| {
                 ChError::Timeout(format!("insert_select exceeded {:?}", self.default_timeout))
@@ -553,14 +554,15 @@ impl ChClient {
     async fn read_stream<R: ChRow, C: Tables>(
         &self,
         sql: &str,
-        s: &QuerySettings,
+        caller_settings: &QuerySettings,
         tables: C,
     ) -> Result<ChRowStream<'_, R>, ChError> {
         // Issue #914: a withholding client builds the request this read
         // would send, from the same settings and the same vendored
         // assembly, records it, and sends nothing.
         if let Some(withheld) = &self.withheld {
-            let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
+            let settings =
+                Self::read_settings_of(&self.consistency, caller_settings, self.default_timeout);
             let (sql, params) = settings
                 .apply_to_query(self.pool.bound_client(&self.read_binding).query(sql))
                 .preview_fetch_with_tables::<R>(tables.as_slice())?;
@@ -585,12 +587,13 @@ impl ChClient {
         // Issue #114: caller settings + (when enabled)
         // `select_sequential_consistency` + the stream deadline, as the
         // single testable `read_settings_of`.
-        let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
+        let settings =
+            Self::read_settings_of(&self.consistency, caller_settings, self.default_timeout);
         let cursor = settings
             .apply_to_query(conn.client().query(sql))
             .fetch_tables::<R, C>(tables)?;
-        if let Some(n) = &mut noted {
-            n.waited = started.elapsed();
+        if let Some(noted) = &mut noted {
+            noted.waited = started.elapsed();
         }
         Ok(ChRowStream {
             cursor,
@@ -617,7 +620,7 @@ impl ChClient {
         let mut stream = self.query_stream::<StringRow>(sql, settings).await?;
         let mut out = Vec::new();
         while let Some(row) = stream.next().await {
-            out.push(row?.s);
+            out.push(row?.text);
         }
         Ok(out)
     }
@@ -650,10 +653,10 @@ impl ChClient {
     pub async fn execute(
         &self,
         sql: &str,
-        s: &QuerySettings,
+        caller_settings: &QuerySettings,
         idem: Idempotency,
     ) -> Result<(), ChError> {
-        let settings = s
+        let settings = caller_settings
             .clone()
             .set("async_insert", 0)
             .with_max_execution_time(self.default_timeout);
@@ -661,8 +664,8 @@ impl ChClient {
         let mut attempt = 0u32;
         loop {
             let conn = self.pool.get(StatementClass::Write).await?;
-            let q = settings.apply_to_query(conn.client().query(sql));
-            let result = tokio::time::timeout(self.default_timeout, q.execute())
+            let query = settings.apply_to_query(conn.client().query(sql));
+            let result = tokio::time::timeout(self.default_timeout, query.execute())
                 .await
                 .map_err(|_| {
                     ChError::Timeout(format!("execute exceeded {:?}", self.default_timeout))
@@ -672,8 +675,8 @@ impl ChClient {
             // Demote this endpoint on a transport-class failure before
             // deciding whether to retry, so the retry's `get()` re-lands on a
             // healthy endpoint (no-op for logic errors — guarded inside).
-            if let Err(ref e) = result {
-                conn.report_transport_failure(e);
+            if let Err(ref err) = result {
+                conn.report_transport_failure(err);
             }
 
             match result {
@@ -740,7 +743,7 @@ struct NotedStatement {
 
 impl<R> Drop for ChRowStream<'_, R> {
     fn drop(&mut self) {
-        if let Some(n) = self.noted.take() {
+        if let Some(noted) = self.noted.take() {
             let statement = crate::request_record::Statement {
                 query_id: self
                     .cursor
@@ -748,13 +751,14 @@ impl<R> Drop for ChRowStream<'_, R> {
                     .and_then(|s| s.get("query_id"))
                     .unwrap_or("-")
                     .to_string(),
-                elapsed: n.waited
-                    + n.pending_since
+                elapsed: noted.waited
+                    + noted
+                        .pending_since
                         .map_or(Duration::ZERO, |since| since.elapsed()),
                 rows: self.cursor.returned_rows(),
                 bytes: self.cursor.received_bytes(),
             };
-            n.record.note(|notes| notes.statements.push(statement));
+            noted.record.note(|notes| notes.statements.push(statement));
         }
     }
 }
@@ -820,18 +824,20 @@ where
         let cursor = Pin::new(&mut this.cursor);
         let polled = Stream::poll_next(cursor, cx);
         if polled.is_pending()
-            && let Some(n) = &mut this.noted
+            && let Some(noted) = &mut this.noted
         {
-            n.pending_since.get_or_insert_with(std::time::Instant::now);
+            noted
+                .pending_since
+                .get_or_insert_with(std::time::Instant::now);
         }
         match polled {
             Poll::Ready(Some(Ok(row))) => {
                 this.read_returned();
                 Poll::Ready(Some(Ok(row)))
             }
-            Poll::Ready(Some(Err(e))) => {
+            Poll::Ready(Some(Err(failure))) => {
                 this.finish();
-                let err = ChError::from(e);
+                let err = ChError::from(failure);
                 // A server failure mid-stream demotes this endpoint and marks
                 // the read request (issue #803; no-op for timeouts, decode
                 // and logic errors — guarded in `report_read_failure`). The
@@ -864,10 +870,10 @@ mod tests {
     /// else.
     #[test]
     fn insert_settings_of_default_emits_the_deadline_and_the_async_insert_pin() {
-        let s =
+        let settings =
             ChClient::insert_settings_of(&ConsistencyConfig::default(), Duration::from_secs(120));
         assert_eq!(
-            s.render_suffix(),
+            settings.render_suffix(),
             " SETTINGS async_insert = 0, max_execution_time = 120.000"
         );
     }
@@ -876,13 +882,13 @@ mod tests {
     /// `async_insert` and before the deadline, and nothing else moves.
     #[test]
     fn insert_settings_with_the_span_pins_emits_both_before_the_deadline() {
-        let s = ChClient::insert_settings_with(
+        let settings = ChClient::insert_settings_with(
             &ConsistencyConfig::default(),
             Duration::from_secs(120),
             &QuerySettings::deduplicate_through_views(),
         );
         assert_eq!(
-            s.render_suffix(),
+            settings.render_suffix(),
             " SETTINGS async_insert = 0, deduplicate_insert = enable, \
              deduplicate_blocks_in_dependent_materialized_views = 1, max_execution_time = 120.000"
         );
@@ -900,13 +906,13 @@ mod tests {
     /// or one push becoming two blocks.
     #[test]
     fn the_landing_insert_emits_the_full_setting_set_in_order() {
-        let s = ChClient::insert_settings_with(
+        let settings = ChClient::insert_settings_with(
             &ConsistencyConfig::default(),
             Duration::from_secs(120),
             &QuerySettings::landing_insert("t1", 1_048_576),
         );
         assert_eq!(
-            s.render_suffix(),
+            settings.render_suffix(),
             " SETTINGS async_insert = 0, deduplicate_insert = enable, \
              deduplicate_blocks_in_dependent_materialized_views = 1, \
              insert_deduplication_token = t1, max_insert_block_size = 1048576, \
@@ -934,7 +940,7 @@ mod tests {
     /// [`ChClient::insert_settings_of`]. Deleting the pin reddens here.
     #[test]
     fn every_insert_pins_async_insert_off_whatever_the_server_default_is() {
-        for c in [
+        for consistency in [
             ConsistencyConfig::default(),
             ConsistencyConfig {
                 insert_quorum: 2,
@@ -943,8 +949,8 @@ mod tests {
                 select_sequential_consistency: true,
             },
         ] {
-            let s = ChClient::insert_settings_of(&c, Duration::from_secs(120));
-            assert_eq!(s.get("async_insert"), Some("0"), "{c:?}");
+            let s = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
+            assert_eq!(s.get("async_insert"), Some("0"), "{consistency:?}");
         }
     }
 
@@ -952,25 +958,28 @@ mod tests {
     /// emits ONLY the deadline — byte-for-byte the pre-#114 select.
     #[test]
     fn read_settings_of_default_emits_only_the_deadline() {
-        let s = ChClient::read_settings_of(
+        let settings = ChClient::read_settings_of(
             &ConsistencyConfig::default(),
             &QuerySettings::new(),
             Duration::from_secs(120),
         );
-        assert_eq!(s.render_suffix(), " SETTINGS max_execution_time = 120.000");
+        assert_eq!(
+            settings.render_suffix(),
+            " SETTINGS max_execution_time = 120.000"
+        );
     }
 
     /// AC4a (issue #114): an enabled quorum insert emits the trio (timeout
     /// in ms) alongside the deadline.
     #[test]
     fn insert_settings_of_emits_the_quorum_trio_when_enabled() {
-        let c = ConsistencyConfig {
+        let consistency = ConsistencyConfig {
             insert_quorum: 3,
             insert_quorum_parallel: false,
             insert_quorum_timeout: Duration::from_secs(5),
             select_sequential_consistency: false,
         };
-        let s = ChClient::insert_settings_of(&c, Duration::from_secs(120));
+        let s = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
         assert_eq!(s.get("insert_quorum"), Some("3"));
         assert_eq!(s.get("insert_quorum_parallel"), Some("0"));
         assert_eq!(s.get("insert_quorum_timeout"), Some("5000"));
@@ -981,12 +990,12 @@ mod tests {
     /// setting AND preserves the caller's engine budgets + deadline.
     #[test]
     fn read_settings_of_preserves_caller_settings_and_adds_sequential_consistency() {
-        let c = ConsistencyConfig {
+        let consistency = ConsistencyConfig {
             select_sequential_consistency: true,
             ..ConsistencyConfig::default()
         };
         let base = QuerySettings::new().set("max_bytes_to_read", 42u64);
-        let s = ChClient::read_settings_of(&c, &base, Duration::from_secs(120));
+        let s = ChClient::read_settings_of(&consistency, &base, Duration::from_secs(120));
         assert_eq!(s.get("select_sequential_consistency"), Some("1"));
         assert_eq!(s.get("max_bytes_to_read"), Some("42"));
         assert_eq!(s.get("max_execution_time"), Some("120.000"));
@@ -1107,29 +1116,33 @@ mod tests {
         let out = run_read_request(
             &pool,
             move |avoid| async move {
-                let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
-                let c = ChClient::from_shared_pool_avoiding(
+                let attempt = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let client = ChClient::from_shared_pool_avoiding(
                     Arc::clone(pool_ref),
                     Duration::from_secs(5),
                     avoid,
                 );
-                let (l1, l2, l3) = tokio::join!(c.lease_read(), c.lease_read(), c.lease_read());
+                let (l1, l2, l3) = tokio::join!(
+                    client.lease_read(),
+                    client.lease_read(),
+                    client.lease_read()
+                );
                 let (l1, l2, l3) = (
                     l1.expect("lease 1"),
                     l2.expect("lease 2"),
                     l3.expect("lease 3"),
                 );
                 let mut eps = vec![l1.endpoint(), l2.endpoint(), l3.endpoint()];
-                if n == 1 {
+                if attempt == 1 {
                     l2.report_read_failure(&ChError::Io("reset".to_string()));
-                    let l4 = c.lease_read().await.expect("lease 4");
+                    let l4 = client.lease_read().await.expect("lease 4");
                     eps.push(l4.endpoint());
                 }
                 drop((l1, l2, l3));
                 seen_ref.lock().expect("seen").push(eps);
                 Attempt {
-                    result: Ok::<usize, ChError>(n),
-                    failure: c.server_failure(),
+                    result: Ok::<usize, ChError>(attempt),
+                    failure: client.server_failure(),
                 }
             },
             ChError::from,
@@ -1146,16 +1159,16 @@ mod tests {
     #[tokio::test]
     async fn rebind_moves_to_a_healthy_server_and_clears_the_failure() {
         let pool = pool3();
-        let c = client(&pool);
+        let client = client(&pool);
         {
-            let lease = c.lease_read().await.expect("lease");
+            let lease = client.lease_read().await.expect("lease");
             assert_eq!(lease.endpoint(), 0);
             lease.report_read_failure(&ChError::Io("reset".to_string()));
         }
-        assert!(c.server_failure().is_some(), "the failure is recorded");
-        c.rebind();
-        assert_eq!(c.server_failure(), None, "rebind clears the failure");
-        let lease = c.lease_read().await.expect("lease");
+        assert!(client.server_failure().is_some(), "the failure is recorded");
+        client.rebind();
+        assert_eq!(client.server_failure(), None, "rebind clears the failure");
+        let lease = client.lease_read().await.expect("lease");
         assert_eq!(lease.endpoint(), 2);
     }
 
@@ -1182,13 +1195,13 @@ mod tests {
         let out = run_read_request(
             &pool,
             move |avoid| async move {
-                let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
-                let c = ChClient::from_shared_pool_avoiding(
+                let attempt = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let reader = ChClient::from_shared_pool_avoiding(
                     Arc::clone(pool_ref),
                     Duration::from_secs(5),
                     avoid,
                 );
-                let lease = c.lease_read().await.expect("lease");
+                let lease = reader.lease_read().await.expect("lease");
                 let ep = lease.endpoint();
                 seen_ref.lock().expect("seen").push(ep);
                 if ep == 0 {
@@ -1196,14 +1209,14 @@ mod tests {
                     lease.report_read_failure(&ChError::Io("reset".to_string()));
                 }
                 drop(lease);
-                if n == 1 {
+                if attempt == 1 {
                     // Another request binds meanwhile, and `a` is promoted.
                     let _other = client(pool_ref);
                     crate::pool::promote_for_test(pool_ref, 0);
                 }
                 Attempt {
-                    result: Ok::<usize, ChError>(n),
-                    failure: c.server_failure(),
+                    result: Ok::<usize, ChError>(attempt),
+                    failure: reader.server_failure(),
                 }
             },
             ChError::from,
@@ -1220,16 +1233,16 @@ mod tests {
     #[tokio::test]
     async fn rebind_avoiding_skips_the_failed_server_even_once_promoted() {
         let pool = pool2();
-        let c = client(&pool);
+        let reader = client(&pool);
         {
-            let lease = c.lease_read().await.expect("lease");
+            let lease = reader.lease_read().await.expect("lease");
             assert_eq!(lease.endpoint(), 0);
             lease.report_read_failure(&ChError::Io("reset".to_string()));
         }
         let _other = client(&pool);
         crate::pool::promote_for_test(&pool, 0);
-        c.rebind_avoiding(Some(0));
-        assert_eq!(c.lease_read().await.expect("lease").endpoint(), 1);
+        reader.rebind_avoiding(Some(0));
+        assert_eq!(reader.lease_read().await.expect("lease").endpoint(), 1);
     }
 
     /// Issue #956 review: a statement's time is the time spent waiting on
@@ -1260,13 +1273,13 @@ mod tests {
                 .query_stream::<StringRow>("SELECT s FROM t", &QuerySettings::new())
                 .await
                 .expect("the statement");
-            let mut n = 0;
+            let mut count = 0;
             while let Some(row) = rows.next().await {
                 row.expect("a row");
-                n += 1;
+                count += 1;
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
-            assert_eq!(n, 3);
+            assert_eq!(count, 3);
         })
         .await;
         let statements = record.notes().statements;
@@ -1286,9 +1299,10 @@ mod tests {
     #[tokio::test]
     async fn a_withholding_client_sends_no_write_execute_or_ping() {
         let pool = pool3();
-        let c = ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
+        let client =
+            ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
         let before = counts(&pool);
-        let executed = c
+        let executed = client
             .execute(
                 "SELECT 1",
                 &QuerySettings::new(),
@@ -1299,40 +1313,42 @@ mod tests {
             matches!(executed, Err(ChError::NotSent)),
             "execute: {executed:?}"
         );
-        let selected = c.insert_select("SELECT 1", &QuerySettings::new()).await;
+        let selected = client
+            .insert_select("SELECT 1", &QuerySettings::new())
+            .await;
         assert!(
             matches!(selected, Err(ChError::NotSent)),
             "insert_select: {selected:?}"
         );
-        let inserted = c.insert_block::<StringRow>("t", &[]).await;
+        let inserted = client.insert_block::<StringRow>("t", &[]).await;
         assert!(
             matches!(inserted, Err(ChError::NotSent)),
             "insert_block: {inserted:?}"
         );
-        let pinged = c.ping().await;
+        let pinged = client.ping().await;
         assert!(matches!(pinged, Err(ChError::NotSent)), "ping: {pinged:?}");
         assert_eq!(counts(&pool), before, "no lease was taken");
-        assert_eq!(c.withheld(), Vec::new(), "nothing recorded");
+        assert_eq!(client.withheld(), Vec::new(), "nothing recorded");
     }
 
     /// U10: building a withholding client leaves the read rotation where
     /// it was, so the next ordinary request binds where it would have.
     #[test]
     fn a_withholding_client_leaves_the_read_rotation_alone() {
-        let x = {
+        let bound = {
             let pool = pool2();
-            let x = pool.bind_read();
+            let bound = pool.bind_read();
             let _w =
                 ChClient::withholding_from_shared_pool(Arc::clone(&pool), Duration::from_secs(5));
             let y = pool.bind_read();
-            assert_ne!(y, x, "the next bind takes the endpoint after {x}");
-            x
+            assert_ne!(y, bound, "the next bind takes the endpoint after {bound}");
+            bound
         };
         // Control: an ordinary client between the two binds moves it.
         let pool = pool2();
-        assert_eq!(pool.bind_read(), x);
+        assert_eq!(pool.bind_read(), bound);
         let _c = client(&pool);
-        assert_eq!(pool.bind_read(), x, "an ordinary client takes a turn");
+        assert_eq!(pool.bind_read(), bound, "an ordinary client takes a turn");
     }
 
     /// Issue #956: inside a slow-query record, a withheld read lists the
@@ -1342,12 +1358,12 @@ mod tests {
     async fn a_record_adds_nothing_to_a_withheld_read() {
         use crate::request_record::{RequestRecord, scope};
         let pool = pool3();
-        async fn read(c: ChClient) -> Vec<WithheldStatement> {
-            let r = c
+        async fn read(client: ChClient) -> Vec<WithheldStatement> {
+            let r = client
                 .query_stream::<StringRow>("SELECT 'a' AS s", &QuerySettings::new())
                 .await;
             assert!(matches!(r, Err(ChError::NotSent)), "withheld");
-            c.withheld()
+            client.withheld()
         }
         let withholding =
             || ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
@@ -1371,15 +1387,15 @@ mod tests {
     #[tokio::test]
     async fn an_ordinary_read_keeps_its_future_and_body_size() {
         let pool = pool3();
-        let c = client(&pool);
-        let s = QuerySettings::new();
-        let f = c.query_stream::<StringRow>("SELECT 'a' AS s", &s);
+        let client = client(&pool);
+        let settings = QuerySettings::new();
+        let read = client.query_stream::<StringRow>("SELECT 'a' AS s", &settings);
         assert_eq!(
-            std::mem::size_of_val(&f),
+            std::mem::size_of_val(&read),
             BASE_READ_FUTURE_BYTES,
             "the read's future"
         );
-        drop(f);
+        drop(read);
         assert_eq!(
             std::mem::size_of::<clickhouse::_priv::RequestBody>(),
             BASE_REQUEST_BODY_BYTES,

@@ -35,10 +35,10 @@ pub enum IndexedScope {
 /// its scope and its key. The key is one or more segments of ASCII
 /// letters, digits, `_` and `-`, joined by single dots.
 pub fn parse_indexed_attribute(item: &str) -> Result<(IndexedScope, String), String> {
-    let (scope, key) = if let Some(k) = item.strip_prefix("span.") {
-        (IndexedScope::Span, k)
-    } else if let Some(k) = item.strip_prefix("event.") {
-        (IndexedScope::Event, k)
+    let (scope, key) = if let Some(key) = item.strip_prefix("span.") {
+        (IndexedScope::Span, key)
+    } else if let Some(key) = item.strip_prefix("event.") {
+        (IndexedScope::Event, key)
     } else if item.starts_with("resource.") {
         return Err("a resource attribute is read through resource_id, which the span table already indexes".to_string());
     } else {

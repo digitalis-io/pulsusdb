@@ -483,17 +483,17 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied();
         let b2 = chunk.get(2).copied();
-        let n =
+        let bits =
             (u32::from(b0) << 16) | (u32::from(b1.unwrap_or(0)) << 8) | u32::from(b2.unwrap_or(0));
-        out.push(CHARS[((n >> 18) & 0x3F) as usize] as char);
-        out.push(CHARS[((n >> 12) & 0x3F) as usize] as char);
+        out.push(CHARS[((bits >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((bits >> 12) & 0x3F) as usize] as char);
         out.push(if b1.is_some() {
-            CHARS[((n >> 6) & 0x3F) as usize] as char
+            CHARS[((bits >> 6) & 0x3F) as usize] as char
         } else {
             '='
         });
         out.push(if b2.is_some() {
-            CHARS[(n & 0x3F) as usize] as char
+            CHARS[(bits & 0x3F) as usize] as char
         } else {
             '='
         });
@@ -929,9 +929,12 @@ mod tests {
             .unwrap();
         let res = router.oneshot(request).await.unwrap();
         assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
-        let h = |name| res.headers().get(name).and_then(|v| v.to_str().ok());
-        assert_eq!(h(header::CONTENT_TYPE), Some("application/json"));
-        assert_eq!(h(header::X_CONTENT_TYPE_OPTIONS), Some("nosniff"));
+        let header_value = |name| res.headers().get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header_value(header::CONTENT_TYPE), Some("application/json"));
+        assert_eq!(
+            header_value(header::X_CONTENT_TYPE_OPTIONS),
+            Some("nosniff")
+        );
         let body = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .unwrap();

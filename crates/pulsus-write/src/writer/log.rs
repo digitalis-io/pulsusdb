@@ -629,8 +629,8 @@ impl LogWriter {
         );
 
         let mut claim = ClaimTicket::new(self.shared.dedup.clone(), true);
-        if let Some(g) = guard.as_ref() {
-            claim.push(g.key());
+        if let Some(held) = guard.as_ref() {
+            claim.push(held.key());
         }
         note_target(&mut guard, true);
 
