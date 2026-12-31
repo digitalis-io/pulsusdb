@@ -193,7 +193,7 @@ impl<R: TestRow> BlockInserter<R> for ScriptedInserter<R> {
             });
             calls.len() == 1
         };
-        let k = {
+        let earlier = {
             let mut tries = self.tries.lock().expect("tries");
             let k = tries.entry(token).or_insert(0);
             *k += 1;
@@ -202,7 +202,7 @@ impl<R: TestRow> BlockInserter<R> for ScriptedInserter<R> {
         let answer = if self.script.is_empty() {
             (Outcome::Ok, Duration::ZERO)
         } else {
-            self.script[k.min(self.script.len() - 1)]
+            self.script[earlier.min(self.script.len() - 1)]
         };
         Box::pin(async move {
             if first && let Some(hold) = &self.hold_first {
@@ -211,8 +211,8 @@ impl<R: TestRow> BlockInserter<R> for ScriptedInserter<R> {
             tokio::time::sleep(answer.1).await;
             match answer.0 {
                 Outcome::Ok => Ok(()),
-                Outcome::Uncertain => Err(ChError::InsertUncertain(uncertain_msg(k))),
-                Outcome::Poison => Err(poison_err(k)),
+                Outcome::Uncertain => Err(ChError::InsertUncertain(uncertain_msg(earlier))),
+                Outcome::Poison => Err(poison_err(earlier)),
             }
         })
     }
@@ -227,8 +227,8 @@ enum Answer {
     ShuttingDown,
 }
 
-fn answer_of(r: Result<(), WriteError>) -> Answer {
-    match r {
+fn answer_of(result: Result<(), WriteError>) -> Answer {
+    match result {
         Ok(()) => Answer::Ok,
         Err(WriteError::Uncertain(m)) => Answer::Uncertain(m),
         Err(WriteError::Poisoned(m)) => Answer::Poisoned(m),
@@ -551,14 +551,14 @@ impl<R: TestRow> Rig<R> {
         self.inserter
             .calls()
             .into_iter()
-            .map(|c| {
+            .map(|call| {
                 let mut members: Vec<u32> = Vec::new();
-                for row in &c.rows {
+                for row in &call.rows {
                     if members.last() != Some(&row.member()) {
                         members.push(row.member());
                     }
                 }
-                (self.ms(c.at), c.token, members)
+                (self.ms(call.at), call.token, members)
             })
             .collect()
     }
@@ -691,7 +691,7 @@ async fn past_origin() {
 // 2-U1: the window runs from the worker's first take.
 // ---------------------------------------------------------------------------
 
-/// The plan's "0 ms" is `o`, the instant the earlier block's insert is
+/// The plan's "0 ms" is `take_ms`, the instant the earlier block's insert is
 /// issued: its own window after it is queued.
 async fn window_case(window_ms: u64) -> (i64, Vec<(i64, String, Vec<u32>)>) {
     past_origin().await;
@@ -701,24 +701,24 @@ async fn window_case(window_ms: u64) -> (i64, Vec<(i64, String, Vec<u32>)>) {
         ..Opts::default()
     };
     let mut rig = Rig::<LogLandingRow>::new(&opts);
-    let o = window_ms as i64;
+    let take_ms = window_ms as i64;
     // The earlier block: its insert is held until 300 ms, so the worker is
     // busy when the first block is admitted at 0 ms.
     rig.push(9, 1, 10, 0, None);
-    rig.until(o).await;
-    rig.push(1, 1, 10, o, None);
-    rig.until(o + 300).await;
+    rig.until(take_ms).await;
+    rig.push(1, 1, 10, take_ms, None);
+    rig.until(take_ms + 300).await;
     rig.inserter
         .hold_first
         .as_ref()
         .expect("held")
         .add_permits(1);
-    rig.until(o + 1_299).await;
-    rig.push(2, 1, 10, o + 1_299, None);
-    rig.until(o + 1_300).await;
-    rig.push(3, 1, 10, o + 1_300, None);
+    rig.until(take_ms + 1_299).await;
+    rig.push(2, 1, 10, take_ms + 1_299, None);
+    rig.until(take_ms + 1_300).await;
+    rig.push(3, 1, 10, take_ms + 1_300, None);
     rig.finish().await;
-    (o, rig.inserts())
+    (take_ms, rig.inserts())
 }
 
 /// **2-U1.** The window runs from the worker's first take, not from the
@@ -726,14 +726,14 @@ async fn window_case(window_ms: u64) -> (i64, Vec<(i64, String, Vec<u32>)>) {
 /// context batches as a log context does (issue #913 part 3a).
 #[tokio::test(start_paused = true)]
 async fn u1_the_window_runs_from_the_first_take() {
-    let (o, inserts) = window_case(1_000).await;
+    let (take_ms, inserts) = window_case(1_000).await;
     assert_eq!(
         memberships(&inserts),
         vec![vec![9], vec![1, 2], vec![3]],
         "the earlier block, then [first, 1299], then [1300]: {inserts:?}"
     );
     assert_eq!(
-        inserts[1].0 - o,
+        inserts[1].0 - take_ms,
         1_300,
         "[first, 1299] is issued at 1300 ms"
     );
@@ -1544,7 +1544,7 @@ struct Model<'a> {
 
 impl Model<'_> {
     fn settle(&mut self, members: &[MBlock], at: i64, fate: &MFate) {
-        for b in members {
+        for member in members {
             let (answer, claim, spool) = match fate {
                 MFate::NeverSent(m) => (
                     Answer::Poisoned(m.clone()),
@@ -1562,7 +1562,7 @@ impl Model<'_> {
                 ),
             };
             self.settled.push(MSettled {
-                id: b.id,
+                id: member.id,
                 at,
                 answer,
                 claim,
@@ -1572,9 +1572,9 @@ impl Model<'_> {
     }
 
     fn commit(&mut self, members: &[MBlock], at: i64) {
-        for b in members {
+        for member in members {
             self.settled.push(MSettled {
-                id: b.id,
+                id: member.id,
                 at,
                 answer: Answer::Ok,
                 claim: TargetOutcome::Committed,
@@ -1583,38 +1583,42 @@ impl Model<'_> {
         }
     }
 
-    /// `send(batch, at=t)`.
-    fn send(&mut self, batch: &[MBlock], t: i64) {
-        let c = self.case;
-        let d = batch.iter().map(|b| b.deadline).min().expect("a member");
-        let (mut k, mut now, mut fate) = (0usize, t, MFate::NeverSent(String::new()));
+    /// `batch` sent at `at`.
+    fn send(&mut self, batch: &[MBlock], at: i64) {
+        let case = self.case;
+        let deadline = batch.iter().map(|b| b.deadline).min().expect("a member");
+        let (mut attempt, mut now, mut fate) = (0usize, at, MFate::NeverSent(String::new()));
         let mut attempts = Vec::new();
         let mut last_uncertain = false;
         loop {
-            let ending = if k == 0 { MODEL_QUEUED } else { MODEL_BETWEEN };
-            if now >= d {
-                if k > 0 {
+            let ending = if attempt == 0 {
+                MODEL_QUEUED
+            } else {
+                MODEL_BETWEEN
+            };
+            if now >= deadline {
+                if attempt > 0 {
                     self.reached.backoff_reaches_deadline = true;
                     if last_uncertain {
                         self.reached.uncertain_then_deadline_in_backoff = true;
                     }
                 }
                 fate.pre_send(ending);
-                self.settle(batch, d, &fate);
+                self.settle(batch, deadline, &fate);
                 break;
             }
-            now = (now + c.lapse).min(d);
-            if now >= d {
+            now = (now + case.lapse).min(deadline);
+            if now >= deadline {
                 self.reached.deadline_in_lapse = true;
                 fate.pre_send(ending);
-                self.settle(batch, d, &fate);
+                self.settle(batch, deadline, &fate);
                 break;
             }
-            let (outcome, latency) = c.script[k.min(c.script.len() - 1)];
+            let (outcome, latency) = case.script[attempt.min(case.script.len() - 1)];
             attempts.push(now);
-            if now + latency >= d {
+            if now + latency >= deadline {
                 fate = MFate::Uncertain(MODEL_IN_ATTEMPT.to_string());
-                self.settle(batch, d, &fate);
+                self.settle(batch, deadline, &fate);
                 break;
             }
             now += latency;
@@ -1624,20 +1628,20 @@ impl Model<'_> {
                     break;
                 }
                 Outcome::Uncertain => {
-                    fate = MFate::Uncertain(uncertain_msg(k));
+                    fate = MFate::Uncertain(uncertain_msg(attempt));
                     last_uncertain = true;
                 }
                 Outcome::Poison => {
-                    fate.pre_send(&poison_err(k).to_string());
+                    fate.pre_send(&poison_err(attempt).to_string());
                     last_uncertain = false;
                 }
             }
-            if outcome == Outcome::Poison || k == c.retries as usize {
+            if outcome == Outcome::Poison || attempt == case.retries as usize {
                 self.settle(batch, now, &fate);
                 break;
             }
-            now = (now + c.backoff).min(d);
-            k += 1;
+            now = (now + case.backoff).min(deadline);
+            attempt += 1;
         }
         self.inserts.push(MInsert {
             members: batch.iter().map(|b| b.id).collect(),
@@ -1646,40 +1650,44 @@ impl Model<'_> {
     }
 
     fn run(case: &Case) -> Model<'_> {
-        let mut m = Model {
+        let mut model = Model {
             case,
             inserts: Vec::new(),
             settled: Vec::new(),
             reached: Reached::default(),
         };
-        let w = case.window;
+        let window = case.window;
         let mut batch: Option<(i64, Vec<MBlock>)> = None;
-        for &b in &case.blocks {
+        for &block in &case.blocks {
             if let Some((first_take, _)) = &batch
-                && first_take + w <= b.take
+                && first_take + window <= block.take
             {
                 let (first_take, members) = batch.take().expect("a batch");
-                m.send(&members, first_take + w);
+                model.send(&members, first_take + window);
             }
-            if b.deadline <= b.take {
+            if block.deadline <= block.take {
                 if let Some((_, members)) = batch.take() {
-                    m.send(&members, b.take);
+                    model.send(&members, block.take);
                 }
-                m.settle(&[b], b.take, &MFate::NeverSent(MODEL_QUEUED.to_string()));
+                model.settle(
+                    &[block],
+                    block.take,
+                    &MFate::NeverSent(MODEL_QUEUED.to_string()),
+                );
                 continue;
             }
-            let (first_take, members) = batch.get_or_insert_with(|| (b.take, Vec::new()));
-            members.push(b);
+            let (first_take, members) = batch.get_or_insert_with(|| (block.take, Vec::new()));
+            members.push(block);
             let first_take = *first_take;
-            if members.iter().map(|x| x.deadline).min().expect("a member") <= first_take + w {
+            if members.iter().map(|x| x.deadline).min().expect("a member") <= first_take + window {
                 let (_, members) = batch.take().expect("a batch");
-                m.send(&members, b.take);
+                model.send(&members, block.take);
             }
         }
         if let Some((first_take, members)) = batch.take() {
-            m.send(&members, first_take + w);
+            model.send(&members, first_take + window);
         }
-        m
+        model
     }
 }
 
@@ -1691,8 +1699,8 @@ fn generate(seed: u64) -> Case {
     let mut rng = XorShift64::from_seed(seed);
     let mut pick = |n: u64| rng.next_u64() % n;
     let window = 1_000;
-    let n = 1 + pick(6) as usize;
-    let mut takes: Vec<i64> = (0..n).map(|_| pick(3_000) as i64).collect();
+    let count = 1 + pick(6) as usize;
+    let mut takes: Vec<i64> = (0..count).map(|_| pick(3_000) as i64).collect();
     takes.sort_unstable();
     let blocks = takes
         .iter()
@@ -2006,7 +2014,7 @@ async fn u12_the_worker_matches_the_reference_model() {
 // ---------------------------------------------------------------------------
 
 /// **R6.** A batch that ends without a commit runs the context's failure hook
-/// before any member is answered, so a client that resends after its `500`
+/// before any member is answered, so a client that resends a failed push
 /// is admitted against the emptied registration caches. The hook blocks a
 /// runtime thread while the case looks at the waiter, hence two workers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

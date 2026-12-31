@@ -656,7 +656,14 @@ impl BufInsertFormatted {
             return Poll::Ready(Ok(()));
         }
 
-        ready!(self.insert.poll_ready(cx))?;
+        // pulsusdb patch §9: a closed channel means the request has ended, so
+        // the request's own error is returned, as `send_inner` does.
+        if let Err(closed) = ready!(self.insert.poll_ready(cx)) {
+            return Poll::Ready(Err(match ready!(self.insert.poll_wait_handle(cx)) {
+                Ok(()) => closed,
+                Err(cause) => cause,
+            }));
+        }
 
         let data = self.buffer.split().freeze();
 

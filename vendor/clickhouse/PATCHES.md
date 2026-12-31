@@ -7,7 +7,7 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Eight patches across seven files**: §1
+**Nine patches across eight files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
@@ -19,7 +19,8 @@ and the `visit_url_pairs` function `Query::do_execute` now calls, issue
 on the summary, issue #956) in `src/response.rs`, `src/query_summary.rs` and
 `src/cursors/raw.rs`, and §8 (external tables on a read, issue #989) in
 `src/query.rs` and `src/request_body.rs`, with its query cap re-exported
-from `src/lib.rs`. Test-support exports join them in `src/lib.rs`'s `_priv` module and are
+from `src/lib.rs`, and §9 (`BufInsertFormatted::poll_flush_inner`, issue
+#1107) in `src/insert_formatted.rs`. Test-support exports join them in `src/lib.rs`'s `_priv` module and are
 named in §3 and §8; they are not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
 drops upstream's `examples/`, `tests/`, `benches/`, CI and toolchain files and
@@ -756,3 +757,39 @@ ids_<side>)`, on the same request. Its encoder is
 **Re-vendor rule (§8):** on any `clickhouse` version bump, carry the
 external-table assembly over, or drop this patch if upstream sends external
 tables itself. Re-check `RequestBody`'s size against T-P3a-10's figure.
+
+## 9. A buffered insert that meets a closed request returns the request's error
+
+`src/insert_formatted.rs`, in `BufInsertFormatted::poll_flush_inner` (issue
+#1107).
+
+### What upstream does
+
+An insert larger than the client's buffer is sent in several pieces over a
+channel to the request. When the request has already ended, the next piece
+finds the channel closed. `InsertFormatted::send_inner`, the unbuffered send,
+then returns the request's own error. `poll_flush_inner`, the buffered one,
+returns `channel closed` alone.
+
+### Why that is a defect for us
+
+An insert whose connection was refused stored nothing, and
+`pulsus-clickhouse`'s `InsertPhase::of_send` must see that cause to say so.
+From `channel closed` it can only say that the fate is unknown, and then a
+resend of a log or profiles push is not stored while the writer remembers the
+push.
+
+### The change
+
+When `poll_ready` says the channel is closed, `poll_flush_inner` waits for the
+request and returns its error, or `channel closed` if it has none. An insert
+that does not fail takes the same path as before.
+
+### Gates
+
+- **Hermetic** (`pulsus-write/tests/landing_insert_settings.rs`):
+  `an_insert_whose_connection_is_refused_was_never_sent`, with the insert of
+  200,000 rows.
+
+**Re-vendor rule (§9):** on any `clickhouse` version bump, check whether the
+buffered send returns the request's error. If it does, drop this patch.

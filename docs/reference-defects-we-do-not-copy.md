@@ -75,7 +75,7 @@ replaces one.
 | [19](#19-quantile-exemplars-are-placed-against-numbers-the-series-never-carries) | Tempo | queries | A, B | An exemplar dot can be attached to a percentile line whose drawn value is nowhere near it. |
 | [20](#20-an-otlp-point-with-no-value-is-stored-as-zero) | Prometheus | ingest | C | A data point that carries no value is stored as `0`, which reads as a real measurement. |
 | [21](#21-a-histogram-is-stored-whose-buckets-cannot-add-up-to-its-own-count) | Prometheus | ingest | C | A histogram is stored with one bucket count silently thrown away and a total that contradicts the buckets. |
-| [22](#22-a-fault-that-can-never-be-fixed-by-retrying-is-answered-500) | Prometheus | ingest | B | An OTLP exporter retries a payload forever that can never be accepted. |
+| [22](#22-a-fault-that-can-never-be-fixed-by-retrying-is-answered-500) | Prometheus | ingest | B | A client that resends after `500` sends again a payload that can never be accepted. |
 | [23](#23-a-grouping-after-a-select-puts-every-span-into-one-group-called-nil) | Tempo | queries | A, D | A query grouping four named spans by their name answers one group called `nil`, in a response that prints each span's name beside it. |
 | [24](#24-a-groups-sum-and-avg-over-one-attribute-give-different-answers-depending-on-which-span-arrived-first) | Tempo | queries | C, D | A group's `sum` and `avg` over one attribute give different answers depending on which span arrived first. |
 | [25](#25-a-json-line-with-a-space-before-it-is-not-read-by-one-form-of--json-and-is-read-by-the-other) | Loki | queries | A | A JSON line with a space before it is not read by `\| json <id>="<path>"` or `\| unpack`, while the bare `\| json` reads it. |
@@ -1521,9 +1521,9 @@ metric never becomes cumulative, and a name that normalises to nothing
 never normalises to something. None of them can succeed on retry, and all
 of them fall to the `default` arm and get `500` (**B**).
 
-`5xx` is precisely the class OTLP exporters retry. So the reference asks
-for an unbounded retry of a payload that can never be accepted, while
-also discarding every valid metric sent alongside it.
+A client that resends after `500` does so for nothing. So the reference
+invites a retry of a payload that can never be accepted, while also
+discarding every valid metric sent alongside it.
 
 ### What PulsusDB does
 

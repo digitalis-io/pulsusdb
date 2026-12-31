@@ -192,10 +192,8 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
 
     // The generic per-request deadline. `/ready`/`/metrics` never pass
     // through this stack at all (amendment F2), so its timeout response —
-    // `503` + the PromQL error envelope on the twelve mounted `/api/v1/*`
-    // query routes, the bare `408` everywhere else (issue #471 M2,
-    // `middleware::deadline_class`) — can never race the readiness `503`
-    // contract.
+    // chosen by the path (`middleware::deadline_class`, issue #471 M2) — can
+    // never race the readiness `503` contract.
     authed = authed.layer(middleware::timeout_layer(config));
 
     if let Some(auth) = middleware::auth_layer(config) {
@@ -1150,14 +1148,14 @@ mod tests {
     async fn unmatched_paths_keep_the_data_plane_fallback_under_every_pair_setting() {
         let admin = basic("a:b");
         let data = basic("q:r");
-        let u = StatusCode::UNAUTHORIZED;
-        let n = StatusCode::NOT_FOUND;
+        let unauthorized = StatusCode::UNAUTHORIZED;
+        let not_found = StatusCode::NOT_FOUND;
         // (data-plane pair, admin pair, [no header, q:r, a:b]).
         let settings = [
-            (false, false, [n, n, n]),
-            (true, false, [u, n, u]),
-            (false, true, [n, n, n]),
-            (true, true, [u, n, u]),
+            (false, false, [not_found, not_found, not_found]),
+            (true, false, [unauthorized, not_found, unauthorized]),
+            (false, true, [not_found, not_found, not_found]),
+            (true, true, [unauthorized, not_found, unauthorized]),
         ];
         for (data_plane, admin_pair, want) in settings {
             let router = admin_router(&pairs(data_plane, admin_pair));
@@ -1194,7 +1192,7 @@ mod tests {
         use crate::request_metrics::{ROUTE_TEMPLATES, UNMATCHED};
 
         let state = test_state();
-        let t = state.request_metrics;
+        let metrics = state.request_metrics;
         let cfg = Config {
             compat_endpoints: true,
             ..Config::default()
@@ -1203,14 +1201,14 @@ mod tests {
         let filled = |template: &str| -> String {
             let mut out = String::new();
             let mut in_param = false;
-            for c in template.chars() {
-                match c {
+            for letter in template.chars() {
+                match letter {
                     '{' => in_param = true,
                     '}' => {
                         in_param = false;
                         out.push('x');
                     }
-                    _ if !in_param => out.push(c),
+                    _ if !in_param => out.push(letter),
                     _ => {}
                 }
             }
@@ -1231,9 +1229,9 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("GET {path} did not finish in 5 s"));
         }
-        let mut s = String::new();
-        t.render_into(&mut s);
-        let seen: std::collections::BTreeSet<&str> = s
+        let mut text = String::new();
+        metrics.render_into(&mut text);
+        let seen: std::collections::BTreeSet<&str> = text
             .lines()
             .filter_map(|l| l.strip_prefix("pulsus_http_requests_total{route=\""))
             .map(|rest| &rest[..rest.find('"').expect("closing quote")])
@@ -1241,7 +1239,7 @@ mod tests {
         let expected: std::collections::BTreeSet<&str> =
             ROUTE_TEMPLATES.iter().copied().chain([UNMATCHED]).collect();
         assert_eq!(expected.len(), 149);
-        assert_eq!(seen, expected, "{s}");
+        assert_eq!(seen, expected, "{text}");
     }
 
     /// Issue #838 T16: the allocations the metrics layer adds per request,
@@ -1323,7 +1321,7 @@ mod tests {
             10 * fewest
         };
 
-        let t = RequestMetrics::leak_new();
+        let metrics = RequestMetrics::leak_new();
         type Build<'a> = &'a dyn Fn(Option<&'static RequestMetrics>) -> Router;
         type Make<'a> = &'a dyn Fn() -> Request<Body>;
         let shapes: [(&str, Build, Make, i64); 4] = [
@@ -1335,7 +1333,7 @@ mod tests {
         let mut measured = Vec::new();
         let mut expected = Vec::new();
         for (name, build, make, stated) in shapes {
-            let with = count(&build(Some(t)), make);
+            let with = count(&build(Some(metrics)), make);
             let without = count(&build(None), make);
             eprintln!(
                 "{name}: with {with}, without {without}, difference {}",
