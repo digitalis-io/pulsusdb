@@ -519,12 +519,26 @@ impl<'de> Visitor<'de> for EntryVisitor {
         // attribute to look at.
         let value = seq
             .next_element::<TraceJsonValue>()
-            .map_err(|e| serde::de::Error::custom(format!("json column path {path:?}: {e}")))?
+            .map_err(|error| {
+                if answer_goes_on(&error) {
+                    error
+                } else {
+                    serde::de::Error::custom(format!("json column path {path:?}: {error}"))
+                }
+            })?
             .ok_or_else(|| {
                 serde::de::Error::custom(format!("json column path {path:?} carries no value"))
             })?;
         Ok(TraceJsonEntry { path, value })
     }
+}
+
+/// Whether `error` is the client's "the row goes on in the answer's next
+/// block", which has to reach the client as it is: the client then reads the
+/// next block and decodes the row again. The text of any other error differs,
+/// because one a decoder makes carries the client's own prefix.
+fn answer_goes_on(error: &impl fmt::Display) -> bool {
+    error.to_string() == clickhouse::error::Error::NotEnoughData.to_string()
 }
 
 impl<'de> Deserialize<'de> for TraceJsonValue {
