@@ -887,9 +887,8 @@ pub fn activity_lower_bucket_ns(start_ns: i64, rollup_res_ns: u64) -> i64 {
 /// it reads PK point ranges; unscoped, only the `bucket_ns` range and the
 /// daily partitions bound it.
 ///
-/// `DISTINCT` on the PK prefix is a streaming distinct and is load-bearing:
-/// without it the result carries one row per bucket per stream. The lower
-/// bound is [`activity_lower_bucket_ns`], NOT `start_ns` — see that function.
+/// One row per stream by `GROUP BY`: `DISTINCT` keeps the server off `by_time`
+/// (issue #1108). The lower bound is [`activity_lower_bucket_ns`], NOT `start_ns`.
 pub fn active_fingerprints(
     tenant: &Tenant,
     rollup_table: &str,
@@ -900,7 +899,7 @@ pub fn active_fingerprints(
     let TimeWindow { start_ns, end_ns } = window;
     let lower = activity_lower_bucket_ns(start_ns, rollup_res_ns);
     let mut sql = format!(
-        "SELECT DISTINCT fingerprint FROM {rollup_table} WHERE org_id = {} AND ",
+        "SELECT fingerprint FROM {rollup_table} WHERE org_id = {} AND ",
         tenant.sql_literal()
     );
     match scope {
@@ -913,6 +912,7 @@ pub fn active_fingerprints(
         }
     }
     sql.push_str(&format!("bucket_ns >= {lower} AND bucket_ns <= {end_ns}"));
+    sql.push_str(" GROUP BY fingerprint");
     sql
 }
 
