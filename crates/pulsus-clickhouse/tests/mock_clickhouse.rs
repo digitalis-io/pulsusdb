@@ -254,6 +254,7 @@ async fn drive(tag: Option<&str>, blocks: &[Vec<u8>]) -> (Vec<String>, Option<Ch
             Ok(r) => rows.push(r.v),
             Err(e) => {
                 failure = Some(e);
+                assert!(stream.next().await.is_none(), "one error ends the stream");
                 break;
             }
         }
@@ -545,4 +546,13 @@ async fn a_tagged_frame_larger_than_the_memory_cap_fails_the_stream() {
         "the message must say what happened: {err:?}"
     );
     assert_eq!(rows, vec!["row-1".to_string()]);
+}
+
+#[tokio::test]
+async fn a_header_cut_inside_a_type_name_is_read_whole() {
+    let header = header_one_string_col();
+    let (start, end) = header.split_at(header.len() - 3);
+    let (rows, failure) = drive(None, &[start.to_vec(), end.to_vec(), row(b"value")]).await;
+    assert!(failure.is_none(), "{failure:?}");
+    assert_eq!(rows, ["value"]);
 }

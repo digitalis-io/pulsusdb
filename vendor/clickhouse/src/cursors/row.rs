@@ -10,7 +10,7 @@ use crate::{
     response::Response,
     rowbinary,
 };
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use clickhouse_types::error::TypesError;
 use clickhouse_types::parse_rbwnat_columns_header;
 use polonius_the_crab::prelude::*;
@@ -18,11 +18,75 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
+/// The bytes of rows not yet given (PulsusDB patch §10, `PATCHES.md`).
+#[derive(Default)]
+pub(crate) struct RowBuffer {
+    bytes: BytesExt,
+}
+
+impl RowBuffer {
+    /// The next row of the blocks that `source` gives.
+    #[inline(always)]
+    pub(crate) fn poll_row<T: RowRead>(
+        &mut self,
+        cx: &mut Context<'_>,
+        metadata: Option<&RowMetadata>,
+        mut source: impl FnMut(&mut Context<'_>) -> Poll<Result<Option<Bytes>>>,
+    ) -> Poll<Result<Option<T::Value<'_>>>> {
+        let mut bytes = &mut self.bytes;
+
+        loop {
+            polonius!(|bytes| -> Poll<Result<Option<T::Value<'polonius>>>> {
+                if bytes.remaining() > 0 {
+                    let mut slice = bytes.slice();
+                    let result = rowbinary::deserialize_row::<T::Value<'_>>(
+                        &mut slice,
+                        metadata,
+                    );
+
+                    match result {
+                        Ok(value) => {
+                            bytes.set_remaining(slice.len());
+                            polonius_return!(Poll::Ready(Ok(Some(value))))
+                        }
+                        Err(Error::NotEnoughData) => {}
+                        Err(err) => {
+                            tracing::debug!(error=?err, "error deserializing row");
+                            polonius_return!(Poll::Ready(Err(err)))
+                        }
+                    }
+                }
+            });
+
+            match ready!(source(cx)) {
+                Ok(Some(chunk)) => bytes.extend(chunk),
+                Err(error) => {
+                    tracing::debug!(?error, "error from raw cursor");
+                    return Poll::Ready(Err(error));
+                }
+                Ok(None) => {
+                    return if bytes.remaining() > 0 {
+                        // If some data is left, we have an incomplete row in the buffer.
+                        // This is usually a schema mismatch on the client side.
+                        tracing::warn!(
+                            bytes_remaining = bytes.remaining(),
+                            "incomplete read from cursor"
+                        );
+                        Poll::Ready(Err(Error::NotEnoughData))
+                    } else {
+                        Poll::Ready(Ok(None))
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// A cursor that emits rows deserialized as structures from RowBinary.
 #[must_use]
 pub struct RowCursor<T> {
     raw: RawCursor,
-    bytes: BytesExt,
+    rows: RowBuffer,
     validation: bool,
     /// [`None`] until the first call to [`RowCursor::next()`],
     /// as [`RowCursor::new`] is not `async`, so it loads lazily.
@@ -37,7 +101,7 @@ impl<T> RowCursor<T> {
         Self {
             _marker: PhantomData,
             raw: RawCursor::new(response),
-            bytes: BytesExt::default(),
+            rows: RowBuffer::default(),
             row_metadata: None,
             validation,
             span,
@@ -54,13 +118,13 @@ impl<T> RowCursor<T> {
         let _span = self.span.enter();
 
         loop {
-            if self.bytes.remaining() > 0 {
-                let mut slice = self.bytes.slice();
+            if self.rows.bytes.remaining() > 0 {
+                let mut slice = self.rows.bytes.slice();
 
-                // Can't pass `&mut self.bytes` because the parsing may partially consume the buffer
+                // Can't pass `&mut self.rows.bytes` because the parsing may partially consume the buffer
                 match parse_rbwnat_columns_header(&mut slice) {
                     Ok(columns) if !columns.is_empty() => {
-                        self.bytes.set_remaining(slice.len());
+                        self.rows.bytes.set_remaining(slice.len());
                         let row_metadata = RowMetadata::new_for_cursor::<T>(columns)?;
                         self.row_metadata = Some(row_metadata);
                         return Poll::Ready(Ok(()));
@@ -80,7 +144,7 @@ impl<T> RowCursor<T> {
                 }
             }
             match ready!(self.raw.poll_next(cx))? {
-                Some(chunk) => self.bytes.extend(chunk),
+                Some(chunk) => self.rows.bytes.extend(chunk),
                 None if self.row_metadata.is_none() => {
                     // Similar to the other BadResponse branch above
                     return Poll::Ready(Err(Error::BadResponse(
@@ -119,53 +183,12 @@ impl<T> RowCursor<T> {
 
         let _span = self.span.enter();
 
-        let mut bytes = &mut self.bytes;
-
-        loop {
-            polonius!(|bytes| -> Poll<Result<Option<T::Value<'polonius>>>> {
-                if bytes.remaining() > 0 {
-                    let mut slice = bytes.slice();
-                    let result = rowbinary::deserialize_row::<T::Value<'_>>(
-                        &mut slice,
-                        self.row_metadata.as_ref(),
-                    );
-
-                    match result {
-                        Ok(value) => {
-                            self.returned_rows += 1;
-                            bytes.set_remaining(slice.len());
-                            polonius_return!(Poll::Ready(Ok(Some(value))))
-                        }
-                        Err(Error::NotEnoughData) => {}
-                        Err(err) => {
-                            tracing::debug!(error=?err, "error deserializing row");
-                            polonius_return!(Poll::Ready(Err(err)))
-                        }
-                    }
-                }
-            });
-
-            match ready!(self.raw.poll_next(cx)) {
-                Ok(Some(chunk)) => bytes.extend(chunk),
-                Ok(None) => {
-                    return if bytes.remaining() > 0 {
-                        // If some data is left, we have an incomplete row in the buffer.
-                        // This is usually a schema mismatch on the client side.
-                        tracing::warn!(
-                            bytes_remaining = bytes.remaining(),
-                            "incomplete read from cursor"
-                        );
-                        Poll::Ready(Err(Error::NotEnoughData))
-                    } else {
-                        Poll::Ready(Ok(None))
-                    };
-                }
-                Err(e) => {
-                    tracing::debug!(error=?e, "error from raw cursor");
-                    return Poll::Ready(Err(e));
-                }
-            }
-        }
+        let row = ready!(
+            self.rows
+                .poll_row::<T>(cx, self.row_metadata.as_ref(), |cx| self.raw.poll_next(cx))
+        )?;
+        self.returned_rows += u64::from(row.is_some());
+        Poll::Ready(Ok(row))
     }
 
     /// Returns the total size in bytes received from the CH server since
