@@ -6428,3 +6428,20 @@ fn a_condition_is_bound_only_where_it_is_read_twice() {
         );
     }
 }
+
+/// A structural operator's filters bind the condition too, in a set test
+/// (`>`) and in a walk (`>>`): wherever such a filter stands, the condition
+/// stands once.
+#[test]
+fn a_structural_filter_writes_a_compared_condition_once() {
+    let condition = "coalesce(attrs.`a`.:Int64 = 1, false)";
+    for (operator, walked) in [(">", false), (">>", true)] {
+        let query = format!("{{ (span.a = 1) = span.b }} {operator} {{ span.c = 1 }}");
+        let statement = compile_search_of(&query).expect("served");
+        let text = statement.sql();
+        assert_eq!(text.contains("AS linked"), walked, "{operator}: {text}");
+        let bound = text.matches("arrayExists(b1 -> ").count();
+        assert!(bound > 0, "{operator}: {text}");
+        assert_eq!(text.matches(condition).count(), bound, "{operator}: {text}");
+    }
+}
