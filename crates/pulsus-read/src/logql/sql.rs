@@ -3451,7 +3451,7 @@ mod tests {
         end_ns: 1_751_331_600_000_000_000,
     };
     const RES_5S: u64 = 5_000_000_000;
-    const ACTIVE_ALL: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000";
+    const ACTIVE_ALL: &str = "SELECT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
     /// The discovery scope every builder test below renders (issue #399):
     /// the test constants above, unscoped unless `stage1_sql` is set.
@@ -3475,7 +3475,7 @@ mod tests {
                 &discovery_scope(None),
                 LIMIT
             ),
-            "SELECT DISTINCT key AS name\nFROM log_streams_idx\nWHERE org_id = '' AND month = '2026-07-01'\n  AND fingerprint GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000)\nORDER BY name\nLIMIT 100001"
+            "SELECT DISTINCT key AS name\nFROM log_streams_idx\nWHERE org_id = '' AND month = '2026-07-01'\n  AND fingerprint GLOBAL IN (SELECT fingerprint FROM log_metrics_5s WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint)\nORDER BY name\nLIMIT 100001"
         );
     }
 
@@ -3549,8 +3549,7 @@ mod tests {
                 .expect("renders"),
         ];
         let s1 = stage1(&t, "log_streams_idx", &months, &pos, &[]);
-        const ACTIVITY: &str =
-            "fingerprint GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s";
+        const ACTIVITY: &str = "fingerprint GLOBAL IN (SELECT fingerprint FROM log_metrics_5s";
         for stage1_sql in [None, Some(s1.as_str())] {
             let scope = discovery_scope(stage1_sql);
             for (name, sql) in [
@@ -3622,7 +3621,7 @@ mod tests {
     }
 
     #[test]
-    fn active_fingerprints_renders_a_streaming_distinct_over_the_rollup_pk() {
+    fn active_fingerprints_groups_the_rollup_rows_of_the_window_by_stream() {
         assert_eq!(
             active_fingerprints(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
@@ -3644,8 +3643,8 @@ mod tests {
                 DISCOVERY_WINDOW,
                 RES_5S
             ),
-            "SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE org_id = '' AND fingerprint IN ('101', '205') \
-             AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000"
+            "SELECT fingerprint FROM log_metrics_5s WHERE org_id = '' AND fingerprint IN ('101', '205') \
+             AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint"
         );
     }
 

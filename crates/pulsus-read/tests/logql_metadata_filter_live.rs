@@ -1712,7 +1712,7 @@ async fn a_discovery_request_is_one_statement_in_an_active_or_a_quiet_window() {
     assert!(
         explain.stages[0]
             .sql
-            .contains("GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s"),
+            .contains("GLOBAL IN (SELECT fingerprint FROM log_metrics_5s"),
         "{}",
         explain.stages[0].sql
     );

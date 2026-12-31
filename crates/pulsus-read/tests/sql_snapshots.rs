@@ -1146,17 +1146,17 @@ const DISCOVERY_RES_NS: u64 = 5_000_000_000;
 ///
 /// The activity read, unscoped — the `GLOBAL IN` subquery of every
 /// unscoped discovery statement, and `/series`' own unmatched statement.
-const ACTIVE_UNSCOPED: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
-     WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000";
+const ACTIVE_UNSCOPED: &str = "SELECT fingerprint FROM log_metrics_5s \
+     WHERE org_id = '' AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
 /// The activity read with `/series`' resolved list pushed inside it, so it
 /// reads primary-key point ranges rather than the whole bucket range.
-const ACTIVE_SCOPED_1: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
+const ACTIVE_SCOPED_1: &str = "SELECT fingerprint FROM log_metrics_5s \
      WHERE org_id = '' AND fingerprint IN ('7') AND bucket_ns >= 1751328000000000000 \
-     AND bucket_ns <= 1751331600000000000";
-const ACTIVE_SCOPED_3: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
+     AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
+const ACTIVE_SCOPED_3: &str = "SELECT fingerprint FROM log_metrics_5s \
      WHERE org_id = '' AND fingerprint IN ('101', '205', '4294967296') AND bucket_ns >= 1751328000000000000 \
-     AND bucket_ns <= 1751331600000000000";
+     AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
 /// A stage-1 statement, opaque to the discovery builders: they nest it
 /// verbatim.
@@ -1164,9 +1164,9 @@ const STAGE1: &str = "SELECT fingerprint\nFROM log_streams_idx\nWHERE org_id = '
 
 /// The activity read with that stage-1 statement nested inside it — scoped
 /// discovery's subquery.
-const ACTIVE_NESTED: &str = "SELECT DISTINCT fingerprint FROM log_metrics_5s \
+const ACTIVE_NESTED: &str = "SELECT fingerprint FROM log_metrics_5s \
      WHERE org_id = '' AND fingerprint GLOBAL IN (\nSELECT fingerprint\nFROM log_streams_idx\nWHERE org_id = '' AND key = 'app'\n) \
-     AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000";
+     AND bucket_ns >= 1751328000000000000 AND bucket_ns <= 1751331600000000000 GROUP BY fingerprint";
 
 /// The three whole-statement templates, one per discovery builder.
 /// `{MONTH}`, `{ACTIVE}` and `{UUID_LITERAL}` are substituted with

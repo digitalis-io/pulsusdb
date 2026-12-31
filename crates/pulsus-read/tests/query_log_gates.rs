@@ -1825,6 +1825,145 @@ async fn a_scoped_discovery_request_is_one_statement() {
         .expect("drop run db");
 }
 
+/// One statement of a request that reads the rollup, as the server logged it.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct RollupReadRow {
+    projections: Vec<String>,
+    read_rows: u64,
+}
+
+/// **Issue #1108: every label list reads the rollup in time order.** A
+/// rollup row every 30 s for a day from 600 streams of each tenant, and from
+/// 20 more in the day's first hour alone, in one part: 1,730,400 rows a
+/// tenant, 18,000 of them in the fifteen minutes asked for.
+///
+/// Each request must be served by the projection `by_time`, read at most
+/// four granules of the rollup, and list what the 600 streams carry: the
+/// label `night` and its value belong to the other 20. The rows of the
+/// stream index, which the three label lists read in the same statement,
+/// come on top; `/series` reads the rollup in a statement of its own.
+#[tokio::test]
+async fn every_label_list_reads_the_rollup_in_time_order() {
+    skip_unless_live!();
+    let (admin, db) = fresh_db_624(pulsus_testkit::test_db(&format!(
+        "pulsus_read_it_label_lists_{}",
+        uuid::Uuid::new_v4().simple()
+    )))
+    .await;
+    const DAY_NS: i64 = 86_400_000_000_000;
+    let day = (now_ns().div_euclid(DAY_NS) - 1) * DAY_NS;
+    let month = pulsus_model::Date::start_of_month_utc(day)
+        .expect("a representable month")
+        .days_since_epoch();
+    for name in ["", "t1"] {
+        let stream = format!("toUInt128(cityHash64('{name}', number % 620))");
+        let service = "concat('svc-', leftPad(toString(number % 620), 3, '0'))";
+        for sql in [
+            format!(
+                "INSERT INTO {db}.log_metrics_5s (org_id, fingerprint, bucket_ns, count, bytes) \
+                 SELECT '{name}', {stream}, {day} + intDiv(number, 620) * 30000000000, 1, 1 \
+                 FROM numbers(620 * 2880) WHERE number % 620 < 600 OR intDiv(number, 620) < 120"
+            ),
+            format!(
+                "INSERT INTO {db}.log_streams_idx (org_id, month, key, val, fingerprint) \
+                 SELECT '{name}', toDate({month}), 'service_name', {service}, {stream} \
+                 FROM numbers(620) \
+                 UNION ALL \
+                 SELECT '{name}', toDate({month}), if(number < 600, 'env', 'night'), 'on', {stream} \
+                 FROM numbers(620)"
+            ),
+            format!(
+                "INSERT INTO {db}.log_streams (org_id, month, fingerprint, service, labels, updated_ns) \
+                 SELECT '{name}', toDate({month}), {stream}, {service}, \
+                 concat('{{\"service_name\":\"', {service}, '\"}}'), 1 FROM numbers(620)"
+            ),
+        ] {
+            exec_624(&admin, &sql).await;
+        }
+    }
+    exec_624(&admin, &format!("OPTIMIZE TABLE {db}.log_metrics_5s FINAL")).await;
+
+    let bounds = pulsus_read::TimeBounds {
+        start_ns: day + DAY_NS / 2,
+        end_ns: day + DAY_NS / 2 + 900_000_000_000 - 1,
+    };
+    let services: Vec<String> = (0..600).map(|stream| format!("svc-{stream:03}")).collect();
+    let series: Vec<String> = services
+        .iter()
+        .map(|service| format!("{{\"service_name\":\"{service}\"}}"))
+        .collect();
+    let keys = ["env", "service_name"].map(String::from).to_vec();
+    let detected = ["env 1", "service_name 600"].map(String::from).to_vec();
+    const INDEX_ROWS: u64 = 2 * 2 * 620;
+    const ROLLUP_ROWS: u64 = 4 * INDEX_GRANULARITY;
+
+    let mut wrong = Vec::new();
+    for name in ["", "t1"] {
+        let header = (!name.is_empty()).then(|| http::HeaderValue::from_static(name));
+        let tenant = pulsus_model::Tenant::from_header(header.as_ref(), false).expect("a tenant");
+        for (list, want, most) in [
+            ("label names", &keys, ROLLUP_ROWS + INDEX_ROWS),
+            ("label values", &services, ROLLUP_ROWS + INDEX_ROWS),
+            ("detected labels", &detected, ROLLUP_ROWS + INDEX_ROWS),
+            ("series", &series, ROLLUP_ROWS),
+        ] {
+            let comment = format!("label-lists-{}", uuid::Uuid::new_v4().simple());
+            let engine = LogQlEngine::new(
+                data_client(&db).await,
+                engine_config(&db, 50 * 1024 * 1024 * 1024),
+                tenant.clone(),
+            )
+            .with_query_log_comment(comment.clone());
+            let answer = match list {
+                "label names" => engine.label_names(None, bounds).await.map(|out| out.items),
+                "label values" => engine
+                    .label_values("service_name", None, bounds)
+                    .await
+                    .map(|out| out.items),
+                "detected labels" => engine.detected_labels(None, bounds).await.map(|out| {
+                    out.items
+                        .into_iter()
+                        .map(|found| format!("{} {}", found.label, found.cardinality))
+                        .collect()
+                }),
+                _ => engine.series(&[], bounds).await,
+            };
+            let answer = sorted(answer.unwrap_or_else(|e| panic!("{list} of '{name}': {e}")));
+            if answer != *want {
+                wrong.push(format!("{list} of '{name}' answers {answer:?}"));
+            }
+            let filter = format!("log_comment = '{comment}'");
+            settle_query_log(&[&admin], &filter, 1).await;
+            let mut stream = admin
+                .query_stream::<RollupReadRow>(
+                    &format!(
+                        "SELECT projections, read_rows FROM system.query_log \
+                         WHERE {filter} AND type = 'QueryFinish' AND query LIKE '%log_metrics_5s%'"
+                    ),
+                    &QuerySettings::new(),
+                )
+                .await
+                .expect("read system.query_log");
+            let mut reads = Vec::new();
+            while let Some(row) = stream.next().await {
+                reads.push(row.expect("decode the rollup read"));
+            }
+            let in_time_order = matches!(
+                reads.as_slice(),
+                [read] if read.read_rows <= most
+                    && read.projections.iter().any(|used| used.ends_with(".by_time"))
+            );
+            if !in_time_order {
+                wrong.push(format!(
+                    "{list} of '{name}' reads {reads:?}, at most {most} rows wanted"
+                ));
+            }
+        }
+    }
+    drop_db_624(&admin, &db).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Issue #398 AC T3 — **the traces discriminator / completeness gate.**
 /// EVERY query the trace engine dispatches carries the per-query memory
 /// ceiling.

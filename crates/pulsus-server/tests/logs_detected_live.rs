@@ -524,7 +524,7 @@ async fn detected_labels_and_fields_end_to_end() {
     // request's window as the activity read over the configured rollup,
     // nested with `GLOBAL IN`; no `stream_activity` stage runs before it.
     let nested = agg_sql
-        .split_once("fingerprint GLOBAL IN (SELECT DISTINCT fingerprint FROM ")
+        .split_once("fingerprint GLOBAL IN (SELECT fingerprint FROM ")
         .map(|(_, rest)| rest.split_whitespace().next().unwrap_or_default());
     assert!(
         nested.is_some_and(|table| table.ends_with("log_metrics_5s")),
