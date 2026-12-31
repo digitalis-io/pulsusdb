@@ -4538,6 +4538,17 @@ async fn no_windowed_read_returns_a_span_past_retention() {
     if calls != [("c".to_string(), "s".to_string(), 1)] {
         wrong.push(format!("graph: {calls:?}"));
     }
+    // Issue #870: the same cut under a step.
+    let stepped = ok_json(
+        port,
+        &format!("/api/traces/v1/service_graph?{window}&step=1h"),
+        "stepped graph",
+    );
+    let edge = &stepped["edges"][0];
+    let steps = edge["steps"].as_array().map_or(0, Vec::len);
+    if (&edge["client"], &edge["steps"][0]["calls"], steps) != (&"c".into(), &1.into(), 1) {
+        wrong.push(format!("stepped graph: {stepped}"));
+    }
 
     let fetch = get(
         port,

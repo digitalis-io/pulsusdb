@@ -46,13 +46,15 @@ use super::metrics_result::{
     MetricExemplar, MetricLabel, MetricLabelValue, TraceMetricSeries, TraceMetricsResult,
 };
 use super::spans::fetch as span_fetch;
-use super::spans::graph::{GraphWindow, SERVICE_GRAPH_MAX_EDGES};
+use super::spans::graph::{GraphStep, GraphWindow, SERVICE_GRAPH_MAX_EDGES};
 use super::spans::rows::{
     FallbackFetchRow, FetchRoute, FetchWindow, FetchedTrace, IndexedFetchRow, SearchGroupTuple,
     SearchGroupedRow, SearchProjected, SearchSpanTuple, SearchTraceRow, WideFetchRow,
 };
 
-use super::rows::{GraphEdgeRow, GraphTargetRow, SpanNameRow, TagNameRow, TagValueRow};
+use super::rows::{
+    GraphEdgeRow, GraphStepsRow, GraphTargetRow, SpanNameRow, TagNameRow, TagValueRow,
+};
 use super::spans::predicate::PredicateCtx;
 use super::spans::tags::{
     TAG_STORE_READ_ROWS, TagNarrowing, TagShape, ValueScope, cut_rows, name_values_sql,
@@ -319,12 +321,13 @@ pub struct SearchOutput {
 
 /// [`TraceEngine::service_graph`]'s output (issue #173): the aggregated
 /// service-graph edges, ordered `calls DESC, client ASC, server ASC`, at
-/// most [`SERVICE_GRAPH_MAX_EDGES`] of them; `truncated` is the
-/// non-silent cap indicator — `true` iff the `LIMIT cap + 1` probe row
-/// appeared (the search path's convention).
+/// most [`SERVICE_GRAPH_MAX_EDGES`] of them, or with a step (issue #870)
+/// [`GraphStep::edge_cap`]; `truncated` is the non-silent cap indicator —
+/// `true` iff the `LIMIT cap + 1` probe row appeared (the search path's
+/// convention).
 #[derive(Debug, Clone, PartialEq)]
-pub struct ServiceGraph {
-    pub edges: Vec<GraphEdgeRow>,
+pub struct ServiceGraph<Edge = GraphEdgeRow> {
+    pub edges: Vec<Edge>,
     pub truncated: bool,
 }
 
@@ -863,23 +866,49 @@ impl TraceEngine {
     /// dedup), so the result is byte-identical before and after
     /// `OPTIMIZE ... FINAL`.
     pub async fn service_graph(&self, window: GraphWindow) -> Result<ServiceGraph, ReadError> {
-        let cap = SERVICE_GRAPH_MAX_EDGES;
+        self.capped_graph(SERVICE_GRAPH_MAX_EDGES, |target, cap| {
+            super::spans::graph::spans_graph_sql(&self.tenant, window, target, cap)
+        })
+        .await
+    }
+
+    /// [`Self::service_graph`] with each edge's measures per `step` (issue
+    /// #870): one statement over the same rows, under the same settings.
+    pub async fn service_graph_steps(
+        &self,
+        window: GraphWindow,
+        step: GraphStep,
+    ) -> Result<ServiceGraph<GraphStepsRow>, ReadError> {
+        self.capped_graph(step.edge_cap(window), |target, cap| {
+            super::spans::graph::spans_graph_steps_sql(&self.tenant, window, step, target, cap)
+        })
+        .await
+    }
+
+    /// Runs one service-graph statement and frames at most `cap` of its
+    /// `cap + 1` edges.
+    async fn capped_graph<Edge>(
+        &self,
+        cap: u64,
+        statement: impl FnOnce(Option<&GraphTarget>, u64) -> String,
+    ) -> Result<ServiceGraph<Edge>, ReadError>
+    where
+        Edge: pulsus_clickhouse::ChRow,
+    {
         let settings = graph_settings(&self.config);
         let target = if self.config.distributed {
             Some(self.graph_target(&settings).await?)
         } else {
             None
         };
-        let sql = super::spans::graph::spans_graph_sql(&self.tenant, window, target, cap);
-        let mut edges: Vec<GraphEdgeRow> = Vec::new();
+        let sql = statement(target, cap);
+        let mut edges: Vec<Edge> = Vec::new();
         // Scoped stream (module convention): the pooled-connection lease
         // drops at return, after full consumption (≤ cap + 1 rows by the SQL
         // LIMIT).
         let mut stream = self
             .dispatch
-            .query_stream::<GraphEdgeRow, _>(&sql, &settings, |e| {
-                map_trace_read_error(e, &self.config)
-            })
+            .query_stream::<Edge, _>(&sql, &settings, |e| map_trace_read_error(e, &self.config))
             .await?;
         while let Some(row) = stream.next().await {
             edges.push(row.map_err(|e| map_trace_read_error(e, &self.config))?);
@@ -3553,6 +3582,36 @@ mod tests {
             );
             assert!(!run.lead, "U2");
             assert_eq!(stub.arrived(), a0, "U2: nothing reached the server");
+        }
+
+        /// **U2s** (issue #870): with a step, the stepped statement alone,
+        /// capped for the window's steps.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u2s_a_stepped_graph_lists_the_stepped_statement() {
+            let stub = StubServer::start(Mode::Code(60));
+            let (engine, a0) = withholding(&stub, cfg()).await;
+            let step = GraphStep::from_ns(60_000_000_000).expect("a minute");
+            let day = GraphWindow {
+                start_ns: T - 24 * HOUR,
+                end_ns: T,
+            };
+            let answer = engine.service_graph_steps(day, step).await;
+            not_sent("U2s", &answer);
+            let run = engine.take_explain_only();
+            assert_eq!(run.statements.len(), 1, "U2s: {run:?}");
+            assert_eq!(
+                run.statements[0].sql,
+                crate::traces::spans::graph::spans_graph_steps_sql(
+                    &engine.tenant,
+                    day,
+                    step,
+                    None,
+                    69
+                ),
+                "U2s: the stepped statement"
+            );
+            assert!(!run.lead, "U2s");
+            assert_eq!(stub.arrived(), a0, "U2s: nothing reached the server");
         }
 
         /// **U3**: a trace fetch's statement 1 is a lead.

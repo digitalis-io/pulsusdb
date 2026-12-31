@@ -261,8 +261,8 @@ fn the_metrics_statement_golden_corpus_matches_its_committed_digest() {
 /// sorted path order.
 fn corpus_digest(names: &[&str]) -> u64 {
     let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |b: &[u8]| {
-        for byte in b {
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
             digest ^= u64::from(*byte);
             digest = digest.wrapping_mul(0x1000_0000_01b3);
         }
@@ -330,13 +330,15 @@ fn golden_root() -> PathBuf {
 /// The committed goldens that carry a join today, none of which the
 /// compile core plans. The list is asserted as an EQUALITY, not used as
 /// a skip list: a join in any file it does not name fails this test.
-const JOINS_OUTSIDE_THE_COMPILED_SEARCH_CORPUS: [&str; 44] = [
+const JOINS_OUTSIDE_THE_COMPILED_SEARCH_CORPUS: [&str; 46] = [
     // Issue #599: the service graph's statement pairs a raw region's
     // spans by `ARRAY JOIN` over each key's server halves, an array of the
     // grouped row itself; built by `spans::graph::spans_graph_sql`, which
     // the compile core does not plan.
     "traces_spans_graph/clustered.sql",
+    "traces_spans_graph/clustered_step_7m.sql",
     "traces_spans_graph/single_node.sql",
+    "traces_spans_graph/single_node_step_7m.sql",
     // Issue #596 part 1: the metrics statement's `ARRAY JOIN` expands a
     // series' cells, or a bucket's quantiles, into rows — an array of the
     // row itself, not a second table. It is the design's own statement,
@@ -485,7 +487,7 @@ fn every_join_in_the_golden_corpus_is_named() {
          any other file means a builder grew one and nobody said so"
     );
     assert_eq!(
-        scanned, 44,
+        scanned, 46,
         "every committed SQL golden in the tree is scanned, not only the two frozen corpora"
     );
 }
