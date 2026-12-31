@@ -40,7 +40,7 @@ use pulsus_schema_testkit::run_init;
 use pulsus_write::{TraceLandingRow, parse_trace_landing};
 
 const CLUSTER_NAME: &str = "pulsus_test_cluster";
-const S: i64 = 1_000_000_000;
+const SECOND_NS: i64 = 1_000_000_000;
 
 fn should_run() -> bool {
     pulsus_testkit::live_clickhouse_enabled()
@@ -66,9 +66,9 @@ fn shard_config(host_env: &str, default_host: &str, database: &str) -> ChConnCon
     ChConnConfig {
         server: std::env::var(host_env).unwrap_or_else(|_| default_host.to_string()),
         http_port: std::env::var(&http_var)
-            .map(|p| {
-                p.parse()
-                    .unwrap_or_else(|_| panic!("{http_var}: a port, got {p:?}"))
+            .map(|port| {
+                port.parse()
+                    .unwrap_or_else(|_| panic!("{http_var}: a port, got {port:?}"))
             })
             .unwrap_or(8123),
         database: database.to_string(),
@@ -135,21 +135,21 @@ fn now_ns() -> i64 {
     .expect("now fits in i64")
 }
 
-fn id(n: u8) -> Vec<u8> {
-    let mut v = vec![0u8; 8];
-    v[7] = n;
-    v
+fn id(number: u8) -> Vec<u8> {
+    let mut bytes = vec![0u8; 8];
+    bytes[7] = number;
+    bytes
 }
 
-fn span(t: u8, n: u8, parent: u8, at_ns: i64) -> Span {
+fn span(trace: u8, span: u8, parent: u8, at_ns: i64) -> Span {
     Span {
-        trace_id: vec![t; 16],
-        span_id: id(n),
+        trace_id: vec![trace; 16],
+        span_id: id(span),
         parent_span_id: if parent == 0 { Vec::new() } else { id(parent) },
         name: "op".to_string(),
         kind: 2,
         start_time_unix_nano: at_ns as u64,
-        end_time_unix_nano: (at_ns + S / 10) as u64,
+        end_time_unix_nano: (at_ns + SECOND_NS / 10) as u64,
         ..Span::default()
     }
 }
@@ -184,13 +184,13 @@ fn request(spans: Vec<Span>) -> ExportTraceServiceRequest {
 /// reference's rule `01 1/6/-1`, `02 2/5/1`, `03 3/4/2`, `04 0/0/0`.
 fn bodies(base: i64) -> Vec<ExportTraceServiceRequest> {
     (0x10..=0x23u8)
-        .map(|t| {
-            let at = base + i64::from(t - 0x10) * S;
+        .map(|trace| {
+            let at = base + i64::from(trace - 0x10) * SECOND_NS;
             request(vec![
-                span(t, 1, 0, at),
-                span(t, 2, 1, at + 1_000_000),
-                span(t, 3, 2, at + 2_000_000),
-                span(t, 4, 0xff, at + 3_000_000),
+                span(trace, 1, 0, at),
+                span(trace, 2, 1, at + 1_000_000),
+                span(trace, 3, 2, at + 2_000_000),
+                span(trace, 4, 0xff, at + 3_000_000),
             ])
         })
         .collect()
@@ -233,7 +233,8 @@ async fn land(client: &ChClient, req: &ExportTraceServiceRequest, token: &str) {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 async fn count(client: &ChClient, sql: &str) -> u64 {
@@ -241,7 +242,7 @@ async fn count(client: &ChClient, sql: &str) -> u64 {
         .query_stream::<CountRow>(sql, &QuerySettings::new())
         .await
         .expect("count");
-    st.next().await.expect("a row").expect("decode").n
+    st.next().await.expect("a row").expect("decode").count
 }
 
 fn config() -> pulsus_read::TraceReadConfig {
@@ -265,23 +266,23 @@ fn numbers_of(out: &pulsus_read::traces::SearchOutput) -> String {
     use pulsus_read::traces::GroupValue;
     out.traces
         .iter()
-        .map(|t| {
-            let spans: Vec<String> = t
+        .map(|trace| {
+            let spans: Vec<String> = trace
                 .spans
                 .iter()
-                .map(|s| {
-                    let v: Vec<String> = s
+                .map(|span| {
+                    let values: Vec<String> = span
                         .attributes
                         .iter()
-                        .map(|a| match a.value() {
+                        .map(|attribute| match attribute.value() {
                             GroupValue::Int(i) => i.to_string(),
                             other => format!("{other:?}"),
                         })
                         .collect();
-                    format!("{:02x} {}", s.span_id[7], v.join("/"))
+                    format!("{:02x} {}", span.span_id[7], values.join("/"))
                 })
                 .collect();
-            format!("{:02x} [{}]", t.trace_id[15], spans.join(", "))
+            format!("{:02x} [{}]", trace.trace_id[15], spans.join(", "))
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -300,21 +301,21 @@ fn groups_of(out: &pulsus_read::traces::SearchOutput) -> String {
     };
     out.traces
         .iter()
-        .map(|t| match &t.groups {
-            None => format!("{:02x} [{}]", t.trace_id[15], ids(&t.spans)),
+        .map(|trace| match &trace.groups {
+            None => format!("{:02x} [{}]", trace.trace_id[15], ids(&trace.spans)),
             Some(groups) => {
                 let groups: Vec<String> = groups
                     .iter()
-                    .map(|g| {
-                        let v = match g.attributes.first().map(|(_, v)| v) {
+                    .map(|group| {
+                        let value = match group.attributes.first().map(|(_, v)| v) {
                             Some(GroupValue::Int(i)) => format!("int:{i}"),
                             Some(GroupValue::Str(s)) => s.clone(),
                             other => format!("{other:?}"),
                         };
-                        format!("{v} [{}]", ids(&g.spans))
+                        format!("{value} [{}]", ids(&group.spans))
                     })
                     .collect();
-                format!("{:02x} {{{}}}", t.trace_id[15], groups.join("; "))
+                format!("{:02x} {{{}}}", trace.trace_id[15], groups.join("; "))
             }
         })
         .collect::<Vec<_>>()
@@ -353,12 +354,12 @@ async fn a_numbered_search_answers_over_two_shards() {
         .await
         .expect("connect shard2");
 
-    let base = (now_ns() / S - 120) * S;
+    let base = (now_ns() / SECOND_NS - 120) * SECOND_NS;
     for (i, req) in bodies(base).iter().enumerate() {
         land(&shard1, req, &format!("t594p2-cluster-{i}")).await;
     }
-    for t in ["spans_dist", "traces_dist"] {
-        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{t}")).await;
+    for table in ["spans_dist", "traces_dist"] {
+        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{table}")).await;
     }
     let local = (
         count(&shard1, "SELECT count() AS n FROM spans").await,
@@ -398,13 +399,13 @@ async fn a_numbered_search_answers_over_two_shards() {
         )
         .expect("plans")
     };
-    let window = (base, base + 60 * S);
+    let window = (base, base + 60 * SECOND_NS);
 
     // The negative control: the statement, without the setting, is refused.
-    let p = plan("{ nestedSetLeft > 0 }", window.0, window.1, 30);
+    let request = plan("{ nestedSetLeft > 0 }", window.0, window.1, 30);
     let stmt = plan_statement_sliced(
         empty_term(),
-        &p,
+        &request,
         "spans_dist",
         "traces_dist",
         "resources",
@@ -457,7 +458,10 @@ async fn a_numbered_search_answers_over_two_shards() {
         // so the first sliced statement answers.
         (
             "{ nestedSetParent = 2 }",
-            (base + 60 * S - 10_800 * S, base + 60 * S),
+            (
+                base + 60 * SECOND_NS - 10_800 * SECOND_NS,
+                base + 60 * SECOND_NS,
+            ),
             2,
             "23 [03 2]; 22 [03 2]".to_string(),
         ),
@@ -513,6 +517,16 @@ async fn a_numbered_search_answers_over_two_shards() {
         ("{ } > { }", false, "[02, 03]"),
         ("{ } >> { }", false, "[02, 03]"),
         ("{ } << { }", false, "[01, 02]"),
+        ("{ } !>> { }", false, "[01, 04]"),
+        ("{ } !<< { }", false, "[03, 04]"),
+        ("{ } &>> { }", false, "[01, 02, 03]"),
+        ("{ } &<< { }", false, "[01, 02, 03]"),
+        ("{ } >> { } >> { }", false, "[03]"),
+        ("{ } << ({ } << { })", false, "[01, 02]"),
+        // Issue #1094: four in a row, once a statement ClickHouse refused
+        // as too large.
+        ("{ } !<< { } !<< { } !<< { } !<< { }", false, "[03, 04]"),
+        ("{ } &<< { } &<< { } &<< { } &<< { }", false, "[01, 02, 03]"),
         ("{ nestedSetRight - nestedSetLeft = 1 }", false, "[03]"),
         ("{ span:childCount * 1s > duration }", false, "[01, 02]"),
         (
@@ -627,7 +641,7 @@ async fn a_resource_value_keeps_its_type_over_two_shards() {
         .await
         .expect("connect shard2");
 
-    let base = (now_ns() / S - 120) * S;
+    let base = (now_ns() / SECOND_NS - 120) * SECOND_NS;
     for (i, mut req) in bodies(base).into_iter().enumerate() {
         req.resource_spans[0]
             .resource
@@ -643,8 +657,8 @@ async fn a_resource_value_keeps_its_type_over_two_shards() {
             });
         land(&shard1, &req, &format!("t600p2-cluster-{i}")).await;
     }
-    for t in ["spans_dist", "traces_dist"] {
-        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{t}")).await;
+    for table in ["spans_dist", "traces_dist"] {
+        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{table}")).await;
     }
     // `resources` is replicated to every node; the `IN` form reads it on the shard.
     exec(&shard2, &format!("SYSTEM SYNC REPLICA {db}.resources")).await;
@@ -670,7 +684,7 @@ async fn a_resource_value_keeps_its_type_over_two_shards() {
             &pulsus_traceql::parse(query).expect("parses"),
             &SearchParams {
                 start_ns: base,
-                end_ns: base + 60 * S,
+                end_ns: base + 60 * SECOND_NS,
                 limit: 30,
                 spss: 10,
             },
@@ -734,10 +748,10 @@ fn routed_request(
     spans: Vec<(u8, u8, &str, i64, i64)>,
     route: &str,
 ) -> ExportTraceServiceRequest {
-    let kv = |k: &str, v: &str| KeyValue {
-        key: k.to_string(),
+    let kv = |key: &str, text: &str| KeyValue {
+        key: key.to_string(),
         value: Some(AnyValue {
-            value: Some(any_value::Value::StringValue(v.to_string())),
+            value: Some(any_value::Value::StringValue(text.to_string())),
         }),
         ..KeyValue::default()
     };
@@ -752,9 +766,9 @@ fn routed_request(
                 scope: Some(InstrumentationScope::default()),
                 spans: spans
                     .into_iter()
-                    .map(|(n, parent, name, at, dur)| Span {
+                    .map(|(number, parent, name, at, dur)| Span {
                         trace_id: vec![trace; 16],
-                        span_id: id(n),
+                        span_id: id(number),
                         parent_span_id: if parent == 0 { Vec::new() } else { id(parent) },
                         name: name.to_string(),
                         kind: 2,
@@ -796,7 +810,7 @@ async fn a_stopped_tag_read_is_the_newest_on_every_shard() {
         .await
         .expect("connect shard2");
     let now = now_ns();
-    const MIN: i64 = 60 * S;
+    const MIN: i64 = 60 * SECOND_NS;
     for (client, svc) in [(&shard1, "a"), (&shard2, "b")] {
         for (age, label, from, spread) in [
             ("old", 0, now - 120 * MIN, MIN),
@@ -883,8 +897,14 @@ async fn a_stopped_tag_read_is_the_newest_on_every_shard() {
             "a",
             0x5a,
             vec![
-                (1, 0, "slow.root", now - MIN, S / 1000),
-                (2, 1, "slow.child", now - MIN + 2 * S, S / 1000),
+                (1, 0, "slow.root", now - MIN, SECOND_NS / 1000),
+                (
+                    2,
+                    1,
+                    "slow.child",
+                    now - MIN + 2 * SECOND_NS,
+                    SECOND_NS / 1000,
+                ),
             ],
             "/slow-a",
         ),
@@ -896,14 +916,14 @@ async fn a_stopped_tag_read_is_the_newest_on_every_shard() {
         &routed_request(
             "b",
             0x5b,
-            vec![(1, 0, "fast.root", now - MIN, S / 100)],
+            vec![(1, 0, "fast.root", now - MIN, SECOND_NS / 100)],
             "/fast-b",
         ),
         "t598p2-fast",
     )
     .await;
-    for t in ["spans_dist", "traces_dist"] {
-        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{t}")).await;
+    for table in ["spans_dist", "traces_dist"] {
+        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{table}")).await;
     }
     let engine = pulsus_read::TraceEngine::new(
         ChClient::new(shard1_config(&db))
@@ -965,7 +985,7 @@ async fn one_cut_holds_for_every_shard() {
         .await
         .expect("connect shard2");
     let now = now_ns();
-    const MIN: i64 = 60 * S;
+    const MIN: i64 = 60 * SECOND_NS;
     for (client, svc, age, from, spread) in [
         (&shard1, "a", "new", now - 2 * MIN, 2 * MIN - 1),
         (&shard2, "b", "old", now - 60 * MIN, MIN),
@@ -1047,22 +1067,22 @@ async fn a_compare_top_n_is_ranked_over_every_shard() {
         .await
         .expect("connect shard2");
     let now = now_ns();
-    let at = now - 120 * S;
+    let at = now - 120 * SECOND_NS;
     for (client, shard, values) in [
         (&shard1, "a", [("p", 5u64), ("q", 4)]),
         (&shard2, "b", [("q", 3), ("r", 6)]),
     ] {
-        for (v, n) in values {
+        for (value, count) in values {
             exec(
                 client,
                 &format!(
                     "INSERT INTO spans (trace_id, span_id, start_ns, duration_ns, service, name, \
                      kind, attrs, end_ns, service_type) \
-                     SELECT sipHash128(number, '{shard}{v}'), \
-                     reinterpretAsFixedString(cityHash64(number, '{shard}{v}')), \
+                     SELECT sipHash128(number, '{shard}{value}'), \
+                     reinterpretAsFixedString(cityHash64(number, '{shard}{value}')), \
                      {at} + toInt64(number), 1000, 'svc-{shard}', 'op', 2, \
-                     CAST('{{\"v\":\"{v}\"}}', 'JSON'), toUInt64({at} + toInt64(number) + 1000), \
-                     'string' FROM numbers({n})"
+                     CAST('{{\"v\":\"{value}\"}}', 'JSON'), toUInt64({at} + toInt64(number) + 1000), \
+                     'string' FROM numbers({count})"
                 ),
             )
             .await;
@@ -1084,12 +1104,12 @@ async fn a_compare_top_n_is_ranked_over_every_shard() {
         indexed: &[],
         tenant: empty_term(),
     };
-    let q = "{} | compare({ status = error }, 1)";
+    let query = "{} | compare({ status = error }, 1)";
     let routed = pulsus_read::plan_trace_metrics_routed(
-        &pulsus_traceql::parse(q).expect("parse"),
+        &pulsus_traceql::parse(query).expect("parse"),
         &pulsus_read::MetricsParams {
-            start_ns: (now / S - 600) * S,
-            end_ns: (now / S) * S,
+            start_ns: (now / SECOND_NS - 600) * SECOND_NS,
+            end_ns: (now / SECOND_NS) * SECOND_NS,
             step_ms: 60_000,
             exemplars: None,
             floor_ns: i64::MIN,
@@ -1103,15 +1123,15 @@ async fn a_compare_top_n_is_ranked_over_every_shard() {
         .await
         .expect("the comparison answers");
     let mut baseline = std::collections::BTreeMap::new();
-    for s in &out.series {
-        let meta = s.labels.iter().find(|l| l.key == "__meta_type");
-        let key = s.labels.iter().find(|l| l.key == "span.v");
+    for series in &out.series {
+        let meta = series.labels.iter().find(|l| l.key == "__meta_type");
+        let key = series.labels.iter().find(|l| l.key == "span.v");
         if let (Some(meta), Some(key)) = (meta, key)
             && meta.value == pulsus_read::MetricLabelValue::Str("baseline".to_string())
             && key.value != pulsus_read::MetricLabelValue::Str("nil".to_string())
         {
-            let n: f64 = s.samples.iter().map(|(_, v)| *v).sum();
-            baseline.insert(format!("{:?}", key.value), n);
+            let total: f64 = series.samples.iter().map(|(_, v)| *v).sum();
+            baseline.insert(format!("{:?}", key.value), total);
         }
     }
     exec(
@@ -1137,7 +1157,7 @@ async fn a_compare_top_n_is_ranked_over_every_shard() {
 // shard computes its coverage from its own markers. The helpers address one
 // node each, as the cases name them.
 
-const MINUTE: i64 = 60 * S;
+const MINUTE: i64 = 60 * SECOND_NS;
 const BUCKET: i64 = 5 * MINUTE;
 
 fn floor_to(ns: i64, unit: i64) -> i64 {
@@ -1182,7 +1202,7 @@ async fn start_edges(client: &ChClient, marker_ns: i64) {
         &format!(
             "INSERT INTO service_edges SELECT '', {t}, {t}, '', '', '', 0, 0, \
              arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(0)]), 1",
-            t = format_args!("toDateTime({}, 'UTC')", marker_ns / S)
+            t = format_args!("toDateTime({}, 'UTC')", marker_ns / SECOND_NS)
         ),
     )
     .await;
@@ -1200,7 +1220,7 @@ async fn prefix_end(client: &ChClient) -> i64 {
     )
     .await
     .first()
-    .map(|s| s.parse::<i64>().expect("a timestamp") * S)
+    .map(|s| s.parse::<i64>().expect("a timestamp") * SECOND_NS)
     .unwrap_or(0)
 }
 
@@ -1256,18 +1276,34 @@ async fn place_calls(
 /// places shard 2's calls a second time under new ids: a byte-identical
 /// block would be dropped by the replicated table's block deduplication,
 /// which `TRUNCATE` does not reset.
-async fn place_c1(shard1: &ChClient, shard2: &ChClient, l: i64, again: bool) {
+async fn place_c1(shard1: &ChClient, shard2: &ChClient, base_ns: i64, again: bool) {
     let tag = if again { "again" } else { "first" };
     if !again {
-        place_calls(shard1, "c1x", "svc-x", 2, l + 10 * S, 1_000_000).await;
-        place_calls(shard1, "c1y", "svc-y", 1, l + 20 * S, 8_000_000).await;
+        place_calls(
+            shard1,
+            "c1x",
+            "svc-x",
+            2,
+            base_ns + 10 * SECOND_NS,
+            1_000_000,
+        )
+        .await;
+        place_calls(
+            shard1,
+            "c1y",
+            "svc-y",
+            1,
+            base_ns + 20 * SECOND_NS,
+            8_000_000,
+        )
+        .await;
     }
     place_calls(
         shard2,
         &format!("c2y{tag}"),
         "svc-y",
         3,
-        l + 30 * S,
+        base_ns + 30 * SECOND_NS,
         1_000_000,
     )
     .await;
@@ -1276,7 +1312,7 @@ async fn place_c1(shard1: &ChClient, shard2: &ChClient, l: i64, again: bool) {
         &format!("c2z{tag}"),
         "svc-z",
         1,
-        l + 40 * S,
+        base_ns + 40 * SECOND_NS,
         1_000_000,
     )
     .await;
@@ -1311,7 +1347,7 @@ async fn assert_c1_steps(engine: &pulsus_read::TraceEngine, step_start: i64, wha
     let graph = engine
         .service_graph_steps(window, step)
         .await
-        .unwrap_or_else(|e| panic!("{what} by step: {e}"));
+        .unwrap_or_else(|error| panic!("{what} by step: {error}"));
     let got: Vec<(&str, i64, u64, u64, &[f64])> = graph
         .edges
         .iter()
@@ -1368,14 +1404,14 @@ async fn the_service_graph_answers_over_two_shards() {
     let shard2 = ChClient::new(shard2_config(&db))
         .await
         .expect("connect shard2");
-    let l = floor_to(now_ns() - 30 * MINUTE, BUCKET);
-    for c in [&shard1, &shard2] {
-        exec(c, "SYSTEM STOP MERGES spans").await;
+    let base_ns = floor_to(now_ns() - 30 * MINUTE, BUCKET);
+    for client in [&shard1, &shard2] {
+        exec(client, "SYSTEM STOP MERGES spans").await;
     }
-    place_c1(&shard1, &shard2, l, false).await;
+    place_c1(&shard1, &shard2, base_ns, false).await;
     let window = pulsus_read::GraphWindow {
-        start_ns: l,
-        end_ns: l + 5 * MINUTE,
+        start_ns: base_ns,
+        end_ns: base_ns + 5 * MINUTE,
     };
     let engine = |prefix: &str| {
         let prefix = prefix.to_string();
@@ -1404,18 +1440,18 @@ async fn the_service_graph_answers_over_two_shards() {
     assert_eq!(calls_of(&graph), c1_edges(), "C1 from spans");
     assert_c1_steps(
         &engine(&pulsus_testkit::test_ident(&format!("t870s_{}", now_ns()))).await,
-        l,
+        base_ns,
         "C1 from spans",
     )
     .await;
 
     // C1, shard 2 one bucket behind shard 1: the answer is unchanged.
-    process_edges(&shard1, l - 6 * MINUTE, l + 9 * MINUTE).await;
-    process_edges(&shard2, l - 6 * MINUTE, l + 4 * MINUTE).await;
+    process_edges(&shard1, base_ns - 6 * MINUTE, base_ns + 9 * MINUTE).await;
+    process_edges(&shard2, base_ns - 6 * MINUTE, base_ns + 4 * MINUTE).await;
     stop_edges_view(&shard2).await;
     let wide = pulsus_read::GraphWindow {
-        start_ns: l - 5 * MINUTE,
-        end_ns: l + 10 * MINUTE,
+        start_ns: base_ns - 5 * MINUTE,
+        end_ns: base_ns + 10 * MINUTE,
     };
     let graph = engine(&pulsus_testkit::test_ident(&format!(
         "t599c1b_{}",
@@ -1432,7 +1468,7 @@ async fn the_service_graph_answers_over_two_shards() {
     );
     assert_c1_steps(
         &engine(&pulsus_testkit::test_ident(&format!("t870b_{}", now_ns()))).await,
-        l,
+        base_ns,
         "C1 one bucket behind",
     )
     .await;
@@ -1452,8 +1488,8 @@ async fn the_service_graph_answers_over_two_shards() {
     .await;
     let cache = pulsus_read::GraphTargetCache::default();
     let mut lookups = Vec::new();
-    for n in 0..2 {
-        let prefix = pulsus_testkit::test_ident(&format!("t599c3_{n}_{}", now_ns()));
+    for lookup in 0..2 {
+        let prefix = pulsus_testkit::test_ident(&format!("t599c3_{lookup}_{}", now_ns()));
         let reader = pulsus_read::TraceEngine::new(
             ChClient::new(shard1_config(&reader_db))
                 .await
@@ -1472,7 +1508,7 @@ async fn the_service_graph_answers_over_two_shards() {
         // accepted engine's commit, which the server's `with_engine` makes
         // after a request is accepted.
         reader.commit();
-        assert_eq!(calls_of(&graph), c1_edges(), "C3 request {n}");
+        assert_eq!(calls_of(&graph), c1_edges(), "C3 request {lookup}");
         settle_query_log(
             &[&shard1],
             &format!("is_initial_query AND startsWith(query_id, '{prefix}-')"),
@@ -1494,9 +1530,9 @@ async fn the_service_graph_answers_over_two_shards() {
     assert_eq!(lookups, vec![1, 0], "C3: the target is read once and kept");
 
     // C1, from totals.
-    run_edges_until(&shard2, l + 9 * MINUTE).await;
-    for c in [&shard1, &shard2] {
-        exec(c, "TRUNCATE TABLE spans").await;
+    run_edges_until(&shard2, base_ns + 9 * MINUTE).await;
+    for client in [&shard1, &shard2] {
+        exec(client, "TRUNCATE TABLE spans").await;
     }
     let prefix = pulsus_testkit::test_ident(&format!("t599c1t_{}", now_ns()));
     let graph = engine(&prefix)
@@ -1507,7 +1543,7 @@ async fn the_service_graph_answers_over_two_shards() {
     assert_eq!(calls_of(&graph), c1_edges(), "C1 from totals");
     assert_c1_steps(
         &engine(&pulsus_testkit::test_ident(&format!("t870t_{}", now_ns()))).await,
-        l,
+        base_ns,
         "C1 from totals",
     )
     .await;
@@ -1533,7 +1569,7 @@ async fn the_service_graph_answers_over_two_shards() {
 
     // C2: shard 2 with no coverage at all pairs from its spans while shard
     // 1 sums its totals (its spans are gone).
-    place_c1(&shard1, &shard2, l, true).await;
+    place_c1(&shard1, &shard2, base_ns, true).await;
     stop_edges_view(&shard2).await;
     exec(&shard2, "TRUNCATE TABLE service_edges").await;
     let graph = engine(&pulsus_testkit::test_ident(&format!("t599c2_{}", now_ns())))
@@ -1544,7 +1580,7 @@ async fn the_service_graph_answers_over_two_shards() {
     assert_eq!(calls_of(&graph), c1_edges(), "C2");
     assert_c1_steps(
         &engine(&pulsus_testkit::test_ident(&format!("t870m_{}", now_ns()))).await,
-        l,
+        base_ns,
         "C2",
     )
     .await;
@@ -1553,15 +1589,15 @@ async fn the_service_graph_answers_over_two_shards() {
     // A million spans per shard in the window's UTC day but outside its
     // buckets; the request reads its few granules, not the partition, on
     // every shard including the initiator's.
-    let day = floor_to(l, 24 * 60 * MINUTE);
-    let (from, until) = if l - 5 * MINUTE - day >= 5 * MINUTE {
-        (day, l - 5 * MINUTE)
+    let day = floor_to(base_ns, 24 * 60 * MINUTE);
+    let (from, until) = if base_ns - 5 * MINUTE - day >= 5 * MINUTE {
+        (day, base_ns - 5 * MINUTE)
     } else {
-        (l + 10 * MINUTE, day + 24 * 60 * MINUTE)
+        (base_ns + 10 * MINUTE, day + 24 * 60 * MINUTE)
     };
-    for c in [&shard1, &shard2] {
+    for client in [&shard1, &shard2] {
         exec(
-            c,
+            client,
             &format!(
                 "INSERT INTO spans (trace_id, span_id, parent_span_id, start_ns, duration_ns, \
                  service, name, kind, attrs, end_ns, service_type) \
@@ -1589,9 +1625,9 @@ async fn the_service_graph_answers_over_two_shards() {
         2,
     )
     .await;
-    for c in [&shard1, &shard2] {
+    for client in [&shard1, &shard2] {
         read += count(
-            c,
+            client,
             &format!(
                 "SELECT sum(read_rows) AS n FROM system.query_log WHERE type = 'QueryFinish' \
                  AND startsWith(initial_query_id, '{prefix}-')"
@@ -1599,7 +1635,7 @@ async fn the_service_graph_answers_over_two_shards() {
         )
         .await;
         let statements = count(
-            c,
+            client,
             &format!(
                 "SELECT count() AS n FROM system.query_log WHERE type = 'QueryFinish' \
                  AND startsWith(initial_query_id, '{prefix}-') AND has(tables, '{db}.spans')"
@@ -1756,9 +1792,9 @@ async fn sync_replica_within(
 
 /// Both tables of the job synced on every client given.
 async fn wait_synced(clients: &[&ChClient], db: &str, what: &str, budget: Duration) {
-    for c in clients {
+    for client in clients {
         for table in ["spans", "service_edges"] {
-            sync_replica_within(c, db, table, what, budget).await;
+            sync_replica_within(client, db, table, what, budget).await;
         }
     }
 }
@@ -1772,7 +1808,7 @@ async fn markers(client: &ChClient) -> Vec<i64> {
     )
     .await
     .into_iter()
-    .map(|s| s.parse::<i64>().expect("a timestamp") * S)
+    .map(|s| s.parse::<i64>().expect("a timestamp") * SECOND_NS)
     .collect()
 }
 
@@ -1790,8 +1826,8 @@ async fn server_now_us(client: &ChClient) -> i64 {
 /// Every view of the database stopped on every node, then `start_edges`'s
 /// state on `client` without its start: no marker but one at `marker_ns`.
 async fn seed_edges(clients: &[&ChClient], client: &ChClient, marker_ns: i64) {
-    for c in clients {
-        stop_edges_view(c).await;
+    for node_client in clients {
+        stop_edges_view(node_client).await;
     }
     exec(client, "TRUNCATE TABLE service_edges").await;
     exec(
@@ -1799,7 +1835,7 @@ async fn seed_edges(clients: &[&ChClient], client: &ChClient, marker_ns: i64) {
         &format!(
             "INSERT INTO service_edges SELECT '', {t}, {t}, '', '', '', 0, 0, \
              arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(0)]), 1",
-            t = format_args!("toDateTime({}, 'UTC')", marker_ns / S)
+            t = format_args!("toDateTime({}, 'UTC')", marker_ns / SECOND_NS)
         ),
     )
     .await;
@@ -1908,34 +1944,52 @@ const PRODUCER: i32 = 4;
 const CONSUMER: i32 = 5;
 const INTERNAL: i32 = 1;
 
-fn g_trace(group: u8, n: u8) -> [u8; 16] {
+fn g_trace(group: u8, number: u8) -> [u8; 16] {
     let mut id = [0u8; 16];
     id[0] = 0x59;
     id[2] = group;
-    id[3] = n;
+    id[3] = number;
     id[15] = 1;
     id
 }
 
-fn g_span_id(role: u8, n: u8) -> [u8; 8] {
-    [0x5a, 0, role, n, 0, 0, 0, 1]
+fn g_span_id(role: u8, number: u8) -> [u8; 8] {
+    [0x5a, 0, role, number, 0, 0, 0, 1]
 }
 
-/// Part A §5.2's fixture G at `l`: its eight pushes P1–P8, each one
-/// service's spans, every span starting in `[l + 1 s, l + 70 s)`.
-fn fixture_g(l: i64) -> Vec<(&'static str, Vec<GSpan>)> {
-    let (t, s) = (g_trace, g_span_id);
-    let c1: GSpan = (t(1, 1), s(1, 1), None, CLIENT, l + 58 * S, S, false, false);
-    let d = |i: u8| -> GSpan {
-        let at = l + 30 * S + i64::from(i) * 500 * MILLI;
-        (t(2, i), s(2, i), None, CLIENT, at, S, false, false)
-    };
-    let e = |i: u8| -> GSpan {
-        let at = l + 30 * S + i64::from(i) * 500 * MILLI - 10 * MILLI;
+/// Part A §5.2's fixture G at `base_ns`: its eight pushes P1–P8, each one
+/// service's spans, every span starting in `[base_ns + 1 s, base_ns + 70 s)`.
+fn fixture_g(base_ns: i64) -> Vec<(&'static str, Vec<GSpan>)> {
+    let (trace_id, span_id) = (g_trace, g_span_id);
+    let c1: GSpan = (
+        trace_id(1, 1),
+        span_id(1, 1),
+        None,
+        CLIENT,
+        base_ns + 58 * SECOND_NS,
+        SECOND_NS,
+        false,
+        false,
+    );
+    let client_span = |i: u8| -> GSpan {
+        let at = base_ns + 30 * SECOND_NS + i64::from(i) * 500 * MILLI;
         (
-            t(2, i),
-            s(4, i),
-            Some(s(2, i)),
+            trace_id(2, i),
+            span_id(2, i),
+            None,
+            CLIENT,
+            at,
+            SECOND_NS,
+            false,
+            false,
+        )
+    };
+    let server_span = |i: u8| -> GSpan {
+        let at = base_ns + 30 * SECOND_NS + i64::from(i) * 500 * MILLI - 10 * MILLI;
+        (
+            trace_id(2, i),
+            span_id(4, i),
+            Some(span_id(2, i)),
             SERVER,
             at,
             i64::from(i) * MILLI,
@@ -1945,36 +1999,45 @@ fn fixture_g(l: i64) -> Vec<(&'static str, Vec<GSpan>)> {
     };
     let mut p1 = vec![
         c1,
-        (t(1, 2), s(1, 2), None, CLIENT, l + 10 * S, S, false, false),
         (
-            t(1, 3),
-            s(1, 3),
+            trace_id(1, 2),
+            span_id(1, 2),
+            None,
+            CLIENT,
+            base_ns + 10 * SECOND_NS,
+            SECOND_NS,
+            false,
+            false,
+        ),
+        (
+            trace_id(1, 3),
+            span_id(1, 3),
             None,
             PRODUCER,
-            l + 20 * S,
-            S,
+            base_ns + 20 * SECOND_NS,
+            SECOND_NS,
             false,
             false,
         ),
     ];
-    p1.extend((1..=20).map(d));
+    p1.extend((1..=20).map(client_span));
     let p2 = vec![
         (
-            t(1, 1),
-            s(3, 1),
-            Some(s(1, 1)),
+            trace_id(1, 1),
+            span_id(3, 1),
+            Some(span_id(1, 1)),
             SERVER,
-            l + 61 * S,
+            base_ns + 61 * SECOND_NS,
             10 * MILLI,
             false,
             false,
         ),
         (
-            t(1, 3),
-            s(3, 2),
-            Some(s(1, 3)),
+            trace_id(1, 3),
+            span_id(3, 2),
+            Some(span_id(1, 3)),
             CONSUMER,
-            l + 21 * S,
+            base_ns + 21 * SECOND_NS,
             20 * MILLI,
             false,
             false,
@@ -1982,59 +2045,77 @@ fn fixture_g(l: i64) -> Vec<(&'static str, Vec<GSpan>)> {
     ];
     // The shared server span: the client's own span id, no parent.
     let p3 = vec![(
-        t(1, 2),
-        s(1, 2),
+        trace_id(1, 2),
+        span_id(1, 2),
         None,
         SERVER,
-        l + 11 * S,
+        base_ns + 11 * SECOND_NS,
         30 * MILLI,
         true,
         true,
     )];
-    let p4: Vec<GSpan> = (1..=20).map(e).collect();
+    let p4: Vec<GSpan> = (1..=20).map(server_span).collect();
     let mut p5 = p4.clone();
     p5.push((
-        t(3, 1),
-        s(5, 1),
+        trace_id(3, 1),
+        span_id(5, 1),
         None,
         INTERNAL,
-        l + 5 * S,
+        base_ns + 5 * SECOND_NS,
         MILLI,
         false,
         false,
     ));
     let p6 = vec![
         c1,
-        (t(1, 4), s(1, 4), None, CLIENT, l + 40 * S, S, true, false),
         (
-            t(1, 5),
-            s(1, 5),
+            trace_id(1, 4),
+            span_id(1, 4),
+            None,
+            CLIENT,
+            base_ns + 40 * SECOND_NS,
+            SECOND_NS,
+            true,
+            false,
+        ),
+        (
+            trace_id(1, 5),
+            span_id(1, 5),
             None,
             PRODUCER,
-            l + 45 * S,
-            S,
+            base_ns + 45 * SECOND_NS,
+            SECOND_NS,
             false,
             false,
         ),
-        (t(1, 6), s(1, 6), None, CLIENT, l + 50 * S, S, false, false),
+        (
+            trace_id(1, 6),
+            span_id(1, 6),
+            None,
+            CLIENT,
+            base_ns + 50 * SECOND_NS,
+            SECOND_NS,
+            false,
+            false,
+        ),
     ];
     let p7 = vec![
         (
-            t(1, 4),
-            s(6, 1),
-            Some(s(1, 4)),
+            trace_id(1, 4),
+            span_id(6, 1),
+            Some(span_id(1, 4)),
             SERVER,
-            l + 41 * S,
+            base_ns + 41 * SECOND_NS,
             40 * MILLI,
             false,
             false,
         ),
         (
-            t(1, 4),
-            s(6, 2),
-            Some(s(1, 4)),
+            trace_id(1, 4),
+            span_id(6, 2),
+            Some(span_id(1, 4)),
             SERVER,
-            l + 41 * S,
+            base_ns + 41 * SECOND_NS,
             40 * MILLI,
             false,
             false,
@@ -2043,21 +2124,21 @@ fn fixture_g(l: i64) -> Vec<(&'static str, Vec<GSpan>)> {
     // Cross-kind halves: neither pair is an edge.
     let p8 = vec![
         (
-            t(1, 5),
-            s(7, 1),
-            Some(s(1, 5)),
+            trace_id(1, 5),
+            span_id(7, 1),
+            Some(span_id(1, 5)),
             SERVER,
-            l + 46 * S,
+            base_ns + 46 * SECOND_NS,
             MILLI,
             false,
             false,
         ),
         (
-            t(1, 6),
-            s(7, 2),
-            Some(s(1, 6)),
+            trace_id(1, 6),
+            span_id(7, 2),
+            Some(span_id(1, 6)),
             CONSUMER,
-            l + 51 * S,
+            base_ns + 51 * SECOND_NS,
             MILLI,
             false,
             false,
@@ -2081,19 +2162,23 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Pushes `range` of fixture G (0 is P1) into the node's own `spans`, one
 /// insert, so one part, each.
-async fn push_g(client: &ChClient, l: i64, range: std::ops::Range<usize>) {
-    push_g_into(client, "spans", l, range).await;
+async fn push_g(client: &ChClient, base_ns: i64, range: std::ops::Range<usize>) {
+    push_g_into(client, "spans", base_ns, range).await;
 }
 
 /// [`push_g`] into `table`, a table with `spans`' columns.
-async fn push_g_into(client: &ChClient, table: &str, l: i64, range: std::ops::Range<usize>) {
-    for (service, spans) in fixture_g(l).into_iter().skip(range.start).take(range.len()) {
+async fn push_g_into(client: &ChClient, table: &str, base_ns: i64, range: std::ops::Range<usize>) {
+    for (service, spans) in fixture_g(base_ns)
+        .into_iter()
+        .skip(range.start)
+        .take(range.len())
+    {
         let rows: Vec<String> = spans
             .iter()
-            .map(|(t, id, parent, kind, at, dur, error, shared)| {
+            .map(|(trace, id, parent, kind, at, dur, error, shared)| {
                 format!(
                     "('{}', '{}', '{}', {at}, {dur}, {kind}, {}, '{}')",
-                    hex(t),
+                    hex(trace),
                     hex(id),
                     parent.map(|p| hex(&p)).unwrap_or_default(),
                     if *error { 2 } else { 0 },
@@ -2148,13 +2233,13 @@ fn g1_rows() -> Vec<Edge> {
 fn assert_g1(edges: &[pulsus_read::GraphEdgeRow], what: &str) {
     let got: Vec<(String, String, String, u64, u64)> = edges
         .iter()
-        .map(|e| {
+        .map(|edge| {
             (
-                e.client.clone(),
-                e.server.clone(),
-                e.conn_type.clone(),
-                e.calls,
-                e.failed,
+                edge.client.clone(),
+                edge.server.clone(),
+                edge.conn_type.clone(),
+                edge.calls,
+                edge.failed,
             )
         })
         .collect();
@@ -2163,15 +2248,15 @@ fn assert_g1(edges: &[pulsus_read::GraphEdgeRow], what: &str) {
         .map(|(c, s, t, n, f, _)| (c.to_string(), s.to_string(), t.to_string(), n, f))
         .collect();
     assert_eq!(got, want, "{what}: fixture G's edges, in order");
-    for (e, (_, _, _, _, _, q)) in edges.iter().zip(g1_rows()) {
-        for (i, want) in q.iter().enumerate() {
+    for (edge, (_, _, _, _, _, quantiles)) in edges.iter().zip(g1_rows()) {
+        for (i, want) in quantiles.iter().enumerate() {
             assert!(
-                (e.quantiles_ns[i] - want).abs() <= want * 0.01,
+                (edge.quantiles_ns[i] - want).abs() <= want * 0.01,
                 "{what}: {} -> {} {} quantile {i}: got {:?}, want {want}",
-                e.client,
-                e.server,
-                e.conn_type,
-                e.quantiles_ns
+                edge.client,
+                edge.server,
+                edge.conn_type,
+                edge.quantiles_ns
             );
         }
     }
@@ -2183,7 +2268,7 @@ fn assert_g1(edges: &[pulsus_read::GraphEdgeRow], what: &str) {
 /// but K6 starts from.
 struct Replicas {
     db: String,
-    l: i64,
+    base_ns: i64,
     s1: ChClient,
     s1b: ChClient,
     s2: ChClient,
@@ -2224,7 +2309,7 @@ impl Replicas {
             .expect("connect shard2");
         Replicas {
             db,
-            l: 0,
+            base_ns: 0,
             s1,
             s1b,
             s2,
@@ -2233,21 +2318,21 @@ impl Replicas {
 
     /// Every view stopped, merges stopped on both job tables, the marker at
     /// `l − 1 min` seeded on shard 1 and synced on both replicas. Part C
-    /// (`current`): `l` is an interval not yet eligible, so an insert now
+    /// (`current`): `base_ns` is an interval not yet eligible, so an insert now
     /// queues its fetches before it becomes eligible, and the marker is
     /// seeded on `ch-shard2` too.
-    async fn seed(mut self, l: i64, current: bool) -> Self {
-        self.l = l;
-        let r = self;
+    async fn seed(mut self, base_ns: i64, current: bool) -> Self {
+        self.base_ns = base_ns;
+        let replicas = self;
         // `STOP MERGES` stops only the running of merges: a replica still
         // assigns merge entries unless its queue limit for them is 0. The
         // setting is per replica and queues nothing; an `OPTIMIZE` still
         // assigns one.
-        for c in [&r.s1, &r.s1b, &r.s2] {
+        for client in [&replicas.s1, &replicas.s1b, &replicas.s2] {
             for table in ["spans", "service_edges"] {
-                exec(c, &format!("SYSTEM STOP MERGES {table}")).await;
+                exec(client, &format!("SYSTEM STOP MERGES {table}")).await;
                 exec(
-                    c,
+                    client,
                     &format!(
                         "ALTER TABLE {table} MODIFY SETTING max_replicated_merges_in_queue = 0"
                     ),
@@ -2255,25 +2340,36 @@ impl Replicas {
                 .await;
             }
         }
-        seed_edges(&[&r.s1, &r.s1b, &r.s2], &r.s1, l - MINUTE).await;
-        for (c, node) in [(&r.s1, "s1"), (&r.s1b, "s1b")] {
-            sync_replica(c, &r.db, "service_edges", "the seeded marker").await;
+        seed_edges(
+            &[&replicas.s1, &replicas.s1b, &replicas.s2],
+            &replicas.s1,
+            base_ns - MINUTE,
+        )
+        .await;
+        for (client, node) in [(&replicas.s1, "s1"), (&replicas.s1b, "s1b")] {
+            sync_replica(client, &replicas.db, "service_edges", "the seeded marker").await;
             assert_eq!(
-                markers(c).await,
-                vec![l - MINUTE],
+                markers(client).await,
+                vec![base_ns - MINUTE],
                 "the seeded marker on {node}"
             );
         }
         if current {
-            seed_edges(&[&r.s2], &r.s2, l - MINUTE).await;
-            sync_replica(&r.s2, &r.db, "service_edges", "the seeded marker").await;
+            seed_edges(&[&replicas.s2], &replicas.s2, base_ns - MINUTE).await;
+            sync_replica(
+                &replicas.s2,
+                &replicas.db,
+                "service_edges",
+                "the seeded marker",
+            )
+            .await;
             assert_eq!(
-                markers(&r.s2).await,
-                vec![l - MINUTE],
+                markers(&replicas.s2).await,
+                vec![base_ns - MINUTE],
                 "the seeded marker on ch-shard2"
             );
         }
-        r
+        replicas
     }
 
     /// Part C: waits until `[L, L + 5 min)` has been eligible for 11 s by
@@ -2281,10 +2377,10 @@ impl Replicas {
     /// [`nearest_l`] chose `L`.
     async fn wait_eligible(&self) {
         assert!(
-            server_now_us(&self.s1).await < (self.l + 8 * MINUTE) / 1000,
+            server_now_us(&self.s1).await < (self.base_ns + 8 * MINUTE) / 1000,
             "the case's pushes ran past the interval's eligibility; MARGIN is too small"
         );
-        let at_us = (self.l + 8 * MINUTE + 11 * S) / 1000;
+        let at_us = (self.base_ns + 8 * MINUTE + 11 * SECOND_NS) / 1000;
         let deadline = std::time::Instant::now() + Duration::from_secs(8 * 60 + 41);
         loop {
             let now = server_now_us(&self.s1).await;
@@ -2294,7 +2390,7 @@ impl Replicas {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the interval at {} never became eligible: the server's clock at {now} us",
-                self.l
+                self.base_ns
             );
             let left = u64::try_from(at_us - now).expect("a positive wait");
             tokio::time::sleep(Duration::from_micros(left.min(5_000_000))).await;
@@ -2304,8 +2400,8 @@ impl Replicas {
     /// G's window, `[L, L + 5 min)`.
     fn window(&self) -> pulsus_read::GraphWindow {
         pulsus_read::GraphWindow {
-            start_ns: self.l,
-            end_ns: self.l + 5 * MINUTE,
+            start_ns: self.base_ns,
+            end_ns: self.base_ns + 5 * MINUTE,
         }
     }
 
@@ -2356,23 +2452,24 @@ impl Replicas {
 }
 
 /// The setup a case does between choosing L and its sleep: seed, pushes, queue waits.
-const MARGIN: i64 = 90 * S;
+const MARGIN: i64 = 90 * SECOND_NS;
 
 /// The interval whose eligibility, L + 8 min, is the first at least MARGIN from now.
-async fn nearest_l(c: &ChClient) -> i64 {
-    let now = server_now_us(c).await * 1000;
+async fn nearest_l(client: &ChClient) -> i64 {
+    let now = server_now_us(client).await * 1000;
     floor_to(now + MARGIN - 8 * MINUTE + BUCKET - 1, BUCKET)
 }
 
 /// A case's panic, as text.
-fn panic_text(e: tokio::task::JoinError) -> String {
-    if !e.is_panic() {
-        return e.to_string();
+fn panic_text(error: tokio::task::JoinError) -> String {
+    if !error.is_panic() {
+        return error.to_string();
     }
-    let p = e.into_panic();
-    p.downcast_ref::<String>()
+    let payload = error.into_panic();
+    payload
+        .downcast_ref::<String>()
         .cloned()
-        .or_else(|| p.downcast_ref::<&str>().map(|t| t.to_string()))
+        .or_else(|| payload.downcast_ref::<&str>().map(|t| t.to_string()))
         .unwrap_or_else(|| "a panic with no text".to_string())
 }
 
@@ -2390,31 +2487,31 @@ async fn a_batch_of_clock_cases_shares_one_eligibility() {
             .await
             .try_into()
             .unwrap_or_else(|_| unreachable!("six fixtures prepared"));
-    let l = nearest_l(&r_k2.s1).await;
+    let base_ns = nearest_l(&r_k2.s1).await;
     let handles = [
         (
             "k2",
-            tokio::spawn(async move { k2(r_k2.seed(l, true).await).await }),
+            tokio::spawn(async move { k2(r_k2.seed(base_ns, true).await).await }),
         ),
         (
             "k3",
-            tokio::spawn(async move { k3(r_k3.seed(l, true).await).await }),
+            tokio::spawn(async move { k3(r_k3.seed(base_ns, true).await).await }),
         ),
         (
             "k8",
-            tokio::spawn(async move { k8(r_k8.seed(l, true).await).await }),
+            tokio::spawn(async move { k8(r_k8.seed(base_ns, true).await).await }),
         ),
         (
             "kc6",
-            tokio::spawn(async move { kc6(r_kc6.seed(l, true).await).await }),
+            tokio::spawn(async move { kc6(r_kc6.seed(base_ns, true).await).await }),
         ),
         (
             "kc18",
-            tokio::spawn(async move { kc18(r_kc18.seed(l, true).await).await }),
+            tokio::spawn(async move { kc18(r_kc18.seed(base_ns, true).await).await }),
         ),
         (
             "kc19",
-            tokio::spawn(async move { kc19(r_kc19.seed(l, true).await).await }),
+            tokio::spawn(async move { kc19(r_kc19.seed(base_ns, true).await).await }),
         ),
         (
             "kc16",
@@ -2439,20 +2536,20 @@ async fn a_batch_of_clock_cases_shares_one_eligibility() {
     assert_eq!(done, ["k2", "k3", "k8", "kc16", "kc18", "kc19", "kc6"]);
 }
 
-/// The address and native port shard 1's replica `n` has in the cluster
+/// The address and native port shard 1's replica `replica_number` has in the cluster
 /// definition, as the nodes reach each other.
-async fn shard1_replica_address(client: &ChClient, n: u32) -> String {
+async fn shard1_replica_address(client: &ChClient, replica_number: u32) -> String {
     strings(
         client,
         &format!(
             "SELECT concat(host_address, ':', toString(port)) AS s FROM system.clusters \
-             WHERE cluster = '{CLUSTER_NAME}' AND shard_num = 1 AND replica_num = {n}"
+             WHERE cluster = '{CLUSTER_NAME}' AND shard_num = 1 AND replica_num = {replica_number}"
         ),
     )
     .await
     .into_iter()
     .next()
-    .unwrap_or_else(|| panic!("shard 1 has a replica {n}"))
+    .unwrap_or_else(|| panic!("shard 1 has a replica {replica_number}"))
 }
 
 /// K1, K10 and K7 (issue #599 part B §3): both replicas write one shared
@@ -2462,13 +2559,13 @@ async fn shard1_replica_address(client: &ChClient, n: u32) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_replicas_share_one_edge_table() {
     skip_unless_live!();
-    let r = Replicas::new("k1").await;
-    let (db, l) = (r.db.clone(), r.l);
+    let replicas = Replicas::new("k1").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
 
     // K1: the engine on both replicas.
-    for (c, node) in [(&r.s1, "ch-shard1"), (&r.s1b, "ch-shard1b")] {
+    for (client, node) in [(&replicas.s1, "ch-shard1"), (&replicas.s1b, "ch-shard1b")] {
         let engine = strings(
-            c,
+            client,
             "SELECT engine AS s FROM system.tables WHERE database = currentDatabase() \
              AND name = 'service_edges'",
         )
@@ -2480,18 +2577,31 @@ async fn two_replicas_share_one_edge_table() {
         );
     }
     // K1: ch-shard1 runs G's bucket; ch-shard1b's view is stopped.
-    push_g(&r.s1, l, 0..8).await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "K1: G on both replicas", SYNC_BUDGET).await;
-    refresh_until(&r.s1, &db, l + 4 * MINUTE, 4, "K1: ch-shard1's run").await;
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
+        &db,
+        "K1: G on both replicas",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1,
+        &db,
+        base_ns + 4 * MINUTE,
+        4,
+        "K1: ch-shard1's run",
+    )
+    .await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "K1: ch-shard1's run on both",
         SYNC_BUDGET,
     )
     .await;
     let written = count(
-        &r.s1,
+        &replicas.s1,
         "SELECT count() AS n FROM service_edges WHERE ver > 1",
     )
     .await;
@@ -2501,8 +2611,9 @@ async fn two_replicas_share_one_edge_table() {
     );
     // The same rows, read back from ch-shard1, written on ch-shard1b one
     // version later, as ch-shard1b running the same bucket later would.
-    let source = shard1_replica_address(&r.s1b, 1).await;
-    r.s1b
+    let source = shard1_replica_address(&replicas.s1b, 1).await;
+    replicas
+        .s1b
         .execute(
             &format!(
                 "INSERT INTO service_edges SELECT org_id, minute, client_minute, client, server, \
@@ -2515,18 +2626,22 @@ async fn two_replicas_share_one_edge_table() {
         .await
         .expect("K1: the second run's rows");
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "K1: the second run on both",
         SYNC_BUDGET,
     )
     .await;
     let mut finals = Vec::new();
-    for (c, node) in [(&r.s1, "ch-shard1"), (&r.s1b, "ch-shard1b")] {
-        let held = count(c, "SELECT count() AS n FROM service_edges WHERE ver > 1").await;
+    for (client, node) in [(&replicas.s1, "ch-shard1"), (&replicas.s1b, "ch-shard1b")] {
+        let held = count(
+            client,
+            "SELECT count() AS n FROM service_edges WHERE ver > 1",
+        )
+        .await;
         assert_eq!(held, 2 * written, "K1: {node} holds both runs' rows");
         let repeated = count(
-            c,
+            client,
             "SELECT countIf(c > 1) AS n FROM (SELECT count() AS c FROM service_edges FINAL \
              GROUP BY conn_type, minute, client_minute, client, server)",
         )
@@ -2534,7 +2649,7 @@ async fn two_replicas_share_one_edge_table() {
         assert_eq!(repeated, 0, "K1: every key once under FINAL on {node}");
         finals.push(
             strings(
-                c,
+                client,
                 "SELECT concat(conn_type, ' ', toString(minute), ' ', toString(client_minute), \
                  ' ', client, ' ', server, ' ', toString(calls), ' ', toString(failed), ' ', \
                  toString(ver)) AS s FROM service_edges FINAL ORDER BY s",
@@ -2546,25 +2661,28 @@ async fn two_replicas_share_one_edge_table() {
         finals[0], finals[1],
         "K1: both replicas hold the same totals"
     );
-    r.assert_route_g1("K1").await;
+    replicas.assert_route_g1("K1").await;
 
     // K10: every request reads shard 1 on one replica, the one that served
     // its marker fan-out, and it does so because the route's statement and
     // every part of it it sent carry `load_balancing = 'in_order'`: the
     // logged setting is what fails without it, whatever replicas a random
     // choice happened to pick.
-    for n in 0..8 {
-        let prefix = pulsus_testkit::test_ident(&format!("t599b_k10_{n}_{}", now_ns()));
-        assert_g1(&r.graph(&prefix).await, &format!("K10 request {n}"));
+    for round in 0..8 {
+        let prefix = pulsus_testkit::test_ident(&format!("t599b_k10_{round}_{}", now_ns()));
+        assert_g1(
+            &replicas.graph(&prefix).await,
+            &format!("K10 request {round}"),
+        );
         // The initiator logs the statement's `cluster(…)` table function,
         // not the tables its parts read. Its row can reach the log after the
         // answer does, so the log is read once the row is there, whatever
         // its settings; the settings are then checked.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            exec(&r.s1, "SYSTEM FLUSH LOGS").await;
+            exec(&replicas.s1, "SYSTEM FLUSH LOGS").await;
             let logged = count(
-                &r.s1,
+                &replicas.s1,
                 &format!(
                     "SELECT count() AS n FROM system.query_log WHERE type = 'QueryFinish' \
                      AND is_initial_query AND startsWith(query_id, '{prefix}-') \
@@ -2577,12 +2695,12 @@ async fn two_replicas_share_one_edge_table() {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "K10 request {n}: the route's statement never reached the query log"
+                "K10 request {round}: the route's statement never reached the query log"
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let graph_statements = count(
-            &r.s1,
+            &replicas.s1,
             &format!(
                 "SELECT count() AS n FROM system.query_log WHERE type = 'QueryFinish' \
                  AND is_initial_query AND startsWith(query_id, '{prefix}-') \
@@ -2593,18 +2711,18 @@ async fn two_replicas_share_one_edge_table() {
         .await;
         assert_eq!(
             graph_statements, 1,
-            "K10 request {n}: the route's statement ran with load_balancing = 'in_order'"
+            "K10 request {round}: the route's statement ran with load_balancing = 'in_order'"
         );
         let mut hosts = Vec::new();
         settle_query_log(
-            &[&r.s1, &r.s1b],
+            &[&replicas.s1, &replicas.s1b],
             &format!("startsWith(initial_query_id, '{prefix}-')"),
             1,
         )
         .await;
-        for (c, node) in [(&r.s1, "ch-shard1"), (&r.s1b, "ch-shard1b")] {
+        for (client, node) in [(&replicas.s1, "ch-shard1"), (&replicas.s1b, "ch-shard1b")] {
             let rows = count(
-                c,
+                client,
                 &format!(
                     "SELECT count() AS n FROM system.query_log WHERE type = 'QueryFinish' \
                      AND startsWith(initial_query_id, '{prefix}-')"
@@ -2612,7 +2730,7 @@ async fn two_replicas_share_one_edge_table() {
             )
             .await;
             let fan_out = count(
-                c,
+                client,
                 &format!(
                     "SELECT count() AS n FROM system.query_log WHERE type = 'QueryFinish' \
                      AND is_initial_query = 0 AND startsWith(initial_query_id, '{prefix}-') \
@@ -2621,7 +2739,7 @@ async fn two_replicas_share_one_edge_table() {
             )
             .await;
             let unordered = count(
-                c,
+                client,
                 &format!(
                     "SELECT count() AS n FROM system.query_log WHERE type = 'QueryFinish' \
                      AND is_initial_query = 0 AND startsWith(initial_query_id, '{prefix}-') \
@@ -2632,7 +2750,7 @@ async fn two_replicas_share_one_edge_table() {
             .await;
             assert_eq!(
                 unordered, 0,
-                "K10 request {n}: every part {node} ran carried load_balancing = 'in_order'"
+                "K10 request {round}: every part {node} ran carried load_balancing = 'in_order'"
             );
             if rows > 0 {
                 hosts.push((node, fan_out));
@@ -2641,126 +2759,155 @@ async fn two_replicas_share_one_edge_table() {
         assert_eq!(
             hosts.len(),
             1,
-            "K10 request {n}: shard 1 read on one host: {hosts:?}"
+            "K10 request {round}: shard 1 read on one host: {hosts:?}"
         );
         assert!(
             hosts[0].1 > 0,
-            "K10 request {n}: the host that answered served the marker fan-out: {hosts:?}"
+            "K10 request {round}: the host that answered served the marker fan-out: {hosts:?}"
         );
     }
 
     // K7: ch-shard1b has every span but not ch-shard1's run of the next
     // bucket; its run must not pair that bucket again.
-    let newest = *markers(&r.s1).await.last().expect("a marker");
-    exec(&r.s1b, "SYSTEM STOP FETCHES service_edges").await;
-    let stopped = server_now_us(&r.s1b).await;
-    refresh_until(&r.s1, &db, newest + BUCKET, 4, "K7: ch-shard1's run").await;
-    sync_replica(&r.s1b, &db, "spans", "K7: spans synced on ch-shard1b").await;
+    let newest = *markers(&replicas.s1).await.last().expect("a marker");
+    exec(&replicas.s1b, "SYSTEM STOP FETCHES service_edges").await;
+    let stopped = server_now_us(&replicas.s1b).await;
+    refresh_until(&replicas.s1, &db, newest + BUCKET, 4, "K7: ch-shard1's run").await;
+    sync_replica(
+        &replicas.s1b,
+        &db,
+        "spans",
+        "K7: spans synced on ch-shard1b",
+    )
+    .await;
     wait_state(
-        &r.s1b,
+        &replicas.s1b,
         &db,
         "service_edges",
         "K7: ch-shard1's run queued on ch-shard1b",
         |s| s.inserts_in_queue > 0,
     )
     .await;
-    refresh_on(&r.s1b, &db, "K7: ch-shard1b's run").await;
+    refresh_on(&replicas.s1b, &db, "K7: ch-shard1b's run").await;
     assert_eq!(
-        new_edge_parts_since(&r.s1b, &db, stopped).await,
+        new_edge_parts_since(&replicas.s1b, &db, stopped).await,
         0,
         "K7: ch-shard1b's run wrote nothing"
     );
-    exec(&r.s1b, "SYSTEM START FETCHES service_edges").await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "K7: fetched", SYNC_BUDGET).await;
+    exec(&replicas.s1b, "SYSTEM START FETCHES service_edges").await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
+        &db,
+        "K7: fetched",
+        SYNC_BUDGET,
+    )
+    .await;
     assert_eq!(
-        markers(&r.s1).await,
-        markers(&r.s1b).await,
+        markers(&replicas.s1).await,
+        markers(&replicas.s1b).await,
         "K7: both replicas hold the same markers"
     );
-    for (c, node) in [(&r.s1, "ch-shard1"), (&r.s1b, "ch-shard1b")] {
+    for (client, node) in [(&replicas.s1, "ch-shard1"), (&replicas.s1b, "ch-shard1b")] {
         let repeated = count(
-            c,
+            client,
             "SELECT countIf(c > 1) AS n FROM (SELECT count() AS c FROM service_edges FINAL \
              GROUP BY conn_type, minute, client_minute, client, server)",
         )
         .await;
         assert_eq!(repeated, 0, "K7: every key once under FINAL on {node}");
     }
-    r.drop().await;
+    replicas.drop().await;
 }
 
 /// K2 (issue #599 part B §3): a replica that has copied the log entries of
 /// G's parts but cannot fetch them writes no marker; once it has them, its
 /// run pairs G.
-async fn k2(r: Replicas) {
-    let (db, l) = (r.db.clone(), r.l);
-    exec(&r.s1b, "SYSTEM STOP FETCHES spans").await;
-    push_g(&r.s1, l, 0..8).await;
+async fn k2(replicas: Replicas) {
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    exec(&replicas.s1b, "SYSTEM STOP FETCHES spans").await;
+    push_g(&replicas.s1, base_ns, 0..8).await;
     // The entries are copied, so a barrier on the log alone would pass.
-    let state = wait_state(&r.s1b, &db, "spans", "K2: G queued on ch-shard1b", |s| {
-        s.inserts_in_queue > 0 && s.log_pointer > s.log_max_index
-    })
+    let state = wait_state(
+        &replicas.s1b,
+        &db,
+        "spans",
+        "K2: G queued on ch-shard1b",
+        |s| s.inserts_in_queue > 0 && s.log_pointer > s.log_max_index,
+    )
     .await;
-    sync_replica(&r.s1b, &db, "service_edges", "K2").await;
-    r.wait_eligible().await;
-    refresh_on(&r.s1b, &db, "K2: ch-shard1b's run").await;
+    sync_replica(&replicas.s1b, &db, "service_edges", "K2").await;
+    replicas.wait_eligible().await;
+    refresh_on(&replicas.s1b, &db, "K2: ch-shard1b's run").await;
     assert_eq!(
-        markers(&r.s1b).await,
-        vec![l - MINUTE],
+        markers(&replicas.s1b).await,
+        vec![base_ns - MINUTE],
         "K2: ch-shard1b's run, spans {state:?}, wrote no marker"
     );
-    exec(&r.s1b, "SYSTEM START FETCHES spans").await;
-    wait_synced(&[&r.s1b], &db, "K2: fetched", SYNC_BUDGET).await;
+    exec(&replicas.s1b, "SYSTEM START FETCHES spans").await;
+    wait_synced(&[&replicas.s1b], &db, "K2: fetched", SYNC_BUDGET).await;
     refresh_until(
-        &r.s1b,
+        &replicas.s1b,
         &db,
-        l + 4 * MINUTE,
+        base_ns + 4 * MINUTE,
         4,
         "K2: ch-shard1b's run after the fetch",
     )
     .await;
-    r.assert_route_g1("K2").await;
-    r.drop().await;
+    replicas.assert_route_g1("K2").await;
+    replicas.drop().await;
 }
 
 /// K3 (issue #599 part B §3): G's pushes split across the two replicas,
 /// neither able to fetch the other's: neither writes a marker.
-async fn k3(r: Replicas) {
-    let (db, l) = (r.db.clone(), r.l);
-    for c in [&r.s1, &r.s1b] {
-        exec(c, "SYSTEM STOP FETCHES spans").await;
+async fn k3(replicas: Replicas) {
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    for client in [&replicas.s1, &replicas.s1b] {
+        exec(client, "SYSTEM STOP FETCHES spans").await;
     }
-    push_g(&r.s1, l, 0..2).await;
-    push_g(&r.s1b, l, 2..8).await;
-    for (c, node) in [(&r.s1, "ch-shard1"), (&r.s1b, "ch-shard1b")] {
+    push_g(&replicas.s1, base_ns, 0..2).await;
+    push_g(&replicas.s1b, base_ns, 2..8).await;
+    for (client, node) in [(&replicas.s1, "ch-shard1"), (&replicas.s1b, "ch-shard1b")] {
         wait_state(
-            c,
+            client,
             &db,
             "spans",
             &format!("K3: the other half queued on {node}"),
             |s| s.inserts_in_queue > 0 && s.log_pointer > s.log_max_index,
         )
         .await;
-        sync_replica(c, &db, "service_edges", "K3").await;
+        sync_replica(client, &db, "service_edges", "K3").await;
     }
-    r.wait_eligible().await;
-    for (c, node) in [(&r.s1, "ch-shard1"), (&r.s1b, "ch-shard1b")] {
-        refresh_on(c, &db, &format!("K3: {node}'s run")).await;
-        for (d, other) in [(&r.s1, "ch-shard1"), (&r.s1b, "ch-shard1b")] {
+    replicas.wait_eligible().await;
+    for (client, node) in [(&replicas.s1, "ch-shard1"), (&replicas.s1b, "ch-shard1b")] {
+        refresh_on(client, &db, &format!("K3: {node}'s run")).await;
+        for (target, other) in [(&replicas.s1, "ch-shard1"), (&replicas.s1b, "ch-shard1b")] {
             assert_eq!(
-                markers(d).await,
-                vec![l - MINUTE],
+                markers(target).await,
+                vec![base_ns - MINUTE],
                 "K3: after {node}'s run, {other} holds no new marker"
             );
         }
     }
-    for c in [&r.s1, &r.s1b] {
-        exec(c, "SYSTEM START FETCHES spans").await;
+    for client in [&replicas.s1, &replicas.s1b] {
+        exec(client, "SYSTEM START FETCHES spans").await;
     }
-    wait_synced(&[&r.s1, &r.s1b], &db, "K3: fetched", SYNC_BUDGET).await;
-    refresh_until(&r.s1, &db, l + 4 * MINUTE, 4, "K3: the run after the fetch").await;
-    r.assert_route_g1("K3").await;
-    r.drop().await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
+        &db,
+        "K3: fetched",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1,
+        &db,
+        base_ns + 4 * MINUTE,
+        4,
+        "K3: the run after the fetch",
+    )
+    .await;
+    replicas.assert_route_g1("K3").await;
+    replicas.drop().await;
 }
 
 /// K5 (issue #599 part B §3): a rebuilt replica, its tables empty and its
@@ -2770,13 +2917,26 @@ async fn k3(r: Replicas) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rebuilt_replica_waits_for_the_shard() {
     skip_unless_live!();
-    let r = Replicas::new("k5").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "K5: G on both replicas", SYNC_BUDGET).await;
-    refresh_until(&r.s1, &db, l + 4 * MINUTE, 4, "K5: ch-shard1's run").await;
+    let replicas = Replicas::new("k5").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
+        &db,
+        "K5: G on both replicas",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1,
+        &db,
+        base_ns + 4 * MINUTE,
+        4,
+        "K5: ch-shard1's run",
+    )
+    .await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "K5: ch-shard1's run on both",
         SYNC_BUDGET,
@@ -2786,16 +2946,20 @@ async fn a_rebuilt_replica_waits_for_the_shard() {
                       toString(client_minute), ' ', client, ' ', server, ' ', toString(calls), \
                       ' ', toString(failed), ' ', toString(ver)) AS s \
                       FROM service_edges FINAL ORDER BY s";
-    let totals = strings(&r.s1, totals_sql).await;
+    let totals = strings(&replicas.s1, totals_sql).await;
 
     // The rebuild: ch-shard1 sends nothing, ch-shard1b's two tables dropped
     // and created again by the schema's statements.
     for table in ["spans", "service_edges"] {
-        exec(&r.s1, &format!("SYSTEM STOP REPLICATED SENDS {table}")).await;
+        exec(
+            &replicas.s1,
+            &format!("SYSTEM STOP REPLICATED SENDS {table}"),
+        )
+        .await;
     }
-    let rebuilt = server_now_us(&r.s1b).await;
+    let rebuilt = server_now_us(&replicas.s1b).await;
     for table in ["spans", "service_edges"] {
-        exec(&r.s1b, &format!("DROP TABLE {table} SYNC")).await;
+        exec(&replicas.s1b, &format!("DROP TABLE {table} SYNC")).await;
     }
     let on_cluster = format!(" ON CLUSTER '{CLUSTER_NAME}'");
     for table in ["spans", "service_edges"] {
@@ -2804,12 +2968,12 @@ async fn a_rebuilt_replica_waits_for_the_shard() {
             .into_iter()
             .find(|s| s.starts_with(&head))
             .unwrap_or_else(|| panic!("the schema creates {table}"));
-        exec(&r.s1b, &statement.replacen(&on_cluster, "", 1)).await;
-        exec(&r.s1b, &format!("SYSTEM STOP MERGES {table}")).await;
+        exec(&replicas.s1b, &statement.replacen(&on_cluster, "", 1)).await;
+        exec(&replicas.s1b, &format!("SYSTEM STOP MERGES {table}")).await;
     }
     for table in ["spans", "service_edges"] {
         wait_state(
-            &r.s1b,
+            &replicas.s1b,
             &db,
             table,
             "K5: the rebuilt replica has parts to fetch",
@@ -2817,44 +2981,48 @@ async fn a_rebuilt_replica_waits_for_the_shard() {
         )
         .await;
     }
-    refresh_on(&r.s1b, &db, "K5: the rebuilt replica's run").await;
+    refresh_on(&replicas.s1b, &db, "K5: the rebuilt replica's run").await;
     assert_eq!(
-        count(&r.s1b, "SELECT count() AS n FROM service_edges").await,
+        count(&replicas.s1b, "SELECT count() AS n FROM service_edges").await,
         0,
         "K5: the rebuilt replica's run wrote no row and no marker"
     );
 
     for table in ["spans", "service_edges"] {
-        exec(&r.s1, &format!("SYSTEM START REPLICATED SENDS {table}")).await;
+        exec(
+            &replicas.s1,
+            &format!("SYSTEM START REPLICATED SENDS {table}"),
+        )
+        .await;
     }
     wait_synced(
-        &[&r.s1b],
+        &[&replicas.s1b],
         &db,
         "K5: the rebuilt replica fetched the shard",
         SYNC_BUDGET,
     )
     .await;
     assert_eq!(
-        strings(&r.s1b, totals_sql).await,
+        strings(&replicas.s1b, totals_sql).await,
         totals,
         "K5: the rebuilt replica holds the shard's totals"
     );
     assert_eq!(
-        new_edge_parts_since(&r.s1b, &db, rebuilt).await,
+        new_edge_parts_since(&replicas.s1b, &db, rebuilt).await,
         0,
         "K5: the rebuilt replica paired nothing again"
     );
 
     // The route's statement with ch-shard1b listed first, in order.
-    let first = shard1_replica_address(&r.s1, 2).await;
-    let second = shard1_replica_address(&r.s1, 1).await;
+    let first = shard1_replica_address(&replicas.s1, 2).await;
+    let second = shard1_replica_address(&replicas.s1, 1).await;
     let target = pulsus_read::GraphTarget {
         cluster: CLUSTER_NAME.to_string(),
         database: db.clone(),
     };
     let sql = pulsus_read::spans_graph_sql(
         empty_term(),
-        r.window(),
+        replicas.window(),
         Some(&target),
         pulsus_read::SERVICE_GRAPH_MAX_EDGES,
     );
@@ -2872,24 +3040,28 @@ async fn a_rebuilt_replica_waits_for_the_shard() {
         .set("log_comment", &tag);
     let mut edges = Vec::new();
     {
-        let mut stream =
-            r.s1.query_stream::<pulsus_read::GraphEdgeRow>(&sql, &settings)
-                .await
-                .expect("K5: the read");
+        let mut stream = replicas
+            .s1
+            .query_stream::<pulsus_read::GraphEdgeRow>(&sql, &settings)
+            .await
+            .expect("K5: the read");
         while let Some(row) = stream.next().await {
             edges.push(row.expect("K5: an edge"));
         }
     }
     assert_g1(&edges, "K5: read on the rebuilt replica");
     settle_query_log(
-        &[&r.s1b, &r.s1],
+        &[&replicas.s1b, &replicas.s1],
         &format!("is_initial_query = 0 AND log_comment = '{tag}'"),
         1,
     )
     .await;
-    for (c, node, want) in [(&r.s1b, "ch-shard1b", true), (&r.s1, "ch-shard1", false)] {
+    for (client, node, want) in [
+        (&replicas.s1b, "ch-shard1b", true),
+        (&replicas.s1, "ch-shard1", false),
+    ] {
         let remote = count(
-            c,
+            client,
             &format!(
                 "SELECT count() AS n FROM system.query_log WHERE type = 'QueryFinish' \
                  AND is_initial_query = 0 AND log_comment = '{tag}'"
@@ -2898,58 +3070,58 @@ async fn a_rebuilt_replica_waits_for_the_shard() {
         .await;
         assert_eq!(remote > 0, want, "K5: {node} served the read: {remote}");
     }
-    r.drop().await;
+    replicas.drop().await;
 }
 
 /// K8 (issue #599 part B §3): a replica that has not copied the log entries
 /// of G's parts has nothing queued, and still writes no marker.
-async fn k8(r: Replicas) {
-    let (db, l) = (r.db.clone(), r.l);
-    exec(&r.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
-    push_g(&r.s1, l, 0..8).await;
+async fn k8(replicas: Replicas) {
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    exec(&replicas.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
+    push_g(&replicas.s1, base_ns, 0..8).await;
     let behind = |s: &ReplicaState| {
         s.inserts_in_queue == 0 && s.log_max_index > 0 && s.log_pointer <= s.log_max_index
     };
     // ch-shard1 has announced all eight parts.
-    wait_state(&r.s1, &db, "spans", "K8: G announced", |s| {
+    wait_state(&replicas.s1, &db, "spans", "K8: G announced", |s| {
         s.log_max_index >= 7
     })
     .await;
     // Part C: G's entries, committed before its interval became eligible,
     // hold the run though they are not copied.
-    r.wait_eligible().await;
+    replicas.wait_eligible().await;
     for when in ["before", "after"] {
-        let spans = replica_state(&r.s1b, &db, "spans").await;
+        let spans = replica_state(&replicas.s1b, &db, "spans").await;
         assert!(
             behind(&spans),
             "K8: {when} the run, ch-shard1b's spans log: {spans:?}"
         );
-        let edges = replica_state(&r.s1b, &db, "service_edges").await;
+        let edges = replica_state(&replicas.s1b, &db, "service_edges").await;
         assert!(
             edges.synced(),
             "K8: {when} the run, service_edges: {edges:?}"
         );
         if when == "before" {
-            refresh_on(&r.s1b, &db, "K8: ch-shard1b's run").await;
+            refresh_on(&replicas.s1b, &db, "K8: ch-shard1b's run").await;
         }
     }
     assert_eq!(
-        markers(&r.s1b).await,
-        vec![l - MINUTE],
+        markers(&replicas.s1b).await,
+        vec![base_ns - MINUTE],
         "K8: ch-shard1b's run wrote no marker"
     );
-    exec(&r.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
-    wait_synced(&[&r.s1b], &db, "K8: pulled and fetched", SYNC_BUDGET).await;
+    exec(&replicas.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
+    wait_synced(&[&replicas.s1b], &db, "K8: pulled and fetched", SYNC_BUDGET).await;
     refresh_until(
-        &r.s1b,
+        &replicas.s1b,
         &db,
-        l + 4 * MINUTE,
+        base_ns + 4 * MINUTE,
         4,
         "K8: ch-shard1b's run after the pull",
     )
     .await;
-    r.assert_route_g1("K8").await;
-    r.drop().await;
+    replicas.assert_route_g1("K8").await;
+    replicas.drop().await;
 }
 
 /// K9 (issue #599 part B §3): another database's replication queue does not
@@ -2957,44 +3129,61 @@ async fn k8(r: Replicas) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_database_s_queue_does_not_stop_the_job() {
     skip_unless_live!();
-    let r = Replicas::new("k9").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("k9").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     let other = format!("{db}_other");
-    run_init(&r.s1, &cluster_ctx(&other))
+    run_init(&replicas.s1, &cluster_ctx(&other))
         .await
         .expect("run_init the other database");
-    exec(&r.s1b, &format!("SYSTEM STOP FETCHES {other}.spans")).await;
+    exec(&replicas.s1b, &format!("SYSTEM STOP FETCHES {other}.spans")).await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!(
             "INSERT INTO {other}.spans (trace_id, span_id, parent_span_id, start_ns, \
              duration_ns, service, name, kind, attrs, end_ns, service_type) \
              SELECT sipHash128('k9'), reinterpretAsFixedString(cityHash64('k9')), \
                     toFixedString('', 8), {at}, 1000, 'svc-k9', 'op', 2, CAST('{{}}', 'JSON'), \
                     toUInt64({at} + 1000), 'string'",
-            at = l + 10 * S
+            at = base_ns + 10 * SECOND_NS
         ),
     )
     .await;
     wait_state(
-        &r.s1b,
+        &replicas.s1b,
         &other,
         "spans",
         "K9: the other database's part queued",
         |s| s.inserts_in_queue > 0,
     )
     .await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "K9: G on both replicas", SYNC_BUDGET).await;
-    refresh_until(&r.s1b, &db, l + 4 * MINUTE, 4, "K9: ch-shard1b's run").await;
-    r.assert_route_g1("K9").await;
-    exec(&r.s1b, &format!("SYSTEM START FETCHES {other}.spans")).await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
+        &db,
+        "K9: G on both replicas",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1b,
+        &db,
+        base_ns + 4 * MINUTE,
+        4,
+        "K9: ch-shard1b's run",
+    )
+    .await;
+    replicas.assert_route_g1("K9").await;
     exec(
-        &r.s1,
+        &replicas.s1b,
+        &format!("SYSTEM START FETCHES {other}.spans"),
+    )
+    .await;
+    exec(
+        &replicas.s1,
         &format!("DROP DATABASE IF EXISTS {other} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
     )
     .await;
-    r.drop().await;
+    replicas.drop().await;
 }
 
 /// K6 (issue #599 part B §3): on a fresh cluster no table has a log entry,
@@ -3034,11 +3223,11 @@ async fn a_fresh_cluster_writes_its_first_markers() {
                 .expect("connect shard2"),
         ),
     ];
-    for (node, c) in &nodes {
-        exec(c, "SYSTEM REFRESH VIEW service_edges_mv").await;
-        exec(c, "SYSTEM WAIT VIEW service_edges_mv").await;
+    for (node, client) in &nodes {
+        exec(client, "SYSTEM REFRESH VIEW service_edges_mv").await;
+        exec(client, "SYSTEM WAIT VIEW service_edges_mv").await;
         let state = strings(
-            c,
+            client,
             "SELECT concat(exception, '|', toString(isNotNull(last_success_time))) AS s \
              FROM system.view_refreshes WHERE database = currentDatabase() \
              AND view = 'service_edges_mv'",
@@ -3046,15 +3235,15 @@ async fn a_fresh_cluster_writes_its_first_markers() {
         .await;
         assert_eq!(state, ["|1"], "K6: {node}'s refresh succeeded");
     }
-    for (node, c) in &nodes {
+    for (node, client) in &nodes {
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
-            let n = count(
-                c,
+            let unclassified = count(
+                client,
                 "SELECT count() AS n FROM service_edges FINAL WHERE conn_type = ''",
             )
             .await;
-            if n >= 1 {
+            if unclassified >= 1 {
                 break;
             }
             assert!(
@@ -3221,8 +3410,8 @@ async fn log_time(client: &ChClient, secs: i64) -> String {
 /// `value` as a quoted ClickHouse string literal.
 fn quoted(value: &str) -> String {
     let mut out = String::from("'");
-    for c in value.chars() {
-        match c {
+    for character in value.chars() {
+        match character {
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("\\'"),
             '\n' => out.push_str("\\n"),
@@ -3272,19 +3461,19 @@ async fn g_partition(client: &ChClient, db: &str, table: &str) -> String {
 }
 
 /// The node's markers include `L + 4 min`: its run covered `[L, L + 5 min)`.
-async fn assert_covers_g(client: &ChClient, l: i64, what: &str) {
-    let m = markers(client).await;
+async fn assert_covers_g(client: &ChClient, base_ns: i64, what: &str) {
+    let found = markers(client).await;
     assert!(
-        m.contains(&(l + 4 * MINUTE)),
-        "{what}: the marker covers [L, L + 5 min): {m:?}"
+        found.contains(&(base_ns + 4 * MINUTE)),
+        "{what}: the marker covers [L, L + 5 min): {found:?}"
     );
 }
 
 /// The node holds no marker after `L − 1 min`.
-async fn assert_no_new_marker(client: &ChClient, l: i64, what: &str) {
+async fn assert_no_new_marker(client: &ChClient, base_ns: i64, what: &str) {
     assert_eq!(
         markers(client).await,
-        vec![l - MINUTE],
+        vec![base_ns - MINUTE],
         "{what}: no marker after L - 1 min"
     );
 }
@@ -3295,17 +3484,17 @@ async fn assert_no_new_marker(client: &ChClient, l: i64, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pulled_entry_not_yet_in_memory_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc1").await;
-    let (db, l) = (r.db.clone(), r.l);
-    exec(&r.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
-    push_g(&r.s1, l, 0..8).await;
-    wait_state(&r.s1, &db, "spans", "KC1: G announced", |s| {
+    let replicas = Replicas::new("kc1").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    exec(&replicas.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
+    push_g(&replicas.s1, base_ns, 0..8).await;
+    wait_state(&replicas.s1, &db, "spans", "KC1: G announced", |s| {
         s.log_max_index >= 7
     })
     .await;
-    let path = replica_path(&r.s1b, &db, "spans").await;
+    let path = replica_path(&replicas.s1b, &db, "spans").await;
     let zk_path = strings(
-        &r.s1b,
+        &replicas.s1b,
         &format!(
             "SELECT zookeeper_path AS s FROM system.replicas WHERE database = '{db}' \
              AND table = 'spans'"
@@ -3313,16 +3502,16 @@ async fn a_pulled_entry_not_yet_in_memory_holds_the_run() {
     )
     .await[0]
         .clone();
-    let pointer = replica_state(&r.s1b, &db, "spans").await.log_pointer;
+    let pointer = replica_state(&replicas.s1b, &db, "spans").await.log_pointer;
     let log = strings(
-        &r.s1b,
+        &replicas.s1b,
         &format!(
             "SELECT concat(name, '\\t', value) AS s FROM system.zookeeper \
              WHERE path = '{zk_path}/log' ORDER BY name"
         ),
     )
     .await;
-    let early = log_time(&r.s1b, (l + MINUTE) / S).await;
+    let early = log_time(&replicas.s1b, (base_ns + MINUTE) / SECOND_NS).await;
     let mut rows = Vec::new();
     let mut next = pointer;
     for entry in &log {
@@ -3354,36 +3543,42 @@ async fn a_pulled_entry_not_yet_in_memory_holds_the_run() {
     }
     rows.push(format!("('log_pointer', '{path}', '{next}')"));
     exec(
-        &r.s1b,
+        &replicas.s1b,
         &format!(
             "INSERT INTO system.zookeeper (name, path, value) VALUES {}",
             rows.join(", ")
         ),
     )
     .await;
-    let state = replica_state(&r.s1b, &db, "spans").await;
+    let state = replica_state(&replicas.s1b, &db, "spans").await;
     assert!(
         state.inserts_in_queue == 0 && state.log_pointer > state.log_max_index,
         "KC1: the memory holds no entry and the log reads copied: {state:?}"
     );
-    let queued = queue_size(&r.s1b, &db, "spans").await;
+    let queued = queue_size(&replicas.s1b, &db, "spans").await;
     assert!(queued >= 8, "KC1: G's entries in Keeper's queue: {queued}");
-    sync_replica(&r.s1b, &db, "service_edges", "KC1").await;
-    refresh_on(&r.s1b, &db, "KC1: ch-shard1b's run").await;
-    assert_no_new_marker(&r.s1b, l, "KC1: ch-shard1b's run").await;
-    exec(&r.s1b, "SYSTEM RESTART REPLICA spans").await;
-    exec(&r.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "KC1: fetched", SYNC_BUDGET).await;
-    refresh_until(
-        &r.s1b,
+    sync_replica(&replicas.s1b, &db, "service_edges", "KC1").await;
+    refresh_on(&replicas.s1b, &db, "KC1: ch-shard1b's run").await;
+    assert_no_new_marker(&replicas.s1b, base_ns, "KC1: ch-shard1b's run").await;
+    exec(&replicas.s1b, "SYSTEM RESTART REPLICA spans").await;
+    exec(&replicas.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
         &db,
-        l + 4 * MINUTE,
+        "KC1: fetched",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1b,
+        &db,
+        base_ns + 4 * MINUTE,
         4,
         "KC1: the run after the fetch",
     )
     .await;
-    r.assert_route_g1("KC1").await;
-    r.drop().await;
+    replicas.assert_route_g1("KC1").await;
+    replicas.drop().await;
 }
 
 /// KC4: a queued `REPLACE_RANGE` holds the run, though `system.replicas`
@@ -3391,28 +3586,32 @@ async fn a_pulled_entry_not_yet_in_memory_holds_the_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_replace_range_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc4").await;
-    let (db, l) = (r.db.clone(), r.l);
-    exec(&r.s1b, "SYSTEM STOP FETCHES spans").await;
+    let replicas = Replicas::new("kc4").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    exec(&replicas.s1b, "SYSTEM STOP FETCHES spans").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         "CREATE TABLE spans_g AS spans ENGINE = MergeTree \
          PARTITION BY toDate(fromUnixTimestamp64Nano(start_ns), 'UTC') \
          ORDER BY (org_id, intDiv(start_ns, 300000000000), trace_id, start_ns, span_id, kind)",
     )
     .await;
-    push_g_into(&r.s1, "spans_g", l, 0..8).await;
-    let id = g_partition(&r.s1, &db, "spans_g").await;
+    push_g_into(&replicas.s1, "spans_g", base_ns, 0..8).await;
+    let id = g_partition(&replicas.s1, &db, "spans_g").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!("ALTER TABLE spans REPLACE PARTITION ID '{id}' FROM spans_g"),
     )
     .await;
-    wait_queue(&r.s1b, &db, "spans", "KC4: the replace queued", |q| {
-        q.iter().any(|e| e.kind == "REPLACE_RANGE")
-    })
+    wait_queue(
+        &replicas.s1b,
+        &db,
+        "spans",
+        "KC4: the replace queued",
+        |q| q.iter().any(|e| e.kind == "REPLACE_RANGE"),
+    )
     .await;
-    let state = wait_state(&r.s1b, &db, "spans", "KC4: the log copied", |s| {
+    let state = wait_state(&replicas.s1b, &db, "spans", "KC4: the log copied", |s| {
         s.log_pointer > s.log_max_index
     })
     .await;
@@ -3420,21 +3619,27 @@ async fn a_pending_replace_range_holds_the_run() {
         state.inserts_in_queue, 0,
         "KC4: system.replicas counts no insert: {state:?}"
     );
-    sync_replica(&r.s1b, &db, "service_edges", "KC4").await;
-    refresh_on(&r.s1b, &db, "KC4: ch-shard1b's run").await;
-    assert_no_new_marker(&r.s1b, l, "KC4: ch-shard1b's run").await;
-    exec(&r.s1b, "SYSTEM START FETCHES spans").await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "KC4: fetched", SYNC_BUDGET).await;
-    refresh_until(
-        &r.s1b,
+    sync_replica(&replicas.s1b, &db, "service_edges", "KC4").await;
+    refresh_on(&replicas.s1b, &db, "KC4: ch-shard1b's run").await;
+    assert_no_new_marker(&replicas.s1b, base_ns, "KC4: ch-shard1b's run").await;
+    exec(&replicas.s1b, "SYSTEM START FETCHES spans").await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
         &db,
-        l + 4 * MINUTE,
+        "KC4: fetched",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1b,
+        &db,
+        base_ns + 4 * MINUTE,
         4,
         "KC4: the run after the fetch",
     )
     .await;
-    r.assert_route_g1("KC4").await;
-    r.drop().await;
+    replicas.assert_route_g1("KC4").await;
+    replicas.drop().await;
 }
 
 /// KC3: the queue cap. A queue of 1,000 fetches an insert queued after
@@ -3442,23 +3647,23 @@ async fn a_pending_replace_range_holds_the_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_queue_cap_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc3").await;
-    let (db, l) = (r.db.clone(), r.l);
-    for c in [&r.s1, &r.s1b] {
-        exec(c, "SYSTEM STOP MERGES spans").await;
+    let replicas = Replicas::new("kc3").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    for client in [&replicas.s1, &replicas.s1b] {
+        exec(client, "SYSTEM STOP MERGES spans").await;
     }
-    exec(&r.s1b, "SYSTEM STOP FETCHES spans").await;
-    let blocks = |tag: &str, n: u64| {
+    exec(&replicas.s1b, "SYSTEM STOP FETCHES spans").await;
+    let blocks = |tag: &str, count: u64| {
         format!(
             "INSERT INTO spans (trace_id, span_id, parent_span_id, start_ns, duration_ns, \
              service, name, kind, attrs, end_ns, service_type) \
              SELECT sipHash128(number, '{tag}'), reinterpretAsFixedString(cityHash64(number, '{tag}')), \
                     toFixedString('', 8), {at} + toInt64(number) * 1000000 AS st, 1000, 'svc-kc3', \
                     'op', 1, CAST('{{}}', 'JSON'), toUInt64(st + 1000), 'string' \
-             FROM numbers({n}) \
+             FROM numbers({count}) \
              SETTINGS max_block_size = 1, max_insert_block_size = 1, min_insert_block_size_rows = 0, \
                       min_insert_block_size_bytes = 0, max_threads = 1, max_insert_threads = 1",
-            at = l + 100 * S
+            at = base_ns + 100 * SECOND_NS
         )
     };
     // One insert of 1,000 parts can take longer than the shared client's
@@ -3478,93 +3683,104 @@ async fn the_queue_cap_holds_the_run() {
     .expect("KC3: 1,000 one-row blocks");
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        let n = queue_size(&r.s1b, &db, "spans").await;
-        if n == 1000 {
+        let queued = queue_size(&replicas.s1b, &db, "spans").await;
+        if queued == 1000 {
             break;
         }
-        if n > 1000 {
-            let mut kinds: Vec<(String, String)> = queue_values(&r.s1b, &db, "spans")
+        if queued > 1000 {
+            let mut kinds: Vec<(String, String)> = queue_values(&replicas.s1b, &db, "spans")
                 .await
                 .iter()
-                .map(|v| {
-                    let e = Entry::parse(v);
-                    (e.kind, e.source)
+                .map(|text| {
+                    let entry = Entry::parse(text);
+                    (entry.kind, entry.source)
                 })
                 .collect();
             kinds.sort();
             kinds.dedup();
-            panic!("KC3: ch-shard1b's queue holds 1,000 entries: {n}, kinds {kinds:?}");
+            panic!("KC3: ch-shard1b's queue holds 1,000 entries: {queued}, kinds {kinds:?}");
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "KC3: ch-shard1b's queue holds 1,000 entries: {n}"
+            "KC3: ch-shard1b's queue holds 1,000 entries: {queued}"
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    sync_replica(&r.s1b, &db, "service_edges", "KC3").await;
-    refresh_on(&r.s1b, &db, "KC3: the run over 1,000 entries").await;
-    assert_covers_g(&r.s1b, l, "KC3: the run over 1,000 entries").await;
-    let before = markers(&r.s1b).await;
-    exec(&r.s1, &blocks("kc3b", 1)).await;
+    sync_replica(&replicas.s1b, &db, "service_edges", "KC3").await;
+    refresh_on(&replicas.s1b, &db, "KC3: the run over 1,000 entries").await;
+    assert_covers_g(&replicas.s1b, base_ns, "KC3: the run over 1,000 entries").await;
+    let before = markers(&replicas.s1b).await;
+    exec(&replicas.s1, &blocks("kc3b", 1)).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
-        let n = queue_size(&r.s1b, &db, "spans").await;
-        if n == 1001 {
+        let queued = queue_size(&replicas.s1b, &db, "spans").await;
+        if queued == 1001 {
             break;
         }
         assert!(
-            n < 1001 && std::time::Instant::now() < deadline,
-            "KC3: ch-shard1b's queue holds 1,001 entries: {n}"
+            queued < 1001 && std::time::Instant::now() < deadline,
+            "KC3: ch-shard1b's queue holds 1,001 entries: {queued}"
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    sync_replica(&r.s1b, &db, "service_edges", "KC3: the first run's part").await;
+    sync_replica(
+        &replicas.s1b,
+        &db,
+        "service_edges",
+        "KC3: the first run's part",
+    )
+    .await;
     assert_eq!(
-        queue_size(&r.s1b, &db, "service_edges").await,
+        queue_size(&replicas.s1b, &db, "service_edges").await,
         0,
         "KC3: ch-shard1b's service_edges queue is empty"
     );
-    refresh_on(&r.s1b, &db, "KC3: the run over 1,001 entries").await;
+    refresh_on(&replicas.s1b, &db, "KC3: the run over 1,001 entries").await;
     assert_eq!(
-        markers(&r.s1b).await,
+        markers(&replicas.s1b).await,
         before,
         "KC3: the run over 1,001 entries wrote no marker"
     );
-    exec(&r.s1b, "SYSTEM START FETCHES spans").await;
-    r.drop().await;
+    exec(&replicas.s1b, "SYSTEM START FETCHES spans").await;
+    replicas.drop().await;
 }
 
 /// KC5: a replica whose `spans` queue holds only a merge writes its marker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_merge_alone_does_not_hold_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc5").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc5").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC5: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    exec(&r.s1b, "SYSTEM STOP MERGES spans").await;
-    exec(&r.s1, "SYSTEM START MERGES spans").await;
-    let id = g_partition(&r.s1, &db, "spans").await;
+    exec(&replicas.s1b, "SYSTEM STOP MERGES spans").await;
+    exec(&replicas.s1, "SYSTEM START MERGES spans").await;
+    let id = g_partition(&replicas.s1, &db, "spans").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!("OPTIMIZE TABLE spans PARTITION ID '{id}' FINAL"),
     )
     .await;
-    let q = wait_queue(&r.s1b, &db, "spans", "KC5: the merge queued", |q| {
+    let entries = wait_queue(&replicas.s1b, &db, "spans", "KC5: the merge queued", |q| {
         !q.is_empty() && q.iter().all(|e| e.kind == "merge")
     })
     .await;
-    sync_replica(&r.s1b, &db, "service_edges", "KC5").await;
-    refresh_on(&r.s1b, &db, "KC5: ch-shard1b's run").await;
-    assert_covers_g(&r.s1b, l, &format!("KC5: ch-shard1b's run over {q:?}")).await;
-    r.assert_route_g1("KC5").await;
-    r.drop().await;
+    sync_replica(&replicas.s1b, &db, "service_edges", "KC5").await;
+    refresh_on(&replicas.s1b, &db, "KC5: ch-shard1b's run").await;
+    assert_covers_g(
+        &replicas.s1b,
+        base_ns,
+        &format!("KC5: ch-shard1b's run over {entries:?}"),
+    )
+    .await;
+    replicas.assert_route_g1("KC5").await;
+    replicas.drop().await;
 }
 
 /// KC8: a replica whose `service_edges` queue holds only a merge writes the
@@ -3572,106 +3788,117 @@ async fn a_queued_merge_alone_does_not_hold_the_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_totals_merge_alone_does_not_hold_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc8").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc8").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC8: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    refresh_until(&r.s1, &db, l + 4 * MINUTE, 4, "KC8: ch-shard1's run").await;
+    refresh_until(
+        &replicas.s1,
+        &db,
+        base_ns + 4 * MINUTE,
+        4,
+        "KC8: ch-shard1's run",
+    )
+    .await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC8: ch-shard1's run on both",
         SYNC_BUDGET,
     )
     .await;
-    exec(&r.s1, "SYSTEM START MERGES service_edges").await;
-    exec(&r.s1, "OPTIMIZE TABLE service_edges FINAL").await;
-    let q = wait_queue(&r.s1b, &db, "service_edges", "KC8: the merge queued", |q| {
-        !q.is_empty() && q.iter().all(|e| e.kind == "merge")
-    })
+    exec(&replicas.s1, "SYSTEM START MERGES service_edges").await;
+    exec(&replicas.s1, "OPTIMIZE TABLE service_edges FINAL").await;
+    let entries = wait_queue(
+        &replicas.s1b,
+        &db,
+        "service_edges",
+        "KC8: the merge queued",
+        |q| !q.is_empty() && q.iter().all(|e| e.kind == "merge"),
+    )
     .await;
-    let spans_queue = queue_values(&r.s1b, &db, "spans").await;
+    let spans_queue = queue_values(&replicas.s1b, &db, "spans").await;
     assert!(
         spans_queue.is_empty(),
         "KC8: ch-shard1b's spans queue is empty: {spans_queue:?}"
     );
-    refresh_on(&r.s1b, &db, "KC8: ch-shard1b's run").await;
-    let m = markers(&r.s1b).await;
+    refresh_on(&replicas.s1b, &db, "KC8: ch-shard1b's run").await;
+    let found = markers(&replicas.s1b).await;
     assert!(
-        m.contains(&(l + 9 * MINUTE)),
-        "KC8: ch-shard1b's run over {q:?} wrote the next interval's marker: {m:?}"
+        found.contains(&(base_ns + 9 * MINUTE)),
+        "KC8: ch-shard1b's run over {entries:?} wrote the next interval's marker: {found:?}"
     );
-    r.drop().await;
+    replicas.drop().await;
 }
 
 /// KC6: a replica's own inserts, queued as fetches of parts it holds, do
 /// not hold its run.
-async fn kc6(r: Replicas) {
-    let (db, l) = (r.db.clone(), r.l);
-    exec(&r.s2, "SYSTEM STOP REPLICATION QUEUES spans").await;
-    push_g(&r.s2, l, 0..8).await;
-    let me = replica_name(&r.s2).await;
-    let eligible = log_time(&r.s2, (l + 8 * MINUTE) / S).await;
-    let active = active_spans_parts(&r.s2, &db).await;
-    let q = wait_queue(&r.s2, &db, "spans", "KC6: G's entries queued", |q| {
+async fn kc6(replicas: Replicas) {
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    exec(&replicas.s2, "SYSTEM STOP REPLICATION QUEUES spans").await;
+    push_g(&replicas.s2, base_ns, 0..8).await;
+    let me = replica_name(&replicas.s2).await;
+    let eligible = log_time(&replicas.s2, (base_ns + 8 * MINUTE) / SECOND_NS).await;
+    let active = active_spans_parts(&replicas.s2, &db).await;
+    let entries = wait_queue(&replicas.s2, &db, "spans", "KC6: G's entries queued", |q| {
         q.len() == 8
     })
     .await;
-    for e in &q {
+    for entry in &entries {
         assert!(
-            e.kind == "get"
-                && e.source == me
-                && active.contains(&e.part)
-                && e.create_time < eligible,
+            entry.kind == "get"
+                && entry.source == me
+                && active.contains(&entry.part)
+                && entry.create_time < eligible,
             "KC6: every entry is a get from {me} of a part active here, created before \
-             {eligible}: {e:?}, active {active:?}"
+             {eligible}: {entry:?}, active {active:?}"
         );
     }
-    r.wait_eligible().await;
-    sync_replica(&r.s2, &db, "service_edges", "KC6").await;
-    refresh_on(&r.s2, &db, "KC6: ch-shard2's run").await;
-    assert_covers_g(&r.s2, l, "KC6: ch-shard2's run").await;
-    exec(&r.s2, "SYSTEM START REPLICATION QUEUES spans").await;
-    wait_synced(&[&r.s2], &db, "KC6: the queue run", SYNC_BUDGET).await;
+    replicas.wait_eligible().await;
+    sync_replica(&replicas.s2, &db, "service_edges", "KC6").await;
+    refresh_on(&replicas.s2, &db, "KC6: ch-shard2's run").await;
+    assert_covers_g(&replicas.s2, base_ns, "KC6: ch-shard2's run").await;
+    exec(&replicas.s2, "SYSTEM START REPLICATION QUEUES spans").await;
+    wait_synced(&[&replicas.s2], &db, "KC6: the queue run", SYNC_BUDGET).await;
     // From the totals: no span is left to pair.
-    exec(&r.s2, "TRUNCATE TABLE spans").await;
-    r.assert_route_g1("KC6").await;
-    r.drop().await;
+    exec(&replicas.s2, "TRUNCATE TABLE spans").await;
+    replicas.assert_route_g1("KC6").await;
+    replicas.drop().await;
 }
 
 /// KC18: a replica's own insert into `service_edges`, queued as a fetch of
 /// a part it holds, does not hold its run.
-async fn kc18(r: Replicas) {
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s2, l, 0..8).await;
-    exec(&r.s2, "SYSTEM STOP FETCHES service_edges").await;
+async fn kc18(replicas: Replicas) {
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s2, base_ns, 0..8).await;
+    exec(&replicas.s2, "SYSTEM STOP FETCHES service_edges").await;
     // The seeded marker again, at `ver` 2 so it is a new block.
     exec(
-        &r.s2,
+        &replicas.s2,
         &format!(
             "INSERT INTO service_edges SELECT '', {t}, {t}, '', '', '', 0, 0, \
              arrayReduce('quantilesTDigestState(0.5, 0.95, 0.99)', [toInt64(0)]), 2",
-            t = format_args!("toDateTime({}, 'UTC')", (l - MINUTE) / S)
+            t = format_args!("toDateTime({}, 'UTC')", (base_ns - MINUTE) / SECOND_NS)
         ),
     )
     .await;
-    let me = replica_name(&r.s2).await;
+    let me = replica_name(&replicas.s2).await;
     let active = strings(
-        &r.s2,
+        &replicas.s2,
         &format!(
             "SELECT name AS s FROM system.parts WHERE database = '{db}' \
              AND table = 'service_edges' AND active ORDER BY name"
         ),
     )
     .await;
-    let q = wait_queue(
-        &r.s2,
+    let entries = wait_queue(
+        &replicas.s2,
         &db,
         "service_edges",
         "KC18: the insert queued",
@@ -3679,67 +3906,83 @@ async fn kc18(r: Replicas) {
     )
     .await;
     assert!(
-        q[0].kind == "get" && q[0].source == me && active.contains(&q[0].part),
-        "KC18: the one entry is a get from {me} of a part active here: {q:?}, active {active:?}"
+        entries[0].kind == "get" && entries[0].source == me && active.contains(&entries[0].part),
+        "KC18: the one entry is a get from {me} of a part active here: {entries:?}, active {active:?}"
     );
-    r.wait_eligible().await;
-    sync_replica(&r.s2, &db, "spans", "KC18").await;
-    refresh_on(&r.s2, &db, "KC18: ch-shard2's run").await;
-    assert_covers_g(&r.s2, l, "KC18: ch-shard2's run").await;
-    exec(&r.s2, "SYSTEM START FETCHES service_edges").await;
-    r.drop().await;
+    replicas.wait_eligible().await;
+    sync_replica(&replicas.s2, &db, "spans", "KC18").await;
+    refresh_on(&replicas.s2, &db, "KC18: ch-shard2's run").await;
+    assert_covers_g(&replicas.s2, base_ns, "KC18: ch-shard2's run").await;
+    exec(&replicas.s2, "SYSTEM START FETCHES service_edges").await;
+    replicas.drop().await;
 }
 
 /// KC19: a replica's own inserts, queued as fetches of parts a local merge
 /// has since covered, do not hold its run.
-async fn kc19(r: Replicas) {
-    let (db, l) = (r.db.clone(), r.l);
-    exec(&r.s2, "SYSTEM STOP FETCHES spans").await;
-    exec(&r.s2, "SYSTEM START MERGES spans").await;
-    push_g(&r.s2, l, 0..8).await;
-    exec(&r.s2, "OPTIMIZE TABLE spans FINAL").await;
-    let me = replica_name(&r.s2).await;
-    let eligible = log_time(&r.s2, (l + 8 * MINUTE) / S).await;
-    let active = active_spans_parts(&r.s2, &db).await;
-    let q = wait_queue(&r.s2, &db, "spans", "KC19: G's entries queued", |q| {
-        q.len() == 8 && q.iter().all(|e| e.kind == "get")
-    })
+async fn kc19(replicas: Replicas) {
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    exec(&replicas.s2, "SYSTEM STOP FETCHES spans").await;
+    exec(&replicas.s2, "SYSTEM START MERGES spans").await;
+    push_g(&replicas.s2, base_ns, 0..8).await;
+    exec(&replicas.s2, "OPTIMIZE TABLE spans FINAL").await;
+    let me = replica_name(&replicas.s2).await;
+    let eligible = log_time(&replicas.s2, (base_ns + 8 * MINUTE) / SECOND_NS).await;
+    let active = active_spans_parts(&replicas.s2, &db).await;
+    let entries = wait_queue(
+        &replicas.s2,
+        &db,
+        "spans",
+        "KC19: G's entries queued",
+        |q| q.len() == 8 && q.iter().all(|e| e.kind == "get"),
+    )
     .await;
     assert_eq!(
         active.len(),
         1,
         "KC19: one active part after the merge: {active:?}"
     );
-    for e in &q {
+    for entry in &entries {
         assert!(
-            e.source == me && !active.contains(&e.part) && e.create_time < eligible,
+            entry.source == me && !active.contains(&entry.part) && entry.create_time < eligible,
             "KC19: every entry is a get from {me} of a part merged away here, created before \
-             {eligible}: {e:?}, active {active:?}"
+             {eligible}: {entry:?}, active {active:?}"
         );
     }
-    r.wait_eligible().await;
-    sync_replica(&r.s2, &db, "service_edges", "KC19").await;
-    refresh_on(&r.s2, &db, "KC19: ch-shard2's run").await;
-    assert_covers_g(&r.s2, l, "KC19: ch-shard2's run").await;
-    exec(&r.s2, "SYSTEM START FETCHES spans").await;
-    r.drop().await;
+    replicas.wait_eligible().await;
+    sync_replica(&replicas.s2, &db, "service_edges", "KC19").await;
+    refresh_on(&replicas.s2, &db, "KC19: ch-shard2's run").await;
+    assert_covers_g(&replicas.s2, base_ns, "KC19: ch-shard2's run").await;
+    exec(&replicas.s2, "SYSTEM START FETCHES spans").await;
+    replicas.drop().await;
 }
 
 /// The state KC9 and KC11 share: G on both replicas, its partition detached
 /// and attached again on `ch-shard1` with the queues of `stopped` stopped.
-async fn attach_g(r: &Replicas, stopped: &ChClient, what: &str) {
-    push_g(&r.s1, r.l, 0..8).await;
-    wait_synced(&[&r.s1, &r.s1b], &r.db, what, SYNC_BUDGET).await;
-    let id = g_partition(&r.s1, &r.db, "spans").await;
+async fn attach_g(replicas: &Replicas, stopped: &ChClient, what: &str) {
+    push_g(&replicas.s1, replicas.base_ns, 0..8).await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
+        &replicas.db,
+        what,
+        SYNC_BUDGET,
+    )
+    .await;
+    let id = g_partition(&replicas.s1, &replicas.db, "spans").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!("ALTER TABLE spans DETACH PARTITION ID '{id}'"),
     )
     .await;
-    wait_synced(&[&r.s1, &r.s1b], &r.db, what, SYNC_BUDGET).await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
+        &replicas.db,
+        what,
+        SYNC_BUDGET,
+    )
+    .await;
     exec(stopped, "SYSTEM STOP REPLICATION QUEUES spans").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!("ALTER TABLE spans ATTACH PARTITION ID '{id}'"),
     )
     .await;
@@ -3749,28 +3992,28 @@ async fn attach_g(r: &Replicas, stopped: &ChClient, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_attach_does_not_hold_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc9").await;
-    let (db, l) = (r.db.clone(), r.l);
-    attach_g(&r, &r.s1, "KC9").await;
-    let me = replica_name(&r.s1).await;
-    let active = active_spans_parts(&r.s1, &db).await;
-    let q = wait_queue(&r.s1, &db, "spans", "KC9: the attach queued", |q| {
+    let replicas = Replicas::new("kc9").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    attach_g(&replicas, &replicas.s1, "KC9").await;
+    let me = replica_name(&replicas.s1).await;
+    let active = active_spans_parts(&replicas.s1, &db).await;
+    let entries = wait_queue(&replicas.s1, &db, "spans", "KC9: the attach queued", |q| {
         !q.is_empty()
     })
     .await;
-    for e in &q {
+    for entry in &entries {
         assert!(
-            e.kind == "attach" && e.source == me && active.contains(&e.part),
-            "KC9: every entry is an attach from {me} of a part active here: {e:?}, \
+            entry.kind == "attach" && entry.source == me && active.contains(&entry.part),
+            "KC9: every entry is an attach from {me} of a part active here: {entry:?}, \
              active {active:?}"
         );
     }
-    sync_replica(&r.s1, &db, "service_edges", "KC9").await;
-    refresh_on(&r.s1, &db, "KC9: ch-shard1's run").await;
-    assert_covers_g(&r.s1, l, "KC9: ch-shard1's run").await;
-    exec(&r.s1, "SYSTEM START REPLICATION QUEUES spans").await;
-    r.assert_route_g1("KC9").await;
-    r.drop().await;
+    sync_replica(&replicas.s1, &db, "service_edges", "KC9").await;
+    refresh_on(&replicas.s1, &db, "KC9: ch-shard1's run").await;
+    assert_covers_g(&replicas.s1, base_ns, "KC9: ch-shard1's run").await;
+    exec(&replicas.s1, "SYSTEM START REPLICATION QUEUES spans").await;
+    replicas.assert_route_g1("KC9").await;
+    replicas.drop().await;
 }
 
 /// KC11: an `attach` queued after eligibility, of parts the replica does
@@ -3778,52 +4021,66 @@ async fn a_local_attach_does_not_hold_the_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_attach_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc11").await;
-    let (db, l) = (r.db.clone(), r.l);
-    attach_g(&r, &r.s1b, "KC11").await;
-    let source = replica_name(&r.s1).await;
-    let late = log_time(&r.s1b, (l + 8 * MINUTE + 10 * S) / S).await;
-    let q = wait_queue(&r.s1b, &db, "spans", "KC11: the attach queued", |q| {
-        !q.is_empty()
-    })
+    let replicas = Replicas::new("kc11").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    attach_g(&replicas, &replicas.s1b, "KC11").await;
+    let source = replica_name(&replicas.s1).await;
+    let late = log_time(
+        &replicas.s1b,
+        (base_ns + 8 * MINUTE + 10 * SECOND_NS) / SECOND_NS,
+    )
     .await;
-    let active = active_spans_parts(&r.s1b, &db).await;
-    for e in &q {
+    let entries = wait_queue(
+        &replicas.s1b,
+        &db,
+        "spans",
+        "KC11: the attach queued",
+        |q| !q.is_empty(),
+    )
+    .await;
+    let active = active_spans_parts(&replicas.s1b, &db).await;
+    for entry in &entries {
         assert!(
-            e.kind == "attach"
-                && e.source == source
-                && e.create_time > late
-                && !active.contains(&e.part),
+            entry.kind == "attach"
+                && entry.source == source
+                && entry.create_time > late
+                && !active.contains(&entry.part),
             "KC11: every entry is an attach from {source}, created after {late}, of a part \
-             not active here: {e:?}, active {active:?}"
+             not active here: {entry:?}, active {active:?}"
         );
     }
-    sync_replica(&r.s1b, &db, "service_edges", "KC11").await;
-    refresh_on(&r.s1b, &db, "KC11: ch-shard1b's run").await;
-    assert_no_new_marker(&r.s1b, l, "KC11: ch-shard1b's run").await;
-    exec(&r.s1b, "SYSTEM START REPLICATION QUEUES spans").await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "KC11: attached", SYNC_BUDGET).await;
-    refresh_until(
-        &r.s1b,
+    sync_replica(&replicas.s1b, &db, "service_edges", "KC11").await;
+    refresh_on(&replicas.s1b, &db, "KC11: ch-shard1b's run").await;
+    assert_no_new_marker(&replicas.s1b, base_ns, "KC11: ch-shard1b's run").await;
+    exec(&replicas.s1b, "SYSTEM START REPLICATION QUEUES spans").await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
         &db,
-        l + 4 * MINUTE,
+        "KC11: attached",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1b,
+        &db,
+        base_ns + 4 * MINUTE,
         4,
         "KC11: the run after the attach",
     )
     .await;
-    r.assert_route_g1("KC11").await;
-    r.drop().await;
+    replicas.assert_route_g1("KC11").await;
+    replicas.drop().await;
 }
 
 /// `node`'s two queues in Keeper hold only `value`, in `spans`.
-async fn assert_only_entry(r: &Replicas, value: &str, what: &str) {
+async fn assert_only_entry(replicas: &Replicas, value: &str, what: &str) {
     assert_eq!(
-        queue_values(&r.s1b, &r.db, "spans").await,
+        queue_values(&replicas.s1b, &replicas.db, "spans").await,
         vec![value.to_string()],
         "{what}: the crafted node is ch-shard1b's only spans entry"
     );
     assert_eq!(
-        queue_size(&r.s1b, &r.db, "service_edges").await,
+        queue_size(&replicas.s1b, &replicas.db, "service_edges").await,
         0,
         "{what}: ch-shard1b's service_edges queue is empty"
     );
@@ -3834,32 +4091,32 @@ async fn assert_only_entry(r: &Replicas, value: &str, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_late_cut_off_is_ten_seconds_after_eligibility() {
     skip_unless_live!();
-    let r = Replicas::new("kc10").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc10").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC10: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    let source = replica_name(&r.s1).await;
+    let source = replica_name(&replicas.s1).await;
     for (secs, passes) in [(9, false), (10, true)] {
-        let t = log_time(&r.s1b, (l + 8 * MINUTE) / S + secs).await;
-        let value = entry_text(&t, &source, "get\ncrafted_9_9_0\n");
-        queue_node(&r.s1b, &db, "spans", &value).await;
+        let logged_at = log_time(&replicas.s1b, (base_ns + 8 * MINUTE) / SECOND_NS + secs).await;
+        let value = entry_text(&logged_at, &source, "get\ncrafted_9_9_0\n");
+        queue_node(&replicas.s1b, &db, "spans", &value).await;
         let what = format!("KC10: a fetch created at eligibility + {secs} s");
-        assert_only_entry(&r, &value, &what).await;
-        refresh_on(&r.s1b, &db, &what).await;
+        assert_only_entry(&replicas, &value, &what).await;
+        refresh_on(&replicas.s1b, &db, &what).await;
         if passes {
-            assert_covers_g(&r.s1b, l, &what).await;
+            assert_covers_g(&replicas.s1b, base_ns, &what).await;
         } else {
-            assert_no_new_marker(&r.s1b, l, &what).await;
+            assert_no_new_marker(&replicas.s1b, base_ns, &what).await;
         }
     }
-    r.assert_route_g1("KC10").await;
-    r.drop().await;
+    replicas.assert_route_g1("KC10").await;
+    replicas.drop().await;
 }
 
 /// KC7: an entry whose type, time or part is not read holds the run, and
@@ -3868,76 +4125,84 @@ async fn the_late_cut_off_is_ten_seconds_after_eligibility() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_or_repair_entry_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc7").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc7").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC7: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    let source = replica_name(&r.s1).await;
-    let p = active_spans_parts(&r.s1b, &db)
+    let source = replica_name(&replicas.s1).await;
+    let part = active_spans_parts(&replicas.s1b, &db)
         .await
         .into_iter()
         .next()
         .expect("KC7: a part active on ch-shard1b");
-    let t = log_time(&r.s1b, server_now_us(&r.s1b).await / 1_000_000).await;
+    let logged_at = log_time(
+        &replicas.s1b,
+        server_now_us(&replicas.s1b).await / 1_000_000,
+    )
+    .await;
     let rows = [
         ("1, garbage", "garbage".to_string()),
         (
             "2, time not read",
-            entry_text("x", &source, &format!("get\n{p}\n")),
+            entry_text("x", &source, &format!("get\n{part}\n")),
         ),
-        ("3, part not read", entry_text(&t, &source, "get\n")),
+        ("3, part not read", entry_text(&logged_at, &source, "get\n")),
         (
             "4, no source, a part not held",
-            entry_text(&t, "", "get\ncrafted_9_9_0\n"),
+            entry_text(&logged_at, "", "get\ncrafted_9_9_0\n"),
         ),
         (
             "5, no source, a part held",
-            entry_text(&t, "", &format!("get\n{p}\n")),
+            entry_text(&logged_at, "", &format!("get\n{part}\n")),
         ),
         (
             "6, a merge",
-            entry_text(&t, &source, &format!("merge\n{p}\ninto\ncrafted_9_9_1\n")),
+            entry_text(
+                &logged_at,
+                &source,
+                &format!("merge\n{part}\ninto\ncrafted_9_9_1\n"),
+            ),
         ),
     ];
     for (row, value) in &rows {
-        queue_node(&r.s1b, &db, "spans", value).await;
+        queue_node(&replicas.s1b, &db, "spans", value).await;
         let what = format!("KC7 row {row}");
-        assert_only_entry(&r, value, &what).await;
-        refresh_on(&r.s1b, &db, &what).await;
+        assert_only_entry(&replicas, value, &what).await;
+        refresh_on(&replicas.s1b, &db, &what).await;
         if row.starts_with('6') {
-            assert_covers_g(&r.s1b, l, &what).await;
+            assert_covers_g(&replicas.s1b, base_ns, &what).await;
         } else {
-            assert_no_new_marker(&r.s1b, l, &what).await;
+            assert_no_new_marker(&replicas.s1b, base_ns, &what).await;
         }
     }
-    r.assert_route_g1("KC7").await;
-    r.drop().await;
+    replicas.assert_route_g1("KC7").await;
+    replicas.drop().await;
 }
 
 /// KC12: a replica marked lost, being rebuilt, writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_under_repair_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc12").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc12").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC12: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    let path = replica_path(&r.s1b, &db, "spans").await;
+    let path = replica_path(&replicas.s1b, &db, "spans").await;
     for (lost, passes) in [("1", false), ("0", true)] {
         exec(
-            &r.s1b,
+            &replicas.s1b,
             &format!(
                 "INSERT INTO system.zookeeper (name, path, value) \
                  VALUES ('is_lost', '{path}', '{lost}')"
@@ -3947,43 +4212,43 @@ async fn a_replica_under_repair_holds_the_run() {
         let what = format!("KC12: is_lost '{lost}'");
         for table in ["spans", "service_edges"] {
             assert_eq!(
-                queue_size(&r.s1b, &db, table).await,
+                queue_size(&replicas.s1b, &db, table).await,
                 0,
                 "{what}: ch-shard1b's {table} queue is empty"
             );
-            let state = replica_state(&r.s1b, &db, table).await;
+            let state = replica_state(&replicas.s1b, &db, table).await;
             assert!(
                 state.log_pointer > state.log_max_index,
                 "{what}: ch-shard1b's {table} log is copied: {state:?}"
             );
         }
-        refresh_on(&r.s1b, &db, &what).await;
+        refresh_on(&replicas.s1b, &db, &what).await;
         if passes {
-            assert_covers_g(&r.s1b, l, &what).await;
+            assert_covers_g(&replicas.s1b, base_ns, &what).await;
         } else {
-            assert_no_new_marker(&r.s1b, l, &what).await;
+            assert_no_new_marker(&replicas.s1b, base_ns, &what).await;
         }
     }
-    r.assert_route_g1("KC12").await;
-    r.drop().await;
+    replicas.assert_route_g1("KC12").await;
+    replicas.drop().await;
 }
 
 /// One push of LV1's load: `pairs` client and server pairs starting now,
 /// their ids from `seq`.
 fn load_push(seq: u64, pairs: u64) -> ExportTraceServiceRequest {
     let at = u64::try_from(now_ns()).expect("a post-epoch clock");
-    let id = |n: u64, bytes: usize| -> Vec<u8> {
-        let mut v = vec![0u8; bytes];
-        v[0] = 0x6c;
-        v[bytes - 8..].copy_from_slice(&n.to_be_bytes());
-        v
+    let id = |number: u64, bytes: usize| -> Vec<u8> {
+        let mut id_bytes = vec![0u8; bytes];
+        id_bytes[0] = 0x6c;
+        id_bytes[bytes - 8..].copy_from_slice(&number.to_be_bytes());
+        id_bytes
     };
     let mut clients = Vec::new();
     let mut servers = Vec::new();
     for i in 0..pairs {
-        let n = seq * pairs + i + 1;
+        let number = seq * pairs + i + 1;
         let span = |span_id: Vec<u8>, parent: Vec<u8>, kind: i32| Span {
-            trace_id: id(n, 16),
+            trace_id: id(number, 16),
             span_id,
             parent_span_id: parent,
             name: "op".to_string(),
@@ -3992,8 +4257,8 @@ fn load_push(seq: u64, pairs: u64) -> ExportTraceServiceRequest {
             end_time_unix_nano: at + 1_000_000,
             ..Span::default()
         };
-        clients.push(span(id(2 * n, 8), Vec::new(), CLIENT));
-        servers.push(span(id(2 * n + 1, 8), id(2 * n, 8), SERVER));
+        clients.push(span(id(2 * number, 8), Vec::new(), CLIENT));
+        servers.push(span(id(2 * number + 1, 8), id(2 * number, 8), SERVER));
     }
     let resource = |service: &str, spans: Vec<Span>| ResourceSpans {
         resource: Some(Resource {
@@ -4068,28 +4333,28 @@ async fn last_success(client: &ChClient) -> String {
 async fn the_job_keeps_up_under_steady_ingest() {
     use pulsus_write::{PushHeaders, TraceSink};
     skip_unless_live!();
-    let r = Replicas::new("lv1").await;
-    let db = r.db.clone();
-    for c in [&r.s1, &r.s1b, &r.s2] {
+    let replicas = Replicas::new("lv1").await;
+    let db = replicas.db.clone();
+    for client in [&replicas.s1, &replicas.s1b, &replicas.s2] {
         for table in ["spans", "service_edges"] {
-            exec(c, &format!("SYSTEM START MERGES {table}")).await;
+            exec(client, &format!("SYSTEM START MERGES {table}")).await;
             exec(
-                c,
+                client,
                 &format!("ALTER TABLE {table} RESET SETTING max_replicated_merges_in_queue"),
             )
             .await;
         }
     }
     let newest_eligible = |now_us: i64| floor_to(now_us * 1000 - 3 * MINUTE, BUCKET) - MINUTE;
-    let newest = newest_eligible(server_now_us(&r.s1).await);
-    run_edges_until(&r.s1, newest).await;
-    run_edges_until(&r.s2, newest).await;
-    exec(&r.s1b, "SYSTEM START VIEW service_edges_mv").await;
+    let newest = newest_eligible(server_now_us(&replicas.s1).await);
+    run_edges_until(&replicas.s1, newest).await;
+    run_edges_until(&replicas.s2, newest).await;
+    exec(&replicas.s1b, "SYSTEM START VIEW service_edges_mv").await;
 
     // Start just after an interval became eligible.
     let deadline = std::time::Instant::now() + Duration::from_secs(330);
     loop {
-        let into = (server_now_us(&r.s1).await / 1_000_000).rem_euclid(300);
+        let into = (server_now_us(&replicas.s1).await / 1_000_000).rem_euclid(300);
         if (180..200).contains(&into) {
             break;
         }
@@ -4099,14 +4364,14 @@ async fn the_job_keeps_up_under_steady_ingest() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let start_us = server_now_us(&r.s1).await;
+    let start_us = server_now_us(&replicas.s1).await;
     let load_end_us = start_us + 16 * 60 * 1_000_000;
     // The intervals that become eligible during the load, by eligibility.
     let mut watched: Vec<(i64, i64)> = Vec::new();
-    let mut b = floor_to(start_us * 1000 - 8 * MINUTE, BUCKET) + BUCKET;
-    while (b + 8 * MINUTE) / 1000 <= load_end_us {
-        watched.push((b, (b + 8 * MINUTE) / 1000));
-        b += BUCKET;
+    let mut bucket_start = floor_to(start_us * 1000 - 8 * MINUTE, BUCKET) + BUCKET;
+    while (bucket_start + 8 * MINUTE) / 1000 <= load_end_us {
+        watched.push((bucket_start, (bucket_start + 8 * MINUTE) / 1000));
+        bucket_start += BUCKET;
     }
     assert!(watched.len() >= 3, "LV1: three intervals: {watched:?}");
 
@@ -4120,7 +4385,7 @@ async fn the_job_keeps_up_under_steady_ingest() {
     let failures = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let first_failure = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
     let mut tasks = Vec::new();
-    for (k, config) in [shard1_config(&db), shard1b_config(&db), shard2_config(&db)]
+    for (writer_index, config) in [shard1_config(&db), shard1b_config(&db), shard2_config(&db)]
         .into_iter()
         .enumerate()
     {
@@ -4134,7 +4399,7 @@ async fn the_job_keeps_up_under_steady_ingest() {
             let answer_ms = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
             let mut tick = tokio::time::interval(Duration::from_millis(600));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut seq = k as u64;
+            let mut seq = writer_index as u64;
             let mut waits = Vec::new();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 tick.tick().await;
@@ -4159,9 +4424,12 @@ async fn the_job_keeps_up_under_steady_ingest() {
                                 Ok(Err(e)) => Some(e.to_string()),
                                 Err(_) => Some("no answer within 60 s".to_string()),
                             };
-                            if let Some(e) = failed {
+                            if let Some(failure) = failed {
                                 failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                first_failure.lock().expect("the lock").get_or_insert(e);
+                                first_failure
+                                    .lock()
+                                    .expect("the lock")
+                                    .get_or_insert(failure);
                             }
                         }));
                     }
@@ -4174,30 +4442,30 @@ async fn the_job_keeps_up_under_steady_ingest() {
                     }
                 }
             }
-            for w in waits {
-                w.await.expect("a push's wait");
+            for wait in waits {
+                wait.await.expect("a push's wait");
             }
             writer.shutdown(Duration::from_secs(30)).await;
             let mut ms = answer_ms.lock().expect("the lock").clone();
             ms.sort_unstable();
             let at = |q: f64| ms.get(((ms.len().max(1) - 1) as f64 * q) as usize).copied();
             let line = format!(
-                "writer {k}: {} answers, p50 {:?} ms, p99 {:?} ms, max {:?} ms",
+                "writer {writer_index}: {} answers, p50 {:?} ms, p99 {:?} ms, max {:?} ms",
                 ms.len(),
                 at(0.5),
                 at(0.99),
                 ms.last()
             );
-            (k, line, at(0.99))
+            (writer_index, line, at(0.99))
         }));
     }
 
     // The samples: each node's two queues every second, each shard's
     // prefix end after every completed run on its nodes.
     let nodes = [
-        ("ch-shard1", &r.s1),
-        ("ch-shard1b", &r.s1b),
-        ("ch-shard2", &r.s2),
+        ("ch-shard1", &replicas.s1),
+        ("ch-shard1b", &replicas.s1b),
+        ("ch-shard2", &replicas.s2),
     ];
     let mut last: Vec<String> = Vec::new();
     for (_, c) in &nodes {
@@ -4213,7 +4481,7 @@ async fn the_job_keeps_up_under_steady_ingest() {
     let start_s = start_us / 1_000_000;
     let give_up_us = load_end_us + 5 * 60 * 1_000_000;
     loop {
-        let now_us = server_now_us(&r.s1).await;
+        let now_us = server_now_us(&replicas.s1).await;
         let now_s = now_us / 1_000_000;
         if now_us >= load_end_us {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4223,37 +4491,39 @@ async fn the_job_keeps_up_under_steady_ingest() {
             break;
         }
         let mut sample = format!("{}", (now_us - start_us) / 1_000_000);
-        for (node, c) in &nodes {
+        for (node, client) in &nodes {
             sample.push_str(&format!(
                 " {node} {}/{}",
-                queue_size(c, &db, "spans").await,
-                queue_size(c, &db, "service_edges").await
+                queue_size(client, &db, "spans").await,
+                queue_size(client, &db, "service_edges").await
             ));
         }
         queue_samples.push(sample);
-        for (n, (_, c)) in nodes.iter().enumerate() {
-            let check = caught_up(c, &db).await;
+        for (node_index, (_, client)) in nodes.iter().enumerate() {
+            let check = caught_up(client, &db).await;
             for (i, (_, at_us)) in watched.iter().enumerate() {
                 let cutoff_s = at_us / 1_000_000 + 10;
-                if caught[i][n].is_none() && now_s >= cutoff_s && check.passes(cutoff_s) {
-                    caught[i][n] = Some(now_s);
+                if caught[i][node_index].is_none() && now_s >= cutoff_s && check.passes(cutoff_s) {
+                    caught[i][node_index] = Some(now_s);
                 }
             }
         }
         // Covered on a shard: the largest prefix end over its replicas.
         let ends = [
-            prefix_end(&r.s1).await.max(prefix_end(&r.s1b).await),
-            prefix_end(&r.s2).await,
+            prefix_end(&replicas.s1)
+                .await
+                .max(prefix_end(&replicas.s1b).await),
+            prefix_end(&replicas.s2).await,
         ];
-        for (i, (b, _)) in watched.iter().enumerate() {
+        for (i, (bucket_start, _)) in watched.iter().enumerate() {
             for shard in 0..2 {
-                if covered[i][shard].is_none() && ends[shard] >= b + 4 * MINUTE {
+                if covered[i][shard].is_none() && ends[shard] >= bucket_start + 4 * MINUTE {
                     covered[i][shard] = Some(now_s);
                 }
             }
         }
-        for (i, (node, c)) in nodes.iter().enumerate() {
-            let now_last = last_success(c).await;
+        for (i, (node, client)) in nodes.iter().enumerate() {
+            let now_last = last_success(client).await;
             if now_last != last[i] {
                 last[i] = now_last;
                 let end = if *node == "ch-shard2" {
@@ -4261,13 +4531,13 @@ async fn the_job_keeps_up_under_steady_ingest() {
                 } else {
                     ends[0]
                 };
-                let lag = newest_eligible(server_now_us(c).await) - end;
+                let lag = newest_eligible(server_now_us(client).await) - end;
                 let shard = usize::from(*node == "ch-shard2");
-                longest_ms[shard] = longest_ms[shard].max(last_duration_ms(c).await);
+                longest_ms[shard] = longest_ms[shard].max(last_duration_ms(client).await);
                 lags.push(format!(
                     "{node} at {}: {} s",
                     (now_us - start_us) / 1_000_000,
-                    lag / S
+                    lag / SECOND_NS
                 ));
             }
         }
@@ -4275,14 +4545,14 @@ async fn the_job_keeps_up_under_steady_ingest() {
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut p99s = Vec::new();
-    for t in tasks {
-        let (k, latency, p99) = t.await.expect("a writer task");
+    for task in tasks {
+        let (writer_index, latency, p99) = task.await.expect("a writer task");
         println!("LV1 answer latency, {latency}");
-        p99s.push((k, p99));
+        p99s.push((writer_index, p99));
     }
     println!("LV1 queue samples (s since start, spans/service_edges per node):");
-    for s in &queue_samples {
-        println!("  {s}");
+    for sample in &queue_samples {
+        println!("  {sample}");
     }
     println!("LV1 lag after each completed run: {lags:?}");
     println!("LV1 intervals {watched:?}; covered at (server s): {covered:?}");
@@ -4295,16 +4565,16 @@ async fn the_job_keeps_up_under_steady_ingest() {
     );
     // The OTLP exporter's own default timeout is 10 s: a sync answer slower
     // than that is a client retry, whatever the 60 s check above allows.
-    for (k, p99) in &p99s {
+    for (writer_index, p99) in &p99s {
         assert!(
             p99.is_some_and(|ms| ms <= 10_000),
-            "LV1: writer {k}'s answer p99 is within 10 s: {p99:?} ms"
+            "LV1: writer {writer_index}'s answer p99 is within 10 s: {p99:?} ms"
         );
     }
     let shard_nodes: [&[usize]; 2] = [&[0, 1], &[2]];
     let mut under_load = [false; 2];
     let mut wrong = Vec::new();
-    for (i, ((b, at_us), shards)) in watched.iter().zip(&covered).enumerate() {
+    for (i, ((bucket_start, at_us), shards)) in watched.iter().zip(&covered).enumerate() {
         for (shard, nodes_of) in shard_nodes.iter().enumerate() {
             let first = nodes_of.iter().filter_map(|&n| caught[i][n]).min();
             let previous = if i == 0 {
@@ -4312,21 +4582,21 @@ async fn the_job_keeps_up_under_steady_ingest() {
             } else {
                 covered[i - 1][shard]
             };
-            let Some(t) = first.zip(previous).map(|(a, p)| a.max(p)) else {
+            let Some(caught_up_s) = first.zip(previous).map(|(a, p)| a.max(p)) else {
                 wrong.push(format!(
-                    "the interval at {b} on shard {}: replication did not catch up",
+                    "the interval at {bucket_start} on shard {}: replication did not catch up",
                     shard + 1
                 ));
                 continue;
             };
-            under_load[shard] |= t * 1_000_000 < load_end_us;
-            let bound = t + 60 + (longest_ms[shard] + 999) / 1000 + 15;
+            under_load[shard] |= caught_up_s * 1_000_000 < load_end_us;
+            let bound = caught_up_s + 60 + (longest_ms[shard] + 999) / 1000 + 15;
             if shards[shard].is_none_or(|c| c > bound) {
                 wrong.push(format!(
-                    "the interval at {b} on shard {}: caught up {} s after eligibility, \
+                    "the interval at {bucket_start} on shard {}: caught up {} s after eligibility, \
                      covered {:?}, bound {} s",
                     shard + 1,
-                    t - at_us / 1_000_000,
+                    caught_up_s - at_us / 1_000_000,
                     shards[shard].map(|c| c - at_us / 1_000_000),
                     bound - at_us / 1_000_000
                 ));
@@ -4338,10 +4608,10 @@ async fn the_job_keeps_up_under_steady_ingest() {
         "LV1: each shard caught up with an interval while the load ran: {under_load:?}"
     );
     assert!(wrong.is_empty(), "LV1:\n{}", wrong.join("\n"));
-    for c in [&r.s1, &r.s1b, &r.s2] {
-        stop_edges_view(c).await;
+    for client in [&replicas.s1, &replicas.s1b, &replicas.s2] {
+        stop_edges_view(client).await;
     }
-    r.drop().await;
+    replicas.drop().await;
 }
 
 /// One node's replication state, read by [`caught_up_sql`].
@@ -4395,20 +4665,20 @@ fn caught_up_sql(db: &str) -> String {
 /// This node's [`caught_up_sql`] row.
 async fn caught_up(client: &ChClient, db: &str) -> CaughtUp {
     let row = strings(client, &caught_up_sql(db)).await;
-    let v: Vec<i64> = row
+    let numbers: Vec<i64> = row
         .first()
         .unwrap_or_else(|| panic!("LV1: the catch-up check returned no row on {db}"))
         .split(' ')
         .map(|x| x.parse().expect("a number"))
         .collect();
     CaughtUp {
-        spans_queue: v[0],
-        spans_oldest: v[1],
-        spans_copied: v[2] == 1,
-        spans_pulled: v[3],
-        edges_holding: v[4],
-        edges_queue: v[5],
-        edges_copied: v[6] == 1,
+        spans_queue: numbers[0],
+        spans_oldest: numbers[1],
+        spans_copied: numbers[2] == 1,
+        spans_pulled: numbers[3],
+        edges_holding: numbers[4],
+        edges_queue: numbers[5],
+        edges_copied: numbers[6] == 1,
     }
 }
 
@@ -4483,9 +4753,9 @@ async fn wait_uncopied(
     }
 }
 
-/// `n` one-row inserts into the node's `spans`, each starting now.
-async fn one_row_inserts(client: &ChClient, tag: &str, n: u32) {
-    for i in 0..n {
+/// `count` one-row inserts into the node's `spans`, each starting now.
+async fn one_row_inserts(client: &ChClient, tag: &str, count: u32) {
+    for i in 0..count {
         exec(
             client,
             &format!(
@@ -4502,7 +4772,7 @@ async fn one_row_inserts(client: &ChClient, tag: &str, n: u32) {
 
 /// The node's totals over `[L, L + 5 min)` are fixture G's answer, read
 /// from `service_edges` on that node alone.
-async fn assert_totals_g1(client: &ChClient, l: i64, what: &str) {
+async fn assert_totals_g1(client: &ChClient, base_ns: i64, what: &str) {
     let got = strings(
         client,
         &format!(
@@ -4511,8 +4781,8 @@ async fn assert_totals_g1(client: &ChClient, l: i64, what: &str) {
              FROM service_edges FINAL WHERE conn_type != '' \
              AND minute >= toDateTime({lo}, 'UTC') AND minute < toDateTime({hi}, 'UTC') \
              GROUP BY client, server, conn_type ORDER BY s",
-            lo = l / S,
-            hi = (l + 5 * MINUTE) / S
+            lo = base_ns / SECOND_NS,
+            hi = (base_ns + 5 * MINUTE) / SECOND_NS
         ),
     )
     .await;
@@ -4529,134 +4799,165 @@ async fn assert_totals_g1(client: &ChClient, l: i64, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_copying_its_log_late_still_finalizes() {
     skip_unless_live!();
-    let r = Replicas::new("kc13").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc13").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC13: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    exec(&r.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
-    one_row_inserts(&r.s1, "kc13", 5).await;
-    let late = wait_uncopied(&r.s1b, &db, "KC13: five entries uncopied", 120, |e| {
-        e.len() >= 5
-    })
+    exec(&replicas.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
+    one_row_inserts(&replicas.s1, "kc13", 5).await;
+    let late = wait_uncopied(
+        &replicas.s1b,
+        &db,
+        "KC13: five entries uncopied",
+        120,
+        |e| e.len() >= 5,
+    )
     .await;
-    let state = replica_state(&r.s1b, &db, "spans").await;
+    let state = replica_state(&replicas.s1b, &db, "spans").await;
     assert!(
         state.log_pointer <= state.log_max_index,
         "KC13: ch-shard1b's log reads not copied: {state:?}"
     );
-    refresh_on(&r.s1b, &db, "KC13: ch-shard1b's run").await;
-    assert_covers_g(&r.s1b, l, &format!("KC13: the run over {late:?}")).await;
-    assert_totals_g1(&r.s1b, l, "KC13").await;
-    exec(&r.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
-    r.drop().await;
+    refresh_on(&replicas.s1b, &db, "KC13: ch-shard1b's run").await;
+    assert_covers_g(
+        &replicas.s1b,
+        base_ns,
+        &format!("KC13: the run over {late:?}"),
+    )
+    .await;
+    assert_totals_g1(&replicas.s1b, base_ns, "KC13").await;
+    exec(&replicas.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
+    replicas.drop().await;
 }
 
 /// KC14: an uncopied merge does not hold the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_uncopied_merge_does_not_hold_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc14").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc14").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC14: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    exec(&r.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
-    exec(&r.s1, "SYSTEM START MERGES spans").await;
-    let id = g_partition(&r.s1, &db, "spans").await;
+    exec(&replicas.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
+    exec(&replicas.s1, "SYSTEM START MERGES spans").await;
+    let id = g_partition(&replicas.s1, &db, "spans").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!("OPTIMIZE TABLE spans PARTITION ID '{id}' FINAL"),
     )
     .await;
-    let uncopied = wait_uncopied(&r.s1b, &db, "KC14: the merge uncopied", 120, |e| {
+    let uncopied = wait_uncopied(&replicas.s1b, &db, "KC14: the merge uncopied", 120, |e| {
         !e.is_empty() && e.iter().all(|(_, _, x)| x.kind == "merge")
     })
     .await;
-    refresh_on(&r.s1b, &db, "KC14: ch-shard1b's run").await;
-    assert_covers_g(&r.s1b, l, &format!("KC14: the run over {uncopied:?}")).await;
-    assert_totals_g1(&r.s1b, l, "KC14").await;
-    exec(&r.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
-    r.drop().await;
+    refresh_on(&replicas.s1b, &db, "KC14: ch-shard1b's run").await;
+    assert_covers_g(
+        &replicas.s1b,
+        base_ns,
+        &format!("KC14: the run over {uncopied:?}"),
+    )
+    .await;
+    assert_totals_g1(&replicas.s1b, base_ns, "KC14").await;
+    exec(&replicas.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
+    replicas.drop().await;
 }
 
 /// KC15: an uncopied attach, committed after eligibility, holds the run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_uncopied_late_attach_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc15").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc15").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC15: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    let id = g_partition(&r.s1, &db, "spans").await;
+    let id = g_partition(&replicas.s1, &db, "spans").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!("ALTER TABLE spans DETACH PARTITION ID '{id}'"),
     )
     .await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "KC15: detached", SYNC_BUDGET).await;
-    exec(&r.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
+        &db,
+        "KC15: detached",
+        SYNC_BUDGET,
+    )
+    .await;
+    exec(&replicas.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
     exec(
-        &r.s1,
+        &replicas.s1,
         &format!("ALTER TABLE spans ATTACH PARTITION ID '{id}'"),
     )
     .await;
-    let uncopied = wait_uncopied(&r.s1b, &db, "KC15: the attach uncopied", 120, |e| {
+    let uncopied = wait_uncopied(&replicas.s1b, &db, "KC15: the attach uncopied", 120, |e| {
         !e.is_empty() && e.iter().all(|(_, _, x)| x.kind == "attach")
     })
     .await;
-    refresh_on(&r.s1b, &db, "KC15: ch-shard1b's run").await;
-    assert_no_new_marker(&r.s1b, l, &format!("KC15: the run over {uncopied:?}")).await;
-    exec(&r.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
-    wait_synced(&[&r.s1, &r.s1b], &db, "KC15: attached", SYNC_BUDGET).await;
-    refresh_until(
-        &r.s1b,
+    refresh_on(&replicas.s1b, &db, "KC15: ch-shard1b's run").await;
+    assert_no_new_marker(
+        &replicas.s1b,
+        base_ns,
+        &format!("KC15: the run over {uncopied:?}"),
+    )
+    .await;
+    exec(&replicas.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
+    wait_synced(
+        &[&replicas.s1, &replicas.s1b],
         &db,
-        l + 4 * MINUTE,
+        "KC15: attached",
+        SYNC_BUDGET,
+    )
+    .await;
+    refresh_until(
+        &replicas.s1b,
+        &db,
+        base_ns + 4 * MINUTE,
         4,
         "KC15: the run after the copy",
     )
     .await;
-    r.assert_route_g1("KC15").await;
-    r.drop().await;
+    replicas.assert_route_g1("KC15").await;
+    replicas.drop().await;
 }
 
 /// KC16: uncopied entries committed within 10 s of a later interval's
 /// eligibility are judged against the eligibility of the interval being
 /// finalized, long past, and pass.
-async fn kc16(r: Replicas) {
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+async fn kc16(replicas: Replicas) {
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC16: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    exec(&r.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
+    exec(&replicas.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
     // An eligibility: 180 s into an interval, at most 5 min away.
     let deadline = std::time::Instant::now() + Duration::from_secs(330);
     let eligibility = loop {
         // A window of 3 s, not the one second: under load one poll can take
         // longer than a second and step over it.
-        let now = server_now_us(&r.s1).await / 1_000_000;
+        let now = server_now_us(&replicas.s1).await / 1_000_000;
         let into = now.rem_euclid(300);
         if (180..183).contains(&into) {
             break now - (into - 180);
@@ -4667,28 +4968,28 @@ async fn kc16(r: Replicas) {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    one_row_inserts(&r.s1, "kc16", 5).await;
-    let uncopied = wait_uncopied(&r.s1b, &db, "KC16: five entries uncopied", 60, |e| {
+    one_row_inserts(&replicas.s1, "kc16", 5).await;
+    let uncopied = wait_uncopied(&replicas.s1b, &db, "KC16: five entries uncopied", 60, |e| {
         e.len() >= 5
     })
     .await;
-    for (index, ctime, e) in &uncopied {
+    for (index, ctime, entry) in &uncopied {
         assert!(
             *ctime < eligibility + 10,
-            "KC16: entry {index} ({e:?}) committed at {ctime}, before the eligibility at \
+            "KC16: entry {index} ({entry:?}) committed at {ctime}, before the eligibility at \
              {eligibility} + 10 s"
         );
     }
-    refresh_on(&r.s1b, &db, "KC16: ch-shard1b's run").await;
-    let after = server_now_us(&r.s1b).await / 1_000_000;
+    refresh_on(&replicas.s1b, &db, "KC16: ch-shard1b's run").await;
+    let after = server_now_us(&replicas.s1b).await / 1_000_000;
     assert!(
         after < eligibility + 300,
         "KC16: the run came before the next eligibility: {after}"
     );
-    assert_covers_g(&r.s1b, l, "KC16: ch-shard1b's run").await;
-    assert_totals_g1(&r.s1b, l, "KC16").await;
-    exec(&r.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
-    r.drop().await;
+    assert_covers_g(&replicas.s1b, base_ns, "KC16: ch-shard1b's run").await;
+    assert_totals_g1(&replicas.s1b, base_ns, "KC16").await;
+    exec(&replicas.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
+    replicas.drop().await;
 }
 
 /// KC17: a log with more than 10,000 uncopied entries holds the run; once
@@ -4696,22 +4997,22 @@ async fn kc16(r: Replicas) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_log_over_the_cap_holds_the_run() {
     skip_unless_live!();
-    let r = Replicas::new("kc17").await;
-    let (db, l) = (r.db.clone(), r.l);
-    push_g(&r.s1, l, 0..8).await;
+    let replicas = Replicas::new("kc17").await;
+    let (db, base_ns) = (replicas.db.clone(), replicas.base_ns);
+    push_g(&replicas.s1, base_ns, 0..8).await;
     wait_synced(
-        &[&r.s1, &r.s1b],
+        &[&replicas.s1, &replicas.s1b],
         &db,
         "KC17: G on both replicas",
         SYNC_BUDGET,
     )
     .await;
-    exec(&r.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
+    exec(&replicas.s1b, "SYSTEM STOP PULLING REPLICATION LOG spans").await;
     // 101 inserts of 100 rows, each row in its own day of the next 100:
     // one part per day per insert.
     for i in 0..101 {
         exec(
-            &r.s1,
+            &replicas.s1,
             &format!(
                 "INSERT INTO spans (trace_id, span_id, parent_span_id, start_ns, duration_ns, \
                  service, name, kind, attrs, end_ns, service_type) \
@@ -4725,30 +5026,35 @@ async fn a_log_over_the_cap_holds_the_run() {
         )
         .await;
     }
-    let n = wait_uncopied(&r.s1b, &db, "KC17: over 10,000 uncopied", 120, |e| {
+    let uncopied = wait_uncopied(&replicas.s1b, &db, "KC17: over 10,000 uncopied", 120, |e| {
         e.len() > 10_000
     })
     .await
     .len();
-    refresh_on(&r.s1b, &db, "KC17: ch-shard1b's run over the cap").await;
-    assert_no_new_marker(&r.s1b, l, &format!("KC17: the run over {n} uncopied")).await;
-    exec(&r.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
-    wait_synced(&[&r.s1b], &db, "KC17: copied", COPY_BUDGET).await;
-    refresh_on(&r.s1b, &db, "KC17: ch-shard1b's run after the copy").await;
-    assert_covers_g(&r.s1b, l, "KC17: the run after the copy").await;
-    r.drop().await;
+    refresh_on(&replicas.s1b, &db, "KC17: ch-shard1b's run over the cap").await;
+    assert_no_new_marker(
+        &replicas.s1b,
+        base_ns,
+        &format!("KC17: the run over {uncopied} uncopied"),
+    )
+    .await;
+    exec(&replicas.s1b, "SYSTEM START PULLING REPLICATION LOG spans").await;
+    wait_synced(&[&replicas.s1b], &db, "KC17: copied", COPY_BUDGET).await;
+    refresh_on(&replicas.s1b, &db, "KC17: ch-shard1b's run after the copy").await;
+    assert_covers_g(&replicas.s1b, base_ns, "KC17: the run after the copy").await;
+    replicas.drop().await;
 }
 
 // =====================================================================
 // Issue #601 part 4a: a retried push read once over two shards (T29)
 // =====================================================================
 
-/// A 16-byte trace id whose last byte is `n`: `b1` and `b2` hash to
+/// A 16-byte trace id whose last byte is `number`: `b1` and `b2` hash to
 /// different shards.
-fn tid4a(n: u8) -> Vec<u8> {
-    let mut v = vec![0u8; 16];
-    v[15] = n;
-    v
+fn tid4a(number: u8) -> Vec<u8> {
+    let mut bytes = vec![0u8; 16];
+    bytes[15] = number;
+    bytes
 }
 
 /// One request under `service`'s resource.
@@ -4777,25 +5083,27 @@ fn retried_bodies(base: i64) -> (ExportTraceServiceRequest, ExportTraceServiceRe
     let ms = 1_000_000i64;
     let at = base + 1_000 * ms;
     let one =
-        |t: u8, sid: u8, parent: Option<u8>, name: &str, start: i64, dur: i64, error: bool| Span {
-            trace_id: tid4a(t),
-            span_id: id(sid),
-            parent_span_id: parent.map(id).unwrap_or_default(),
-            name: name.to_string(),
-            kind: 2,
-            start_time_unix_nano: start as u64,
-            end_time_unix_nano: (start + dur) as u64,
-            status: error.then(|| Status {
-                message: "boom".to_string(),
-                code: 2,
-            }),
-            ..Span::default()
+        |trace: u8, sid: u8, parent: Option<u8>, name: &str, start: i64, dur: i64, error: bool| {
+            Span {
+                trace_id: tid4a(trace),
+                span_id: id(sid),
+                parent_span_id: parent.map(id).unwrap_or_default(),
+                name: name.to_string(),
+                kind: 2,
+                start_time_unix_nano: start as u64,
+                end_time_unix_nano: (start + dur) as u64,
+                status: error.then(|| Status {
+                    message: "boom".to_string(),
+                    code: 2,
+                }),
+                ..Span::default()
+            }
         };
-    let mut a = service_request(
+    let mut first = service_request(
         "frontend",
         vec![one(0xb1, 1, None, "r", at, 100 * ms, false)],
     );
-    a.resource_spans.extend(
+    first.resource_spans.extend(
         service_request(
             "payment",
             vec![
@@ -4807,11 +5115,11 @@ fn retried_bodies(base: i64) -> (ExportTraceServiceRequest, ExportTraceServiceRe
         )
         .resource_spans,
     );
-    let b = service_request(
+    let second = service_request(
         "payment",
         vec![one(0xb2, 6, None, "b1", at + 1_000 * ms, 50 * ms, false)],
     );
-    (a, b)
+    (first, second)
 }
 
 /// The cluster's `SELECT`s of `db` finished since `t0_ns` and how many ran
@@ -4820,8 +5128,10 @@ fn retried_bodies(base: i64) -> (ExportTraceServiceRequest, ExportTraceServiceRe
 async fn cluster_final_statements(nodes: &[&ChClient], db: &str, t0_ns: i64) -> (u64, u64) {
     #[derive(Row, serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone, Copy)]
     struct Logged {
-        n: u64,
-        f: u64,
+        #[serde(rename = "n")]
+        statements: u64,
+        #[serde(rename = "f")]
+        final_count: u64,
     }
     let read = || async {
         for node in nodes {
@@ -4842,15 +5152,15 @@ async fn cluster_final_statements(nodes: &[&ChClient], db: &str, t0_ns: i64) -> 
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
-        let a = read().await;
+        let before = read().await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let b = read().await;
-        if a == b && a.n >= 1 {
-            return (a.n, a.f);
+        let after = read().await;
+        if before == after && before.statements >= 1 {
+            return (before.statements, before.final_count);
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the query log did not settle within 60 s: {a:?} then {b:?}"
+            "the query log did not settle within 60 s: {before:?} then {after:?}"
         );
     }
 }
@@ -4886,13 +5196,13 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
     for node in [&shard1, &shard1b, &shard2] {
         exec(node, &format!("SYSTEM STOP MERGES {db}.spans")).await;
     }
-    let base = (now_ns() / S - 600) * S;
-    let (a, b) = retried_bodies(base);
-    land(&shard1, &a, "q0").await;
-    land(&shard1, &b, "q1").await;
-    land(&shard1, &a, "q2").await;
-    for t in ["spans_dist", "traces_dist"] {
-        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{t}")).await;
+    let base = (now_ns() / SECOND_NS - 600) * SECOND_NS;
+    let (first, second) = retried_bodies(base);
+    land(&shard1, &first, "q0").await;
+    land(&shard1, &second, "q1").await;
+    land(&shard1, &first, "q2").await;
+    for table in ["spans_dist", "traces_dist"] {
+        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{table}")).await;
     }
     let local = (
         count(&shard1, "SELECT count() AS n FROM spans").await,
@@ -4945,7 +5255,7 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
         }
     };
 
-    for (case, q, want) in [
+    for (case, query, want) in [
         (
             "T16",
             r#"{ resource.service.name = "payment" && status = error }"#,
@@ -4963,10 +5273,10 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
         ),
     ] {
         let request = plan_search_request(
-            &pulsus_traceql::parse(q).expect("parses"),
+            &pulsus_traceql::parse(query).expect("parses"),
             &SearchParams {
                 start_ns: base,
-                end_ns: base + 10 * S,
+                end_ns: base + 10 * SECOND_NS,
                 limit: 20,
                 spss: 10,
             },
@@ -4982,13 +5292,18 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
         let got = out
             .traces
             .iter()
-            .map(|t| {
-                let ids: Vec<String> = t
+            .map(|trace| {
+                let ids: Vec<String> = trace
                     .spans
                     .iter()
                     .map(|s| format!("{:02x}", s.span_id[7]))
                     .collect();
-                format!("{:02x} {} [{}]", t.trace_id[15], t.matched, ids.join(", "))
+                format!(
+                    "{:02x} {} [{}]",
+                    trace.trace_id[15],
+                    trace.matched,
+                    ids.join(", ")
+                )
             })
             .collect::<Vec<_>>()
             .join("; ");
@@ -5000,12 +5315,12 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
         );
     }
 
-    let metrics = |q: &str| {
+    let metrics = |query: &str| {
         pulsus_read::plan_trace_metrics_routed(
-            &pulsus_traceql::parse(q).expect("parses"),
+            &pulsus_traceql::parse(query).expect("parses"),
             &pulsus_read::MetricsParams {
                 start_ns: base,
-                end_ns: base + 10 * S,
+                end_ns: base + 10 * SECOND_NS,
                 step_ms: 10_000,
                 exemplars: None,
                 floor_ns: i64::MIN,
@@ -5016,20 +5331,21 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
         .expect("planned")
     };
     let sums = |out: &pulsus_read::TraceMetricsResult| {
-        let mut m = std::collections::BTreeMap::new();
-        for s in &out.series {
-            let name = s
+        let mut sums_by_name = std::collections::BTreeMap::new();
+        for series in &out.series {
+            let name = series
                 .labels
                 .iter()
-                .map(|l| match &l.value {
-                    pulsus_read::MetricLabelValue::Str(v) => format!("{}={v}", l.key),
-                    other => format!("{}={other:?}", l.key),
+                .map(|label| match &label.value {
+                    pulsus_read::MetricLabelValue::Str(v) => format!("{}={v}", label.key),
+                    other => format!("{}={other:?}", label.key),
                 })
                 .collect::<Vec<_>>()
                 .join(",");
-            *m.entry(name).or_insert(0.0) += s.samples.iter().map(|(_, v)| *v).sum::<f64>();
+            *sums_by_name.entry(name).or_insert(0.0) +=
+                series.samples.iter().map(|(_, v)| *v).sum::<f64>();
         }
-        m
+        sums_by_name
     };
 
     let routed = metrics("{ status = error } | count_over_time()");
@@ -5056,13 +5372,13 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
         .metrics_range_routed(&routed)
         .await
         .expect("the comparison answers");
-    let s = sums(&out);
+    let totals = sums(&out);
     let got = [
         "__meta_type=selection,resource.service.name=payment",
         "__meta_type=selection,rootServiceName=frontend",
     ]
     .iter()
-    .map(|k| format!("{k} {}", s.get(*k).copied().unwrap_or(-1.0)))
+    .map(|k| format!("{k} {}", totals.get(*k).copied().unwrap_or(-1.0)))
     .collect::<Vec<_>>()
     .join("; ");
     judge(
@@ -5103,11 +5419,11 @@ async fn a_retried_push_is_counted_once_over_two_shards() {
 // shards (T11)
 // =====================================================================
 
-/// One span of trace `t` for part 4b: kind, duration in ms, error or not,
+/// One span of trace `trace` for part 4b: kind, duration in ms, error or not,
 /// and an `http.route` when given.
 #[allow(clippy::too_many_arguments)]
 fn span_4b(
-    t: u8,
+    trace: u8,
     sid: u16,
     parent: Option<u16>,
     name: &str,
@@ -5118,14 +5434,14 @@ fn span_4b(
     route: Option<&str>,
 ) -> Span {
     use opentelemetry_proto::tonic::trace::v1::Status;
-    let sid_bytes = |s: u16| {
-        let mut v = vec![0u8; 8];
-        v[0] = 0x4b;
-        v[6..8].copy_from_slice(&s.to_be_bytes());
-        v
+    let sid_bytes = |number: u16| {
+        let mut bytes = vec![0u8; 8];
+        bytes[0] = 0x4b;
+        bytes[6..8].copy_from_slice(&number.to_be_bytes());
+        bytes
     };
     Span {
-        trace_id: tid4a(t),
+        trace_id: tid4a(trace),
         span_id: sid_bytes(sid),
         parent_span_id: parent.map(sid_bytes).unwrap_or_default(),
         name: name.to_string(),
@@ -5133,11 +5449,11 @@ fn span_4b(
         start_time_unix_nano: at as u64,
         end_time_unix_nano: (at + dur_ms * 1_000_000) as u64,
         attributes: route
-            .map(|r| {
+            .map(|route| {
                 vec![KeyValue {
                     key: "http.route".to_string(),
                     value: Some(AnyValue {
-                        value: Some(any_value::Value::StringValue(r.to_string())),
+                        value: Some(any_value::Value::StringValue(route.to_string())),
                     }),
                     ..KeyValue::default()
                 }]
@@ -5180,15 +5496,15 @@ async fn statements_4b(client: &ChClient, prefix: &str) -> Vec<Stmt4b> {
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let a = read().await;
+        let before = read().await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let b = read().await;
-        if a == b && !a.is_empty() {
-            return a;
+        let after = read().await;
+        if before == after && !before.is_empty() {
+            return before;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the query log did not settle: {a:?} then {b:?}"
+            "the query log did not settle: {before:?} then {after:?}"
         );
     }
 }
@@ -5252,7 +5568,7 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
     // Fixture C4: `checkout` and `other` across three buckets, each bucket
     // and service its own push, the inner bucket's 400 spans over 40 traces.
     let b0 = now_ns() / BUCKET - 8;
-    let at = |b: i64, s: i64| (b0 + b) * BUCKET + s * S;
+    let at = |b: i64, s: i64| (b0 + b) * BUCKET + s * SECOND_NS;
     let route = |t: u8, sid: u16, when: i64, r: &str| {
         span_4b(t, sid, None, "op", 2, when, 1, false, Some(r))
     };
@@ -5294,49 +5610,59 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
         ),
     ];
     // Fixture E, in the ten seconds from `base`.
-    let base = (now_ns() / S - 600) * S;
+    let base = (now_ns() / SECOND_NS - 600) * SECOND_NS;
     let ms = 1_000_000i64;
-    let e = |t: u8,
-             sid: u16,
-             parent: Option<u16>,
-             name: &str,
-             kind: i32,
-             off: i64,
-             dur: i64,
-             err: bool| {
-        span_4b(t, sid, parent, name, kind, base + off * ms, dur, err, None)
+    let error_span = |trace: u8,
+                      sid: u16,
+                      parent: Option<u16>,
+                      name: &str,
+                      kind: i32,
+                      off: i64,
+                      dur: i64,
+                      err: bool| {
+        span_4b(
+            trace,
+            sid,
+            parent,
+            name,
+            kind,
+            base + off * ms,
+            dur,
+            err,
+            None,
+        )
     };
     pushes.extend([
         service_request(
             "frontend",
-            vec![e(0xe1, 1, None, "GET /", 2, 1_000, 100, false)],
+            vec![error_span(0xe1, 1, None, "GET /", 2, 1_000, 100, false)],
         ),
         service_request(
             "payment",
             vec![
-                e(0xe1, 2, Some(1), "charge", 3, 1_010, 20, true),
-                e(0xe1, 3, Some(1), "db", 1, 1_020, 5, true),
-                e(0xe2, 4, None, "pay", 2, 3_000, 50, true),
-                e(0xe2, 5, Some(4), "pay2", 2, 3_010, 30, true),
+                error_span(0xe1, 2, Some(1), "charge", 3, 1_010, 20, true),
+                error_span(0xe1, 3, Some(1), "db", 1, 1_020, 5, true),
+                error_span(0xe2, 4, None, "pay", 2, 3_000, 50, true),
+                error_span(0xe2, 5, Some(4), "pay2", 2, 3_010, 30, true),
             ],
         ),
         service_request(
             "checkout",
             vec![
-                e(0xe2, 6, Some(4), "cart", 3, 3_020, 10, false),
-                e(0xe3, 8, Some(7), "x", 2, 5_010, 30, true),
+                error_span(0xe2, 6, Some(4), "cart", 3, 3_020, 10, false),
+                error_span(0xe3, 8, Some(7), "x", 2, 5_010, 30, true),
             ],
         ),
         service_request(
             "frontend",
-            vec![e(0xe3, 7, None, "home", 2, 5_000, 80, false)],
+            vec![error_span(0xe3, 7, None, "home", 2, 5_000, 80, false)],
         ),
     ]);
     for (i, req) in pushes.iter().enumerate() {
         land(&shard1, req, &format!("t601p4b-cluster-{i}")).await;
     }
-    for t in ["spans_dist", "traces_dist"] {
-        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{t}")).await;
+    for table in ["spans_dist", "traces_dist"] {
+        exec(&shard1, &format!("SYSTEM FLUSH DISTRIBUTED {db}.{table}")).await;
     }
     let flushed = shard1
         .execute(
@@ -5357,8 +5683,9 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
             .map_err(|e| e.to_string()),
         );
     }
-    let ok = |r: &Result<Vec<String>, String>| -> u64 {
-        r.as_ref()
+    let ok = |answer: &Result<Vec<String>, String>| -> u64 {
+        answer
+            .as_ref()
             .ok()
             .and_then(|v| v.first())
             .and_then(|n| n.parse().ok())
@@ -5375,7 +5702,7 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
     let mut wrong = Vec::new();
 
     // T4 through the cluster.
-    let (s, e_ns) = (b0 * BUCKET + BUCKET / 2, (b0 + 2) * BUCKET + BUCKET / 2);
+    let (from_ns, e_ns) = (b0 * BUCKET + BUCKET / 2, (b0 + 2) * BUCKET + BUCKET / 2);
     let prefix = pulsus_testkit::test_ident(&format!("t601p4b_c4_{}", now_ns()));
     let values = engine_4b(&db, Some(prefix.clone()), "error_spans_dist")
         .await
@@ -5384,14 +5711,15 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
             Some("span"),
             pulsus_read::TagValuesRequest {
                 q: Some(r#"{ resource.service.name = "checkout" }"#),
-                start_ns: s,
+                start_ns: from_ns,
                 end_ns: e_ns,
                 floor_ns: i64::MIN,
             },
         )
         .await
-        .map(|v| {
-            v.values
+        .map(|answer| {
+            answer
+                .values
                 .iter()
                 .map(|v| v.val.clone())
                 .collect::<Vec<_>>()
@@ -5401,7 +5729,9 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
     let stmts = statements_4b(&shard1, &prefix).await;
     let in_window = count(
         &shard1,
-        &format!("SELECT count() AS n FROM spans_dist WHERE start_ns >= {s} AND start_ns < {e_ns}"),
+        &format!(
+            "SELECT count() AS n FROM spans_dist WHERE start_ns >= {from_ns} AND start_ns < {e_ns}"
+        ),
     )
     .await;
     eprintln!("T4: {values:?} in {stmts:?}; {in_window} spans in the window");
@@ -5426,8 +5756,8 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
         indexed: &[],
         tenant: empty_term(),
     };
-    let base_s = base / S;
-    for (q, metrics) in [
+    let base_s = base / SECOND_NS;
+    for (query_text, metrics) in [
         (
             "{ status = error } | count_over_time() by(resource.service.name)",
             true,
@@ -5443,20 +5773,20 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
         ),
         ("{ status = error && kind = server } | count() > 1", false),
     ] {
-        let query = pulsus_traceql::parse(q).expect("parses");
+        let query = pulsus_traceql::parse(query_text).expect("parses");
         let prefix = pulsus_testkit::test_ident(&format!("t601p4b_c7_{}", now_ns()));
         let mut answers = Vec::new();
-        for (p, errors) in [
+        for (engine_prefix, errors) in [
             (Some(prefix.clone()), "error_spans_dist"),
             (None, "spans_dist"),
         ] {
-            let engine = engine_4b(&db, p, errors).await;
+            let engine = engine_4b(&db, engine_prefix, errors).await;
             let text = if metrics {
                 let routed = pulsus_read::plan_trace_metrics_routed(
                     &query,
                     &pulsus_read::MetricsParams {
-                        start_ns: base_s * S,
-                        end_ns: (base_s + 10) * S,
+                        start_ns: base_s * SECOND_NS,
+                        end_ns: (base_s + 10) * SECOND_NS,
                         step_ms: 1_000,
                         exemplars: None,
                         floor_ns: i64::MIN,
@@ -5486,7 +5816,7 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
                     &query,
                     &SearchParams {
                         start_ns: base,
-                        end_ns: base + 10 * S,
+                        end_ns: base + 10 * SECOND_NS,
                         limit: 20,
                         spss: 10,
                     },
@@ -5499,12 +5829,13 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
                     Ok(out) => out
                         .traces
                         .iter()
-                        .map(|t| {
+                        .map(|trace| {
                             format!(
                                 "{:02x} {} [{}]",
-                                t.trace_id[15],
-                                t.matched,
-                                t.spans
+                                trace.trace_id[15],
+                                trace.matched,
+                                trace
+                                    .spans
                                     .iter()
                                     .map(|s| format!("{:02x}", s.span_id[7]))
                                     .collect::<Vec<_>>()
@@ -5518,15 +5849,21 @@ async fn the_catalogue_and_the_error_table_answer_over_two_shards() {
             answers.push(text);
         }
         let stmts = statements_4b(&shard1, &prefix).await;
-        eprintln!("T7 {q}: {} | forced {} | {stmts:?}", answers[0], answers[1]);
+        eprintln!(
+            "T7 {query_text}: {} | forced {} | {stmts:?}",
+            answers[0], answers[1]
+        );
         if answers[0] != answers[1] || answers[0].is_empty() || answers[0].starts_with("Err") {
-            wrong.push(format!("T7 {q}: {} against {}", answers[0], answers[1]));
+            wrong.push(format!(
+                "T7 {query_text}: {} against {}",
+                answers[0], answers[1]
+            ));
         }
         if !read_table_4b(&stmts, &db, "error_spans_dist")
             || read_table_4b(&stmts, &db, "spans_dist")
         {
             wrong.push(format!(
-                "T7 {q}: expected error_spans_dist and not spans_dist: {stmts:?}"
+                "T7 {query_text}: expected error_spans_dist and not spans_dist: {stmts:?}"
             ));
         }
     }
@@ -5577,9 +5914,9 @@ fn resource_request_4c(
     let mut req = request(
         spans
             .into_iter()
-            .map(|mut s| {
-                s.attributes = span_attrs.to_vec();
-                s
+            .map(|mut span| {
+                span.attributes = span_attrs.to_vec();
+                span
             })
             .collect(),
     );
@@ -5627,7 +5964,7 @@ async fn a_resource_key_labels_alike_over_two_shards() {
     use any_value::Value as V;
     use opentelemetry_proto::tonic::common::v1::{ArrayValue, KeyValueList};
     let (db, bootstrap, [shard1, _, shard2]) = cluster_db_4c("t5").await;
-    let b = (now_ns() / S / 60 - 5) * 60;
+    let minute_start_s = (now_ns() / SECOND_NS / 60 - 5) * 60;
     let str_v = |s: &str| V::StringValue(s.to_string());
     let pods: Vec<(Option<V>, Vec<KeyValue>)> = vec![
         (Some(str_v("p1")), Vec::new()),
@@ -5666,10 +6003,10 @@ async fn a_resource_key_labels_alike_over_two_shards() {
         if let Some(pod) = pod {
             attributes.push(kv_4c("k8s.pod.name", pod));
         }
-        let at = (b + 10) * S + i64::from(i) * 2 * S;
+        let at = (minute_start_s + 10) * SECOND_NS + i64::from(i) * 2 * SECOND_NS;
         let spans = (0..2u8)
             .map(|j| {
-                let mut sp = span(0xe0 + i, 2 * i + j + 1, 0, at + i64::from(j) * S);
+                let mut sp = span(0xe0 + i, 2 * i + j + 1, 0, at + i64::from(j) * SECOND_NS);
                 sp.trace_id = tid4a(0xe0 + i);
                 sp
             })
@@ -5709,12 +6046,12 @@ async fn a_resource_key_labels_alike_over_two_shards() {
     };
     let mut answers = Vec::new();
     for key in ["resource.k8s.pod.name", ".k8s.pod.name"] {
-        let q = format!("{{ }} | count_over_time() by ({key})");
+        let query = format!("{{ }} | count_over_time() by ({key})");
         let routed = pulsus_read::plan_trace_metrics_routed(
-            &pulsus_traceql::parse(&q).expect("parses"),
+            &pulsus_traceql::parse(&query).expect("parses"),
             &pulsus_read::MetricsParams {
-                start_ns: b * S,
-                end_ns: (b + 60) * S,
+                start_ns: minute_start_s * SECOND_NS,
+                end_ns: (minute_start_s + 60) * SECOND_NS,
                 step_ms: 60_000,
                 exemplars: None,
                 floor_ns: i64::MIN,
@@ -5726,21 +6063,21 @@ async fn a_resource_key_labels_alike_over_two_shards() {
         let text = match engine.metrics_instant_routed(&routed).await {
             Err(e) => vec![format!("Err({e})")],
             Ok(out) => {
-                let mut v: Vec<String> = out
+                let mut lines: Vec<String> = out
                     .series
                     .iter()
-                    .map(|s| {
-                        let labels: Vec<String> = s
+                    .map(|series| {
+                        let labels: Vec<String> = series
                             .labels
                             .iter()
                             .map(|l| format!("{}={:?}", l.key, l.value))
                             .collect();
-                        let total: f64 = s.samples.iter().map(|(_, v)| v).sum();
+                        let total: f64 = series.samples.iter().map(|(_, v)| v).sum();
                         format!("{} {total}", labels.join(","))
                     })
                     .collect();
-                v.sort();
-                v
+                lines.sort();
+                lines
             }
         };
         answers.push(text);
@@ -5750,8 +6087,8 @@ async fn a_resource_key_labels_alike_over_two_shards() {
         &format!("DROP DATABASE IF EXISTS {db} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
     )
     .await;
-    let want = |k: &str, own: &[(&str, f64)]| -> Vec<String> {
-        let mut v: Vec<String> = [
+    let want = |key: &str, own: &[(&str, f64)]| -> Vec<String> {
+        let mut lines: Vec<String> = [
             ("Str(\"p1\")", 2.0),
             ("Int(7)", 2.0),
             ("Double(1e21)", 2.0),
@@ -5760,10 +6097,10 @@ async fn a_resource_key_labels_alike_over_two_shards() {
         ]
         .iter()
         .chain(own)
-        .map(|(v, n)| format!("{k}={v} {n}"))
+        .map(|(v, n)| format!("{key}={v} {n}"))
         .collect();
-        v.sort();
-        v
+        lines.sort();
+        lines
     };
     assert_eq!(
         answers[0],
@@ -5791,14 +6128,14 @@ async fn the_resource_catalogue_answers_over_two_shards() {
     use any_value::Value as V;
     let (db, bootstrap, nodes) = cluster_db_4c("t11").await;
     let k0 = now_ns() / BUCKET - 8;
-    let at = |s: i64| k0 * BUCKET + s * S;
+    let at = |s: i64| k0 * BUCKET + s * SECOND_NS;
     let resource = |service: &str, pod: &str| {
         vec![
             kv_4c("service.name", V::StringValue(service.to_string())),
             kv_4c("k8s.pod.name", V::StringValue(pod.to_string())),
         ]
     };
-    let one = |service: &str, pod: &str, sid: u16, s: i64| {
+    let one = |service: &str, pod: &str, sid: u16, at_s: i64| {
         resource_request_4c(
             resource(service, pod),
             vec![span_4b(
@@ -5807,7 +6144,7 @@ async fn the_resource_catalogue_answers_over_two_shards() {
                 None,
                 "op",
                 2,
-                at(s),
+                at(at_s),
                 1,
                 false,
                 None,
@@ -5854,7 +6191,7 @@ async fn the_resource_catalogue_answers_over_two_shards() {
     .await;
 
     let mut wrong = Vec::new();
-    let (s, e) = (at(100), at(1_000));
+    let (from_ns, until_ns) = (at(100), at(1_000));
     let prefix = pulsus_testkit::test_ident(&format!("t601p4c_t11_{}", now_ns()));
     let values = engine_4b(&db, Some(prefix.clone()), "error_spans_dist")
         .await
@@ -5863,14 +6200,15 @@ async fn the_resource_catalogue_answers_over_two_shards() {
             Some("resource"),
             pulsus_read::TagValuesRequest {
                 q: Some(r#"{ resource.service.name = "a" }"#),
-                start_ns: s,
-                end_ns: e,
+                start_ns: from_ns,
+                end_ns: until_ns,
                 floor_ns: i64::MIN,
             },
         )
         .await
-        .map(|v| {
-            v.values
+        .map(|answer| {
+            answer
+                .values
                 .iter()
                 .map(|v| format!("{}/{}", v.val, v.val_type))
                 .collect::<Vec<_>>()

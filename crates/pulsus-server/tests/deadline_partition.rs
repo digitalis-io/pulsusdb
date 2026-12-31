@@ -7,9 +7,10 @@
 //!
 //! ## Why a list rather than a mechanism
 //!
-//! A request deadline is answered two ways: the PromQL query surface gets
-//! `503` plus the three-field JSON error envelope, and everything else
-//! keeps the bare `408` it has always had. That is a claim about a **set**,
+//! A request deadline is answered by the kind of route: the PromQL query
+//! surface gets `503` plus the three-field JSON error envelope, the push
+//! routes get a bare `503`, and the other query surfaces keep the bare
+//! `408` they have always had. That is a claim about a **set**,
 //! and its failure mode is a route added later landing silently on the
 //! wrong side — which no assertion about one path can see. So the set is
 //! written out here and compared against the route manifest in **both**
@@ -17,7 +18,7 @@
 //!
 //! `middleware::deadline_class` itself is not reachable from an
 //! integration test (`pulsus-server` has no library target), so the link
-//! between this list and production is `DEADLINE_BARE_PATHS`, which is
+//! between this list and production is `DEADLINE_PUSH_PATHS`, which is
 //! source-scanned out of `middleware.rs` below and compared with the
 //! manifest's own answer. The predicate that reads it is unit-tested
 //! inside the crate by
@@ -72,10 +73,24 @@ const ENVELOPE_PATHS: &[&str] = &[
     "/api/v1/status/tsdb",
 ];
 
-/// The mounted `/api/v1/*` paths that KEEP the bare `408`. Exactly one,
-/// and it is the reason the rule cannot be a bare prefix test:
-/// `/api/v1/write` is remote-write **ingest**, not a query surface.
-const BARE_PATHS: &[&str] = &["/api/v1/write"];
+/// The twelve HTTP push routes, which answer a deadline breach with a bare
+/// `503` (issue #1107). `/api/v1/write` is the reason the envelope rule
+/// cannot be a bare prefix test: it is remote-write **ingest**, not a query
+/// surface.
+const PUSH_PATHS: &[&str] = &[
+    "/v1/logs",
+    "/v1/metrics",
+    "/v1/traces",
+    "/v1development/profiles",
+    "/api/v1/write",
+    "/loki/api/v1/push",
+    "/api/v2/spans",
+    "/tempo/spans",
+    "/push.v1.PusherService/Push",
+    "/ingest",
+    "/pyroscope/ingest",
+    "/api/profiles/v1/ingest",
+];
 
 fn set(paths: &[&str]) -> BTreeSet<String> {
     paths.iter().map(|p| (*p).to_string()).collect()
@@ -89,13 +104,13 @@ fn mounted_api_v1() -> Vec<&'static manifest::RouteSpec> {
         .collect()
 }
 
-/// The string literals inside `middleware.rs`'s `DEADLINE_BARE_PATHS`,
+/// The string literals inside `middleware.rs`'s `DEADLINE_PUSH_PATHS`,
 /// read out of the source rather than re-declared here
 /// ([`source_scan::const_str_slice`]).
-fn scanned_bare_paths() -> BTreeSet<String> {
+fn scanned_push_paths() -> BTreeSet<String> {
     const_str_slice(
         "crates/pulsus-server/src/middleware.rs",
-        "DEADLINE_BARE_PATHS",
+        "DEADLINE_PUSH_PATHS",
     )
 }
 
@@ -112,17 +127,18 @@ fn the_envelope_paths_are_exactly_the_mounted_prom_api_routes() {
     assert_eq!(from_manifest.len(), 12);
 }
 
-/// (b) Every mounted non-PromQL route under `/api/v1/` is in the bare
-/// list, and vice versa. This is the direction that catches an ingest
-/// route added under the prefix without being excluded.
+/// (b) Every mounted `Surface::Ingest` route is in the push list, and vice
+/// versa. This is the direction that catches a push route added without its
+/// `503`.
 #[test]
-fn the_bare_paths_are_exactly_the_mounted_non_prom_api_routes_under_the_prefix() {
-    let from_manifest: BTreeSet<String> = mounted_api_v1()
+fn the_push_paths_are_exactly_the_mounted_ingest_routes() {
+    let ingest: BTreeSet<String> = route_manifest()
         .iter()
-        .filter(|r| r.surface != Surface::PromApi)
+        .filter(|r| r.status == RouteStatus::Mounted && r.surface == Surface::Ingest)
         .map(|r| r.path.to_string())
         .collect();
-    assert_eq!(from_manifest, set(BARE_PATHS));
+    assert_eq!(ingest, set(PUSH_PATHS));
+    assert_eq!(ingest.len(), 12);
 }
 
 /// (c) The production constant agrees with (b). Without this the two
@@ -130,7 +146,7 @@ fn the_bare_paths_are_exactly_the_mounted_non_prom_api_routes_under_the_prefix()
 /// never reads.
 #[test]
 fn the_production_exclusion_constant_matches_the_manifest() {
-    assert_eq!(scanned_bare_paths(), set(BARE_PATHS));
+    assert_eq!(scanned_push_paths(), set(PUSH_PATHS));
 }
 
 /// The partition is total and disjoint over the mounted `/api/v1/` set,
@@ -138,20 +154,20 @@ fn the_production_exclusion_constant_matches_the_manifest() {
 /// exclusion constant — rather than with a hand list.
 #[test]
 fn the_two_classes_partition_the_mounted_prefix_exactly_once() {
-    let bare = scanned_bare_paths();
+    let push = scanned_push_paths();
     let mut envelope = BTreeSet::new();
-    let mut kept_bare = BTreeSet::new();
+    let mut pushed = BTreeSet::new();
     for route in mounted_api_v1() {
-        if bare.contains(route.path) {
-            kept_bare.insert(route.path.to_string());
+        if push.contains(route.path) {
+            pushed.insert(route.path.to_string());
         } else {
             envelope.insert(route.path.to_string());
         }
     }
     assert_eq!(envelope, set(ENVELOPE_PATHS));
-    assert_eq!(kept_bare, set(BARE_PATHS));
-    assert!(envelope.is_disjoint(&kept_bare));
-    assert_eq!(envelope.len() + kept_bare.len(), mounted_api_v1().len());
+    assert_eq!(pushed, set(&["/api/v1/write"]));
+    assert!(envelope.is_disjoint(&pushed));
+    assert_eq!(envelope.len() + pushed.len(), mounted_api_v1().len());
 }
 
 /// Issue #821 (#823, #824, #827, #825 and #828 add two each; #830 ten paths

@@ -61,7 +61,7 @@
 //! rows makes no block
 //! and is charged for none. Every ending but a commit spools the block — it is
 //! the push's only copy — reports the claim its fate, and answers a waiting
-//! sync caller `500`.
+//! sync caller `500`, or `503` on the OTLP routes.
 //!
 //! **The shutdown boundary is `writer::drain`'s**, whole: no attempt is
 //! authorized after the announced deadline, and nothing this writer spawned is
@@ -164,54 +164,54 @@ fn promotion_keys(rows: &[MetricLandingRow]) -> impl Iterator<Item = SeriesKey> 
 
 /// Issue #917: the float (kind 0) and native-histogram (kind 1) rows of
 /// one landing commit's `parts` as the recent store takes them, handed to
-/// `f` once for the whole commit (plan §8: one store commit per landing
+/// `commit` once for the whole commit (plan §8: one store commit per landing
 /// commit). Each histogram's columns are built once, here.
 fn recent_rows(
     parts: &[&[MetricLandingRow]],
-    mut f: impl FnMut(&[pulsus_recent::promql::Committed<'_>]),
+    mut commit: impl FnMut(&[pulsus_recent::promql::Committed<'_>]),
 ) {
     use pulsus_recent::promql::{Committed, Value};
     let rows = || parts.iter().flat_map(|rows| rows.iter());
     let hists: Vec<pulsus_model::HistogramColumns> = rows()
         .filter(|r| r.kind == MetricLandingRow::KIND_HIST)
-        .map(|r| pulsus_model::HistogramColumns {
-            schema: r.hist_schema,
-            zero_threshold: r.hist_zero_threshold,
-            zero_count: r.hist_zero_count,
-            count: r.hist_count,
-            sum: r.hist_sum,
-            pos_span_offsets: r.hist_pos_span_offsets.clone(),
-            pos_span_lengths: r.hist_pos_span_lengths.clone(),
-            pos_bucket_deltas: r.hist_pos_bucket_deltas.clone(),
-            neg_span_offsets: r.hist_neg_span_offsets.clone(),
-            neg_span_lengths: r.hist_neg_span_lengths.clone(),
-            neg_bucket_deltas: r.hist_neg_bucket_deltas.clone(),
-            custom_values: r.hist_custom_values.clone(),
-            counter_reset_hint: r.hist_counter_reset_hint,
+        .map(|row| pulsus_model::HistogramColumns {
+            schema: row.hist_schema,
+            zero_threshold: row.hist_zero_threshold,
+            zero_count: row.hist_zero_count,
+            count: row.hist_count,
+            sum: row.hist_sum,
+            pos_span_offsets: row.hist_pos_span_offsets.clone(),
+            pos_span_lengths: row.hist_pos_span_lengths.clone(),
+            pos_bucket_deltas: row.hist_pos_bucket_deltas.clone(),
+            neg_span_offsets: row.hist_neg_span_offsets.clone(),
+            neg_span_lengths: row.hist_neg_span_lengths.clone(),
+            neg_bucket_deltas: row.hist_neg_bucket_deltas.clone(),
+            custom_values: row.hist_custom_values.clone(),
+            counter_reset_hint: row.hist_counter_reset_hint,
         })
         .collect();
     let mut next_hist = hists.iter();
     let committed: Vec<Committed<'_>> = rows()
-        .filter_map(|r| {
-            let value = match r.kind {
-                MetricLandingRow::KIND_FLOAT => Value::Float(r.value.to_bits()),
+        .filter_map(|row| {
+            let value = match row.kind {
+                MetricLandingRow::KIND_FLOAT => Value::Float(row.value.to_bits()),
                 MetricLandingRow::KIND_HIST => {
                     Value::Hist(next_hist.next().expect("one column set per histogram row"))
                 }
                 _ => return None,
             };
             Some(Committed {
-                tenant: &r.org_id,
-                received_ms: r.received_ms,
-                fingerprint: r.fingerprint,
-                name_prefix: pulsus_model::series_name_prefix(&r.metric_name),
-                unix_milli: r.unix_milli,
+                tenant: &row.org_id,
+                received_ms: row.received_ms,
+                fingerprint: row.fingerprint,
+                name_prefix: pulsus_model::series_name_prefix(&row.metric_name),
+                unix_milli: row.unix_milli,
                 value,
             })
         })
         .collect();
     if !committed.is_empty() {
-        f(&committed);
+        commit(&committed);
     }
 }
 
@@ -618,13 +618,13 @@ impl MetricWriter {
                 .expect("descriptor cache mutex poisoned");
             distinct
                 .into_iter()
-                .filter(|m| {
+                .filter(|descriptor| {
                     !sent.is_current(
                         tenant.as_str(),
-                        &m.metric_name,
-                        &m.metric_type,
-                        &m.help,
-                        &m.unit,
+                        &descriptor.metric_name,
+                        &descriptor.metric_type,
+                        &descriptor.help,
+                        &descriptor.unit,
                         hour,
                     )
                 })
@@ -888,8 +888,8 @@ impl MetricWriter {
         // retry stores at most one more descriptor row, which no answer
         // counts.
         let mut claim = ClaimTicket::new(self.shared.dedup.clone(), true).replay_safe();
-        if let Some(g) = guard.as_ref() {
-            claim.push(g.key());
+        if let Some(held) = guard.as_ref() {
+            claim.push(held.key());
         }
         note_target(&mut guard, true);
 
@@ -1002,30 +1002,30 @@ impl MetricWriter {
             .series_lru
             .lock()
             .expect("series lru mutex poisoned");
-        let float_keys = batch.samples.iter().map(|s| {
+        let float_keys = batch.samples.iter().map(|sample| {
             (
-                &s.metric_name,
-                s.fingerprint,
-                s.unix_milli,
+                &sample.metric_name,
+                sample.fingerprint,
+                sample.unix_milli,
                 VALUE_TYPE_FLOAT,
             )
         });
-        let hist_keys = batch.hist_samples.iter().map(|h| {
+        let hist_keys = batch.hist_samples.iter().map(|hist| {
             (
-                &h.metric_name,
-                h.fingerprint,
-                h.unix_milli,
+                &hist.metric_name,
+                hist.fingerprint,
+                hist.unix_milli,
                 VALUE_TYPE_HISTOGRAM,
             )
         });
         // Issue #501: an exemplar registers its series in its own bucket, so
         // a read resolving series through the activity mask finds it there.
-        let exemplar_keys = batch.exemplars.iter().map(|e| {
+        let exemplar_keys = batch.exemplars.iter().map(|exemplar| {
             (
-                &e.metric_name,
-                e.fingerprint,
-                e.unix_milli,
-                if e.histogram {
+                &exemplar.metric_name,
+                exemplar.fingerprint,
+                exemplar.unix_milli,
+                if exemplar.histogram {
                     VALUE_TYPE_HISTOGRAM
                 } else {
                     VALUE_TYPE_FLOAT
@@ -1424,17 +1424,17 @@ mod tests {
             started_ms: 0,
         });
         let tenant: Arc<str> = Arc::from("t");
-        let a = [MetricLandingRow::float_sample(
+        let first = [MetricLandingRow::float_sample(
             &tenant,
             100_000,
             &sample(1, 100_000),
         )];
-        let b = [MetricLandingRow::float_sample(
+        let second = [MetricLandingRow::float_sample(
             &tenant,
             100_000,
             &sample(2, 100_000),
         )];
-        recent_rows(&[&a, &b], |rows| store.commit(rows));
+        recent_rows(&[&first, &second], |rows| store.commit(rows));
         assert_eq!(store.commit_seconds().snapshot().count, 1);
         assert_eq!(store.series(), 2);
     }
@@ -1906,11 +1906,11 @@ mod tests {
                     .iter()
                     .map(|e| MetricLandingRow::exemplar(&std::sync::Arc::<str>::from(""), 5, e)),
             );
-            rows.extend(shape.series.iter().map(|s| {
+            rows.extend(shape.series.iter().map(|series| {
                 MetricLandingRow::series(
                     &std::sync::Arc::<str>::from(""),
                     5,
-                    s,
+                    series,
                     3_600_000,
                     VALUE_TYPE_FLOAT,
                 )

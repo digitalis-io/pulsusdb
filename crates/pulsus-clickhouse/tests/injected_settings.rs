@@ -103,7 +103,6 @@ const INJECTED_SETTINGS: &[&str] = &[
     "max_parallel_replicas",
     "max_partitions_per_insert_block",
     "max_query_size",
-    "max_recursive_cte_evaluation_depth",
     "max_result_bytes",
     // Issue #821: the profiles reads' result row cap.
     "max_result_rows",

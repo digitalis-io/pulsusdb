@@ -5,7 +5,8 @@
 //! HTTP 400 / `code = 3` (`INVALID_ARGUMENT`), the stream-less-request
 //! class to HTTP 422 / `code = 3`, everything else here
 //! (channel/body-read failures not attributable to the payload) to HTTP
-//! 500 / `code = 13` (`INTERNAL`). Sink backpressure (HTTP 429 / `code =
+//! 503 / `code = 14` (`UNAVAILABLE`) on the OTLP routes and HTTP 500
+//! elsewhere (issue #1107). Sink backpressure (HTTP 429 / `code =
 //! 8`, `RESOURCE_EXHAUSTED`) is deliberately not a variant of this enum —
 //! it is carried by [`crate::ingest::Backpressure`], a distinct type,
 //! because it originates from the sink seam, not from parsing the request.
@@ -21,7 +22,8 @@ pub enum LogsIngestError {
     /// The request body could not be read off the connection (e.g. the
     /// client disconnected mid-upload). Not a malformed-payload class
     /// error — the payload's shape was never established — so it maps to
-    /// `INTERNAL` (500), not `INVALID_ARGUMENT` (400).
+    /// `UNAVAILABLE` (503) on the OTLP routes and to `500` elsewhere, not to
+    /// `INVALID_ARGUMENT` (400).
     #[error("failed to read request body: {0}")]
     BodyRead(String),
 
@@ -172,8 +174,8 @@ pub enum LogsIngestError {
     /// (`storage/remote/write_handler.go`'s `default:` arm, reached because
     /// `FromMetrics` joins the error into `errs`,
     /// `metrics_to_prw.go:235-239 @ v3.13.0`), the input is entirely
-    /// client-controlled, no retry can succeed, and `5xx` is precisely the
-    /// class OTLP exporters retry. Ledgered as
+    /// client-controlled, no retry can succeed, and a client that resends
+    /// after `500` does so for nothing. Ledgered as
     /// `otlp-name-reject-status-400` in
     /// docs/benchmarks/metrics-differential-ledger.md.
     ///
@@ -228,7 +230,7 @@ pub enum LogsIngestError {
     /// completion future resolved with an error the writer core did not
     /// classify further (e.g. the writer shut down mid-flush without
     /// confirming). Not attributable to the request payload, so this maps
-    /// to `INTERNAL` (500).
+    /// to `UNAVAILABLE` (503) on the OTLP routes and to `500` elsewhere.
     #[error("flush did not complete: {0}")]
     FlushFailed(String),
 }

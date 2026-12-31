@@ -221,10 +221,10 @@ fn the_only_single_brace_names_in_the_file_are_the_two_server_macros() {
         "the file carries the schema"
     );
     let mut offenders = Vec::new();
-    for (n, line) in SCHEMA_SQL.lines().enumerate() {
+    for (number, line) in SCHEMA_SQL.lines().enumerate() {
         let bytes: Vec<char> = line.chars().collect();
-        for (i, c) in bytes.iter().enumerate() {
-            if *c != '{' || (i > 0 && bytes[i - 1] == '{') {
+        for (i, letter) in bytes.iter().enumerate() {
+            if *letter != '{' || (i > 0 && bytes[i - 1] == '{') {
                 continue;
             }
             if bytes.get(i + 1) == Some(&'{') {
@@ -237,7 +237,7 @@ fn the_only_single_brace_names_in_the_file_are_the_two_server_macros() {
                 .take_while(|c| c.is_ascii_lowercase() || *c == '_')
                 .collect();
             if !matches!(name.as_str(), "shard" | "replica") {
-                offenders.push(format!("{}: {line}", n + 1));
+                offenders.push(format!("{}: {line}", number + 1));
             }
         }
     }
@@ -255,8 +255,9 @@ fn the_file_holds_only_create_statements() {
     for ctx in [single(), clustered()] {
         let not_create: Vec<String> = rendered_statements(&ctx)
             .iter()
-            .map(|s| {
-                s.lines()
+            .map(|statement| {
+                statement
+                    .lines()
                     .map(str::trim)
                     .find(|l| !l.is_empty() && !l.starts_with("--"))
                     .unwrap_or("")
@@ -301,11 +302,11 @@ fn every_wrapper_in_a_family_shards_on_the_same_expression() {
     let text = rendered(&clustered());
     let mut by_family: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
         Default::default();
-    for s in rendered_statements(&clustered()) {
-        let Some(at) = s.find("ENGINE = Distributed(") else {
+    for statement in rendered_statements(&clustered()) {
+        let Some(at) = statement.find("ENGINE = Distributed(") else {
             continue;
         };
-        let engine_line = s[at..]
+        let engine_line = statement[at..]
             .lines()
             .next()
             .expect("the engine clause is one line");
@@ -317,7 +318,7 @@ fn every_wrapper_in_a_family_shards_on_the_same_expression() {
             .expect("a sharding expression ends the argument list")
             .1
             .to_string();
-        let name = s
+        let name = statement
             .trim()
             .strip_prefix("CREATE TABLE IF NOT EXISTS pulsus.")
             .expect("a wrapper names its database")
@@ -400,15 +401,21 @@ fn the_storage_policy_renders_into_every_table_and_no_wrapper_or_view() {
         ..clustered()
     };
     let mut on_tables = 0;
-    for s in rendered_statements(&ctx) {
-        let has = s.contains("storage_policy = 'hot_cold'");
-        let is_table =
-            s.trim_start().starts_with("CREATE TABLE") && !s.contains("ENGINE = Distributed(");
+    for statement in rendered_statements(&ctx) {
+        let has = statement.contains("storage_policy = 'hot_cold'");
+        let is_table = statement.trim_start().starts_with("CREATE TABLE")
+            && !statement.contains("ENGINE = Distributed(");
         if is_table {
-            assert!(has, "a table without the configured storage policy: {s}");
+            assert!(
+                has,
+                "a table without the configured storage policy: {statement}"
+            );
             on_tables += 1;
         } else {
-            assert!(!has, "the storage policy reached a wrapper or a view: {s}");
+            assert!(
+                !has,
+                "the storage policy reached a wrapper or a view: {statement}"
+            );
         }
     }
     assert_eq!(on_tables, 39);
@@ -690,8 +697,8 @@ fn the_script_renders_exactly_what_this_crate_renders() {
                 cmd.env(var, text.join(","));
             }
         }
-        if let Some(v) = &ctx.cold_volume {
-            cmd.env("PULSUS_COLD_VOLUME", v);
+        if let Some(volume) = &ctx.cold_volume {
+            cmd.env("PULSUS_COLD_VOLUME", volume);
         }
         for (var, days) in [
             ("PULSUS_METRICS_HOT_DAYS", ctx.metrics_hot_days),
@@ -1092,9 +1099,9 @@ fn the_trace_sharding_key_passage_names_every_routed_trace_table() {
     // `cityHash64(received_ms)` and is not among the tables that key.
     let mut routed: Vec<String> = rendered_statements(&clustered())
         .iter()
-        .filter_map(|s| {
-            let at = s.find("ENGINE = Distributed(")?;
-            let engine = s[at..].lines().next()?;
+        .filter_map(|statement| {
+            let at = statement.find("ENGINE = Distributed(")?;
+            let engine = statement[at..].lines().next()?;
             let args = engine
                 .trim_end()
                 .trim_end_matches(';')
@@ -1229,7 +1236,7 @@ const TOPOLOGY_REQUIREMENT: &str = r##"**Topology requirement:** on a cluster, e
 
 /// `docs/api.md` §1.0's paragraph on a log push answered `500` after part of
 /// it was stored (issue #494 part 1).
-const PARTIAL_LOG_PUSH: &str = "**A synchronous log push can be answered `500` after part of it is stored.** On `POST /v1/logs` and the log push of §8.2, a failure inside ClickHouse after the push's landing rows are written can leave some of its entries, and some of what is derived from them, stored while the push is answered `500`. A resend the client makes that is stored as a new push (see the tables above) carries a new token and can store that part again.";
+const PARTIAL_LOG_PUSH: &str = "**A synchronous log push can be answered `500`, or `503` on §1.1's routes, after part of it is stored.** On `POST /v1/logs` and the log push of §8.2, a failure inside ClickHouse after the push's landing rows are written can leave some of its entries, and some of what is derived from them, stored while the push is answered as failed. A resend the client makes that is stored as a new push (see the tables above) carries a new token and can store that part again.";
 
 /// `docs/api.md` §1.0's two metrics paragraphs, after the partial log push
 /// paragraph (issue #494 part 1b).
@@ -1246,9 +1253,9 @@ const METRICS_PUSH_PARAGRAPHS: &str = r##"**How a metrics push is written.** A m
 | a repeat, with due descriptors, and no room for their insert | none | `429` |
 | any other push whose inserts cannot be reserved in the queue | none | `429` |
 
-A synchronous push is answered as the last column says. Its writer bounds only the wait for a partner: at most `min(PULSUS_LANDING_BATCH_MS, 300 ms)` from the moment a worker takes its batch's first push, and a descriptors insert taken while a batch waits is sent after that batch. The time a push spends queued before that take, and the inserts themselves, come on top. One sent with `X-Pulsus-Async: 1` is answered `202` once admitted. On a cluster ClickHouse divides the samples insert into one block per shard its series select, and the descriptors insert is one block on one shard.
+A synchronous push is answered as the last column says. Its writer bounds only the wait for a partner: at most `min(PULSUS_LANDING_BATCH_MS, 300 ms)` from the moment a worker takes its batch's first push, and a descriptors insert taken while a batch waits is sent after that batch. The time a push spends queued before that take, and the inserts themselves, come on top. One sent with `X-Pulsus-Async: 1` gets the asynchronous answer once admitted. On a cluster ClickHouse divides the samples insert into one block per shard its series select, and the descriptors insert is one block on one shard.
 
-**A metrics push has a second guard, in ClickHouse.** Its samples insert's `insert_deduplication_token` is derived from its tenant and the sample, histogram sample and exemplar rows it inserts, every column of them with the receive time set to zero, and never from `Idempotency-Key`. **When the original's and the resend's samples inserts each travel alone in their batch**, the same content sent again, to any writer process, after `PULSUS_INGEST_DEDUP_WINDOW` or with `PULSUS_INGEST_DEDUP=false`, stores no sample, histogram sample, exemplar or series a second time while ClickHouse still remembers the token ([configuration.md](configuration.md), `PULSUS_METRICS_DEDUP_WINDOW`), and two pushes of identical parsed content store their samples, histogram samples, exemplars and series once; their descriptors may be stored twice, and `/api/v1/metadata` shows one. The staging table `metric_landing`, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour a second time until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. If a shard refuses its block of a samples insert, a synchronous push is answered `500` and one sent with `X-Pulsus-Async: 1` has already been answered `202` at admission, and either way the other shards may keep theirs; sending the same push again stores the refused part without storing the kept part twice, within the same limit, only when its samples insert and the original's each travelled alone in their batch. The descriptors insert carries a token minted for it. The writer sends a descriptor about once an hour and after it restarts; a metrics insert of that writer that ends without a commit empties the descriptors it holds, so a later push carrying one sends it again unless an insert that committed in between recorded it; so the stored table may hold a descriptor more than once until ClickHouse merges the copies; `/api/v1/metadata` reports each descriptor once, and a descriptor a client keeps sending never expires. Otherwise a resend the suppression index above does not answer is stored a second time. This includes a push whose samples shared a batch that one shard stored and another refused: sent again to the same writer, it is stored again on the shard that kept it. A second copy changes no query answer, since a read drops equal (timestamp, value) pairs; it does count toward `PULSUS_PROMQL_MAX_SAMPLES`, which a read charges before it drops them."##;
+**A metrics push has a second guard, in ClickHouse.** Its samples insert's `insert_deduplication_token` is derived from its tenant and the sample, histogram sample and exemplar rows it inserts, every column of them with the receive time set to zero, and never from `Idempotency-Key`. **When the original's and the resend's samples inserts each travel alone in their batch**, the same content sent again, to any writer process, after `PULSUS_INGEST_DEDUP_WINDOW` or with `PULSUS_INGEST_DEDUP=false`, stores no sample, histogram sample, exemplar or series a second time while ClickHouse still remembers the token ([configuration.md](configuration.md), `PULSUS_METRICS_DEDUP_WINDOW`), and two pushes of identical parsed content store their samples, histogram samples, exemplars and series once; their descriptors may be stored twice, and `/api/v1/metadata` shows one. The staging table `metric_landing`, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour a second time until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. If a shard refuses its block of a samples insert, a synchronous push is answered `500`, or `503` on §1.1's routes, and one sent with `X-Pulsus-Async: 1` has already been answered at admission, and either way the other shards may keep theirs; sending the same push again stores the refused part without storing the kept part twice, within the same limit, only when its samples insert and the original's each travelled alone in their batch. The descriptors insert carries a token minted for it. The writer sends a descriptor about once an hour and after it restarts; a metrics insert of that writer that ends without a commit empties the descriptors it holds, so a later push carrying one sends it again unless an insert that committed in between recorded it; so the stored table may hold a descriptor more than once until ClickHouse merges the copies; `/api/v1/metadata` reports each descriptor once, and a descriptor a client keeps sending never expires. Otherwise a resend the suppression index above does not answer is stored a second time. This includes a push whose samples shared a batch that one shard stored and another refused: sent again to the same writer, it is stored again on the shard that kept it. A second copy changes no query answer, since a read drops equal (timestamp, value) pairs; it does count toward `PULSUS_PROMQL_MAX_SAMPLES`, which a read charges before it drops them."##;
 
 /// `docs/api.md`'s `Idempotency-Key` row, its third cell (issue #494 part 1b).
 const IDEMPOTENCY_KEY_CELL: &str = r##"issue #494, extended to the trace push by issue #586. Namespaces a push's identity in the writer process's suppression index (§1.0), while that index is on and still holds the key — until `PULSUS_INGEST_DEDUP_WINDOW` has passed: two requests with **different** keys are then two pushes whatever they carry, and the same key with the same content is one push. The same key carrying **different** content is then a client error — `400`, and nothing is stored. At another writer process, after the window, or with `PULSUS_INGEST_DEDUP=false`, the key decides nothing. Absent, a push is identified by its own content. Two tenants' identical log, metric, trace or profiles pushes, with or without one key, are two pushes. A metrics push's deduplication token in ClickHouse never reads the key, so when a metrics push and an earlier one of the same parsed content each had their samples insert travel alone in its batch, its samples, series and exemplars are stored once whatever its key, while ClickHouse still remembers the token (§1.0). Read on every ingest route, `/v1/traces` and the Zipkin receiver included"##;
@@ -1335,7 +1342,7 @@ const USER_DOC_EDITS: &[(&str, Option<&str>, &str)] = &[
         Some(
             r##"— for logs and metrics, also if an insert's fate is unknown — or **released** if none did; for traces, any failed insert releases it, and a push with no rows is released at once."##,
         ),
-        r##"— for logs, also if an insert's fate is unknown — or **released** if none did. For metrics, a failed or uncertain insert of the one insert that answers the push (§1.0, how a metrics push is written) releases it; the push's other insert carries no claim. For traces, any failed insert releases it, and a trace push with no rows is released at once."##,
+        r##"— for logs and profiles, also if an insert's fate is unknown — or **released** if none did; an attempt whose connection was refused sent nothing. For metrics, a failed or uncertain insert of the one insert that answers the push (§1.0, how a metrics push is written) releases it; the push's other insert carries no claim. For traces, any failed insert releases it, and a trace push with no rows is released at once."##,
     ),
     (
         "api.md",
@@ -1518,8 +1525,8 @@ fn the_replication_passages_name_every_unreplicated_table() {
         .into_iter()
         .filter(|s| s.starts_with("CREATE TABLE IF NOT EXISTS pulsus."))
         .filter(|s| !s.contains("ENGINE = Distributed(") && !s.contains("ENGINE = Replicated"))
-        .map(|s| {
-            s["CREATE TABLE IF NOT EXISTS pulsus.".len()..]
+        .map(|statement| {
+            statement["CREATE TABLE IF NOT EXISTS pulsus.".len()..]
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .next()
                 .expect("a table name")
@@ -3165,8 +3172,8 @@ fn the_documented_expiry_table_names_every_table() {
     let mut documented: Vec<String> = section
         .lines()
         .filter(|l| l.starts_with("| `") && !l.starts_with("| `PULSUS_"))
-        .map(|l| {
-            l.split('|')
+        .map(|line| {
+            line.split('|')
                 .nth(1)
                 .unwrap()
                 .trim()
@@ -3179,10 +3186,10 @@ fn the_documented_expiry_table_names_every_table() {
     // their stages (issue #800) one more, `metric_samples_<N>s_stage`.
     let mut want: Vec<String> = EXPIRY
         .iter()
-        .map(|(n, ..)| {
-            let (base, stage) = match n.strip_suffix("_stage") {
+        .map(|(name, ..)| {
+            let (base, stage) = match name.strip_suffix("_stage") {
                 Some(base) => (base, "_stage"),
-                None => (*n, ""),
+                None => (*name, ""),
             };
             let level = base
                 .strip_prefix("metric_samples_")
@@ -3191,7 +3198,7 @@ fn the_documented_expiry_table_names_every_table() {
             if level {
                 format!("metric_samples_<N>s{stage}")
             } else {
-                n.replace("log_metrics_5s", "log_metrics_<res>")
+                name.replace("log_metrics_5s", "log_metrics_<res>")
             }
         })
         .collect();
@@ -3209,14 +3216,15 @@ fn the_documented_expiry_table_names_every_table() {
 fn level_heads(stmts: &[String]) -> Vec<String> {
     stmts
         .iter()
-        .filter(|s| {
+        .filter(|statement| {
             [
                 "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_",
                 "CREATE MATERIALIZED VIEW pulsus.metric_samples_",
             ]
             .iter()
             .any(|head| {
-                s.strip_prefix(head)
+                statement
+                    .strip_prefix(head)
                     .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             })
         })
@@ -3302,27 +3310,27 @@ fn the_rollup_levels_render_from_one_template() {
             assert!(!text.contains("metric_rollup"), "{what}: metric_rollup");
 
             let mut want_heads = Vec::new();
-            for (i, r) in levels.iter().enumerate() {
+            for (i, level_s) in levels.iter().enumerate() {
                 want_heads.push(format!(
-                    "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s{on}"
+                    "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{level_s}s{on}"
                 ));
                 if ctx.cluster.is_some() {
                     want_heads.push(format!(
-                        "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s_dist{on} AS pulsus.metric_samples_{r}s"
+                        "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{level_s}s_dist{on} AS pulsus.metric_samples_{level_s}s"
                     ));
                 }
                 // Issue #800: a level whose next level is shorter than a day
                 // carries its stage and the view that fills it.
                 if levels.get(i + 1).is_some_and(|next| *next < 86_400) {
                     want_heads.push(format!(
-                        "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s_stage{on}"
+                        "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{level_s}s_stage{on}"
                     ));
                     want_heads.push(format!(
-                        "CREATE MATERIALIZED VIEW pulsus.metric_samples_{r}s_stage_mv{on} TO pulsus.metric_samples_{r}s_stage"
+                        "CREATE MATERIALIZED VIEW pulsus.metric_samples_{level_s}s_stage_mv{on} TO pulsus.metric_samples_{level_s}s_stage"
                     ));
                 }
                 want_heads.push(format!(
-                    "CREATE MATERIALIZED VIEW pulsus.metric_samples_{r}s_mv{on} REFRESH {} APPEND TO pulsus.metric_samples_{r}s",
+                    "CREATE MATERIALIZED VIEW pulsus.metric_samples_{level_s}s_mv{on} REFRESH {} APPEND TO pulsus.metric_samples_{level_s}s",
                     timers[i]
                 ));
             }
@@ -3332,54 +3340,57 @@ fn the_rollup_levels_render_from_one_template() {
                 "{what}: the level statements"
             );
 
-            for (i, r) in levels.iter().enumerate() {
+            for (i, level_s) in levels.iter().enumerate() {
                 let table = statement_headed(
                     &stmts,
-                    &format!("CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s{on}"),
+                    &format!("CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{level_s}s{on}"),
                 );
                 let lines: Vec<&str> = table.lines().collect();
                 // Issue #746: every level carries its own switch point.
                 let from = format!("{}000", ranges[i]);
                 for line in [
                     format!(
-                        "COMMENT 'rollup_res_ms={r}000 rollup_from_ms={from} counter_buckets=5';"
+                        "COMMENT 'rollup_res_ms={level_s}000 rollup_from_ms={from} counter_buckets=5';"
                     ),
                     "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv(6 + 23, 24) + 1, 7), 7) * 86400), 4294967295))".to_string(),
                     "ORDER BY (org_id, fingerprint, t_end)".to_string(),
                     "PARTITION BY (toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC'), kind = 2)".to_string(),
                 ] {
-                    assert!(lines.contains(&line.as_str()), "{what}: {r}s lacks {line}: {table}");
+                    assert!(lines.contains(&line.as_str()), "{what}: {level_s}s lacks {line}: {table}");
                 }
                 // Issue #931: the first level alone reads no column
                 // statistics.
                 assert_eq!(
                     lines.contains(&", auto_statistics_types = ''"),
                     i == 0,
-                    "{what}: {r}s and the statistics setting: {table}"
+                    "{what}: {level_s}s and the statistics setting: {table}"
                 );
                 // Issue #800: no level carries a projection; a level whose
                 // next level is shorter than a day has a stage instead.
                 assert!(
                     !table.contains("PROJECTION"),
-                    "{what}: {r}s carries a projection: {table}"
+                    "{what}: {level_s}s carries a projection: {table}"
                 );
                 if let Some(next) = levels.get(i + 1).filter(|next| **next < 86_400) {
                     let stage = statement_headed(
                         &stmts,
-                        &format!("CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s_stage{on}"),
+                        &format!(
+                            "CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{level_s}s_stage{on}"
+                        ),
                     );
                     let stage_lines: Vec<&str> = stage.lines().collect();
                     // Issue #931: the stage copies no last-sample row.
                     let stage_view = statement_headed(
                         &stmts,
                         &format!(
-                            "CREATE MATERIALIZED VIEW pulsus.metric_samples_{r}s_stage_mv{on} TO pulsus.metric_samples_{r}s_stage"
+                            "CREATE MATERIALIZED VIEW pulsus.metric_samples_{level_s}s_stage_mv{on} TO pulsus.metric_samples_{level_s}s_stage"
                         ),
                     );
-                    let from_level = format!("FROM pulsus.metric_samples_{r}s WHERE kind < 2;");
+                    let from_level =
+                        format!("FROM pulsus.metric_samples_{level_s}s WHERE kind < 2;");
                     assert!(
                         stage_view.lines().any(|l| l == from_level),
-                        "{what}: {r}s's stage view lacks {from_level:?}: {stage_view}"
+                        "{what}: {level_s}s's stage view lacks {from_level:?}: {stage_view}"
                     );
                     for line in [
                         "ENGINE = MergeTree".to_string(),
@@ -3394,7 +3405,7 @@ fn the_rollup_levels_render_from_one_template() {
                     ] {
                         assert!(
                             stage_lines.contains(&line.as_str()),
-                            "{what}: {r}s's stage lacks {line}: {stage}"
+                            "{what}: {level_s}s's stage lacks {line}: {stage}"
                         );
                     }
                 }
@@ -3402,7 +3413,7 @@ fn the_rollup_levels_render_from_one_template() {
                 let view = statement_headed(
                     &stmts,
                     &format!(
-                        "CREATE MATERIALIZED VIEW pulsus.metric_samples_{r}s_mv{on} REFRESH {} APPEND TO pulsus.metric_samples_{r}s",
+                        "CREATE MATERIALIZED VIEW pulsus.metric_samples_{level_s}s_mv{on} REFRESH {} APPEND TO pulsus.metric_samples_{level_s}s",
                         timers[i]
                     ),
                 );
@@ -3419,22 +3430,22 @@ fn the_rollup_levels_render_from_one_template() {
                     ] {
                         assert!(
                             view.contains(needle),
-                            "{what}: {r}s's view lacks {needle:?}: {view}"
+                            "{what}: {level_s}s's view lacks {needle:?}: {view}"
                         );
                     }
                     // Issue #931: a last-sample row ends at the run's `hi`.
                     let head = format!(
-                        "\nSELECT k AS kind, org_id, fingerprint, if(k = 2, hi, (intDiv(unix_milli - 1, {r}000) + 1) * {r}000) AS t_end,\n"
+                        "\nSELECT k AS kind, org_id, fingerprint, if(k = 2, hi, (intDiv(unix_milli - 1, {level_s}000) + 1) * {level_s}000) AS t_end,\n"
                     );
                     assert!(
                         view.contains(&head),
-                        "{what}: {r}s's view lacks {head:?}: {view}"
+                        "{what}: {level_s}s's view lacks {head:?}: {view}"
                     );
                     // Issue #18 part B: a series with no sample in the
                     // lookback takes its predecessor from the level's own
                     // newest row before `lo`, up to a day back, and no
                     // predecessor more than a day before a sample is used.
-                    let own = format!("FROM pulsus.metric_samples_{r}s\n");
+                    let own = format!("FROM pulsus.metric_samples_{level_s}s\n");
                     for needle in [
                         "anyLast(if(bits = 9218868437227405314, NULL, toNullable(reinterpretAsFloat64(bits)))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS q0,",
                         "anyLast(if(bits = 9218868437227405314, NULL, toNullable(unix_milli))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS t0",
@@ -3458,7 +3469,7 @@ fn the_rollup_levels_render_from_one_template() {
                     ] {
                         assert!(
                             view.contains(needle),
-                            "{what}: {r}s's view lacks {needle:?}: {view}"
+                            "{what}: {level_s}s's view lacks {needle:?}: {view}"
                         );
                     }
                 } else {
@@ -3467,7 +3478,7 @@ fn the_rollup_levels_render_from_one_template() {
                     // source's stage where the stage covers the window and
                     // the source level elsewhere; the day level reads the
                     // source level in place of every stage name.
-                    let stage = if *r < 86_400 {
+                    let stage = if *level_s < 86_400 {
                         format!("metric_samples_{source}s_stage")
                     } else {
                         format!("metric_samples_{source}s")
@@ -3483,7 +3494,7 @@ fn the_rollup_levels_render_from_one_template() {
                             "FROM pulsus.metric_samples_{source}s WHERE org_id = '' AND fingerprint = 0 AND kind = 1)"
                         ),
                         format!(
-                            "AND intDiv(t_end - 1, {r}000) BETWEEN intDiv(lo, {r}000) AND intDiv(hi - 1, {r}000)"
+                            "AND intDiv(t_end - 1, {level_s}000) BETWEEN intDiv(lo, {level_s}000) AND intDiv(hi - 1, {level_s}000)"
                         ),
                         // Issue #18 part B: flag 1 from the newest row, flag
                         // 2 from any.
@@ -3492,10 +3503,10 @@ fn the_rollup_levels_render_from_one_template() {
                     ] {
                         assert!(
                             view.contains(&needle),
-                            "{what}: {r}s's view lacks {needle:?}: {view}"
+                            "{what}: {level_s}s's view lacks {needle:?}: {view}"
                         );
                     }
-                    if *r >= 86_400 {
+                    if *level_s >= 86_400 {
                         assert!(
                             !view.contains("_stage"),
                             "{what}: the day level names a stage: {view}"
@@ -3503,18 +3514,18 @@ fn the_rollup_levels_render_from_one_template() {
                     }
                     assert!(
                         !view.contains("metric_landing"),
-                        "{what}: {r}s reads landing: {view}"
+                        "{what}: {level_s}s reads landing: {view}"
                     );
                 }
                 assert!(
                     view.contains("AS flags, toInt64(0) AS built_at")
                         && !view.contains("any(now_ms) AS built_at"),
-                    "{what}: {r}s's data rows write built_at 0: {view}"
+                    "{what}: {level_s}s's data rows write built_at 0: {view}"
                 );
                 for needle in ["\nUNION ALL\n", "SETTINGS max_threads = 2,"] {
                     assert!(
                         view.contains(needle),
-                        "{what}: {r}s's view lacks {needle:?}: {view}"
+                        "{what}: {level_s}s's view lacks {needle:?}: {view}"
                     );
                 }
             }
@@ -3669,15 +3680,15 @@ fn the_default_levels_carry_their_switch_points() {
             .map(|(r, _)| format!("CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s{on}"))
             .collect();
         assert_eq!(tables, want_tables, "the default level tables");
-        for (r, comment) in want {
+        for (level_s, comment) in want {
             let table = statement_headed(
                 &stmts,
-                &format!("CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s{on}"),
+                &format!("CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{level_s}s{on}"),
             );
             let line = format!("COMMENT '{comment}';");
             assert!(
                 table.lines().any(|l| l == line),
-                "{r}s lacks {line}: {table}"
+                "{level_s}s lacks {line}: {table}"
             );
         }
     }
@@ -4014,11 +4025,11 @@ fn both_tiering(
 ) {
     let (policy, volume, hot) = case;
     let mut vars = vec![("PULSUS_RETENTION_DAYS", "30")];
-    if let Some(p) = policy {
-        vars.push(("PULSUS_STORAGE_POLICY", p));
+    if let Some(policy) = policy {
+        vars.push(("PULSUS_STORAGE_POLICY", policy));
     }
-    if let Some(v) = volume {
-        vars.push(("PULSUS_COLD_VOLUME", v));
+    if let Some(volume) = volume {
+        vars.push(("PULSUS_COLD_VOLUME", volume));
     }
     for (var, value) in HOT_DAYS_VARS.iter().zip(hot) {
         if let Some(value) = value {
@@ -4417,11 +4428,11 @@ fn both_levels(
         ("PULSUS_ROLLUP_LEVELS", levels),
         ("PULSUS_ROLLUP_RANGES", ranges),
     ];
-    if let Some(p) = policy {
-        vars.push(("PULSUS_STORAGE_POLICY", p));
+    if let Some(policy) = policy {
+        vars.push(("PULSUS_STORAGE_POLICY", policy));
     }
-    if let Some(v) = volume {
-        vars.push(("PULSUS_COLD_VOLUME", v));
+    if let Some(volume) = volume {
+        vars.push(("PULSUS_COLD_VOLUME", volume));
     }
     for (var, value) in HOT_DAYS_VARS.iter().zip(ages) {
         if let Some(value) = value {
@@ -4835,21 +4846,21 @@ fn each_level_keeps_its_own_retention_and_the_catalogue_the_longest() {
                 stmt.lines().any(|l| l == ttl),
                 "{mode}: {name} carries `{ttl}`:\n{stmt}"
             );
-            let n = stmt.matches(" TO VOLUME").count();
+            let clauses = stmt.matches(" TO VOLUME").count();
             match moves {
-                Some(h) => {
+                Some(hot) => {
                     assert_eq!(
                         stmt.matches(" TO VOLUME 'cold'").count(),
                         1,
                         "{mode}: {name} carries one move clause:\n{stmt}"
                     );
-                    let want = level_move(h);
+                    let want = level_move(hot);
                     assert!(
                         stmt.lines().any(|l| l == want),
                         "{mode}: {name} carries `{want}`:\n{stmt}"
                     );
                 }
-                None => assert_eq!(n, 0, "{mode}: {name} carries no move clause:\n{stmt}"),
+                None => assert_eq!(clauses, 0, "{mode}: {name} carries no move clause:\n{stmt}"),
             }
             assert!(
                 stmt.contains("storage_policy = 'tiered'"),
@@ -5033,12 +5044,12 @@ fn matches_template(text: &str, template: &str) -> bool {
     true
 }
 
-/// `REFUSALS` row `n`, numbered from 1 as the documentation numbers it.
-fn refusal_row(n: usize) -> &'static str {
-    let row = pulsus_schema::REFUSALS.get(n - 1);
+/// `REFUSALS` row `number`, numbered from 1 as the documentation numbers it.
+fn refusal_row(number: usize) -> &'static str {
+    let row = pulsus_schema::REFUSALS.get(number - 1);
     assert!(
         row.is_some(),
-        "REFUSALS has no row {n}: {:?}",
+        "REFUSALS has no row {number}: {:?}",
         pulsus_schema::REFUSALS
     );
     row.unwrap().0
@@ -5123,7 +5134,7 @@ fn case_vars(overrides: &[(String, Option<String>)]) -> Vec<(String, String)> {
 #[test]
 fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     use SchemaMode::{Cluster, Single};
-    let s = Some;
+    let some = Some;
     let mut cases: Vec<RefusalCase> = Vec::new();
     let name_vars = [
         "CLICKHOUSE_DB",
@@ -5135,7 +5146,7 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     for (var, what) in name_vars.into_iter().zip(name_whats) {
         cases.push(refusal_case(
             3,
-            &[(var, s("a-b"))],
+            &[(var, some("a-b"))],
             Single,
             format!("{what} must be letters, digits and underscores: a-b"),
         ));
@@ -5148,14 +5159,14 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     ));
     cases.push(refusal_case(
         5,
-        &[("PULSUS_RETENTION_DAYS", s("0"))],
+        &[("PULSUS_RETENTION_DAYS", some("0"))],
         Single,
         "PULSUS_RETENTION_DAYS must be a whole number of days from 1 to 4294967295: 0",
     ));
     for var in LANDING_VARS {
         cases.push(refusal_case(
             6,
-            &[(var, s("0"))],
+            &[(var, some("0"))],
             Single,
             format!("{var} must be a whole number of hours from 1 to 168: 0"),
         ));
@@ -5163,7 +5174,7 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     for var in DEDUP_VARS {
         cases.push(refusal_case(
             7,
-            &[(var, s("0"))],
+            &[(var, some("0"))],
             Single,
             format!("{var} must be a whole number of blocks from 1 to 1000000: 0"),
         ));
@@ -5189,7 +5200,7 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     ] {
         cases.push(refusal_case(
             row,
-            &[(levels, s(text))],
+            &[(levels, some(text))],
             Single,
             format!("{levels}: {message}"),
         ));
@@ -5220,43 +5231,43 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     ] {
         cases.push(refusal_case(
             row,
-            &[(ranges, s(text))],
+            &[(ranges, some(text))],
             Single,
             format!("{ranges}: {message}"),
         ));
     }
     cases.push(refusal_case(
         21,
-        &[("PULSUS_ROLLUP_COUNTER_BUCKETS", s("1"))],
+        &[("PULSUS_ROLLUP_COUNTER_BUCKETS", some("1"))],
         Single,
         "PULSUS_ROLLUP_COUNTER_BUCKETS: 1 is not a whole number from 2 to 1000",
     ));
     cases.push(refusal_case(
         22,
-        &[("PULSUS_COLD_VOLUME", s("cold"))],
+        &[("PULSUS_COLD_VOLUME", some("cold"))],
         Single,
         "PULSUS_COLD_VOLUME is set and PULSUS_STORAGE_POLICY is not",
     ));
     cases.push(refusal_case(
         23,
         &[
-            ("PULSUS_STORAGE_POLICY", s("p")),
-            ("PULSUS_COLD_VOLUME", s("co-ld")),
+            ("PULSUS_STORAGE_POLICY", some("p")),
+            ("PULSUS_COLD_VOLUME", some("co-ld")),
         ],
         Single,
         "cold_volume must be letters, digits and underscores: co-ld",
     ));
     let tiered = [
-        ("PULSUS_STORAGE_POLICY", s("p")),
-        ("PULSUS_COLD_VOLUME", s("cold")),
+        ("PULSUS_STORAGE_POLICY", some("p")),
+        ("PULSUS_COLD_VOLUME", some("cold")),
     ];
     for var in HOT_DAYS_VARS {
         let mut missing: Vec<(&str, Option<&str>)> = tiered.to_vec();
         let mut over: Vec<(&str, Option<&str>)> = tiered.to_vec();
         for other in HOT_DAYS_VARS {
-            over.push((other, s(if other == var { "31" } else { "2" })));
+            over.push((other, some(if other == var { "31" } else { "2" })));
             if other != var {
-                missing.push((other, s("2")));
+                missing.push((other, some("2")));
             }
         }
         cases.push(refusal_case(
@@ -5267,7 +5278,7 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
         ));
         cases.push(refusal_case(
             25,
-            &[(var, s("2"))],
+            &[(var, some("2"))],
             Single,
             format!("{var} is set and PULSUS_COLD_VOLUME is not"),
         ));
@@ -5281,24 +5292,24 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     let with_cold: Vec<(&str, Option<&str>)> = tiered
         .iter()
         .copied()
-        .chain(HOT_DAYS_VARS.iter().map(|v| (*v, s("2"))))
+        .chain(HOT_DAYS_VARS.iter().map(|v| (*v, some("2"))))
         .collect();
     let keep = "PULSUS_ROLLUP_RETENTION_DAYS";
     let hot = "PULSUS_ROLLUP_HOT_DAYS";
     cases.push(refusal_case(
         27,
-        &[(keep, s(""))],
+        &[(keep, some(""))],
         Single,
         format!("{keep}: an empty item in ''"),
     ));
     cases.push(refusal_case(
         28,
-        &[(keep, s("30"))],
+        &[(keep, some("30"))],
         Single,
         format!("{keep}: 1 items for 4 levels"),
     ));
     let mut hot_empty = with_cold.clone();
-    hot_empty.push((hot, s("")));
+    hot_empty.push((hot, some("")));
     cases.push(refusal_case(
         27,
         &hot_empty,
@@ -5306,7 +5317,7 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
         format!("{hot}: an empty item in ''"),
     ));
     let mut hot_one = with_cold.clone();
-    hot_one.push((hot, s("1")));
+    hot_one.push((hot, some("1")));
     cases.push(refusal_case(
         28,
         &hot_one,
@@ -5315,13 +5326,16 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     ));
     cases.push(refusal_case(
         29,
-        &[(keep, s("29,30,30,30"))],
+        &[(keep, some("29,30,30,30"))],
         Single,
         format!("{keep}: 29 for the 60s level is not a whole number of days from 30 to 4294967295"),
     ));
     cases.push(refusal_case(
         30,
-        &[("PULSUS_RETENTION_DAYS", s("1")), (keep, s("1,1,1,1"))],
+        &[
+            ("PULSUS_RETENTION_DAYS", some("1")),
+            (keep, some("1,1,1,1")),
+        ],
         Single,
         format!(
             "{keep}: 1 for the 60s level is too short: the next level's switch point, 57600 s, \
@@ -5330,12 +5344,12 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     ));
     cases.push(refusal_case(
         31,
-        &[(hot, s("1,1,1,1"))],
+        &[(hot, some("1,1,1,1"))],
         Single,
         format!("{hot} is set and PULSUS_COLD_VOLUME is not"),
     ));
     let mut hot_over = with_cold.clone();
-    hot_over.push((hot, s("31,1,1,1")));
+    hot_over.push((hot, some("31,1,1,1")));
     cases.push(refusal_case(
         32,
         &hot_over,
@@ -5350,7 +5364,7 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     ));
     cases.push(refusal_case(
         34,
-        &[("PULSUS_LOG_ROLLUP_RESOLUTION", s("5ns"))],
+        &[("PULSUS_LOG_ROLLUP_RESOLUTION", some("5ns"))],
         Single,
         format!("{RESOLUTION_REFUSED}5ns"),
     ));
@@ -5409,75 +5423,78 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
     let two: Vec<RefusalCase> = vec![
         refusal_case(
             3,
-            &[("CLICKHOUSE_DB", s("a-b")), ("PULSUS_RETENTION_DAYS", None)],
+            &[
+                ("CLICKHOUSE_DB", some("a-b")),
+                ("PULSUS_RETENTION_DAYS", None),
+            ],
             Single,
             "database must be letters, digits and underscores: a-b",
         ),
         refusal_case(
             5,
-            &[("PULSUS_RETENTION_DAYS", s("0")), (ml, s("0"))],
+            &[("PULSUS_RETENTION_DAYS", some("0")), (ml, some("0"))],
             Single,
             "PULSUS_RETENTION_DAYS must be a whole number of days from 1 to 4294967295: 0",
         ),
         refusal_case(
             6,
-            &[(ml, s("0")), (ll, s("0"))],
+            &[(ml, some("0")), (ll, some("0"))],
             Single,
             format!("{ml} must be a whole number of hours from 1 to 168: 0"),
         ),
         refusal_case(
             6,
-            &[(ll, s("0")), (tl, s("0"))],
+            &[(ll, some("0")), (tl, some("0"))],
             Single,
             format!("{ll} must be a whole number of hours from 1 to 168: 0"),
         ),
         refusal_case(
             6,
-            &[(tl, s("0")), (pl, s("0"))],
+            &[(tl, some("0")), (pl, some("0"))],
             Single,
             format!("{tl} must be a whole number of hours from 1 to 168: 0"),
         ),
         refusal_case(
             6,
-            &[(pl, s("0")), (md, s("0"))],
+            &[(pl, some("0")), (md, some("0"))],
             Single,
             format!("{pl} must be a whole number of hours from 1 to 168: 0"),
         ),
         refusal_case(
             7,
-            &[(md, s("0")), (ld, s("0"))],
+            &[(md, some("0")), (ld, some("0"))],
             Single,
             format!("{md} must be a whole number of blocks from 1 to 1000000: 0"),
         ),
         refusal_case(
             7,
-            &[(ld, s("0")), (td, s("0"))],
+            &[(ld, some("0")), (td, some("0"))],
             Single,
             format!("{ld} must be a whole number of blocks from 1 to 1000000: 0"),
         ),
         refusal_case(
             7,
-            &[(td, s("0")), (pd, s("0"))],
+            &[(td, some("0")), (pd, some("0"))],
             Single,
             format!("{td} must be a whole number of blocks from 1 to 1000000: 0"),
         ),
         refusal_case(
             7,
-            &[(pd, s("0")), (levels, s("7"))],
+            &[(pd, some("0")), (levels, some("7"))],
             Single,
             format!("{pd} must be a whole number of blocks from 1 to 1000000: 0"),
         ),
         refusal_case(
             10,
-            &[(levels, s("7")), (ranges, s("1000000000"))],
+            &[(levels, some("7")), (ranges, some("1000000000"))],
             Single,
             format!("{levels}: 7 does not divide a day (86400)"),
         ),
         refusal_case(
             18,
             &[
-                (ranges, s("3600")),
-                ("PULSUS_ROLLUP_COUNTER_BUCKETS", s("1")),
+                (ranges, some("3600")),
+                ("PULSUS_ROLLUP_COUNTER_BUCKETS", some("1")),
             ],
             Single,
             format!("{ranges}: 1 ranges for 4 levels: give one for each level"),
@@ -5485,29 +5502,29 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
         refusal_case(
             21,
             &[
-                ("PULSUS_ROLLUP_COUNTER_BUCKETS", s("1")),
-                ("PULSUS_COLD_VOLUME", s("cold")),
+                ("PULSUS_ROLLUP_COUNTER_BUCKETS", some("1")),
+                ("PULSUS_COLD_VOLUME", some("cold")),
             ],
             Single,
             "PULSUS_ROLLUP_COUNTER_BUCKETS: 1 is not a whole number from 2 to 1000",
         ),
         refusal_case(
             22,
-            &[("PULSUS_COLD_VOLUME", s("cold"))],
+            &[("PULSUS_COLD_VOLUME", some("cold"))],
             Cluster,
             "PULSUS_COLD_VOLUME is set and PULSUS_STORAGE_POLICY is not",
         ),
         refusal_case(
             33,
-            &[("PULSUS_LOG_ROLLUP_RESOLUTION", s("5ns"))],
+            &[("PULSUS_LOG_ROLLUP_RESOLUTION", some("5ns"))],
             Cluster,
             "--mode cluster needs PULSUS_CLUSTER set to the cluster name",
         ),
         refusal_case(
             34,
             &[
-                ("PULSUS_LOG_ROLLUP_RESOLUTION", s("5ns")),
-                (attrs, s("x.y")),
+                ("PULSUS_LOG_ROLLUP_RESOLUTION", some("5ns")),
+                (attrs, some("x.y")),
             ],
             Single,
             format!("{RESOLUTION_REFUSED}5ns"),
@@ -5830,11 +5847,11 @@ fn a_schema_carries_at_most_eight_levels() {
 }
 
 /// The text of a double-quoted shell or awk string starting at `s[0] == '"'`.
-fn quoted(s: &str) -> Option<(&str, &str)> {
-    let body = s.strip_prefix('"')?;
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let body = text.strip_prefix('"')?;
     let mut escaped = false;
-    for (i, c) in body.char_indices() {
-        match c {
+    for (i, letter) in body.char_indices() {
+        match letter {
             '\\' if !escaped => escaped = true,
             '"' if !escaped => return Some((&body[..i], &body[i + 1..])),
             _ => escaped = false,
@@ -5847,9 +5864,9 @@ fn quoted(s: &str) -> Option<(&str, &str)> {
 fn templated(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '$' {
-            out.push(c);
+    while let Some(letter) = chars.next() {
+        if letter != '$' {
+            out.push(letter);
             continue;
         }
         let name: String = match chars.peek() {
@@ -5861,9 +5878,9 @@ fn templated(text: &str) -> String {
             Some(d) if d.is_ascii_digit() => chars.next().into_iter().collect(),
             _ => {
                 let mut name = String::new();
-                while let Some(c) = chars.peek() {
-                    if c.is_ascii_alphanumeric() || *c == '_' {
-                        name.push(*c);
+                while let Some(next_letter) = chars.peek() {
+                    if next_letter.is_ascii_alphanumeric() || *next_letter == '_' {
+                        name.push(*next_letter);
                         chars.next();
                     } else {
                         break;
@@ -6132,8 +6149,8 @@ fn refusing_stub() -> (
                     break;
                 }
                 let lower = line.to_ascii_lowercase();
-                if let Some(v) = lower.strip_prefix("content-length:") {
-                    length = v.trim().parse().unwrap_or(0);
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
                 }
                 if lower.starts_with("authorization:") {
                     auth = line["authorization:".len()..].trim().to_string();
@@ -6145,8 +6162,8 @@ fn refusing_stub() -> (
             let mut body = vec![0; length];
             let _ = reader.read_exact(&mut body);
             seen.lock().unwrap().push(auth);
-            let n = count.fetch_add(1, Ordering::SeqCst);
-            let (status, body) = if n == 0 {
+            let earlier = count.fetch_add(1, Ordering::SeqCst);
+            let (status, body) = if earlier == 0 {
                 ("200 OK", "1\n")
             } else {
                 ("500 Internal Server Error", "boom")
@@ -6199,15 +6216,15 @@ fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
-        let b = [
+        let three = [
             chunk[0],
             *chunk.get(1).unwrap_or(&0),
             *chunk.get(2).unwrap_or(&0),
         ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let bits = (u32::from(three[0]) << 16) | (u32::from(three[1]) << 8) | u32::from(three[2]);
         for i in 0..4 {
             if i <= chunk.len() {
-                out.push(ABC[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                out.push(ABC[((bits >> (18 - 6 * i)) & 63) as usize] as char);
             } else {
                 out.push('=');
             }
@@ -6254,8 +6271,8 @@ fn the_credential_is_sent_as_written() {
 
 /// The numeric values of an A7 scalar between `lo` and `hi`; `None` unsets.
 fn scalar_values(lo: u64, hi: u64) -> Vec<Option<String>> {
-    let mut v: Vec<Option<String>> = vec![None];
-    for s in [
+    let mut cases_of: Vec<Option<String>> = vec![None];
+    for text in [
         String::new(),
         "0".into(),
         "00".into(),
@@ -6273,22 +6290,22 @@ fn scalar_values(lo: u64, hi: u64) -> Vec<Option<String>> {
         "1.0".into(),
         "1234567890123456789012345".into(),
     ] {
-        v.push(Some(s));
+        cases_of.push(Some(text));
     }
-    v
+    cases_of
 }
 
-/// Every list of `0..=n` items from `items`, joined with `,`.
-fn lists(items: &[&str], n: usize) -> Vec<String> {
+/// Every list of `0..=longest` items from `items`, joined with `,`.
+fn lists(items: &[&str], longest: usize) -> Vec<String> {
     let mut all = vec![Vec::<&str>::new()];
     let mut last = vec![Vec::<&str>::new()];
-    for _ in 0..n {
+    for _ in 0..longest {
         let mut next = Vec::new();
-        for l in &last {
+        for shorter in &last {
             for item in items {
-                let mut l = l.clone();
-                l.push(item);
-                next.push(l);
+                let mut longer = shorter.clone();
+                longer.push(item);
+                next.push(longer);
             }
         }
         all.extend(next.iter().cloned());
@@ -6325,18 +6342,18 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
         cases.push(one("PULSUS_ROLLUP_COUNTER_BUCKETS", v));
     }
     for var in HOT_DAYS_VARS {
-        for v in scalar_values(1, 30) {
-            let mut c = set(&[
+        for value in scalar_values(1, 30) {
+            let mut case = set(&[
                 ("PULSUS_STORAGE_POLICY", "p"),
                 ("PULSUS_COLD_VOLUME", "cold"),
             ]);
             for other in HOT_DAYS_VARS {
                 if other != var {
-                    c.push((other.to_string(), Some("2".to_string())));
+                    case.push((other.to_string(), Some("2".to_string())));
                 }
             }
-            c.push((var.to_string(), v));
-            cases.push(c);
+            case.push((var.to_string(), value));
+            cases.push(case);
         }
     }
     let names = [
@@ -6357,8 +6374,8 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
         "PULSUS_STORAGE_POLICY",
         "PULSUS_COLD_VOLUME",
     ] {
-        for v in names.iter().map(|n| Some(n.clone())).chain([None]) {
-            let mut c = if var == "PULSUS_COLD_VOLUME" {
+        for value in names.iter().map(|n| Some(n.clone())).chain([None]) {
+            let mut case = if var == "PULSUS_COLD_VOLUME" {
                 set(&[
                     ("PULSUS_STORAGE_POLICY", "p"),
                     ("PULSUS_METRICS_HOT_DAYS", "2"),
@@ -6369,12 +6386,12 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
             } else {
                 Vec::new()
             };
-            c.push((var.to_string(), v));
-            cases.push(c);
+            case.push((var.to_string(), value));
+            cases.push(case);
         }
     }
     let mut resolutions: Vec<Option<String>> = vec![None];
-    for r in [
+    for resolution in [
         "",
         "1ms",
         "5s",
@@ -6405,7 +6422,7 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
         " 5s",
         "5s ",
     ] {
-        resolutions.push(Some(r.to_string()));
+        resolutions.push(Some(resolution.to_string()));
     }
     for v in resolutions {
         cases.push(one("PULSUS_LOG_ROLLUP_RESOLUTION", v));
@@ -6465,14 +6482,14 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
         ] {
             for list in pairs(items) {
                 for tiered in [false, true] {
-                    let mut c = set(&[
+                    let mut case = set(&[
                         ("PULSUS_RETENTION_DAYS", retention),
                         ("PULSUS_ROLLUP_LEVELS", "60,720"),
                         ("PULSUS_ROLLUP_RANGES", "3600,86400"),
                         (var, list.as_str()),
                     ]);
                     if tiered {
-                        c.extend(set(&[
+                        case.extend(set(&[
                             ("PULSUS_STORAGE_POLICY", "p"),
                             ("PULSUS_COLD_VOLUME", "cold"),
                             ("PULSUS_METRICS_HOT_DAYS", hot),
@@ -6481,7 +6498,7 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
                             ("PULSUS_PROFILES_HOT_DAYS", hot),
                         ]));
                     }
-                    cases.push(c);
+                    cases.push(case);
                 }
             }
         }
@@ -6500,9 +6517,9 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
     ];
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let mut attr_lists = lists(&key_refs, 2);
-    for n in [15, 16, 17] {
+    for count in [15, 16, 17] {
         attr_lists.push(
-            (1..=n)
+            (1..=count)
                 .map(|i| format!("span.a{i}"))
                 .collect::<Vec<_>>()
                 .join(","),
@@ -6642,16 +6659,16 @@ fn grammar_boundaries() -> Vec<(bool, String, Vec<String>)> {
 }
 
 /// A resolution as a `Duration`, worked out here rather than by the parser.
-fn resolution_of(v: &str) -> Duration {
-    let digits: String = v.chars().take_while(char::is_ascii_digit).collect();
-    let n: u64 = digits.parse().expect("digits");
-    match &v[digits.len()..] {
-        "ms" => Duration::from_millis(n),
-        "s" => Duration::from_secs(n),
-        "m" => Duration::from_secs(n * 60),
-        "h" => Duration::from_secs(n * 3600),
-        "d" => Duration::from_secs(n * 86_400),
-        "w" => Duration::from_secs(n * 604_800),
+fn resolution_of(text: &str) -> Duration {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    let count: u64 = digits.parse().expect("digits");
+    match &text[digits.len()..] {
+        "ms" => Duration::from_millis(count),
+        "s" => Duration::from_secs(count),
+        "m" => Duration::from_secs(count * 60),
+        "h" => Duration::from_secs(count * 3600),
+        "d" => Duration::from_secs(count * 86_400),
+        "w" => Duration::from_secs(count * 604_800),
         unit => panic!("unit {unit}"),
     }
 }
@@ -6663,13 +6680,17 @@ fn resolution_of(v: &str) -> Duration {
 fn the_script_the_crate_and_the_parsers_hold_the_documented_boundaries() {
     let rows = grammar_boundaries();
     for (accepted, grammar, values) in rows {
-        for v in values {
+        for value in values {
             let checks: Vec<(&str, String)> = if grammar == "dedup window" {
-                let parsed = pulsus_config::parse_dedup_window(&v);
+                let parsed = pulsus_config::parse_dedup_window(&value);
                 if accepted {
-                    assert_eq!(parsed, Some(v.parse::<u64>().unwrap()), "{v:?}: the parser");
+                    assert_eq!(
+                        parsed,
+                        Some(value.parse::<u64>().unwrap()),
+                        "{value:?}: the parser"
+                    );
                 } else {
-                    assert_eq!(parsed, None, "{v:?}: the parser");
+                    assert_eq!(parsed, None, "{value:?}: the parser");
                 }
                 DEDUP_VARS
                     .iter()
@@ -6677,39 +6698,39 @@ fn the_script_the_crate_and_the_parsers_hold_the_documented_boundaries() {
                         (
                             *var,
                             format!(
-                                "{var} must be a whole number of blocks from 1 to 1000000: {v}"
+                                "{var} must be a whole number of blocks from 1 to 1000000: {value}"
                             ),
                         )
                     })
                     .collect()
             } else {
-                let parsed = pulsus_config::parse_log_rollup_resolution(&v);
+                let parsed = pulsus_config::parse_log_rollup_resolution(&value);
                 if accepted {
-                    assert_eq!(parsed, Some(resolution_of(&v)), "{v:?}: the parser");
+                    assert_eq!(parsed, Some(resolution_of(&value)), "{value:?}: the parser");
                 } else {
-                    assert_eq!(parsed, None, "{v:?}: the parser");
+                    assert_eq!(parsed, None, "{value:?}: the parser");
                 }
                 vec![(
                     "PULSUS_LOG_ROLLUP_RESOLUTION",
-                    format!("{RESOLUTION_REFUSED}{v}"),
+                    format!("{RESOLUTION_REFUSED}{value}"),
                 )]
             };
             let row = if grammar == "dedup window" { 7 } else { 34 };
             for (var, refusal) in checks {
-                let vars = [("PULSUS_RETENTION_DAYS", "30"), (var, v.as_str())];
+                let vars = [("PULSUS_RETENTION_DAYS", "30"), (var, value.as_str())];
                 let (code, out, err) = script_clean(&vars, &["--mode", "single"]);
                 let map: std::collections::BTreeMap<&str, &str> = vars.iter().copied().collect();
                 let from_crate = ctx_from_vars(&map, Some(SchemaMode::Single));
                 if accepted {
-                    assert_eq!(code, Some(0), "{var}={v:?}: the script ({err})");
+                    assert_eq!(code, Some(0), "{var}={value:?}: the script ({err})");
                     let ctx = from_crate
-                        .unwrap_or_else(|e| panic!("{var}={v:?}: ctx_from_vars refused: {e}"));
+                        .unwrap_or_else(|e| panic!("{var}={value:?}: ctx_from_vars refused: {e}"));
                     assert!(
                         rendered(&ctx).as_bytes() == out.as_slice(),
-                        "{var}={v:?}: the renders"
+                        "{var}={value:?}: the renders"
                     );
                     if grammar == "dedup window" {
-                        let n: u64 = v.parse().unwrap();
+                        let count: u64 = value.parse().unwrap();
                         let got = [
                             ctx.metrics_dedup_window,
                             ctx.log_dedup_window,
@@ -6717,21 +6738,21 @@ fn the_script_the_crate_and_the_parsers_hold_the_documented_boundaries() {
                             ctx.profile_dedup_window,
                         ];
                         let at = DEDUP_VARS.iter().position(|d| *d == var).unwrap();
-                        assert_eq!(got[at], n, "{var}={v:?}: the context's window");
+                        assert_eq!(got[at], count, "{var}={value:?}: the context's window");
                     } else {
-                        assert_eq!(ctx.log_rollup, resolution_of(&v), "{var}={v:?}");
+                        assert_eq!(ctx.log_rollup, resolution_of(&value), "{var}={value:?}");
                     }
                 } else {
-                    assert_eq!(code, Some(2), "{var}={v:?}: the script's exit ({err})");
+                    assert_eq!(code, Some(2), "{var}={value:?}: the script's exit ({err})");
                     assert_eq!(
                         script_message(&err),
                         Some(refusal.clone()),
-                        "{var}={v:?}: the script's message"
+                        "{var}={value:?}: the script's message"
                     );
                     assert_eq!(
                         from_crate.map(|_| ()),
                         Err(refusal.clone()),
-                        "{var}={v:?}: ctx_from_vars"
+                        "{var}={value:?}: ctx_from_vars"
                     );
                     assert!(
                         matches_template(&refusal, refusal_row(row)),
@@ -6757,7 +6778,7 @@ const B_API_PARAGRAPH: &str = r##"**How a log, trace, profiles or metrics push i
 | a repeat the writer's suppression index recognises (above) | none | the original push's answer, once the original's batch has settled |
 | a push whose rows cannot be reserved in the queue | none | `429` |
 
-A synchronous push is answered once its batch's insert has settled, up to one window later than it would be alone; one sent with `X-Pulsus-Async: 1` is answered `202` once admitted, but for the partly failing log push above. Every row of a batch carries its first push's receive time, so on a cluster a log, trace or profiles batch is one block on one shard, and the writer's resend of it, under the batch's token, reaches the same shard. A batch takes its oldest push's 120 s landing deadline, so a push in a batch can end, sent or not, at an older push's deadline. With `PULSUS_LANDING_BATCH_MS=0` every push is its own batch. A batch holding one metrics samples insert is sent under that insert's own token (below); a larger one under a token minted for it."##;
+A synchronous push is answered once its batch's insert has settled, up to one window later than it would be alone; one sent with `X-Pulsus-Async: 1` gets the asynchronous answer once admitted, but for the partly failing log push above. Every row of a batch carries its first push's receive time, so on a cluster a log, trace or profiles batch is one block on one shard, and the writer's resend of it, under the batch's token, reaches the same shard. A batch takes its oldest push's 120 s landing deadline, so a push in a batch can end, sent or not, at an older push's deadline. With `PULSUS_LANDING_BATCH_MS=0` every push is its own batch. A batch holding one metrics samples insert is sent under that insert's own token (below); a larger one under a token minted for it."##;
 
 /// Plan B §7's new `docs/configuration.md` row.
 const B_CONF_ROW: &str = r##"| `PULSUS_LANDING_BATCH_MS` | `1000` | how long a landing worker keeps adding queued log, trace, profiles or metrics pushes to the insert it is forming. A batch closes at the first of: this long after its first push was taken; the next push would bring its rows to the signal's `PULSUS_*_LANDING_MAX_ROWS`, its estimate above `PULSUS_BATCH_BYTES`, or its inclusive UTC-date span above `100` days; at once when one of its pushes would otherwise reach its 120 s landing budget; shutdown. Every push of a batch shares its outcome ([api.md §1.0](api.md)). A metrics batch waits for a second push at most `min(this, 300 ms)` after its first push is taken; when it waits at all is in [api.md §1.0](api.md). `0` sends every push as its own insert. Accepted range `0..=10000` ms |"##;
@@ -6779,7 +6800,7 @@ const B_EDITS: &[(&str, &str, &str)] = &[
     (
         "api.md",
         r##"`1` = enqueue and return `202`; `0` = confirm flush (default from config)"##,
-        r##"`1` = answer `202` once admitted: accepted, not stored — except a log push some of whose streams fail their label checks, which is answered `400` (§1.0). A log, trace or profiles push is then held in memory until its batch's insert settles — its wait in the queue, up to `PULSUS_LANDING_BATCH_MS` while its batch forms, then the insert and its resends, within 120 s of the admission of its batch's oldest push — and a process that ends without its drain loses it until that insert's first attempt is sent; a failure is reported to nobody. `0` = answer once the insert that answers the push has settled (§1.0) (default from config)"##,
+        r##"`1` = give the **asynchronous answer** once admitted: `202`, but `200` on the push route of §8.2's profile receiver and `OK` over gRPC. It means accepted, not stored — except a log push some of whose streams fail their label checks, which is answered `400` (§1.0). A log, trace or profiles push is then held in memory until its batch's insert settles — its wait in the queue, up to `PULSUS_LANDING_BATCH_MS` while its batch forms, then the insert and its resends, within 120 s of the admission of its batch's oldest push — and a process that ends without its drain loses it until that insert's first attempt is sent; a failure is reported to nobody. `0` = answer once the insert that answers the push has settled (§1.0) (default from config)"##,
     ),
     (
         "api.md",
@@ -6864,7 +6885,7 @@ fn the_documents_say_how_a_log_or_trace_push_is_batched() {
     let api = doc("api.md");
     let before = doc_line(
         "api.md",
-        "**A synchronous log push can be answered `500` after part of it is stored.**",
+        "**A synchronous log push can be answered `500`, or `503` on §1.1's routes, after part of it is stored.**",
     );
     assert!(
         api.contains(&format!("{before}\n\n{B_API_PARAGRAPH}\n")),
@@ -6965,10 +6986,10 @@ fn the_profile_landing_upload_columns_carry_defaults() {
             .lines()
             .map(str::trim)
             .filter(|l| l.contains(" DEFAULT "))
-            .map(|l| {
-                let name = l.split_whitespace().next().unwrap_or("").to_string();
-                let from = l.find("DEFAULT ").expect("contains DEFAULT");
-                let rest = &l[from..];
+            .map(|line| {
+                let name = line.split_whitespace().next().unwrap_or("").to_string();
+                let from = line.find("DEFAULT ").expect("contains DEFAULT");
+                let rest = &line[from..];
                 let end = rest
                     .find(" CODEC(")
                     .unwrap_or_else(|| rest.trim_end_matches(',').len());
@@ -6998,14 +7019,14 @@ fn every_table_keeps_replaced_parts_sixty_seconds_and_flushes_what_it_merges_and
                          min_compressed_bytes_to_fsync_after_fetch = 1, ";
     for (what, ctx) in [("single-node", single()), ("clustered", clustered())] {
         let mut tables = 0;
-        for s in rendered_statements(&ctx) {
-            let is_wrapper = s.contains("ENGINE = Distributed(");
-            let is_table = s.trim_start().starts_with("CREATE TABLE") && !is_wrapper;
+        for statement in rendered_statements(&ctx) {
+            let is_wrapper = statement.contains("ENGINE = Distributed(");
+            let is_table = statement.trim_start().starts_with("CREATE TABLE") && !is_wrapper;
             if is_table {
                 assert_eq!(
-                    s.matches(TUPLE).count(),
+                    statement.matches(TUPLE).count(),
                     1,
-                    "{what}: a table without the replaced-parts settings once: {s}"
+                    "{what}: a table without the replaced-parts settings once: {statement}"
                 );
                 tables += 1;
             } else {
@@ -7015,19 +7036,19 @@ fn every_table_keeps_replaced_parts_sixty_seconds_and_flushes_what_it_merges_and
                     "fsync_after_fetch",
                 ] {
                     assert!(
-                        !s.contains(name),
-                        "{what}: {name} reached a wrapper or a view: {s}"
+                        !statement.contains(name),
+                        "{what}: {name} reached a wrapper or a view: {statement}"
                     );
                 }
             }
             assert!(
-                !s.contains("fsync_part_directory"),
-                "{what}: a statement flushes a part's directory: {s}"
+                !statement.contains("fsync_part_directory"),
+                "{what}: a statement flushes a part's directory: {statement}"
             );
-            if s.contains("fsync_after_insert") {
+            if statement.contains("fsync_after_insert") {
                 assert!(
                     is_wrapper,
-                    "{what}: fsync_after_insert outside a wrapper: {s}"
+                    "{what}: fsync_after_insert outside a wrapper: {statement}"
                 );
             }
         }
