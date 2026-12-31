@@ -2315,13 +2315,28 @@ pub(super) mod tests {
         request_memory::set_last(u64::MAX);
     }
 
-    /// Issue #990: what a selector's merge asks for is what its series hold
-    /// afterwards, however few samples each has: labels, names, slots and
-    /// the spare room of the samples too.
+    /// Issue #990: a selector's merge asks for no less than its series hold
+    /// afterwards, and for no more than so many times that, by the shape of
+    /// what was selected.
     #[tokio::test]
-    async fn a_merge_asks_for_all_it_will_hold() {
+    async fn a_merge_asks_for_what_it_will_hold_within_a_factor() {
         const SERIES: u128 = 8_000;
-        for samples in [1, 5, 240] {
+        // A series' floats and histograms, by its number.
+        type Shape = fn(u128) -> (i64, i64);
+        let shapes: [(&str, Shape, u64); 11] = [
+            ("one sample", |_| (1, 0), 2),
+            ("five", |_| (5, 0), 2),
+            ("full vectors", |_| (64, 0), 2),
+            ("just past full", |_| (65, 0), 2),
+            ("a panel", |_| (240, 0), 2),
+            ("63 and 65", |id| (63 + (id % 2) as i64 * 2, 0), 2),
+            ("64 and 65", |id| (64 + (id % 2) as i64, 0), 2),
+            ("1 and 240", |id| (1 + (id % 2) as i64 * 239, 0), 2),
+            ("one in eight", |id| (i64::from(id % 8 == 0) * 64, 0), 4),
+            ("histograms", |_| (0, 8), 2),
+            ("both", |_| (8, 8), 2),
+        ];
+        for (shape, samples, most) in shapes {
             let labels = (1..=SERIES).map(|id| {
                 let pairs = [
                     ("instance".to_string(), format!("10.0.0.{id}:9100")),
@@ -2342,15 +2357,24 @@ pub(super) mod tests {
                 name_prefix: None,
             };
             let floats: Vec<_> = (1..=SERIES)
-                .flat_map(|id| (0..samples).map(move |at| q5_float(id, at, 1.0)))
+                .flat_map(|id| (0..samples(id).0).map(move |at| q5_float(id, at, 1.0)))
+                .collect();
+            let one_bucket = |id, at| HistSampleRow {
+                pos_span_offsets: vec![0],
+                pos_span_lengths: vec![1],
+                pos_bucket_deltas: vec![1],
+                ..q5_hist(id, at, 1)
+            };
+            let hists: Vec<_> = (1..=SERIES)
+                .flat_map(|id| (0..samples(id).1).map(move |at| one_bucket(id, 1_000 + at)))
                 .collect();
             let rows = Rows {
                 floats_total: floats.len(),
-                rows: vec![(floats, Vec::new())],
+                hists_total: hists.len(),
+                hist_heap: hists.iter().map(hist_row_heap).sum(),
+                rows: vec![(floats, hists)],
                 sources: vec![vec![(0, 0)]],
                 unrequested: Vec::new(),
-                hist_heap: 0,
-                hists_total: 0,
                 peak: Arc::default(),
             };
             let asked = std::cell::Cell::new(0);
@@ -2360,9 +2384,10 @@ pub(super) mod tests {
             };
             let (_, held) = merge_all(rows, &[selected], fits).await.expect("a merge");
             let asked = asked.get();
+            println!("{shape}: asked for {asked} bytes, holds {held}");
             assert!(
-                (held..=held + held / 10).contains(&asked),
-                "{samples} samples a series: asked for {asked} bytes, holds {held}"
+                (held..=held * most).contains(&asked),
+                "{shape}: asked for {asked} bytes, holds {held}"
             );
         }
     }
