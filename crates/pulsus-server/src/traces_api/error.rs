@@ -196,68 +196,68 @@ pub(crate) enum ApiError {
 }
 
 impl From<TraceIdError> for ApiError {
-    fn from(e: TraceIdError) -> Self {
-        ApiError::Param(e)
+    fn from(error: TraceIdError) -> Self {
+        ApiError::Param(error)
     }
 }
 
 impl From<SearchParamError> for ApiError {
-    fn from(e: SearchParamError) -> Self {
-        ApiError::SearchParam(e)
+    fn from(error: SearchParamError) -> Self {
+        ApiError::SearchParam(error)
     }
 }
 
 impl From<super::querytext::QueryTextError> for ApiError {
-    fn from(e: super::querytext::QueryTextError) -> Self {
-        ApiError::QueryText(e)
+    fn from(error: super::querytext::QueryTextError) -> Self {
+        ApiError::QueryText(error)
     }
 }
 
 impl From<MetricsParamError> for ApiError {
-    fn from(e: MetricsParamError) -> Self {
-        ApiError::MetricsParam(e)
+    fn from(error: MetricsParamError) -> Self {
+        ApiError::MetricsParam(error)
     }
 }
 
 impl From<GraphParamError> for ApiError {
-    fn from(e: GraphParamError) -> Self {
-        ApiError::GraphParam(e)
+    fn from(error: GraphParamError) -> Self {
+        ApiError::GraphParam(error)
     }
 }
 
 impl From<LegacyError> for ApiError {
-    fn from(e: LegacyError) -> Self {
-        ApiError::Legacy(e)
+    fn from(error: LegacyError) -> Self {
+        ApiError::Legacy(error)
     }
 }
 
 impl From<TagsParamError> for ApiError {
-    fn from(e: TagsParamError) -> Self {
-        ApiError::TagsParam(e)
+    fn from(error: TagsParamError) -> Self {
+        ApiError::TagsParam(error)
     }
 }
 
 impl From<TagPathError> for ApiError {
-    fn from(e: TagPathError) -> Self {
-        ApiError::TagPath(e)
+    fn from(error: TagPathError) -> Self {
+        ApiError::TagPath(error)
     }
 }
 
 impl From<RangeParamError> for ApiError {
-    fn from(e: RangeParamError) -> Self {
-        ApiError::RangeParam(e)
+    fn from(error: RangeParamError) -> Self {
+        ApiError::RangeParam(error)
     }
 }
 
 impl From<ReadError> for ApiError {
-    fn from(e: ReadError) -> Self {
-        ApiError::Read(e)
+    fn from(error: ReadError) -> Self {
+        ApiError::Read(error)
     }
 }
 
 impl From<AssembleError> for ApiError {
-    fn from(e: AssembleError) -> Self {
-        ApiError::Assemble(e)
+    fn from(error: AssembleError) -> Self {
+        ApiError::Assemble(error)
     }
 }
 
@@ -364,20 +364,22 @@ impl IntoResponse for ApiError {
 /// LogQL/PromQL spans, offsets into query texts this surface never
 /// receives. That this is a decision and not an omission is asserted in
 /// `a_logql_parse_error_body_is_the_inner_error_and_nothing_added`.
-fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
-    match e {
+fn read_error_parts(error: &ReadError) -> (StatusCode, String) {
+    match error {
         // A bounded-response rejection (docs/api.md §4.2-§4.4). Pinned by
         // `query_too_broad_maps_to_422`.
-        ReadError::QueryTooBroad(_) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        ReadError::QueryTooBroad(_) => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
         // The engine declined a well-formed query: a bounded-response
         // rejection, never a server fault — the too-broad class docs/api.md
         // §4.2/§4.3/§4.4 documents on 422. Pinned by
         // `a_metrics_engine_decline_maps_to_422_not_500`.
         ReadError::NamelessSelectorUnresolvable { .. }
         | ReadError::HistogramResultUnsupported
-        | ReadError::RecentMemoryLimit { .. } => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
+        | ReadError::RecentMemoryLimit { .. } => {
+            (StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+        }
         // A malformed query is the client's error (issue #240).
-        // `Display` is transparent, so `e.to_string()` is the body,
+        // `Display` is transparent, so `error.to_string()` is the body,
         // undecorated — pinned by
         // `read_error_pipeline_invalid_body_is_the_reason_exactly_once`.
         //
@@ -387,7 +389,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         // operand under `!`), and the divergence is pinned end to end by
         // `traces_search_live::
         // negation_demands_a_boolean_where_truthiness_tolerates_a_string`.
-        ReadError::PipelineInvalid { .. } => (StatusCode::BAD_REQUEST, e.to_string()),
+        ReadError::PipelineInvalid { .. } => (StatusCode::BAD_REQUEST, error.to_string()),
         // NOT a malformed request — which is why it is split out of the
         // uniform 400 below. A cancelled evaluation means the awaiting
         // request future was already dropped: a client disconnect, or the
@@ -397,7 +399,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         // (docs/api.md §4.1-§4.3). Pinned by
         // `a_cancelled_promql_evaluation_maps_to_408_not_400`.
         ReadError::Promql(pulsus_promql::PromqlError::Cancelled) => {
-            (StatusCode::REQUEST_TIMEOUT, e.to_string())
+            (StatusCode::REQUEST_TIMEOUT, error.to_string())
         }
         // A malformed or out-of-domain client query is 400, never a 500
         // that blames the database for it — uniformly, the remaining
@@ -421,12 +423,14 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         | ReadError::DurationOutOfRange { .. }
         | ReadError::QuerySpanTooLong { .. }
         | ReadError::MetricPipelineError { .. }
-        | ReadError::PipelineUnsupportedInMetric { .. } => (StatusCode::BAD_REQUEST, e.to_string()),
+        | ReadError::PipelineUnsupportedInMetric { .. } => {
+            (StatusCode::BAD_REQUEST, error.to_string())
+        }
         // A `metric_hist_samples` row that cannot rebuild a histogram is
         // our data-integrity defect, not the request's — a genuine 500.
         // Pinned by `a_histogram_decode_failure_stays_500`.
         ReadError::HistogramDecode(_) | ReadError::Contract(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
         // The INNERS are enumerated rather than left on a `_` so a new
         // `ChError` variant is a decision here too — do not collapse this
@@ -435,7 +439,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         // by-product of making the match total, and is held meanwhile by
         // `read_clickhouse_connect_error_still_maps_to_500`.
         ReadError::Clickhouse(ch) => match ch {
-            ChError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, e.to_string()),
+            ChError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, error.to_string()),
             ChError::Connect(_)
             | ChError::Io(_)
             | ChError::Server { .. }
@@ -444,7 +448,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
             | ChError::InsertUncertain(_)
             | ChError::NotSent
             // Issue #989 step P3a: the engine's defect, as in the PromQL API.
-            | ChError::TableQueryTooLong { .. } => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            | ChError::TableQueryTooLong { .. } => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         },
     }
 }
@@ -1084,6 +1088,16 @@ mod tests {
                 }),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 r#"metrics range resolves 12000 buckets, exceeding the 11000-point cap"#,
+                None,
+            ),
+            (
+                "Plan(TooManyOperators)",
+                ApiError::Plan(pulsus_read::TracePlanError::TooManyOperators {
+                    count: 17,
+                    cap: 16,
+                }),
+                StatusCode::BAD_REQUEST,
+                r#"the search joins its spansets with 17 operators, more than the 16 allowed"#,
                 None,
             ),
             (

@@ -27,8 +27,9 @@ impl TraceEngine {
 
     /// Runs `stmt`'s top-K over the newest 5 minutes of the window, then
     /// 10, then 20, while the slice holds fewer than `limit` traces and
-    /// its density says doubling is cheaper than the window: `n * k >=
-    /// 2 * limit`, `k` the slices of the current width the window holds.
+    /// its density says doubling is cheaper than the window: `row_count *
+    /// slice_count >= 2 * limit`, `slice_count` the slices of the current
+    /// width the window holds.
     /// `Some` is a slice's answer; `None` means the whole-window statement
     /// answers, and its `search_statement` stage is pushed. A slice's
     /// demand is the request's `400`. The trace-level statement (issue #601
@@ -72,8 +73,8 @@ impl TraceEngine {
                 Err(ReadError::QueryTooBroad(_)) => break,
                 Err(e) => return Err(read_error(e, &self.config)),
             };
-            let n = rows.len() as u64;
-            if n >= limit {
+            let row_count = rows.len() as u64;
+            if row_count >= limit {
                 return rows
                     .decode(&sliced, request.limit, &mut budget, self.config.max_series)
                     .map(Some);
@@ -81,11 +82,11 @@ impl TraceEngine {
             drop(rows);
             budget.release(charged);
             charged = 0;
-            let k = u64::try_from((window_ns + len - 1) / len).unwrap_or(u64::MAX);
+            let slice_count = u64::try_from((window_ns + len - 1) / len).unwrap_or(u64::MAX);
             // Issue #594 part 2: a statement that reads the nested-set
             // numbering keeps doubling, its whole-window statement numbering
             // every trace of the window.
-            if n.saturating_mul(k) < 2 * limit && !stmt.reads_numbering() {
+            if row_count.saturating_mul(slice_count) < 2 * limit && !stmt.reads_numbering() {
                 break;
             }
             len = len.saturating_mul(2);
@@ -97,9 +98,9 @@ impl TraceEngine {
     }
 }
 
-/// The demand of `stmt`'s that `e` carries, when `e` is `Code: 395`.
-fn demand_of<'a>(stmt: &'a SearchStatement, e: &ReadError) -> Option<&'a String> {
-    match e {
+/// The demand of `stmt`'s that `error` carries, when it is `Code: 395`.
+fn demand_of<'a>(stmt: &'a SearchStatement, error: &ReadError) -> Option<&'a String> {
+    match error {
         ReadError::Clickhouse(ChError::Server { code: 395, message }) => {
             stmt.demands().iter().find(|d| message.contains(d.as_str()))
         }
@@ -113,18 +114,18 @@ fn demand_of<'a>(stmt: &'a SearchStatement, e: &ReadError) -> Option<&'a String>
 /// it.
 pub(super) fn statement_error(
     stmt: &SearchStatement,
-    e: ReadError,
+    error: ReadError,
     config: &TraceReadConfig,
 ) -> ReadError {
-    if let Some(d) = demand_of(stmt, &e) {
+    if let Some(d) = demand_of(stmt, &error) {
         return ReadError::PipelineInvalid { reason: d.clone() };
     }
-    read_error(e, config)
+    read_error(error, config)
 }
 
 /// A statement's ClickHouse error as the trace read path maps it.
-pub(super) fn read_error(e: ReadError, config: &TraceReadConfig) -> ReadError {
-    match e {
+pub(super) fn read_error(error: ReadError, config: &TraceReadConfig) -> ReadError {
+    match error {
         ReadError::Clickhouse(e) => map_trace_read_error(e, config),
         other => other,
     }
@@ -178,20 +179,17 @@ impl StatementRows {
 }
 
 impl TraceEngine {
-    /// Issues `stmt` once with [`Self::statement_settings`] (and a climb's
-    /// depth bound), collecting its rows against `budget`. A ClickHouse
-    /// error comes back as it came, for [`statement_error`]; a statement
-    /// the dispatcher's checks refused comes back `Unsent` (issue #914).
+    /// Issues `stmt` once with [`Self::statement_settings`], collecting its
+    /// rows against `budget`. A ClickHouse error comes back as it came, for
+    /// [`statement_error`]; a statement the dispatcher's checks refused
+    /// comes back `Unsent` (issue #914).
     pub(super) async fn statement_rows(
         &self,
         stmt: &SearchStatement,
         budget: &mut ByteBudget,
         charged: &mut usize,
     ) -> Result<StatementRows, StatementError> {
-        let mut settings = self.statement_settings(stmt);
-        if let Some(depth) = stmt.climb_depth() {
-            settings = settings.set("max_recursive_cte_evaluation_depth", u64::from(depth) + 1);
-        }
+        let settings = self.statement_settings(stmt);
         if stmt.grouping().is_some() {
             self.collect_rows_charged::<SearchGroupedRow, _>(
                 stmt.sql(),
@@ -279,9 +277,9 @@ mod tests {
             (false, true, None),
             (false, false, None),
         ] {
-            let s = product_mode(QuerySettings::new(), distributed, numbered);
+            let settings = product_mode(QuerySettings::new(), distributed, numbered);
             assert_eq!(
-                s.get("distributed_product_mode"),
+                settings.get("distributed_product_mode"),
                 want,
                 "distributed {distributed}, numbered {numbered}"
             );
@@ -305,7 +303,7 @@ mod tests {
             distributed: false,
             skip_unavailable_shards: false,
         };
-        for (q, want) in [
+        for (query, want) in [
             ("{ status = error }", None),
             ("{ status = error } | count() > 1", None),
             ("{ nestedSetParent > 0 }", Some("1")),
@@ -316,7 +314,7 @@ mod tests {
                 end_ns: 1_700_003_600_000_000_000,
                 limit: 20,
                 spss: 3,
-                query: pulsus_traceql::parse(q).expect("parses"),
+                query: pulsus_traceql::parse(query).expect("parses"),
             };
             let stmt = crate::traces::spans::search::plan_statement_sliced(
                 crate::traces::tenant_scope::empty_term(),
@@ -328,11 +326,11 @@ mod tests {
                 &[],
                 None,
             )
-            .unwrap_or_else(|e| panic!("{q}: {e}"));
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
             assert_eq!(
                 search_statement_settings(&cfg, &stmt).get("final"),
                 want,
-                "{q}"
+                "{query}"
             );
         }
     }
@@ -356,7 +354,7 @@ mod tests {
         // `(q, PREWHERE order, short-circuit order)`. A statement whose
         // relations all climb (`>>`, `<<`) keeps every refusal with PREWHERE
         // reordering allowed, so only the short-circuit order is pinned.
-        for (q, prewhere, short_circuit) in [
+        for (query, prewhere, short_circuit) in [
             ("{ !span.x }", Some("0"), Some("0")),
             ("{ !span.x } ~ { span.b = true }", Some("0"), Some("0")),
             ("{ span.b = true } !> { !span.x }", Some("0"), Some("0")),
@@ -376,7 +374,7 @@ mod tests {
                 end_ns: 1_700_003_600_000_000_000,
                 limit: 20,
                 spss: 3,
-                query: pulsus_traceql::parse(q).expect("parses"),
+                query: pulsus_traceql::parse(query).expect("parses"),
             };
             let stmt = crate::traces::spans::search::plan_statement_sliced(
                 crate::traces::tenant_scope::empty_term(),
@@ -388,16 +386,16 @@ mod tests {
                 &[],
                 None,
             )
-            .unwrap_or_else(|e| panic!("{q}: {e}"));
-            let s = search_statement_settings(&cfg, &stmt);
-            for (k, want) in [
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+            let settings = search_statement_settings(&cfg, &stmt);
+            for (name, want) in [
                 ("allow_reorder_prewhere_conditions", prewhere),
                 (
                     "short_circuit_function_evaluation_reorder_arguments",
                     short_circuit,
                 ),
             ] {
-                assert_eq!(s.get(k), want, "{q}: {k}");
+                assert_eq!(settings.get(name), want, "{query}: {name}");
             }
         }
     }
@@ -422,7 +420,7 @@ mod tests {
                         distributed,
                         skip_unavailable_shards: skip,
                     };
-                    let s = product_mode(
+                    let settings = product_mode(
                         with_final(super::super::search_settings(&cfg)),
                         distributed,
                         nested,
@@ -430,7 +428,7 @@ mod tests {
                     let pins = QuerySettings::new().answer_pins(distributed, skip);
                     for name in pulsus_clickhouse::ANSWER_PIN_NAMES {
                         assert_eq!(
-                            s.get(name),
+                            settings.get(name),
                             pins.get(name),
                             "distributed {distributed}, nested {nested}, skip {skip}: {name}"
                         );
