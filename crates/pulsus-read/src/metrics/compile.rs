@@ -493,7 +493,7 @@ pub struct Chain {
 /// and that question is answered by `One(i)` alone. Carrying the whole
 /// set instead made the union O(entries) per edge and made the chain
 /// builder scan every node once per entry: a 4,096-selector query, which
-/// the accept surface admits at 43,940 bytes, did 33,550,336 node-filter
+/// the accept surface admitted then, did 33,550,336 node-filter
 /// checks (code review round 2). The merge below is O(1) and the
 /// information dropped — WHICH several entries reach a `Many` node — is
 /// information no rule here reads.
@@ -1686,31 +1686,25 @@ mod tests {
         assert_eq!(shapes[1].links[0].stage, "Select(1)");
     }
 
-    /// A balanced sum of `terms` selectors: 4,096 of them is a query the
-    /// accept surface admits, because the depth cap is on DEPTH and a
-    /// balanced sum of 4,096 terms is twelve deep.
+    /// A sum of `terms` selectors in brackets of 32: 1,920 of them is a
+    /// query the accept surface admits, 1,979 operators and brackets of at
+    /// most [`pulsus_promql::MAX_EXPR_OPERATORS`], under the depth cap.
     fn wide_query(terms: usize) -> String {
-        let mut level: Vec<String> = (0..terms).map(|i| format!("m{i}")).collect();
-        while level.len() > 1 {
-            level = level
-                .chunks(2)
-                .map(|pair| match pair {
-                    [a, b] => format!("({a} + {b})"),
-                    [a] => a.clone(),
-                    _ => unreachable!("chunks(2) yields one or two"),
-                })
-                .collect();
-        }
-        level.pop().expect("one root")
+        let names: Vec<String> = (0..terms).map(|entry| format!("m{entry}")).collect();
+        let groups: Vec<String> = names
+            .chunks(32)
+            .map(|group| format!("({})", group.join(" + ")))
+            .collect();
+        groups.join(" + ")
     }
 
     /// **The whole explain build is linear in the tree, not quadratic in
     /// the selector list.**
     ///
-    /// A 4,096-selector query is an ACCEPTED request from an untrusted
+    /// A 1,920-selector query is an ACCEPTED request from an untrusted
     /// caller, so the cost of building its plan is reachable. Before this
-    /// was fixed the builder scanned every node once per entry and, on
-    /// that query, examined 33,550,336 nodes, with a further 8,390,656
+    /// was fixed the builder scanned every node once per entry and, on a
+    /// query of 4,096, examined 33,550,336 nodes, with a further 8,390,656
     /// comparisons to find each chain's recorded read (issue #548, code
     /// review round 2).
     ///
@@ -1820,10 +1814,10 @@ mod tests {
         /// equalities rather than ceilings and they reproduced on two
         /// machines.
         const ROWS: [(usize, usize, usize, u64); 4] = [
-            (64, 127, 497, 2_095),
-            (256, 511, 2_189, 8_431),
-            (1_024, 2_047, 9_125, 33_775),
-            (4_096, 8_191, 39_845, 135_151),
+            (64, 127, 375, 2_095),
+            (256, 511, 1_695, 8_431),
+            (1_024, 2_047, 7_143, 33_775),
+            (1_920, 3_839, 14_367, 63_343),
         ];
 
         let mut rows: Vec<(usize, usize, usize, u64)> = Vec::new();
@@ -1857,7 +1851,7 @@ mod tests {
                 format!("Select({})", terms - 1),
                 "{terms}"
             );
-            // A balanced sum of `terms` selectors is `terms` leaves and
+            // A sum of `terms` selectors is `terms` leaves and
             // `terms - 1` operators.
             let nodes = 2 * terms - 1;
             let bound = 16 * (nodes + terms) as u64;

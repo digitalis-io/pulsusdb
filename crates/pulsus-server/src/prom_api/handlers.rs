@@ -1513,6 +1513,7 @@ mod tests {
         .collect();
 
         let over_deep = every_param(&bin_chain(MAX_EXPR_DEPTH + 1));
+        let too_many_operators = every_param(&format!("1{}", "+1".repeat(2_001)));
         let well_formed = every_param("up");
         let mut observed: BTreeMap<(String, &'static str), u16> = BTreeMap::new();
 
@@ -1529,6 +1530,14 @@ mod tests {
                     "{path} {method}"
                 );
                 assert_eq!(content_type, "application/json", "{path} {method}");
+
+                let (status, _, json) = drive(path, method, &too_many_operators).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {method}");
+                assert_eq!(json["errorType"], "bad_data", "{path} {method}");
+                assert_eq!(
+                    json["error"], "the query has more than 2000 operators and brackets",
+                    "{path} {method}"
+                );
 
                 // The control leg: the SAME pair, a well-formed query,
                 // no pool.

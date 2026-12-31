@@ -1239,28 +1239,11 @@ An invalid regex is refused on `/query` and `/query_range` even when no stored r
 
 ### 3.5 Limits and accepted divergences
 
-**Every divergence row now lives in [`docs/benchmarks/metrics-differential-ledger.md`](benchmarks/metrics-differential-ledger.md).** This section used to carry a single row, `promql-expression-depth-cap`, with the rule that *a second metrics divergence graduates this row to its own file*. Issue #461 landed several, so the rule fired: the row moved, with its route, both statuses and its evidence, and this section keeps only what the ledger table cannot hold — the measurements below of what the cap does **not** cover.
+**Every divergence row now lives in [`docs/benchmarks/metrics-differential-ledger.md`](benchmarks/metrics-differential-ledger.md).** This section used to carry a single row, `promql-expression-depth-cap`, with the rule that *a second metrics divergence graduates this row to its own file*. Issue #461 landed several, so the rule fired: the row moved, with its route, both statuses and its evidence, and this section keeps only what the ledger table cannot hold — the limit on operators below.
 
 **The same cap governs `match[]`** on `/api/v1/series`, `/api/v1/labels` and `/api/v1/label/{name}/values`. An over-deep `match[]` value was previously a `422 execution` here; it is now `400 bad_data`, which moves this surface **toward** the reference — Prometheus parses `match[]` with a selector-only parser, so a non-selector value is a parse-time `400` there too.
 
-**What this cap does not cover.** The cap is measured on the *parsed tree*, so it exists only once `promql_parser::parser::parse` has returned. Parsing itself recurses on **grammar nesting**, a pre-existing property the vendored parser documents in its own source (`vendor/promql-parser/src/parser/ast.rs:2318-2329`). The quantity that drives it is the **number of nesting levels**, not the query's size. Measured on right-deep expression nesting — `1 + (1 + (1 + … 1 …))` — release build, 2 MiB stack, `parse` only:
-
-| nesting levels | `parse` |
-|---|---|
-| 100,000 | returns |
-| 150,000 | **stack overflow; the process aborts** |
-
-**The threshold lies in `(100,000, 150,000]` levels and is deliberately not established.** Bisecting it requires repeatedly parsing hundreds of thousands of nesting levels, and its value changes no decision recorded here.
-
-**Byte counts belong to a spelling, never to the residual.** The same nesting is `6N + 1` bytes written as `1 + (…` and `4N + 1` written as `1+(…`. The smallest input observed to abort is **600,001 bytes**, at the tighter of the two spellings. **No lower bound on size is claimed** — a denser spelling, or a different nesting construct, could abort on less. Do not read any byte figure here as a size floor below which input is safe.
-
-A 2 MiB `DefaultBodyLimit` (axum's default; nothing in this workspace calls `DefaultBodyLimit` at all, so no route raises or lowers it) caps how many levels can arrive at once — **at least 524,287** of them, at the tighter of the two spellings measured (`4N + 1` bytes; the looser `6N + 1` admits 349,525). It is a ceiling on input, not a threshold on behaviour: the largest query that fits at either spelling aborts.
-
-**The trigger is nesting through the expression rule — not length, and not tree depth.** Controls, same build and stack: `((((… 1 …))))` at 400,000 levels (800,001 bytes) parses and returns; `- - - … - 1` at 1,000 unary operators (2,001 bytes) parses and returns, folding to a tree of depth **1**.
-
-**Every figure above is this toolchain, target and profile** (release, 2 MiB stack); a compiler change moves all of them.
-
-**So:** this cap closes every *width* vector — the flat chains this issue was filed for, including the 4,881-byte `GET` — because those parse iteratively and the guard runs on the finished tree. It does not close deep grammar nesting, which aborts inside the parser before any after-parse guard exists to run. That residual is pre-existing, is not introduced by this change, and is closed only by converting the parser's grammar recursion.
+**A PromQL query may hold at most 2,000 operators and opening brackets.** They are counted before the query is parsed, those in a duration such as `[1m+1m]` too. Matchers inside `{…}`, commas and strings are not counted. A label named like an operator, as in `by (or)`, is. More is `400 bad_data`, `the query has more than 2000 operators and brackets`, on the query routes and in `match[]`. A text with a character or string PromQL cannot read gets that error instead.
 
 
 ### 3.6 Rollup levels
