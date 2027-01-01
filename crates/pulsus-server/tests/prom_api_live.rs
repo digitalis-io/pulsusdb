@@ -2543,9 +2543,9 @@ async fn every_name_shape_is_found_by_a_quoted_matcher_and_by_its_escaped_name()
     let series: Vec<Owned<'_>> = cases
         .iter()
         .zip(&values)
-        .map(|((name, _), v)| {
+        .map(|((name, _), value)| {
             (
-                vec![("__name__", "name_shapes"), (*name, v.as_str())],
+                vec![("__name__", "name_shapes"), (*name, value.as_str())],
                 1.0,
                 anchor,
             )
@@ -3539,8 +3539,8 @@ async fn an_otlp_end_of_series_marker_stops_the_series() {
     });
 
     let at = anchor + 30_000;
-    let values = |q: &str| -> Vec<String> {
-        instant_495(port, q, at)
+    let values = |query: &str| -> Vec<String> {
+        instant_495(port, query, at)
             .into_iter()
             .map(|(_, v)| v)
             .collect()
