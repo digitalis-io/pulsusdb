@@ -597,6 +597,47 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// At a level the native histograms counted are those after the start of
+    /// the first window read and up to the last step: neither the start of the
+    /// request's own first window nor the request's end.
+    #[tokio::test]
+    async fn a_comparison_counts_the_histograms_of_the_windows_read() {
+        const END: i64 = 1_764_999_360_000;
+        for (range, back, step, first_end, last_step) in [
+            // Steps 5 minutes before a bucket's end: the first reads the 12
+            // minutes before that end.
+            (1, 2_885, 12, 2_880, 5),
+            // The last step is 24 minutes before the request's end.
+            (24, 2_904, 36, 2_904, 24),
+        ] {
+            let lo = END - (first_end + range.max(12)) * MINUTE;
+            let hi = END - last_step * MINUTE;
+            let want = format!("unix_milli > {lo} AND unix_milli <= {hi}");
+            for query in [
+                format!("compare(rate(m_total[{range}m]), rate(m_total[{range}m]) > 5)"),
+                format!(
+                    "compare(sum by (i) (rate(m_total[{range}m])), \
+                     sum by (i) (rate(n_total[{range}m])))"
+                ),
+            ] {
+                let sent = explain_only_back(&query, back * MINUTE, step * MINUTE, None)
+                    .await
+                    .unwrap_or_else(|err| panic!("{query}: {err}"));
+                let [text] = texts(&sent)[..] else {
+                    panic!("{query}: {:?}", texts(&sent));
+                };
+                let counted: Vec<&str> = text
+                    .split("fingerprint IN (")
+                    .filter(|part| part.contains(") AND unix_milli > "))
+                    .collect();
+                assert!(!counted.is_empty(), "{query}: {text}");
+                for part in counted {
+                    assert!(part.contains(&want), "{query}: want {want} in {part}");
+                }
+            }
+        }
+    }
+
     /// A comparison reads each argument at a level or each of them raw, over
     /// the range that was asked for; what stands beside it keeps its level.
     #[tokio::test]

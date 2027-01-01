@@ -392,6 +392,18 @@ fn long_series() -> Vec<Made> {
         counter("rising", "pod=a zone=z1", 3.),
         counter("rising", "pod=b zone=z2", 1.),
         counter("rising_other", "pod=a zone=z1", 3.),
+        series(
+            Kind::Counter,
+            "stopping",
+            "pod=a zone=z1",
+            &[(0, 3.), (61, 0.)],
+        ),
+        series(
+            Kind::Counter,
+            "stopping",
+            "pod=b zone=z2",
+            &[(0, 1.), (61, 0.)],
+        ),
         gauge("alone", "pod=a zone=z1", 4.),
     ]);
     made.extend(matched_wrong(&[
@@ -674,6 +686,19 @@ impl Fixture {
             sent.texts.push(text);
         }
         sent
+    }
+
+    /// One native histogram at the time `at` for each series of `metric`.
+    async fn histograms_at(&self, metric: &str, at: i64) {
+        let sample = format!(
+            "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+               count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, \
+               neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SETTINGS insert_distributed_sync = 1 \
+             SELECT '', fingerprint, toInt64({at}), 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM (SELECT DISTINCT fingerprint FROM metric_series_dist WHERE metric_name = '{metric}' AND org_id = '')"
+        );
+        exec(&self.nodes[0], &sample).await;
     }
 
     async fn finish(self) {
@@ -2306,16 +2331,8 @@ async fn compare_and_a_histogram_between_the_steps() {
     let fixture = Fixture::cases().await;
     // One sample for each series of them, at minute 30.
     for metric in ["requests", "routed", "over", "under"] {
-        let sample = format!(
-            "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
-               count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, \
-               neg_span_lengths, neg_bucket_deltas, custom_values) \
-             SETTINGS insert_distributed_sync = 1 \
-             SELECT '', fingerprint, toInt64({at}), 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
-             FROM (SELECT DISTINCT fingerprint FROM metric_series_dist WHERE metric_name = '{metric}' AND org_id = '')",
-            at = fixture.from + 30 * MINUTE
-        );
-        exec(&fixture.nodes[0], &sample).await;
+        let at = fixture.from + 30 * MINUTE;
+        fixture.histograms_at(metric, at).await;
     }
     let m5: &[Row4] = &[
         ("zone", "z1", 1., 0.3),
@@ -2416,6 +2433,54 @@ async fn compare_and_a_histogram_between_the_steps() {
                 && told.len() == series && told.iter().all(|one| one.3.len() == 3));
             let wrong = (!whole).then(|| format!("  {:?}", reply.answer));
             failures.note(format!("{alone}, {reads:?}"), wrong);
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// At a level the histograms that count are those of the windows it reads: from
+/// the start of the first, which can be before the request's own, to the last
+/// step, which can be before the request's end.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_and_a_histogram_at_the_ends() {
+    skip_unless_live!();
+    let fixture = Fixture::apart().await;
+    let half = MINUTE / 2;
+    let at = |minute: i64| fixture.from + minute * MINUTE;
+    fixture.histograms_at("stopping", at(60) + half).await;
+    fixture.histograms_at("rising", at(175)).await;
+    let mut failures = Failures::default();
+    // The counters stand still from minute 61. The step at 63:30 reads the
+    // minute before it, and at the level the five before 64, among them the
+    // histogram's, which sends it to the samples. A short lookback, for a range
+    // is fetched from a lookback before its start.
+    let from_within = params(at(63) + half, at(93) + half, 10 * MINUTE);
+    // Steps at 132, 144, 156 and 168. After them is a histogram that only one
+    // at 180 would read. The level is built to minute 165.
+    let past_the_last = fixture.minutes(132, 179, 12);
+    let past_the_last_apart = params(at(132) + half, at(179), 12 * MINUTE);
+    for (metric, range, asked, [raw_points, level_points], at_level) in [
+        ("stopping", "1m", &from_within, [0, 0], [0, 1, 1, 0]),
+        ("rising", "10m", &past_the_last, [4, 3], [0, 1, 0, 0]),
+        ("rising", "10m", &past_the_last_apart, [4, 3], [0, 1, 0, 0]),
+    ] {
+        for (before, after) in [("", ""), ("sum by (pod, zone) (", ")")] {
+            let rate = |of: &str| format!("{before}rate({metric}{of}[{range}]){after}");
+            let query = format!("compare({}, {})", rate(""), rate("{zone=\"z1\"}"));
+            for (reads, points, statements) in [
+                (Reads::Raw, raw_points, [0, 0, 1, 0]),
+                (Reads::Level, level_points, at_level),
+            ] {
+                let name = format!("{query}, from {}, {reads:?}", asked.start_ms - fixture.from);
+                let engine = fixture.engine(reads, |_| ()).await;
+                let engine = engine.with_lookback_ms(SCRAPE);
+                let reply = fixture.ask_as(engine, "", &query, asked).await;
+                let want = |step| if step < points { A_AND_B } else { &[][..] };
+                failures.answer(&name, &reply, asked, want, &[]);
+                let sent = fixture.sent(&reply, 1).await;
+                failures.sent(&name, &sent, statements);
+            }
         }
     }
     fixture.finish().await;
