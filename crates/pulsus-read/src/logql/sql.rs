@@ -608,6 +608,11 @@ impl From<super::predicate::KeyReaderRefusal> for KeyStatementRefusal {
 /// SQL: [`metric_range_reduced`] and `compare(…)`'s (issue #873).
 pub(in crate::logql) const UNWRAP_PARSER_SETTING: &str = "precise_float_parsing = 1";
 
+/// Without it a `logfmt` line of more than 1,000 fields fails the statement
+/// of a `compare(…)` (issue #873).
+pub(in crate::logql) const LOGFMT_PAIRS_SETTING: &str =
+    "extract_key_value_pairs_max_pairs_per_row = 100000";
+
 /// Which physical table a metric read targets, and that table's
 /// bucket/aggregate column shape — the rollup-vs-raw routing decision
 /// [`super::plan::metric_plan`] makes, grouped into one parameter (same

@@ -58,7 +58,7 @@ Underneath them, `is_pushable_line_filter` (`plan.rs:4456`) carries a doc commen
 problem in the codebase's own words — *"the single source of truth for 'does this line filter push
 down to SQL, or must it run in the client pipeline?' … so the two paths never drift"* — and it has
 five call sites across three files: `plan.rs:1739`, `plan.rs:1760`, `plan.rs:4431`,
-`pipeline.rs:1183`, `exec.rs:2810`.
+`pipeline.rs:1186`, `exec.rs:2810`.
 
 TraceQL computes the same thing a fourth time and shares none of it:
 [`filter::collect`](../crates/pulsus-read/src/traces/filter.rs) (line 2732) walks a boolean tree
@@ -842,8 +842,8 @@ measurement.
 **One shipped instance on the core's route, and the same shape in LogQL's own compiler.**
 
 - LogQL's compiler, which is not built on the core, resolves the selector to fingerprints over
-  `log_streams_idx` (`crates/pulsus-read/src/logql/sql.rs:712`), then reads `log_streams` and
-  `log_samples` filtered on `fingerprint IN (…)` (`sql.rs:953`, `sql.rs:771`). Three statements; in
+  `log_streams_idx` (`crates/pulsus-read/src/logql/sql.rs:717`), then reads `log_streams` and
+  `log_samples` filtered on `fingerprint IN (…)` (`sql.rs:958`, `sql.rs:776`). Three statements; in
   the core's terms that is two source handoffs, but LogQL's compiler does not use `Cut`. Its seed is
   stage 1's fingerprint list up to `DEFAULT_NARROW_ABOVE_STREAMS = 100_000`, past it the streams
   with data in the window (`crates/pulsus-read/src/logql/params.rs:121`, issue #1025).
@@ -974,7 +974,7 @@ core builds carries either today.
 compiler, separate from the core (owner decision, #507). Its page loop is
 `StreamsPlan::fetch_until_limit` (`crates/pulsus-read/src/logql/plan.rs:84`, set at `:1694` from
 `has_unpushed_dropping_stage`, `:1724`); when it is set the read is one statement per page through
-`stage3_keyset` (`crates/pulsus-read/src/logql/sql.rs:1144`) with
+`stage3_keyset` (`crates/pulsus-read/src/logql/sql.rs:1149`) with
 `scan_limit = result_limit × reader.logql_pipeline_scan_factor`. Whether a compiled LogQL filter
 lets the request's limit into the statement is decided in `plan.rs`; §2.7.7's `Fidelity` does not
 reach it. §7.1's `Limit` row reads that decision in the model's terms, as analysis.
@@ -1153,7 +1153,7 @@ on every run.
 | the request's limit, window and step | **yes** |
 | a seed's plan-time upper bound | **yes** — every one is a request parameter, a config field or a named constant |
 | a seed's rendered size against the two ceilings | **yes**, O(1), no round trip |
-| how many rows a predicate will match — its selectivity | **no.** There is no statistics catalogue, and the only two shipped ways to get a number are round-trip probes: the regular-expression matcher `count()` probe (`crates/pulsus-read/src/logql/sql.rs:751`) and the grouping cardinality pre-flight. **No rule in §2.7 may depend on selectivity**, and none does |
+| how many rows a predicate will match — its selectivity | **no.** There is no statistics catalogue, and the only two shipped ways to get a number are round-trip probes: the regular-expression matcher `count()` probe (`crates/pulsus-read/src/logql/sql.rs:756`) and the grouping cardinality pre-flight. **No rule in §2.7 may depend on selectivity**, and none does |
 | the per-row cost of a database-side expression against the cost of transporting the row | **no.** Nothing measures it. Under the cost model of §9.1 it does not matter; if that model is ever revised this is the first number needed |
 | behaviour across shards | **out of scope** by owner ruling on [#492](https://github.com/pulsusiq/pulsusdb/issues/492) |
 | behaviour at 1 TB | **no** — [#25](https://github.com/pulsusiq/pulsusdb/issues/25) |

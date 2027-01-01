@@ -36,7 +36,7 @@ fn config() -> EngineConfig {
     }
 }
 
-async fn engine(stub: &StubServer, withhold: bool) -> LogQlEngine {
+pub(super) async fn engine(stub: &StubServer, withhold: bool) -> LogQlEngine {
     let client = stub_client(&[stub]).await;
     let client = if withhold { client.withhold() } else { client };
     let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
@@ -55,7 +55,7 @@ fn range() -> QueryParams {
     }
 }
 
-fn instant(at_ns: i64) -> QueryParams {
+pub(super) fn instant(at_ns: i64) -> QueryParams {
     QueryParams {
         spec: QuerySpec::Instant { at_ns },
         limit: 100,
@@ -70,14 +70,14 @@ fn bounds() -> TimeBounds {
     }
 }
 
-fn logql(q: &str) -> pulsus_logql::Expr {
-    pulsus_logql::parse(q).unwrap_or_else(|e| panic!("{q}: {e}"))
+fn logql(query: &str) -> pulsus_logql::Expr {
+    pulsus_logql::parse(query).unwrap_or_else(|e| panic!("{query}: {e}"))
 }
 
-fn not_sent<T: std::fmt::Debug>(what: &str, r: &Result<T, ReadError>) {
+fn not_sent<T: std::fmt::Debug>(what: &str, result: &Result<T, ReadError>) {
     assert!(
-        matches!(r, Err(ReadError::Clickhouse(ChError::NotSent))),
-        "{what}: {r:?}"
+        matches!(result, Err(ReadError::Clickhouse(ChError::NotSent))),
+        "{what}: {result:?}"
     );
 }
 
@@ -98,13 +98,13 @@ const OPERANDS: [&str; 2] = [
 ];
 
 /// The one statement each of [`OPERANDS`] lists on its own at `p`.
-async fn operand_statements(only: &LogQlEngine, p: &QueryParams) -> Vec<String> {
+async fn operand_statements(only: &LogQlEngine, params: &QueryParams) -> Vec<String> {
     let mut out = Vec::new();
-    for q in OPERANDS {
-        let r = only.query_explained(&logql(q), p).await;
-        not_sent(q, &r);
+    for query in OPERANDS {
+        let result = only.query_explained(&logql(query), params).await;
+        not_sent(query, &result);
         let run = only.take_explain_only();
-        assert_eq!(run.statements.len(), 1, "{q}: {run:?}");
+        assert_eq!(run.statements.len(), 1, "{query}: {run:?}");
         out.push(run.statements[0].sql.clone());
     }
     assert_ne!(out[0], out[1], "the two operands' statements differ");
@@ -126,13 +126,13 @@ async fn engines() -> (StubServer, LogQlEngine, LogQlEngine, usize) {
 #[tokio::test(flavor = "multi_thread")]
 async fn u1_a_log_query_lists_stage_1() {
     let (stub, only, _, a0) = engines().await;
-    let r = only.query_explained(&logql(r#"{app="a"}"#), &range()).await;
-    not_sent("U1", &r);
+    let result = only.query_explained(&logql(r#"{app="a"}"#), &range()).await;
+    not_sent("U1", &result);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 1, "U1: {run:?}");
-    let e = run.explain.as_ref().expect("U1: the explain is kept");
-    assert_eq!(e.stages[0].name, STAGE1, "U1");
-    assert_eq!(e.stages[0].sql, run.statements[0].sql, "U1");
+    let explain = run.explain.as_ref().expect("U1: the explain is kept");
+    assert_eq!(explain.stages[0].name, STAGE1, "U1");
+    assert_eq!(explain.stages[0].sql, run.statements[0].sql, "U1");
     assert!(run.lead, "U1");
     let again = only.take_explain_only();
     assert!(
@@ -146,13 +146,13 @@ async fn u1_a_log_query_lists_stage_1() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u2_an_instant_sum_is_one_final_statement() {
     let (stub, only, _, a0) = engines().await;
-    let r = only
+    let result = only
         .query_explained(
             &logql(r#"sum(count_over_time({app="a"}[5m]))"#),
             &instant(T),
         )
         .await;
-    not_sent("U2", &r);
+    not_sent("U2", &result);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 1, "U2: {run:?}");
     assert_eq!(stage_names(&run), ["metric_read"], "U2");
@@ -164,8 +164,8 @@ async fn u2_an_instant_sum_is_one_final_statement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u3_label_names_is_one_final_statement() {
     let (stub, only, _, a0) = engines().await;
-    let r = only.label_names_explained(None, bounds()).await;
-    not_sent("U3", &r);
+    let result = only.label_names_explained(None, bounds()).await;
+    not_sent("U3", &result);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 1, "U3: {run:?}");
     assert_eq!(stage_names(&run), ["label_names"], "U3");
@@ -177,8 +177,8 @@ async fn u3_label_names_is_one_final_statement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u4_series_with_no_selector_lists_the_activity_scan() {
     let (stub, only, _, a0) = engines().await;
-    let r = only.series_explained(&[], bounds()).await;
-    not_sent("U4", &r);
+    let result = only.series_explained(&[], bounds()).await;
+    not_sent("U4", &result);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 1, "U4: {run:?}");
     assert_eq!(stage_names(&run), ["series_activity_filter"], "U4");
@@ -191,8 +191,8 @@ async fn u4_series_with_no_selector_lists_the_activity_scan() {
 async fn u5_an_instant_ratio_lists_both_sides() {
     let (stub, only, _, a0) = engines().await;
     let want = operand_statements(&only, &instant(T)).await;
-    let r = only.query_explained(&logql(RATIO), &instant(T)).await;
-    not_sent("U5", &r);
+    let result = only.query_explained(&logql(RATIO), &instant(T)).await;
+    not_sent("U5", &result);
     let run = only.take_explain_only();
     let got: Vec<&str> = run.statements.iter().map(|st| st.sql.as_str()).collect();
     assert_eq!(
@@ -209,8 +209,8 @@ async fn u5_an_instant_ratio_lists_both_sides() {
 async fn u6_a_range_ratio_lists_both_sides_stage_1() {
     let (stub, only, _, a0) = engines().await;
     let want = operand_statements(&only, &range()).await;
-    let r = only.query_explained(&logql(RATIO), &range()).await;
-    not_sent("U6", &r);
+    let result = only.query_explained(&logql(RATIO), &range()).await;
+    not_sent("U6", &result);
     let run = only.take_explain_only();
     let got: Vec<&str> = run.statements.iter().map(|st| st.sql.as_str()).collect();
     assert_eq!(got, want, "U6: each operand's own stage 1, left then right");
@@ -223,17 +223,17 @@ async fn u6_a_range_ratio_lists_both_sides_stage_1() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u7_an_offset_off_the_axis_keeps_no_stage() {
     let (stub, only, _, a0) = engines().await;
-    let r = only
+    let result = only
         .query_explained(
             &logql(r#"count_over_time({app="a"}[5m] offset -1h)"#),
             &instant(OFFSET_AT_NS),
         )
         .await;
-    assert!(r.is_ok(), "U7: {r:?}");
+    assert!(result.is_ok(), "U7: {result:?}");
     let run = only.take_explain_only();
     assert!(run.statements.is_empty(), "U7: {run:?}");
-    let e = run.explain.as_ref().expect("U7: the explain is kept");
-    assert!(e.stages.is_empty(), "U7: {e:?}");
+    let explain = run.explain.as_ref().expect("U7: the explain is kept");
+    assert!(explain.stages.is_empty(), "U7: {explain:?}");
     assert_eq!(stub.arrived(), a0, "U7: nothing reached the server");
 }
 
@@ -241,7 +241,7 @@ async fn u7_an_offset_off_the_axis_keeps_no_stage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u9_the_empty_domain_side_keeps_no_stage() {
     let (stub, only, _, a0) = engines().await;
-    let r = only
+    let result = only
         .query_explained(
             &logql(
                 r#"sum(count_over_time({app="a"}[5m] offset -1h)) / sum(count_over_time({app="a"}[5m]))"#,
@@ -249,7 +249,7 @@ async fn u9_the_empty_domain_side_keeps_no_stage() {
             &instant(OFFSET_AT_NS),
         )
         .await;
-    not_sent("U9", &r);
+    not_sent("U9", &result);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 1, "U9: {run:?}");
     assert_eq!(stage_names(&run), ["metric_read"], "U9");
@@ -265,7 +265,7 @@ async fn u10_a_malformed_variants_tail_is_the_sending_engines_error() {
     let bad = logql(
         r#"variants(sum_over_time({app="a"} | logfmt | unwrap v | lbl=~"(" [5m])) of ({app="a"} | logfmt [5m])"#,
     );
-    let r = only.query_explained(&bad, &range()).await;
+    let result = only.query_explained(&bad, &range()).await;
     let run = only.take_explain_only();
     assert!(run.statements.is_empty(), "U10: {run:?}");
     assert!(
@@ -274,13 +274,13 @@ async fn u10_a_malformed_variants_tail_is_the_sending_engines_error() {
     );
     let plain = sending.query_explained(&bad, &range()).await;
     assert_eq!(
-        format!("{:?}", r.as_ref().map(|_| ())),
+        format!("{:?}", result.as_ref().map(|_| ())),
         format!("{:?}", plain.as_ref().map(|_| ())),
         "U10: the same error"
     );
     assert!(
-        matches!(r, Err(ref e) if !matches!(e, ReadError::Clickhouse(_))),
-        "U10: a request error: {r:?}"
+        matches!(result, Err(ref e) if !matches!(e, ReadError::Clickhouse(_))),
+        "U10: a request error: {result:?}"
     );
     assert_eq!(stub.arrived(), a0, "U10: nothing reached the server");
 }
@@ -294,10 +294,10 @@ async fn u12_a_withheld_left_and_a_malformed_right_is_the_request_error() {
     let mixed = logql(
         r#"sum(count_over_time({app="a"}[5m])) / variants(sum_over_time({app="a"} | logfmt | unwrap v | lbl=~"(" [5m])) of ({app="a"} | logfmt [5m])"#,
     );
-    let r = only.query_explained(&mixed, &range()).await;
+    let result = only.query_explained(&mixed, &range()).await;
     assert!(
-        matches!(r, Err(ref e) if !matches!(e, ReadError::Clickhouse(_))),
-        "U12: a request error: {r:?}"
+        matches!(result, Err(ref e) if !matches!(e, ReadError::Clickhouse(_))),
+        "U12: a request error: {result:?}"
     );
     let run = only.take_explain_only();
     assert!(run.statements.is_empty(), "U12: {run:?}");
@@ -308,10 +308,10 @@ async fn u12_a_withheld_left_and_a_malformed_right_is_the_request_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u11_series_with_two_selectors_lists_both() {
     let (stub, only, _, a0) = engines().await;
-    let r = only
+    let result = only
         .series_explained(&[logql(r#"{app="a"}"#), logql(r#"{app="b"}"#)], bounds())
         .await;
-    not_sent("U11", &r);
+    not_sent("U11", &result);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 2, "U11: {run:?}");
     assert_eq!(stage_names(&run), [STAGE1, STAGE1], "U11");

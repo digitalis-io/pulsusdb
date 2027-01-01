@@ -313,10 +313,11 @@ fn check_c_pipeline_invalid_constructions_are_canonical_and_counted() {
         ("exec/tail_state.rs", 1),
         ("exec/volume.rs", 3),
         ("client_agg.rs", 1),
-        // Issue #873: a stage of the range that is refused, and a grid that
-        // cannot be laid. #240's sweep numbers stand: neither carries a
-        // regex or reference-verbatim text.
-        ("compare.rs", 2),
+        // Issue #873: a stage of the range that is refused, a grid that
+        // cannot be laid, and a field asked for by name that is a list or an
+        // object. #240's sweep numbers stand: none carries a regex or
+        // reference-verbatim text.
+        ("compare.rs", 3),
         ("fold.rs", 1),
         ("post_agg.rs", 5),
         ("variants.rs", 1),
@@ -2116,6 +2117,9 @@ const TOTAL: usize = 1_829;
 const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
     ("pulsus-clickhouse/src/error.rs", 1),
     ("pulsus-read/src/logql/exec/settings_errors.rs", 3),
+    // Issue #873: whether a line has a number such as 12.0, and whether it is
+    // regular `logfmt`; both patterns are ours, not a user's.
+    ("pulsus-read/src/logql/pipeline/parser_sql.rs", 2),
     // Issue #839 adds twelve, all test text: the stage-1 goldens of the
     // matchers that keep their branches, captured before the change.
     ("pulsus-read/src/logql/plan.rs", 14),
@@ -2183,7 +2187,7 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
 
 /// The separately-asserted total, so "a file appeared" reads differently
 /// from "a file grew".
-const MATCH_RENDER_TOTAL: usize = 169;
+const MATCH_RENDER_TOTAL: usize = 171;
 
 /// Every string-literal CONTENT in a Rust source: ordinary `"…"`, raw
 /// `r"…"`/`r#"…"#`, byte `b"…"` and byte-raw. Comments are dropped.
@@ -2518,6 +2522,7 @@ const PREDICATE_ITEMS: &[&str] = &[
     "pub(crate) fn guard_streams(fps: &[FpLiteral], fragment: &CheckedFragment) -> CheckedFragment",
     "pub(in crate::logql) fn name_is_unambiguous(name: &str) -> bool",
     "fn name_is_renderable(name: &str) -> bool",
+    "pub(in crate::logql) const LOGFMT_PAIRS: &str = _",
     "fn parsed_name_expr(name: &str, parser: &ParserStage) -> Option<String>",
     "pub fn parsed_string_filter(name: &str, op: MatchOp, value: &str, parser: &ParserStage) -> Result<CheckedFragment, ParsedFilterRefusal>",
     "pub fn parsed_numeric_filter(name: &str, op: CompareOp, threshold: f64, parser: &ParserStage) -> Result<CheckedFragment, ParsedFilterRefusal>",

@@ -4545,7 +4545,8 @@ async fn a_metric_query_ignores_limit_and_a_log_query_obeys_the_setting() {
 
 /// Issue #873, T9: `compare(…)` on the wire. The series keep the order of
 /// the answer, the greatest difference first and `selection` before
-/// `baseline`, and a refusal is a 400 with its text alone.
+/// `baseline`, and a refusal is a 400 with its text alone, be it made before
+/// the statement or by the database while it reads.
 #[tokio::test]
 async fn compare_answers_in_the_order_of_the_difference() {
     if !should_run() {
@@ -4558,25 +4559,38 @@ async fn compare_answers_in_the_order_of_the_difference() {
     // The thousand lines: 100 errors, all of version 2.4.1 and 84 of them
     // from eu-west-1, and 900 others, 90 of that version and 216 from there.
     let mut values = Vec::new();
-    for (fingerprint, region) in [(9_001, "eu-west-1"), (9_002, "us-east-1")] {
+    for (fingerprint, service, region) in [
+        (9_001, "compared", "eu-west-1"),
+        (9_002, "compared", "us-east-1"),
+        (9_003, "fields", "eu-west-1"),
+        (9_004, "fields", "us-east-1"),
+    ] {
         values.push(format!(
             "(1, toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns}))), {fingerprint}, \
-             'compared', '{{\"region\":\"{region}\",\"service\":\"compared\"}}', 0, 0, '', '')"
+             '{service}', '{{\"region\":\"{region}\",\"service\":\"{service}\"}}', 0, 0, '', '')"
         ));
     }
     let kinds = [
-        (9_001, "error", "2.4.1", 84),
-        (9_002, "error", "2.4.1", 16),
-        (9_001, "info", "2.4.0", 216),
-        (9_002, "info", "2.4.0", 594),
-        (9_002, "info", "2.4.1", 90),
+        (9_001, "error", "2.4.1", 84, 502, "/pay"),
+        (9_002, "error", "2.4.1", 16, 500, "/pay"),
+        (9_001, "info", "2.4.0", 216, 200, "/cart"),
+        (9_002, "info", "2.4.0", 594, 200, "/cart"),
+        (9_002, "info", "2.4.1", 90, 200, "/pay"),
     ];
-    for (kind, (fingerprint, level, version, count)) in kinds.into_iter().enumerate() {
+    for (kind, (fingerprint, level, version, count, status, route)) in kinds.into_iter().enumerate()
+    {
         for number in 0..count {
             let ts = base_ns - 1_000_000_000 - (kind * 1_000 + number) as i64;
             values.push(format!(
                 "(0, toDate(0), {fingerprint}, 'compared', '', 0, {ts}, 'x', \
                  '{{\"level\":\"{level}\",\"version\":\"{version}\"}}')"
+            ));
+            // The same lines with two fields and a list in them.
+            values.push(format!(
+                "(0, toDate(0), {}, 'fields', '', 0, {ts}, \
+                 '{{\"status\":{status},\"route\":\"{route}\",\"tags\":[1]}}', \
+                 '{{\"level\":\"{level}\",\"version\":\"{version}\"}}')",
+                fingerprint + 2
             ));
         }
     }
@@ -4655,12 +4669,51 @@ async fn compare_answers_in_the_order_of_the_difference() {
         ]
     );
 
-    let refused = ask(r#"compare({service="compared"} | json [10m], level="error")"#);
-    assert_eq!(refused.status, 400, "{}", refused.body);
     assert_eq!(
-        refused.body,
-        "compare() does not read the fields of a line yet: \"json\" cannot be used in it"
+        told(&ask(
+            r#"compare({service="fields"} | json [10m], status >= 500)"#
+        )),
+        [
+            "selection level=error 1",
+            "baseline level=error 0",
+            "selection level=info 0",
+            "baseline level=info 1",
+            "selection status=200 0",
+            "baseline status=200 1",
+            "selection route=/cart 0",
+            "baseline route=/cart 0.9",
+            "selection route=/pay 1",
+            "baseline route=/pay 0.1",
+            "selection version=2.4.0 0",
+            "baseline version=2.4.0 0.9",
+            "selection version=2.4.1 1",
+            "baseline version=2.4.1 0.1",
+            "selection status=502 0.84",
+            "baseline status=502 0",
+            "selection region=eu-west-1 0.84",
+            "baseline region=eu-west-1 0.24",
+            "selection region=us-east-1 0.16",
+            "baseline region=us-east-1 0.76",
+            "selection status=500 0.16",
+            "baseline status=500 0",
+        ]
     );
+
+    for (query, text) in [
+        (
+            r#"compare({service="fields"} | json | logfmt [10m], level="error")"#,
+            "compare() reads a line as it is stored: \"logfmt\" cannot be used in it",
+        ),
+        (
+            r#"compare({service="fields"} | json tags [10m], level="error")"#,
+            "compare() compares single values, and a field asked for by name holds a list or an \
+             object. Ask for a value inside it, or write \"| json\" without names",
+        ),
+    ] {
+        let refused = ask(query);
+        assert_eq!(refused.status, 400, "{query}: {}", refused.body);
+        assert_eq!(refused.body, text, "{query}");
+    }
 
     let start = (base_ns - 60_000_000_000).to_string();
     let range = http_get(

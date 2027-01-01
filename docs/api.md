@@ -889,15 +889,67 @@ GET /api/logs/v1/query?query=compare({service="checkout"}[10m], level="error")&t
 | | |
 |---|---|
 | The selection | a label filter (`level="error"`, `took > 1s and region="eu"`, `addr=ip("10.0.0.0/8")`) or one line filter (`\|= "bank timeout"`, `\|~ "(?i)refused"`, `!= word("ok")`) |
-| What is compared | every stream label and every structured metadata pair of a line, as the stages before the range leave them. A pair a line is stored with under the name `__error__` is compared like any other, but in a string matcher or in `drop` that name means the mark a filter has set (see below), not the stored pair |
+| What is compared | every stream label, every structured metadata pair and, behind a parser, every field of a line, as the stages before the range leave them. A pair a line is stored with under the name `__error__` is compared like any other, but in a string matcher or in `drop` that name means the mark a filter has set (see below), not the stored pair |
 | The share | of the lines on one side, the part that has the value, from 0 to 1. Both series are always there, with `0` where a side has none |
 | What is kept | values whose two shares are at least 0.01 apart; at most 10 of one label and 100 in all, those furthest apart. A range query chooses them once, over all its steps |
 | The order | an instant answer has the greatest difference first when `compare` is the outermost function. Further out the order is kept where that of `sort` is |
 | No answer | when one side has no line. A step of a range query with an empty side has no point |
-| Stages in the range | line filters, label filters, `drop` and `keep`. `line_format`, `label_format`, `unpack`, `decolorize` and `unwrap` are refused with `400` `compare() reads a line as it is stored: "line_format" cannot be used in it`; `json`, `logfmt`, `regexp` and `pattern` with `400` `compare() does not read the fields of a line yet: "json" cannot be used in it` |
+| Stages in the range | line filters, label filters, `drop`, `keep` and one parser, `json`, `logfmt`, `regexp` or `pattern`. They work in the order written, but line filters run first, wherever they stand. `line_format`, `label_format`, `unpack`, `decolorize`, `unwrap` and a second parser are refused with `400` `compare() reads a line as it is stored: "line_format" cannot be used in it` |
 | A number, duration or size in a filter | in the selection a label whose text is none is not picked, and its line is among the rest. In the range the line stays and is marked in `__error__`, as in every query. The texts `inf` and `nan`, a number too large for a 64-bit float, such as `1e400`, and a size with a comma, such as `1,000 KB`, count here as no number, though other queries read them |
 | The steps | a range query whose steps cannot be laid out in 64-bit nanoseconds, which takes times at the very ends of the axis or a step of centuries, is refused with `400` `compare() cannot lay its steps over these times` |
 | Statements | one for each `compare(…)` in the query, whatever stands around it; none, and an empty answer, where its `offset` moves the window beyond 64-bit nanosecond time. The byte budget and the memory limit apply to it |
+
+**The fields inside a line.** At 14:30 the checkout service is failing, and it writes JSON lines such as `{"status":502,"route":"/pay"}`. What do the requests with a server error have in common?
+
+```logql
+compare({service="checkout"} | json [10m], status >= 500)
+```
+
+Of 100 lines with a server error and 900 others:
+
+| Label and value | Lines with a server error | Other lines |
+|---|---|---|
+| `level="error"` | 1 | 0 |
+| `level="info"` | 0 | 1 |
+| `status="200"` | 0 | 1 |
+| `route="/cart"` | 0 | 0.9 |
+| `route="/pay"` | 1 | 0.1 |
+| `version="2.4.0"` | 0 | 0.9 |
+| `version="2.4.1"` | 1 | 0.1 |
+| `status="502"` | 0.84 | 0 |
+| `region="eu-west-1"` | 0.84 | 0.24 |
+| `region="us-east-1"` | 0.16 | 0.76 |
+| `status="500"` | 0.16 | 0 |
+
+They are all payments. What a parser takes out of a line is compared like a stored label:
+
+| Written | Fields |
+|---|---|
+| `\| json` | every field of the line, those inside an object as `user_id`. Lists and `null` are left out |
+| `\| json reply="http.status", first="items[0].sku"` | these two |
+| `\| logfmt`, `\| logfmt --keep-empty`, `\| logfmt --strict` | every field; those without a value too; none after the first malformed one |
+| `\| logfmt code, reply="status"` | these two |
+| `\| regexp "(?P<verb>[A-Z]+) (?P<path>[^ ]+)"`, `\| pattern "<verb> <path> <_>"` | the named parts |
+
+Asking for the fields by name costs less than a bare `| json` or `| logfmt`, which count every field of every line.
+
+Two things about a `json` with names are refused with `400`:
+
+- One name for two fields, as in `| json a="x", a="y"`: `compare() needs one field for each name: "a" is asked for twice`.
+- A field that is a list or an object: `compare() compares single values, and a field asked for by name holds a list or an object. Ask for a value inside it, or write "| json" without names`. This is seen only while the lines are read, and only on those that reach the parser. `| level="info" | json tags` is answered when no line of that level has a list in `tags`; `|= "x" | json tags` and `| json tags |= "x"` both are when no line with that text has one.
+
+In a few rare lines the labels are not the ones other queries give:
+
+| Line | Other queries | `compare` |
+|---|---|---|
+| A JSON number with an exponent, `-0`, a fraction of more than 15 digits, a whole number beyond 64 bits | `1e3` is `1000.0` | `1000`. Compare it with a number: `duration_ms > 500` and `duration_ms = 1000` choose the same lines in both, `duration_ms="1000.0"` does not |
+| A JSON object given twice under one name, only the second with the field asked for by name | found | an empty label |
+| JSON deeper than 127 levels | no field, and `__error__="JSONParserErr"` | the fields |
+| A JSON line whose field names, each with its whole path, come to more than 32 MiB | the query fails with `422` | counted, within the memory limit |
+| A JSON name with a blank other than a space at either end | the blank is cut off | `_` in its place |
+| A JSON field without a name inside an object that is named like a label, `{"x":{"":1}}` beside a label `x` | `x__extracted` | `x_extracted` |
+| Half a surrogate pair, U+FFFD, or a control character beside an escape, in a `logfmt` value | | another value |
+| A field itself named `x_extracted` beside one named `x` that is renamed to it | | the other of the two |
 
 For a table over a whole panel ask an instant query at the end of the panel's time with the panel's length in the brackets, `compare({service="checkout"}[6h], level="error")`; for a chart ask a range query with its step in the brackets, `[1m]` with `step=1m`.
 
