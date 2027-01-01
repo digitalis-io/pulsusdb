@@ -117,3 +117,27 @@ impl Sums {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_batch_of_lengths_comes_to() {
+        // 5, then 1 and 0 more than the 2 that each has more: 5, 8, 10. The
+        // groups after the last length may have any width.
+        let list = [0x80, 1, 4, 3, 2 * 5, 2 * 2, 1, 9, 9, 9, 0b01, 0, 0, 0, 0xaa];
+        let lengths = Lengths::at(&list).expect("a list");
+        assert_eq!(lengths.count, 3);
+        assert_eq!(lengths.most_at_once(), Some((2 * 23, &[0xaa][..])));
+        let cut = Lengths::at(&list[..12]).expect("a list");
+        assert_eq!(cut.most_at_once(), None);
+
+        // 2,000 lengths of 3, and a batch has 1,024 lines.
+        let mut list = vec![0x80, 1, 4, 0xd0, 0x0f, 2 * 3];
+        list.resize(list.len() + 16 * 5, 0);
+        let lengths = Lengths::at(&list).expect("a list");
+        assert_eq!(lengths.count, 2000);
+        assert_eq!(lengths.most_at_once(), Some((2 * 3 * 1024, &[][..])));
+    }
+}

@@ -2804,7 +2804,7 @@ A validation is the same import again when its source, dataset, scope, sequence,
 
 The body is one Parquet file, uncompressed or compressed with Snappy, of at most 2 GiB. `X-Pulsus-Part-SHA256` is its SHA-256 as 64 lowercase hex digits. Part `n` holds the lines (`n` − 1) × `rows_per_part` + 1 to `n` × `rows_per_part`, the last part those that are left.
 
-`200` with `{"part":1}` when the part is held, now or already. **That says the bytes arrived, not that the lines are good**: a part with a fault is held too, and the import names the fault, since the same bytes sent again would have it again. `409` when the part is held with another SHA-256.
+`200` with `{"part":1}` when the part is held, now or already. **That says the bytes arrived, not that the lines are good**: a part with a fault is held too, and the import names the fault, since the same bytes sent again would have it again. `409` when the part is held with another SHA-256: a part with a fault cannot be replaced, and the corrected bill is sent as a new delivery.
 
 | A column of the file | |
 |---|---|
@@ -2816,7 +2816,7 @@ Each fault has a `check`. `row_ordinal` is the line's number in the whole delive
 
 | `check` | Fault |
 |---|---|
-| `format` | not a Parquet file, cut short, with other lines than its footer says, compressed in another way, text in the encoding `DELTA_BYTE_ARRAY`, or text that is not UTF-8. The file is read no further |
+| `format` | not a Parquet file, cut short, with other lines than its footer says, compressed in another way, or text that is not UTF-8. The file is read no further |
 | `unknown_column`, `repeated_column`, `column_type` | a column that is none of the above, a name twice, or another type |
 | `missing_column`, `not_null` | `BillingPeriodStart` or `ChargePeriodStart` is not in the file, or null on a line |
 | `PRECISION_LOSS` | a decimal with more than 26 whole digits or a digit past the 12th place, or a time with a part of a second |
