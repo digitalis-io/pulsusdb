@@ -4,6 +4,7 @@
 use clickhouse::Row;
 use pulsus_catalogue::claim::{
     CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
+    confirmed,
 };
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
@@ -55,7 +56,7 @@ impl CatalogueRow for PublicationRow {
             kind: "UInt64",
         },
     ];
-    const STANDING: &'static str = "";
+    const STANDING: &'static str = "identity, attempt, sequence, published_at";
 
     fn key_values(&self) -> Vec<String> {
         vec![self.tenant_id.clone(), self.epoch.to_string()]
@@ -75,6 +76,10 @@ impl CatalogueRow for PublicationRow {
             claim_id,
             ..self
         }
+    }
+
+    fn token(&self) -> String {
+        format!("{}/epoch/{}", self.tenant_id, self.epoch)
     }
 }
 
@@ -113,11 +118,17 @@ impl Counted for NewestEpoch {
     }
 }
 
+const NEWEST_EPOCH: &str = "\
+SELECT epoch, any(published_at) AS newest_published_at, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
+FROM {all_servers:cost_publications}
+WHERE tenant_id = {tenant:String}
+  AND epoch = (SELECT epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} ORDER BY epoch DESC LIMIT 1)
+GROUP BY epoch";
+
 pub(crate) fn newest_epoch_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
-    let _ = tables;
     Statement {
         tables: PublicationRow::TABLE,
-        sql: String::new(),
+        sql: tables.render(NEWEST_EPOCH),
         parameters: vec![(TENANT.parameter, tenant.to_owned())],
     }
 }
@@ -128,8 +139,9 @@ pub async fn newest_epoch(
     tables: &CatalogueTables,
     tenant: &str,
 ) -> Result<Option<NewestEpoch>, ClaimError> {
-    let _ = (client, tables, tenant);
-    Ok(None)
+    let statement = newest_epoch_statement(tables, tenant);
+    let newest = confirmed(client, tables, &statement).await?;
+    Ok(newest.into_iter().next())
 }
 
 /// One publication of a scope: what the next one is compared with.
@@ -150,15 +162,65 @@ impl Publication {
     }
 }
 
+/// What [`SCOPE_PUBLICATIONS`] answers of a publication: its import's
+/// identity and attempt, its sequence, its arrival and its four dates.
+type PublicationRead = (String, u32, Vec<u64>, i64, u32, u32, u32, u32);
+
+#[derive(Debug, Row, Serialize, Deserialize)]
+struct ScopePublication {
+    epoch: u64,
+    publication: PublicationRead,
+    claims: u64,
+    holders: u64,
+    servers: u64,
+}
+
+impl ScopePublication {
+    fn publication(self) -> Publication {
+        let (identity, attempt, sequence, arrived_at, ..) = self.publication;
+        let (.., charged_from, charged_until, billed_from, billed_until) = self.publication;
+        Publication {
+            epoch: self.epoch,
+            identity,
+            attempt,
+            sequence,
+            arrived_at,
+            dates: Dates {
+                charged_from,
+                charged_until,
+                billed_from,
+                billed_until,
+            },
+        }
+    }
+}
+
+impl Counted for ScopePublication {
+    fn rows(&self) -> impl Iterator<Item = Copies> {
+        [Copies::new(self.claims, self.holders)].into_iter()
+    }
+
+    fn servers(&self) -> u64 {
+        self.servers
+    }
+}
+
+const SCOPE_PUBLICATIONS: &str = "\
+SELECT epoch, any((identity, attempt, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
+       uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
+FROM {all_servers:cost_publications}
+WHERE tenant_id = {tenant:String} AND scope_key = {scope_key:UInt128}
+GROUP BY epoch
+ORDER BY epoch DESC";
+
 pub(crate) fn scope_publications_statement(
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
 ) -> Statement {
-    let _ = tables;
     Statement {
         tables: PublicationRow::TABLE,
-        sql: String::new(),
+        sql: tables.render(SCOPE_PUBLICATIONS),
         parameters: vec![
             (TENANT.parameter, tenant.to_owned()),
             ("scope_key", scope_key.to_string()),
@@ -173,8 +235,10 @@ pub async fn scope_publications(
     tenant: &str,
     scope_key: u128,
 ) -> Result<Vec<Publication>, ClaimError> {
-    let _ = (client, tables, tenant, scope_key);
-    Ok(Vec::new())
+    let statement = scope_publications_statement(tables, tenant, scope_key);
+    let publications = confirmed(client, tables, &statement).await?;
+    let publications = publications.into_iter();
+    Ok(publications.map(ScopePublication::publication).collect())
 }
 
 /// The last publication of one source.
@@ -205,11 +269,25 @@ impl Counted for SourcePublication {
     }
 }
 
+const SOURCE_PUBLICATIONS: &str = "\
+WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
+                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id),
+     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
+SELECT source_id, max(published) AS last_publication_at, anyIf(import, is_newest) AS published_import,
+       max(claims) AS publication_claims, min(holders) AS publication_holders, {servers} AS servers
+FROM (SELECT source_id, epoch, any(published_at) AS published, any((identity, attempt)) AS import, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
+             max((identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)) AS is_newest
+      FROM {all_servers:cost_publications}
+      WHERE tenant_id = {tenant:String}
+        AND (epoch GLOBAL IN (SELECT last_epoch FROM last) OR (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest))
+      GROUP BY source_id, epoch)
+GROUP BY source_id
+ORDER BY source_id";
+
 pub(crate) fn source_publications_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
-    let _ = tables;
     Statement {
         tables: "cost_imports, cost_publications",
-        sql: String::new(),
+        sql: tables.render(SOURCE_PUBLICATIONS),
         parameters: vec![(TENANT.parameter, tenant.to_owned())],
     }
 }
@@ -220,6 +298,6 @@ pub async fn source_publications(
     tables: &CatalogueTables,
     tenant: &str,
 ) -> Result<Vec<SourcePublication>, ClaimError> {
-    let _ = (client, tables, tenant);
-    Ok(Vec::new())
+    let statement = source_publications_statement(tables, tenant);
+    confirmed(client, tables, &statement).await
 }

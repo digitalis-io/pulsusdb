@@ -21,6 +21,7 @@
 //! that one has to be there says so to [`confirmed_when`] or
 //! [`standing_when`], which then read again for it too.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clickhouse::Row;
@@ -69,27 +70,27 @@ impl CatalogueTables {
 
     /// A statement's text for these tables. In `text`, `{all_servers:cost_sources}`
     /// stands for that table as every server holds it, `{table:cost_sources}`
-    /// for it on the server that is asked, and `{servers}` for the number of
-    /// servers that answer.
+    /// for it on the server that is asked, `{every_server}` for a table of one
+    /// row on every server, `{shard}` for the shard of the server that reads a
+    /// row, and `{servers}` for the number of servers that answer.
     pub fn render(&self, text: &str) -> String {
         let rendered = put_tables(text, "{all_servers:", |table| self.on_all_servers(table));
         let rendered = put_tables(&rendered, "{table:", |table| {
             format!("{}.{table}", self.database)
         });
-        rendered.replace("{servers}", &self.server_count())
-    }
-
-    /// The number of servers that answer.
-    fn server_count(&self) -> String {
-        match &self.cluster {
+        let (every_server, shard, servers) = match &self.cluster {
             Some(cluster) => {
+                let every_server = format!("clusterAllReplicas('{cluster}', system.one)");
                 // A subquery's value is nullable, a count never null.
-                format!(
-                    "assumeNotNull((SELECT count() FROM clusterAllReplicas('{cluster}', system.one)))"
-                )
+                let servers = format!("assumeNotNull((SELECT count() FROM {every_server}))");
+                (every_server, "getMacro('shard')", servers)
             }
-            None => "toUInt64(1)".to_owned(),
-        }
+            None => ("system.one".to_owned(), "'1'", "toUInt64(1)".to_owned()),
+        };
+        rendered
+            .replace("{every_server}", &every_server)
+            .replace("{shard}", shard)
+            .replace("{servers}", &servers)
     }
 }
 
@@ -167,6 +168,10 @@ pub enum Standing<Row> {
 pub enum ClaimError {
     #[error("the registration is not yet on every server")]
     NotOnEveryServer,
+    /// The insert was accepted, and no server that answers shows a row: the
+    /// key was taken before, by a row that only a server which is away holds.
+    #[error("the registration is not yet on every server")]
+    TakenUnseen,
     /// Never written by this code; were they found, neither is chosen.
     #[error("two registrations stand under one key")]
     TwoRows { table: &'static str, key: String },
@@ -218,21 +223,37 @@ pub async fn store<Row: CatalogueRow>(
         .set("insert_deduplication_token", row.token());
     let rows = [row];
     let insert = client.insert_block_with(Row::TABLE, &rows, &settings);
-    match tokio::time::timeout(WAIT, insert).await {
+    let is_accepted = match tokio::time::timeout(WAIT, insert).await {
+        Ok(Ok(())) => true,
         // No answer, or one that leaves the row's fate open: step 3 finds out.
-        Err(_) | Ok(Ok(()) | Err(ChError::InsertUncertain(_))) => {}
+        Err(_) | Ok(Err(ChError::InsertUncertain(_))) => false,
         // Nothing was sent.
         Ok(Err(failure)) => return Err(failure.into()),
-    }
+    };
     let [row] = rows;
     let statement = standing_statement::<Row>(tables, &row.key_values());
+    // What one read saw holds for the later ones too.
+    let (was_missing, was_there) = (AtomicBool::new(false), AtomicBool::new(false));
+    let is_stored = |stands: &[Stands<Row::Standing>]| {
+        let is_there = is_there(stands);
+        let seen = if is_there { &was_there } else { &was_missing };
+        seen.store(true, Ordering::Relaxed);
+        is_there
+    };
     // No row yet is not the end, and no failure of a read says what became
     // of ours.
-    let stands =
-        read_confirmed(client, tables, &statement, true, is_there::<Row::Standing>).await?;
-    match stands.into_iter().next() {
-        Some(stands) => Ok(stands.beside(row)),
-        None => Err(ClaimError::NotOnEveryServer),
+    let stands = read_confirmed(client, tables, &statement, true, is_stored).await;
+    let was_only_missing =
+        was_missing.load(Ordering::Relaxed) && !was_there.load(Ordering::Relaxed);
+    match stands {
+        Ok(stands) => match stands.into_iter().next() {
+            Some(stands) => Ok(stands.beside(row)),
+            None => Err(ClaimError::NotOnEveryServer),
+        },
+        Err(ClaimError::NotOnEveryServer) if is_accepted && was_only_missing => {
+            Err(ClaimError::TakenUnseen)
+        }
+        Err(failure) => Err(failure),
     }
 }
 
@@ -434,6 +455,18 @@ async fn read_confirmed<Answer: Counted>(
         }
         tokio::time::sleep(READ_EVERY).await;
     }
+}
+
+/// Sends `statement` once, for an answer that is not of claimed rows, and
+/// waits for it at most 10 s.
+pub async fn read_once<Answer: ChRow>(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    statement: &Statement,
+) -> Result<Vec<Answer>, ClaimError> {
+    tokio::time::timeout(WAIT, read(client, tables, statement))
+        .await
+        .unwrap_or(Err(ClaimError::NotOnEveryServer))
 }
 
 /// Sends one read to all servers that answer.

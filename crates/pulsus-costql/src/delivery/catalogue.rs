@@ -372,13 +372,16 @@ impl Attempt {
 /// What a create left, as [`IMPORT_ATTEMPTS`] answers it.
 type ImportRead = (String, String, String, String, Vec<String>, i64);
 
+/// A step's number, outcome, faults and time, as it answers them.
+type StepRead = (u32, String, Vec<StoredFault>, i64);
+
 #[derive(Debug, Row, Serialize, Deserialize)]
 struct AttemptRead {
     attempt: u32,
     import: ImportRead,
     import_claims: u64,
     import_holders: u64,
-    steps: Vec<(u32, String, Vec<StoredFault>)>,
+    steps: Vec<StepRead>,
     steps_claims: u64,
     steps_holders: u64,
     servers: u64,
@@ -400,11 +403,11 @@ impl AttemptRead {
                 created_at,
             },
             steps: steps
-                .map(|(number, outcome, faults)| Step {
+                .map(|(number, outcome, faults, taken_at)| Step {
                     number,
                     outcome,
                     faults,
-                    taken_at: 0,
+                    taken_at,
                 })
                 .collect(),
             publications: None,
@@ -432,8 +435,8 @@ FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, 
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt) AS imports
-LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
-           FROM (SELECT attempt, step_number, any(outcome) AS outcome, any(failures) AS faults,
+LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults, recorded_at))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
+           FROM (SELECT attempt, step_number, any(outcome) AS outcome, any(failures) AS faults, any(happened_at) AS recorded_at,
                         uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                  FROM {all_servers:cost_import_steps}
                  WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt, step_number)
@@ -467,7 +470,7 @@ pub async fn import_attempts(
     let are_complete = |attempts: &[AttemptRead]| {
         attempts.iter().all(|read| {
             let steps = read.steps.iter();
-            let steps = steps.map(|(number, outcome, _)| (*number, outcome.as_str()));
+            let steps = steps.map(|(number, outcome, ..)| (*number, outcome.as_str()));
             complete(commits(steps), Parts::NotRead)
         })
     };
@@ -704,6 +707,8 @@ pub async fn part_digests(
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct NewestImport {
     pub source_id: String,
+    pub identity: String,
+    pub attempt: u32,
     quarantine_reason: String,
     import_claims: u64,
     import_holders: u64,
@@ -743,7 +748,7 @@ impl Counted for NewestImport {
 const NEWEST_IMPORTS: &str = "\
 WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
                 FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
-SELECT source_id, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
+SELECT source_id, identity, attempt, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
 FROM (SELECT source_id, identity, attempt, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}

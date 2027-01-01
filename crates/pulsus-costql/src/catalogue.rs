@@ -4,12 +4,13 @@
 use clickhouse::Row;
 use pulsus_catalogue::claim::{
     CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
-    confirmed,
+    confirmed, read_once,
 };
 use pulsus_clickhouse::{ChClient, ChError};
 use serde::{Deserialize, Serialize};
 
-use crate::delivery::catalogue::Uuid;
+use crate::delivery::catalogue::{Uuid, uuid_text};
+use crate::delivery::publications::PublicationRow;
 use crate::delivery::publish::LinesHeld;
 use crate::part::encode::LINE_TABLE;
 
@@ -265,19 +266,46 @@ pub async fn list_sources(
     confirmed(client, tables, &source_list_statement(tables, tenant)).await
 }
 
+const LINES_HELD: &str = "\
+SELECT shard, min(held) AS fewest, max(held) AS most, min(first_charge) AS charged_from, max(last_charge) AS charged_until,
+       min(first_bill) AS billed_from, max(last_bill) AS billed_until
+FROM (SELECT shard, host, sum(line_count) AS held, min(charge_start) AS first_charge, max(charge_end) AS last_charge,
+             min(bill_start) AS first_bill, max(bill_end) AS last_bill
+      FROM (SELECT {shard} AS shard, hostName() AS host, toUInt64(0) AS line_count,
+                   toDateTime(4294967295, 'UTC') AS charge_start, toDateTime(0, 'UTC') AS charge_end,
+                   toDateTime(4294967295, 'UTC') AS bill_start, toDateTime(0, 'UTC') AS bill_end FROM {every_server}
+            UNION ALL
+            SELECT {shard} AS shard, hostName() AS host, count() AS line_count,
+                   min(ChargePeriodStart) AS charge_start,
+                   max(greatest(ifNull(ChargePeriodEnd, ChargePeriodStart), ChargePeriodStart + 1)) AS charge_end,
+                   min(BillingPeriodStart) AS bill_start,
+                   max(greatest(ifNull(BillingPeriodEnd, BillingPeriodStart), BillingPeriodStart + 1)) AS bill_end
+            FROM {all_servers:focus_rows_CostAndUsage}
+            WHERE tenant_id = {tenant:String} AND source_id = {source_id:String} AND batch_id IN {batches:Array(UUID)}
+            GROUP BY shard, host)
+      GROUP BY shard, host)
+GROUP BY shard
+ORDER BY shard";
+
 fn lines_held_statement(
     tables: &CatalogueTables,
     tenant: &str,
     source_id: &str,
     batches: &[Uuid],
 ) -> Statement {
-    let _ = (tables, batches);
+    let batches = batches
+        .iter()
+        .map(|batch| format!("'{}'", uuid_text(*batch)));
     Statement {
         tables: LINE_TABLE,
-        sql: String::new(),
+        sql: tables.render(LINES_HELD),
         parameters: vec![
             (TENANT.parameter, tenant.to_owned()),
             (SOURCE.parameter, source_id.to_owned()),
+            (
+                "batches",
+                format!("[{}]", batches.collect::<Vec<_>>().join(",")),
+            ),
         ],
     }
 }
@@ -290,8 +318,8 @@ pub async fn lines_held(
     source_id: &str,
     batches: &[Uuid],
 ) -> Result<Vec<LinesHeld>, ClaimError> {
-    let _ = (client, tables, tenant, source_id, batches);
-    Ok(Vec::new())
+    let statement = lines_held_statement(tables, tenant, source_id, batches);
+    read_once(client, tables, &statement).await
 }
 
 /// The dates by which a report picks the bills it reads.
@@ -301,6 +329,16 @@ pub enum DateBasis {
     Charges,
     /// Those of the billing periods.
     Bills,
+}
+
+impl DateBasis {
+    /// What the names of its two columns begin with.
+    fn columns(self) -> &'static str {
+        match self {
+            DateBasis::Charges => "charged",
+            DateBasis::Bills => "billed",
+        }
+    }
 }
 
 /// What a report reads: one tenant's lines of a dataset, between two times in
@@ -313,29 +351,81 @@ pub struct Span<'a> {
     pub until: u32,
 }
 
+impl Span<'_> {
+    fn parameters(&self) -> Vec<(&'static str, String)> {
+        // A DateTime of ten digits is read as Unix seconds.
+        let seconds = |time: u32| format!("{time:010}");
+        vec![
+            (TENANT.parameter, self.tenant.to_owned()),
+            ("dataset", self.dataset.to_owned()),
+            ("from", seconds(self.from)),
+            ("until", seconds(self.until)),
+        ]
+    }
+}
+
+const PUBLISHED_BATCHES: &str = "\
+SELECT source_id, arrayJoin(newest_batches) AS batch_id
+FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
+      FROM {all_servers:cost_publications}
+      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
+        AND {dates}_from < {until:DateTime('UTC')} AND {dates}_until > {from:DateTime('UTC')}
+      GROUP BY scope_key)
+SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0";
+
 /// The batches of each scope's newest bill, of the bills that can have a line
 /// in `span`. Every report reads its lines by these.
 pub fn published_batches(tables: &CatalogueTables, basis: DateBasis, span: &Span<'_>) -> Statement {
-    let _ = (tables, basis, span);
+    let sql = tables.render(PUBLISHED_BATCHES);
     Statement {
-        tables: "cost_publications",
-        sql: String::new(),
-        parameters: Vec::new(),
+        tables: PublicationRow::TABLE,
+        sql: sql.replace("{dates}", basis.columns()),
+        parameters: span.parameters(),
     }
 }
+
+const BILLED: &str = "\
+SELECT BillingCurrency, sum(BilledCost) AS billed, count() AS line_count
+FROM {lines}
+WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches})
+  AND ChargePeriodStart >= {from:DateTime('UTC')} AND ChargePeriodStart < {until:DateTime('UTC')}
+GROUP BY BillingCurrency
+ORDER BY BillingCurrency";
 
 /// By currency, what was billed for the charges that start in `span`.
 /// `lines` is the line table, on a cluster the distributed one.
 pub fn billed(tables: &CatalogueTables, lines: &str, span: &Span<'_>) -> Statement {
-    let _ = lines;
-    published_batches(tables, DateBasis::Charges, span)
+    report(tables, BILLED, DateBasis::Charges, lines, span)
 }
+
+const INVOICED: &str = "\
+SELECT BillingCurrency, sum(BilledCost) AS billed, count() AS line_count
+FROM {lines}
+WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches})
+  AND 2 * (least(BillingPeriodEnd, {until:DateTime('UTC')}) - greatest(BillingPeriodStart, {from:DateTime('UTC')}))
+      + (BillingPeriodStart >= {from:DateTime('UTC')}) > BillingPeriodEnd - BillingPeriodStart
+GROUP BY BillingCurrency
+ORDER BY BillingCurrency";
 
 /// By currency, the sums of the bills that have most of their period in
 /// `span`.
 pub fn invoiced(tables: &CatalogueTables, lines: &str, span: &Span<'_>) -> Statement {
-    let _ = lines;
-    published_batches(tables, DateBasis::Bills, span)
+    report(tables, INVOICED, DateBasis::Bills, lines, span)
+}
+
+/// `text` over the lines of [`published_batches`].
+fn report(
+    tables: &CatalogueTables,
+    text: &str,
+    basis: DateBasis,
+    lines: &str,
+    span: &Span<'_>,
+) -> Statement {
+    let batches = published_batches(tables, basis, span);
+    let sql = text
+        .replace("{lines}", &format!("{}.{lines}", tables.database))
+        .replace("{published_batches}", &batches.sql);
+    Statement { sql, ..batches }
 }
 
 #[cfg(test)]

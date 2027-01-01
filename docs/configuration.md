@@ -293,7 +293,7 @@ These variables are read by `schema/schema.sh` alone. They are not configuration
 
 With `PULSUS_COLD_VOLUME` set, a table of a Tiering family (below) also moves to the cold volume at its time column plus its family's `…_HOT_DAYS`; it is still removed at the time above. `profile_stacks` and `profile_locations` keep a row one day longer than a day table's rule, because a sample that names a stack can carry a timestamp after the stack's receive day ends.
 
-CostQL's claimed tables, `cost_sources`, `cost_manifests`, `cost_imports`, `cost_import_steps` and `cost_import_parts`, have no TTL: a row is written once and stands. Two others have one:
+CostQL's claimed tables, `cost_sources`, `cost_manifests`, `cost_imports`, `cost_import_steps`, `cost_import_parts` and `cost_publications`, have no TTL: a row is written once and stands. Two others have one:
 
 | Table | A row expires at | Dropped by | Partition |
 |---|---|---|---|
