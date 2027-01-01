@@ -633,7 +633,7 @@ async fn a_filler_used_too_early() {
     const WITHDRAWN: &str = "t6";
     const MOVED: &str = "t7";
     let port_all = 31_099;
-    let port_alone = 31_200;
+    let port_alone = 31_055;
     let database = pulsus_testkit::test_db("pulsus_costql_publish_cluster_it_filler");
     let cluster = Cluster::fresh(database).await;
     let only_b = Reachable::fresh(
