@@ -331,7 +331,7 @@ pub(super) fn json_group_document(sources: &[String], keys: &[(u8, String)]) -> 
 
 /// ClickHouse server exception code for `FUNCTION_THROW_IF_VALUE_IS_NON_ZERO`:
 /// a lowered statement's `throwIf` on an undecided row (issues #507, #624).
-const CODE_THROW_IF: i32 = 395;
+pub(super) const CODE_THROW_IF: i32 = 395;
 
 /// Today's route's plan for `mp` (issue #624, part 5): an instant query
 /// lowered at its one grid point is the instant query it answers — no step,

@@ -37,7 +37,7 @@ use super::charge::{
     charge_group_bytes, charge_result_points, group_entry_bytes, map_entry_bytes,
 };
 use super::client_agg::check_surviving_error;
-use super::compare::{CompareFold, ComparePlan};
+use super::compare::{CompareFold, ComparePlan, not_a_single_value};
 use super::labels::render_series_labels;
 use super::sql::ScanProjection;
 use std::borrow::Cow;

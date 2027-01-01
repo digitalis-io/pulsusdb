@@ -46,14 +46,14 @@ Site	Literal	crates/pulsus-logql/tests/case_folding.rs:277	-	-	<a>	accept	accept
 Site	Literal	crates/pulsus-logql/tests/case_folding.rs:278	-	-	<a>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-logql/tests/snapshots.rs:957	-	-	<method> <path> <_> <status>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/charge.rs:549	-	-	, 	reject	reject	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/compare.rs:479	-	-	<a> b	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:542	-	-	<a> b	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/compile.rs:1517	-	-	<a>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/compile.rs:1921	-	-	<a>	accept	accept	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:11649	-	-	<w> <v>	accept	accept	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:11688	-	-	<w> <v>	accept	accept	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:4474	-	-	, 	reject	reject	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:742	-	-	. 	reject	reject	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:8185	-	-	<__preserve_error__> <b>	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:11675	-	-	<w> <v>	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:11714	-	-	<w> <v>	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:4510	-	-	, 	reject	reject	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:745	-	-	. 	reject	reject	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:8211	-	-	<__preserve_error__> <b>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:10118	-	-	<_> route=<route> latency=<latency>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:1883	-	-	 lowers as a 	reject	reject	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:7179	-	-	<x> y	accept	accept	-	-	-
@@ -62,16 +62,19 @@ Site	Literal	crates/pulsus-read/src/logql/plan.rs:9291	-	-	<_> <proc>[<pid>]: <_
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:9316	-	-	{pattern}	reject	reject	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:9360	-	-	<q> <_>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:9398	-	-	<a> <_> <b>	accept	accept	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/predicate.rs:2866	-	-	{}	reject	reject	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/predicate.rs:2868	-	-	{}	reject	reject	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/reduce.rs:840	-	-	<_> route=<route> x=<x>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/src/logql/sql.rs:253	-	-	: 	reject	reject	-	-	-
-Site	Literal	crates/pulsus-read/src/logql/sql.rs:5814	-	-	<_> x=<x> route=<route>	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/src/logql/sql.rs:5819	-	-	<_> x=<x> route=<route>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:213	-	-	latency=<latency>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:269	-	-	<__error__> <__error___extracted>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:270	-	-	<__error___extracted> <__error__>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/fixtures/unwrap_parsers/queries.tsv:14	-	-	<_> x=<x> route=<route>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/fixtures/unwrap_parsers/queries.tsv:21	-	-	<_> x=<x> route=<route>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/fixtures/unwrap_parsers/queries.tsv:7	-	-	<_> x=<x> route=<route>	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/tests/live_logql_compare.rs:1241	-	-	<verb> <path> <reply>	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/tests/live_logql_compare.rs:1879	-	-	<verb> <path> <_> took <ms>ms	accept	accept	-	-	-
+Site	Literal	crates/pulsus-read/tests/live_logql_compare.rs:1880	-	-	<ip> - <user> "<code> <path>" <pod>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/logql_pipeline_alloc.rs:227	-	-	<method> <path> <status> <took>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/logql_pipeline_golden.rs:1021	-	-	<method> <_> <status> took <took>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-read/tests/logql_pipeline_golden.rs:1040	-	-	level=<level> msg	accept	accept	-	-	-
@@ -127,11 +130,13 @@ Site	Literal	crates/pulsus-read/tests/query_log_gates.rs:14368	-	-	, 	reject	rej
 Site	Literal	crates/pulsus-read/tests/query_log_gates.rs:15156	-	-	<_> route=<route> latency=<latency>	accept	accept	-	-	-
 Site	Literal	crates/pulsus-server/tests/categorize_labels_differential.rs:201	-	-	PT <app> <trace_id> end	accept	accept	-	-	-
 Site	Literal	crates/pulsus-server/tests/fixtures/categorize_labels/capture.json:145	-	-	PT <app> <trace_id> end	accept	accept	-	-	-
+Site	Literal	docs/api.md:932	-	-	<verb> <path> <_>	accept	accept	-	-	-
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:4189	-	-	<a> <a>	accept	reject	-	-	b25_pattern_expr_reject.test's eval_fail rows and the ledger's window-independence table -- THE ISSUE. Added by this change to pin the move, not moved by it
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:4190	-	-	<1a> x	accept	reject	-	-	b25_pattern_expr_reject.test's eval_fail row and the ledger's table -- the identifier-charset half, where `5d91ef1` invented the label `_1a`. Added by this change to pin the move
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:4191	-	-		reject	reject	-	-	-
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:4207	-	-	<a> <a>	accept	reject	-	-	b25_pattern_expr_reject.test's eval_fail rows and the ledger's window-independence table -- THE ISSUE. Added by this change to pin the move, not moved by it
 Site	Literal	docs/features.md:83	-	-	…	panicked	reject	-	-	a doc-comment/CI-comment ELISION, not an argument. It is listed because `5d91ef1` PANICKED on it -- `compile_pattern` sliced `rest[1..]` and any pattern beginning with a multi-byte character was an unwind, measured by running the shipped bytes under catch_unwind -- and this change refuses it cleanly instead. No argument that pre-dates this issue moves ACCEPT/REJECT
+Site	Literal	docs/features.md:89	-	-	 the fields inside a line too, as in 	reject	reject	-	-	-
 Site	Literal	docs/query-to-sql.md:1251	-	-	path=<path> status=<code>	accept	accept	-	-	-
 Site	Literal	docs/query-to-sql.md:150	-	-	 before the 	reject	reject	-	-	-
 Site	Literal	docs/query-to-sql.md:150	-	-	, label filters, the 	reject	reject	-	-	-

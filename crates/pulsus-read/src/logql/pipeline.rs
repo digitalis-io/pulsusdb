@@ -730,7 +730,7 @@ enum CompiledStage {
         keep_empty: bool,
         /// Empty = all pairs; else `(label, source_key)`.
         extractions: Vec<(String, String)>,
-        /// Which name each key goes to. Not worked out yet.
+        /// [`logfmt_destinations`] of the extractions.
         destinations: Vec<(String, String)>,
     },
     /// `| regexp`. `re` is D7's compile (issue #624, part 3a): the pattern as
@@ -2149,8 +2149,12 @@ impl CompiledPipeline {
                     strict,
                     keep_empty,
                     extractions,
-                    ..
+                    destinations,
                 } => {
+                    let names = LogfmtNames {
+                        asked: extractions,
+                        destinations,
+                    };
                     // Borrow captures from the body slice when the line
                     // is still the original body; a rewritten
                     // (`line_format`-owned) line cannot be borrowed past
@@ -2162,7 +2166,7 @@ impl CompiledPipeline {
                                 strict: *strict,
                                 keep_empty: *keep_empty,
                             },
-                            extractions,
+                            names,
                             labels,
                             &mut st,
                             &mut errs,
@@ -2174,7 +2178,7 @@ impl CompiledPipeline {
                                 strict: *strict,
                                 keep_empty: *keep_empty,
                             },
-                            extractions,
+                            names,
                             labels,
                             &mut st,
                             &mut errs,
@@ -3191,6 +3195,33 @@ pub(super) fn logfmt_targets(
     Ok(compiled)
 }
 
+/// Which name each key of a line goes to, `(key, name)`, for a targeted
+/// `| logfmt`'s `(identifier, source key)` pairs. A key stands here once.
+///
+/// The reference renames first (`pkg/logql/log/parser.go:594-599 @
+/// v3.7.4`: the SANITIZED line key equals some identifier's SOURCE key)
+/// and only then looks the result up in `l.expressions` (`:601`), so a
+/// source-key match beats a line key that merely spells an identifier.
+/// Measured on `grafana/loki:3.7.4` over `p=1 q=2`: `| logfmt q="p"`
+/// answers `q="2"` — `p` renames to `q` and writes `1`, then `q` matches
+/// no source key but IS an identifier and overwrites with `2`.
+///
+/// Ties across identifiers are broken by QUERY ORDER: `for id, orig :=
+/// range keys` (`:594`) ranges a Go map, so the reference has no answer
+/// to break — see the `logfmt-expression-duplicate-source-key-tiebreak`
+/// ledger entry for the measured split.
+fn logfmt_destinations(targets: &[(String, String)]) -> Vec<(String, String)> {
+    let sources = targets.iter().map(|(name, source)| (source, name));
+    let names = targets.iter().map(|(name, _)| (name, name));
+    let mut out: Vec<(String, String)> = Vec::with_capacity(2 * targets.len());
+    for (key, name) in sources.chain(names) {
+        if !out.iter().any(|(listed, _)| listed == key) {
+            out.push((key.clone(), name.clone()));
+        }
+    }
+    out
+}
+
 fn compile_parser(parser: &ParserStage) -> Result<CompiledStage, PipelineError> {
     match parser {
         ParserStage::Json { extractions } => {
@@ -3230,8 +3261,8 @@ fn compile_parser(parser: &ParserStage) -> Result<CompiledStage, PipelineError> 
             Ok(CompiledStage::Logfmt {
                 strict: *strict,
                 keep_empty: *keep_empty,
+                destinations: logfmt_destinations(&compiled),
                 extractions: compiled,
-                destinations: Vec::new(),
             })
         }
         ParserStage::Regexp(pattern) => {
@@ -7288,6 +7319,15 @@ struct LogfmtFlags {
     keep_empty: bool,
 }
 
+/// The names a targeted `| logfmt` asks for; both empty without names.
+#[derive(Debug, Clone, Copy)]
+struct LogfmtNames<'a> {
+    /// `(identifier, source key)`, as [`logfmt_targets`] gives them.
+    asked: &'a [(String, String)],
+    /// [`logfmt_destinations`] of them.
+    destinations: &'a [(String, String)],
+}
+
 /// `sanitizeLabelKey(raw, true)` (`pkg/logql/log/util.go:22-38 @ v3.7.4`)
 /// compared against `target`, WITHOUT materialising the sanitized key —
 /// this runs once per decoded line key per extraction, so it must not
@@ -7337,32 +7377,13 @@ fn sanitized_key_eq(raw: &str, target: &str) -> bool {
     want.next().is_none()
 }
 
-/// Which extraction identifier a decoded line key writes to, if any.
-///
-/// The reference renames first (`pkg/logql/log/parser.go:594-599 @
-/// v3.7.4`: the SANITIZED line key equals some identifier's SOURCE key)
-/// and only then looks the result up in `l.expressions` (`:601`), so a
-/// source-key match beats a line key that merely spells an identifier.
-/// Measured on `grafana/loki:3.7.4` over `p=1 q=2`: `| logfmt q="p"`
-/// answers `q="2"` — `p` renames to `q` and writes `1`, then `q` matches
-/// no source key but IS an identifier and overwrites with `2`.
-///
-/// Ties across identifiers are broken by QUERY ORDER: `for id, orig :=
-/// range keys` (`:594`) ranges a Go map, so the reference has no answer
-/// to break — see the `logfmt-expression-duplicate-source-key-tiebreak`
-/// ledger entry for the measured split.
-fn logfmt_target_for<'e>(targets: &'e [(String, String)], raw_key: &str) -> Option<&'e str> {
-    for (id, source) in targets {
-        if sanitized_key_eq(raw_key, source) {
-            return Some(id.as_str());
-        }
-    }
-    for (id, _) in targets {
-        if sanitized_key_eq(raw_key, id) {
-            return Some(id.as_str());
-        }
-    }
-    None
+/// Which extraction identifier a decoded line key writes to, if any: the
+/// name [`logfmt_destinations`] gives its sanitized form.
+fn logfmt_target_for<'e>(destinations: &'e [(String, String)], raw_key: &str) -> Option<&'e str> {
+    destinations
+        .iter()
+        .find(|(key, _)| sanitized_key_eq(raw_key, key))
+        .map(|(_, name)| name.as_str())
 }
 
 /// `pkg/logql/log/parser.go:545-550 @ v3.7.4`: every extraction identifier
@@ -7436,14 +7457,14 @@ fn seed_logfmt_identifiers<'a>(
 fn run_logfmt<'a, 't>(
     text: &'t str,
     flags: LogfmtFlags,
-    extractions: &'a [(String, String)],
+    names: LogfmtNames<'a>,
     labels: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
     st: &mut ExtractionState<'a, '_>,
     errs: &mut ErrorSlots<'a>,
     to_cow: impl Fn(Cow<'t, str>) -> Cow<'a, str>,
 ) {
     let LogfmtFlags { strict, keep_empty } = flags;
-    let result = if extractions.is_empty() {
+    let result = if names.asked.is_empty() {
         let mut index: Option<LabelIndex> = None;
         walk_logfmt(text, strict, &mut |key, value| {
             if !keep_empty && value.is_empty() {
@@ -7464,9 +7485,9 @@ fn run_logfmt<'a, 't>(
         // `LogfmtExpressionParser.Process` (`parser.go:531-624 @ v3.7.4`):
         // pre-seed, then ONE document-order pass. `keep_empty` is
         // deliberately not consulted — this parser has no such field.
-        seed_logfmt_identifiers(extractions, labels, st, &mut errs.dirty);
+        seed_logfmt_identifiers(names.asked, labels, st, &mut errs.dirty);
         walk_logfmt(text, strict, &mut |raw_key, val| {
-            let Some(id) = logfmt_target_for(extractions, raw_key) else {
+            let Some(id) = logfmt_target_for(names.destinations, raw_key) else {
                 return;
             };
             // `parser.go:590-592` — the EXPRESSION parser empties such a

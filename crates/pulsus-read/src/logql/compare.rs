@@ -6,9 +6,12 @@
 //! ([`crate::compare`]). [`ComparePlan::statement`] writes it and
 //! [`CompareFold`] turns its rows into the answer. What a line is, which
 //! lines are read and what a filter means are decided where every other log
-//! query decides them.
+//! query decides them. A parser among the input's stages takes the fields out
+//! of the line in the database too ([`super::pipeline::parser_sql`]).
 
-use pulsus_logql::{CompareExpr, CompareSelection, LineFilter, MetricExpr, RangeAggOp, Stage};
+use pulsus_logql::{
+    CompareExpr, CompareSelection, LineFilter, MetricExpr, ParserStage, RangeAggOp, Stage,
+};
 use pulsus_model::Tenant;
 
 use super::error::ReadError;
@@ -21,7 +24,7 @@ use super::plan::{
 };
 use super::predicate::{CheckedFragment, line_filter, sliding_cover};
 use super::rows::CompareRow;
-use super::sql::UNWRAP_PARSER_SETTING;
+use super::sql::{LOGFMT_PAIRS_SETTING, UNWRAP_PARSER_SETTING};
 use super::window::ensure_grid_resolution;
 use crate::compare::{VALUE_ORDER, gap, kept_values};
 use crate::metrics::TenantSql;
@@ -43,27 +46,67 @@ pub struct ComparePlan {
     /// The first and the last step that hold a line. `None` when the window
     /// has no step, and nothing is read.
     cover: Option<(String, String)>,
-    /// Whether a label's text is read as a number.
-    numbers: bool,
+    /// Whether the stages read the line itself and the labels it began with.
+    parses: bool,
+    /// What the statement is sent with, `name = value` each.
+    settings: Vec<&'static str>,
 }
 
-/// The refusal of a stage of the input that this part does not read.
-fn refused(stage: &Stage) -> Option<ReadError> {
-    let compare = match stage {
-        Stage::LineFilter(_) | Stage::LabelFilter(_) | Stage::Drop(_) | Stage::Keep(_) => {
-            return None;
-        }
-        Stage::Parser(_) => "does not read the fields of a line yet",
-        Stage::LineFormat(_)
-        | Stage::LabelFormat(_)
-        | Stage::Unwrap(_)
-        | Stage::Unpack
-        | Stage::Decolorize => "reads a line as it is stored",
+/// Why `compare` cannot take these stages, by the first of them it cannot.
+/// The fields of a line are read once, by one parser.
+fn refusal_of(stages: &[Stage]) -> Option<String> {
+    let parser = stages
+        .iter()
+        .position(|stage| matches!(stage, Stage::Parser(_)));
+    stages
+        .iter()
+        .enumerate()
+        .find_map(|(at, stage)| match stage {
+            Stage::LineFilter(_) | Stage::LabelFilter(_) | Stage::Drop(_) | Stage::Keep(_) => None,
+            Stage::Parser(fields) if Some(at) == parser => {
+                let name = json_name_asked_twice(fields)?;
+                Some(format!(
+                    "needs one field for each name: \"{name}\" is asked for twice"
+                ))
+            }
+            Stage::Parser(_)
+            | Stage::LineFormat(_)
+            | Stage::LabelFormat(_)
+            | Stage::Unwrap(_)
+            | Stage::Unpack
+            | Stage::Decolorize => Some(format!(
+                "reads a line as it is stored: \"{}\" cannot be used in it",
+                stage_name(stage)
+            )),
+        })
+}
+
+/// The first name a `| json` gives to two fields: which of them counts would
+/// depend on their order in the line.
+fn json_name_asked_twice(parser: &ParserStage) -> Option<&str> {
+    let ParserStage::Json { extractions } = parser else {
+        return None;
     };
-    let name = stage_name(stage);
-    Some(ReadError::PipelineInvalid {
-        reason: format!("compare() {compare}: \"{name}\" cannot be used in it"),
-    })
+    extractions
+        .iter()
+        .enumerate()
+        .find(|(at, asked)| {
+            extractions[..*at]
+                .iter()
+                .any(|before| before.label == asked.label)
+        })
+        .map(|(_, asked)| asked.label.as_str())
+}
+
+/// The refusal of a field asked for by name that is a list or an object on a
+/// line. Only the database sees it: its statement stops with a `throwIf`,
+/// and nothing else in it does.
+pub(in crate::logql) fn not_a_single_value() -> ReadError {
+    ReadError::PipelineInvalid {
+        reason: "compare() compares single values, and a field asked for by name holds a list \
+                 or an object. Ask for a value inside it, or write \"| json\" without names"
+            .to_string(),
+    }
 }
 
 /// Plans one `compare(…)`, or refuses it before anything is read.
@@ -73,8 +116,10 @@ pub(in crate::logql) fn plan_compare(
     ctx: &PlanCtx<'_>,
 ) -> Result<ComparePlan, ReadError> {
     let stages = &compare.input.selector.pipeline;
-    if let Some(refusal) = stages.iter().find_map(refused) {
-        return Err(refusal);
+    if let Some(reason) = refusal_of(stages) {
+        return Err(ReadError::PipelineInvalid {
+            reason: format!("compare() {reason}"),
+        });
     }
     // `Rate` is a stand-in, as for `variants(…)`: what is taken from this
     // plan does not depend on the function.
@@ -108,7 +153,8 @@ pub(in crate::logql) fn plan_compare(
     ensure_len_fits(bytes_of_the_steps(&steps)).map_err(ReadError::QueryTooBroad)?;
     Ok(ComparePlan {
         cover: cover_of(&scan)?,
-        numbers: steps.iter().any(|step| matches!(step, RowStep::Add(..))),
+        parses: stages.iter().any(|stage| matches!(stage, Stage::Parser(_))),
+        settings: settings_for(stages, &steps),
         scan: Box::new(scan),
         steps,
         chosen,
@@ -148,9 +194,25 @@ fn bytes_of_the_steps(steps: &[RowStep]) -> u64 {
         .enumerate()
         .map(|(depth, step)| {
             let margin = ROWS_MARGIN + 2 * depth;
-            (opening(step).len() + closing(step).len() + 2 * (margin + 1)) as u64
+            [opening(step), closing(step)]
+                .iter()
+                .flat_map(|text| text.lines())
+                .map(|line| (margin + line.len() + 1) as u64)
+                .sum::<u64>()
         })
         .sum()
+}
+
+fn settings_for(stages: &[Stage], steps: &[RowStep]) -> Vec<&'static str> {
+    let mut settings = Vec::new();
+    if steps.iter().any(RowStep::reads_a_number) {
+        settings.push(UNWRAP_PARSER_SETTING);
+    }
+    let logfmt = |stage: &Stage| matches!(stage, Stage::Parser(ParserStage::Logfmt { .. }));
+    if stages.iter().any(logfmt) {
+        settings.push(LOGFMT_PAIRS_SETTING);
+    }
+    settings
 }
 
 /// The column that says whether the selection by the line holds.
@@ -221,12 +283,12 @@ FROM (
       FROM (
         SELECT lo, hi, told.1 AS label, told.2 AS value, countIf(sel) AS ns, countIf(NOT sel) AS no
         FROM (
-          SELECT lo, hi, {chosen} AS sel, arrayPushFront(labels, ('', '')) AS every
+          SELECT lo, hi, {chosen} AS sel, arrayPushFront(arrayFilter(pair -> pair.1 != '' AND pair.2 != '', labels), ('', '')) AS every
           FROM (
 {rows}
           )
         ) ARRAY JOIN every AS told
-        WHERE hi >= lo AND (told.2 != '' OR told.1 = '')
+        WHERE hi >= lo
         GROUP BY lo, hi, label, value
       )
       GROUP BY label, value
@@ -241,15 +303,15 @@ ORDER BY place, gi",
             chosen = self.chosen,
             kept = indented(&kept_values(), 2),
         );
-        Some(if self.numbers {
-            format!("{sql}\nSETTINGS {UNWRAP_PARSER_SETTING}")
-        } else {
+        Some(if self.settings.is_empty() {
             sql
+        } else {
+            format!("{sql}\nSETTINGS {}", self.settings.join(", "))
         })
     }
 
-    /// The lines of the window with their labels, and nothing of the line
-    /// itself but whether it is chosen by its text.
+    /// The lines of the window with their labels. Of the line itself they
+    /// say whether it is chosen by its text, and have it whole for a parser.
     fn lines(&self, org: &str, lo: &str, hi: &str) -> String {
         let scan = &self.scan;
         let (told, read) = match &self.by_text {
@@ -259,6 +321,11 @@ ORDER BY place, gi",
             ),
             None => (String::new(), String::new()),
         };
+        let (kept, body) = if self.parses {
+            (", body, stream", ", body")
+        } else {
+            ("", "")
+        };
         let filters: String = self
             .line
             .iter()
@@ -266,9 +333,9 @@ ORDER BY place, gi",
             .collect();
         format!(
             "\
-SELECT lo, hi{told}, {LABELS_OF_A_LINE}
+SELECT lo, hi{told}{kept}, {LABELS_OF_A_LINE}
 FROM (
-  SELECT fingerprint, toUInt32({lo}) AS lo, toUInt32({hi}) AS hi{read}, JSONExtractKeysAndValues(structured_metadata, 'String') AS metadata
+  SELECT fingerprint, toUInt32({lo}) AS lo, toUInt32({hi}) AS hi{read}{body}, JSONExtractKeysAndValues(structured_metadata, 'String') AS metadata
   FROM {samples}
   WHERE org_id = {org} AND (service, fingerprint) GLOBAL IN (
       SELECT service, fingerprint FROM {streams} WHERE org_id = {org} AND fingerprint GLOBAL IN (
