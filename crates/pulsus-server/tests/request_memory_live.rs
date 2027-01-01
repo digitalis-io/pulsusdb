@@ -1035,19 +1035,9 @@ mod stored {
         (0..count).map(span).collect()
     }
 
-    /// 160 traces of 100 spans; one of 2,000, whose id is returned; and one
-    /// call from `shop` to `pay`, which answers with an error.
+    /// One call from `shop` to `pay`, which answers with an error; 160 traces
+    /// of 100 spans; and one of 2,000, whose id is returned.
     pub fn traces(server: &Server, now_ns: u64) -> String {
-        for push in 0..8 {
-            let start = now_ns - (push + 2) * 30 * SECOND;
-            let one = |at: u64| {
-                let service = format!("svc-{}", at % 10);
-                spans(&service, trace(start + at * 1_000_000, 100))
-            };
-            push_traces(server, (0..20).map(one).collect());
-        }
-        let start = now_ns - 700 * SECOND;
-        push_traces(server, vec![spans("svc-0", trace(start, 2_000))]);
         let call = now_ns - 100 * SECOND;
         let side = |id: &str, parent: &str, kind: u32, status: serde_json::Value| {
             serde_json::json!({
@@ -1072,6 +1062,16 @@ mod stored {
                 ),
             ],
         );
+        for push in 0..8 {
+            let start = now_ns - (push + 2) * 30 * SECOND;
+            let one = |at: u64| {
+                let service = format!("svc-{}", at % 10);
+                spans(&service, trace(start + at * 1_000_000, 100))
+            };
+            push_traces(server, (0..20).map(one).collect());
+        }
+        let start = now_ns - 700 * SECOND;
+        push_traces(server, vec![spans("svc-0", trace(start, 2_000))]);
         format!("{start:032x}")
     }
 
@@ -1153,10 +1153,14 @@ async fn no_route_leaves_memory_on_its_request() {
         .expect("the time")
         .as_nanos() as u64;
     let now_s = now / 1_000_000_000;
+    // First, and the call before the other spans: the service graph's totals
+    // of a five-minute interval are made from three minutes after it ends,
+    // and leave out a call stored later. The other pushes can take longer
+    // than the call has left.
+    let trace = stored::traces(&server, now);
     stored::counters(&server, (now / 1_000_000) as i64);
     stored::native_histograms(&server, (now / 1_000_000) as i64);
     stored::lines(&server, now);
-    let trace = stored::traces(&server, now);
     let [first_upload, second_upload] = stored::profiles(&server, now_s);
 
     let from_s = now_s - 3_600;
