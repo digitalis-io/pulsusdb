@@ -793,8 +793,8 @@ impl QuerySettings {
         &self,
         mut query: clickhouse::query::Query,
     ) -> clickhouse::query::Query {
-        for (k, v) in &self.0 {
-            query = query.with_setting(k, v);
+        for (key, value) in &self.0 {
+            query = query.with_setting(key, value);
         }
         query
     }
@@ -829,8 +829,8 @@ mod tests {
 
     #[test]
     fn set_renders_key_value_pairs() {
-        let s = QuerySettings::new().set("max_threads", 4);
-        assert_eq!(s.render_suffix(), " SETTINGS max_threads = 4");
+        let settings = QuerySettings::new().set("max_threads", 4);
+        assert_eq!(settings.render_suffix(), " SETTINGS max_threads = 4");
     }
 
     #[test]
@@ -863,10 +863,10 @@ mod tests {
 
     #[test]
     fn set_overrides_existing_key_rather_than_duplicating() {
-        let s = QuerySettings::new()
+        let settings = QuerySettings::new()
             .set("max_threads", 4)
             .set("max_threads", 8);
-        assert_eq!(s.render_suffix(), " SETTINGS max_threads = 8");
+        assert_eq!(settings.render_suffix(), " SETTINGS max_threads = 8");
     }
 
     #[test]
@@ -883,14 +883,21 @@ mod tests {
 
     #[test]
     fn clustered_reader_respects_skip_unavailable_shards_flag() {
-        let s = QuerySettings::clustered_reader(false);
-        assert!(s.render_suffix().ends_with("skip_unavailable_shards = 0"));
+        let settings = QuerySettings::clustered_reader(false);
+        assert!(
+            settings
+                .render_suffix()
+                .ends_with("skip_unavailable_shards = 0")
+        );
     }
 
     #[test]
     fn with_max_execution_time_renders_seconds() {
-        let s = QuerySettings::new().with_max_execution_time(Duration::from_secs(30));
-        assert_eq!(s.render_suffix(), " SETTINGS max_execution_time = 30.000");
+        let settings = QuerySettings::new().with_max_execution_time(Duration::from_secs(30));
+        assert_eq!(
+            settings.render_suffix(),
+            " SETTINGS max_execution_time = 30.000"
+        );
     }
 
     /// AC1 (issue #114): an enabled quorum emits all three keys, with
@@ -1033,9 +1040,12 @@ mod tests {
     /// `throw_on_max_partitions_per_insert_block` is on.
     #[test]
     fn every_landing_insert_pins_the_partition_limit() {
-        let s = QuerySettings::landing_insert("t", 1_048_576);
-        assert_eq!(s.get("max_partitions_per_insert_block"), Some("100"));
-        assert_eq!(s.get("throw_on_max_partitions_per_insert_block"), Some("1"));
+        let settings = QuerySettings::landing_insert("t", 1_048_576);
+        assert_eq!(settings.get("max_partitions_per_insert_block"), Some("100"));
+        assert_eq!(
+            settings.get("throw_on_max_partitions_per_insert_block"),
+            Some("1")
+        );
     }
 
     /// **W1 (issue #623): a landing insert fails when a view does not
@@ -1066,10 +1076,13 @@ mod tests {
     #[test]
     fn both_row_limits_follow_the_deployments_own_ceiling() {
         for max_rows in [1_000u64, 1_048_576, 10_000_000] {
-            let s = QuerySettings::landing_insert("tok-1", max_rows);
+            let settings = QuerySettings::landing_insert("tok-1", max_rows);
             let want = max_rows.to_string();
-            assert_eq!(s.get("max_insert_block_size"), Some(want.as_str()));
-            assert_eq!(s.get("min_insert_block_size_rows"), Some(want.as_str()));
+            assert_eq!(settings.get("max_insert_block_size"), Some(want.as_str()));
+            assert_eq!(
+                settings.get("min_insert_block_size_rows"),
+                Some(want.as_str())
+            );
         }
     }
 

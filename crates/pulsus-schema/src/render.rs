@@ -164,13 +164,13 @@ impl RenderCtx {
         self.rollup_hot_days
             .iter()
             .enumerate()
-            .map(|(i, &h)| {
+            .map(|(i, &hot_days)| {
                 let keep = self
                     .rollup_retention_days
                     .get(i)
                     .copied()
                     .unwrap_or(self.retention_days);
-                (h < keep).then_some(h)
+                (hot_days < keep).then_some(hot_days)
             })
             .collect()
     }
@@ -211,12 +211,12 @@ impl RenderCtx {
 /// Whole units are preferred over sub-units so the default (`5s`) matches
 /// the documented table name exactly; a duration that isn't a whole number
 /// of any unit falls back to milliseconds.
-pub fn rollup_suffix(d: Duration) -> String {
-    let nanos = d.as_nanos();
+pub fn rollup_suffix(duration: Duration) -> String {
+    let nanos = duration.as_nanos();
     if nanos == 0 {
         return "0ms".to_string();
     }
-    let millis = d.as_millis();
+    let millis = duration.as_millis();
     if millis > 0 && nanos.is_multiple_of(1_000_000) {
         if millis.is_multiple_of(60_000) {
             return format!("{}m", millis / 60_000);
@@ -372,25 +372,28 @@ pub fn parse_rollup_levels(text: &str, landing_hours: u32) -> Result<Vec<u32>, S
             }
         }
     }
-    if let Some(v) = levels.iter().find(|v| 86_400 % **v != 0) {
-        return Err(format!("{v} does not divide a day (86400)"));
+    if let Some(level) = levels.iter().find(|v| 86_400 % **v != 0) {
+        return Err(format!("{level} does not divide a day (86400)"));
     }
-    if let Some(v) = levels.iter().find(|v| **v < 60 && 60 % **v != 0) {
-        return Err(format!("{v} is below 60 and does not divide 60"));
+    if let Some(level) = levels.iter().find(|v| **v < 60 && 60 % **v != 0) {
+        return Err(format!("{level} is below 60 and does not divide 60"));
     }
-    if let Some(w) = levels.windows(2).find(|w| w[1] <= w[0]) {
-        return Err(format!("{} then {}: the levels must increase", w[0], w[1]));
+    if let Some(pair) = levels.windows(2).find(|w| w[1] <= w[0]) {
+        return Err(format!(
+            "{} then {}: the levels must increase",
+            pair[0], pair[1]
+        ));
     }
-    if let Some(w) = levels.windows(2).find(|w| w[1] % w[0] != 0) {
-        return Err(format!("{} is not a multiple of {}", w[1], w[0]));
+    if let Some(pair) = levels.windows(2).find(|w| w[1] % w[0] != 0) {
+        return Err(format!("{} is not a multiple of {}", pair[1], pair[0]));
     }
     if levels.len() > crate::MAX_LEVELS {
         return Err(format!("more than {} levels", crate::MAX_LEVELS));
     }
-    let p = levels[0].max(60);
-    if 2 * u64::from(p) + 870 > u64::from(landing_hours) * 3600 {
+    let period = levels[0].max(60);
+    if 2 * u64::from(period) + 870 > u64::from(landing_hours) * 3600 {
         return Err(format!(
-            "the first level {} outlives metric_landing: 2 × {p} + 870 > {landing_hours} × 3600",
+            "the first level {} outlives metric_landing: 2 × {period} + 870 > {landing_hours} × 3600",
             levels[0]
         ));
     }
@@ -436,8 +439,11 @@ pub fn parse_rollup_ranges(text: &str, levels: &[u32]) -> Result<Vec<u32>, Strin
             levels.len()
         ));
     }
-    if let Some(w) = ranges.windows(2).find(|w| w[1] <= w[0]) {
-        return Err(format!("{} then {}: the ranges must increase", w[0], w[1]));
+    if let Some(pair) = ranges.windows(2).find(|w| w[1] <= w[0]) {
+        return Err(format!(
+            "{} then {}: the ranges must increase",
+            pair[0], pair[1]
+        ));
     }
     if let Some((range, level)) = ranges
         .iter()
@@ -517,7 +523,7 @@ pub fn validate_tiering(input: &TieringInput<'_>) -> Result<Tiering, String> {
             ));
         }
     }
-    let r = input.retention_days;
+    let retention_days = input.retention_days;
     let mut days = [None; 4];
     for (slot, (name, text)) in days.iter_mut().zip([
         ("PULSUS_METRICS_HOT_DAYS", input.metrics_hot_days),
@@ -540,10 +546,10 @@ pub fn validate_tiering(input: &TieringInput<'_>) -> Result<Tiering, String> {
         let whole =
             text.len() <= 10 && !text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit());
         match text.parse::<u64>() {
-            Ok(v) if whole && v <= u64::from(r) => *slot = Some(v as u32),
+            Ok(v) if whole && v <= u64::from(retention_days) => *slot = Some(v as u32),
             _ => {
                 return Err(format!(
-                    "{name} must be a whole number of days from 1 to {r}: {text}"
+                    "{name} must be a whole number of days from 1 to {retention_days}: {text}"
                 ));
             }
         }
@@ -602,14 +608,14 @@ fn days_in(text: &str, lo: u64, hi: u64) -> Option<u32> {
 fn level_retention(text: &str, input: &TieringInput<'_>) -> Result<Vec<u32>, String> {
     const NAME: &str = "PULSUS_ROLLUP_RETENTION_DAYS";
     let items = level_items(NAME, text, input.levels)?;
-    let r = input.retention_days;
+    let retention_days = input.retention_days;
     let mut keep = Vec::with_capacity(items.len());
     for (item, level) in items.iter().zip(input.levels) {
-        match days_in(item, u64::from(r), 4_294_967_295) {
+        match days_in(item, u64::from(retention_days), 4_294_967_295) {
             Some(v) => keep.push(v),
             None => {
                 return Err(format!(
-                    "{NAME}: {item} for the {level}s level is not a whole number of days from {r} to 4294967295"
+                    "{NAME}: {item} for the {level}s level is not a whole number of days from {retention_days} to 4294967295"
                 ));
             }
         }
@@ -683,8 +689,8 @@ fn level_marked(line: &str) -> Option<(LevelLine, &str)> {
 
 /// `v` seconds in the largest of `DAY`, `HOUR` and `MINUTE` that divides
 /// it, else in `SECOND`.
-fn timer_unit(v: u32) -> String {
-    match v {
+fn timer_unit(seconds: u32) -> String {
+    match seconds {
         v if v % 86_400 == 0 => format!("{} DAY", v / 86_400),
         v if v % 3_600 == 0 => format!("{} HOUR", v / 3_600),
         v if v % 60 == 0 => format!("{} MINUTE", v / 60),
@@ -746,21 +752,21 @@ fn emit_levels(out: &mut String, block: &[(LevelLine, &str)], set: LevelSet<'_>)
     if block.is_empty() {
         return;
     }
-    let p = first.max(60);
-    let mut d = 150u32.div_ceil(p) * p;
+    let period = first.max(60);
+    let mut delay = 150u32.div_ceil(period) * period;
     let last = levels.len() - 1;
-    for (i, &r) in levels.iter().enumerate() {
+    for (i, &width) in levels.iter().enumerate() {
         let timer = if i == 0 {
-            format!("EVERY {}", timer_unit(p))
+            format!("EVERY {}", timer_unit(period))
         } else {
-            d += 60;
-            match d % r {
-                0 => format!("EVERY {}", timer_unit(r)),
-                off => format!("EVERY {} OFFSET {off} SECOND", timer_unit(r)),
+            delay += 60;
+            match delay % width {
+                0 => format!("EVERY {}", timer_unit(width)),
+                off => format!("EVERY {} OFFSET {off} SECOND", timer_unit(width)),
             }
         };
-        let level = format!("{r}s");
-        let level_ms = format!("{r}000");
+        let level = format!("{width}s");
+        let level_ms = format!("{width}000");
         let source = match i {
             0 => String::new(),
             _ => format!("metric_samples_{}s", levels[i - 1]),
@@ -769,14 +775,14 @@ fn emit_levels(out: &mut String, block: &[(LevelLine, &str)], set: LevelSet<'_>)
         // below's stage; the day level reads the level below itself.
         let stage = match i {
             0 => String::new(),
-            _ if r < 86_400 => format!("metric_samples_{}s_stage", levels[i - 1]),
+            _ if width < 86_400 => format!("metric_samples_{}s_stage", levels[i - 1]),
             _ => source.clone(),
         };
         let parent_ms = levels
             .get(i + 1)
             .map(|next| format!("{next}000"))
             .unwrap_or_default();
-        let period_ms = format!("{p}000");
+        let period_ms = format!("{period}000");
         // Written as text, as `{{level_ms}}`: 7,776,000,000 exceeds 32 bits.
         // Every level carries its own switch point, the first included
         // (issue #746).
@@ -848,8 +854,8 @@ pub(crate) fn route_suffix(ctx: &RenderCtx) -> &str {
 /// adversarial input (operator-supplied cluster/db names), but cheap
 /// insurance against a stray `'` producing invalid DDL rather than a clear
 /// syntax error.
-fn escape_literal(s: &str) -> String {
-    s.replace('\'', "''")
+fn escape_literal(text: &str) -> String {
+    text.replace('\'', "''")
 }
 
 /// Renders a table/view *name* template (may contain
@@ -976,9 +982,9 @@ mod tests {
 
     #[test]
     fn on_cluster_renders_quoted_cluster_name() {
-        let mut c = ctx();
-        c.cluster = Some("prod".to_string());
-        let out = substitute_tokens("t{{on_cluster}}", &c);
+        let mut tiered = ctx();
+        tiered.cluster = Some("prod".to_string());
+        let out = substitute_tokens("t{{on_cluster}}", &tiered);
         assert_eq!(out, "t ON CLUSTER 'prod'");
     }
 

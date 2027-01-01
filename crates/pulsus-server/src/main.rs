@@ -70,9 +70,9 @@ pub(crate) mod probe_alloc {
             return;
         }
         let _ = N.try_with(|n| n.set(n.get() + 1));
-        let _ = LIVE.try_with(|l| {
-            let live = l.get() + size;
-            l.set(live);
+        let _ = LIVE.try_with(|cell| {
+            let live = cell.get() + size;
+            cell.set(live);
             let _ = PEAK.try_with(|pk| {
                 if live > pk.get() {
                     pk.set(live);
@@ -95,13 +95,13 @@ pub(crate) mod probe_alloc {
     // touch `const`-init thread-local `Cell`s, which cannot re-enter it.
     // `try_with` keeps TLS teardown from panicking.
     unsafe impl GlobalAlloc for Counting {
-        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-            grew(l.size() as i64);
-            unsafe { pulsus_meter::Counting.alloc(l) }
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            grew(layout.size() as i64);
+            unsafe { pulsus_meter::Counting.alloc(layout) }
         }
-        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-            shrank(l.size() as i64);
-            unsafe { pulsus_meter::Counting.dealloc(p, l) }
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            shrank(layout.size() as i64);
+            unsafe { pulsus_meter::Counting.dealloc(pointer, layout) }
         }
         unsafe fn realloc(&self, old: *mut u8, layout: Layout, new: usize) -> *mut u8 {
             // Both blocks are live for the copy, then the old one is
@@ -127,9 +127,9 @@ pub(crate) mod probe_alloc {
         N.with(|n| n.set(0));
         let out = work();
         let count = N.with(|n| {
-            let v = n.get();
+            let value = n.get();
             n.set(-1);
-            v
+            value
         });
         let peak = PEAK.with(|pk| pk.get());
         (out, count.max(0) as u64, peak.max(0) as u64)

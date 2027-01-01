@@ -98,20 +98,20 @@ impl DeadlineProducer {
 }
 
 impl From<ParamError> for ApiError {
-    fn from(e: ParamError) -> Self {
-        ApiError::Param(e)
+    fn from(failure: ParamError) -> Self {
+        ApiError::Param(failure)
     }
 }
 
 impl From<PromqlError> for ApiError {
-    fn from(e: PromqlError) -> Self {
-        ApiError::Promql(e)
+    fn from(failure: PromqlError) -> Self {
+        ApiError::Promql(failure)
     }
 }
 
 impl From<ReadError> for ApiError {
-    fn from(e: ReadError) -> Self {
-        ApiError::Read(e)
+    fn from(failure: ReadError) -> Self {
+        ApiError::Read(failure)
     }
 }
 

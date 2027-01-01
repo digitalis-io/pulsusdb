@@ -1340,11 +1340,14 @@ mod tests {
     #[test]
     fn explain_mode_reads_the_header_values() {
         fn mode(values: &[&str]) -> ExplainMode {
-            let mut h = axum::http::HeaderMap::new();
-            for v in values {
-                h.append("x-pulsus-explain", HeaderValue::from_str(v).expect("value"));
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append(
+                    "x-pulsus-explain",
+                    HeaderValue::from_str(value).expect("value"),
+                );
             }
-            explain_mode(&h)
+            explain_mode(&headers)
         }
         let got = [
             mode(&[]),

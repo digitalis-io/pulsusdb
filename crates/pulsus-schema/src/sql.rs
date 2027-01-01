@@ -192,8 +192,8 @@ pub fn table_column_names(table: &str) -> Option<Vec<&'static str>> {
     let open = body.find('(')?;
     let mut depth = 0usize;
     let mut close = None;
-    for (i, c) in body[open..].char_indices() {
-        match c {
+    for (i, letter) in body[open..].char_indices() {
+        match letter {
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -219,8 +219,8 @@ pub fn table_column_names(table: &str) -> Option<Vec<&'static str>> {
         }
         names.push(name);
     };
-    for (i, c) in list.char_indices() {
-        match c {
+    for (i, letter) in list.char_indices() {
+        match letter {
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
@@ -276,8 +276,8 @@ mod tests {
             level_cold_lines += usize::from(line.starts_with("--@level-cold "));
             let cold = [COLD_METRICS, COLD_LOGS, COLD_TRACES, COLD_PROFILES]
                 .map(|m| marked(line, m).is_some());
-            for (n, c) in cold_lines.iter_mut().zip(cold) {
-                *n += usize::from(c);
+            for (count, cold) in cold_lines.iter_mut().zip(cold) {
+                *count += usize::from(cold);
             }
             assert!(
                 level
@@ -293,11 +293,11 @@ mod tests {
             level_cold_lines, 1,
             "the level block carries one --@level-cold line"
         );
-        for (marker, n) in [COLD_METRICS, COLD_LOGS, COLD_TRACES, COLD_PROFILES]
+        for (marker, count) in [COLD_METRICS, COLD_LOGS, COLD_TRACES, COLD_PROFILES]
             .iter()
             .zip(cold_lines)
         {
-            assert!(n > 0, "the file carries a {marker} line");
+            assert!(count > 0, "the file carries a {marker} line");
         }
     }
 }

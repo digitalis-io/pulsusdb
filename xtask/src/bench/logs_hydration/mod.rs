@@ -72,8 +72,8 @@ fn resolve_breadths(args: &BenchArgs) -> anyhow::Result<Vec<u32>> {
     }
 }
 
-fn parse_u32_csv(s: &str) -> anyhow::Result<Vec<u32>> {
-    s.split(',')
+fn parse_u32_csv(text: &str) -> anyhow::Result<Vec<u32>> {
+    text.split(',')
         .map(|tok| {
             tok.trim()
                 .parse::<u32>()
@@ -218,15 +218,15 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
             paths::run_breadth(&breadth_cfg, &summary, &mut reference_envelope).await?;
         cpu_metric_source = source;
 
-        for e in &path_evidence {
+        for evidence in &path_evidence {
             eprintln!(
                 "{:>10} breadth={:<7} client_wall_ms(median)={:.2} hydration_read_bytes(median)={} \
                  rss_delta_kib(median)={:.1}",
-                e.path,
-                e.breadth,
-                e.client_wall_ms.median,
-                e.hydration_read_bytes_median,
-                e.client_rss_delta_kib.median,
+                evidence.path,
+                evidence.breadth,
+                evidence.client_wall_ms.median,
+                evidence.hydration_read_bytes_median,
+                evidence.client_rss_delta_kib.median,
             );
         }
 
@@ -239,15 +239,15 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
     }
 
     let verdict = evaluate_verdict(&breadth_reports);
-    if let Some(v) = &verdict {
+    if let Some(verdict) = &verdict {
         eprintln!(
             "=== verdict: {:?} (identity_ok={} rep_stability_ok={} storage_equality_ok={} \
              recommended_b_variant={:?}) ===",
-            v.verdict,
-            v.validity_gates.identity_ok,
-            v.validity_gates.rep_stability_ok,
-            v.validity_gates.storage_equality_ok,
-            v.recommended_b_variant
+            verdict.verdict,
+            verdict.validity_gates.identity_ok,
+            verdict.validity_gates.rep_stability_ok,
+            verdict.validity_gates.storage_equality_ok,
+            verdict.recommended_b_variant
         );
     } else {
         eprintln!(

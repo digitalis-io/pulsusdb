@@ -258,20 +258,20 @@ async fn run_logs_read(args: BenchArgs) -> anyhow::Result<()> {
         &args.cluster,
     )
     .await?;
-    for e in &evidence {
+    for evidence in &evidence {
         eprintln!(
             "{:>32}: wall p50={:.1}ms p95={:.1}ms p99={:.1}ms returned={} read_rows={} \
              selected_marks={}/{} read_bytes={} mem={}",
-            e.name,
-            e.wall_ms_p50,
-            e.wall_ms_p95,
-            e.wall_ms_p99,
-            e.returned_rows,
-            e.read_rows,
-            e.selected_marks,
-            e.total_marks,
-            e.read_bytes,
-            e.memory_usage,
+            evidence.name,
+            evidence.wall_ms_p50,
+            evidence.wall_ms_p95,
+            evidence.wall_ms_p99,
+            evidence.returned_rows,
+            evidence.read_rows,
+            evidence.selected_marks,
+            evidence.total_marks,
+            evidence.read_bytes,
+            evidence.memory_usage,
         );
     }
 
@@ -303,7 +303,8 @@ async fn create_landing_route(admin: &ChClient, db: &str, cluster: &str) -> anyh
     use futures::StreamExt;
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
     struct ShardSpan {
-        n: u32,
+        #[serde(rename = "n")]
+        count: u32,
         lo: u32,
         hi: u32,
     }
@@ -320,10 +321,10 @@ async fn create_landing_route(admin: &ChClient, db: &str, cluster: &str) -> anyh
         .ok_or_else(|| anyhow::anyhow!("no row from system.clusters for {cluster:?}"))??;
     drop(stream);
     anyhow::ensure!(
-        span.n >= 1 && span.lo == 1 && span.hi == span.n,
+        span.count >= 1 && span.lo == 1 && span.hi == span.count,
         "cluster {cluster:?} has {} shards numbered {}..={}; the loader addresses shards 1..=n \
          with insert_shard_id",
-        span.n,
+        span.count,
         span.lo,
         span.hi
     );
@@ -338,7 +339,7 @@ async fn create_landing_route(admin: &ChClient, db: &str, cluster: &str) -> anyh
             Idempotency::Idempotent,
         )
         .await?;
-    Ok(span.n)
+    Ok(span.count)
 }
 
 /// Splits `--http-url` (e.g. `http://127.0.0.1:19123`) into

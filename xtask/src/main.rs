@@ -162,7 +162,7 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
             ("clickhouse", "bench_metric_samples_ch"),
             ("klickhouse", "bench_metric_samples_kl"),
         ] {
-            let r = if name == "clickhouse" {
+            let report = if name == "clickhouse" {
                 ch_bench::insert::bench_metric_insert(
                     &ch,
                     table,
@@ -183,20 +183,20 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
             };
             eprintln!(
                 "{:>10} metric insert: p50={:.1}ms p95={:.1}ms rows/s(p50)={:.0} MiB/s(p50)={:.1} parts={}",
-                r.crate_name,
-                r.stats.p50_ms,
-                r.stats.p95_ms,
-                r.rows_per_sec_p50,
-                r.mib_per_sec_p50,
-                r.parts_after
+                report.crate_name,
+                report.stats.p50_ms,
+                report.stats.p95_ms,
+                report.rows_per_sec_p50,
+                report.mib_per_sec_p50,
+                report.parts_after
             );
-            results.insert.push(r);
+            results.insert.push(report);
         }
         for (name, table) in [
             ("clickhouse", "bench_log_samples_ch"),
             ("klickhouse", "bench_log_samples_kl"),
         ] {
-            let r = if name == "clickhouse" {
+            let report = if name == "clickhouse" {
                 ch_bench::insert::bench_log_insert(
                     &ch,
                     table,
@@ -217,14 +217,14 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
             };
             eprintln!(
                 "{:>10} log insert: p50={:.1}ms p95={:.1}ms rows/s(p50)={:.0} MiB/s(p50)={:.1} parts={}",
-                r.crate_name,
-                r.stats.p50_ms,
-                r.stats.p95_ms,
-                r.rows_per_sec_p50,
-                r.mib_per_sec_p50,
-                r.parts_after
+                report.crate_name,
+                report.stats.p50_ms,
+                report.stats.p95_ms,
+                report.rows_per_sec_p50,
+                report.mib_per_sec_p50,
+                report.parts_after
             );
-            results.insert.push(r);
+            results.insert.push(report);
         }
     }
 
@@ -232,7 +232,7 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
         eprintln!("=== fetch scenario ===");
         // Reuses the metric bench tables populated by the insert scenario.
         let metric_name = "bench_metric_0000";
-        let r = ch_bench::fetch::bench_metric_fetch(
+        let report = ch_bench::fetch::bench_metric_fetch(
             &ch,
             "bench_metric_samples_ch",
             metric_name,
@@ -241,10 +241,14 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
         .await?;
         eprintln!(
             "{:>10} fetch: p50={:.1}ms rows/s(p50)={:.0} rows={} peak_rss_kib={:?}",
-            r.crate_name, r.stats.p50_ms, r.rows_per_sec_p50, r.rows, r.peak_rss_kib
+            report.crate_name,
+            report.stats.p50_ms,
+            report.rows_per_sec_p50,
+            report.rows,
+            report.peak_rss_kib
         );
-        results.fetch.push(r);
-        let r = ch_bench::fetch::bench_metric_fetch(
+        results.fetch.push(report);
+        let report = ch_bench::fetch::bench_metric_fetch(
             &kl,
             "bench_metric_samples_kl",
             metric_name,
@@ -253,9 +257,13 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
         .await?;
         eprintln!(
             "{:>10} fetch: p50={:.1}ms rows/s(p50)={:.0} rows={} peak_rss_kib={:?}",
-            r.crate_name, r.stats.p50_ms, r.rows_per_sec_p50, r.rows, r.peak_rss_kib
+            report.crate_name,
+            report.stats.p50_ms,
+            report.rows_per_sec_p50,
+            report.rows,
+            report.peak_rss_kib
         );
-        results.fetch.push(r);
+        results.fetch.push(report);
     }
 
     if run_pool {
@@ -284,7 +292,7 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
             args.block_rows,
         )
         .await?;
-        let r = PoolReport {
+        let report = PoolReport {
             crate_name: "clickhouse",
             connections: args.pool_size,
             total_rows: pool_rows * args.pool_size as u64,
@@ -294,9 +302,12 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
         };
         eprintln!(
             "{:>10} pool: single={:.0} rows/s concurrent={:.0} rows/s speedup={:.2}x",
-            r.crate_name, r.single_conn_rows_per_sec, r.concurrent_rows_per_sec, r.speedup
+            report.crate_name,
+            report.single_conn_rows_per_sec,
+            report.concurrent_rows_per_sec,
+            report.speedup
         );
-        results.pool.push(r);
+        results.pool.push(report);
 
         let single_kl = ch_bench::pool::single_conn_rows_per_sec(
             &kl,
@@ -324,7 +335,7 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
             args.block_rows,
         )
         .await?;
-        let r = PoolReport {
+        let report = PoolReport {
             crate_name: "klickhouse",
             connections: args.pool_size,
             total_rows: pool_rows * args.pool_size as u64,
@@ -334,9 +345,12 @@ async fn run_ch_bench(args: ChBenchArgs) -> anyhow::Result<()> {
         };
         eprintln!(
             "{:>10} pool: single={:.0} rows/s concurrent={:.0} rows/s speedup={:.2}x",
-            r.crate_name, r.single_conn_rows_per_sec, r.concurrent_rows_per_sec, r.speedup
+            report.crate_name,
+            report.single_conn_rows_per_sec,
+            report.concurrent_rows_per_sec,
+            report.speedup
         );
-        results.pool.push(r);
+        results.pool.push(report);
     }
 
     if let Some(out) = args.out {
@@ -373,12 +387,12 @@ async fn run_tls_scenario(args: &ChBenchArgs, results: &mut Results) -> anyhow::
             .as_ref()
             .clone(),
     );
-    let r = ch_bench::tls::bench_tls_roundtrip(&ch_skip, "bench_tls_ch", "skip-verify").await;
+    let report = ch_bench::tls::bench_tls_roundtrip(&ch_skip, "bench_tls_ch", "skip-verify").await;
     eprintln!(
         "{:>10} tls[skip-verify]: insert_ok={} fetch_ok={} err={:?}",
-        r.crate_name, r.insert_ok, r.fetch_ok, r.error
+        report.crate_name, report.insert_ok, report.fetch_ok, report.error
     );
-    results.tls.push(r);
+    results.tls.push(report);
 
     let kl_skip = ch_bench::tls::kl_candidate_over_tls(
         native_tls_addr,
@@ -389,12 +403,12 @@ async fn run_tls_scenario(args: &ChBenchArgs, results: &mut Results) -> anyhow::
         ch_bench::tls::danger_skip_verify_tls_config(),
     )
     .await?;
-    let r = ch_bench::tls::bench_tls_roundtrip(&kl_skip, "bench_tls_kl", "skip-verify").await;
+    let report = ch_bench::tls::bench_tls_roundtrip(&kl_skip, "bench_tls_kl", "skip-verify").await;
     eprintln!(
         "{:>10} tls[skip-verify]: insert_ok={} fetch_ok={} err={:?}",
-        r.crate_name, r.insert_ok, r.fetch_ok, r.error
+        report.crate_name, report.insert_ok, report.fetch_ok, report.error
     );
-    results.tls.push(r);
+    results.tls.push(report);
 
     // verified mode, against the benchmark's self-signed CA
     if std::path::Path::new(&args.tls_ca_cert).exists() {
@@ -406,12 +420,13 @@ async fn run_tls_scenario(args: &ChBenchArgs, results: &mut Results) -> anyhow::
             &args.password,
             verified_cfg.clone(),
         );
-        let r = ch_bench::tls::bench_tls_roundtrip(&ch_verified, "bench_tls_ch", "verified").await;
+        let report =
+            ch_bench::tls::bench_tls_roundtrip(&ch_verified, "bench_tls_ch", "verified").await;
         eprintln!(
             "{:>10} tls[verified]: insert_ok={} fetch_ok={} err={:?}",
-            r.crate_name, r.insert_ok, r.fetch_ok, r.error
+            report.crate_name, report.insert_ok, report.fetch_ok, report.error
         );
-        results.tls.push(r);
+        results.tls.push(report);
 
         let kl_verified = ch_bench::tls::kl_candidate_over_tls(
             native_tls_addr,
@@ -422,12 +437,13 @@ async fn run_tls_scenario(args: &ChBenchArgs, results: &mut Results) -> anyhow::
             std::sync::Arc::new(verified_cfg),
         )
         .await?;
-        let r = ch_bench::tls::bench_tls_roundtrip(&kl_verified, "bench_tls_kl", "verified").await;
+        let report =
+            ch_bench::tls::bench_tls_roundtrip(&kl_verified, "bench_tls_kl", "verified").await;
         eprintln!(
             "{:>10} tls[verified]: insert_ok={} fetch_ok={} err={:?}",
-            r.crate_name, r.insert_ok, r.fetch_ok, r.error
+            report.crate_name, report.insert_ok, report.fetch_ok, report.error
         );
-        results.tls.push(r);
+        results.tls.push(report);
     } else {
         eprintln!(
             "skipping verified-mode TLS scenario: {} not found (run xtask/docker/gen-certs.sh first)",

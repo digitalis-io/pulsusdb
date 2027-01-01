@@ -1684,7 +1684,7 @@ fn no_insert_triggered_view_reads_a_table_another_view_writes() {
         }
         assert_eq!(targets.len(), 34, "{variant:?}: thirty-four views");
         stage_views.sort();
-        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let names = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
             stage_views,
             vec![
@@ -1702,7 +1702,7 @@ fn no_insert_triggered_view_reads_a_table_another_view_writes() {
             "{variant:?}: the two stage views, their targets and their sources"
         );
         refreshable.sort();
-        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
             refreshable,
             vec![
@@ -3123,8 +3123,8 @@ fn the_script_refuses_a_missing_or_malformed_retention() {
         }
         cmd.env("CLICKHOUSE_SERVER", "127.0.0.1")
             .env("CLICKHOUSE_HTTP_PORT", "1");
-        for (k, v) in vars {
-            cmd.env(k, v);
+        for (name, value) in vars {
+            cmd.env(name, value);
         }
         let out = cmd.output().expect("run schema.sh");
         (
@@ -3743,8 +3743,8 @@ fn script_levels(
         ("PULSUS_ROLLUP_RANGES", ranges),
         ("PULSUS_ROLLUP_COUNTER_BUCKETS", buckets),
     ] {
-        if let Some(v) = value {
-            cmd.env(var, v);
+        if let Some(value) = value {
+            cmd.env(var, value);
         }
     }
     let out = cmd.output().expect("run schema.sh");
@@ -4801,9 +4801,9 @@ fn the_script_and_the_crate_refuse_the_same_level_day_lists() {
 
 /// The level `TTL` line at `days`, a last-sample row's at `⌈h ÷ 24⌉ + 1`
 /// at most (issue #931), and the level move line at `days`.
-fn level_ttl(days: u32, h: u32) -> String {
+fn level_ttl(days: u32, hot_days: u32) -> String {
     format!(
-        "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv({h} + 23, 24) + 1, {days}), {days}) * 86400), 4294967295))"
+        "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv({hot_days} + 23, 24) + 1, {days}), {days}) * 86400), 4294967295))"
     )
 }
 
@@ -5134,10 +5134,10 @@ fn refusal_case(
 fn case_vars(overrides: &[(String, Option<String>)]) -> Vec<(String, String)> {
     let mut map =
         std::collections::BTreeMap::from([("PULSUS_RETENTION_DAYS".to_string(), "30".to_string())]);
-    for (k, v) in overrides {
-        match v {
-            Some(v) => map.insert(k.clone(), v.clone()),
-            None => map.remove(k),
+    for (name, value) in overrides {
+        match value {
+            Some(v) => map.insert(name.clone(), v.clone()),
+            None => map.remove(name),
         };
     }
     map.into_iter().collect()
@@ -5617,9 +5617,9 @@ fn a2_cases() -> Vec<RenderCase> {
     // reads every literal given to a database variable.
     let other_db: &'static str = Box::leak(format!("{}_elsewhere", single().db).into_boxed_str());
     let with = |extra: &[(&'static str, &'static str)]| {
-        let mut v = base.to_vec();
-        v.extend_from_slice(extra);
-        v
+        let mut vars = base.to_vec();
+        vars.extend_from_slice(extra);
+        vars
     };
     vec![
         ("default single-node", with(&[]), Single),
@@ -6365,28 +6365,28 @@ fn lists(items: &[&str], longest: usize) -> Vec<String> {
 /// unsets one).
 fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
     let mut cases: Vec<Vec<(String, Option<String>)>> = Vec::new();
-    let one = |var: &str, v: Option<String>| vec![(var.to_string(), v)];
+    let one = |var: &str, value: Option<String>| vec![(var.to_string(), value)];
     let set = |pairs: &[(&str, &str)]| -> Vec<(String, Option<String>)> {
         pairs
             .iter()
             .map(|(k, v)| (k.to_string(), Some(v.to_string())))
             .collect()
     };
-    for v in scalar_values(1, 4_294_967_295) {
-        cases.push(one("PULSUS_RETENTION_DAYS", v));
+    for value in scalar_values(1, 4_294_967_295) {
+        cases.push(one("PULSUS_RETENTION_DAYS", value));
     }
     for var in LANDING_VARS {
-        for v in scalar_values(1, 168) {
-            cases.push(one(var, v));
+        for value in scalar_values(1, 168) {
+            cases.push(one(var, value));
         }
     }
     for var in DEDUP_VARS {
-        for v in scalar_values(1, 1_000_000) {
-            cases.push(one(var, v));
+        for value in scalar_values(1, 1_000_000) {
+            cases.push(one(var, value));
         }
     }
-    for v in scalar_values(2, 1000) {
-        cases.push(one("PULSUS_ROLLUP_COUNTER_BUCKETS", v));
+    for value in scalar_values(2, 1000) {
+        cases.push(one("PULSUS_ROLLUP_COUNTER_BUCKETS", value));
     }
     for var in HOT_DAYS_VARS {
         for value in scalar_values(1, 30) {
@@ -6471,8 +6471,8 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
     ] {
         resolutions.push(Some(resolution.to_string()));
     }
-    for v in resolutions {
-        cases.push(one("PULSUS_LOG_ROLLUP_RESOLUTION", v));
+    for value in resolutions {
+        cases.push(one("PULSUS_LOG_ROLLUP_RESOLUTION", value));
     }
     let widths = [
         "1", "2", "7", "60", "90", "120", "720", "1200", "1440", "86400", "86401", "172800",
@@ -6511,9 +6511,9 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
     }
     let pairs = |items: &[&str]| -> Vec<String> {
         let mut out = Vec::new();
-        for a in items {
-            for b in items {
-                out.push(format!("{a},{b}"));
+        for first in items {
+            for second in items {
+                out.push(format!("{first},{second}"));
             }
         }
         out

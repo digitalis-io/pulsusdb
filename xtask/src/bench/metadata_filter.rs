@@ -136,12 +136,12 @@ struct ServerSetting {
     changed: u8,
 }
 
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = x;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut mixed = state;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
 }
 
 /// A 32-character lowercase-hexadecimal identifier, deterministic in `i`.
@@ -241,16 +241,16 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
         written += batch.len() as u64;
         let landing: Vec<SeedLandingRow> = batch
             .iter()
-            .map(|r| SeedLandingRow {
+            .map(|row| SeedLandingRow {
                 org_id: String::new(),
                 received_ms,
                 kind: 0,
-                service: r.service.clone(),
-                fingerprint: r.fingerprint,
-                timestamp_ns: r.timestamp_ns,
-                severity: r.severity,
-                body: r.body.clone(),
-                structured_metadata: r.structured_metadata.clone(),
+                service: row.service.clone(),
+                fingerprint: row.fingerprint,
+                timestamp_ns: row.timestamp_ns,
+                severity: row.severity,
+                body: row.body.clone(),
+                structured_metadata: row.structured_metadata.clone(),
                 month: 0,
                 labels: String::new(),
                 updated_ns: 0,
@@ -268,8 +268,11 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
     // record a setting the client did not send.
     let defaults = server_defaults(&admin).await?;
     println!("server defaults in force (read from system.settings):");
-    for s in &defaults {
-        println!("  {:<26} {:<12} changed={}", s.name, s.value, s.changed);
+    for setting in &defaults {
+        println!(
+            "  {:<26} {:<12} changed={}",
+            setting.name, setting.value, setting.changed
+        );
     }
 
     let params = QueryParams {
@@ -364,8 +367,8 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
         println!("    max_execution_time  {}", sent.max_execution_time());
         println!("    max_memory_usage    {}", sent.max_memory_usage());
         println!("  settings in force but NOT recorded (server defaults):");
-        for s in &defaults {
-            println!("    {:<18} {}", s.name, s.value);
+        for setting in &defaults {
+            println!("    {:<18} {}", setting.name, setting.value);
         }
         anyhow::ensure!(
             totals.statements >= 1,
@@ -412,10 +415,10 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
     println!("\n=== the comparison ===");
     println!("| route | statements | result_bytes | read_rows | read_bytes |");
     println!("|---|---|---|---|---|");
-    for (name, t, _) in &measured {
+    for (name, timing, _) in &measured {
         println!(
             "| {name} | {} | {} | {} | {} |",
-            t.statements, t.result_bytes, t.read_rows, t.read_bytes
+            timing.statements, timing.result_bytes, timing.read_rows, timing.read_bytes
         );
     }
     Ok(())
@@ -423,16 +426,22 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
 
 async fn now_micros(admin: &ChClient) -> anyhow::Result<u64> {
     #[derive(Row, serde::Serialize, serde::Deserialize)]
-    struct N {
-        n: u64,
+    struct Now {
+        #[serde(rename = "n")]
+        micros: u64,
     }
     let mut stream = admin
-        .query_stream::<N>(
+        .query_stream::<Now>(
             "SELECT toUInt64(toUnixTimestamp64Micro(now64(6))) AS n",
             &QuerySettings::new(),
         )
         .await?;
-    Ok(stream.next().await.transpose()?.map(|r| r.n).unwrap_or(0))
+    Ok(stream
+        .next()
+        .await
+        .transpose()?
+        .map(|r| r.micros)
+        .unwrap_or(0))
 }
 
 /// Every sample statement one request issued, summed — the ones the
