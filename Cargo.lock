@@ -1741,6 +1741,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsus-catalogue"
+version = "0.0.0"
+dependencies = [
+ "clickhouse",
+ "futures",
+ "getrandom 0.3.4",
+ "pulsus-clickhouse",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "pulsus-clickhouse"
 version = "0.0.0"
 dependencies = [
@@ -1783,17 +1799,14 @@ name = "pulsus-costql"
 version = "0.0.0"
 dependencies = [
  "clickhouse",
- "futures",
- "getrandom 0.3.4",
+ "pulsus-catalogue",
  "pulsus-clickhouse",
  "pulsus-model",
  "pulsus-schema",
- "ryu-js",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.18",
- "tokio",
 ]
 
 [[package]]
@@ -2017,6 +2030,7 @@ dependencies = [
  "opentelemetry-proto",
  "pin-project-lite",
  "prost",
+ "pulsus-catalogue",
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-costql",

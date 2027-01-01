@@ -4,10 +4,10 @@
 //! of each name what is accepted or why it is refused. A name outside the
 //! list is refused too, so nothing that is sent is stored without effect.
 
+use pulsus_catalogue::canonical::{NotCanonical, canonical_json, sha256_hex};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::canonical::{NotCanonical, canonical_json, sha256_hex};
 use crate::focus::{self, Dataset, Kind, Version};
 
 /// The largest whole number every JSON reader holds exactly.

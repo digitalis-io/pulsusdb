@@ -1,6 +1,7 @@
 //! Why a cost request is refused, and how that is answered.
 
-use crate::catalogue::ClaimError;
+use pulsus_catalogue::claim::ClaimError;
+
 use crate::source::Refusal;
 
 /// Every refusal of a cost route behind the login.

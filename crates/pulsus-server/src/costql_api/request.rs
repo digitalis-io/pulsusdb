@@ -6,8 +6,8 @@ use axum::extract::{FromRequest, MatchedPath, RawPathParams, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
+use pulsus_catalogue::claim::{CatalogueTables, ClaimError};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::{CatalogueTables, ClaimError};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::source::Refusal;
 use pulsus_model::Tenant;

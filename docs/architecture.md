@@ -78,6 +78,7 @@ pulsusdb/
 │   ├── pulsus-logql/          # LogQL parser + planner + SQL generator
 │   ├── pulsus-promql/         # PromQL planner + hybrid evaluation engine
 │   ├── pulsus-traceql/        # TraceQL lexer, parser and validator
+│   ├── pulsus-catalogue/      # small tables whose every row is written once: the claim, and when two bodies are the same
 │   ├── pulsus-costql/         # CostQL's storage side: FOCUS columns, bill sources and manifests
 │   └── pulsus-ruler/          # rule storage, evaluation loop, write-back
 └── docs/
@@ -214,7 +215,7 @@ Retention is the TTL each table is created with in `schema/schema.sql`. `PULSUS_
 
 ### 3.7 Bill sources (CostQL)
 
-`cost_sources` and `cost_manifests` hold one row a registration ([schemas.md §10](schemas.md)), built only when CostQL's two retention settings are given ([configuration.md §7](configuration.md)). A row is written once and stands for good. Several servers may be asked to register the same ID at the same moment, and an insert's answer may be lost, so `pulsus-costql` **claims** an ID (`crates/pulsus-costql/src/catalogue.rs`): it reads the ID's row from every server; finds none, inserts its own under a deduplication token that names the ID, of which ClickHouse stores the first alone; then reads until every server that answers holds one and the same row, and at least `CLICKHOUSE_INSERT_QUORUM` of them do. The row that stands decides the answer. After 10 s without that the answer is `503`, and the same request may be sent again.
+`cost_sources` and `cost_manifests` hold one row a registration ([schemas.md §10](schemas.md)), built only when CostQL's two retention settings are given ([configuration.md §7](configuration.md)). A row is written once and stands for good. Several servers may be asked to register the same ID at the same moment, and an insert's answer may be lost, so `pulsus-catalogue` **claims** an ID (`crates/pulsus-catalogue/src/claim.rs`): it reads the ID's row from every server; finds none, inserts its own under a deduplication token that names the ID, of which ClickHouse stores the first alone; then reads until every server that answers holds one and the same row, and at least `CLICKHOUSE_INSERT_QUORUM` of them do. The row that stands decides the answer. After 10 s without that the answer is `503`, and the same request may be sent again.
 
 ---
 

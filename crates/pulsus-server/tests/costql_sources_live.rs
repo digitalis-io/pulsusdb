@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use pulsus_catalogue::claim::{self as catalogue, CatalogueTables, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::{self, CatalogueTables, SourceRow, Standing};
+use pulsus_costql::catalogue::SourceRow;
 use pulsus_costql::source::Registration;
 
 use costql::{Reply, SOURCES, Server, call, run, source, stored, texts};

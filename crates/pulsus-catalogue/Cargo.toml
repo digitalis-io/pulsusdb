@@ -1,0 +1,21 @@
+[package]
+name = "pulsus-catalogue"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+pulsus-clickhouse = { path = "../pulsus-clickhouse" }
+# `#[derive(Row)]` expands to paths rooted at `clickhouse::`.
+clickhouse.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+# The number text of RFC 8785, which is ECMAScript's.
+ryu-js = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

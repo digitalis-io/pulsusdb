@@ -1,6 +1,8 @@
 //! What a registration is answered, from what stands and what came.
 
-use crate::catalogue::{ManifestRow, NewestManifest, SourceRow, Standing};
+use pulsus_catalogue::claim::Standing;
+
+use crate::catalogue::{ManifestRow, NewestManifest, SourceRow};
 use crate::errors::CostError;
 
 /// A registration that is accepted.

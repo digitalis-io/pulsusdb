@@ -1,8 +1,7 @@
 //! Issue #1043: a bill source is registered once however its claimants, the
 //! servers and a lost answer meet, on two shards of three servers **A**, **B**
 //! and **C**, with a PulsusDB on each. The orders are those of the table in
-//! `pulsus_costql::catalogue`'s claim: who is told what, and the one row that
-//! stands.
+//! `pulsus_catalogue::claim`: who is told what, and the one row that stands.
 //!
 //! Gated by `PULSUS_TEST_CLICKHOUSE=1`; the servers are reached the way
 //! `read_cache_cluster_live.rs` reaches them.
@@ -15,8 +14,9 @@ mod lossy_proxy;
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
+use pulsus_catalogue::claim::{self as catalogue, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ConsistencyConfig};
-use pulsus_costql::catalogue::{self, CatalogueTables, ClaimError, SourceRow, Standing};
+use pulsus_costql::catalogue::SourceRow;
 use pulsus_costql::source::Registration;
 use pulsus_schema::{CostRetention, RenderCtx};
 

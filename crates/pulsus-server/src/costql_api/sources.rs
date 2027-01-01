@@ -7,11 +7,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
+use pulsus_catalogue::claim::{self, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::ChError;
 use pulsus_costql::answer::{self, Registered};
-use pulsus_costql::catalogue::{
-    self, CatalogueTables, ClaimError, ListedSource, ManifestRow, SourceRow, Standing,
-};
+use pulsus_costql::catalogue::{self, ListedSource, ManifestRow, SourceRow};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::source::{
     MAPPING_VERSION_RULE, MAX_MAPPING_VERSION, Manifest, Refusal, Registration, SOURCE_ID_RULE,
@@ -34,10 +33,10 @@ pub(super) async fn register(
         sha256: registration.sha256,
         content: content(&request),
         registered_at: now_ms(),
-        claim_id: catalogue::new_claim_id()?,
+        claim_id: claim::new_claim_id()?,
     };
     let Storage { client, tables } = storage(&state).await?;
-    let standing = catalogue::claim(&client, &tables, sent.clone()).await?;
+    let standing = claim::claim(&client, &tables, sent.clone()).await?;
     let registered = answer::register_source(&sent, &standing)?;
     let (Standing::Ours(row) | Standing::Theirs(row)) = standing;
     let body = RegisteredSource::read(&row.content, row.registered_at)?;
@@ -80,7 +79,7 @@ pub(super) async fn register_manifest(
         sha256: manifest.sha256,
         content: content(&request),
         registered_at: now_ms(),
-        claim_id: catalogue::new_claim_id()?,
+        claim_id: claim::new_claim_id()?,
     };
     let Storage { client, tables } = storage(&state).await?;
     let registered = claim_manifest(&client, &tables, sent).await?;
@@ -99,7 +98,7 @@ async fn claim_manifest(
     let newest =
         catalogue::newest_manifest(client, tables, &sent.tenant_id, &sent.source_id).await?;
     answer::may_register_manifest(&sent, &newest)?;
-    let standing = catalogue::claim(client, tables, sent.clone()).await?;
+    let standing = claim::claim(client, tables, sent.clone()).await?;
     answer::register_manifest(&sent, &standing)
 }
 
