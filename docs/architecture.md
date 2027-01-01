@@ -477,7 +477,7 @@ A budget holds one stage of one query. Several queries at once can still pass th
   - **TLS** (`pulsus_tls_*`) — with TLS on: `pulsus_tls_handshakes_rejected_total`, `pulsus_tls_handshake_failures_total`; each counter appears with its first event.
   - **Slow queries** (`pulsus_slow_queries_total{cause}`, issue #956) — reader/all: one count per query request at or over `PULSUS_SLOW_QUERY_THRESHOLD`, which also writes one `slow_query` log line ([configuration.md](configuration.md)); appears with its first slow request.
 - **Not yet exposed:** per-*protocol* ingest error attribution (errors are per signal + error-class today); on-disk spool **size / file-count / backlog** gauges (only the `pulsus_ingest_spool_*_total` class counters exist — there is no spool-size instrumentation); per-planner-stage query latencies; tail-session counters.
-- `/ready` gates on ClickHouse connectivity and (reader) label-cache warmup; `/config` dumps effective redacted config.
+- `/ready` gates on ClickHouse connectivity and (reader) label-cache warmup and, with membership on, on this server being accepted ([api.md §7](api.md)); `/config` dumps effective redacted config.
 - Structured tracing via `tracing` with per-request spans; the generated SQL for any query is retrievable with a debug header (`X-Pulsus-Explain: 1` returns the SQL plan alongside results).
 
 ---

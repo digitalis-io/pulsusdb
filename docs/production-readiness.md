@@ -77,7 +77,7 @@ Status legend: ✅ implemented + evidenced · 🚫 explicit non-goal (recorded, 
 
 | Item | Evidence (test / CI step / doc § / code ref) | Status |
 | --- | --- | --- |
-| `/ready` gates on ClickHouse ping (bounded deadline) + reader label-cache warmup | `crates/pulsus-server/src/ops.rs` · `architecture.md §8` | ✅ |
+| `/ready` gates on ClickHouse ping (bounded deadline) + reader label-cache warmup + acceptance by the cluster, with membership on | `crates/pulsus-server/src/ops.rs` · `crates/pulsus-recent/src/members.rs::ready_reason` · `architecture.md §8` | ✅ |
 | Auth matrix: `/ready`+`/metrics` unauth, `/config`+`/buildinfo` gated | `crates/pulsus-server/src/app.rs::ops_auth_matrix_exempts_ready_and_metrics_but_gates_config_and_buildinfo` | ✅ |
 | Ingest metrics bridged onto `/metrics` (fan-out entry) | `crates/pulsus-server/src/ops.rs::record_ingest_metrics` · `api.md §7` | ✅ |
 | Per-table ingest counters/gauge (`pulsus_ingest_{rows,bytes,flushes,flush_latency_nanoseconds,retries,spool_write_failures}_total`, `pulsus_ingest_inflight`) | `crates/pulsus-server/src/ops.rs::record_table_metrics` · `architecture.md §8` | ✅ |
