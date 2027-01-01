@@ -2892,7 +2892,7 @@ Always these ten fields. `failures` names at most 1,000 faults of each part, the
 | `published` | `null` | it is the bill of its scope |
 | `superseded` | `null` | it was, and a later one has replaced it |
 | `failed` | `checks` | `failures` says why |
-| `failed` | `load` | its lines did not reach every server within 10 minutes. It can be replayed |
+| `failed` | `load` | its lines were not found on every server within 10 minutes. It can be replayed |
 | `quarantined` | `stale_sequence` | its scope has a later bill, or its source a newer manifest (§11.4). It will not count |
 | `quarantined` | `sequence_conflict` | its scope's bill has the same sequence and came from another delivery |
 | `failed` | `expired` | 60 days have passed since its create. Its parts are dropped, and the same delivery may be created again |

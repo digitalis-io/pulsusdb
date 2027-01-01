@@ -6,7 +6,7 @@ use pulsus_catalogue::claim::{
     CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
     confirmed, confirmed_when,
 };
-use pulsus_clickhouse::ChClient;
+use pulsus_clickhouse::{ChClient, ChError};
 use serde::{Deserialize, Serialize};
 
 use super::catalogue::{NEWEST, Uuid};
@@ -31,7 +31,7 @@ pub struct PublicationRow {
     pub batches: Vec<Uuid>,
     pub row_count: u64,
     /// The four dates of [`Dates`], widened by those of the scope's
-    /// publication before it.
+    /// publications before it.
     pub charged_from: u32,
     pub charged_until: u32,
     pub billed_from: u32,
@@ -125,12 +125,17 @@ impl Counted for NewestEpoch {
     }
 }
 
+/// A tenant's epochs begin at 1, each the newest plus 1, so a server that
+/// holds as many rows as its newest epoch lacks none: only such a one counts
+/// as a holder. More rows than that are two of one epoch.
 const NEWEST_EPOCH: &str = "\
-SELECT epoch, any(published_at) AS newest_published_at, emptyArrayUInt64() AS scope_epochs, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
-FROM {all_servers:cost_publications}
-WHERE tenant_id = {tenant:String}
-  AND epoch = (SELECT epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} ORDER BY epoch DESC LIMIT 1)
-GROUP BY epoch";
+SELECT max(newest) AS epoch, max(latest) AS newest_published_at, arrayReverseSort(groupUniqArrayArray(of_scope)) AS scope_epochs,
+       toUInt64(multiIf(epoch = 0, 0, max(held) > epoch, 2, 1)) AS claims, countEqual(groupArray(held), epoch) AS holders, {servers} AS servers
+FROM (SELECT hostName() AS host, max(epoch) AS newest, max(published_at) AS latest, count() AS held,
+             groupArrayIf(epoch, scope_key = {scope_key:UInt128}) AS of_scope
+      FROM {all_servers:cost_publications}
+      WHERE tenant_id = {tenant:String}
+      GROUP BY host)";
 
 pub(crate) fn newest_epoch_statement(
     tables: &CatalogueTables,
@@ -147,8 +152,8 @@ pub(crate) fn newest_epoch_statement(
     }
 }
 
-/// Read again until it is at least `seen`, an epoch that is known to be
-/// taken.
+/// Told once every server that answers holds all epochs up to it. Read again
+/// until it is at least `seen`, an epoch that is known to be taken.
 pub async fn newest_epoch(
     client: &ChClient,
     tables: &CatalogueTables,
@@ -157,16 +162,11 @@ pub async fn newest_epoch(
     seen: u64,
 ) -> Result<NewestEpoch, ClaimError> {
     let statement = newest_epoch_statement(tables, tenant, scope_key);
-    let shows_it = |newest: &[NewestEpoch]| newest.first().map_or(0, |newest| newest.epoch) >= seen;
+    let shows_it = |newest: &[NewestEpoch]| newest.iter().any(|newest| newest.epoch >= seen);
     let newest = confirmed_when(client, tables, &statement, shows_it).await?;
-    Ok(newest.into_iter().next().unwrap_or(NewestEpoch {
-        epoch: 0,
-        newest_published_at: 0,
-        scope_epochs: Vec::new(),
-        claims: 0,
-        holders: 0,
-        servers: 1,
-    }))
+    newest.into_iter().next().ok_or_else(|| {
+        ClaimError::Server(ChError::Decode("the statement answered no row".to_owned()))
+    })
 }
 
 /// One publication of a scope: what the next one is compared with.
@@ -268,10 +268,14 @@ pub async fn scope_publications(
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
-    _seen: &[u64],
+    seen: &[u64],
 ) -> Result<Vec<Publication>, ClaimError> {
     let statement = scope_publications_statement(tables, tenant, scope_key);
-    let publications = confirmed(client, tables, &statement).await?;
+    let shows_them = |publications: &[ScopePublication]| {
+        let shows = |epoch: &u64| publications.iter().any(|shown| shown.epoch == *epoch);
+        seen.iter().all(shows)
+    };
+    let publications = confirmed_when(client, tables, &statement, shows_them).await?;
     let publications = publications.into_iter();
     Ok(publications.map(ScopePublication::publication).collect())
 }

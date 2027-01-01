@@ -243,18 +243,21 @@ The lines are stored under a batch ID made for this try, and the part's row name
 **A bill that passes is published next, in the same place** (`crates/pulsus-write/src/ingest/costql/publishing.rs`). A publication is one claimed row of `cost_publications`, numbered by an epoch that counts up for each tenant, and it names every batch of the bill: with the row the whole bill counts, without it no line does. The newest epoch of a scope is its bill.
 
 ```text
-1  count the bill's lines on every server, once a second for 10 s at most
+1  count the bill's lines on every server, once a second for 10 s at most;
+   a count without an answer is as good as lines that are missing
      not all there, 10 minutes after the verdict or the last replay ──► step load_failed
      not all there, sooner  ──► end; the next request tries again
-2  read the tenant's newest epoch, say 11
-3  read the scope's publications and the source's newest manifest version
+2  read the tenant's newest epoch, say 11, and the epochs of the scope,
+   until every server has all epochs from 1 to 11
+3  read the scope's publications, until these epochs are all there, and the
+   source's newest manifest version
      this import is among them ──► done
      a later bill is, or the version is no longer the newest ──► step stale_sequence or sequence_conflict
 4  claim epoch 12
      another's row stands ──► back to 2
 ```
 
-Step 3 reads after step 2, so no bill of the scope is overlooked: what was published up to epoch 11 is in its answer, and what comes later takes epoch 12, which makes the claim fail and both be read again. Within one PulsusDB the bills of a tenant do steps 2 to 4 one after the other. Every line is there when the servers of a shard all have the same number, and the shards together have as many as the bill. A server that is away is not waited for. `may_publish` in `crates/pulsus-costql/src/delivery/publish.rs` is the one place that says whether a bill may follow another, for the create too.
+No bill of the scope is overlooked. Each epoch is the newest plus 1, so a server that holds 11 rows of the tenant and has 11 as its newest lacks none. What was published up to epoch 11 is then known, and step 3 has to show all of it that is the scope's, whichever server answers. What comes later takes epoch 12, which makes the claim fail and both be read again. Without that, a server that lacks epoch 10 could hold epoch 11, and the earlier of two bills would count for good. Within one PulsusDB the bills of a tenant do steps 2 to 4 one after the other. Every line is there when the servers of a shard all have the same number, and the shards together have as many as the bill. A server that is away is not waited for. `may_publish` in `crates/pulsus-costql/src/delivery/publish.rs` is the one place that says whether a bill may follow another, for the create too.
 
 An import's state is read in one place from its steps and its scope's publications (`BY_SIGN` in `crates/pulsus-costql/src/delivery/import.rs`). No step says "published", so nothing can contradict the row. An epoch that was stored by a server which is then lost stays taken: [schemas.md §10.3](schemas.md) says what an operator does.
 

@@ -24,12 +24,14 @@ pub struct Candidate<'a> {
 }
 
 /// Whether a bill may take the place of `active`, the newest that its scope
-/// has. `newest_version` is the source's newest manifest.
+/// has. `newest_version` is the source's newest manifest as far as the read
+/// shows, and that of `active` is known to be there too.
 pub fn may_publish(
     newest_version: Option<u64>,
     active: Option<&Publication>,
     import: &Candidate<'_>,
 ) -> Result<(), Quarantine> {
+    let newest_version = newest_version.max(active.map(|active| active.mapping_version));
     if newest_version.is_some_and(|newest| import.mapping_version < newest) {
         return Err(Quarantine::StaleSequence);
     }
@@ -170,8 +172,8 @@ pub fn next(
     if let Err(why) = may_publish(newest_version, active, &candidate) {
         return Next::Refused(why);
     }
-    let before = active.map_or(Dates::NONE, |active| active.dates);
-    let dates = bill.dates.widened(before);
+    let before = scope.iter().map(|publication| publication.dates);
+    let dates = before.fold(bill.dates, Dates::widened);
     Next::Claim(Box::new(PublicationRow {
         tenant_id: bill.tenant.to_owned(),
         epoch: newest.epoch + 1,

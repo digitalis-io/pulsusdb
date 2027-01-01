@@ -159,7 +159,15 @@ async fn claim_next_epoch<Decided: Future<Output = Result<Next, ClaimError>>>(
     // A later read has to show the epoch that was lost.
     let mut seen = 0;
     loop {
-        let newest = newest_epoch(client, tables, tenant, scope_key, seen).await?;
+        let newest = newest_epoch(client, tables, tenant, scope_key, seen).await;
+        let newest = newest.inspect_err(|failure| {
+            if matches!(failure, ClaimError::NotOnEveryServer) {
+                tracing::warn!(
+                    "cost publication: not every server has all epochs of tenant {tenant} up to \
+                     its newest"
+                );
+            }
+        })?;
         let row = match decide(newest).await? {
             Next::Claim(row) => *row,
             other => return Ok(Claimed::Not(other)),
@@ -186,6 +194,7 @@ async fn claim_next_epoch<Decided: Future<Output = Result<Next, ClaimError>>>(
 }
 
 /// The dates of the bill's lines, once every server that answers has them.
+/// A count without an answer is as good as lines that are missing.
 async fn dates_when_ready(
     client: &ChClient,
     tables: &CatalogueTables,
@@ -207,10 +216,8 @@ async fn dates_when_ready(
             &batches,
             deadline.into_std(),
         );
-        let Some(shards) = counted.await? else {
-            return Ok(None);
-        };
-        let dates = ready(&shards, import.lines());
+        let counted = counted.await?;
+        let dates = counted.and_then(|shards| ready(&shards, import.lines()));
         if dates.is_some() || Instant::now() + COUNT_EVERY >= deadline {
             return Ok(dates);
         }

@@ -1518,12 +1518,12 @@ On a cluster the line table is a table of each shard, with a Distributed wrapper
 - An import is one attempt at a delivery. `identity` is the first 32 hex digits of the SHA-256 of the RFC 8785 array `["production", tenant, source_id, delivery_id]`; a validation's array names what it validates instead. The import's ID is `<identity>-<attempt>`.
 - `cost_imports`, `cost_import_steps`, `cost_import_parts` and `cost_publications` are claimed like the two tables above, with the tokens `<tenant>/<import>`, `<tenant>/<import>/step/<step_number>`, `<tenant>/<import>/part/<part>` and `<tenant>/epoch/<epoch>`. A token is kept 30 days, on a single server the last 1,000,000 of them: it is needed only by an insert whose request read "no row" before the row was there.
 - `quarantine_reason` is empty for an import that takes parts. `account_scope` is that of the source's registration: every line of the import names one of these billing accounts.
-- Step 1 is the commit, `committed`, or the end of an import that waited 60 days, `expired`. Step 2 is the verdict of the check, `validated` or `failed`, and its `failures` are those of the delivery as a whole; those of a line or a file stay with its part. From step 3 on are what became of its publication: `stale_sequence` or `sequence_conflict` when another bill stands in its way; `load_failed` when its lines were not on every server within 10 minutes, and after that `replayed` for each `replay`. No step says that it is published.
+- Step 1 is the commit, `committed`, or the end of an import that waited 60 days, `expired`. Step 2 is the verdict of the check, `validated` or `failed`, and its `failures` are those of the delivery as a whole; those of a line or a file stay with its part. From step 3 on are what became of its publication: `stale_sequence` or `sequence_conflict` when another bill stands in its way; `load_failed` when its lines were not found on every server within 10 minutes, and after that `replayed` for each `replay`. No step says that it is published.
 - A part's row says what the part is and what is wrong with it. `totals` are the sums of `BilledCost` and `EffectiveCost` by `BillingCurrency`. A part with a fault has no totals and the all-zero `batch_id`, which no line has; `faults` holds the first 1,000, `faults_total` counts all.
 - `digests` holds 32 bytes a line, those of one insert, `first_row` being the `row_ordinal` of the first. A check reads them from one server, which may not have copied all of them yet: they count when they follow one another without a gap to the part's last line. A delivery's content hash is the SHA-256 of all its digests in order.
 - A line is in the table as soon as it has arrived, and counts only when its `batch_id` is named. `extensions` holds the columns whose name begins `x_`, and `ProviderName` and `PublisherName` of the FOCUS versions that have them. `ListCost` and `ContractedCost` are NULL where the manifest's `unsupplied` says that the delivered value is none. `resource_key` is `ResourceId`, or an RFC 8785 array with what it is unique within.
 - A publication is the whole bill of a scope from its `epoch` on: each tenant's epochs are 1, 2, 3 and so on, and the newest of a scope is its bill. `batches` names the batches of all its parts, so its lines count together or not at all; a bill without lines has none. `scope_key` is the first 16 bytes of the SHA-256 of the RFC 8785 array `[source_id, dataset, scope]`, as a number. `arrived_at` is the import's `created_at`. `published_at` never falls from one epoch to the next.
-- The four dates of a publication are those of its lines: the first start and the last end of the charges, and of the billing periods, an end at least one second after its start. They are widened to those of the scope's publication before it, so that the newest publication of a scope covers every date that any of its bills had. A report picks publications by these dates (`by_charges`, `by_bills`) and then tests each line, so they are never the answer to which dates a bill has.
+- The four dates of a publication are those of its lines: the first start and the last end of the charges, and of the billing periods, an end at least one second after its start. They are widened to those of every publication of the scope before it, so that the newest publication of a scope covers every date that any of its bills had. A report picks publications by these dates (`by_charges`, `by_bills`) and then tests each line, so they are never the answer to which dates a bill has.
 
 ### 10.2 Reading the published bills
 
@@ -1543,18 +1543,31 @@ On a cluster it reads `clusterAllReplicas('<cluster>', <db>.cost_publications)`,
 
 ### 10.3 A publication that is lost with its server
 
-Only on a cluster, and only if the one ClickHouse server that stored a publication goes away before another has copied it: within milliseconds, or later if the others were away already. The epoch is then taken, and no server shows its row. For each try PulsusDB logs a warning:
+Only on a cluster, and only if the one ClickHouse server that stored a publication goes away before another has copied it: within milliseconds, or later if the others were away already. The epoch is then taken, and no server that answers shows its row. The next epoch is claimed only after an unbroken row of epochs, 1 to the newest, on every server that answers. So PulsusDB publishes no further bill of that tenant until the row is back or filled, and no earlier bill can take the place of the one that is missing. For each try it logs a warning, the first for an epoch above the newest that is shown, the second for one below it, after 10 s:
 
 ```text
 cost publication: epoch 12 of tenant t1 is taken and no server shows its row
+cost publication: not every server has all epochs of tenant t1 up to its newest
 ```
 
 | | The server comes back | Its disk is lost |
 |---|---|---|
-| Reports | The earlier bill until then, then the new one | The earlier bill until the operator's step, then the new one |
+| Reports | The newest bill that the other servers have, then the right one | The same, until the operator's step |
 | This import, and every later bill of the tenant | `validated`; each `GET` tries again | The same |
 | Other tenants, reports, creates, parts, commits | As always | As always |
 | It mends | By itself: the row is copied, and the next `GET` of each bill publishes it | By one row that fills the epoch, below, and a `GET` of the import, which publishes it under a later epoch |
+
+The epochs that no answering server shows, up to the highest that one does:
+
+```sql
+-- operator: missing_epochs
+SELECT number + 1 AS missing
+FROM numbers(assumeNotNull((SELECT max(epoch) FROM clusterAllReplicas('<cluster>', <db>.cost_publications) WHERE tenant_id = 't1')))
+WHERE number + 1 NOT IN (SELECT epoch FROM clusterAllReplicas('<cluster>', <db>.cost_publications) WHERE tenant_id = 't1')
+SETTINGS skip_unavailable_shards = 1
+```
+
+The setting lets it answer while a server is away; without it ClickHouse gives an error. A row: a server that is away has this epoch, or a lost disk had it. No row: there is no gap up to the highest epoch that an answering server shows. That does not say that all is well: a copy may be late, too few servers may answer for the write quorum, an epoch may have two rows, and a missing epoch above the highest is named only by the first warning.
 
 ```sql
 -- operator: fill_epoch
@@ -1562,8 +1575,29 @@ INSERT INTO cost_publications (tenant_id, epoch, published_at, claim_id)
 SETTINGS deduplicate_insert = 'disable' VALUES ('t1', 12, now64(3), 1)
 ```
 
-- **Only when the server's disk is gone for good.** PulsusDB never fills an epoch itself: it cannot tell a lost disk from a server that is away. If the server comes back after all, the epoch has two rows, and the routes of that tenant that read it answer `503` until one is deleted.
+- **Only when the server's disk is gone for good.** PulsusDB never fills an epoch itself: it cannot tell a lost disk from a server that is away.
 - The row has no scope and no batches, so no report changes.
 - A sender may have been told `published` before the server was lost, and then asks no more. PulsusDB's log line of each publication has the tenant, the epoch and the import's ID: fill, one after the other, each epoch that the log has as published and the table has not, and send a `GET` for each of their imports.
 - An import that answers `404` then had its own rows on that server alone too. Send its bill again under a new delivery ID.
 - `CLICKHOUSE_INSERT_QUORUM = 2` rules all of this out ([configuration.md, Consistency](configuration.md#consistency)).
+
+**If the server comes back after all**, `fill_epoch` was used wrongly: the epoch has two rows, and the scope's publications since then did not know the one that is back. Until both steps are done, publications of the tenant can stand still, the routes that read the epoch's row can answer `503`, and reports of the scope can be wrong.
+
+1. Delete the filler, and ask whose bill the epoch is. The filler is gone when no row has `is_filler` 1:
+
+   ```sql
+   -- operator: delete_filler
+   ALTER TABLE cost_publications DELETE WHERE tenant_id = 't1' AND epoch = 12 AND claim_id = 1
+   ```
+
+   ```sql
+   -- operator: filled_epoch
+   SELECT claim_id = 1 AS is_filler, source_id, scope, concat(identity, '-', toString(attempt)) AS import_id, uniqExact(hostName()) AS servers
+   FROM clusterAllReplicas('<cluster>', <db>.cost_publications)
+   WHERE tenant_id = 't1' AND epoch = 12
+   GROUP BY is_filler, source_id, scope, import_id
+   ORDER BY is_filler
+   SETTINGS skip_unavailable_shards = 1
+   ```
+
+2. Then, always, have the sender deliver the newest bill it has for that scope again, as any new delivery: a new delivery ID, today's manifest, and as sequence what its source asks for. That publication sees all the others, so it counts alone, for every month that any of them had.

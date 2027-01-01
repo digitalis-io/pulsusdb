@@ -64,7 +64,7 @@ pub enum ImportState {
     Validated,
     /// The check found a fault.
     FailedChecks,
-    /// Its lines did not reach every server in time.
+    /// Its lines were not found on every server in time.
     FailedLoad,
     /// Nobody committed it in time.
     Expired,

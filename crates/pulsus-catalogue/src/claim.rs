@@ -41,6 +41,9 @@ const WAIT: Duration = Duration::from_secs(10);
 /// How long a read that is not confirmed rests before the next.
 const READ_EVERY: Duration = Duration::from_millis(50);
 
+/// ClickHouse's code for a statement that took longer than it may.
+const TIMEOUT_EXCEEDED: i32 = 159;
+
 /// Where the catalogue's tables are, and how a statement reaches all of
 /// their copies.
 #[derive(Debug, Clone)]
@@ -503,17 +506,25 @@ async fn read_confirmed<Answer: Counted>(
 }
 
 /// Sends `statement` once, for an answer that is not of claimed rows. `None`
-/// when `deadline` comes first.
+/// when none comes in time: before `deadline`, or before the limit that the
+/// client and ClickHouse set each statement.
 pub async fn read_once<Answer: ChRow>(
     client: &ChClient,
     tables: &CatalogueTables,
     statement: &Statement,
     deadline: std::time::Instant,
 ) -> Result<Option<Vec<Answer>>, ClaimError> {
-    tokio::time::timeout_at(deadline.into(), read(client, tables, statement))
-        .await
-        .ok()
-        .transpose()
+    match tokio::time::timeout_at(deadline.into(), read(client, tables, statement)).await {
+        Err(_)
+        | Ok(Err(ClaimError::Server(
+            ChError::Timeout(_)
+            | ChError::Server {
+                code: TIMEOUT_EXCEEDED,
+                ..
+            },
+        ))) => Ok(None),
+        Ok(answers) => answers.map(Some),
+    }
 }
 
 /// Sends one read to all servers that answer.

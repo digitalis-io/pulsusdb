@@ -326,7 +326,7 @@ fn lines_held_statement(
 }
 
 /// By shard, how many lines of these batches its servers have. `None` when
-/// that is not known by `deadline`.
+/// no answer came in time.
 pub async fn lines_held(
     client: &ChClient,
     tables: &CatalogueTables,
