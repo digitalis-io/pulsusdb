@@ -238,11 +238,13 @@ fn long_series() -> Vec<Made> {
         ("d", "out", 5., 5.),
     ] {
         let labels = format!("pod={pod} side={side}");
-        let parts = [(0, before), (125 + 43, after)];
-        made.push(series(Kind::Gauge, "turns", &labels, &parts));
         // The bucket that ends at minute 62: what nobody asks for.
         let parts = [(0, before), (62, after), (63, before)];
         made.push(series(Kind::Gauge, "between", &labels, &parts));
+        // Every second series is on the server that is complete to minute
+        // 170, and these have to be: it has what stands past the end.
+        let parts = [(0, before), (125 + 43, after)];
+        made.push(series(Kind::Gauge, "turns", &labels, &parts));
         let value = if pod == "a" { 9. } else { before };
         for (metric, from) in [("below_two", 62), ("below_three", 63)] {
             let parts = match pod {
