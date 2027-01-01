@@ -660,12 +660,6 @@ impl PeerEntries {
     }
 }
 
-fn wall_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 /// Every other member of `view` whose last call answered within 5 s with
 /// this build: the members a cache ask is sent to.
 fn ready_members(view: &View, now_ms: i64) -> Vec<usize> {
@@ -678,7 +672,7 @@ impl PeerLookup for PeerEntries {
     /// Issue #914: the ask's own test, with nothing sent.
     fn may_ask(&self, view: Option<&Arc<View>>) -> bool {
         let view = view.cloned().unwrap_or_else(|| self.peers.view());
-        !ready_members(&view, wall_ms()).is_empty()
+        !ready_members(&view, self.peers.now_ms()).is_empty()
     }
 
     /// Every other server ready by its last status, asked at once under one
@@ -721,7 +715,7 @@ impl PeerEntries {
     ) -> super::read_cache::PeerCopy {
         let past = CopyPastLimit { limit: self.limit };
         {
-            let now = wall_ms();
+            let now = self.peers.now_ms();
             // The request's view, or the current one: every other member
             // whose last call answered within 5 s with this build.
             let view = ask.view.clone().unwrap_or_else(|| self.peers.view());

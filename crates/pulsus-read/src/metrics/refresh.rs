@@ -392,7 +392,7 @@ pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<(
             let mut next_poll = now_unix_ms();
             loop {
                 let now = now_unix_ms();
-                let wake = next_wake_ms(now, next_poll, cache.earliest_next_own_at(now));
+                let wake = next_wake_ms(now, next_poll, cache.earliest_next_own_at(peers.now_ms()));
                 if wake > now {
                     tokio::time::sleep(Duration::from_millis((wake - now) as u64)).await;
                 }
@@ -405,7 +405,7 @@ pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<(
                         next_poll = woke + poll_ms;
                     }
                 }
-                cache.tick(woke).await;
+                cache.tick(peers.now_ms()).await;
             }
         }
         let mut interval = tokio::time::interval(ttl);

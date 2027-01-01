@@ -127,13 +127,7 @@ where
 {
     ready_from_ping(ping).await?;
     label_cache_ready(label_cache)?;
-    membership_ready(peers, wall_ms())
-}
-
-fn wall_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+    membership_ready(peers, peers.map_or(0, |membership| membership.now_ms()))
 }
 
 #[cfg(test)]

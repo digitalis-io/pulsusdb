@@ -487,6 +487,7 @@ impl Peers {
     fn mutate<R>(&self, change: impl FnOnce(&mut Members) -> R) -> R {
         let (result, view, changed) = {
             let mut members = self.members.lock().expect("member map");
+            members.set_wall(self.wall_ms(), self.now_ms());
             let result = change(&mut members);
             let view = Arc::new(members.view());
             let mut installed = self.view.write().expect("view");
@@ -568,7 +569,7 @@ impl Peers {
         // two reads is in the store's newest stamp.
         let drained = (self.drained)();
         let newest = self.store.as_ref().and_then(|s| s.newest_ms());
-        let now = self.wall_ms();
+        let now = self.now_ms();
         let became_left = self.mutate(|members| {
             let was = members.own().state;
             members.tick(now, newest, drained);
@@ -640,7 +641,7 @@ impl Peers {
             Err(_) => CallResult::Timeout,
             Ok(Err(MembersFailure::Result(result))) => result,
             Ok(Ok(reply)) => {
-                let now = self.wall_ms();
+                let now = self.now_ms();
                 if self.seams.frozen.load(Ordering::SeqCst) {
                     self.mutate(|m| m.record_reply(&reply, now));
                 } else {
@@ -734,7 +735,7 @@ impl Peers {
                 call.members.iter().map(|e| e.name.clone()).collect(),
             ));
         }
-        let now = self.wall_ms();
+        let now = self.now_ms();
         let (members, changed) = if self.seams.frozen.load(Ordering::SeqCst) {
             (self.members.lock().expect("member map").entries(), false)
         } else {
@@ -772,7 +773,7 @@ impl Peers {
 
     /// `POST /peer/v1/members/leave`: this server begins leaving.
     pub fn handle_leave(&self) -> LeaveAnswer {
-        let now = self.wall_ms();
+        let now = self.now_ms();
         match self.mutate(|m| m.begin_leave(now)) {
             Ok(_) => {
                 self.wake.notify_one();
@@ -797,7 +798,7 @@ impl Peers {
             Some(n) if n == self.me => return self.handle_leave(),
             Some(n) => n,
         };
-        let now = self.wall_ms();
+        let now = self.now_ms();
         match self.mutate(|m| m.remove_stopped(name, now)) {
             Ok(()) => {
                 self.send_to_members("").await;
@@ -872,7 +873,7 @@ impl Peers {
                 value["last_ok_ms"] = if last_ok == i64::MIN {
                     serde_json::Value::Null
                 } else {
-                    serde_json::json!(last_ok)
+                    serde_json::json!(known.wall(last_ok))
                 };
                 value
             })
@@ -1295,7 +1296,7 @@ impl Peers {
     /// TEST SEAM: marks `name` `left` at once.
     #[doc(hidden)]
     pub fn force_left(&self, name: &str) {
-        let now = self.wall_ms();
+        let now = self.now_ms();
         self.mutate(|m| m.force_left(name, now));
     }
 }

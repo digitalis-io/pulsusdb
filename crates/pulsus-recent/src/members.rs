@@ -1,12 +1,14 @@
 //! Issue #948: the member map one server holds. Pure state, no I/O; every
-//! method takes the wall clock in milliseconds.
+//! method takes [`crate::peer::Peers::now_ms`], on which all ages are
+//! measured. The times other servers read, `removed_ms` and `gone_ms`, are
+//! wall times: [`Members::set_wall`].
 //!
 //! Each entry is owned by the server it names: only that server changes
 //! it, except an operator removal of a stopped server. The map spreads by
 //! one call, `POST /peer/v1/members`, which carries the sender's map both
 //! ways (`peer.rs`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -265,6 +267,8 @@ pub struct Members {
     /// needs no majority of its configured names to be accepted again.
     admitted: bool,
     leaving_since: Option<i64>,
+    /// The wall clock less the steady one.
+    wall_ahead_ms: i64,
 }
 
 impl Members {
@@ -306,12 +310,18 @@ impl Members {
             accepted: false,
             admitted: false,
             leaving_since: None,
+            wall_ahead_ms: 0,
         }
     }
 
-    /// The wall clock reads `wall_ms` at `now_ms`. Not used yet.
+    /// The wall clock reads `wall_ms` at `now_ms`.
     pub fn set_wall(&mut self, wall_ms: i64, now_ms: i64) {
-        let _ = (wall_ms, now_ms);
+        self.wall_ahead_ms = wall_ms.saturating_sub(now_ms);
+    }
+
+    /// The wall time at `now_ms`.
+    pub fn wall(&self, now_ms: i64) -> i64 {
+        now_ms.saturating_add(self.wall_ahead_ms)
     }
 
     pub fn me(&self) -> &str {
@@ -368,6 +378,10 @@ impl Members {
 
     /// One incoming entry, by the merge rules.
     fn merge_one(&mut self, incoming: &Entry, now_ms: i64) {
+        // No server counts this far: a bad entry, which no step could pass.
+        if incoming.epoch > u64::MAX / 2 {
+            return;
+        }
         if incoming.name == self.me {
             let own = self.entries[&self.me].clone();
             let same = incoming.incarnation == own.incarnation
@@ -394,9 +408,9 @@ impl Members {
         match self.entries.get(&incoming.name) {
             None => {
                 let expired = incoming.state == State::Left
-                    && incoming
-                        .removed_ms
-                        .is_some_and(|r| r.saturating_add(self.timings.tombstone_ms) <= now_ms);
+                    && incoming.removed_ms.is_some_and(|r| {
+                        r.saturating_add(self.timings.tombstone_ms) <= self.wall(now_ms)
+                    });
                 if !expired {
                     self.hold(incoming.clone(), now_ms);
                 }
@@ -410,8 +424,13 @@ impl Members {
         }
     }
 
-    /// Takes in another server's entry.
+    /// Takes in another server's entry. What an earlier process of that
+    /// name said is not the new one's word.
     fn hold(&mut self, entry: Entry, now_ms: i64) {
+        let held = self.entries.get(&entry.name);
+        if held.is_some_and(|old| old.incarnation != entry.incarnation) {
+            self.summaries.remove(&entry.name);
+        }
         self.held_since.insert(entry.name.clone(), now_ms);
         self.entries.insert(entry.name.clone(), entry);
     }
@@ -476,11 +495,19 @@ impl Members {
         silent
     }
 
-    /// Whether `name`'s last answer listed `other` as a member.
+    /// Whether `name`'s last answer listed `other` as a member, at most one
+    /// epoch below the one held now. A restart, or the start of a leave, is
+    /// one epoch; a removal and a return are two. Two restarts are two as
+    /// well: then `other` waits for `name`, or for an operator.
     fn knows(&self, name: &str, other: &str) -> bool {
+        let now = self.entries.get(other).map_or(0, |held| held.epoch);
         self.summaries.get(name).is_some_and(|said| {
             let mut listed = said.members.iter();
-            listed.any(|entry| entry.name == other && entry.state.is_member())
+            listed.any(|entry| {
+                entry.name == other
+                    && entry.state.is_member()
+                    && now <= entry.epoch.saturating_add(1)
+            })
         })
     }
 
@@ -491,9 +518,23 @@ impl Members {
         members.map(|entry| entry.name.clone()).collect()
     }
 
-    /// Removes each member that a majority of the members have not heard
-    /// for `fail_ms`. Only a server the silent one knew has a vote: it
-    /// counts the others when it finds itself cut off.
+    /// How many servers the last answers of `silent` listed as members that
+    /// are none here: removed since, so the silent ones may still count them.
+    fn removed_since(&self, silent: &[String]) -> usize {
+        let answers = silent.iter().filter_map(|name| self.summaries.get(name));
+        let listed: BTreeSet<&str> = answers
+            .flat_map(|said| &said.members)
+            .filter(|entry| entry.state.is_member())
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let is_member = |name: &str| self.entry(name).is_some_and(|held| held.state.is_member());
+        listed.into_iter().filter(|name| !is_member(name)).count()
+    }
+
+    /// Removes each member that a majority have not heard for `fail_ms`: of
+    /// the members, and of those removed since the silent one last
+    /// answered. Only a server the silent one knew has a vote: it counts
+    /// the others when it finds itself cut off.
     fn remove_unheard(&mut self, now_ms: i64) {
         for name in self.unheard(now_ms) {
             let members = self.member_names();
@@ -507,14 +548,16 @@ impl Members {
                 .iter()
                 .filter(|voter| self.knows(&name, voter) && has_not_heard(voter))
                 .count();
-            if votes >= Self::majority(members.len()) {
+            let removed = self.removed_since(std::slice::from_ref(&name));
+            if votes >= Self::majority(members.len() + removed) {
                 self.mark_left(&name, now_ms);
             }
         }
     }
 
-    /// The silent members when they outnumber this server and those it
-    /// hears: they may remove it. One it hears counts only when each
+    /// The silent members when they, and those removed since they last
+    /// answered, outnumber this server and those it hears: they may remove
+    /// it. One it hears counts only when each
     /// silent member knew it, so that they count it too.
     fn cut_off(&self, now_ms: i64) -> Option<Vec<String>> {
         let silent = self.silent_for(self.timings.suspect_ms, now_ms);
@@ -529,7 +572,7 @@ impl Members {
             .into_iter()
             .filter(|name| *name == self.me || (!silent.contains(name) && known(name)))
             .count();
-        (silent.len() > hears).then_some(silent)
+        (silent.len() + self.removed_since(&silent) > hears).then_some(silent)
     }
 
     /// A call from `from` carrying `incoming`: merged, and the members the
@@ -561,8 +604,13 @@ impl Members {
         changed
     }
 
-    /// Keeps `reply` as its sender's summary, with no merge.
+    /// Keeps `reply` as its sender's summary, with no merge; a late one of
+    /// an earlier process of that name is dropped.
     pub fn record_reply(&mut self, reply: &Reply, now_ms: i64) {
+        let held = self.entries.get(&reply.name);
+        if held.is_some_and(|entry| entry.incarnation != reply.incarnation) {
+            return;
+        }
         self.summaries.insert(
             reply.name.clone(),
             Summary {
@@ -584,11 +632,13 @@ impl Members {
         )
     }
 
-    /// The periodic step: drops expired tombstones, ends a leave when its
+    /// The periodic step: drops expired tombstones and what was kept of
+    /// names that have no entry, ends a leave when its
     /// rule holds, and latches acceptance. `drained` is read before
     /// `newest_ms`. Returns whether the version changed.
     pub fn tick(&mut self, now_ms: i64, newest_ms: Option<i64>, drained: bool) -> bool {
         let before = self.version();
+        let wall_ms = self.wall(now_ms);
         let me = self.me.clone();
         let tombstone = self.timings.tombstone_ms;
         self.entries.retain(|name, entry| {
@@ -596,21 +646,26 @@ impl Members {
                 || entry.state != State::Left
                 || entry
                     .removed_ms
-                    .is_none_or(|r| r.saturating_add(tombstone) > now_ms)
+                    .is_none_or(|r| r.saturating_add(tombstone) > wall_ms)
         });
+        let entries = &self.entries;
+        self.summaries.retain(|name, _| entries.contains_key(name));
+        self.last_ok.retain(|name, _| entries.contains_key(name));
+        self.held_since.retain(|name, _| entries.contains_key(name));
+        self.called_ms.retain(|name, _| entries.contains_key(name));
         let own = &self.entries[&self.me];
         if own.state == State::Leaving
             && self
                 .leaving_since
                 .is_some_and(|since| now_ms.saturating_sub(since) >= self.timings.drain_ms)
             && drained
-            && newest_ms.is_none_or(|n| n < now_ms.saturating_sub(self.timings.window_ms))
+            && newest_ms.is_none_or(|n| n < wall_ms.saturating_sub(self.timings.window_ms))
         {
-            let gone = newest_ms.map_or(now_ms.saturating_sub(self.timings.window_ms), |n| n + 1);
+            let gone = newest_ms.map_or(wall_ms.saturating_sub(self.timings.window_ms), |n| n + 1);
             let entry = self.entries.get_mut(&self.me).expect("own entry");
             entry.state = State::Left;
             entry.epoch += 1;
-            entry.removed_ms = Some(now_ms);
+            entry.removed_ms = Some(wall_ms);
             entry.gone_ms = Some(gone);
         }
         if self.own().state == State::Left {
@@ -691,7 +746,7 @@ impl Members {
         let last_ok = self.last_ok_ms(name);
         if last_ok != i64::MIN && now_ms.saturating_sub(last_ok) < self.timings.suspect_ms {
             return Err(Removal::Answering {
-                retry_at_ms: last_ok + self.timings.suspect_ms,
+                retry_at_ms: self.wall(last_ok + self.timings.suspect_ms),
             });
         }
         self.mark_left(name, now_ms);
@@ -699,13 +754,14 @@ impl Members {
     }
 
     /// `name` becomes `Left` at `now_ms`, its rows gone from `now_ms` plus
-    /// `future_ms`.
+    /// `future_ms`, both on the wall clock.
     fn mark_left(&mut self, name: &str, now_ms: i64) {
-        let gone = now_ms.saturating_add(self.timings.future_ms);
+        let removed = self.wall(now_ms);
+        let gone = removed.saturating_add(self.timings.future_ms);
         if let Some(entry) = self.entries.get_mut(name) {
             entry.state = State::Left;
             entry.epoch += 1;
-            entry.removed_ms = Some(now_ms);
+            entry.removed_ms = Some(removed);
             entry.gone_ms = Some(gone);
         }
     }

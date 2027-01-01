@@ -1102,8 +1102,8 @@ impl MetricsEngine {
         }
         // 4 (Q4): this server is accepted, and every other member answered
         // within the last 5 s with this build.
-        if let Some(view) = &view
-            && !view.fresh(now_ms())
+        if let (Some(view), Some(peers)) = (&view, route.peers())
+            && !view.fresh(peers.now_ms())
         {
             // Issue #956: for the slow query log.
             request_record::note(|n| {

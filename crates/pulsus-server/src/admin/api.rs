@@ -102,10 +102,7 @@ pub(crate) async fn cluster(State(state): State<AppState>) -> Response {
     let Some(peers) = state.recent.as_ref().and_then(|r| r.peers()) else {
         return membership_off();
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64);
-    Json(peers.cluster(now)).into_response()
+    Json(peers.cluster(peers.now_ms())).into_response()
 }
 
 /// `POST /admin/api/v1/cluster/leave` with `{"name"?: string}`: this server
