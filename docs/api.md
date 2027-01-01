@@ -2816,14 +2816,15 @@ Each fault has a `check`. `row_ordinal` is the line's number in the whole delive
 
 | `check` | Fault |
 |---|---|
-| `format` | not a Parquet file, cut short, compressed in another way, or text that is not UTF-8. The file is read no further |
+| `format` | not a Parquet file, cut short, with other lines than its footer says, compressed in another way, text in the encoding `DELTA_BYTE_ARRAY`, or text that is not UTF-8. The file is read no further |
 | `unknown_column`, `repeated_column`, `column_type` | a column that is none of the above, a name twice, or another type |
 | `missing_column`, `not_null` | `BillingPeriodStart` or `ChargePeriodStart` is not in the file, or null on a line |
 | `PRECISION_LOSS` | a decimal with more than 26 whole digits or a digit past the 12th place, or a time with a part of a second |
 | `time_range` | a time before 1970-01-01T00:00:00Z or after 2106-02-07T06:28:15Z |
 | `row_count` | another number of lines than this part has |
+| `too_large` | more than PulsusDB holds in memory: over 256 MiB at a time of the unfolded pages, dictionaries and footer of the file, which is then read no further; over 32 MiB of text on one line; or over 1,000 different values of `BillingCurrency` in the part, or one of over 1,000 bytes |
 
-This route has no request deadline, since a body may take longer than that to arrive. It answers `503` instead when no byte came for 60 s, when the body is not whole an hour after the request began, and when the lines are not stored 110 s after its last byte. After any `503` the same part may be sent again. `PULSUS_COST_TENANT_PARTS` and `PULSUS_COST_SPOOL_BYTES` ([configuration.md §5](configuration.md)) say how many parts may be under way.
+This route has no request deadline, since a body may take longer than that to arrive. It answers `503` instead when no byte came for 60 s, when the body is not whole an hour after the request began, and when the part is not stored 110 s after its last byte. What the disk takes counts in both. After any `503` the same part may be sent again. `PULSUS_COST_TENANT_PARTS` and `PULSUS_COST_SPOOL_BYTES` ([configuration.md §5](configuration.md)) say how many parts may be under way.
 
 ### 11.6 `GET /api/v1/cost/imports/{import_id}`
 
