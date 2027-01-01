@@ -134,6 +134,12 @@
 //! 41,847 bytes became 43,396, and the digest moved from `21e6a3de…` to
 //! `b1c3ce1d…`.
 //!
+//! Issue #1125 gathers a raw `rate`'s samples with `arrayDistinct`, one stage
+//! in place of three, and names what its last lines use often in a stage of
+//! its own: the entry over a raw rate, and the markers after it, moved.
+//! 43,396 bytes became 42,853, and the digest moved from `b1c3ce1d…` to
+//! `87126dee…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -193,8 +199,8 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// #399, whose fingerprint lists render as literals, and by issue #913,
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 759;
-const BYTES: usize = 43_396;
+const LINES: usize = 750;
+const BYTES: usize = 42_853;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.

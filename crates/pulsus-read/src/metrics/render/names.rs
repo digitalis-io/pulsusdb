@@ -53,7 +53,19 @@ pub enum Set<'a> {
 pub enum TableName {
     Lhs,
     Rhs,
+    /// Those after them, by their place from 0.
+    Nth(u8),
 }
+
+/// The names of the tables after the second.
+const LATER_TABLES: [&str; 6] = [
+    "ids_third",
+    "ids_fourth",
+    "ids_fifth",
+    "ids_sixth",
+    "ids_seventh",
+    "ids_eighth",
+];
 
 impl TableName {
     /// The table's name in the statement and in the request.
@@ -61,15 +73,16 @@ impl TableName {
         match self {
             TableName::Lhs => "ids_lhs",
             TableName::Rhs => "ids_rhs",
+            TableName::Nth(at) => LATER_TABLES[usize::from(at) - 2],
         }
     }
 
     /// The table of side `side` in written order.
     pub fn of_side(side: usize) -> Self {
-        if side == 0 {
-            TableName::Lhs
-        } else {
-            TableName::Rhs
+        match side {
+            0 => TableName::Lhs,
+            1 => TableName::Rhs,
+            later => TableName::Nth(later as u8),
         }
     }
 }

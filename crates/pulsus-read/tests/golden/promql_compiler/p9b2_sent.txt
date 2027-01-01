@@ -2,7 +2,7 @@
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5484 db5065f41fd2a1a0 "--pulsusdb-external-tables-7"
+  sent 5484 e1d3c7f0548e732d "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -15,7 +15,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5125 aafec34cf9ea8122 "WITH 1764984960000 AS grid_s"
+  listed 5125 b06d1f58b3f93fa8 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -28,7 +28,7 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5488 d9c187e3be0b78c9 "--pulsusdb-external-tables-7"
+  sent 5488 7c90b38a754ab3f6 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -41,7 +41,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 5129 f350285903c9f6fb "WITH 1764984960000 AS grid_s"
+  listed 5129 7b24793816a55189 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -54,12 +54,12 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 10368 df1871c19d89daf3 "--pulsusdb-external-tables-7"
+  sent 9799 807aed94b7c1defb "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [61731c1d0e224775] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [e4a9dbdff5cb268f] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -67,11 +67,11 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 9766 cf5b756c84d67029 "WITH 1764984960000 AS grid_s"
+  listed 9197 af22aff0f82eaa99 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [61731c1d0e224775] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [e4a9dbdff5cb268f] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -80,12 +80,12 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 10376 07642e86adadd177 "--pulsusdb-external-tables-7"
+  sent 9807 93de73b59e8a5b25 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [9c1a119a41cd550d] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [1c373466ff3c8bf7] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup true started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -93,11 +93,11 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 9774 b738b7f00c3a06d2 "WITH 1764984960000 AS grid_s"
+  listed 9205 b16251bc546e2e4e "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [9c1a119a41cd550d] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
+  stage pushed_aggregate [1c373466ff3c8bf7] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (2 rows), ids_rhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -107,10 +107,10 @@ plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 1
   requests (2, 0)
   sent 794 c399324dccebbff5 "SELECT fingerprint, metric_n"
-  sent 5188 bbd9f38ccb362005 "--pulsusdb-external-tables-7"
+  sent 4645 4d9748368c240897 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [c41697c1899ad2d7] Some("label lookup: 1 series")
-  stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
+  stage pushed_aggregate [44f12a5237f8a7d4] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -129,10 +129,10 @@ plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 1
   requests (2, 0)
   sent 800 1631d4852f19e729 "SELECT fingerprint, metric_n"
-  sent 5192 e817916b082ee0c1 "--pulsusdb-external-tables-7"
+  sent 4649 bba86ee1327d3740 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [f38ff2c4b674acc5] Some("label lookup: 1 series")
-  stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
+  stage pushed_aggregate [0fb1c434b9841c60] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (2, 0)
@@ -150,10 +150,10 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5276 13d052b8958f36dd "--pulsusdb-external-tables-7"
+  sent 4733 7769e9ceefbe712e "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [44f12a5237f8a7d4] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -161,9 +161,9 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
+  listed 4316 58f2b62c78370b3d "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [44f12a5237f8a7d4] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -172,10 +172,10 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 5280 5db294d18b7f843c "--pulsusdb-external-tables-7"
+  sent 4737 15d41d3bce7b9315 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0fb1c434b9841c60] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (1, 0)
@@ -183,9 +183,9 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
+  listed 4320 917df1925900bf2b "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0fb1c434b9841c60] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no selector reads a level" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -194,7 +194,7 @@ explain-only
 plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
 charge 6
   requests (2, 0)
-  sent 5484 db5065f41fd2a1a0 "--pulsusdb-external-tables-7"
+  sent 5484 e1d3c7f0548e732d "--pulsusdb-external-tables-7"
   sent 2877 6def1e76743af26e "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -210,7 +210,7 @@ explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c)
 budget 6: Ok(()); Ok(())
 budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
 explain-only
-  listed 5125 aafec34cf9ea8122 "WITH 1764984960000 AS grid_s"
+  listed 5125 b06d1f58b3f93fa8 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -223,7 +223,7 @@ explain-only
 plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
 charge 6
   requests (2, 0)
-  sent 5488 d9c187e3be0b78c9 "--pulsusdb-external-tables-7"
+  sent 5488 7c90b38a754ab3f6 "--pulsusdb-external-tables-7"
   sent 2885 e92e237ad444909e "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -239,7 +239,7 @@ explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c)
 budget 6: Ok(()); Ok(())
 budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
 explain-only
-  listed 5129 f350285903c9f6fb "WITH 1764984960000 AS grid_s"
+  listed 5129 7b24793816a55189 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -253,7 +253,7 @@ plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (1
 charge 12
   requests (3, 0)
   sent 2983 c5f71575459c9cfc "WITH ifNull((SELECT count() "
-  sent 5763 4a2daacb0676e99c "--pulsusdb-external-tables-7"
+  sent 5763 ccccbff5460f25a7 "--pulsusdb-external-tables-7"
   sent 2983 4ae61900e28c3ff6 "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -273,7 +273,7 @@ explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c)
 budget 12: Ok(()); Ok(())
 budget 11: Err(QueryTooBroad(MetricSamples { cap: 11 })); Err(QueryTooBroad(MetricSamples { cap: 11 }))
 explain-only
-  listed 5404 067dd67c75ba4c32 "WITH 1764984960000 AS grid_s"
+  listed 5404 0aa8c009e65d21d5 "WITH 1764984960000 AS grid_s"
   listed 2983 c5f71575459c9cfc "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -292,7 +292,7 @@ plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (1
 charge 12
   requests (3, 0)
   sent 2991 a4a8b50430250f8e "WITH ifNull((SELECT count() "
-  sent 5769 62b2f3bef1a265be "--pulsusdb-external-tables-7"
+  sent 5769 0097d8e7de0889b3 "--pulsusdb-external-tables-7"
   sent 2991 f06e593073917c7d "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -312,7 +312,7 @@ explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c)
 budget 12: Ok(()); Ok(())
 budget 11: Err(QueryTooBroad(MetricSamples { cap: 11 })); Err(QueryTooBroad(MetricSamples { cap: 11 }))
 explain-only
-  listed 5410 8e4efac5efca1e93 "WITH 1764984960000 AS grid_s"
+  listed 5410 dd54faaa336db1b3 "WITH 1764984960000 AS grid_s"
   listed 2991 a4a8b50430250f8e "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -330,14 +330,14 @@ explain-only
 plain ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
 charge 23
   requests (3, 0)
-  sent 9938 e32032e2dd72c097 "--pulsusdb-external-tables-7"
+  sent 9369 87fbb8eac7f8287b "--pulsusdb-external-tables-7"
   sent 1124 71f9ee25c8930183 "(SELECT toUInt8(3) AS arm, f"
   sent 2833 319535f9b8f9a7fe "WITH ifNull((SELECT count() "
 explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [19c385a99410e737] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [10d5c2326ffde446] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [9723a0ee5c3d3446] None
   stage rollup_piece [995897c5a600f11f] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -348,11 +348,11 @@ explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)
 budget 23: Ok(()); Ok(())
 budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
 explain-only
-  listed 9409 9b4ace95e7d211dd "WITH 1764984960000 AS grid_s"
+  listed 8840 5dc341121bb0a0ff "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [19c385a99410e737] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [10d5c2326ffde446] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -361,14 +361,14 @@ explain-only
 plain ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
 charge 23
   requests (3, 0)
-  sent 9946 f35edc6c6854769f "--pulsusdb-external-tables-7"
+  sent 9377 c090ef2a617caa6b "--pulsusdb-external-tables-7"
   sent 1128 39d3b256d5d422c9 "(SELECT toUInt8(3) AS arm, f"
   sent 2841 d8b1652d467640d8 "WITH ifNull((SELECT count() "
 explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [9166b2ebdf0d41e2] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [9db93daae3c1c24e] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [d58d65c700be8881] None
   stage rollup_piece [87d778e2a0198b86] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -379,11 +379,11 @@ explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)
 budget 23: Ok(()); Ok(())
 budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
 explain-only
-  listed 9417 82085b9a42c4e71d "WITH 1764984960000 AS grid_s"
+  listed 8848 85fb33096e07164a "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [9166b2ebdf0d41e2] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [9db93daae3c1c24e] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -392,7 +392,7 @@ explain-only
 plain ["[] [(19af212f500, 3f7460cbc7f5cf9a), (19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
 charge 6
   requests (3, 0)
-  sent 5808 8bb7d4b45f4e3dae "--pulsusdb-external-tables-7"
+  sent 5808 0bfb51543b594a2d "--pulsusdb-external-tables-7"
   sent 2928 38d434483c2f5e78 "WITH ifNull((SELECT count() "
   sent 2928 6952c4bc96503fe2 "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f7460cbc7f5cf9a), (19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
@@ -412,7 +412,7 @@ explained ["[] [(19af212f500, 3f7460cbc7f5cf9a), (19af21df180, 3f7460cbc7f5cf9a)
 budget 6: Ok(()); Ok(())
 budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
 explain-only
-  listed 5436 f1194103a0fa19c3 "WITH 1764984960000 AS grid_s"
+  listed 5436 e539519bd7828b11 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -427,7 +427,7 @@ explain-only
 plain ["[] [(19af212f500, 3f7460cbc7f5cf9a), (19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
 charge 6
   requests (3, 0)
-  sent 5812 92ad39407a414a05 "--pulsusdb-external-tables-7"
+  sent 5812 29da3b42c8b26ce2 "--pulsusdb-external-tables-7"
   sent 2936 1303086cb4cee08f "WITH ifNull((SELECT count() "
   sent 2936 a091e559e6727ce9 "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f7460cbc7f5cf9a), (19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
@@ -447,7 +447,7 @@ explained ["[] [(19af212f500, 3f7460cbc7f5cf9a), (19af21df180, 3f7460cbc7f5cf9a)
 budget 6: Ok(()); Ok(())
 budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
 explain-only
-  listed 5440 d171775ef7f2c557 "WITH 1764984960000 AS grid_s"
+  listed 5440 dd060f125c829443 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -462,7 +462,7 @@ explain-only
 plain [] Annotations { index: {}, items: [] }
 charge 0
   requests (1, 0)
-  sent 5808 8bb7d4b45f4e3dae "--pulsusdb-external-tables-7"
+  sent 5808 0bfb51543b594a2d "--pulsusdb-external-tables-7"
 explained [] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 1 matching series] None
@@ -476,7 +476,7 @@ explained [] Annotations { index: {}, items: [] }
   sent as plain: true
 budget 0: Ok(()); Ok(())
 explain-only
-  listed 5436 f1194103a0fa19c3 "WITH 1764984960000 AS grid_s"
+  listed 5436 e539519bd7828b11 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -491,7 +491,7 @@ explain-only
 plain [] Annotations { index: {}, items: [] }
 charge 0
   requests (1, 0)
-  sent 5812 92ad39407a414a05 "--pulsusdb-external-tables-7"
+  sent 5812 29da3b42c8b26ce2 "--pulsusdb-external-tables-7"
 explained [] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 1 matching series] None
@@ -505,7 +505,7 @@ explained [] Annotations { index: {}, items: [] }
   sent as plain: true
 budget 0: Ok(()); Ok(())
 explain-only
-  listed 5440 d171775ef7f2c557 "WITH 1764984960000 AS grid_s"
+  listed 5440 dd060f125c829443 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -522,10 +522,10 @@ charge 40
   requests (3, 0)
   sent 794 c399324dccebbff5 "SELECT fingerprint, metric_n"
   sent 3095 c1d7ab336e195209 "(SELECT toUInt8(3) AS arm, f"
-  sent 5188 bbd9f38ccb362005 "--pulsusdb-external-tables-7"
+  sent 4645 4d9748368c240897 "--pulsusdb-external-tables-7"
 explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
   stage series_resolution [c41697c1899ad2d7] Some("label lookup: 1 series")
-  stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
+  stage pushed_aggregate [44f12a5237f8a7d4] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [2556b28189f9957a] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
@@ -547,10 +547,10 @@ charge 40
   requests (3, 0)
   sent 800 1631d4852f19e729 "SELECT fingerprint, metric_n"
   sent 3113 c4299e7e7364bac8 "(SELECT toUInt8(3) AS arm, f"
-  sent 5192 e817916b082ee0c1 "--pulsusdb-external-tables-7"
+  sent 4649 bba86ee1327d3740 "--pulsusdb-external-tables-7"
 explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
   stage series_resolution [f38ff2c4b674acc5] Some("label lookup: 1 series")
-  stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
+  stage pushed_aggregate [0fb1c434b9841c60] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (1 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [5e2e7334e85a53a1] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
@@ -570,11 +570,11 @@ explain-only
 plain ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
 charge 40
   requests (2, 0)
-  sent 5276 13d052b8958f36dd "--pulsusdb-external-tables-7"
+  sent 4733 7769e9ceefbe712e "--pulsusdb-external-tables-7"
   sent 1190 3ab0228937b25fd1 "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [44f12a5237f8a7d4] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [a5e218a0a5fef94f] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
@@ -584,9 +584,9 @@ explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)
 budget 40: Ok(()); Ok(())
 budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
 explain-only
-  listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
+  listed 4316 58f2b62c78370b3d "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [44f12a5237f8a7d4] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -595,11 +595,11 @@ explain-only
 plain ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
 charge 40
   requests (2, 0)
-  sent 5280 5db294d18b7f843c "--pulsusdb-external-tables-7"
+  sent 4737 15d41d3bce7b9315 "--pulsusdb-external-tables-7"
   sent 1194 5f9f13a380c8e1a1 "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0fb1c434b9841c60] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [04b8a07ece72ce73] None
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
@@ -609,9 +609,9 @@ explained ["[] [(19af21df180, 3fa999999999999a), (19af228ee00, 3fa999999999999a)
 budget 40: Ok(()); Ok(())
 budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
 explain-only
-  listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
+  listed 4320 917df1925900bf2b "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 4 matching series across 2 metric names (name-less selector fan-out, cap 1000)] None
-  stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0fb1c434b9841c60] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans a567a3c5f03c2f8e
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -621,7 +621,7 @@ plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (1
 charge 6
   requests (3, 0)
   sent 831 b828fd17bd2b6593 "SELECT fingerprint, '' AS me"
-  sent 5484 db5065f41fd2a1a0 "--pulsusdb-external-tables-7"
+  sent 5484 e1d3c7f0548e732d "--pulsusdb-external-tables-7"
   sent 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -649,7 +649,7 @@ plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (1
 charge 6
   requests (3, 0)
   sent 837 2dc81003fee9064b "SELECT fingerprint, '' AS me"
-  sent 5488 d9c187e3be0b78c9 "--pulsusdb-external-tables-7"
+  sent 5488 7c90b38a754ab3f6 "--pulsusdb-external-tables-7"
   sent 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -677,8 +677,8 @@ plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 2
   requests (3, 0)
   sent 2939 d12186d46a0acde1 "WITH ifNull((SELECT count() "
-  sent 5752 f6048dd4065b2f8d "--pulsusdb-external-tables-7"
-  sent 5218 fb8a672307cd6609 "--pulsusdb-external-tables-7"
+  sent 5752 e565ddff20c8dee1 "--pulsusdb-external-tables-7"
+  sent 4675 1c78b0c5cc3ca345 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -687,7 +687,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [db1f5551ccd72fd8] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage pushed_aggregate [670dd68f117e12e0] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [54f6c03c1b3fe623] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -696,7 +696,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 5393 e26fe3e2d4f41820 "WITH 1764984960000 AS grid_s"
+  listed 5393 2b221c35449bdffa "WITH 1764984960000 AS grid_s"
   listed 2939 d12186d46a0acde1 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -715,8 +715,8 @@ plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 2
   requests (3, 0)
   sent 2947 634c87283abe2e27 "WITH ifNull((SELECT count() "
-  sent 5758 430bffc537176f26 "--pulsusdb-external-tables-7"
-  sent 5222 5144497e2c72edf1 "--pulsusdb-external-tables-7"
+  sent 5758 3382fce742aaf365 "--pulsusdb-external-tables-7"
+  sent 4679 2e339919c57bad92 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -725,7 +725,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [d76e027124d53558] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage pushed_aggregate [46220375f19fdda6] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [cf093ec33a34c127] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -734,7 +734,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 5399 cfe6eee57d3e62ce "WITH 1764984960000 AS grid_s"
+  listed 5399 6ad3da29d694cf2c "WITH 1764984960000 AS grid_s"
   listed 2947 634c87283abe2e27 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -752,18 +752,18 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 2
   requests (3, 0)
-  sent 10033 3ef21b16fef346c8 "--pulsusdb-external-tables-7"
   sent 2928 3329340fd22d6f3f "WITH ifNull((SELECT count() "
-  sent 9408 a9be552423aaec68 "--pulsusdb-external-tables-7"
+  sent 9464 a7c299f82fbb2d9b "--pulsusdb-external-tables-7"
+  sent 8296 501db51a7a6e5ac8 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [ae526b6b348773db] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [574e1b4571fa8598] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [a92089d674a64abc] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage pushed_aggregate [d373d8120aec3c97] Some("sum; / on (job); rate[12m]; irate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [766b2713c16ca6fc] Some("sum; / on (job); rate[12m]; irate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 3 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 2: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -772,14 +772,14 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 9504 60e96a26a59c6747 "WITH 1764984960000 AS grid_s"
+  listed 8935 a2ae50b649095da6 "WITH 1764984960000 AS grid_s"
   listed 2928 3329340fd22d6f3f "WITH ifNull((SELECT count() "
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [ae526b6b348773db] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [574e1b4571fa8598] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [a92089d674a64abc] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 3 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 2: what it sends after this statement depends on its rows
@@ -790,18 +790,18 @@ explain-only
 plain ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 2
   requests (3, 0)
-  sent 10041 93e54f4c74de3300 "--pulsusdb-external-tables-7"
   sent 2936 2520d79a8cdadd1a "WITH ifNull((SELECT count() "
-  sent 9414 85fc6a96ff14df01 "--pulsusdb-external-tables-7"
+  sent 9472 ca43a885a21c5ccc "--pulsusdb-external-tables-7"
+  sent 8302 33a87f6083271126 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [a5062c7d4b679c41] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [9b00e9fce9a5b8c8] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [078b39913f3313f3] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage pushed_aggregate [fe877fef37eaa27a] Some("sum; / on (job); rate[12m]; irate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [722e46331e38070b] Some("sum; / on (job); rate[12m]; irate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 3 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 2: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -810,14 +810,14 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 9512 d99934601942901e "WITH 1764984960000 AS grid_s"
+  listed 8943 c3f703594afda681 "WITH 1764984960000 AS grid_s"
   listed 2936 2520d79a8cdadd1a "WITH ifNull((SELECT count() "
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
-  stage pushed_aggregate [a5062c7d4b679c41] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [9b00e9fce9a5b8c8] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage rollup_piece [078b39913f3313f3] None
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 2 of 3 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined selector 2: what it sends after this statement depends on its rows
@@ -830,8 +830,8 @@ charge 2
   requests (4, 0)
   sent 831 b828fd17bd2b6593 "SELECT fingerprint, '' AS me"
   sent 2833 904b1fe2127d1be8 "WITH ifNull((SELECT count() "
-  sent 5752 f6048dd4065b2f8d "--pulsusdb-external-tables-7"
-  sent 5218 fb8a672307cd6609 "--pulsusdb-external-tables-7"
+  sent 5752 e565ddff20c8dee1 "--pulsusdb-external-tables-7"
+  sent 4675 1c78b0c5cc3ca345 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [d3f9a2d59f9e6d62] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series")
@@ -840,7 +840,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [f533007e80e548d5] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage pushed_aggregate [670dd68f117e12e0] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [54f6c03c1b3fe623] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -862,8 +862,8 @@ charge 2
   requests (4, 0)
   sent 837 2dc81003fee9064b "SELECT fingerprint, '' AS me"
   sent 2841 22a7b491865bee74 "WITH ifNull((SELECT count() "
-  sent 5758 430bffc537176f26 "--pulsusdb-external-tables-7"
-  sent 5222 5144497e2c72edf1 "--pulsusdb-external-tables-7"
+  sent 5758 3382fce742aaf365 "--pulsusdb-external-tables-7"
+  sent 4679 2e339919c57bad92 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [e8ce668856a6081e] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series")
@@ -872,7 +872,7 @@ explained ["[] [(19af16e2980, 401c000000000000)]"] Annotations { index: {}, item
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [b597a97129038399] Some("native histograms: read raw (1764983940000, 1764999360000]")
-  stage pushed_aggregate [46220375f19fdda6] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [cf093ec33a34c127] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -893,7 +893,7 @@ plain ["[] [(19af2093100, 3f71111111111111), (19af2142d80, 3f7111129ebfd71c), (1
 charge 12
   requests (3, 0)
   sent 2983 8d9196fde56e91be "WITH ifNull((SELECT count() "
-  sent 5763 8ae754a0e958d867 "--pulsusdb-external-tables-7"
+  sent 5763 160f159b729d1a3d "--pulsusdb-external-tables-7"
   sent 2983 36217788964e4542 "WITH ifNull((SELECT count() "
 explained ["[] [(19af2093100, 3f71111111111111), (19af2142d80, 3f7111129ebfd71c), (19af21f2a00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
@@ -913,7 +913,7 @@ explained ["[] [(19af2093100, 3f71111111111111), (19af2142d80, 3f7111129ebfd71c)
 budget 12: Ok(()); Ok(())
 budget 11: Err(QueryTooBroad(MetricSamples { cap: 11 })); Err(QueryTooBroad(MetricSamples { cap: 11 }))
 explain-only
-  listed 5404 4c33b204242a1907 "WITH 1764985680000 AS grid_s"
+  listed 5404 c0ec348fbbc871d6 "WITH 1764985680000 AS grid_s"
   listed 2983 8d9196fde56e91be "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -932,7 +932,7 @@ plain ["[] [(19af2093100, 3f71111111111111), (19af2142d80, 3f7111129ebfd71c), (1
 charge 12
   requests (3, 0)
   sent 2991 97fef28c597c7486 "WITH ifNull((SELECT count() "
-  sent 5769 2a4db1b3883d0482 "--pulsusdb-external-tables-7"
+  sent 5769 2a8b2d077d88c875 "--pulsusdb-external-tables-7"
   sent 2991 5977b9e3fe91c37f "WITH ifNull((SELECT count() "
 explained ["[] [(19af2093100, 3f71111111111111), (19af2142d80, 3f7111129ebfd71c), (19af21f2a00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
@@ -952,7 +952,7 @@ explained ["[] [(19af2093100, 3f71111111111111), (19af2142d80, 3f7111129ebfd71c)
 budget 12: Ok(()); Ok(())
 budget 11: Err(QueryTooBroad(MetricSamples { cap: 11 })); Err(QueryTooBroad(MetricSamples { cap: 11 }))
 explain-only
-  listed 5410 f0cf3dbc41521fde "WITH 1764985680000 AS grid_s"
+  listed 5410 e714c74d19380dbb "WITH 1764985680000 AS grid_s"
   listed 2991 97fef28c597c7486 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -971,8 +971,8 @@ plain ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 2
   requests (3, 0)
   sent 2939 8060a0c165c5de39 "WITH ifNull((SELECT count() "
-  sent 5752 1dad22a26389f561 "--pulsusdb-external-tables-7"
-  sent 5218 fbaa6a0fa07cedc5 "--pulsusdb-external-tables-7"
+  sent 5752 c75d4af76c2c2620 "--pulsusdb-external-tables-7"
+  sent 4675 6afb878a7d0fc811 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -981,7 +981,7 @@ explained ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, item
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [e6b3eb6628ae5700] Some("native histograms: read raw (1764984020000, 1764999440000]")
-  stage pushed_aggregate [82fd712d747445dc] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [432179061c266400] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -990,7 +990,7 @@ explained ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, item
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 5393 6ddee8bad6e14aae "WITH 1764985680000 AS grid_s"
+  listed 5393 2f42654b5a1ae9ab "WITH 1764985680000 AS grid_s"
   listed 2939 8060a0c165c5de39 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -1009,8 +1009,8 @@ plain ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, items: [
 charge 2
   requests (3, 0)
   sent 2947 efe5851ec61d5b70 "WITH ifNull((SELECT count() "
-  sent 5758 beb0d27106a1953a "--pulsusdb-external-tables-7"
-  sent 5222 54c768bcce2ef3cb "--pulsusdb-external-tables-7"
+  sent 5758 6b5283ba09249119 "--pulsusdb-external-tables-7"
+  sent 4679 2a56789a13e2ea86 "--pulsusdb-external-tables-7"
 explained ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -1019,7 +1019,7 @@ explained ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, item
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Max, step 12m, range 12m")
   stage rollup_piece [aea0c4b914a8b29d] Some("native histograms: read raw (1764984020000, 1764999440000]")
-  stage pushed_aggregate [0073607d2cf92f46] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
+  stage pushed_aggregate [0136062f635bb4e7] Some("sum; rate[12m]; native histograms in the query: pushed again raw")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for every selector, read at its bucket ends" }) rollup false started true plans 5319210a0fc63fb6
   undetermined selector 1: what it sends after this statement depends on its rows
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -1028,7 +1028,7 @@ explained ["[] [(19af16f6200, 401c000000000000)]"] Annotations { index: {}, item
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 5399 c0db5771b2fda63f "WITH 1764985680000 AS grid_s"
+  listed 5399 c7ee327b70838a28 "WITH 1764985680000 AS grid_s"
   listed 2947 efe5851ec61d5b70 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -1047,8 +1047,8 @@ plain ["[(\"job\", \"x\")] [(19af1646580, 4020000000000000), (19af16f6200, 40200
 charge 2
   requests (3, 0)
   sent 2939 a15cac6388c5c977 "WITH ifNull((SELECT count() "
-  sent 4148 e54ffc3d3bebbbd1 "--pulsusdb-external-tables-7"
-  sent 3240 ffc249efbcc66970 "--pulsusdb-external-tables-7"
+  sent 4148 9167b44d1eb4763f "--pulsusdb-external-tables-7"
+  sent 3240 73c887aefa3caa18 "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1646580, 4020000000000000), (19af16f6200, 4020000000000000), (19af17a5e80, 4020000000000000), (19af1855b00, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -1066,7 +1066,7 @@ explained ["[(\"job\", \"x\")] [(19af1646580, 4020000000000000), (19af16f6200, 4
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 3789 56db28321b883cda "WITH 1764985680000 AS grid_s"
+  listed 3789 19dcc99fb5c25eba "WITH 1764985680000 AS grid_s"
   listed 2939 a15cac6388c5c977 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -1085,8 +1085,8 @@ plain ["[(\"job\", \"x\")] [(19af1646580, 4020000000000000), (19af16f6200, 40200
 charge 2
   requests (3, 0)
   sent 2947 a2c8f566bfc04dd0 "WITH ifNull((SELECT count() "
-  sent 4154 7b32a35005cd94d8 "--pulsusdb-external-tables-7"
-  sent 3244 9dc511be6075b79a "--pulsusdb-external-tables-7"
+  sent 4154 e89ef229e834e554 "--pulsusdb-external-tables-7"
+  sent 3244 010f5e798e9c32d9 "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1646580, 4020000000000000), (19af16f6200, 4020000000000000), (19af17a5e80, 4020000000000000), (19af1855b00, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -1104,7 +1104,7 @@ explained ["[(\"job\", \"x\")] [(19af1646580, 4020000000000000), (19af16f6200, 4
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 3795 d4ab89ef8461d571 "WITH 1764985680000 AS grid_s"
+  listed 3795 e876eff488432053 "WITH 1764985680000 AS grid_s"
   listed 2947 a2c8f566bfc04dd0 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m from 1764985680000 to 1765000080000, each step takes the bucket that holds it")
   stage series_resolution [label cache: 2 matching series] None
@@ -1122,7 +1122,7 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 3880 492b0f07441b4a42 "--pulsusdb-external-tables-7"
+  sent 3880 d0a27b56726e84b8 "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1135,7 +1135,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 3521 6293421336bfe2e2 "WITH 1764984960000 AS grid_s"
+  listed 3521 77a91e55f4da8cb4 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
@@ -1148,7 +1148,7 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 3884 54ba18bf552beab2 "--pulsusdb-external-tables-7"
+  sent 3884 4e391fe2d3dde4ac "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1161,7 +1161,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 3525 e96ea2258753872b "WITH 1764984960000 AS grid_s"
+  listed 3525 fd8b951495f3c089 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
@@ -1175,8 +1175,8 @@ plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 40200
 charge 2
   requests (3, 0)
   sent 2939 61b04009a99fb9a2 "WITH ifNull((SELECT count() "
-  sent 4148 4a3064e42471c2ef "--pulsusdb-external-tables-7"
-  sent 3240 9ba6d4f192f905df "--pulsusdb-external-tables-7"
+  sent 4148 592864f04c18c5a8 "--pulsusdb-external-tables-7"
+  sent 3240 603bea1007f8645f "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1194,7 +1194,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 3789 4b890fc45bd33d60 "WITH 1764984960000 AS grid_s"
+  listed 3789 b9f54c836d0b1e68 "WITH 1764984960000 AS grid_s"
   listed 2939 61b04009a99fb9a2 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1213,8 +1213,8 @@ plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 40200
 charge 2
   requests (3, 0)
   sent 2947 1315cadd12afa939 "WITH ifNull((SELECT count() "
-  sent 4154 4be1efc63944eb21 "--pulsusdb-external-tables-7"
-  sent 3244 ceb3990d5e123602 "--pulsusdb-external-tables-7"
+  sent 4154 7d14572205fcf6a1 "--pulsusdb-external-tables-7"
+  sent 3244 050053bece4c689b "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1232,7 +1232,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 3795 d9d689977263f67b "WITH 1764984960000 AS grid_s"
+  listed 3795 05e0d74d2d155f2f "WITH 1764984960000 AS grid_s"
   listed 2947 1315cadd12afa939 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1252,8 +1252,8 @@ charge 2
   requests (4, 0)
   sent 869 fed2b890e748af57 "SELECT fingerprint, '' AS me"
   sent 2833 904b1fe2127d1be8 "WITH ifNull((SELECT count() "
-  sent 4148 4a3064e42471c2ef "--pulsusdb-external-tables-7"
-  sent 3240 9ba6d4f192f905df "--pulsusdb-external-tables-7"
+  sent 4148 592864f04c18c5a8 "--pulsusdb-external-tables-7"
+  sent 3240 603bea1007f8645f "--pulsusdb-external-tables-7"
 explained ["[] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [80e55ba459f8b444] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series")
@@ -1284,8 +1284,8 @@ charge 2
   requests (4, 0)
   sent 875 9d3c015c66d289da "SELECT fingerprint, '' AS me"
   sent 2841 22a7b491865bee74 "WITH ifNull((SELECT count() "
-  sent 4154 4be1efc63944eb21 "--pulsusdb-external-tables-7"
-  sent 3244 ceb3990d5e123602 "--pulsusdb-external-tables-7"
+  sent 4154 7d14572205fcf6a1 "--pulsusdb-external-tables-7"
+  sent 3244 050053bece4c689b "--pulsusdb-external-tables-7"
 explained ["[] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [45dd85387aaceb5d] Some("OverCardinality { matched: 2, cap: 1 }; label lookup: 2 series")
@@ -1314,9 +1314,9 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 2
   requests (3, 0)
-  sent 10131 18985f0663d613de "--pulsusdb-external-tables-7"
+  sent 10131 86e00e2958044963 "--pulsusdb-external-tables-7"
   sent 5117 2cf558d822b12170 "WITH ifNull((SELECT count() "
-  sent 9223 ec155587797a8601 "--pulsusdb-external-tables-7"
+  sent 9223 4428ef19d674299c "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 200 matching series] None
@@ -1334,7 +1334,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 3789 4b890fc45bd33d60 "WITH 1764984960000 AS grid_s"
+  listed 3789 b9f54c836d0b1e68 "WITH 1764984960000 AS grid_s"
   listed 5117 2cf558d822b12170 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 200 matching series] None
@@ -1352,9 +1352,9 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 2
   requests (3, 0)
-  sent 10137 4cabd4de74fa406e "--pulsusdb-external-tables-7"
+  sent 10137 e978b53901cb396d "--pulsusdb-external-tables-7"
   sent 5125 45afc74e7b99565e "WITH ifNull((SELECT count() "
-  sent 9227 be99c305ad7485f7 "--pulsusdb-external-tables-7"
+  sent 9227 9a4e2c47d1c4c91e "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 200 matching series] None
@@ -1372,7 +1372,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 2: Ok(()); Ok(())
 budget 1: Err(QueryTooBroad(MetricSamples { cap: 1 })); Err(QueryTooBroad(MetricSamples { cap: 1 }))
 explain-only
-  listed 3795 d9d689977263f67b "WITH 1764984960000 AS grid_s"
+  listed 3795 05e0d74d2d155f2f "WITH 1764984960000 AS grid_s"
   listed 5125 45afc74e7b99565e "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 200 matching series] None
@@ -1390,8 +1390,8 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (2, 0)
-  sent 3880 492b0f07441b4a42 "--pulsusdb-external-tables-7"
-  sent 3240 9ba6d4f192f905df "--pulsusdb-external-tables-7"
+  sent 3880 d0a27b56726e84b8 "--pulsusdb-external-tables-7"
+  sent 3240 603bea1007f8645f "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1405,7 +1405,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 3521 6293421336bfe2e2 "WITH 1764984960000 AS grid_s"
+  listed 3521 77a91e55f4da8cb4 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
@@ -1418,8 +1418,8 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (2, 0)
-  sent 3884 54ba18bf552beab2 "--pulsusdb-external-tables-7"
-  sent 3244 ceb3990d5e123602 "--pulsusdb-external-tables-7"
+  sent 3884 4e391fe2d3dde4ac "--pulsusdb-external-tables-7"
+  sent 3244 050053bece4c689b "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4020000000000000), (19af1792600, 4020000000000000), (19af1842280, 4020000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1433,7 +1433,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 4020000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 3525 e96ea2258753872b "WITH 1764984960000 AS grid_s"
+  listed 3525 fd8b951495f3c089 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
@@ -1500,7 +1500,7 @@ explain-only
 plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
 charge 6
   requests (2, 0)
-  sent 5484 db5065f41fd2a1a0 "--pulsusdb-external-tables-7"
+  sent 5484 e1d3c7f0548e732d "--pulsusdb-external-tables-7"
   sent 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -1516,7 +1516,7 @@ explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c)
 budget 6: Ok(()); Ok(())
 budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
 explain-only
-  listed 5125 aafec34cf9ea8122 "WITH 1764984960000 AS grid_s"
+  listed 5125 b06d1f58b3f93fa8 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -1529,7 +1529,7 @@ explain-only
 plain ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
 charge 6
   requests (2, 0)
-  sent 5488 d9c187e3be0b78c9 "--pulsusdb-external-tables-7"
+  sent 5488 7c90b38a754ab3f6 "--pulsusdb-external-tables-7"
   sent 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
 explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c), (19af228ee00, 3f7111129ebfd71c)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
@@ -1545,7 +1545,7 @@ explained ["[] [(19af212f500, 3f71111111111111), (19af21df180, 3f7111129ebfd71c)
 budget 6: Ok(()); Ok(())
 budget 5: Err(QueryTooBroad(MetricSamples { cap: 5 })); Err(QueryTooBroad(MetricSamples { cap: 5 }))
 explain-only
-  listed 5129 f350285903c9f6fb "WITH 1764984960000 AS grid_s"
+  listed 5129 7b24793816a55189 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
@@ -1558,14 +1558,14 @@ explain-only
 plain ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
 charge 23
   requests (3, 0)
-  sent 9938 e32032e2dd72c097 "--pulsusdb-external-tables-7"
+  sent 9369 87fbb8eac7f8287b "--pulsusdb-external-tables-7"
   sent 1124 71f9ee25c8930183 "(SELECT toUInt8(3) AS arm, f"
   sent 5866 83938c21dd884037 "WITH ifNull((SELECT count() "
 explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [19c385a99410e737] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [10d5c2326ffde446] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [9723a0ee5c3d3446] None
   stage rollup_piece [d3c9483a9db04c1a] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -1576,11 +1576,11 @@ explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)
 budget 23: Ok(()); Ok(())
 budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
 explain-only
-  listed 9409 9b4ace95e7d211dd "WITH 1764984960000 AS grid_s"
+  listed 8840 5dc341121bb0a0ff "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [19c385a99410e737] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [10d5c2326ffde446] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -1589,14 +1589,14 @@ explain-only
 plain ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
 charge 23
   requests (3, 0)
-  sent 9946 f35edc6c6854769f "--pulsusdb-external-tables-7"
+  sent 9377 c090ef2a617caa6b "--pulsusdb-external-tables-7"
   sent 1128 39d3b256d5d422c9 "(SELECT toUInt8(3) AS arm, f"
   sent 5896 8da383f0b03b9b6d "WITH ifNull((SELECT count() "
 explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [9166b2ebdf0d41e2] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [9db93daae3c1c24e] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [d58d65c700be8881] None
   stage rollup_piece [24c5f3e80d5429a3] Some("metric_samples_720s.last, inc served (1764983940000, 1764999360000], built to 1764999360000")
@@ -1607,11 +1607,11 @@ explained ["[] [(19af21df180, 3f3b2bbcd912d9a5), (19af228ee00, 3f3b2bbcd912d9a5)
 budget 23: Ok(()); Ok(())
 budget 22: Err(QueryTooBroad(MetricSamples { cap: 22 })); Err(QueryTooBroad(MetricSamples { cap: 22 }))
 explain-only
-  listed 9417 82085b9a42c4e71d "WITH 1764984960000 AS grid_s"
+  listed 8848 85fb33096e07164a "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 1 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Counter, step 12m, range 12m")
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [9166b2ebdf0d41e2] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
+  stage pushed_aggregate [9db93daae3c1c24e] Some("sum; / on (job); rate[12m]; irate[12m]; the series are sent beside the statement as external tables: ids_lhs (1 rows), ids_rhs (1 rows)")
   metrics Some(RoutingDecision { chosen: Rollup, reason: "level 720000 ms for 1 of 2 selectors; the rest raw" }) rollup false started true plans 4372fbb551b94b65
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -1620,13 +1620,13 @@ explain-only
 plain ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
 charge 40
   requests (3, 0)
-  sent 5498 66d4d772d6110904 "--pulsusdb-external-tables-7"
+  sent 4955 67da87bbda89dc2d "--pulsusdb-external-tables-7"
   sent 1124 7790226b4395dd5b "(SELECT toUInt8(3) AS arm, f"
   sent 1124 e73b2b8109bae81c "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [7cf106709d072278] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [ff47f489be7bdb64] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [41c34f938da2729c] None
   stage sample_fetch [03cf5bb575b8ce41] None
@@ -1637,10 +1637,10 @@ explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)
 budget 40: Ok(()); Ok(())
 budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
 explain-only
-  listed 5126 769540cbc00df2bf "WITH 1764984960000 AS grid_s"
+  listed 4583 f80147bf2fec70a2 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [7cf106709d072278] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [ff47f489be7bdb64] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -1649,13 +1649,13 @@ explain-only
 plain ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
 charge 40
   requests (3, 0)
-  sent 5502 d25297afc1b543d0 "--pulsusdb-external-tables-7"
+  sent 4959 c346911b2416b19f "--pulsusdb-external-tables-7"
   sent 1128 017e8ae57b4b9c8a "(SELECT toUInt8(3) AS arm, f"
   sent 1128 8bf89e9387f4bb9e "(SELECT toUInt8(3) AS arm, f"
 explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)]"] Annotations { index: {}, items: [] }
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [c7b38b54406c5e4c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [b0d56c2bbd632b21] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage pushed_aggregate [declined: HistogramSamples] Some("issue #579: the window holds histogram samples; this selector takes the sample fetch")
   stage sample_fetch [f554f6307157df28] None
   stage sample_fetch [d9451337cae500ad] None
@@ -1666,10 +1666,10 @@ explained ["[] [(19af21df180, 3f7460cbc7f5cf9a), (19af228ee00, 3f7460cbc7f5cf9a)
 budget 40: Ok(()); Ok(())
 budget 39: Err(QueryTooBroad(MetricSamples { cap: 39 })); Err(QueryTooBroad(MetricSamples { cap: 39 }))
 explain-only
-  listed 5130 8156111fbef914aa "WITH 1764984960000 AS grid_s"
+  listed 4587 5a464ef336422782 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 1 matching series] None
   stage series_resolution [label cache: 1 matching series] None
-  stage pushed_aggregate [c7b38b54406c5e4c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [b0d56c2bbd632b21] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans f2741d72760c36a6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   requests (0, 0)
@@ -1678,7 +1678,7 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 3880 492b0f07441b4a42 "--pulsusdb-external-tables-7"
+  sent 3880 d0a27b56726e84b8 "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1691,7 +1691,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 3521 6293421336bfe2e2 "WITH 1764984960000 AS grid_s"
+  listed 3521 77a91e55f4da8cb4 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")
@@ -1704,7 +1704,7 @@ explain-only
 plain ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
 charge 1
   requests (1, 0)
-  sent 3884 54ba18bf552beab2 "--pulsusdb-external-tables-7"
+  sent 3884 4e391fe2d3dde4ac "--pulsusdb-external-tables-7"
 explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 401c000000000000), (19af1792600, 401c000000000000), (19af1842280, 401c000000000000)]"] Annotations { index: {}, items: [] }
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -1717,7 +1717,7 @@ explained ["[(\"job\", \"x\")] [(19af1632d00, 401c000000000000), (19af16e2980, 4
 budget 1: Ok(()); Ok(())
 budget 0: Err(QueryTooBroad(MetricSamples { cap: 0 })); Err(QueryTooBroad(MetricSamples { cap: 0 }))
 explain-only
-  listed 3525 e96ea2258753872b "WITH 1764984960000 AS grid_s"
+  listed 3525 fd8b951495f3c089 "WITH 1764984960000 AS grid_s"
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
   stage rollup_route [] Some("metric_samples_720s, use Last, step 12m, range none")

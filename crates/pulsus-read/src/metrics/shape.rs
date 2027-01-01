@@ -45,9 +45,8 @@ impl Candidates {
         match &self.owner(id)?.kind {
             Stage::Fold(shape) => Some(Wanted::Group(shape)),
             Stage::Join(join) => {
-                let [left, right] = SideRule::of(join);
-                let is_left = join.lhs.selector == id;
-                Some(Wanted::Side(if is_left { left } else { right }))
+                let at = join.inputs.iter().position(|input| input.selector == id)?;
+                Some(Wanted::Side(SideRule::of(join)(at)))
             }
         }
     }
@@ -164,7 +163,7 @@ impl<'n> FoldShape<'n> {
     pub(super) fn specs(self) -> Vec<SideSpec> {
         match self {
             FoldShape::One(shape) => vec![spec_of(&shape.leaf)],
-            FoldShape::Pair(join) => join.sides().map(spec_of).to_vec(),
+            FoldShape::Pair(join) => join.inputs.iter().map(spec_of).collect(),
         }
     }
 
@@ -196,11 +195,11 @@ impl<'n> FoldShape<'n> {
 
     /// How its statement combines two results, `None` for an aggregate over
     /// one selector;
-    /// `second` is the right side's read, where it has its own.
+    /// `others` are its reads after the first.
     pub(super) fn pair<'a>(
         self,
         series: &NodeSeries,
-        second: Option<SideSql<'a>>,
+        others: Vec<SideSql<'a>>,
     ) -> Option<PairSql<'a>>
     where
         'n: 'a,
@@ -209,15 +208,14 @@ impl<'n> FoldShape<'n> {
             return None;
         };
         Some(PairSql {
-            second,
-            sides: join.sides().map(|side| &side.steps),
-            steps: &join.steps,
-            op: join.bin,
-            bool_modifier: join.bool_modifier,
+            others,
+            inputs: join.inputs.iter().map(|input| &input.steps).collect(),
+            result: &join.result,
             one_is_left: join.copied().map(|_| join.many_at() == 1),
             checked: pair.checked,
             adds: pair.adds(),
             apart: pair.apart(),
+            leads_apart: pair.leads_apart(),
         })
     }
 }
@@ -247,10 +245,11 @@ pub(super) struct FoldNode<'n> {
 impl FoldNode<'_> {
     /// The leaves its statement reads, each with the table of its series. Two
     /// selectors read alike are one.
-    pub(super) fn leaves(&self) -> impl Iterator<Item = (TableName, &NodeLeaf)> {
-        let read = self.sides.iter().take(self.series.leaves());
-        read.enumerate()
-            .map(|(at, (_, leaf))| (TableName::of_side(at), leaf))
+    pub(super) fn leaves(&self) -> impl Iterator<Item = (TableName, usize, &NodeLeaf)> {
+        (0..self.series.leaves()).map(|leaf| {
+            let input = self.series.read_by(leaf);
+            (TableName::of_side(leaf), input, &self.sides[input].1)
+        })
     }
 
     /// The window the native histograms of `leaf`'s series are counted over,
@@ -278,16 +277,31 @@ impl<'n> NodePlan<'n> {
     /// An aggregate over a pair, its `sides` in written order: the one place
     /// their series are matched, and the one that says whether one read gives
     /// both.
-    pub(super) fn pair(node: &'n PushShape, join: &'n JoinShape, sides: [PushSide; 2]) -> Self {
-        let [left, right] = join.sides().map(spec_of);
-        let alike = left == right && sides[0].leaf.reads_as(&sides[1].leaf);
+    pub(super) fn pair(node: &'n PushShape, join: &'n JoinShape, sides: Vec<PushSide>) -> Self {
+        let specs = FoldShape::Pair(join).specs();
+        let (mut leaf_of, mut reads) = (Vec::with_capacity(sides.len()), 0);
+        for (at, side) in sides.iter().enumerate() {
+            let alike = |before: &usize| {
+                specs[*before] == specs[at] && sides[*before].leaf.reads_as(&side.leaf)
+            };
+            leaf_of.push(match (0..at).find(alike) {
+                Some(before) => leaf_of[before],
+                None => {
+                    reads += 1;
+                    reads - 1
+                }
+            });
+        }
         let found = sides.iter().map(|side| side.series.len()).sum();
         let mut leaves = Vec::with_capacity(sides.len());
-        let series = sides.map(|side| {
-            leaves.push((side.selector, side.leaf));
-            side.series
-        });
-        let series = Arc::new(NodeSeries::Pair(PairTable::of(join, series, alike)));
+        let series = sides
+            .into_iter()
+            .map(|side| {
+                leaves.push((side.selector, side.leaf));
+                side.series
+            })
+            .collect();
+        let series = Arc::new(NodeSeries::Pair(PairTable::of(join, series, &leaf_of)));
         Self::fold(node, FoldShape::Pair(join), series, found, leaves)
     }
 
@@ -732,8 +746,11 @@ mod tests {
     #[test]
     fn t_p8s_5_a_refused_aggregate_takes_no_room_in_the_read() {
         for (query, kept) in [
-            ("sum(m) + sum(m or n) + sum(abs(m)) + sum(m * time())", 1),
-            ("sum(m or n)", 0),
+            (
+                "sum(m) + sum(m or on (i) n) + sum(exp(m)) + sum(m * time())",
+                1,
+            ),
+            ("sum(m or on (i) n)", 0),
         ] {
             let params = pulsus_promql::PlanParams {
                 start_ms: 0,

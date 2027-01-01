@@ -10,9 +10,12 @@ use pulsus_promql::plan::{RangeSource, for_each_child};
 use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
 use super::grouped::{
-    Arm, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MatchSpec, OverGroup, RangeCall,
-    ScalarStep, ScalarSteps, by_name, constant_of, grid_of, range_scale,
+    Arm, Combine, Combined, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MOST_INPUTS, MatchSpec,
+    OverGroup, RangeCall, ScalarStep, ScalarSteps, Term, ValueFn, ValueStep, by_name, constant_of,
+    grid_of, is_general, range_scale, turns_on_last_digits,
 };
+use super::render::grouped::leaf_fits;
+use super::render::stages::result_fits;
 
 /// What the database works out for one aggregate. [`Stage::of`] is the one
 /// place that says so.
@@ -41,7 +44,7 @@ impl PushShape {
     pub fn selector(&self) -> SelectorId {
         match &self.kind {
             Stage::Fold(shape) => shape.leaf.selector,
-            Stage::Join(join) => join.lhs.selector,
+            Stage::Join(join) => join.inputs[0].selector,
         }
     }
 
@@ -49,14 +52,13 @@ impl PushShape {
     /// allocating: a join's left side then its right, else the one
     /// selector.
     pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
-        let (first, rhs) = match &self.kind {
-            Stage::Join(join) => {
-                let [lhs, rhs] = join.sides();
-                (lhs.selector, Some(rhs.selector))
-            }
-            _ => (self.selector(), None),
+        let (alone, inputs): (_, &[Leaf]) = match &self.kind {
+            Stage::Fold(shape) => (Some(shape.leaf.selector), &[]),
+            Stage::Join(join) => (None, &join.inputs),
         };
-        std::iter::once(first).chain(rhs)
+        alone
+            .into_iter()
+            .chain(inputs.iter().map(|input| input.selector))
     }
 }
 
@@ -71,7 +73,7 @@ pub enum NodeDecline {
     /// over another.
     Aggregation,
     /// A range function the database does not compute, or not with the
-    /// number it is given.
+    /// number it is given, or whose last digits the answer would turn on.
     RangeFunction,
     /// A function no statement computes over its series.
     Function,
@@ -91,6 +93,9 @@ pub enum NodeDecline {
     /// An operand that is a number not worked out beforehand: one that can
     /// change with the step, or `pi()`.
     Parameter,
+    /// What is applied to the values takes more text than
+    /// [`MOST_TEXT`](super::render::grouped::MOST_TEXT).
+    StatementTooLarge,
 }
 
 /// What [`Stage::of`] says of one aggregate of the query.
@@ -120,27 +125,35 @@ impl<'e> Operand<'e> {
         let mut leaf = expr;
         let mut steps = Vec::new();
         let mut declined = None;
-        while let PlanExpr::Binary {
-            op: bin,
-            lhs,
-            rhs,
-            bool_modifier,
-            ..
-        } = leaf
-        {
+        loop {
+            if let Some((funcs, inner)) = ValueFn::over(leaf) {
+                steps.extend(funcs.into_iter().rev().map(ValueStep::Function));
+                leaf = inner;
+                continue;
+            }
+            let PlanExpr::Binary {
+                op: bin,
+                lhs,
+                rhs,
+                bool_modifier,
+                ..
+            } = leaf
+            else {
+                break;
+            };
             let (number, number_on_left, inner) = match (constant_of(lhs), constant_of(rhs)) {
                 (None, Some(number)) => (number, false, lhs),
                 (Some(number), None) => (number, true, rhs),
                 (None, None) | (Some(_), Some(_)) => break,
             };
             match JoinOp::of(*bin) {
-                Ok(op) => steps.push(ScalarStep {
+                Ok(op) => steps.push(ValueStep::Number(ScalarStep {
                     op,
                     number,
                     number_on_left,
                     bool_modifier: *bool_modifier,
                     drops_name: binop::vector_scalar_drops_name(*bin, *bool_modifier),
-                }),
+                })),
                 Err(decline) => declined = Some(decline),
             }
             leaf = inner;
@@ -326,18 +339,7 @@ impl Stage {
         asked: &Asked<'_>,
     ) -> Result<Stage, NodeDecline> {
         let operand = Operand::of(expr);
-        let PlanExpr::Binary {
-            scalar_operand: false,
-            op: operator,
-            lhs,
-            rhs,
-            bool_modifier,
-            matching,
-            group,
-            fill,
-            ..
-        } = operand.leaf
-        else {
+        if !combines(operand.leaf) {
             let leaf = leaf_of(operand, asked)?;
             // The output's name channel is the group key's: a range function
             // gives no name to it.
@@ -347,50 +349,151 @@ impl Stage {
             if by_name(grouping) && !named {
                 return Err(NodeDecline::NameGrouping);
             }
+            let leaf = leaf.ok_or(NodeDecline::GridOverflow)?;
+            if is_general(std::slice::from_ref(&leaf), None) && !leaf_fits(&leaf.steps) {
+                return Err(NodeDecline::StatementTooLarge);
+            }
+            if turns_on_last_digits(op, std::slice::from_ref(&leaf), None) {
+                return Err(NodeDecline::RangeFunction);
+            }
             return Ok(Stage::Fold(LeafShape {
                 op,
                 grouping: grouping.cloned(),
-                leaf: leaf.ok_or(NodeDecline::GridOverflow)?,
+                leaf,
                 noted_at,
             }));
-        };
-        let side = |expr| {
-            let leaf = leaf_of(Operand::of(expr), asked)?;
-            match leaf {
-                // The match may be by the name, and one table holds its series.
-                Some(leaf) if leaf.metric_name.is_none() => Err(NodeDecline::Selector),
-                leaf => Ok(leaf),
-            }
-        };
-        let sides = (side(lhs)?, side(rhs)?);
+        }
+        let mut inputs = Vec::new();
+        let mut matched = Matched::default();
+        let result = combined(operand, asked, &mut inputs, &mut matched)?;
         if by_name(grouping) {
             return Err(NodeDecline::NameGrouping);
         }
-        let bin = JoinOp::of(*operator)?;
-        let steps = operand.steps?;
-        if *fill != pulsus_promql::FillValues::default() {
-            return Err(NodeDecline::Matching);
+        let result = result?;
+        if let Some(why) = matched.declined {
+            return Err(why);
         }
-        let (lhs, rhs) = sides.0.zip(sides.1).ok_or(NodeDecline::GridOverflow)?;
-        // `None` for the default matching.
-        let explicit =
-            matching.on || !matching.labels.is_empty() || *group != pulsus_promql::Group::OneToOne;
-        Ok(Stage::Join(Box::new(JoinShape {
+        let shape = JoinShape {
             op,
             grouping: grouping.cloned(),
-            steps,
-            bin,
-            operator: *operator,
-            bool_modifier: *bool_modifier,
+            // `None` for the default matching.
+            matching: matched.explicit,
+            inputs: inputs
+                .into_iter()
+                .collect::<Option<_>>()
+                .ok_or(NodeDecline::GridOverflow)?,
+            result,
+        };
+        if !shape.is_pair() {
+            if shape.matching.is_some() {
+                return Err(NodeDecline::Matching);
+            }
+            // A kept member's name can be any input's.
+            if shape.inputs.len() > MOST_INPUTS || op.pick().is_some() {
+                return Err(NodeDecline::Operator);
+            }
+        }
+        if is_general(&shape.inputs, Some(&shape.result)) && !result_fits(&shape) {
+            return Err(NodeDecline::StatementTooLarge);
+        }
+        if turns_on_last_digits(op, &shape.inputs, Some(&shape.result)) {
+            return Err(NodeDecline::RangeFunction);
+        }
+        Ok(Stage::Join(Box::new(shape)))
+    }
+}
+
+/// Whether `expr` makes one result of two.
+fn combines(expr: &PlanExpr) -> bool {
+    matches!(
+        expr,
+        PlanExpr::SetOp { .. }
+            | PlanExpr::Binary {
+                scalar_operand: false,
+                ..
+            }
+    )
+}
+
+/// How the results of an expression are matched.
+#[derive(Default)]
+struct Matched {
+    /// Any that is not the default.
+    explicit: Option<MatchSpec>,
+    declined: Option<NodeDecline>,
+}
+
+/// The result `operand` is of two, its inputs added to `inputs` in written
+/// order. A reason an input is read in comes first, then that of an operator.
+fn combined(
+    operand: Operand<'_>,
+    asked: &Asked<'_>,
+    inputs: &mut Vec<Option<Leaf>>,
+    matched: &mut Matched,
+) -> Result<Result<Combined, NodeDecline>, NodeDecline> {
+    let (by, lhs, rhs, matching, group, filled) = match operand.leaf {
+        PlanExpr::Binary {
+            op,
             lhs,
             rhs,
-            matching: explicit.then(|| MatchSpec {
-                on: matching.on,
-                labels: matching.labels.clone(),
-                group: group.clone(),
-            }),
-        })))
+            bool_modifier,
+            matching,
+            group,
+            fill,
+            ..
+        } => {
+            let by = JoinOp::of(*op).map(|written| Combine::Operator {
+                named: *op,
+                written,
+                bool_modifier: *bool_modifier,
+            });
+            let filled = *fill != pulsus_promql::FillValues::default();
+            (by, lhs, rhs, matching, group.clone(), filled)
+        }
+        PlanExpr::SetOp {
+            op,
+            lhs,
+            rhs,
+            matching,
+        } => {
+            let group = pulsus_promql::Group::OneToOne;
+            (Ok(Combine::Set(*op)), lhs, rhs, matching, group, false)
+        }
+        _ => return Err(NodeDecline::Operator),
+    };
+    let mut side = |expr| {
+        let operand = Operand::of(expr);
+        if combines(operand.leaf) {
+            let result = combined(operand, asked, inputs, matched)?;
+            return Ok(result.map(|result| Term::Result(Box::new(result))));
+        }
+        let leaf = leaf_of(operand, asked)?;
+        // The match may be by the name, and one table holds its series.
+        if leaf.as_ref().is_some_and(|leaf| leaf.metric_name.is_none()) {
+            return Err(NodeDecline::Selector);
+        }
+        inputs.push(leaf);
+        Ok(Ok(Term::Input(inputs.len() - 1)))
+    };
+    let sides = (side(lhs)?, side(rhs)?);
+    if filled {
+        matched.declined = Some(NodeDecline::Matching);
     }
+    if matching.on || !matching.labels.is_empty() || group != pulsus_promql::Group::OneToOne {
+        matched.explicit = Some(MatchSpec {
+            on: matching.on,
+            labels: matching.labels.clone(),
+            group,
+        });
+    }
+    let made = || {
+        Ok(Combined {
+            by: by?,
+            sides: [sides.0?, sides.1?],
+            steps: operand.steps?,
+        })
+    };
+    Ok(made())
 }
 
 /// Every aggregate of the query with what [`Stage::of`] says of it, in the
@@ -505,8 +608,50 @@ mod tests {
                 format!("topk 10 by (i); /; {LAST}; {LAST}"),
             ),
             (
+                "sum(abs(m - 1) / clamp(n, 0, 1))",
+                format!(
+                    "sum; /; functions applied: abs; numbers applied: 1; {LAST}; functions applied: clamp_min 0, clamp_max 1; {LAST}"
+                ),
+            ),
+            (
+                "sum((abs(m) - 1) / n)",
+                format!("sum; /; numbers applied: 1; functions applied: abs; {LAST}; {LAST}"),
+            ),
+            (
                 "limitk without (i) (3.9, m / n)",
                 format!("limitk 3 without (i); /; {LAST}; {LAST}"),
+            ),
+            // Issue #1125: a function on a side and on the result.
+            (
+                "sum(round(m / n, 0.1))",
+                format!("sum; functions applied: round 0.1; /; {LAST}; {LAST}"),
+            ),
+            (
+                "sum(abs(m - 1) / clamp(n, 0, 1))",
+                format!(
+                    "sum; /; functions applied: abs; numbers applied: 1; {LAST}; functions applied: clamp_min 0, clamp_max 1; {LAST}"
+                ),
+            ),
+            // More than two inputs, and a set operator: an input by its place.
+            (
+                "sum by (job) (rate(a[5m]) or rate(b[5m]) or rate(c[5m]))",
+                "sum by (job); (1 or 2) or 3; rate[5m]; rate[5m]; rate[5m]".to_string(),
+            ),
+            (
+                "sum(rate(a[5m]) / rate(b[5m]) or irate(a[5m]) / irate(b[5m]) or avg_over_time(c[5m]) or avg_over_time(c[5m]))",
+                "sum; (((1 / 2) or (3 / 4)) or 5) or 6; rate[5m]; rate[5m]; irate[5m]; irate[5m]; \
+                 avg_over_time[5m]; avg_over_time[5m]"
+                    .to_string(),
+            ),
+            (
+                "sum(a - (b - c))",
+                format!("sum; 1 - (2 - 3); {LAST}; {LAST}; {LAST}"),
+            ),
+            (
+                "count(abs((a > bool b) * 2) unless c)",
+                format!(
+                    "count; (functions applied: abs; numbers applied: 1; 1 > bool 2) unless 3; {LAST}; {LAST}; {LAST}"
+                ),
             ),
             (
                 "count(rate(m[10m]) != on (i) n)",
@@ -574,8 +719,9 @@ mod tests {
             ("limitk(Inf, m)", &["Aggregation"]),
             ("topk by (__name__) (5, m)", &["plain"]),
             ("topk by (__name__) (5, m / n)", &["NameGrouping"]),
-            ("topk(5, abs(m))", &["Function"]),
-            ("limit_ratio(0.5, abs(m))", &["Aggregation"]),
+            ("topk(5, exp(m))", &["Function"]),
+            ("topk(5, abs(m))", &["plain"]),
+            ("limit_ratio(0.5, exp(m))", &["Aggregation"]),
             ("quantile(scalar(n), m)", &["Aggregation"]),
             (r#"count_values("v", m)"#, &["Aggregation"]),
             // Over another aggregate: the inner one has its own.
@@ -589,7 +735,7 @@ mod tests {
                 &["Aggregation", "Aggregation", "plain"],
             ),
             (
-                "quantile(scalar(sum(n)), sum(abs(m)))",
+                "quantile(scalar(sum(n)), sum(exp(m)))",
                 &["Aggregation", "Function", "plain"],
             ),
             // A range function.
@@ -606,8 +752,9 @@ mod tests {
             ("sum(max_over_time(m[5m]) / n)", &["join"]),
             ("sum(n - mad_over_time(m[5m]))", &["RangeFunction"]),
             // A function.
-            ("sum(abs(m))", &["Function"]),
-            ("sum(abs(m) * 8)", &["Function"]),
+            ("sum(exp(m))", &["Function"]),
+            ("sum(exp(m) * 8)", &["Function"]),
+            ("sum(ln(abs(m)))", &["Function"]),
             ("sum(hour(m))", &["Function"]),
             ("sum(timestamp(m))", &["Function"]),
             ("sum(absent(m))", &["Function"]),
@@ -636,17 +783,15 @@ mod tests {
             ("sum((rate(m[5m]) / rate(n[5m])) * 100)", &["join"]),
             ("count(100 * m / (n > 0) > bool 90)", &["join"]),
             ("sum(-m / n)", &["join"]),
-            ("sum(m + n + o)", &["Operator"]),
-            ("sum(m + (n + o))", &["Operator"]),
             ("sum(m / n % 2)", &["Operator"]),
             ("sum(m % 2 / n)", &["Operator"]),
             ("sum(m ^ n)", &["Operator"]),
             ("sum(m / scalar(n))", &["Parameter"]),
             ("sum(m / (n * scalar(o)))", &["Parameter"]),
             ("sum(time() - m / n)", &["Parameter"]),
-            ("sum(abs(m) / n)", &["Function"]),
-            ("sum(m / abs(n))", &["Function"]),
-            ("sum(abs(m / n))", &["Function"]),
+            ("sum(exp(m) / n)", &["Function"]),
+            ("sum(m / exp(n))", &["Function"]),
+            ("sum(exp(m / n))", &["Function"]),
             (r#"sum({job="x"} / n)"#, &["Selector"]),
             (r#"sum(m / {__name__=~"n|o"})"#, &["Selector"]),
             ("sum(m / (n offset 5m))", &["join"]),
@@ -657,12 +802,12 @@ mod tests {
             ("sum(m / fill_left(0) n)", &["Matching"]),
             ("sum(m / fill_right(0) n)", &["Matching"]),
             ("sum(m atan2 n)", &["Operator"]),
-            ("sum(clamp_max(m / n, 1))", &["Function"]),
+            ("sum(m % fill(0) n)", &["Operator"]),
             ("sum(sum by (i) (m) / n)", &["Aggregation", "plain"]),
             ("topk(5, m / n)", &["join"]),
             ("sum(rate(m[5m] smoothed) / n)", &["Selector"]),
-            ("sum(m or n)", &["Operator"]),
-            ("sum(m unless n)", &["Operator"]),
+            ("sum(m or on (i) n)", &["Matching"]),
+            ("sum(m unless ignoring (i) n)", &["Matching"]),
             ("sum(m / on() group_left sum(n))", &["Aggregation", "plain"]),
             ("sum(rate(m[5m]) + fill(0) rate(n[5m]))", &["Matching"]),
             // A number not worked out beforehand.
@@ -691,7 +836,7 @@ mod tests {
                 &["Selector", "Aggregation", "Selector"],
             ),
             // Beside each other, and none.
-            ("sum(m) / sum(abs(n))", &["plain", "Function"]),
+            ("sum(m) / sum(exp(n))", &["plain", "Function"]),
             ("m / n", &[]),
         ] {
             for params in [asked_at(END - HOUR, 60_000), asked_at(END, 0)] {
@@ -796,6 +941,284 @@ mod tests {
             assert_eq!(told(&query, params, &raw), ["range"], "{query}");
             assert_eq!(owned(&query), [true], "{query}");
         }
+    }
+
+    /// What an aggregate over one selector says of itself in explain.
+    fn stages_of(query: &str) -> String {
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let plan = pulsus_promql::plan(&expr, asked_at(END - HOUR, 60_000)).expect("plans");
+        let mut verdicts = node_verdicts(&plan, &plan.params, true, &HashMap::new());
+        match verdicts.remove(0).map(|node| node.kind) {
+            Ok(Stage::Fold(shape)) => shape.stages(),
+            Ok(Stage::Join(_)) => panic!("{query}: a pair"),
+            Err(refused) => format!("declined: {:?}", refused.why),
+        }
+    }
+
+    /// **T-P8c-5 (issue #1125)**: an explain entry says what is applied to a
+    /// value, the last first, a function with its numbers.
+    #[test]
+    fn t_p8c_5_an_explain_entry_says_the_functions_applied() {
+        const LAST: &str = "the last reading within 5m";
+        for (query, want) in [
+            (
+                "sum(clamp(m, 0, 1))",
+                format!("sum; functions applied: clamp_min 0, clamp_max 1; {LAST}"),
+            ),
+            (
+                "sum(abs(m - 1))",
+                format!("sum; functions applied: abs; numbers applied: 1; {LAST}"),
+            ),
+            (
+                "sum(abs(m) - 1)",
+                format!("sum; numbers applied: 1; functions applied: abs; {LAST}"),
+            ),
+            (
+                "max by (i) (-deg(round(rate(m[5m]) * 8 / 2, 5)))",
+                "max by (i); numbers applied: 1; functions applied: deg, round 5; numbers applied: 2; rate[5m]"
+                    .to_string(),
+            ),
+        ] {
+            assert_eq!(stages_of(query), want, "{query}");
+        }
+    }
+
+    /// **T-P8c-9 (issue #1125)**: each form of a function, of three inputs and
+    /// more and of a set operator, with the reason it is read in for, where it
+    /// is: both sides of eight inputs and of the text's limit; and for each
+    /// function whose last digits ClickHouse gives otherwise, what may be done
+    /// to its value in a form of today and in a new one.
+    #[test]
+    fn t_p8c_9_each_form_has_its_verdict() {
+        let (range, plain, join) = ("range", "plain", "join");
+        let (function, operator) = ("Function", "Operator");
+        let (long, turns) = ("StatementTooLarge", "RangeFunction");
+        let mut rows: Vec<(String, &str)> = Vec::new();
+        let mut add = |query: &str, want| rows.push((query.to_string(), want));
+        // Each function, over a plain metric, a rate, a pair; several in a
+        // row, among numbers, and under a pick.
+        for call in [
+            "abs({})",
+            "ceil({})",
+            "floor({})",
+            "sqrt({})",
+            "sgn({})",
+            "deg({})",
+            "rad({})",
+            "round({})",
+            "round({}, 0.1)",
+            "round({}, 2 * 5)",
+            "clamp_min({}, 0)",
+            "clamp_max({}, -2.5)",
+            "clamp({}, 0, 1)",
+            "clamp({}, 1, 1)",
+            "abs(ceil({} * 0.5)) - 1",
+        ] {
+            for (operand, want) in [("m", plain), ("rate(m[5m])", range), ("m / n", join)] {
+                let value = call.replace("{}", operand);
+                for aggregate in ["sum({})", "topk(3, {})", "quantile by (i) (0.5, {})"] {
+                    add(&aggregate.replace("{}", &value), want);
+                }
+            }
+        }
+        // The functions ClickHouse gives other last digits for, and bounds
+        // that are not known beforehand or cannot be written.
+        for call in [
+            "exp(m)",
+            "ln(m)",
+            "log2(m)",
+            "log10(m)",
+            "sin(m)",
+            "cos(m)",
+            "tan(m)",
+            "asin(m)",
+            "acos(m)",
+            "atan(m)",
+            "sinh(m)",
+            "cosh(m)",
+            "tanh(m)",
+            "asinh(m)",
+            "acosh(m)",
+            "atanh(m)",
+            "clamp_max(m, pi())",
+            "clamp_max(m, scalar(n))",
+            "clamp_max(m, time())",
+            "clamp_max(m, Inf)",
+            "clamp_min(m, NaN)",
+            "clamp_min(m, -0.0)",
+            "clamp(m, 1, 0)",
+            "round(m, NaN)",
+            "round(m, time())",
+        ] {
+            add(&format!("sum({call})"), function);
+        }
+        // Three inputs and more, and the set operators.
+        for (operand, want) in [
+            ("m + n + o", join),
+            ("m - (n - o)", join),
+            ("m > n > bool o", join),
+            ("m or n", join),
+            ("m and n", join),
+            ("m unless n", join),
+            ("m or m", join),
+            ("(m or n) + o", join),
+            ("m unless (n or o)", join),
+            ("(m + n) * 2 - abs(o)", join),
+            ("m or on (i) n", "Matching"),
+            ("m and ignoring (i) n", "Matching"),
+            ("m + on (i) n + o", "Matching"),
+            ("m + o * on (i) group_left n", "Matching"),
+            ("m or n + fill(0) o", "Matching"),
+            ("m + n % o", operator),
+            ("m + n ^ 2", operator),
+            ("m + n + o ^ 2", operator),
+            ("m or vector(0)", function),
+            ("m or sum(n)", "Aggregation"),
+            ("m + n * scalar(o)", "Parameter"),
+            (r#"m or {job="x"}"#, "Selector"),
+            (r#"m + n + {__name__=~"o|p"}"#, "Selector"),
+        ] {
+            add(&format!("sum({operand})"), want);
+            add(&format!("avg by (i) ({operand})"), want);
+        }
+        for query in [
+            "topk(3, m or n)",
+            "bottomk(3, m + n + o)",
+            "limitk(3, m and n)",
+        ] {
+            add(query, operator);
+        }
+        add("sum by (__name__) (m or n)", "NameGrouping");
+        add("sum by (__name__) (abs(m))", plain);
+        // Eight inputs and nine, of one metric too.
+        for name in ["m", "m{}"] {
+            for by in [" + ", " or "] {
+                let of = |count: usize| -> String {
+                    let inputs: Vec<String> = (0..count)
+                        .map(|at| name.replace("{}", &at.to_string()))
+                        .collect();
+                    format!("sum({})", inputs.join(by))
+                };
+                add(&of(8), join);
+                add(&of(9), operator);
+            }
+        }
+        // The text's limit: the longest let through, and one step more, on a
+        // value, on a pair's result, on an input, and spread over nested ones.
+        let nested = |call: &str, times: usize, inside: &str| -> String {
+            (0..times).fold(inside.to_string(), |inner, _| call.replace("{}", &inner))
+        };
+        for (call, most) in [
+            ("sgn({})", 5),
+            ("clamp_min({}, 1)", 8),
+            ("clamp({}, 0, 1)", 4),
+        ] {
+            for (operand, want) in [("m", plain), ("rate(m[5m])", range)] {
+                add(&format!("sum({})", nested(call, most, operand)), want);
+                add(&format!("sum({})", nested(call, most + 1, operand)), long);
+            }
+            add(&format!("sum({} / n)", nested(call, most, "m")), join);
+            add(&format!("sum({} / n)", nested(call, most + 1, "m")), long);
+        }
+        add("sum(sgn(sgn(sgn(sgn(m / n)))))", join);
+        add("sum(sgn(sgn(sgn(sgn(sgn(sgn(m / n)))))))", long);
+        add(
+            "sum(sgn(sgn(sgn(sgn(sgn(sgn(m * on (i) group_left n)))))))",
+            long,
+        );
+        add("sum(sgn(sgn(m * on (i) group_left n)))", join);
+        add("sum((((((m > 1) or n) > 1) or n) > 1) or n)", join);
+        add(
+            "sum((((((((m > 1) or n) > 1) or n) > 1) or n) > 1) or n)",
+            join,
+        );
+        add(
+            "sum((((((((((m > 1) or n) > 1) or n) > 1) or n) > 1) or n) > 1) or n)",
+            long,
+        );
+        add("sum(sgn(sgn(sgn(sgn(sgn(m + n)) + sgn(o)) or n)))", join);
+        add(
+            "sum(sgn(sgn(sgn(sgn(sgn(sgn(m + n)) + sgn(o)) or n))))",
+            long,
+        );
+        // A chain of numbers is as long as the query has it, unless a function
+        // stands among them.
+        for (operand, want) in [("m", plain), ("(m / n)", join)] {
+            let numbers = nested("({} + 1234.5)", 100, operand);
+            let compared = nested("({} > 1)", 8, &numbers);
+            add(&format!("sum({compared})"), want);
+            add(&format!("sum(abs({compared}))"), long);
+        }
+        // What may be done to a value whose last digits differ, and to one
+        // whose do not.
+        for (value, close) in [
+            ("avg_over_time(m[5m])", true),
+            ("stddev_over_time(m[5m])", true),
+            ("stdvar_over_time(m[5m])", true),
+            ("delta(m[5m])", true),
+            ("deriv(m[5m])", true),
+            ("predict_linear(m[5m], 60)", true),
+            ("max_over_time(m[5m])", false),
+            ("rate(m[5m])", false),
+        ] {
+            let decided = |want| if close { turns } else { want };
+            let mut of = |query: &str, want| add(&query.replace("F", value), want);
+            // Added, scaled, bounded, or chosen by another's presence.
+            of("sum(F * 2 + 1)", range);
+            of("sum(-abs(deg(rad(F))))", range);
+            of("sum(clamp(clamp_min(clamp_max(F, 9), 1), 0, 5))", range);
+            of("sum(F / n)", join);
+            of("sum(F + n + o)", join);
+            of("sum(F or n)", join);
+            of("sum(n unless F)", join);
+            of("sum((F and n) * 2)", join);
+            of("quantile(0.5, abs(F))", range);
+            of("limitk(3, abs(F))", range);
+            // Compared: today's forms, and a new one.
+            of("sum(F > 1)", range);
+            of("sum(F > bool 1)", range);
+            of("sum(F == n)", join);
+            of("sum((F - n) > 0)", join);
+            of("sum(abs(F) > 1)", decided(range));
+            of("sum(abs(F > 1))", decided(range));
+            of("sum(abs(F) > bool 1)", decided(range));
+            of("sum((F == n) or o)", decided(join));
+            of("sum((F > 1) or n)", decided(join));
+            of("sum(F + n + o > 1)", decided(join));
+            of("sum(n > (F or o))", decided(join));
+            of("sum(abs(F) == bool n)", decided(join));
+            // Ranked.
+            of("topk(3, F)", range);
+            of("bottomk(3, F / n)", join);
+            of("topk(3, abs(F))", decided(range));
+            of("bottomk(3, abs(F / n))", decided(join));
+            // A whole unit.
+            for function in ["floor", "ceil", "round", "sgn", "sqrt"] {
+                of(&format!("sum({function}(F))"), decided(range));
+                of(&format!("sum({function}(F * 2 - 1))"), decided(range));
+                of(&format!("sum({function}(n - F))"), decided(join));
+                of(&format!("sum({function}(n or F))"), decided(join));
+            }
+            // Where the value is not what is compared.
+            of("sum((n > 1) or F)", join);
+            of("sum(floor(n) + F)", join);
+        }
+        let mut failures = Vec::new();
+        for (query, want) in &rows {
+            let got = told(query, asked_at(END - HOUR, 60_000), &HashMap::new());
+            // An operand with an aggregate of its own has a verdict of its own.
+            if got.first().map(String::as_str) != Some(*want) {
+                let shown: String = query.chars().take(120).collect();
+                failures.push(format!("{shown}: {got:?}, want {want}"));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "T-P8c-9: {} of {}:\n{}",
+            failures.len(),
+            rows.len(),
+            failures.join("\n")
+        );
     }
 
     /// **T-P8s-3**: a node is found by its place in the query, accepted or
