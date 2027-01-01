@@ -1885,14 +1885,11 @@ fn assert_full_route_matrix(port: u16, spec: &RouteSpec, spawn: &str) {
     assert_405_with_allow(&res, &ctx, spec.methods);
 
     let ctx = format!("[{spawn}] GET {} case=sibling-nonexistent-404", spec.path);
-    // Issue #830: a template ending in `{name}` takes any last segment, so
-    // its sibling differs in the segment before it. Issue #1043: likewise
-    // `{mapping_version}`.
-    let head = ["/{name}", "/{mapping_version}"]
-        .iter()
-        .find_map(|last| spec.path.strip_suffix(last));
-    let sibling = match head {
-        Some(head) => format!("{}-conformance-nonexistent/env", resolve_path(head)),
+    // Issues #830 and #1043: a template that ends in a parameter takes any
+    // last segment, so its sibling differs in the segment before it.
+    let last = spec.path.rsplit_once('/');
+    let sibling = match last.filter(|(_, last)| last.starts_with('{')) {
+        Some((head, _)) => format!("{}-conformance-nonexistent/env", resolve_path(head)),
         None => format!("{}-conformance-nonexistent", resolve_path(spec.path)),
     };
     let res = get(port, &sibling, &ctx);
