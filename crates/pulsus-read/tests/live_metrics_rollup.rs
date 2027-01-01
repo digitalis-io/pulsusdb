@@ -12334,3 +12334,281 @@ async fn a_sample_stored_twice_is_counted_once() {
     built.finish().await;
     assert!(failures.is_empty(), "T-P8c-10:\n{}", failures.join("\n"));
 }
+static DB_P8C: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8c");
+
+static DB_P8C_8: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8c_8");
+
+/// Whether `pushed` is `evaluated` but for the last digits of its values: the
+/// same series at the same times, each value within 2e-16 of itself.
+fn same_but_for_last_digits(pushed: &Answer, evaluated: &Answer) -> bool {
+    let (pushed, evaluated) = (pushed.points(), evaluated.points());
+    pushed.len() == evaluated.len()
+        && pushed.iter().zip(&evaluated).all(|(one, other)| {
+            let (value, want) = (*one.1, *other.1);
+            one.0 == other.0
+                && (value == want
+                    || value.is_nan() && want.is_nan()
+                    || (value - want).abs() <= 2e-16 * want.abs().max(value.abs()))
+        })
+}
+
+/// What is wrong with `pushed`, against the evaluator's answer to the same
+/// `query`; `None` where nothing is.
+fn unlike_the_evaluator(query: &str, pushed: &Answer, evaluated: &Answer) -> Option<String> {
+    let (points, want) = (as_returned(&pushed.result), as_returned(&evaluated.result));
+    let (told, want_told) = (
+        pushed.annotations.base_messages(),
+        evaluated.annotations.base_messages(),
+    );
+    let same = match query {
+        // The unit the query puts on the answer stays, where the evaluator
+        // drops it.
+        promql_expressions::KEPT_UNIT => {
+            let unit = r#"("__unit__", "s")"#;
+            let bare: Vec<String> = points
+                .iter()
+                .map(|series| series.replace(unit, ""))
+                .collect();
+            points.iter().all(|series| series.contains(unit)) && bare == want
+        }
+        promql_expressions::LAST_DIGIT => same_but_for_last_digits(pushed, evaluated),
+        _ => points == want,
+    };
+    let told_alike = match query {
+        promql_expressions::UNTOLD => told.0.is_empty() && told.1.is_empty(),
+        _ => told == want_told,
+    };
+    let apart = points.iter().zip(&want).find(|(one, other)| one != other);
+    (!same || !told_alike).then(|| {
+        format!(
+            "{} series, {} in process, the first apart {apart:?}; told {told:?}, in process {want_told:?}",
+            points.len(),
+            want.len()
+        )
+    })
+}
+
+/// **T-P8c-1 (issue #1125): a function of a value, three to eight metrics and
+/// `or`, `and` and `unless` inside an aggregate answer as the evaluator does**,
+/// bit for bit and in its order, with its notes, or fail with its error; and
+/// which of the queries are read in, and why, is a fixed list. Two queries
+/// differ as `docs/api.md` says: a note is not told, and a unit that the query
+/// puts on the answer stays; and one by a last digit.
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_and_longer_expressions_answer_as_in_process() {
+    skip_unless_live!();
+    let end = last_hour();
+    let db = DB_P8C.name();
+    let team = tenant(promql_expressions::TENANTS[1]);
+    let built = build(
+        db,
+        DEFAULTS,
+        &promql_expressions::land(db, end),
+        end - promql_expressions::SPAN,
+        end,
+        std::slice::from_ref(&team),
+    )
+    .await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    // A cache that knows no series: each selector is looked up.
+    let unread = Arc::new(LabelCache::new(built.client().await, cache_config(db)));
+    let looks_up = MetricsEngine::new(built.client().await, unread, engine_config(db))
+        .with_rollup_levels(Arc::clone(&built.slot));
+    let queries = promql_expressions::queries();
+    // Each with whether it reaches the native histograms.
+    let windows = [
+        ("raw", &on, range(end - HOUR, end - 1000, SCRAPE), true),
+        (
+            "raw, a minute",
+            &on,
+            range(end - 150 * MIN, end - 100 * MIN, MIN),
+            false,
+        ),
+        (
+            "one point",
+            &on,
+            range(end - 33 * MIN, end - 33 * MIN, 0),
+            true,
+        ),
+        (
+            "level, looked up",
+            &looks_up,
+            range(end - 3 * HOUR - 10 * MIN, end - MIN, MIN),
+            true,
+        ),
+        (
+            "level, 12 minutes",
+            &on,
+            range(end - 3 * HOUR - 12 * MIN, end - MIN, 12 * MIN),
+            true,
+        ),
+    ];
+    let mut failures = Vec::new();
+    let mut by_tenant = Vec::new();
+    for org in [no_tenant(), team] {
+        let mut answers = Vec::new();
+        for (window, engine, params, histograms) in &windows {
+            let done = side_by_side(&queries, 4, async |query| {
+                let expr = parse(query).expect("parse");
+                let (pushed, evaluated) = futures::join!(
+                    engine.query_explained(&org, &expr, params),
+                    off.query_explained(&org, &expr, params)
+                );
+                let answer = |(result, annotations, explain)| Answer {
+                    result,
+                    explain,
+                    annotations,
+                };
+                let (pushed, evaluated) = match (pushed, evaluated) {
+                    (Ok(pushed), Ok(evaluated)) => (answer(pushed), answer(evaluated)),
+                    (Err(pushed), Err(evaluated))
+                        if pushed.to_string() == evaluated.to_string() =>
+                    {
+                        return (Vec::new(), None);
+                    }
+                    (pushed, evaluated) => {
+                        let (pushed, evaluated) = (pushed.map(|_| ()), evaluated.map(|_| ()));
+                        return (
+                            Vec::new(),
+                            Some(format!("{pushed:?}, in process {evaluated:?}")),
+                        );
+                    }
+                };
+                let mut wrong = unlike_the_evaluator(query, &pushed, &evaluated);
+                let why: Vec<&str> = pushed
+                    .declines()
+                    .iter()
+                    .map(|told| told.trim_start_matches("declined: "))
+                    .collect();
+                let why = why.join(", ");
+                let want = promql_expressions::read_in(query, *histograms);
+                if why != want {
+                    wrong = Some(format!("read in {why:?}, want {want:?}; {wrong:?}"));
+                }
+                (as_returned(&evaluated.result), wrong)
+            })
+            .await;
+            for (query, (points, wrong)) in queries.iter().zip(done) {
+                failures.extend(wrong.map(|wrong| format!("{window}: {query}: {wrong}")));
+                answers.push(points);
+            }
+        }
+        by_tenant.push(answers);
+    }
+    built.finish().await;
+    let apart = by_tenant[0]
+        .iter()
+        .zip(&by_tenant[1])
+        .filter(|(one, other)| one != other)
+        .count();
+    let answered = by_tenant[0]
+        .iter()
+        .filter(|points| !points.is_empty())
+        .count();
+    eprintln!(
+        "T-P8c-1: {} queries, {answered} of {} answers not empty, {apart} unlike the other tenant's",
+        queries.len(),
+        by_tenant[0].len()
+    );
+    assert!(failures.is_empty(), "T-P8c-1:\n{}", failures.join("\n"));
+    assert!(
+        answered * 10 > by_tenant[0].len() * 8 && apart * 10 > by_tenant[0].len() * 7,
+        "{answered} answers, {apart} unlike the other tenant's"
+    );
+}
+
+/// **T-P8c-8 (issue #1125): answers written out by hand**, for the evaluator
+/// and the database could agree on a wrong one: inputs pinned at the end beside
+/// one that moves; and samples of 0.1, whose average ClickHouse gives as
+/// 0.10000000000000002: no comparison, rounding, sign, root or rank inside an
+/// aggregate of a new form is decided by that last digit, which the samples
+/// answer; what is asked of the aggregate's own answer meets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_written_out_by_hand() {
+    skip_unless_live!();
+    const AVERAGE: &str = "avg_over_time(ta[5m])";
+    let end = last_hour();
+    let db = DB_P8C_8.name();
+    let pod = r#"{"pod":"p"}"#;
+    let land = by_hand(
+        db,
+        end,
+        &[
+            ("pa", 1, pod, &[(MIN, 2.)]),
+            ("pb", 1, pod, &[(MIN, 3.)]),
+            ("pc", 1, pod, &[(3 * MIN, 1.), (2 * MIN, 2.), (MIN, 3.)]),
+            ("ta", 1, pod, &[(3 * MIN, 0.1), (2 * MIN, 0.1), (MIN, 0.1)]),
+            ("tb", 1, pod, &[(MIN, 0.1)]),
+            ("tc", 1, pod, &[(MIN, 99.)]),
+            ("tk", 1, r#"{"pod":"a"}"#, &[(MIN, 0.1)]),
+            (
+                "tk",
+                2,
+                r#"{"pod":"b"}"#,
+                &[(3 * MIN, 0.1), (2 * MIN, 0.1), (MIN, 0.1)],
+            ),
+        ],
+    );
+    let built = build(db, DEFAULTS, &land, end - 2 * HOUR, end, &[]).await;
+    let on = built.pushed_engine(None).await;
+    let three = range(end - 3 * MIN, end - MIN, MIN);
+    let point = range(end - MIN, end - MIN, 0);
+    let (pushed, turns) = ("", "declined: RangeFunction");
+    let mut failures = Vec::new();
+    for (query, params, want, why) in [
+        (
+            "sum((pa @ end()) + (pb @ end()) + pc)".to_string(),
+            &three,
+            &[6., 7., 8.][..],
+            pushed,
+        ),
+        (
+            format!("sum(({AVERAGE} == tb) or tc)"),
+            &point,
+            &[0.1],
+            turns,
+        ),
+        (format!("sum(ceil({AVERAGE} * 10))"), &point, &[1.], turns),
+        (format!("sum(sgn({AVERAGE} - tb))"), &point, &[0.], turns),
+        (format!("sum(sqrt(tb - {AVERAGE}))"), &point, &[0.], turns),
+        (
+            format!("sum(abs({AVERAGE}) > bool 0.1)"),
+            &point,
+            &[0.],
+            turns,
+        ),
+        // Asked of the answer.
+        (
+            format!("sum(abs({AVERAGE})) > bool 0.1"),
+            &point,
+            &[1.],
+            pushed,
+        ),
+        (format!("sum({AVERAGE}) > bool 0.1"), &point, &[1.], pushed),
+    ] {
+        let got = ask(&on, &no_tenant(), &query, params).await;
+        let (values, told) = (values_of(&got.result), got.declines().join(", "));
+        if values != want || told != why {
+            failures.push(format!(
+                "{query}: {values:?}, read in {told:?}; want {want:?}, {why:?}"
+            ));
+        }
+    }
+    let kept = ask(
+        &on,
+        &no_tenant(),
+        "topk(1, abs(avg_over_time(tk[5m])))",
+        &point,
+    )
+    .await;
+    let told = kept.declines().join(", ");
+    let kept = as_returned(&kept.result);
+    let want = format!("{:?} {:016x}", vec![("pod", "a")], 0.1f64.to_bits());
+    if kept != [want.clone()] || told != turns {
+        failures.push(format!("topk: {kept:?}, read in {told:?}; want {want}"));
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T-P8c-8:\n{}", failures.join("\n"));
+}

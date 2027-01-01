@@ -1404,24 +1404,35 @@ async fn a_match_node_answers_on_two_shards() {
     .await;
 }
 
-/// **T-P8b-8** (issue #989 step P8b): a pair on two shards. Two metrics of
-/// forty series on the shards their IDs hash to, two tenants with the same
-/// labels and other values. The 720 s level is built to 48 minutes before
-/// `mid`; the 60 s level to `mid` − 10 min on shard 2 and to `hi` on
+/// The grid [`answers_on_two_shards`] asks over: ninety minutes at a minute, or
+/// a day at twelve.
+#[derive(Clone, Copy)]
+enum Asked {
+    Fine,
+    Wide,
+}
+
+/// The last step an answer has: so many minutes after the time shard 2's 60 s
+/// level is built to, or the time the 720 s level is.
+#[derive(Clone, Copy)]
+enum Last {
+    Behind(i64),
+    Coarse,
+}
+
+/// A query, its grid, the reads of the 60 s and the 720 s level, the last step
+/// answered, and the series.
+type OnTwoShards = (&'static str, Asked, (usize, usize), Last, usize);
+
+/// Asks each of `cases` in the database `db`, made for it, on two shards. Two
+/// metrics of forty series on the shards their IDs hash to, two tenants with
+/// the same labels and other values. The 720 s level is built to 48 minutes
+/// before `mid`; the 60 s level to `mid` − 10 min on shard 2 and to `hi` on
 /// shard 1. Each answer is the evaluator's, in order, with its annotations;
 /// its last step is the earliest built time of the levels it reads; a
-/// level two sides share is read once.
-#[tokio::test(flavor = "multi_thread")]
-async fn t_p8b_8_a_pair_answers_on_two_shards() {
-    if skipping() {
-        return;
-    }
-    let fixture = fixture(
-        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p8b8"),
-        &[],
-        true,
-    )
-    .await;
+/// level several selectors share is read once.
+async fn answers_on_two_shards(db: String, cases: &[OnTwoShards]) -> Vec<String> {
+    let fixture = fixture(db, &[], true).await;
     let scrapes = (fixture.hi - fixture.lo) / 15_000 - 1;
     for (metric, offset) in [("m", 0), ("n", 5000)] {
         let fp = fp_of(offset);
@@ -1477,92 +1488,15 @@ async fn t_p8b_8_a_pair_answers_on_two_shards() {
         peer_view: None,
     };
     let mut failures = Vec::new();
-    // The query, its grid, the reads of the 60 s and the 720 s level, the
-    // last step answered, the series.
-    for (query, params, reads, last, series) in [
-        (
-            "sum by (s) (rate(m[5m]) / rate(n[5m]))",
-            &fine,
-            (1, 0),
-            behind,
-            40,
-        ),
-        (
-            "sum(rate(m[5m]) * on (s) group_left rate(n[5m]))",
-            &fine,
-            (1, 0),
-            behind,
-            1,
-        ),
-        (
-            "sum by (s) (rate(m[5m]) / rate(n[10m]))",
-            &fine,
-            (2, 0),
-            behind,
-            40,
-        ),
-        (
-            "sum by (s) (rate(m[12m]) / rate(n[5m]))",
-            &wide,
-            (0, 2),
-            coarse,
-            40,
-        ),
-        (
-            "sum by (s) (rate(m[24m]) > bool rate(n[12m]))",
-            &wide,
-            (0, 2),
-            coarse,
-            40,
-        ),
-        // Step P8b2: a plain metric on both sides and on one, whose shards'
-        // built points come with its own rows; and numbers.
-        ("sum by (s) (m / n)", &fine, (1, 0), behind, 40),
-        ("sum by (s) (100 * m / (n > 0))", &fine, (1, 0), behind, 40),
-        (
-            "sum(m * on (s) group_left n offset 5m)",
-            &fine,
-            (2, 0),
-            behind,
-            1,
-        ),
-        // The right side ends first: its built point as the left one counts time.
-        (
-            "sum(m offset 10m * on (s) group_left n offset 5m)",
-            &fine,
-            (2, 0),
-            behind + 5 * MIN,
-            1,
-        ),
-        (
-            "sum by (s) (rate(m[5m]) / n * 100)",
-            &fine,
-            (2, 0),
-            behind,
-            40,
-        ),
-        ("sum by (s) (m - rate(n[10m]))", &fine, (2, 0), behind, 40),
-        // Step P6b: the members kept, of both shards.
-        ("topk(40, rate(m[5m]))", &fine, (1, 0), behind, 40),
-        (
-            "sum(topk(1, rate(m[5m]) / rate(n[5m] offset 1h)))",
-            &fine,
-            (2, 0),
-            behind,
-            1,
-        ),
-        ("sum(bottomk(7, rate(m[5m])))", &fine, (1, 0), behind, 1),
-        (
-            "sum(topk(7, rate(m[12m]) / rate(n[5m])))",
-            &wide,
-            (0, 2),
-            coarse,
-            1,
-        ),
-        ("topk(40, m)", &fine, (1, 0), behind, 40),
-        ("sum(limitk(7, m))", &fine, (1, 0), behind, 1),
-        ("sum(bottomk(7, m / rate(n[5m])))", &fine, (2, 0), behind, 1),
-    ] {
+    for &(query, asked, reads, last, series) in cases {
+        let params = match asked {
+            Asked::Fine => &fine,
+            Asked::Wide => &wide,
+        };
+        let last = match last {
+            Last::Behind(later) => behind + later * MIN,
+            Last::Coarse => coarse,
+        };
         let expr = parse(query).expect("parse");
         for org in CC_TENANTS {
             let tenant = cc_tenant(org);
@@ -1612,7 +1546,209 @@ async fn t_p8b_8_a_pair_answers_on_two_shards() {
         }
     }
     drop_database(&fixture.bootstrap, &fixture.db).await;
+    failures
+}
+
+/// **T-P8b-8** (issue #989 step P8b): a pair on two shards
+/// ([`answers_on_two_shards`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p8b_8_a_pair_answers_on_two_shards() {
+    if skipping() {
+        return;
+    }
+    let cases = [
+        (
+            "sum by (s) (rate(m[5m]) / rate(n[5m]))",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum(rate(m[5m]) * on (s) group_left rate(n[5m]))",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            1,
+        ),
+        (
+            "sum by (s) (rate(m[5m]) / rate(n[10m]))",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum by (s) (rate(m[12m]) / rate(n[5m]))",
+            Asked::Wide,
+            (0, 2),
+            Last::Coarse,
+            40,
+        ),
+        (
+            "sum by (s) (rate(m[24m]) > bool rate(n[12m]))",
+            Asked::Wide,
+            (0, 2),
+            Last::Coarse,
+            40,
+        ),
+        // Step P8b2: a plain metric on both sides and on one, whose shards'
+        // built points come with its own rows; and numbers.
+        (
+            "sum by (s) (m / n)",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum by (s) (100 * m / (n > 0))",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum(m * on (s) group_left n offset 5m)",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            1,
+        ),
+        // The right side ends first: its built point as the left one counts time.
+        (
+            "sum(m offset 10m * on (s) group_left n offset 5m)",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(5),
+            1,
+        ),
+        (
+            "sum by (s) (rate(m[5m]) / n * 100)",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum by (s) (m - rate(n[10m]))",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            40,
+        ),
+        // Step P6b: the members kept, of both shards.
+        (
+            "topk(40, rate(m[5m]))",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum(topk(1, rate(m[5m]) / rate(n[5m] offset 1h)))",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            1,
+        ),
+        (
+            "sum(bottomk(7, rate(m[5m])))",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            1,
+        ),
+        (
+            "sum(topk(7, rate(m[12m]) / rate(n[5m])))",
+            Asked::Wide,
+            (0, 2),
+            Last::Coarse,
+            1,
+        ),
+        ("topk(40, m)", Asked::Fine, (1, 0), Last::Behind(0), 40),
+        ("sum(limitk(7, m))", Asked::Fine, (1, 0), Last::Behind(0), 1),
+        (
+            "sum(bottomk(7, m / rate(n[5m])))",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            1,
+        ),
+    ];
+    let db = pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p8b8");
+    let failures = answers_on_two_shards(db, &cases).await;
     assert!(failures.is_empty(), "T-P8b-8:\n{}", failures.join("\n"));
+}
+
+/// **T-P8c-2** (issue #1125): functions, set operators and three inputs on two
+/// shards ([`answers_on_two_shards`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p8c_2_a_longer_expression_answers_on_two_shards() {
+    if skipping() {
+        return;
+    }
+    let cases = [
+        (
+            "sum by (s) (abs(rate(m[5m])))",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum by (s) (clamp_max(m, 500) and n)",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum by (s) ((m > 500) or n)",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum(abs(n - (m - n)))",
+            Asked::Fine,
+            (1, 0),
+            Last::Behind(0),
+            1,
+        ),
+        (
+            "sum by (s) (m + n + m offset 5m)",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            40,
+        ),
+        (
+            "sum(rate(m[5m]) or rate(n[5m]) or rate(m[5m] offset 1h))",
+            Asked::Fine,
+            (2, 0),
+            Last::Behind(0),
+            1,
+        ),
+        (
+            "sum(rate(m[12m]) or rate(n[12m]))",
+            Asked::Wide,
+            (0, 1),
+            Last::Coarse,
+            1,
+        ),
+        (
+            "sum by (s) (rate(m[12m]) + rate(n[5m]) - rate(m[24m]))",
+            Asked::Wide,
+            (0, 3),
+            Last::Coarse,
+            40,
+        ),
+    ];
+    let db = pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_p8c2");
+    let failures = answers_on_two_shards(db, &cases).await;
+    assert!(failures.is_empty(), "T-P8c-2:\n{}", failures.join("\n"));
 }
 
 /// **T-P7b-L3** (issue #989 step P7b): a shifted node answers on two shards

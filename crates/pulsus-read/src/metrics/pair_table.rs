@@ -566,6 +566,12 @@ impl PairTable {
         self.leaves.len()
     }
 
+    /// How far apart the numbers of two inputs' results are.
+    #[cfg(test)]
+    fn leads_apart(&self) -> Option<u64> {
+        None
+    }
+
     /// How many series leaf `leaf` reads.
     pub fn rows(&self, leaf: usize) -> usize {
         self.leaves[leaf].len()
@@ -645,8 +651,9 @@ mod tests {
     /// A side's series: `id`, then `name=value` for each label.
     type Series = &'static [(u128, &'static str)];
 
-    /// The one node of `query`, its sides' series matched.
-    fn table(query: &str, sides: [Series; 2], one_leaf: bool) -> (PairTable, String) {
+    /// The one node of `query`, its inputs' series matched, `leaf_of` the read
+    /// each comes from.
+    fn table(query: &str, sides: &[Series], leaf_of: &[usize]) -> (PairTable, String) {
         let params = PlanParams {
             start_ms: 1_000_000,
             end_ms: 2_000_000,
@@ -671,7 +678,7 @@ mod tests {
             }
             side.finish()
         });
-        let table = PairTable::of(join, met, one_leaf);
+        let table = PairTable::of(join, met, leaf_of == [0, 0]);
         let mut told = String::new();
         for (leaf, rows) in table.leaves.iter().enumerate() {
             for row in rows {
@@ -799,7 +806,7 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (query, sides, checked, adds, rows) in cases {
-            let (table, told) = table(query, sides, true);
+            let (table, told) = table(query, &sides, &[0, 0]);
             if (table.checked, table.adds(), &*told) != (checked, adds, rows) {
                 failures.push(format!(
                     "{query}: {} {} {told}",
@@ -813,12 +820,12 @@ mod tests {
         // row each, numbered on.
         let own = "sum by (ns) (rate(a[5m]) / rate(a[5m]))";
         assert_eq!(
-            table(own, [pods, pods], true).1,
+            table(own, &[pods, pods], &[0, 0]).1,
             "0:1 1 3 2; 0:2 2 3 1; 0:3 3 3 1; "
         );
         let ranges = "sum by (ns) (rate(a[5m]) / rate(a[15m]))";
         assert_eq!(
-            table(ranges, [pods, pods], false).1,
+            table(ranges, &[pods, pods], &[0, 1]).1,
             "0:1 1 1 2; 0:2 2 1 1; 0:3 3 1 1; 1:1 1 2 0; 1:2 2 2 0; 1:3 3 2 0; "
         );
         // Arithmetic takes the type and the unit from a result, a comparison
@@ -832,11 +839,40 @@ mod tests {
                 &[]
             };
             assert_eq!(
-                table(&query, [typed, typed], false).0.told(1).0,
+                table(&query, &[typed, typed], &[0, 1]).0.told(1).0,
                 group(kept),
                 "{op}"
             );
         }
+    }
+
+    /// **T-P8c-4** (issue #1125): three inputs under `or`, by hand: a match is
+    /// the least number of its first input's series, or of all; a row has a bit
+    /// for each input it is of, and the group of its own labels, one whichever
+    /// inputs give them; and the results number in the evaluator's order, the
+    /// first input's, then the second's, then the third's.
+    #[test]
+    fn t_p8c_4_three_inputs_are_numbered_by_their_match() {
+        let first: Series = &[(1, "ns=x pod=p1"), (2, "ns=y pod=p2")];
+        let second: Series = &[(11, "ns=y pod=p2"), (12, "ns=y pod=p3")];
+        let third: Series = &[
+            (21, "ns=x pod=p1"),
+            (22, "ns=y pod=p3"),
+            (23, "ns=z pod=p4"),
+        ];
+        let query = "sum by (ns) (a or b or c)";
+        let (apart, told) = table(query, &[first, second, third], &[0, 1, 2]);
+        assert_eq!(
+            told,
+            "0:1 1 1 1; 0:2 2 1 2; 1:11 2 2 2; 1:12 4 2 2; 2:21 1 4 1; 2:22 4 4 2; 2:23 7 4 3; "
+        );
+        // Seven series: an input's numbers begin eight after the last's.
+        assert_eq!(apart.leads_apart(), Some(8));
+        // One read gives all three: a series of two inputs is one row.
+        let again = table(query, &[first, second, first], &[0, 0, 0]).1;
+        assert_eq!(again, "0:1 1 5 1; 0:2 2 5 2; 0:11 2 2 2; 0:12 4 2 2; ");
+        let named = [1, 2, 3].map(|number| apart.told(number).0);
+        assert_eq!(named, ["x", "y", "z"].map(|ns| group(&[("ns", ns)])));
     }
 
     /// **T-P8b-3: a group told by two parts has the labels of both.**
@@ -849,7 +885,7 @@ mod tests {
             (13, "pod=r1"),
         ];
         let query = "sum by (ns, node) (rate(a[5m]) * on (pod) group_left (node) rate(b[5m]))";
-        let (table, _) = table(query, [load, seen], true);
+        let (table, _) = table(query, &[load, seen], &[0, 0]);
         let named = [1, 2, 4, 5, 7, 8].map(|number| table.told(number).0);
         let want = [
             group(&[("node", "k1"), ("ns", "a")]),

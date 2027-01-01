@@ -9793,6 +9793,131 @@ mod split_lookup {
                     labelled_index_at(&residents, &[("job", "x")], now());
             }
 
+            /// How the series of a request's selectors are found.
+            #[derive(Clone, Copy, PartialEq)]
+            enum Found {
+                Listed,
+                LookedUp,
+                Ahead,
+            }
+
+            /// What a request did at the limit that is its charge.
+            struct AtItsCharge {
+                /// Each statement's kind, in the order they were sent; `*` is
+                /// kept off a replica that lags.
+                sent: String,
+                charge: u64,
+                /// The explain entry of the aggregate asked about.
+                note: Option<String>,
+                /// What is listed where nothing is run.
+                listed: String,
+                wrong: Vec<String>,
+            }
+
+            /// `case` asked at `charge` samples, where it must answer, and at one
+            /// fewer, where it must not, its one aggregate asked about being the
+            /// first whose statement `is_it` holds of.
+            async fn at_its_charge(
+                case: &Case,
+                found: Found,
+                asked: &MetricQueryParams,
+                charge: u64,
+                org: Option<&'static str>,
+                is_it: impl Fn(&str) -> bool,
+            ) -> AtItsCharge {
+                let mut failures = Vec::new();
+                let (name, query) = (case.name, case.query);
+                let server = stub(case);
+                let cache_server = StubServer::start(Mode::Code(60));
+                let engine_at = async |max_samples: Option<u64>| {
+                    let engine = engine_for(&server, &cache_server, case, max_samples).await;
+                    if found == Found::Ahead {
+                        sweep_now(&engine, org);
+                    }
+                    engine
+                };
+                let engine = engine_at(Some(charge.max(1))).await;
+                let expr = pulsus_promql::parse(query).expect("parses");
+                let kind = |sql: &str| match sql {
+                    sql if sql.starts_with("SELECT fingerprint") => "lookup",
+                    sql if sql.contains(" AS grid_start") => "aggregate",
+                    _ => "read",
+                };
+                let from = server.recorded().len();
+                let (_, _, facts) = engine
+                    .query_with_facts(&tenant(org), &expr, asked)
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("{name} {org:?}: {err:?} {:#?}", server.requests())
+                    });
+                let mut sent: Vec<String> = server.recorded()[from..]
+                    .iter()
+                    .map(|request| {
+                        let guarded = request
+                            .url_pairs()
+                            .iter()
+                            .any(|(key, _)| key == "max_replica_delay_for_distributed_queries");
+                        let mark = if guarded { "*" } else { "" };
+                        // Asked for where it is called, and nowhere else.
+                        let asks = request.url_pairs().iter().any(|(key, _)| {
+                            key == "allow_experimental_ts_to_grid_aggregate_function"
+                        });
+                        let text = request.text();
+                        if asks != text.contains("ToGrid") {
+                            failures.push(format!("{name} {org:?}: asks {asks}: {text}"));
+                        }
+                        format!("{}{mark}", kind(&text))
+                    })
+                    .collect();
+                // The reads go in one round, so they arrive in any
+                // order.
+                let before = sent
+                    .iter()
+                    .take_while(|sent| !sent.starts_with("read"))
+                    .count();
+                sent[before..].sort();
+                let sent = sent.join(", ");
+                // One below it is refused.
+                if charge > 1 {
+                    let under = engine_at(Some(charge - 1)).await;
+                    let got = under.query(&tenant(org), &expr, asked).await.map(|_| ());
+                    if !matches!(got, Err(crate::ReadError::QueryTooBroad(_))) {
+                        failures.push(format!("{name} {org:?}: {} allowed: {got:?}", charge - 1));
+                    }
+                }
+                let (_, _, explain) = engine
+                    .query_explained(&tenant(org), &expr, asked)
+                    .await
+                    .expect("answers");
+                let note = explain
+                    .stages
+                    .iter()
+                    .find(|stage| {
+                        stage.name == "pushed_aggregate"
+                            && is_it(&stage.sql)
+                            && !stage.sql.starts_with("declined")
+                    })
+                    .and_then(|stage| stage.note.clone());
+                let without = engine_at(None)
+                    .await
+                    .explain_only()
+                    .query_explain_only(&tenant(org), &expr, asked, None, false)
+                    .await
+                    .expect("lists");
+                let listed: Vec<&str> = without
+                    .statements
+                    .iter()
+                    .map(|stmt| kind(&stmt.sql))
+                    .collect();
+                AtItsCharge {
+                    sent,
+                    charge: facts.charged_samples,
+                    note,
+                    listed: listed.join(", "),
+                    wrong: failures,
+                }
+            }
+
             /// **T-P8b-6** (issue #989 steps P8b and P8b2): what an aggregate
             /// over a pair of range functions or plain metrics sends, by where each side's series come from:
             /// one statement with both sides' numbers beside it, and before
@@ -9909,13 +10034,6 @@ mod split_lookup {
                         "numbers applied: 1; * on (job) group_left (); numbers applied: 1; the last reading within 5m; numbers applied: 1; the last reading within 5m",
                     ),
                 ];
-                /// How the series of a side are found.
-                #[derive(Clone, Copy, PartialEq)]
-                enum Found {
-                    Listed,
-                    LookedUp,
-                    Ahead,
-                }
                 let mut failures = Vec::new();
                 for (name, query, found, levels, routes, want) in [
                     (
@@ -10267,15 +10385,10 @@ mod split_lookup {
                     ),
                 ] {
                     for org in [None, Some("t2")] {
-                        let server = StubServer::start(Mode::Needles {
-                            routes: routes.clone(),
-                            otherwise: Reply::Code(60),
-                        });
-                        let cache_server = StubServer::start(Mode::Code(60));
                         let case = Case {
                             cache: if found == Found::LookedUp { 1 } else { 1_000 },
                             levels,
-                            ..case(name, query, Vec::new())
+                            ..case(name, query, routes.clone())
                         };
                         // Its charge is the limit it answers at.
                         let (statements, charge, tables, unsent) = want;
@@ -10287,79 +10400,11 @@ mod split_lookup {
                             },
                             Found::Listed | Found::LookedUp => grid(),
                         };
-                        let engine_at = async |max_samples: Option<u64>| {
-                            let engine =
-                                engine_for(&server, &cache_server, &case, max_samples).await;
-                            if found == Found::Ahead {
-                                sweep_now(&engine, org);
-                            }
-                            engine
-                        };
-                        let engine = engine_at(Some(charge.max(1))).await;
-                        let expr = pulsus_promql::parse(query).expect("parses");
-                        let kind = |sql: &str| match sql {
-                            sql if sql.starts_with("SELECT fingerprint") => "lookup",
-                            sql if sql.contains(" AS grid_start") => "aggregate",
-                            _ => "read",
-                        };
-                        let from = server.recorded().len();
-                        let (_, _, facts) = engine
-                            .query_with_facts(&tenant(org), &expr, &asked)
-                            .await
-                            .unwrap_or_else(|err| {
-                                panic!("{name} {org:?}: {err:?} {:#?}", server.requests())
-                            });
-                        let mut sent: Vec<String> = server.recorded()[from..]
-                            .iter()
-                            .map(|request| {
-                                let guarded = request.url_pairs().iter().any(|(key, _)| {
-                                    key == "max_replica_delay_for_distributed_queries"
-                                });
-                                let mark = if guarded { "*" } else { "" };
-                                // Asked for where it is called, and nowhere else.
-                                let asks = request.url_pairs().iter().any(|(key, _)| {
-                                    key == "allow_experimental_ts_to_grid_aggregate_function"
-                                });
-                                let text = request.text();
-                                if asks != text.contains("ToGrid") {
-                                    failures.push(format!("{name} {org:?}: asks {asks}: {text}"));
-                                }
-                                format!("{}{mark}", kind(&text))
-                            })
-                            .collect();
-                        // The reads go in one round, so they arrive in any
-                        // order.
-                        let before = sent
-                            .iter()
-                            .take_while(|sent| !sent.starts_with("read"))
-                            .count();
-                        sent[before..].sort();
-                        let sent = sent.join(", ");
-                        // One below it is refused.
-                        if charge > 1 {
-                            let under = engine_at(Some(charge - 1)).await;
-                            let got = under.query(&tenant(org), &expr, &asked).await.map(|_| ());
-                            if !matches!(got, Err(crate::ReadError::QueryTooBroad(_))) {
-                                failures.push(format!(
-                                    "{name} {org:?}: {} allowed: {got:?}",
-                                    charge - 1
-                                ));
-                            }
-                        }
-                        let (_, _, explain) = engine
-                            .query_explained(&tenant(org), &expr, &asked)
-                            .await
-                            .expect("answers");
-                        let note = explain
-                            .stages
-                            .iter()
-                            .find(|stage| {
-                                // The pair's, of a query with another aggregate.
-                                stage.name == "pushed_aggregate"
-                                    && (query != beside_a_sum || stage.sql.contains(" AS matched"))
-                                    && !stage.sql.starts_with("declined")
-                            })
-                            .and_then(|stage| stage.note.clone());
+                        // The pair's, of a query with another aggregate.
+                        let of_pair =
+                            |sql: &str| query != beside_a_sum || sql.contains(" AS matched");
+                        let got = at_its_charge(&case, found, &asked, charge, org, of_pair).await;
+                        failures.extend(got.wrong);
                         let heading = headings.iter().find(|(of, _)| *of == query);
                         let heading = heading.expect("a heading").1;
                         let told = tables.map(|names| {
@@ -10370,24 +10415,544 @@ mod split_lookup {
                             };
                             format!("sum by (i); {heading}; the series are sent beside the statement as {table}: {names}")
                         });
-                        let without = engine_at(None)
-                            .await
-                            .explain_only()
-                            .query_explain_only(&tenant(org), &expr, &asked, None, false)
-                            .await
-                            .expect("lists");
-                        let listed: Vec<&str> = without
-                            .statements
-                            .iter()
-                            .map(|stmt| kind(&stmt.sql))
-                            .collect();
-                        let got = (&*sent, facts.charged_samples, &note, &*listed.join(", "));
+                        let got = (&*got.sent, got.charge, &got.note, &*got.listed);
                         if got != (statements, charge, &told, unsent) {
                             failures.push(format!("{name} {org:?}: {got:?}; want {want:?}"));
                         }
                     }
                 }
                 assert!(failures.is_empty(), "T-P8b-6:\n{}", failures.join("\n"));
+            }
+
+            /// The numbers of series of the metrics [`t_p8c_6_each_way`] asks
+            /// of: none, both sides of the 128 the cache may hold of a selector
+            /// it does not list, and of the 256 one lookup lists.
+            const COUNTS: [usize; 6] = [0, 2, 128, 129, 256, 257];
+
+            /// What is sent for each query: where the label cache lists the
+            /// window, where the window ends later than the cache can tell, the
+            /// cache empty, the window beginning before the cache's hours, and
+            /// one long over for metrics that ended with it; each raw and at a
+            /// level. `l` is a lookup, `P` a statement that gives the aggregate,
+            /// `s` a read of samples, `-` nothing and `!` a refusal. `s<n>` and
+            /// `t<n>` have n series.
+            const EACH_WAY: &str = r#"
+sum(abs(s0))    | - s | l ls | l ls | l ls | l ls
+sum(abs(s2))    | P P | P P | lP lP | lP lP | lP lP
+sum(abs(s128))  | P P | P P | lP lP | lP lP | lP lP
+sum(abs(s129))  | P P | P P | lP lP | lP lP | lP lP
+sum(abs(s256))  | P P | P P | lP lP | lP lP | lP lP
+sum(abs(s257))  | P P | P P | lP lP | lP lP | lP lP
+sum(s0 or t0)     | - ss | ll llss | ll llss | ll llss | ll llss
+sum(s0 or t2)     | P P | lP lP | llP llP | llP llP | llP llP
+sum(s0 or t128)   | P P | lP lP | llP llP | llP llP | llP llP
+sum(s0 or t129)   | P P | lP lP | llP llP | llP llP | llP llP
+sum(s0 or t256)   | P P | lP lP | llP llP | llP llP | llP llP
+sum(s0 or t257)   | P P | lP lP | llP llP | llP llP | llP llP
+sum(s2 or t2)     | P P | P P | llP llP | llP llP | llP llP
+sum(s2 or t128)   | P P | P P | llP llP | llP llP | llP llP
+sum(s2 or t129)   | P P | P P | llP llP | llP llP | llP llP
+sum(s2 or t256)   | P P | P P | llP llP | llP llP | llP llP
+sum(s2 or t257)   | P P | P P | llP llP | llP llP | llP llP
+sum(s128 or t128) | P P | P P | llP llP | llP llP | llP llP
+sum(s128 or t129) | P P | P P | llP llP | llP llP | llP llP
+sum(s128 or t256) | P P | P P | llP llP | llP llP | llP llP
+sum(s128 or t257) | P P | P P | llP llP | llP llP | llP llP
+sum(s129 or t129) | P P | P P | llP llP | llP llP | llP llP
+sum(s129 or t256) | P P | P P | llP llP | llP llP | llP llP
+sum(s129 or t257) | P P | P P | llP llP | llP llP | llP llP
+sum(s256 or t256) | P P | P P | llP llP | llP llP | llP llP
+sum(s256 or t257) | P P | P P | llP llP | llP llP | llP llP
+sum(s257 or t257) | P P | P P | llP llP | llP llP | llP llP
+sum(abs({__name__=~"s0"}))   | - - | - - | l l | l l | l l
+sum(abs({__name__=~"s2"}))   | P P | P P | lP lP | lP lP | lP lP
+sum(abs({__name__=~"s257"})) | P P | P P | lP lP | lP lP | lP lP
+sum(abs({set="s0"}))   | l l | l l | l l | l l | l l
+sum(abs({set="s2"}))   | lP lP | lP lP | lP lP | lP lP | lP lP
+sum(abs({set="s257"})) | lP lP | lP lP | lP lP | lP lP | lP lP
+at most 256: sum(abs(s256)) | P P | P P | lP lP | lP lP | lP lP
+at most 256: sum(abs(s257)) | lP lP | lP lP | lP lP | lP lP | lP lP
+at most 256: sum(abs({__name__=~"s256"})) | P P | P P | lP lP | lP lP | lP lP
+at most 256: sum(abs({__name__=~"s257"})) | -! -! | -! -! | l! l! | l! l! | l! l!
+at most 256: sum(abs({set="s256"})) | lP lP | lP lP | lP lP | lP lP | lP lP
+at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
+"#;
+
+            /// **T-P8c-6a** (issue #1125): what `sum(abs(a))` and `sum(a or b)`
+            /// send by every way their series are found: a lookup for each
+            /// selector the label cache cannot list, and one statement for the
+            /// aggregate.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn t_p8c_6_each_way_the_series_are_found() {
+                const STEP: i64 = 720_000;
+                let now = now();
+                let end = now.div_euclid(STEP) * STEP;
+                let ends = end - 2 * HOUR;
+                // The window of each state, and the last hour its series have.
+                let states = [
+                    (Some(now - HOUR), end - 3 * HOUR, end - STEP),
+                    (
+                        Some(now - HOUR),
+                        end - 2 * HOUR,
+                        end + (tolerance() / STEP + 6) * STEP,
+                    ),
+                    (None, end - 3 * HOUR, end - STEP),
+                    (Some(now - HOUR), end - 30 * HOUR, end),
+                    (Some(ends.div_euclid(HOUR) * HOUR), ends - 30 * HOUR, ends),
+                ];
+                let index = |active: i64| {
+                    let mut index = LabelIndex::default();
+                    let mut id = FP + 70_000;
+                    for (letter, series) in ["s", "t"]
+                        .iter()
+                        .flat_map(|of| COUNTS.map(|count| (of, count)))
+                    {
+                        let name = format!("{letter}{series}");
+                        for at in 0..series {
+                            let labels = [("i", at.to_string()), ("set", name.clone())];
+                            index.apply(Fingerprint::from_raw(id), &name, active, 0, || {
+                                let labels = labels.iter();
+                                let labels =
+                                    labels.map(|(key, value)| (key.to_string(), value.clone()));
+                                LabelSet::from_normalized(labels).0
+                            });
+                            id += 1;
+                        }
+                    }
+                    index.sweep_time_ms = now;
+                    index.covered_from_ms = now - 24 * HOUR;
+                    index.generation = 1;
+                    index
+                };
+                let mut failures = Vec::new();
+                for line in EACH_WAY.lines().filter(|line| !line.is_empty()) {
+                    let mut told = line.split(" | ").map(str::trim);
+                    let asked = told.next().expect("a query");
+                    let (most, query) = match asked.strip_prefix("at most 256: ") {
+                        Some(query) => (256, query),
+                        None => (10_000, asked),
+                    };
+                    let expr = pulsus_promql::parse(query).expect(query);
+                    for (state, want) in told.enumerate() {
+                        let (active, start_ms, end_ms) = states[state];
+                        let params = MetricQueryParams {
+                            start_ms,
+                            end_ms,
+                            step_ms: STEP,
+                            peer_view: None,
+                        };
+                        let steps = ((end_ms - start_ms) / STEP + 1) as u32;
+                        for (level, want) in [false, true].into_iter().zip(want.split(' ')) {
+                            let given: &[(u32, f64)] = match level {
+                                true => &[(steps, end_ms as f64)],
+                                false => &[],
+                            };
+                            let mut routes = vec![
+                                (" AS grid_start", fold_rows(&[(0, given)])),
+                                (ROUTED, Reply::Empty(routed_header())),
+                                ("(SELECT toUInt8(2)", Reply::Empty(labelled_header())),
+                                ("(SELECT toUInt8(3) AS arm", Reply::Empty(paired_header())),
+                            ];
+                            // The longer names first: `s2` begins `s256`.
+                            for (needle, series) in [
+                                ("s257", 257),
+                                ("t257", 257),
+                                ("s256", 256),
+                                ("t256", 256),
+                                ("s129", 129),
+                                ("t129", 129),
+                                ("s128", 128),
+                                ("t128", 128),
+                                ("s2", 2),
+                                ("t2", 2),
+                                ("s0", 0),
+                                ("t0", 0),
+                            ] {
+                                let from = if needle.starts_with('s') { 0 } else { 300 };
+                                routes.push((needle, lookup_rows(from..from + series, 0)));
+                            }
+                            let server = StubServer::start(Mode::Needles {
+                                routes,
+                                otherwise: Reply::Code(60),
+                            });
+                            let cache_server = StubServer::start(Mode::Code(60));
+                            let cache = Arc::new(LabelCache::new(
+                                stub_client(&[&cache_server]).await,
+                                super::super::super::super::labels::LabelCacheConfig {
+                                    cache_max_series: most,
+                                    ..cache_config()
+                                },
+                            ));
+                            if let Some(active) = active {
+                                *cache.tenant_cache(&tenant(None)).write_index() = index(active);
+                            }
+                            let config = MetricsConfig {
+                                cache_max_series: most,
+                                ..metrics_config()
+                            };
+                            let mut engine = engine_over(&server, cache, config).await;
+                            if level {
+                                let slot = LevelSlot::new();
+                                slot.set(levels());
+                                engine = engine.with_rollup_levels(Arc::new(slot));
+                            }
+                            let from = server.requests().len();
+                            let answer = engine.query(&tenant(None), &expr, &params).await;
+                            let mut sent: Vec<char> = since(&server, from)
+                                .iter()
+                                .map(|sql| match sql {
+                                    sql if sql.starts_with("SELECT fingerprint, ") => 'l',
+                                    sql if sql.contains(" AS grid_start") => 'P',
+                                    _ => 's',
+                                })
+                                .collect();
+                            if sent.is_empty() {
+                                sent.push('-');
+                            }
+                            match answer {
+                                Ok(_) => {}
+                                Err(crate::ReadError::NamelessSelectorUnresolvable { .. }) => {
+                                    sent.push('!')
+                                }
+                                Err(other) => failures.push(format!("{asked}: {other:?}")),
+                            }
+                            let sent: String = sent.into_iter().collect();
+                            if sent != want {
+                                failures.push(format!(
+                                    "{asked}, state {state}, level {level}: {sent}, want {want}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                assert!(failures.is_empty(), "T-P8c-6a:\n{}", failures.join("\n"));
+            }
+
+            /// **T-P8c-6b** (issue #1125): what an aggregate over functions, over
+            /// several inputs and over a set operator sends, is charged and tells,
+            /// each raw and at a level: an input without a series, several
+            /// aggregates in a request, selectors beside one, a histogram met, a
+            /// type that an operator inside takes away, and eight reads. It is
+            /// charged the runs of equal values the reply has: at one fewer it is
+            /// refused.
+            #[tokio::test]
+            async fn t_p8c_6_what_is_sent_charged_and_told() {
+                const LAST: &str = "the last reading within 5m";
+                // One group: 1, then 3, then 2: three runs.
+                const THREE: &[(u32, f64)] = &[(0, 1.), (1, 3.), (2, 2.), (3, 2.)];
+                let node = || (" AS grid_start", fold_rows(&[(1, THREE)]));
+                let built = || {
+                    (
+                        " AS grid_start",
+                        fold_rows(&[(0, &[(21, ROUTED_END as f64)])]),
+                    )
+                };
+                let raw = || ("(SELECT toUInt8(3) AS arm", Reply::Empty(paired_header()));
+                let routed = || (ROUTED, Reply::Empty(routed_header()));
+                // A histogram met beside the runs, then samples.
+                let met = || {
+                    (
+                        " AS grid_start",
+                        fold_rows(&[(0, &[(22, 1.0)]), (1, THREE)]),
+                    )
+                };
+                let samples = || {
+                    let rows = float_rows(paired_header(), 0..1, ROUTED_END);
+                    ("(SELECT toUInt8(3) AS arm", rows)
+                };
+                // `m`, `n` and `o`, two series each, `n`'s with a type.
+                let typed = || {
+                    let rows = |from: usize, kind: &str| {
+                        let rows: Vec<(u128, String)> = (from..from + 2)
+                            .map(|series| {
+                                let number = series.to_string();
+                                let mut labels = vec![("i", number.as_str())];
+                                if !kind.is_empty() {
+                                    labels.insert(0, ("__type__", kind));
+                                }
+                                (FP + 60_000 + series as u128, label_text(&labels))
+                            })
+                            .collect();
+                        series_rows(&rows)
+                    };
+                    vec![
+                        ("AND metric_name = 'n'", rows(200, "gauge")),
+                        ("SELECT fingerprint, any(name)", rows(0, "")),
+                    ]
+                };
+                let dense: Vec<(u32, f64)> = (0..21).map(|step| (step, f64::from(step))).collect();
+                let dense = || {
+                    (
+                        " AS grid_start",
+                        fold_rows(&[(1, dense.as_slice()), (2, dense.as_slice())]),
+                    )
+                };
+                let kept = || {
+                    (
+                        " AS grid_start",
+                        fold_rows(&[(1, &[(0, 3.)]), (2, &[(0, 2.)]), (3, &[(0, 1.)])]),
+                    )
+                };
+                let one_table = |rows: usize| {
+                    format!(
+                        "the series are sent beside the statement as an external table: ids_lhs ({rows} rows)"
+                    )
+                };
+                let served = "metric_samples_720s.last served (1764984660000, 1764999360000], built to 1764984660000";
+                let (listed, looked_up) = (Found::Listed, Found::LookedUp);
+                let eight = "sum(m + m offset 12m + m offset 24m + m offset 36m + m offset 48m + m offset 60m + m offset 72m + m offset 84m)";
+                let eight_told = format!(
+                    "sum; ((((((1 + 2) + 3) + 4) + 5) + 6) + 7) + 8; {}the series are sent beside the statement as external tables: \
+                     ids_lhs (2 rows), ids_rhs (2 rows), ids_third (2 rows), ids_fourth (2 rows), ids_fifth (2 rows), \
+                     ids_sixth (2 rows), ids_seventh (2 rows), ids_eighth (2 rows)",
+                    format!("{LAST}; ").repeat(8)
+                );
+                let mut failures = Vec::new();
+                for (name, query, found, levels, routes, statements, charge, told) in [
+                    (
+                        "a function",
+                        "sum(abs(m))",
+                        listed,
+                        false,
+                        vec![node()],
+                        "aggregate*",
+                        3,
+                        Some(format!(
+                            "sum; functions applied: abs; {LAST}; {}",
+                            one_table(2)
+                        )),
+                    ),
+                    (
+                        "a function, level",
+                        "sum(abs(m))",
+                        listed,
+                        true,
+                        vec![node()],
+                        "aggregate*",
+                        3,
+                        Some(format!(
+                            "sum; functions applied: abs; {LAST}; {}; {served}",
+                            one_table(2)
+                        )),
+                    ),
+                    (
+                        "three inputs",
+                        "sum(rate(m[12m]) or rate(n[12m]) or rate(h[12m]))",
+                        listed,
+                        false,
+                        vec![node()],
+                        "aggregate*",
+                        3,
+                        Some(format!(
+                            "sum; (1 or 2) or 3; rate[12m]; rate[12m]; rate[12m]; {}",
+                            one_table(5)
+                        )),
+                    ),
+                    // An input without a series.
+                    (
+                        "none of one input",
+                        "sum(m + none + n)",
+                        listed,
+                        false,
+                        vec![],
+                        "",
+                        0,
+                        None,
+                    ),
+                    (
+                        "none of one input, level",
+                        "sum(m + none + n)",
+                        listed,
+                        true,
+                        vec![built()],
+                        "aggregate*",
+                        0,
+                        Some(format!(
+                            "sum; (1 + 2) + 3; {LAST}; {LAST}; {LAST}; {}",
+                            one_table(0)
+                        )),
+                    ),
+                    (
+                        "none of any",
+                        "sum(none + nor + nil)",
+                        listed,
+                        false,
+                        vec![],
+                        "",
+                        0,
+                        None,
+                    ),
+                    (
+                        "none of any, level",
+                        "sum(none + nor + nil)",
+                        listed,
+                        true,
+                        vec![routed()],
+                        "read*, read*, read*",
+                        0,
+                        None,
+                    ),
+                    // Two aggregates, and what each is charged.
+                    (
+                        "two aggregates",
+                        "sum(abs(m)) / count(abs(m))",
+                        listed,
+                        false,
+                        vec![node()],
+                        "aggregate*, aggregate*",
+                        6,
+                        Some(format!(
+                            "sum; functions applied: abs; {LAST}; {}",
+                            one_table(2)
+                        )),
+                    ),
+                    (
+                        "two aggregates, level",
+                        "sum(abs(m)) / count(abs(m))",
+                        listed,
+                        true,
+                        vec![node()],
+                        "aggregate*, aggregate*",
+                        6,
+                        Some(format!(
+                            "sum; functions applied: abs; {LAST}; {}; {served}",
+                            one_table(2)
+                        )),
+                    ),
+                    // Selectors beside one.
+                    (
+                        "beside a selector",
+                        "sum(m - m + m) + h",
+                        listed,
+                        false,
+                        vec![node(), raw()],
+                        "aggregate*, read*",
+                        3,
+                        Some(format!(
+                            "sum; (1 - 2) + 3; {LAST}; {LAST}; {LAST}; {}",
+                            one_table(2)
+                        )),
+                    ),
+                    (
+                        "beside two selectors",
+                        "sum(m or n) + m + h",
+                        listed,
+                        false,
+                        vec![node(), raw()],
+                        "aggregate*, read*, read*",
+                        3,
+                        Some(format!("sum; 1 or 2; {LAST}; {LAST}; {}", one_table(4))),
+                    ),
+                    (
+                        "beside two selectors, level",
+                        "sum(m or n) + m + h",
+                        listed,
+                        true,
+                        vec![node(), routed()],
+                        "aggregate*, read*, read*",
+                        3,
+                        Some(format!("sum; 1 or 2; {LAST}; {LAST}; {}", one_table(4))),
+                    ),
+                    // A histogram met: the runs, then the samples.
+                    (
+                        "a histogram",
+                        "sum(m or n)",
+                        listed,
+                        false,
+                        vec![met(), samples()],
+                        "aggregate*, read*, read*",
+                        43,
+                        Some(format!("sum; 1 or 2; {LAST}; {LAST}; {}", one_table(4))),
+                    ),
+                    // Three lookups, then each selector's own read.
+                    (
+                        "a type taken away inside",
+                        "sum(m + n + m offset 12m)",
+                        looked_up,
+                        false,
+                        [vec![raw()], typed()].concat(),
+                        "lookup, lookup, lookup, read, read, read",
+                        0,
+                        None,
+                    ),
+                    (
+                        "a type no operator takes",
+                        "sum(m or n)",
+                        looked_up,
+                        false,
+                        [vec![node()], typed()].concat(),
+                        "lookup, lookup, aggregate*",
+                        3,
+                        Some(format!("sum; 1 or 2; {LAST}; {LAST}; {}", one_table(4))),
+                    ),
+                    // A run a group a step, closer than the samples were.
+                    (
+                        "every step another value",
+                        "sum by (i) (abs(rate(m[12m])))",
+                        listed,
+                        false,
+                        vec![dense()],
+                        "aggregate*",
+                        42,
+                        Some(format!(
+                            "sum by (i); functions applied: abs; rate[12m]; {}",
+                            one_table(2)
+                        )),
+                    ),
+                    (
+                        "members kept",
+                        "topk(3, abs({job=\"x\"}))",
+                        looked_up,
+                        false,
+                        vec![
+                            kept(),
+                            ("SELECT fingerprint, any(name)", lookup_rows(0..3, 0)),
+                        ],
+                        "lookup, aggregate*",
+                        3,
+                        Some(format!(
+                            "topk 3; functions applied: abs; {LAST}; {}",
+                            one_table(3)
+                        )),
+                    ),
+                    (
+                        "eight reads",
+                        eight,
+                        listed,
+                        false,
+                        vec![node()],
+                        "aggregate*",
+                        3,
+                        Some(eight_told.clone()),
+                    ),
+                    (
+                        "eight reads, level",
+                        eight,
+                        listed,
+                        true,
+                        vec![node()],
+                        "aggregate*",
+                        3,
+                        Some(eight_told.clone()),
+                    ),
+                ] {
+                    for org in [None, Some("t2")] {
+                        let case = Case {
+                            cache: if found == looked_up { 1 } else { 1_000 },
+                            levels,
+                            ..case(name, query, routes.clone())
+                        };
+                        let got = at_its_charge(&case, found, &grid(), charge, org, |_| true).await;
+                        failures.extend(got.wrong);
+                        if (&*got.sent, got.charge, &got.note) != (statements, charge, &told) {
+                            failures.push(format!(
+                                "{name} {org:?}: {:?}, {}, {:?}; want {statements:?}, {charge}, {told:?}",
+                                got.sent, got.charge, got.note
+                            ));
+                        }
+                    }
+                }
+                assert!(failures.is_empty(), "T-P8c-6b:\n{}", failures.join("\n"));
             }
 
             /// **T9b2-5**: a request over 200 series (2 where a lookup finds

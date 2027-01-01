@@ -2313,6 +2313,42 @@ mod tests {
         );
     }
 
+    /// **T-P8c-7 (issue #1125)**: the grid of more than two inputs is that of
+    /// the first that is not pinned, wherever it stands; of pinned ones, the
+    /// first's.
+    #[test]
+    fn t_p8c_7_a_longer_expressions_grid_is_its_first_input_with_steps() {
+        let (start, end) = (range_params().start_ms, range_params().end_ms);
+        for (query, later, from, inputs) in [
+            (
+                "sum((a @ end()) + (b @ end()) + c)",
+                Some(0),
+                start,
+                vec![None, None, Some(0)],
+            ),
+            (
+                "sum((a @ end()) or b offset 1s or c)",
+                Some(1_000),
+                start - 1_000,
+                vec![None, Some(1_000), Some(0)],
+            ),
+            (
+                "sum((a @ end()) - ((b @ start()) + c @ start()))",
+                None,
+                end,
+                vec![None, None, None],
+            ),
+        ] {
+            let (grid, sides) = shifted_grids(query, range_params());
+            let sides: Vec<_> = sides.iter().map(|side| side.later_ms).collect();
+            assert_eq!(
+                (grid.later_ms, grid.start_ms, sides),
+                (later, from, inputs),
+                "{query}"
+            );
+        }
+    }
+
     /// **T-P7b-4**: a shift that takes a time past what the database's
     /// arithmetic holds is declined, as an unshifted request's is.
     #[test]

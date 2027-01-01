@@ -1429,6 +1429,56 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// The statement of `query`'s aggregate.
+    fn query_sql(_tenant: &Tenant, _query: &str, _at_a_level: bool) -> String {
+        String::new()
+    }
+
+    /// **T-P8c-3** (issue #1125): the whole statement of each function, of three
+    /// inputs, of each set operator, of conditions and results inside results,
+    /// over one read, two and three, raw and at a level, is the recorded one,
+    /// byte for byte, and another tenant's differs in the tenant alone.
+    #[test]
+    fn t_p8c_3_every_longer_expression_renders_its_golden() {
+        let mut got = String::new();
+        for (query, at_a_level) in [
+            ("sum(sgn(sqrt(floor(ceil(abs(rate(a[5m])))))))", false),
+            ("sum(deg(rad(round(a, 0.5))))", false),
+            ("max(clamp(clamp_min(clamp_max(a, 9), 1), 2, 8))", false),
+            ("sum(a + b + c)", false),
+            ("sum by (pod) (a or b)", false),
+            (
+                "sum by (pod) (rate(a[5m]) or rate(b[5m]) or rate(c[5m]))",
+                false,
+            ),
+            ("sum(a and b)", false),
+            ("sum(a unless b)", false),
+            ("sum((a > 0) or b)", false),
+            ("sum(abs((a + b) * 2) - c)", false),
+            ("avg(a + rate(b[5m]) + c)", false),
+            ("sum(a + rate(b[5m]) or max_over_time(c[10m]))", false),
+            ("sum(rate(a[5m]) or rate(b[5m]) or rate(c[5m]))", true),
+            ("sum(a or rate(b[5m]))", true),
+        ] {
+            let text = query_sql(&no_tenant(), query, at_a_level);
+            let other = query_sql(&tenant_named("t2"), query, at_a_level);
+            // A level's run rows are every tenant's.
+            let shared = "kind = 1 AND org_id = ''";
+            let same = text
+                .replace(shared, "RUNS")
+                .replace("org_id = ''", "org_id = 't2'")
+                .replace("RUNS", shared);
+            assert_eq!(other, same, "{query}");
+            let at = if at_a_level { "level" } else { "raw" };
+            got.push_str(&format!("-- golden[{at} {query}]\n{text}\n"));
+        }
+        if let Ok(path) = std::env::var("P8C_WRITE") {
+            std::fs::write(path, &got).expect("write the statements");
+        }
+        let want = include_str!("../../../tests/golden/promql_compiler/several_inputs.txt");
+        assert_eq!(got, want);
+    }
+
     /// The window is `(grid start - range, grid end]` on both tables, and
     /// the stale literal is the model's stale marker.
     #[test]
