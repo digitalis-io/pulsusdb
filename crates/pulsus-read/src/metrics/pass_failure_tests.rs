@@ -1033,4 +1033,137 @@ mod follow {
             late[0]
         );
     }
+
+    /// **C14 (issue #948).** A query, the ask for another server's kept
+    /// points and the label loop each take the age of a member's last answer
+    /// on the members' clock, whichever way the system clock was set: 1 s
+    /// ago, the member is used; 6 s ago, it is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn c14_a_clock_correction_changes_no_callers_member() {
+        use crate::metrics::exec::{MetricQueryParams, MetricsEngine};
+        use crate::metrics::promql_cache_peer::PeerEntries;
+        use crate::metrics::promql_recent::{Outcome, RecentRoute};
+        use crate::metrics::read_cache::{CacheKey, PeerAsk, PeerLookup};
+        use pulsus_recent::members::{Entry, Reply};
+        use pulsus_recent::peer::{Call, CallResult};
+        use pulsus_recent::promql::{PromqlStore, StoreConfig};
+
+        // `behind`: A has no pass to copy, and B stays cold.
+        for (ahead, age, used, behind) in [
+            (-600_000, 1_000, true, false),
+            (600_000, 1_000, true, false),
+            (-600_000, 1_000, true, true),
+            (-600_000, 6_000, false, false),
+            (600_000, 6_000, false, false),
+        ] {
+            let context = format!("{ahead} ms, last answer {age} ms ago, behind {behind}");
+            let now = now_unix_ms();
+            let labels = if behind {
+                Section {
+                    status: BEHIND,
+                    header: None,
+                    records: Vec::new(),
+                }
+            } else {
+                full(now - 10_000)
+            };
+            let (addr, _) = stub_peer(Some(200), answer(&[labels])).await;
+            let (peers, _) = peers("b", "a", &addr);
+            peers.steady_ahead(ahead);
+            let answered = peers.now_ms() - age;
+            peers.with_members(|held| {
+                let own = held.own().clone();
+                let other = Entry {
+                    name: "a".to_string(),
+                    addr: addr.clone(),
+                    ..own.clone()
+                };
+                let reply = Reply {
+                    name: "a".to_string(),
+                    build: own.build.clone(),
+                    incarnation: own.incarnation,
+                    version: 0,
+                    accepted: true,
+                    store_from_ms: 0,
+                    unheard: Vec::new(),
+                    members: vec![other, own],
+                };
+                held.observe_reply(&reply, answered);
+                held.tick(answered, None, true);
+            });
+
+            let ch = StubServer::start(Mode::Script(vec![e_series()]));
+            let cache = follower(
+                &ch,
+                &peers,
+                Duration::from_secs(60),
+                now - 20_000,
+                Duration::from_secs(5),
+            )
+            .await;
+            let route = Arc::new(RecentRoute::new(
+                Arc::new(PromqlStore::new(StoreConfig {
+                    budget_bytes: 1 << 20,
+                    started_ms: 0,
+                })),
+                4,
+                1 << 20,
+                1 << 20,
+                Some(Arc::clone(&peers)),
+            ));
+            let database = StubServer::start(Mode::Code(60));
+            let engine = MetricsEngine::new(
+                stub_client(&[&database]).await,
+                Arc::clone(&cache),
+                super::super::read_cache_stub_tests::metrics_config(),
+            )
+            .with_recent(Arc::clone(&route));
+            let params = MetricQueryParams {
+                start_ms: now,
+                end_ms: now,
+                step_ms: 0,
+                peer_view: None,
+            };
+            let query = pulsus_promql::parse("rate(up[5m])").expect("parse");
+            // The label cache is cold: past the age, ClickHouse is asked.
+            let _ = engine.query(&empty(), &query, &params).await;
+            let refused = route.outcome_total(Outcome::Peers);
+            assert_eq!(refused, u64::from(!used), "{context}: the query");
+
+            let asker = PeerEntries::new(Arc::clone(&peers), 32 << 20, 32 << 20);
+            assert_eq!(asker.may_ask(None), used, "{context}: may ask");
+            let key = CacheKey::new(empty(), "up", &params, 300_000, None);
+            let (identity, accept) = (["db".to_string()], |_: &_| true);
+            let ask = asker.ask(PeerAsk {
+                key: &key,
+                start_ms: now,
+                identity: &identity,
+                allowance: u64::MAX,
+                accept: &accept,
+                view: None,
+            });
+            assert!(matches!(ask.await, Ok(None)), "{context}: no points");
+            // The stub's answer is no kept answer.
+            let asked = peers.calls_total("a", Call::Cache, CallResult::Error);
+            assert_eq!(asked, u64::from(used), "{context}: the ask");
+
+            let pull = peers.spawn_pull();
+            let refresh = crate::metrics::refresh::spawn_refresh_loop(
+                Arc::clone(&cache),
+                Duration::from_secs(60),
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let copies = || peers.calls_total("a", Call::Labels, CallResult::Ok);
+            while !cache.is_warm() && copies() == 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            pull.abort();
+            refresh.abort();
+            let (copied, sent) = (copies(), ch.answered() as u64);
+            let expected = (u64::from(used), u64::from(!used));
+            assert_eq!((copied, sent), expected, "{context}: the label loop");
+            assert_eq!(cache.is_warm(), !behind, "{context}: the label cache");
+        }
+    }
 }

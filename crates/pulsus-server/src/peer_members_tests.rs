@@ -442,8 +442,13 @@ async fn c3_a_graceful_leave_is_asked_until_it_is_left() {
         within(Duration::from_millis(500), || !abc[0].asks("d")).await,
         "A still asks d"
     );
+    // The view is in use a moment before the hook has seen it.
+    let seen = || !early.lock().expect("early").is_empty();
+    assert!(
+        within(Duration::from_secs(20), seen).await,
+        "no view of A's without d"
+    );
     let early = early.lock().expect("early");
-    assert!(!early.is_empty(), "no view of A's without d");
     assert!(
         early.iter().all(|left| *left),
         "a view of A's dropped d before D was left"
@@ -517,33 +522,204 @@ async fn c4a_a_removal_too_soon_says_when_to_retry() {
         .collect();
     let mut cfg = PeerConfig::new("a", list, None, "test");
     cfg.timings = Timings::for_tests();
-    let peers = Peers::new(cfg);
-    // Its last answer, a minute ahead of the clock: no wait ends it.
-    let answered = wall_ms() + 60_000;
-    peers.with_members(|held| {
-        let mut entry = held.own().clone();
-        entry.name = "d".to_string();
-        entry.incarnation = 99;
-        let reply = pulsus_recent::members::Reply {
-            name: "d".to_string(),
-            build: "test".to_string(),
-            incarnation: 99,
-            version: 0,
-            accepted: true,
-            store_from_ms: 0,
-            unheard: Vec::new(),
-            members: vec![entry],
+    // The system clock was set by 10 minutes since the start, either way.
+    for ahead in [-600_000, 600_000] {
+        let peers = Peers::new(cfg.clone());
+        peers.steady_ahead(ahead);
+        // Its last answer, a minute ahead of the clock: no wait ends it.
+        let answered = peers.now_ms() + 60_000;
+        let hear = |at: i64| {
+            peers.with_members(|held| {
+                let mut entry = held.own().clone();
+                entry.name = "d".to_string();
+                entry.incarnation = 99;
+                let reply = pulsus_recent::members::Reply {
+                    name: "d".to_string(),
+                    build: "test".to_string(),
+                    incarnation: 99,
+                    version: 0,
+                    accepted: true,
+                    store_from_ms: 0,
+                    unheard: Vec::new(),
+                    members: vec![entry],
+                };
+                held.observe_reply(&reply, at)
+            })
         };
-        held.observe_reply(&reply, answered)
-    });
-    let answer = peers.leave(Some("d")).await;
-    assert_eq!(answer.status, 409, "{:?}", answer.body);
-    let text = format!(
-        "d did not answer; if it is stopped, retry after {}",
-        answered + 300
-    );
-    assert_eq!(answer.body["error"], text.as_str());
-    assert_eq!(peers.member("d").expect("d").state, State::Active);
+        hear(answered);
+        let answer = peers.leave(Some("d")).await;
+        assert_eq!(answer.status, 409, "{:?}", answer.body);
+        let text = answer.body["error"].as_str().expect("an error");
+        let retry_at = text
+            .strip_prefix("d did not answer; if it is stopped, retry after ")
+            .and_then(|number| number.parse::<i64>().ok())
+            .expect(text);
+        // Two clocks are read: a millisecond or two apart.
+        let at = answered - ahead + 300;
+        assert!((retry_at - at).abs() < 100, "{text}");
+        assert_eq!(peers.member("d").expect("d").state, State::Active);
+        // Silent for longer than 300 ms: removed.
+        hear(peers.now_ms() - 1_000);
+        assert_eq!(peers.leave(Some("d")).await.status, 202, "{ahead}");
+        assert_eq!(peers.member("d").expect("d").state, State::Left);
+    }
+}
+
+/// **C16**: a leave lasts its 500 ms, whichever way the system clock was set
+/// since the start.
+#[tokio::test]
+async fn c16_a_leave_lasts_its_time_after_a_correction() {
+    for ahead in [-600_000, 600_000] {
+        let list = vec![("a".to_string(), "127.0.0.1:1".to_string())];
+        let mut cfg = PeerConfig::new("a", list, None, "test");
+        cfg.timings = Timings::for_tests();
+        let peers = Peers::new(cfg);
+        peers.steady_ahead(ahead);
+        let before = peers.now_ms();
+        assert_eq!(peers.leave(None).await.status, 202);
+        let after = peers.now_ms();
+        for (at, state) in [(before + 499, State::Leaving), (after + 500, State::Left)] {
+            peers.with_members(|held| held.tick(at, None, true));
+            assert_eq!(peers.own().state, state, "{ahead}");
+        }
+    }
+}
+
+/// **C12**: a server's clock is set 10 minutes forward, then back. It stays
+/// ready, each other member stays fresh, and nobody is removed; what it
+/// tells an operator is in the corrected time. After that a dead server is
+/// removed and a leave ends as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c12_a_clock_correction_changes_no_membership() {
+    const LONG: Duration = Duration::from_secs(20);
+    let (mut nodes, _) = three().await;
+    let first = Arc::clone(&nodes[0].peers);
+    for step in [600_000, -600_000] {
+        first.step_wall(step);
+        // Long enough for both directions of every pair, and for a tick.
+        let since = first.now_ms() + 500;
+        let well = || {
+            let now = first.now_ms();
+            nodes.iter().all(|node| {
+                let mut others = nodes.iter().filter(|other| other.name != node.name);
+                let view = node.peers.view();
+                others.all(|other| node.peers.last_ok_ms(&other.name) > since)
+                    && node.peers.ready_reason(now).is_none()
+                    && view.asked.len() == 2
+                    && view.fresh(now)
+                    && node.peers.with_members(|held| held.unheard(now).is_empty()) == Some(true)
+            })
+        };
+        assert!(
+            within(LONG, well).await,
+            "{step}: {}",
+            first.cluster(first.now_ms())
+        );
+        let shown = first.cluster(first.now_ms());
+        let of_b = shown["members"][1]["last_ok_ms"].as_i64().expect("a time");
+        let behind = wall_ms() + step - of_b;
+        assert!((-100..5_000).contains(&behind), "{step}: {behind} ms ago");
+    }
+    // With the clock back: a server that dies is still missed, and a leave
+    // still ends.
+    nodes.pop().expect("C").stop().await;
+    let removed = || nodes.iter().all(|node| !node.asks("c"));
+    assert!(within(LONG, removed).await, "c is removed");
+    assert_eq!(first.leave(None).await.status, 202);
+    let left = || first.own().state == State::Left;
+    assert!(within(LONG, left).await, "the leave ends");
+}
+
+/// **C13**: what a server says in its answers of who is silent is on the
+/// steady clock too, whichever way its clock was set.
+#[tokio::test]
+async fn c13_an_answer_names_the_silent_after_a_correction() {
+    let list = ["a", "b", "d"]
+        .iter()
+        .map(|name| (name.to_string(), "127.0.0.1:1".to_string()))
+        .collect();
+    let mut cfg = PeerConfig::new("a", list, None, "test");
+    cfg.timings = Timings::for_tests();
+    let peers = Peers::new(cfg);
+    let entry_of = |name: &str| pulsus_recent::members::Entry {
+        name: name.to_string(),
+        ..peers.own()
+    };
+    let (long_ago, silent) = (peers.now_ms() - 60_000, entry_of("d"));
+    peers.with_members(|held| held.on_call("d", &[silent], long_ago));
+    for step in [-600_000, 600_000] {
+        peers.step_wall(step);
+        let call = pulsus_recent::members::CallBody {
+            from: "b".to_string(),
+            members: vec![entry_of("b")],
+        };
+        let body = pulsus_recent::wire::gzip(&serde_json::to_vec(&call).expect("a call"));
+        let answer = peers.handle_call(&body).await.expect("200");
+        let raw = pulsus_recent::wire::gunzip(&answer, 1 << 16).expect("an answer");
+        let reply: pulsus_recent::members::Reply = serde_json::from_slice(&raw).expect("a reply");
+        assert_eq!(reply.unheard, ["d"], "{step}");
+    }
+}
+
+/// **C15**: `/ready` and the admin API's member list take a member's silence
+/// on the members' clock, whichever way the system clock was set.
+#[tokio::test]
+async fn c15_a_clock_correction_changes_no_page() {
+    use crate::ops::PING_ANSWERED;
+    use tower::ServiceExt;
+    for (ahead, age, ready) in [
+        (-600_000, 1_000, true),
+        (600_000, 1_000, true),
+        (-600_000, 11_000, false),
+        (600_000, 11_000, false),
+    ] {
+        let list = list(&["a", "b", "c"]);
+        let peers = Peers::new(PeerConfig::new("a", list, None, "test"));
+        peers.steady_ahead(ahead);
+        let answered = peers.now_ms() - age;
+        peers.with_members(|held| {
+            let entry_of = |name: &str| pulsus_recent::members::Entry {
+                name: name.to_string(),
+                ..held.own().clone()
+            };
+            let members = vec![entry_of("a"), entry_of("b"), entry_of("c")];
+            for entry in &members[1..] {
+                let reply = pulsus_recent::members::Reply {
+                    name: entry.name.clone(),
+                    build: entry.build.clone(),
+                    incarnation: entry.incarnation,
+                    version: 0,
+                    accepted: true,
+                    store_from_ms: 0,
+                    unheard: Vec::new(),
+                    members: members.clone(),
+                };
+                held.observe_reply(&reply, answered);
+            }
+            held.tick(answered, None, true);
+        });
+        let state = crate::app::test_state_with_recent(&peers);
+        let request = axum::http::Request::get("/ready")
+            .body(axum::body::Body::empty())
+            .expect("a request");
+        PING_ANSWERED.with(|set| set.set(true));
+        let app = crate::ops::router_for_tests(state.clone());
+        let answer = app.oneshot(request).await.expect("a response");
+        PING_ANSWERED.with(|set| set.set(false));
+        let status = if ready { 200 } else { 503 };
+        assert_eq!(answer.status(), status, "{ahead}, {age}: /ready");
+        let request = axum::http::Request::get("/admin/api/v1/cluster")
+            .header("authorization", "Basic YWRtaW46YWRtaW4=")
+            .body(axum::body::Body::empty())
+            .expect("a request");
+        let app = crate::admin::router(&pulsus_config::Config::default(), None).with_state(state);
+        let page = app.oneshot(request).await.expect("a response");
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        let shown: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+        assert_eq!(shown["members"][1]["reachable"], ready, "{ahead}, {age}");
+    }
 }
 
 /// Whether every one of `nodes` is ready.

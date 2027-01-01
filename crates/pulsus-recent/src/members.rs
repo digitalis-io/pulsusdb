@@ -109,7 +109,7 @@ impl Timings {
             suspect_ms: 300,
             fail_ms: 3_000,
             drain_ms: 500,
-            tombstone_ms: 4_000,
+            tombstone_ms: 60_000,
             window_ms: 1_000,
             future_ms: 0,
         }
@@ -307,6 +307,11 @@ impl Members {
             admitted: false,
             leaving_since: None,
         }
+    }
+
+    /// The wall clock reads `wall_ms` at `now_ms`. Not used yet.
+    pub fn set_wall(&mut self, wall_ms: i64, now_ms: i64) {
+        let _ = (wall_ms, now_ms);
     }
 
     pub fn me(&self) -> &str {
@@ -884,10 +889,11 @@ mod tests {
 
     fn reply_from(asking: &Members, name: &str, version: u64, list: Vec<Entry>) -> Reply {
         let _ = asking;
+        let own = list.iter().find(|listed| listed.name == name);
         Reply {
             name: name.to_string(),
             build: "b1".to_string(),
-            incarnation: 1,
+            incarnation: own.map_or(1, |listed| listed.incarnation),
             version,
             accepted: true,
             store_from_ms: 0,
@@ -1371,14 +1377,17 @@ mod tests {
             let at_ten = held.ready_reason(START_MS + 10_000);
             assert_eq!(at_ten.as_deref(), body, "{names:?} {silent}");
             if names.len() == 3 && silent == 2 {
-                // An operator removes one of the two that died.
+                // An operator removes one of the two that died, then the
+                // other: B may still count on C until it is removed too.
                 let mut helped = heard_at_t("a", names);
-                assert_eq!(helped.remove_stopped("c", START_MS + 10_000), Ok(()));
-                assert_eq!(
-                    helped.ready_reason(START_MS + 10_000),
-                    None,
-                    "one of two left"
-                );
+                let at = START_MS + 10_000;
+                for (name, body) in [
+                    ("c", Some("cluster: cut off, no answer from b")),
+                    ("b", None),
+                ] {
+                    assert_eq!(helped.remove_stopped(name, at), Ok(()));
+                    assert_eq!(helped.ready_reason(at).as_deref(), body, "{name} removed");
+                }
             }
             if silent > 0 {
                 says(&mut held, "b", &[], START_MS + 11_000);
@@ -1558,11 +1567,14 @@ mod tests {
     }
 
     /// One period of 2 s: every server calls those it reaches, then ticks;
-    /// each one ready in the last 20 s takes a push. Returns who misses
-    /// whose sample in an answer from memory.
+    /// each one ready in the last 20 s takes a push. Returns who leaves out
+    /// whose sample in an answer from memory to a query whose window starts
+    /// at the removal floor. `linked`: a call arrives; `answered`: and its
+    /// answer comes back.
     fn period(
         sims: &mut [Sim],
         linked: &dyn Fn(&str, &str) -> bool,
+        answered: &dyn Fn(&str, &str) -> bool,
         at: i64,
     ) -> Vec<(String, String)> {
         for caller in 0..sims.len() {
@@ -1581,7 +1593,9 @@ mod tests {
                 let answering = &sims[called].held;
                 let mut reply = reply_from(answering, &other, 1, listed);
                 reply.unheard = answering.unheard(at);
-                sims[caller].held.observe_reply(&reply, at);
+                if answered(&sims[caller].name, &other) {
+                    sims[caller].held.observe_reply(&reply, at);
+                }
             }
             sims[caller].held.tick(at, None, true);
         }
@@ -1669,7 +1683,7 @@ mod tests {
                     let whole = !(CUT..MENDED).contains(&step);
                     let linked = |one: &str, other: &str| whole || is_far(one) == is_far(other);
                     let at = START_MS + 2_000 * step;
-                    let missed = period(&mut sims, &linked, at);
+                    let missed = period(&mut sims, &linked, &|_, _| true, at);
                     assert_eq!(missed, [], "{shape}, step {step}");
                     if !(CUT..MENDED).contains(&step) {
                         continue;
@@ -1734,6 +1748,221 @@ mod tests {
             }
         }
         assert_eq!(runs, 68);
+    }
+
+    /// **M10**: after cuts in several steps, no server answers from memory
+    /// without one that took a push. A row: the steps, each who reaches whom
+    /// (`0100` is the line of A, who reaches B; `2`, the call arrives and its
+    /// answer is lost) and for how many seconds. All reach each other for
+    /// 60 s before.
+    #[test]
+    fn m10_cuts_in_steps_leave_one_side() {
+        let rows: [&[(&str, i64)]; 4] = [
+            // C is removed by A and B, then A by B; D learns of that, and its
+            // answer to B is lost. A and C return, each to one of the two
+            // that had removed them.
+            &[
+                ("0101 1001 0000 0000", 60),
+                ("0000 0001 0000 0000", 40),
+                ("0000 0002 0000 0000", 6),
+                ("0100 1000 0001 0010", 200),
+            ],
+            // A calls C alone, so B is removed and returns to C alone.
+            &[("001 000 000", 60), ("000 000 010", 124)],
+            // Nobody, then A and B, then A and D, and B and C: each new pair
+            // has the other's word, 5 s old at most, for its first removal.
+            &[
+                ("0000 0000 0000 0000", 48),
+                ("0100 1000 0000 0000", 12),
+                ("0001 0010 0100 1000", 124),
+            ],
+            // The same with five, where D's word goes to both sides.
+            &[
+                ("00001 00010 00000 01000 10000", 48),
+                ("00011 00100 01000 10001 10010", 124),
+            ],
+        ];
+        let names = ["a", "b", "c", "d", "e"];
+        for steps in rows {
+            let count = steps[0].0.split(' ').count();
+            let old = &names[..count];
+            let mut sims: Vec<Sim> = old.iter().map(|name| Sim::start(name, old)).collect();
+            let together = vec!["1".repeat(count); count].join(" ");
+            let mut at = START_MS;
+            for (reach, seconds) in
+                std::iter::once((together.as_str(), 60)).chain(steps.iter().copied())
+            {
+                let lines: Vec<&[u8]> = reach.split(' ').map(str::as_bytes).collect();
+                let place = |name: &str| old.iter().position(|other| *other == name);
+                let mark = |from: &str, to: &str| {
+                    lines[place(from).expect("a name")][place(to).expect("a name")]
+                };
+                let linked = |from: &str, to: &str| mark(from, to) != b'0';
+                let answered = |from: &str, to: &str| mark(from, to) == b'1';
+                for _ in 0..seconds / 2 {
+                    let missed = period(&mut sims, &linked, &answered, at);
+                    assert_eq!(
+                        missed,
+                        [],
+                        "{steps:?}, {reach}, {} s",
+                        (at - START_MS) / 1_000
+                    );
+                    at += 2_000;
+                }
+                if reach.contains('2') {
+                    assert_eq!(state_of(&sims[3].held, "a"), State::Left, "D was told");
+                    let said = &sims[1].held.summaries["d"];
+                    let listed = said.members.iter().find(|entry| entry.name == "a");
+                    let listed = listed.expect("an entry").state;
+                    assert_eq!(listed, State::Active, "B has no later word of D");
+                }
+            }
+        }
+    }
+
+    /// **M11**: servers die one after another, or restart in turn: those
+    /// left are ready and answer from memory, and nobody has to act. A row:
+    /// how many servers, when which die, which restart, and the times at
+    /// which those left are ready and fresh.
+    #[test]
+    fn m11_the_ordinary_cases_need_nobody() {
+        let none: &[(&str, i64)] = &[];
+        let rows = [
+            (3, &[("c", 60)][..], none, &[102][..]),
+            (3, &[("c", 60)], &[("b", 200)], &[204]),
+            (3, &[("c", 60)], &[("b", 80)], &[122]),
+            (
+                3,
+                none,
+                &[("a", 60), ("b", 120), ("c", 180)],
+                &[64, 124, 184],
+            ),
+            (5, &[("e", 60), ("d", 62)], none, &[104]),
+            (5, &[("e", 60), ("d", 80)], none, &[122]),
+            (5, &[("e", 60), ("d", 160)], none, &[202]),
+            (5, &[("e", 60), ("d", 160), ("c", 260)], none, &[302]),
+        ];
+        let names = ["a", "b", "c", "d", "e"];
+        for (count, die, restart, by) in rows {
+            let old = &names[..count];
+            let mut sims: Vec<Sim> = old.iter().map(|name| Sim::start(name, old)).collect();
+            let last = *by.last().expect("a time");
+            for second in (0..=last).step_by(2) {
+                let at = START_MS + 1_000 * second;
+                for sim in &mut sims {
+                    let name = sim.name.clone();
+                    let now = (name.as_str(), second);
+                    sim.alive &= !die.contains(&now);
+                    if restart.contains(&now) {
+                        // Its memory is empty; what it took stays taken.
+                        let pushes = std::mem::take(&mut sim.pushes);
+                        *sim = Sim::start(&name, old);
+                        sim.held = members(&name, 2, old, Timings::production());
+                        sim.pushes = pushes;
+                    }
+                }
+                let missed = period(&mut sims, &|_, _| true, &|_, _| true, at);
+                let context = format!("{count}, {die:?}, {restart:?}, {second} s");
+                assert_eq!(missed, [], "{context}");
+                if !by.contains(&second) {
+                    continue;
+                }
+                for sim in sims.iter_mut().filter(|sim| sim.alive) {
+                    assert_eq!(sim.held.ready_reason(at), None, "{context}: {}", sim.name);
+                    assert!(sim.held.view().fresh(at), "{context}: {} fresh", sim.name);
+                }
+            }
+        }
+    }
+
+    /// **M12**: a server that started again and never answered is not
+    /// removed by the others on what the process before it said.
+    #[test]
+    fn m12_a_new_process_is_not_judged_by_the_old_ones_answer() {
+        let mut held = heard_at_t("a", &["a", "b", "c"]);
+        let started = START_MS + 20_000;
+        let late = reply_from(&held, "c", 1, held.entries());
+        held.on_call("c", &[entry("c", State::Active, 2, 2)], started);
+        // An answer that the old process sent just before it stopped.
+        held.observe_reply(&late, started + 1_000);
+        assert_eq!(held.last_ok_ms("c"), START_MS, "the old one's answer");
+        for at in [started + 40_000, started + 120_000] {
+            says(&mut held, "b", &["c"], at);
+            held.tick(at, None, true);
+            assert_eq!(state_of(&held, "c"), State::Active, "an operator decides");
+        }
+        // The same process, one epoch up, is still judged by its answer.
+        let mut held = heard_at_t("a", &["a", "b", "c"]);
+        held.on_call("c", &[entry("c", State::Leaving, 2, 1)], started);
+        says(&mut held, "b", &["c"], started + 40_000);
+        held.tick(started + 40_000, None, true);
+        assert_eq!(state_of(&held, "c"), State::Left);
+    }
+
+    /// **M13**: once a removed server's entry has expired, nothing is kept
+    /// under its name; and an epoch no server can have reached is not taken
+    /// in.
+    #[test]
+    fn m13_nothing_is_kept_of_a_name_without_an_entry() {
+        let mut held = heard_at_t("a", &["a", "b"]);
+        for number in 0..50 {
+            let name = format!("c{number}");
+            let at = START_MS + 1_000 * number;
+            held.on_call(&name, &[entry(&name, State::Active, 1, 1)], at);
+            says(&mut held, &name, &[], at);
+            assert!(held.force_left(&name, at));
+        }
+        held.on_call("stranger", &[], START_MS);
+        let after = START_MS + 50_000 + Timings::production().tombstone_ms;
+        held.tick(after, None, true);
+        let kept = [
+            held.entries.len() - 1,
+            held.summaries.len(),
+            held.last_ok.len(),
+            held.held_since.len(),
+            held.called_ms.len(),
+        ];
+        assert!(kept.iter().all(|names| *names <= 1), "b alone: {kept:?}");
+        for name in ["a", "b", "c"] {
+            held.merge(&[entry(name, State::Active, u64::MAX, 9)], after);
+        }
+        assert_eq!(
+            (held.own().epoch, held.entries.len()),
+            (1, 2),
+            "a bad epoch"
+        );
+        assert_eq!(held.entry("b").map(|other| other.epoch), Some(1));
+    }
+
+    /// **M14**: the ages are on the steady clock; the times that other
+    /// servers compare with stamps are on the wall clock.
+    #[test]
+    fn m14_a_clock_correction_moves_no_age() {
+        for step in [-600_000, 600_000] {
+            let mut held = heard_at_t("a", &["a", "b", "c"]);
+            held.set_wall(START_MS + step, START_MS);
+            let at = START_MS + 4_000;
+            held.tick(at, None, true);
+            assert_eq!(held.ready_reason(at), None, "{step}");
+            assert!(held.view().fresh(at), "{step}");
+            assert_eq!(
+                held.remove_stopped("c", at),
+                Err(Removal::Answering {
+                    retry_at_ms: START_MS + step + 10_000
+                })
+            );
+            let at = START_MS + 12_000;
+            held.remove_stopped("c", at).expect("silent for 12 s");
+            let gone = held.entry("c").expect("c");
+            assert_eq!(gone.removed_ms, Some(at + step));
+            assert_eq!(held.view().floor_ms, at + step + 60_000);
+            // It expires 16 min later, whatever the wall clock said before.
+            let life = Timings::production().tombstone_ms;
+            held.tick(at + life - 1, None, true);
+            assert!(held.entry("c").is_some(), "{step}");
+            held.tick(at + life, None, true);
+            assert!(held.entry("c").is_none(), "{step}");
+        }
     }
 
     /// A view from `me`'s side over `members` (`(name, build)`), each

@@ -3,7 +3,7 @@
 //! ([`crate::members`]), spread by one call that carries it both ways.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -338,6 +338,10 @@ struct Seams {
     pulls_off: AtomicBool,
     frozen: AtomicBool,
     drop_replies: Mutex<HashSet<String>>,
+    /// Added to the wall clock.
+    wall_step_ms: AtomicI64,
+    /// Added to the steady clock.
+    steady_ahead_ms: AtomicI64,
     on_view: Mutex<Option<ViewHook>>,
     on_request_view: Mutex<Option<RequestHook>>,
     /// Kept only once [`Peers::received`] has been read.
@@ -367,6 +371,16 @@ pub struct Peers {
     /// Issue #946: set once the first [`Peers::round`] has returned.
     first_round_done: AtomicBool,
     first_round: tokio::sync::Notify,
+}
+
+/// The wall clock as this process first read it, plus the time since: a
+/// correction of the system time does not move it. The ages of the other
+/// members' answers and calls are on this clock: [`Peers::now_ms`].
+fn steady_ms() -> i64 {
+    static FIRST: std::sync::LazyLock<(Instant, i64)> =
+        std::sync::LazyLock::new(|| (Instant::now(), wall_ms()));
+    let (first, wall) = *FIRST;
+    wall.saturating_add(i64::try_from(first.elapsed().as_millis()).unwrap_or(i64::MAX))
 }
 
 fn wall_ms() -> i64 {
@@ -501,6 +515,18 @@ impl Peers {
         result
     }
 
+    /// Now, on the clock that every age of a member is measured on: a
+    /// correction of the system time does not move it. It is the `now_ms`
+    /// of each method of the map and of a [`View`].
+    pub fn now_ms(&self) -> i64 {
+        steady_ms().saturating_add(self.seams.steady_ahead_ms.load(Ordering::SeqCst))
+    }
+
+    /// The wall clock, for the times other servers compare with stamps.
+    fn wall_ms(&self) -> i64 {
+        wall_ms().saturating_add(self.seams.wall_step_ms.load(Ordering::SeqCst))
+    }
+
     fn base(&self, addr: &str) -> String {
         format!("{}://{addr}", self.scheme)
     }
@@ -542,7 +568,7 @@ impl Peers {
         // two reads is in the store's newest stamp.
         let drained = (self.drained)();
         let newest = self.store.as_ref().and_then(|s| s.newest_ms());
-        let now = wall_ms();
+        let now = self.wall_ms();
         let became_left = self.mutate(|members| {
             let was = members.own().state;
             members.tick(now, newest, drained);
@@ -614,7 +640,7 @@ impl Peers {
             Err(_) => CallResult::Timeout,
             Ok(Err(MembersFailure::Result(result))) => result,
             Ok(Ok(reply)) => {
-                let now = wall_ms();
+                let now = self.wall_ms();
                 if self.seams.frozen.load(Ordering::SeqCst) {
                     self.mutate(|m| m.record_reply(&reply, now));
                 } else {
@@ -708,7 +734,7 @@ impl Peers {
                 call.members.iter().map(|e| e.name.clone()).collect(),
             ));
         }
-        let now = wall_ms();
+        let now = self.wall_ms();
         let (members, changed) = if self.seams.frozen.load(Ordering::SeqCst) {
             (self.members.lock().expect("member map").entries(), false)
         } else {
@@ -746,7 +772,7 @@ impl Peers {
 
     /// `POST /peer/v1/members/leave`: this server begins leaving.
     pub fn handle_leave(&self) -> LeaveAnswer {
-        let now = wall_ms();
+        let now = self.wall_ms();
         match self.mutate(|m| m.begin_leave(now)) {
             Ok(_) => {
                 self.wake.notify_one();
@@ -771,7 +797,7 @@ impl Peers {
             Some(n) if n == self.me => return self.handle_leave(),
             Some(n) => n,
         };
-        let now = wall_ms();
+        let now = self.wall_ms();
         match self.mutate(|m| m.remove_stopped(name, now)) {
             Ok(()) => {
                 self.send_to_members("").await;
@@ -1233,6 +1259,19 @@ impl Peers {
         }
     }
 
+    /// TEST SEAM: the wall clock is set forward by `step_ms`, or back.
+    #[doc(hidden)]
+    pub fn step_wall(&self, step_ms: i64) {
+        self.seams.wall_step_ms.store(step_ms, Ordering::SeqCst);
+    }
+
+    /// TEST SEAM: this process started `ms` before the system clock was set
+    /// back by as much, or forward when negative. Call before the first call.
+    #[doc(hidden)]
+    pub fn steady_ahead(&self, ms: i64) {
+        self.seams.steady_ahead_ms.store(ms, Ordering::SeqCst);
+    }
+
     /// TEST SEAM: `hook` is called with every new view.
     #[doc(hidden)]
     pub fn on_view(&self, hook: Arc<dyn Fn(&View) + Send + Sync>) {
@@ -1256,7 +1295,7 @@ impl Peers {
     /// TEST SEAM: marks `name` `left` at once.
     #[doc(hidden)]
     pub fn force_left(&self, name: &str) {
-        let now = wall_ms();
+        let now = self.wall_ms();
         self.mutate(|m| m.force_left(name, now));
     }
 }
