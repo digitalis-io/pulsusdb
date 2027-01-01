@@ -11,7 +11,6 @@
 //! part's place and its reader are taken. A request that goes on gets the
 //! place back, and has it until the part's row stands.
 
-use std::fs::File;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -26,8 +25,9 @@ use pulsus_costql::part::encode::line_columns;
 use pulsus_costql::part::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
-use super::places::{Place, Room};
+use super::places::Place;
 use super::receive::{Destination, now};
+use super::spool::Kept;
 
 /// What the thread hands to the task.
 enum Piece {
@@ -49,7 +49,7 @@ pub(super) async fn store_lines(
     to: &Destination,
     plan: Plan,
     place: Place,
-    spooled: (File, Room),
+    kept: Kept,
     turn: OwnedSemaphorePermit,
 ) -> Result<(PartSummary, Place), CostError> {
     let (answer, answered) = oneshot::channel();
@@ -62,7 +62,7 @@ pub(super) async fn store_lines(
     };
     tokio::spawn(async move {
         let _turn = turn;
-        inserts.run(plan, place, spooled, answer).await;
+        inserts.run(plan, place, kept, answer).await;
     });
     match answered.await {
         Ok(read) => read,
@@ -103,9 +103,10 @@ struct Inserts {
 type Answer = oneshot::Sender<Result<(PartSummary, Place), CostError>>;
 
 impl Inserts {
-    async fn run(self, plan: Plan, place: Place, (file, room): (File, Room), mut answer: Answer) {
+    async fn run(self, plan: Plan, place: Place, kept: Kept, mut answer: Answer) {
         let (sink, mut pieces) = mpsc::channel(1);
         let reader = tokio::task::spawn_blocking(move || {
+            let Kept { file, room } = kept;
             let read = read_part(file, &plan, &mut Pieces(sink));
             drop(room);
             read

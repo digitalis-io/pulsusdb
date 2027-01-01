@@ -1,7 +1,7 @@
 //! A part's body, as it arrives, into a file without a name.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Seek};
+use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,21 +9,26 @@ use axum::body::{Body, Bytes};
 use futures::StreamExt;
 use pulsus_costql::errors::CostError;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
 use super::places::Room;
 
 /// A part that has arrived whole.
 pub(super) struct Spooled {
-    /// At its beginning. Closed before its room is given back.
-    pub(super) file: File,
-    pub(super) room: Room,
+    /// At its beginning.
+    pub(super) kept: Kept,
     /// The body's SHA-256, in hex digits.
     pub(super) sha256: String,
     pub(super) bytes: u64,
     /// When its sender has to have its answer.
     pub(super) answer_by: Instant,
+}
+
+/// An open file and its room on the disk, which goes wherever the file goes:
+/// the fields are dropped in this order, so the file is closed first.
+pub(super) struct Kept {
+    pub(super) file: File,
+    pub(super) room: Room,
 }
 
 /// How long a body may take, and how long it may be.
@@ -55,13 +60,12 @@ pub(super) async fn spool(
     let whole_by: Deadline = (arrival.whole_by, NOT_ARRIVED);
     let directory = directory.to_owned();
     let path = directory.join(name);
-    let opened = tokio::task::spawn_blocking(move || {
+    let mut kept = on_disk(whole_by, move || {
         std::fs::create_dir_all(directory)?;
-        unnamed_file(&path)
-    });
-    let opened = in_time(whole_by, opened).await?;
-    let opened = opened.unwrap_or_else(|ended| Err(ended.into()));
-    let mut file = tokio::fs::File::from_std(opened.map_err(not_written)?);
+        let file = unnamed_file(&path)?;
+        Ok(Kept { file, room })
+    })
+    .await?;
     let mut chunks = body.into_data_stream();
     let mut digest = Sha256::new();
     let mut bytes: u64 = 0;
@@ -74,23 +78,30 @@ pub(super) async fn spool(
         }
         digest.update(&chunk);
         // This may be the last chunk: nobody knows yet.
-        let written = in_time(
-            whole_by.min((answer_by, NOT_STORED)),
-            file.write_all(&chunk),
-        );
-        written.await?.map_err(not_written)?;
+        kept = on_disk(whole_by.min((answer_by, NOT_STORED)), move || {
+            kept.file.write_all(&chunk)?;
+            Ok(kept)
+        })
+        .await?;
     }
-    let written = in_time((answer_by, NOT_STORED), file.flush());
-    written.await?.map_err(not_written)?;
-    let mut file = file.into_std().await;
-    file.rewind().map_err(not_written)?;
+    kept.file.rewind().map_err(not_written)?;
     Ok(Spooled {
-        file,
-        room,
+        kept,
         sha256: format!("{:x}", digest.finalize()),
         bytes,
         answer_by,
     })
+}
+
+/// What `step` answers, unless its deadline passes first: then it goes on,
+/// and what it was given is there until it has ended.
+async fn on_disk<Done: Send + 'static>(
+    deadline: Deadline,
+    step: impl FnOnce() -> io::Result<Done> + Send + 'static,
+) -> Result<Done, CostError> {
+    let done = in_time(deadline, tokio::task::spawn_blocking(step)).await?;
+    done.unwrap_or_else(|ended| Err(ended.into()))
+        .map_err(not_written)
 }
 
 /// What `step` answers, unless its deadline passes first.

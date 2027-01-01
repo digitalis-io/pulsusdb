@@ -180,8 +180,7 @@ impl Intake {
             stores_lines: sent.delivery.validates.is_none(),
         };
         let Spooled {
-            file,
-            room,
+            kept,
             sha256,
             bytes,
             ..
@@ -191,7 +190,7 @@ impl Intake {
         };
         let began = Instant::now();
         // The tenant has its place until the part's row stands.
-        let (read, _place) = store_lines(to, plan, place, (file, room), turn).await?;
+        let (read, _place) = store_lines(to, plan, place, kept, turn).await?;
         let row = part_row(&sent, sha256, bytes, &read)?;
         tracing::info!(
             import = %sent.id,
