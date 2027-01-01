@@ -327,7 +327,9 @@ pub trait Counted: ChRow {
 
     /// Whether each of its rows counts, by the module's rule.
     fn is_confirmed(&self, insert_quorum: u64) -> bool {
-        true
+        let needed = self.servers().max(insert_quorum);
+        self.rows()
+            .all(|row| row.claims == 0 || (row.claims == 1 && row.holders >= needed))
     }
 }
 

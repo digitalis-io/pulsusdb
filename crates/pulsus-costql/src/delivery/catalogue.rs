@@ -3,13 +3,14 @@
 use clickhouse::Row;
 use clickhouse::types::Int256;
 use pulsus_catalogue::claim::{
-    self, CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
+    self, CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Standing,
+    Statement, TENANT, confirmed,
 };
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
 use super::ImportId;
-use super::import::{Failure, ImportState};
+use super::import::{EXPIRED, Failure, ImportState};
 
 const IDENTITY: KeyColumn = KeyColumn {
     column: "identity",
@@ -22,6 +23,9 @@ const ATTEMPT: KeyColumn = KeyColumn {
     parameter: "attempt",
     kind: "UInt32",
 };
+
+/// The step that commits an import, or says that it has expired.
+const FIRST_STEP: u32 = 1;
 
 /// A UUID as ClickHouse's `UUID` is sent: its upper and its lower half.
 pub type Uuid = (u64, u64);
@@ -295,7 +299,11 @@ struct AttemptRead {
 
 impl Counted for AttemptRead {
     fn rows(&self) -> impl Iterator<Item = Copies> {
-        [Copies::new(self.import_claims, self.import_holders)].into_iter()
+        [
+            Copies::new(self.import_claims, self.import_holders),
+            Copies::new(self.step_claims, self.step_holders),
+        ]
+        .into_iter()
     }
 
     fn servers(&self) -> u64 {
@@ -303,7 +311,17 @@ impl Counted for AttemptRead {
     }
 }
 
-const IMPORT_ATTEMPTS: &str = "";
+const IMPORT_ATTEMPTS: &str = "\
+SELECT attempt, import, import_claims, import_holders, first_step, step_claims, step_holders, {servers} AS servers
+FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, created_at)) AS import,
+             uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
+      FROM {all_servers:cost_imports}
+      WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt) AS imports
+LEFT JOIN (SELECT attempt, any(outcome) AS first_step, uniqExact(claim_id) AS step_claims, uniqExact(hostName()) AS step_holders
+           FROM {all_servers:cost_import_steps}
+           WHERE tenant_id = {tenant:String} AND identity = {identity:String} AND step_number = 1 GROUP BY attempt) AS steps
+    USING (attempt)
+ORDER BY attempt";
 
 pub(crate) fn attempts_statement(
     tables: &CatalogueTables,
@@ -327,7 +345,23 @@ pub async fn import_attempts(
     tenant: &str,
     identity: &str,
 ) -> Result<Vec<Attempt>, ClaimError> {
-    Err(ClaimError::NotOnEveryServer)
+    let statement = attempts_statement(tables, tenant, identity);
+    let attempts = confirmed::<AttemptRead>(client, tables, &statement).await?;
+    let attempts = attempts.into_iter().map(|read| {
+        let (source_id, content_hash, content, quarantine_reason, created_at) = read.import;
+        Attempt {
+            attempt: read.attempt,
+            import: Import {
+                source_id,
+                content_hash,
+                content,
+                quarantine_reason,
+                created_at,
+            },
+            first_step: read.first_step,
+        }
+    });
+    Ok(attempts.collect())
 }
 
 /// Says of an import that has waited too long that it has expired, by
@@ -340,6 +374,21 @@ pub async fn expire_if_due(
     attempt: &mut Attempt,
     now: i64,
 ) -> Result<(), ClaimError> {
+    if !attempt.is_due_to_expire(now) {
+        return Ok(());
+    }
+    let step = StepRow {
+        tenant_id: tenant.to_owned(),
+        identity: identity.to_owned(),
+        attempt: attempt.attempt,
+        step_number: FIRST_STEP,
+        outcome: EXPIRED.to_owned(),
+        happened_at: now,
+        claim_id: claim::new_claim_id()?,
+    };
+    let (Standing::Ours(step) | Standing::Theirs(step)) =
+        claim::claim(client, tables, step).await?;
+    attempt.first_step = step.outcome;
     Ok(())
 }
 
@@ -398,7 +447,13 @@ impl Counted for HeldPart {
     }
 }
 
-const PARTS_HELD: &str = "";
+const PARTS_HELD: &str = "\
+SELECT part, any((row_count, batch_id, faults, faults_total)) AS held,
+       uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
+FROM {all_servers:cost_import_parts}
+WHERE tenant_id = {tenant:String} AND identity = {identity:String} AND attempt = {attempt:UInt32}
+GROUP BY part
+ORDER BY part";
 
 pub(crate) fn parts_statement(tables: &CatalogueTables, tenant: &str, id: &ImportId) -> Statement {
     Statement {
@@ -419,7 +474,7 @@ pub async fn parts_held(
     tenant: &str,
     id: &ImportId,
 ) -> Result<Vec<HeldPart>, ClaimError> {
-    Err(ClaimError::NotOnEveryServer)
+    confirmed(client, tables, &parts_statement(tables, tenant, id)).await
 }
 
 /// The newest production import of one source.
@@ -455,7 +510,21 @@ impl Counted for NewestImport {
     }
 }
 
-const NEWEST_IMPORTS: &str = "";
+const NEWEST_IMPORTS: &str = "\
+WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
+                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
+SELECT source_id, quarantine_reason, import_claims, import_holders, first_step, step_claims, step_holders, {servers} AS servers
+FROM (SELECT source_id, identity, attempt, any(quarantine_reason) AS quarantine_reason,
+             uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
+      FROM {all_servers:cost_imports}
+      WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+      GROUP BY source_id, identity, attempt) AS imports
+LEFT JOIN (SELECT identity, attempt, any(outcome) AS first_step, uniqExact(claim_id) AS step_claims, uniqExact(hostName()) AS step_holders
+           FROM {all_servers:cost_import_steps}
+           WHERE tenant_id = {tenant:String} AND step_number = 1 AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+           GROUP BY identity, attempt) AS steps
+    USING (identity, attempt)
+ORDER BY source_id";
 
 pub(crate) fn newest_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
     Statement {
@@ -471,7 +540,7 @@ pub async fn newest_imports(
     tables: &CatalogueTables,
     tenant: &str,
 ) -> Result<Vec<NewestImport>, ClaimError> {
-    Err(ClaimError::NotOnEveryServer)
+    confirmed(client, tables, &newest_statement(tables, tenant)).await
 }
 
 #[cfg(test)]
