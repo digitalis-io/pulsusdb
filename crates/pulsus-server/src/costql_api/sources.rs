@@ -15,7 +15,7 @@ use pulsus_costql::catalogue::{
 use pulsus_costql::errors::CostError;
 use pulsus_costql::source::{
     MAPPING_VERSION_RULE, MAX_MAPPING_VERSION, Manifest, Refusal, Registration, SOURCE_ID_RULE,
-    SentFields, is_source_id,
+    SentFields,
 };
 
 use crate::app::AppState;
@@ -64,7 +64,7 @@ pub(super) async fn register_manifest(
     request: CostRequest,
 ) -> Result<Response, Refused> {
     let source_id = request.path("source_id").to_owned();
-    if !is_source_id(&source_id) {
+    if !pulsus_model::is_identifier(source_id.as_bytes()) {
         return Err(Refusal::new("source_id", SOURCE_ID_RULE).into());
     }
     let mapping_version = path_version(request.path("mapping_version"))?;

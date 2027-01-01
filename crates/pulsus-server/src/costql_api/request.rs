@@ -19,7 +19,8 @@ use crate::{chconfig, middleware, prom_api, request_id};
 const MAX_BODY_BYTES: usize = 1 << 20;
 
 /// A request that has passed what all cost routes refuse, in this order: the
-/// login, `X-Pulsus-Explain: only`, the tenant, the body's size.
+/// login, `X-Pulsus-Explain: only`, the tenant, the body's size, a path that
+/// is not UTF-8.
 pub(super) struct CostRequest {
     pub(super) tenant: Tenant,
     pub(super) body: Bytes,
@@ -50,16 +51,15 @@ impl FromRequest<AppState> for CostRequest {
         let refused = |reason: CostError| Refused(reason).into_response();
         let tenant = pulsus_model::tenant_from_headers(request.headers())
             .map_err(|failure| refused(failure.into()))?;
-        let path = request
-            .extract_parts::<RawPathParams>()
+        let segments = request.extract_parts::<RawPathParams>().await;
+        let body = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
             .await
+            .map_err(|_| refused(CostError::BodyTooLarge))?;
+        let path = segments
             .map_err(|_| refused(Refusal::new("path", "must be UTF-8").into()))?
             .iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
-        let body = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES)
-            .await
-            .map_err(|_| refused(CostError::BodyTooLarge))?;
         Ok(CostRequest { tenant, body, path })
     }
 }
