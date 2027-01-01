@@ -939,7 +939,8 @@ mod tests {
             c1("13", 0),
         );
         // The offset of the `FROM` that `anchor` starts at.
-        let at = |s: &str, anchor: &str| s.find(anchor).unwrap_or_else(|| panic!("no `{anchor}`"));
+        let at =
+            |text: &str, anchor: &str| text.find(anchor).unwrap_or_else(|| panic!("no `{anchor}`"));
         let w3 = "unix_milli > 1764992500000 AND unix_milli <= 1765000000000";
         let moved = first(
             &first(

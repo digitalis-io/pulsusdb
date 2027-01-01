@@ -3517,12 +3517,14 @@ mod split_lookup {
     /// argument.
     #[tokio::test]
     async fn s3_10_name_less_series_are_held_as_the_base_holds_them() {
-        let lit = |k: u128| format!("'{}'", FP + 60_000 + k);
+        let lit = |series: u128| format!("'{}'", FP + 60_000 + series);
         let mut failures = Vec::new();
         for (case, meter) in nameless_cases() {
             let (got, sent) = phased(meter).await;
             eprintln!("S3-10 ({case}) {got:?}");
-            let holds = |s: &String, ks: &[u128]| ks.iter().all(|k| s.contains(&lit(*k)));
+            let holds = |text: &String, listed: &[u128]| {
+                listed.iter().all(|series| text.contains(&lit(*series)))
+            };
             let reached = match case {
                 "a" | "f" => sent.iter().any(|s| holds(s, &[0, 399])),
                 "b" => sent.iter().any(|s| holds(s, &[0])) && sent.iter().any(|s| holds(s, &[399])),
@@ -12260,9 +12262,10 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// that are not bucket ends.
                 #[test]
                 fn t9b5_2_many_level_nodes_hold_no_more() {
-                    let range = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
-                    let join =
-                        |k: usize| format!("sum(rate(m[12m]) / on(job) rate(n[12m])) * {}", k + 1);
+                    let range = |number: usize| format!("sum(rate(m[12m])) * {}", number + 1);
+                    let join = |number: usize| {
+                        format!("sum(rate(m[12m]) / on(job) rate(n[12m])) * {}", number + 1)
+                    };
                     let any = |node: usize| {
                         if node.is_multiple_of(2) {
                             range(node)
@@ -12640,10 +12643,11 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// comparison tells of each argument.
                 #[test]
                 fn t9b7_2_no_outcome_holds_more() {
-                    let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
-                    let looked = |k: usize| format!("max by (job) ({{job=\"x\"}}) * {}", k + 1);
-                    let level = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
-                    let range = |k: usize| format!("sum(rate(m[5m])) * {}", k + 1);
+                    let instant = |number: usize| format!("max by (job) (m) * {}", number + 1);
+                    let looked =
+                        |number: usize| format!("max by (job) ({{job=\"x\"}}) * {}", number + 1);
+                    let level = |number: usize| format!("sum(rate(m[12m])) * {}", number + 1);
+                    let range = |number: usize| format!("sum(rate(m[5m])) * {}", number + 1);
                     let join =
                         |k: usize| format!("sum(rate(m[5m]) / on(job) rate(n[5m])) * {}", k + 1);
                     let of = |count: usize, member: &dyn Fn(usize) -> String| {
