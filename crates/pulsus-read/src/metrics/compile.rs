@@ -1307,11 +1307,11 @@ mod tests {
     /// ```text
     ///   mutation                               query it turns eligible     case
     ///   answer a `quantile` of any number      quantile by (status) (2, m) 1
-    ///   accept ANY child, taking the plan's    max by (status) (abs(m))    2
+    ///   accept ANY child, taking the plan's    max by (status) (exp(m))    2
     ///     single selector
     /// ```
     ///
-    /// `abs(…)` is a non-selector child whose selector is still a plain
+    /// `exp(…)` is a non-selector child whose selector is still a plain
     /// INSTANT one, so the child check is the only thing declining it.
     ///
     /// The flag is ON in the configuration this test builds, so a decline
@@ -1324,8 +1324,8 @@ mod tests {
                 r#"{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"Aggregate(quantile)","how":"residual","why":"not_yet_lowered"}]}"#,
             ),
             (
-                "max by (status) (abs(http_requests_total{status=\"500\"}))",
-                r#"{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1,2]}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"MathFn(abs)","how":"residual","why":"not_yet_lowered"},{"i":2,"part":2,"stage":"Aggregate(max)","how":"residual","why":"not_yet_lowered"}]}"#,
+                "max by (status) (exp(http_requests_total{status=\"500\"}))",
+                r#"{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1,2]}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"MathFn(exp)","how":"residual","why":"not_yet_lowered"},{"i":2,"part":2,"stage":"Aggregate(max)","how":"residual","why":"not_yet_lowered"}]}"#,
             ),
         ];
         for (query, want) in cases {

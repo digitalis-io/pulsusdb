@@ -44,34 +44,34 @@ eo_stage	pushed_aggregate	raw instant push:1899	7286c17780a76016
 eo_statement	raw instant push:1899	7286c17780a76016	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b11c	tenant ''	-	-	ok	2
 sent	raw instant push:1895	47e4bcfd44dbb6b3	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-sent	raw range push:4873	789b52120f47bfa0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+sent	raw range push:4330	78af7fc33623f1bc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]}]
 stage	series_resolution	label cache: 4 matching series	
 stage	pushed_aggregate	raw instant push:1895	47e4bcfd44dbb6b3	max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)
 stage	series_resolution	label cache: 6 matching series	
-stage	pushed_aggregate	raw range push:4873	789b52120f47bfa0	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (6 rows)
+stage	pushed_aggregate	raw range push:4330	78af7fc33623f1bc	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (6 rows)
 explain_only	ok	undetermined ["node 21: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	pushed_aggregate	raw instant push:1895	47e4bcfd44dbb6b3
 eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	pushed_aggregate	raw range push:4873	789b52120f47bfa0
+eo_stage	pushed_aggregate	raw range push:4330	78af7fc33623f1bc
 eo_statement	raw instant push:1895	47e4bcfd44dbb6b3	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	raw range push:4873	789b52120f47bfa0	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	raw range push:4330	78af7fc33623f1bc	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b11c	tenant 't2'	-	-	ok	2
 sent	raw instant push:1899	7286c17780a76016	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-sent	raw range push:4877	e94107631cd56147	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+sent	raw range push:4334	f37df34739ff79b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]}]
 stage	series_resolution	label cache: 4 matching series	
 stage	pushed_aggregate	raw instant push:1899	7286c17780a76016	max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)
 stage	series_resolution	label cache: 7 matching series	
-stage	pushed_aggregate	raw range push:4877	e94107631cd56147	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (7 rows)
+stage	pushed_aggregate	raw range push:4334	f37df34739ff79b1	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (7 rows)
 explain_only	ok	undetermined ["node 21: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	pushed_aggregate	raw instant push:1899	7286c17780a76016
 eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	pushed_aggregate	raw range push:4877	e94107631cd56147
+eo_stage	pushed_aggregate	raw range push:4334	f37df34739ff79b1
 eo_statement	raw instant push:1899	7286c17780a76016	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	raw range push:4877	e94107631cd56147	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	raw range push:4334	f37df34739ff79b1	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === cut	b11i	tenant ''	-	-	ok	4
 sent	raw instant push:1895	47e4bcfd44dbb6b3	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]}]
@@ -766,34 +766,34 @@ eo_stage	pushed_aggregate	raw instant push:1899	7286c17780a76016
 eo_statement	raw instant push:1899	7286c17780a76016	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b11c	tenant ''	-	-	ok	2
 sent	raw instant push:1895	47e4bcfd44dbb6b3	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-sent	raw range push:4873	789b52120f47bfa0	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+sent	raw range push:4330	78af7fc33623f1bc	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]}]
 stage	series_resolution	label cache: 4 matching series	
 stage	pushed_aggregate	raw instant push:1895	47e4bcfd44dbb6b3	max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)
 stage	series_resolution	label cache: 6 matching series	
-stage	pushed_aggregate	raw range push:4873	789b52120f47bfa0	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (6 rows)
+stage	pushed_aggregate	raw range push:4330	78af7fc33623f1bc	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (6 rows)
 explain_only	ok	undetermined ["node 21: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	pushed_aggregate	raw instant push:1895	47e4bcfd44dbb6b3
 eo_stage	series_resolution	label cache: 6 matching series
-eo_stage	pushed_aggregate	raw range push:4873	789b52120f47bfa0
+eo_stage	pushed_aggregate	raw range push:4330	78af7fc33623f1bc
 eo_statement	raw instant push:1895	47e4bcfd44dbb6b3	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	raw range push:4873	789b52120f47bfa0	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	raw range push:4330	78af7fc33623f1bc	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b11c	tenant 't2'	-	-	ok	2
 sent	raw instant push:1899	7286c17780a76016	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
-sent	raw range push:4877	e94107631cd56147	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+sent	raw range push:4334	f37df34739ff79b1	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]}]
 stage	series_resolution	label cache: 4 matching series	
 stage	pushed_aggregate	raw instant push:1899	7286c17780a76016	max by (job); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows)
 stage	series_resolution	label cache: 7 matching series	
-stage	pushed_aggregate	raw range push:4877	e94107631cd56147	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (7 rows)
+stage	pushed_aggregate	raw range push:4334	f37df34739ff79b1	sum; rate[3h]; the series are sent beside the statement as an external table: ids_lhs (7 rows)
 explain_only	ok	undetermined ["node 21: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	pushed_aggregate	raw instant push:1899	7286c17780a76016
 eo_stage	series_resolution	label cache: 7 matching series
-eo_stage	pushed_aggregate	raw range push:4877	e94107631cd56147
+eo_stage	pushed_aggregate	raw range push:4334	f37df34739ff79b1
 eo_statement	raw instant push:1899	7286c17780a76016	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
-eo_statement	raw range push:4877	e94107631cd56147	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
+eo_statement	raw range push:4334	f37df34739ff79b1	fallback_to_stale_replicas_for_distributed_queries=1,max_replica_delay_for_distributed_queries=5,prefer_localhost_replica=1
 === full	b11i	tenant ''	-	-	ok	4
 sent	raw instant push:1895	47e4bcfd44dbb6b3	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 explain	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"Aggregate(max)","how":"lowered","fidelity":"wider"}]}]

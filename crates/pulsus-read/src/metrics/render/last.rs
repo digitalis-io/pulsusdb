@@ -594,7 +594,12 @@ mod tests {
             bool_modifier: false,
             drops_name: false,
         };
-        ScalarSteps::of(vec![step(JoinOp::Gt, 0.01), step(JoinOp::Mul, 8.)])
+        ScalarSteps::of(
+            vec![step(JoinOp::Gt, 0.01), step(JoinOp::Mul, 8.)]
+                .into_iter()
+                .map(crate::metrics::grouped::ValueStep::Number)
+                .collect(),
+        )
     }
 
     const FORMS: [At; 5] = [

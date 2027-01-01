@@ -313,6 +313,9 @@ pub struct GridFn {
     /// Whether it compares its samples' bits, so that `-0` is given to it as
     /// the `0` it is equal to.
     pub compares_bits: bool,
+    /// Whether its last digits can be others than the evaluator's
+    /// (`docs/api.md` §3.6).
+    close: bool,
 }
 
 /// A range function as the plan names it.
@@ -390,6 +393,13 @@ static GRID_FNS: [GridFn; 16] = {
             name,
             parameter: Parameter::None,
             compares_bits: false,
+            close: false,
+        }
+    }
+    const fn close(func: GridFn) -> GridFn {
+        GridFn {
+            close: true,
+            ..func
         }
     }
     [
@@ -421,27 +431,31 @@ static GRID_FNS: [GridFn; 16] = {
         },
         entry(Windowed::Over(OverTimeFn::Resets), "resets", "Resets"),
         entry(Windowed::Over(OverTimeFn::Idelta), "idelta", "InstantDelta"),
-        entry(Windowed::Over(OverTimeFn::Avg), "avg_over_time", "Avg"),
-        entry(
+        close(entry(
+            Windowed::Over(OverTimeFn::Avg),
+            "avg_over_time",
+            "Avg",
+        )),
+        close(entry(
             Windowed::Over(OverTimeFn::Stddev),
             "stddev_over_time",
             "Stddev",
-        ),
-        entry(
+        )),
+        close(entry(
             Windowed::Over(OverTimeFn::Stdvar),
             "stdvar_over_time",
             "Stdvar",
-        ),
-        entry(Windowed::Range(RangeFn::Delta), "delta", "Delta"),
-        entry(Windowed::Over(OverTimeFn::Deriv), "deriv", "Deriv"),
-        GridFn {
+        )),
+        close(entry(Windowed::Range(RangeFn::Delta), "delta", "Delta")),
+        close(entry(Windowed::Over(OverTimeFn::Deriv), "deriv", "Deriv")),
+        close(GridFn {
             parameter: Parameter::Seconds,
             ..entry(
                 Windowed::With(OverTimeParamFn::PredictLinear),
                 "predict_linear",
                 "PredictLinear",
             )
-        },
+        }),
     ]
 };
 
@@ -461,6 +475,11 @@ impl LeafValue {
             LeafValue::LastReading => None,
             LeafValue::Window(func) => Some(func),
         }
+    }
+
+    /// Whether its last digits can be others than the evaluator's.
+    fn close(self) -> bool {
+        matches!(self, LeafValue::Window(PushedRangeFn::Grid(call)) if call.func.close)
     }
 
     /// Whether its leaf applies the aggregate's numbers, to each reading; the
@@ -616,37 +635,256 @@ fn told_fold(op: OverGroup, grouping: Option<&Grouping>) -> String {
 pub struct JoinShape {
     pub op: OverGroup,
     pub grouping: Option<Grouping>,
-    /// The numbers applied to a result.
-    pub steps: ScalarSteps,
-    /// The operator as the query has it: what it is called, and whether it
-    /// takes the type and the unit from its result.
-    pub operator: pulsus_promql::BinOp,
-    /// The same as the statement computes it.
-    pub bin: JoinOp,
-    pub bool_modifier: bool,
-    pub lhs: Leaf,
-    pub rhs: Leaf,
+    /// What it reads, in written order, at most [`MOST_INPUTS`].
+    pub inputs: Vec<Leaf>,
+    /// What is made of them.
+    pub result: Combined,
     /// Part 5: `None` for the default matching (S3b); the node's `on`,
     /// `ignoring` and `group_*` otherwise (S3c).
     pub matching: Option<MatchSpec>,
 }
 
-impl JoinShape {
-    /// Issue #989 step 9b-3: the operands in the order a join's sides are
-    /// listed, staged and rendered in: left, then right.
-    pub fn sides(&self) -> [&Leaf; 2] {
-        [&self.lhs, &self.rhs]
+/// How many selectors one aggregate reads at most: a bit each in the table
+/// of its series.
+pub const MOST_INPUTS: usize = 8;
+
+/// Two results made one, and the steps applied to it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Combined {
+    pub by: Combine,
+    pub sides: [Term; 2],
+    pub steps: ScalarSteps,
+}
+
+/// A side of a [`Combined`]: a selector's value, by its place among
+/// [`JoinShape::inputs`], or another result.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Term {
+    Input(usize),
+    Result(Box<Combined>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Combine {
+    Operator {
+        /// As the query has it: what it is called, and whether it takes the
+        /// type and the unit from its result.
+        named: pulsus_promql::BinOp,
+        /// As the statement computes it.
+        written: JoinOp,
+        bool_modifier: bool,
+    },
+    Set(pulsus_promql::plan::SetOp),
+}
+
+impl Term {
+    /// Whether it can have a value of a match, `there` being the inputs, a
+    /// bit each, with a series in it.
+    fn can(&self, there: u8) -> bool {
+        match self {
+            Term::Input(at) => there >> at & 1 == 1,
+            Term::Result(result) => result.can(there),
+        }
     }
 
-    /// Issue #989 step P7b: the node's grid: that of its first side that is
-    /// not pinned, or, when both are, of its first.
-    pub fn grid(&self) -> Grid {
-        let (lhs, rhs) = (self.lhs.grid, self.rhs.grid);
-        if lhs.is_pinned() && !rhs.is_pinned() {
-            rhs
-        } else {
-            lhs
+    /// The inputs, a bit each, whose series its results can be.
+    fn leads(&self) -> u8 {
+        match self {
+            Term::Input(at) => 1 << at,
+            Term::Result(result) => result.leads(),
         }
+    }
+
+    fn told(&self) -> String {
+        match self {
+            Term::Input(at) => (at + 1).to_string(),
+            Term::Result(result) => format!("({}{})", result.steps.told(), result.told()),
+        }
+    }
+}
+
+impl Combined {
+    /// Tests only: two inputs under `written`, kept while the tests run.
+    #[cfg(test)]
+    pub(super) fn for_test(
+        written: JoinOp,
+        bool_modifier: bool,
+        steps: ScalarSteps,
+    ) -> &'static Self {
+        Box::leak(Box::new(Combined {
+            by: Combine::Operator {
+                named: pulsus_promql::BinOp::Add,
+                written,
+                bool_modifier,
+            },
+            sides: [Term::Input(0), Term::Input(1)],
+            steps,
+        }))
+    }
+
+    pub fn can(&self, there: u8) -> bool {
+        let (left, right) = (self.sides[0].can(there), self.sides[1].can(there));
+        let has = self.by.has();
+        (has.left_alone && left) || (has.right_alone && right) || (has.both && left && right)
+    }
+
+    /// Where the right side alone gives a result, it is that side's series;
+    /// any other is the left's.
+    pub fn leads(&self) -> u8 {
+        let [left, right] = &self.sides;
+        match self.by.has().right_alone {
+            true => left.leads() | right.leads(),
+            false => left.leads(),
+        }
+    }
+
+    /// Whether `test` holds of it or of a result inside it.
+    pub fn any(&self, test: &impl Fn(&Combine) -> bool) -> bool {
+        test(&self.by)
+            || self.sides.iter().any(|side| match side {
+                Term::Input(_) => false,
+                Term::Result(result) => result.any(test),
+            })
+    }
+
+    /// Whether some input can be missing where a result is.
+    pub fn has_sets(&self) -> bool {
+        self.any(&|by| matches!(by, Combine::Set(_)))
+    }
+
+    fn told(&self) -> String {
+        let [left, right] = &self.sides;
+        format!("{} {} {}", left.told(), self.by.told(), right.told())
+    }
+}
+
+/// At which steps of a match there is a result: where only the left side has a
+/// value, only the right, or both.
+#[derive(Debug, Clone, Copy)]
+pub struct Has {
+    pub left_alone: bool,
+    pub right_alone: bool,
+    pub both: bool,
+}
+
+impl Combine {
+    /// The one owner of what an operator needs: the numbering and the
+    /// statement both ask it. A result of a set operator is the left side's
+    /// value and series, or the right's where that stands alone.
+    pub fn has(&self) -> Has {
+        use pulsus_promql::plan::SetOp;
+        let (left_alone, right_alone, both) = match self {
+            Combine::Operator { .. } | Combine::Set(SetOp::And) => (false, false, true),
+            Combine::Set(SetOp::Or) => (true, true, true),
+            Combine::Set(SetOp::Unless) => (true, false, false),
+        };
+        Has {
+            left_alone,
+            right_alone,
+            both,
+        }
+    }
+
+    pub fn changes_metric_schema(&self) -> bool {
+        matches!(self, Combine::Operator { named, .. } if named.changes_metric_schema())
+    }
+
+    fn told(&self) -> String {
+        use pulsus_promql::plan::SetOp;
+        match self {
+            Combine::Operator {
+                named,
+                bool_modifier,
+                ..
+            } => {
+                let modifier = if *bool_modifier { " bool" } else { "" };
+                format!("{}{modifier}", named.item_type_str())
+            }
+            Combine::Set(SetOp::And) => "and".to_string(),
+            Combine::Set(SetOp::Or) => "or".to_string(),
+            Combine::Set(SetOp::Unless) => "unless".to_string(),
+        }
+    }
+}
+
+/// Step P8c: the one rule for a value whose last digits can be others than
+/// the evaluator's. It may be added, scaled and held to a bound, for then only
+/// last digits can differ. No function that [`jumps`](ValueFn::jumps) is given
+/// one, for a whole unit could; nor, in a node that is `strict`, is it compared
+/// or ranked by, for another series could be the answer.
+struct Close {
+    strict: bool,
+}
+
+impl Close {
+    /// Whether a value is close once `steps` are applied to it, or `None`
+    /// where one of them decides by it.
+    fn after(&self, close: bool, steps: &ScalarSteps) -> Option<bool> {
+        let decides = |step: &ValueStep| match step {
+            ValueStep::Number(step) => self.strict && step.op.is_cmp(),
+            ValueStep::Function(func) => func.jumps(),
+        };
+        (!close || !steps.iter().any(decides)).then_some(close)
+    }
+
+    fn result(&self, result: &Combined, inputs: &[bool]) -> Option<bool> {
+        let mut close = false;
+        for side in &result.sides {
+            close |= match side {
+                Term::Input(at) => inputs[*at],
+                Term::Result(inner) => self.result(inner, inputs)?,
+            };
+        }
+        let compares = matches!(result.by, Combine::Operator { written, .. } if written.is_cmp());
+        if close && self.strict && compares {
+            return None;
+        }
+        self.after(close, &result.steps)
+    }
+}
+
+/// Whether an aggregate over `inputs`, or over the `result` of them, is more
+/// than one over a selector or a pair with numbers: a function is applied in
+/// it, or it has a third input or a set operator.
+pub fn is_general(inputs: &[Leaf], result: Option<&Combined>) -> bool {
+    let steps = inputs.iter().map(|leaf| &leaf.steps);
+    let mut steps = steps.chain(result.map(|result| &result.steps));
+    let longer = result.is_some_and(|result| inputs.len() > 2 || result.has_sets());
+    longer || steps.any(ScalarSteps::has_functions)
+}
+
+/// Whether the answer of `op` over `inputs`, or over the `result` of them,
+/// would turn on a last digit. A number compared with one selector or a pair,
+/// a comparison of the two and a pick over either are let be: `docs/api.md`
+/// §3.6 says what they do.
+pub fn turns_on_last_digits(op: OverGroup, inputs: &[Leaf], result: Option<&Combined>) -> bool {
+    let rule = Close {
+        strict: is_general(inputs, result),
+    };
+    let close: Option<Vec<bool>> = inputs
+        .iter()
+        .map(|leaf| rule.after(leaf.value.close(), &leaf.steps))
+        .collect();
+    let close = close.and_then(|close| match result {
+        Some(result) => rule.result(result, &close),
+        None => Some(close[0]),
+    });
+    let ranks = op.pick().is_some_and(|pick| pick.by != PickBy::First);
+    close.is_none_or(|close| close && rule.strict && ranks)
+}
+
+impl JoinShape {
+    /// Issue #989 step P7b: the node's grid: that of its first input that is
+    /// not pinned, or, when all are, of its first.
+    pub fn grid(&self) -> Grid {
+        let mut grids = self.inputs.iter().map(|input| input.grid);
+        let moves = grids.find(|grid| !grid.is_pinned());
+        moves.unwrap_or(self.inputs[0].grid)
+    }
+
+    /// Whether it is two inputs under one operator, whose matching can be any.
+    pub fn is_pair(&self) -> bool {
+        self.inputs.len() == 2 && !self.result.has_sets()
     }
 
     /// Whether its matching is `on` its labels or ignores them; the default
@@ -671,30 +909,43 @@ impl JoinShape {
     /// The metric's name its results have, each side being one metric's.
     pub fn result_name(&self) -> Option<String> {
         let (matched_by, copied) = (self.matched_by(), self.copied());
-        let names = self.sides().map(|side| side.metric_name.as_deref());
-        let (many, one) = (names[self.many_at()], names[1 - self.many_at()]);
-        pulsus_promql::pair_name(self.operator, matched_by, copied, many, one).map(str::to_string)
+        let Combine::Operator { named, .. } = self.result.by else {
+            return None;
+        };
+        let name = |at: usize| self.inputs[at].metric_name.as_deref();
+        let (many, one) = (name(self.many_at()), name(1 - self.many_at()));
+        pulsus_promql::pair_name(named, matched_by, copied, many, one).map(str::to_string)
     }
 
     /// Whether its results' names are no part of its answer.
     pub fn drops_name(&self) -> bool {
-        self.bool_modifier || self.steps.drops_name()
+        let bool_modifier = matches!(
+            self.result.by,
+            Combine::Operator {
+                bool_modifier: true,
+                ..
+            }
+        );
+        bool_modifier || self.result.steps.drops_name()
     }
 
     /// The stages of its statement, as its explain entry begins with them,
     /// the last worked out first, then each side.
     pub fn stages(&self) -> String {
         let fold = told_fold(self.op, self.grouping.as_ref());
-        let modifier = if self.bool_modifier { " bool" } else { "" };
         let matching = self
             .matching
             .as_ref()
             .map_or_else(String::new, MatchSpec::told);
-        let [left, right] = self.sides().map(Leaf::told);
+        let by = match self.is_pair() {
+            true => self.result.by.told(),
+            false => self.result.told(),
+        };
+        let inputs: Vec<String> = self.inputs.iter().map(Leaf::told).collect();
         format!(
-            "{fold}; {}{}{modifier}{matching}; {left}; {right}",
-            self.steps.told(),
-            self.operator.item_type_str()
+            "{fold}; {}{by}{matching}; {}",
+            self.result.steps.told(),
+            inputs.join("; ")
         )
     }
 }
@@ -820,17 +1071,137 @@ pub struct ScalarStep {
     pub drops_name: bool,
 }
 
+/// One thing applied to a value inside an aggregate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueStep {
+    Number(ScalarStep),
+    /// The evaluator drops the series' name for each.
+    Function(ValueFn),
+}
+
+/// The functions of one value the database computes to the last bit.
+/// [`ValueFn::of`] is the one owner of which they are, and
+/// `render::grouped`'s `function_value` of the SQL each is written as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ValueFn {
+    Abs,
+    Ceil,
+    Floor,
+    Sqrt,
+    Sgn,
+    Deg,
+    Rad,
+    /// To the nearest multiple of the number.
+    Round(f64),
+    /// `clamp_min`.
+    AtLeast(f64),
+    /// `clamp_max`.
+    AtMost(f64),
+}
+
+impl ValueFn {
+    /// Whether two values that differ in their last digits can give two that
+    /// differ by more: `sqrt` gives NaN just under 0.
+    fn jumps(self) -> bool {
+        match self {
+            ValueFn::Ceil | ValueFn::Floor | ValueFn::Round(_) | ValueFn::Sgn | ValueFn::Sqrt => {
+                true
+            }
+            ValueFn::Abs
+            | ValueFn::Deg
+            | ValueFn::Rad
+            | ValueFn::AtLeast(_)
+            | ValueFn::AtMost(_) => false,
+        }
+    }
+
+    /// The steps `func` over a value is, in the order they are applied, or
+    /// `None` where the evaluator must answer: a function whose last digits
+    /// ClickHouse gives otherwise, a number not known beforehand or not
+    /// finite, or `clamp` with its bounds the wrong way round.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn of(func: pulsus_promql::MathFn, args: &[Box<PlanExpr>]) -> Option<Vec<ValueFn>> {
+        use pulsus_promql::MathFn;
+        let number = |at: usize| {
+            let number = constant_of(args.get(at)?)?;
+            let kept = number.is_finite() && !(number == 0. && number.is_sign_negative());
+            kept.then_some(number)
+        };
+        Some(vec![match func {
+            MathFn::Abs => ValueFn::Abs,
+            MathFn::Ceil => ValueFn::Ceil,
+            MathFn::Floor => ValueFn::Floor,
+            MathFn::Sqrt => ValueFn::Sqrt,
+            MathFn::Sgn => ValueFn::Sgn,
+            MathFn::Deg => ValueFn::Deg,
+            MathFn::Rad => ValueFn::Rad,
+            MathFn::Round => ValueFn::Round(number(0)?),
+            MathFn::ClampMin => ValueFn::AtLeast(number(0)?),
+            MathFn::ClampMax => ValueFn::AtMost(number(0)?),
+            MathFn::Clamp => {
+                let (least, most) = (number(0)?, number(1)?);
+                return (least <= most)
+                    .then(|| vec![ValueFn::AtMost(most), ValueFn::AtLeast(least)]);
+            }
+            MathFn::Exp
+            | MathFn::Ln
+            | MathFn::Log2
+            | MathFn::Log10
+            | MathFn::Sin
+            | MathFn::Cos
+            | MathFn::Tan
+            | MathFn::Asin
+            | MathFn::Acos
+            | MathFn::Atan
+            | MathFn::Sinh
+            | MathFn::Cosh
+            | MathFn::Tanh
+            | MathFn::Asinh
+            | MathFn::Acosh
+            | MathFn::Atanh => return None,
+        }])
+    }
+
+    /// The steps `expr` is over its argument, and the argument.
+    pub(super) fn over(expr: &PlanExpr) -> Option<(Vec<ValueFn>, &PlanExpr)> {
+        let PlanExpr::MathFn {
+            func,
+            arg,
+            scalar_args,
+        } = expr
+        else {
+            return None;
+        };
+        Some((ValueFn::of(*func, scalar_args)?, arg))
+    }
+
+    fn told(self) -> String {
+        match self {
+            ValueFn::Abs => "abs".to_string(),
+            ValueFn::Ceil => "ceil".to_string(),
+            ValueFn::Floor => "floor".to_string(),
+            ValueFn::Sqrt => "sqrt".to_string(),
+            ValueFn::Sgn => "sgn".to_string(),
+            ValueFn::Deg => "deg".to_string(),
+            ValueFn::Rad => "rad".to_string(),
+            ValueFn::Round(number) => format!("round {number}"),
+            ValueFn::AtLeast(number) => format!("clamp_min {number}"),
+            ValueFn::AtMost(number) => format!("clamp_max {number}"),
+        }
+    }
+}
+
 /// Issue #989 step P5c: the numbers applied to each member's value before it
 /// is aggregated, in the order they are applied: `(x / 1024) / 1024`.
 /// `render::grouped::stepped` writes them. Most nodes have none, which holds
 /// nothing.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ScalarSteps(Option<Arc<Vec<ScalarStep>>>);
+pub struct ScalarSteps(Option<Arc<Vec<ValueStep>>>);
 
 impl ScalarSteps {
     pub const NONE: ScalarSteps = ScalarSteps(None);
 
-    pub fn of(steps: Vec<ScalarStep>) -> Self {
+    pub fn of(steps: Vec<ValueStep>) -> Self {
         ScalarSteps((!steps.is_empty()).then(|| Arc::new(steps)))
     }
 
@@ -838,22 +1209,48 @@ impl ScalarSteps {
         self.0.is_none()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ScalarStep> {
+    pub fn iter(&self) -> impl Iterator<Item = &ValueStep> {
         self.0.iter().flat_map(|steps| steps.iter())
+    }
+
+    fn has_functions(&self) -> bool {
+        self.iter()
+            .any(|step| matches!(step, ValueStep::Function(_)))
     }
 
     /// Whether the evaluator drops the series' name for them.
     pub fn drops_name(&self) -> bool {
-        self.iter().any(|step| step.drops_name)
+        self.iter().any(|step| match step {
+            ValueStep::Number(step) => step.drops_name,
+            ValueStep::Function(_) => true,
+        })
     }
 
-    /// How many there are, before what they are applied to, as an explain
-    /// entry says it; nothing for none.
+    /// What is applied, the last first and all before what it is applied to,
+    /// as an explain entry says it: `sum(abs(m - 1) / 8 / 2)` has `numbers
+    /// applied: 2; functions applied: abs; numbers applied: 1; `.
     fn told(&self) -> String {
-        match self.iter().count() {
-            0 => String::new(),
-            count => format!("numbers applied: {count}; "),
-        }
+        let steps: Vec<&ValueStep> = self.iter().collect();
+        steps
+            .chunk_by(|one, next| {
+                matches!(one, ValueStep::Number(_)) == matches!(next, ValueStep::Number(_))
+            })
+            .rev()
+            .map(|run| {
+                let functions: Vec<String> = run
+                    .iter()
+                    .rev()
+                    .filter_map(|step| match step {
+                        ValueStep::Number(_) => None,
+                        ValueStep::Function(func) => Some(func.told()),
+                    })
+                    .collect();
+                match functions.is_empty() {
+                    true => format!("numbers applied: {}; ", run.len()),
+                    false => format!("functions applied: {}; ", functions.join(", ")),
+                }
+            })
+            .collect()
     }
 }
 
@@ -1487,8 +1884,8 @@ mod tests {
             // the child is not the selector
             "max by (status) (rate(m[5m]))",
             "max by (status) (max_over_time(m[5m]))",
-            "max by (status) (abs(m))",
-            "max by (status) (abs(m) * 2)",
+            "max by (status) (exp(m))",
+            "max by (status) (exp(m) * 2)",
             // the selector is not plain
             "max_over_time(max by (status) (m)[5m:1m])",
             // a concrete name with another `__name__` matcher (issue #579
@@ -1730,6 +2127,10 @@ mod tests {
     /// the number is on the left, `bool` marked.
     fn steps_text(steps: &ScalarSteps) -> String {
         let written = steps.iter().map(|step| {
+            let step = match step {
+                ValueStep::Number(step) => step,
+                ValueStep::Function(func) => return func.told(),
+            };
             let op = format!("{:?}{}", step.op, if step.bool_modifier { "?" } else { "" });
             if step.number_on_left {
                 format!("{:?} {op}", step.number)
@@ -1831,8 +2232,8 @@ mod tests {
             ("sum(m * time())", NodeDecline::Parameter),
             ("sum(m * scalar(n))", NodeDecline::Parameter),
             ("sum(m * pi())", NodeDecline::Parameter),
-            ("sum(abs(m) * 2)", NodeDecline::Function),
-            ("sum(m * 8 * n * o)", NodeDecline::Operator),
+            ("sum(exp(m) * 2)", NodeDecline::Function),
+            ("sum(m * 8 * n ^ o)", NodeDecline::Operator),
             ("sum(m * 8 / n % 2)", NodeDecline::Operator),
         ] {
             assert_eq!(
@@ -2224,7 +2625,10 @@ mod tests {
         assert_eq!(found.len(), 1, "{query}: {found:?}");
         match found.remove(0).kind {
             Stage::Fold(shape) => (shape.leaf.grid, vec![shape.leaf.grid]),
-            Stage::Join(join) => (join.grid(), join.sides().map(|side| side.grid).to_vec()),
+            Stage::Join(join) => (
+                join.grid(),
+                join.inputs.iter().map(|side| side.grid).collect(),
+            ),
         }
     }
 
@@ -2311,6 +2715,42 @@ mod tests {
             range_params().start_ms,
             "both pinned: the first"
         );
+    }
+
+    /// **T-P8c-7 (issue #1125)**: the grid of more than two inputs is that of
+    /// the first that is not pinned, wherever it stands; of pinned ones, the
+    /// first's.
+    #[test]
+    fn t_p8c_7_a_longer_expressions_grid_is_its_first_input_with_steps() {
+        let (start, end) = (range_params().start_ms, range_params().end_ms);
+        for (query, later, from, inputs) in [
+            (
+                "sum((a @ end()) + (b @ end()) + c)",
+                Some(0),
+                start,
+                vec![None, None, Some(0)],
+            ),
+            (
+                "sum((a @ end()) or b offset 1s or c)",
+                Some(1_000),
+                start - 1_000,
+                vec![None, Some(1_000), Some(0)],
+            ),
+            (
+                "sum((a @ end()) - ((b @ start()) + c @ start()))",
+                None,
+                end,
+                vec![None, None, None],
+            ),
+        ] {
+            let (grid, sides) = shifted_grids(query, range_params());
+            let sides: Vec<_> = sides.iter().map(|side| side.later_ms).collect();
+            assert_eq!(
+                (grid.later_ms, grid.start_ms, sides),
+                (later, from, inputs),
+                "{query}"
+            );
+        }
     }
 
     /// **T-P7b-4**: a shift that takes a time past what the database's
@@ -2502,7 +2942,7 @@ mod tests {
                     };
                     assert_eq!(
                         grid(
-                            join.sides()[side]
+                            join.inputs[side]
                                 .value
                                 .windowed()
                                 .expect("a range function")
@@ -2592,7 +3032,7 @@ mod tests {
                     [] => None,
                     [shape] => match &shape.kind {
                         Stage::Fold(range) => range.leaf.value.windowed(),
-                        Stage::Join(join) => join.rhs.value.windowed(),
+                        Stage::Join(join) => join.inputs[1].value.windowed(),
                     },
                     other => panic!("{query}: {other:?}"),
                 };
@@ -2640,7 +3080,7 @@ mod tests {
                 panic!("{inside}: {told:?}");
             };
             let want = scaled.then_some(135_000f64 / 300_000f64);
-            assert_eq!(join.lhs.scale, want, "{inside}");
+            assert_eq!(join.inputs[0].scale, want, "{inside}");
         }
     }
 
@@ -2781,27 +3221,34 @@ mod tests {
     fn a_vector_match_under_an_aggregate_is_shape_c() {
         let join = join_of("sum by (instance) (rate(rx[5m]) + rate(tx[5m]))", &[]);
         assert_eq!(
-            (join.op, join.bin, join.bool_modifier),
-            (OverGroup::Fold(RangeAggOp::Sum), JoinOp::Add, false)
+            (join.op, join.result.by),
+            (
+                OverGroup::Fold(RangeAggOp::Sum),
+                Combine::Operator {
+                    named: pulsus_promql::BinOp::Add,
+                    written: JoinOp::Add,
+                    bool_modifier: false
+                }
+            )
         );
         assert_eq!(
             (
-                join.lhs.selector,
-                join.lhs.metric_name.as_deref(),
-                join.lhs.value
+                join.inputs[0].selector,
+                join.inputs[0].metric_name.as_deref(),
+                join.inputs[0].value
             ),
             (0, Some("rx"), LeafValue::Window(PushedRangeFn::Rate))
         );
         assert_eq!(
             (
-                join.rhs.selector,
-                join.rhs.metric_name.as_deref(),
-                join.rhs.range_ms
+                join.inputs[1].selector,
+                join.inputs[1].metric_name.as_deref(),
+                join.inputs[1].range_ms
             ),
             (1, Some("tx"), 300_000)
         );
         assert_eq!(
-            (join.lhs.arm.clone(), join.rhs.arm.clone()),
+            (join.inputs[0].arm.clone(), join.inputs[1].arm.clone()),
             (Arm::Raw, Arm::Raw)
         );
         assert_eq!(join.grid(), range_grid());
@@ -2809,16 +3256,16 @@ mod tests {
             "max without (device) (irate(rx[5m]) > bool increase(tx[5m]))",
             &[(1, level_arm(0, 60_000))],
         );
-        assert!(join.bool_modifier);
+        assert!(join.drops_name());
         assert_eq!(
-            (join.lhs.value, join.rhs.value),
+            (join.inputs[0].value, join.inputs[1].value),
             (
                 LeafValue::Window(PushedRangeFn::Irate),
                 LeafValue::Window(PushedRangeFn::Increase)
             )
         );
         assert_eq!(
-            (join.lhs.arm.clone(), join.rhs.arm.clone()),
+            (join.inputs[0].arm.clone(), join.inputs[1].arm.clone()),
             (Arm::Raw, level_arm(0, 60_000))
         );
         for op in ["+", "-", "*", "/", "==", "!=", ">", "<", ">=", "<="] {
@@ -2859,7 +3306,7 @@ mod tests {
         assert!(candidates.owner(1).is_none(), "nothing else is owned");
         // A child that is not two range functions is read in.
         assert_eq!(
-            verdict_of_query("sum(abs(rate(rx[5m])))", &[]).map(|_| ()),
+            verdict_of_query("sum(exp(rate(rx[5m])))", &[]).map(|_| ()),
             Err(NodeDecline::Function)
         );
     }
@@ -2880,10 +3327,10 @@ mod tests {
         else {
             panic!("not shape C: {told:?}");
         };
-        assert_eq!(join.lhs.scale, Some(135_000f64 / 300_000f64));
-        assert_eq!(join.rhs.scale, None, "rate is never scaled");
+        assert_eq!(join.inputs[0].scale, Some(135_000f64 / 300_000f64));
+        assert_eq!(join.inputs[1].scale, None, "rate is never scaled");
         let join = join_of("sum(increase(rx[5m]) + increase(tx[5m]))", &[]);
-        assert_eq!((join.lhs.scale, join.rhs.scale), (None, None));
+        assert_eq!((join.inputs[0].scale, join.inputs[1].scale), (None, None));
     }
 
     fn assert_part4_declines(cases: &[&str], arms: &[(SelectorId, Arm)], want: NodeDecline) {
@@ -3017,7 +3464,7 @@ mod tests {
             "sum(rate(rx[5m]) + rate(tx[5m]))",
             &[(0, fine.clone()), (1, fine.clone())],
         );
-        assert_eq!((join.lhs.arm, join.rhs.arm), (fine.clone(), fine));
+        assert_eq!((&join.inputs[0].arm, &join.inputs[1].arm), (&fine, &fine));
     }
 
     /// **U1 (issue #18 part 2a): every arm is pushable** — a 720 s level
@@ -3034,12 +3481,7 @@ mod tests {
                 let query = "sum(rate(rx[1h]) + rate(tx[1h]))";
                 match verdict_of_query(query, &[(side, arm.clone())]).map(|n| n.kind) {
                     Ok(Stage::Join(join)) => {
-                        let carried = if side == 0 {
-                            join.lhs.arm
-                        } else {
-                            join.rhs.arm
-                        };
-                        assert_eq!(carried, arm, "{query}, side {side}");
+                        assert_eq!(join.inputs[side].arm, arm, "{query}, side {side}");
                     }
                     other => panic!("{query} under {arm:?} on side {side}: {other:?}"),
                 }

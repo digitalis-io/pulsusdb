@@ -1,8 +1,8 @@
 === two wrong matches, the first is named | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"201\", job=\"x\"}, {__name__=\"n\", i=\"200\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (6, 0)
-  sent 5940 cdfdde8ab40cf4d6 "--pulsusdb-external-tables-7"
-  sent 5940 d6b8a29be39942b8 "--pulsusdb-external-tables-7"
+  sent 5397 4533c0a846bb29a9 "--pulsusdb-external-tables-7"
+  sent 5397 5c40f15117d5edff "--pulsusdb-external-tables-7"
   sent 1146 2c96536021d09790 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 a0ae4ce7ec15d334 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 a2bdb06a492536f1 "(SELECT toUInt8(3) AS arm, f"
@@ -11,14 +11,14 @@ explained Promql(BadMatching { detail: "found duplicate series for the match gro
   requests (6, 0)
   sent as plain: true
 explain-only
-  listed 5495 f12dbad311d8451d "WITH 1764984960000 AS grid_s"
-  listed 5495 27f0f1b99ebf7d7f "WITH 1764984960000 AS grid_s"
+  listed 4952 b0cac420b59771b2 "WITH 1764984960000 AS grid_s"
+  listed 4952 be0e661066703870 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [d2bbc8d29ff6af84] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [c1d5b45b8a16f5cf] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0d79cde6031cc168] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 42: its selectors are read again if this statement's rows decline it
@@ -27,8 +27,8 @@ explain-only
 === two wrong matches, the first is named | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"201\", job=\"x\"}, {__name__=\"n\", i=\"200\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (6, 0)
-  sent 5944 5d737fdb48f0bcf2 "--pulsusdb-external-tables-7"
-  sent 5944 5fc9ebfa716600e4 "--pulsusdb-external-tables-7"
+  sent 5401 03d924ed33e13799 "--pulsusdb-external-tables-7"
+  sent 5401 9ee2c187c0c2ba6e "--pulsusdb-external-tables-7"
   sent 1150 24ade8addd776ed1 "(SELECT toUInt8(3) AS arm, f"
   sent 1150 9c91d8c7b9c62c2e "(SELECT toUInt8(3) AS arm, f"
   sent 1150 b657ba282847a64f "(SELECT toUInt8(3) AS arm, f"
@@ -37,14 +37,14 @@ explained Promql(BadMatching { detail: "found duplicate series for the match gro
   requests (6, 0)
   sent as plain: true
 explain-only
-  listed 5499 91a8816da0f2088b "WITH 1764984960000 AS grid_s"
-  listed 5499 22c5592ce06d3cc7 "WITH 1764984960000 AS grid_s"
+  listed 4956 e417952428ab064d "WITH 1764984960000 AS grid_s"
+  listed 4956 ca3e00d39c7e564c "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [7bf158ed871c683d] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [6cbab74d04cbf63c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [67e31fb4fed537d0] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 42: its selectors are read again if this statement's rows decline it
@@ -53,22 +53,22 @@ explain-only
 === two joins, the second's match wrong | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (4, 0)
-  sent 5940 cdfdde8ab40cf4d6 "--pulsusdb-external-tables-7"
-  sent 5940 d6b8a29be39942b8 "--pulsusdb-external-tables-7"
+  sent 5397 4533c0a846bb29a9 "--pulsusdb-external-tables-7"
+  sent 5397 5c40f15117d5edff "--pulsusdb-external-tables-7"
   sent 1146 a0ae4ce7ec15d334 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 f17d1415f5925bdc "(SELECT toUInt8(3) AS arm, f"
 explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (4, 0)
   sent as plain: true
 explain-only
-  listed 5495 f12dbad311d8451d "WITH 1764984960000 AS grid_s"
-  listed 5495 27f0f1b99ebf7d7f "WITH 1764984960000 AS grid_s"
+  listed 4952 b0cac420b59771b2 "WITH 1764984960000 AS grid_s"
+  listed 4952 be0e661066703870 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [d2bbc8d29ff6af84] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [c1d5b45b8a16f5cf] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0d79cde6031cc168] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 42: its selectors are read again if this statement's rows decline it
@@ -77,22 +77,22 @@ explain-only
 === two joins, the second's match wrong | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (4, 0)
-  sent 5944 5d737fdb48f0bcf2 "--pulsusdb-external-tables-7"
-  sent 5944 5fc9ebfa716600e4 "--pulsusdb-external-tables-7"
+  sent 5401 03d924ed33e13799 "--pulsusdb-external-tables-7"
+  sent 5401 9ee2c187c0c2ba6e "--pulsusdb-external-tables-7"
   sent 1150 b657ba282847a64f "(SELECT toUInt8(3) AS arm, f"
   sent 1150 e1b62fdf7980211c "(SELECT toUInt8(3) AS arm, f"
 explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (4, 0)
   sent as plain: true
 explain-only
-  listed 5499 91a8816da0f2088b "WITH 1764984960000 AS grid_s"
-  listed 5499 22c5592ce06d3cc7 "WITH 1764984960000 AS grid_s"
+  listed 4956 e417952428ab064d "WITH 1764984960000 AS grid_s"
+  listed 4956 ca3e00d39c7e564c "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [7bf158ed871c683d] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [6cbab74d04cbf63c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [67e31fb4fed537d0] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 42: its selectors are read again if this statement's rows decline it
@@ -101,8 +101,8 @@ explain-only
 === two wrong matches, neither found | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
 plain Contract(Breach { rule: Send, at: 0, detail: "a match the database found wrong and the evaluator did not" })
   requests (6, 0)
-  sent 5940 cdfdde8ab40cf4d6 "--pulsusdb-external-tables-7"
-  sent 5940 d6b8a29be39942b8 "--pulsusdb-external-tables-7"
+  sent 5397 4533c0a846bb29a9 "--pulsusdb-external-tables-7"
+  sent 5397 5c40f15117d5edff "--pulsusdb-external-tables-7"
   sent 1146 2c96536021d09790 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 a0ae4ce7ec15d334 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 a2bdb06a492536f1 "(SELECT toUInt8(3) AS arm, f"
@@ -111,14 +111,14 @@ explained Contract(Breach { rule: Send, at: 0, detail: "a match the database fou
   requests (6, 0)
   sent as plain: true
 explain-only
-  listed 5495 f12dbad311d8451d "WITH 1764984960000 AS grid_s"
-  listed 5495 27f0f1b99ebf7d7f "WITH 1764984960000 AS grid_s"
+  listed 4952 b0cac420b59771b2 "WITH 1764984960000 AS grid_s"
+  listed 4952 be0e661066703870 "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [d2bbc8d29ff6af84] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [c1d5b45b8a16f5cf] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0d79cde6031cc168] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 42: its selectors are read again if this statement's rows decline it
@@ -127,8 +127,8 @@ explain-only
 === two wrong matches, neither found | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * ignoring(i) rate(m[10m]))
 plain Contract(Breach { rule: Send, at: 0, detail: "a match the database found wrong and the evaluator did not" })
   requests (6, 0)
-  sent 5944 5d737fdb48f0bcf2 "--pulsusdb-external-tables-7"
-  sent 5944 5fc9ebfa716600e4 "--pulsusdb-external-tables-7"
+  sent 5401 03d924ed33e13799 "--pulsusdb-external-tables-7"
+  sent 5401 9ee2c187c0c2ba6e "--pulsusdb-external-tables-7"
   sent 1150 24ade8addd776ed1 "(SELECT toUInt8(3) AS arm, f"
   sent 1150 9c91d8c7b9c62c2e "(SELECT toUInt8(3) AS arm, f"
   sent 1150 b657ba282847a64f "(SELECT toUInt8(3) AS arm, f"
@@ -137,14 +137,14 @@ explained Contract(Breach { rule: Send, at: 0, detail: "a match the database fou
   requests (6, 0)
   sent as plain: true
 explain-only
-  listed 5499 91a8816da0f2088b "WITH 1764984960000 AS grid_s"
-  listed 5499 22c5592ce06d3cc7 "WITH 1764984960000 AS grid_s"
+  listed 4956 e417952428ab064d "WITH 1764984960000 AS grid_s"
+  listed 4956 ca3e00d39c7e564c "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [7bf158ed871c683d] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [6cbab74d04cbf63c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [67e31fb4fed537d0] Some("sum; * ignoring (i); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans 1fe1bd63765d3ba6
   undetermined node 0: its selectors are read again if this statement's rows decline it
   undetermined node 42: its selectors are read again if this statement's rows decline it
@@ -153,30 +153,30 @@ explain-only
 === a wrong match beside three nodes without one | None | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * on(job) rate(m[10m])) or sum(rate(m[5m])) or max by (i) (n)
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (6, 0)
-  sent 3238 78d632d41aff3521 "--pulsusdb-external-tables-7"
-  sent 5218 a13f61305ec2b1b9 "--pulsusdb-external-tables-7"
-  sent 5940 cdfdde8ab40cf4d6 "--pulsusdb-external-tables-7"
-  sent 5940 d6b8a29be39942b8 "--pulsusdb-external-tables-7"
+  sent 3238 dd42623579c041c7 "--pulsusdb-external-tables-7"
+  sent 4675 48c5a5de3b15901b "--pulsusdb-external-tables-7"
+  sent 5397 4533c0a846bb29a9 "--pulsusdb-external-tables-7"
+  sent 5397 5c40f15117d5edff "--pulsusdb-external-tables-7"
   sent 1146 a0ae4ce7ec15d334 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 f17d1415f5925bdc "(SELECT toUInt8(3) AS arm, f"
 explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (6, 0)
   sent as plain: true
 explain-only
-  listed 5495 f12dbad311d8451d "WITH 1764984960000 AS grid_s"
-  listed 5495 27f0f1b99ebf7d7f "WITH 1764984960000 AS grid_s"
-  listed 2881 b49865dc4c7a90bd "WITH 1764984960000 AS grid_s"
-  listed 4859 320d06b2c5016b69 "WITH 1764984960000 AS grid_s"
+  listed 4952 b0cac420b59771b2 "WITH 1764984960000 AS grid_s"
+  listed 4952 be0e661066703870 "WITH 1764984960000 AS grid_s"
+  listed 2881 e6af7067813f71ee "WITH 1764984960000 AS grid_s"
+  listed 4316 58f2b62c78370b3d "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [fc0a4f3515194a8e] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [44f12a5237f8a7d4] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [3000263473967e71] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [a45ad8df6222b987] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [d2bbc8d29ff6af84] Some("sum; * on (job); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [c1d5b45b8a16f5cf] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [0d79cde6031cc168] Some("sum; * on (job); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ea1d4cb3801cafd3
   undetermined node 86: its selectors are read again if this statement's rows decline it
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -186,30 +186,30 @@ explain-only
 === a wrong match beside three nodes without one | Some("t2") | sum(rate(m[5m]) / on(job) rate(n[5m])) or sum(rate(n[10m]) * on(job) rate(m[10m])) or sum(rate(m[5m])) or max by (i) (n)
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (6, 0)
-  sent 3242 8b1659716b5a95b7 "--pulsusdb-external-tables-7"
-  sent 5222 fbf9338c153e2436 "--pulsusdb-external-tables-7"
-  sent 5944 5d737fdb48f0bcf2 "--pulsusdb-external-tables-7"
-  sent 5944 5fc9ebfa716600e4 "--pulsusdb-external-tables-7"
+  sent 3242 9a3834823c7d3e92 "--pulsusdb-external-tables-7"
+  sent 4679 246a7d5ef317fe49 "--pulsusdb-external-tables-7"
+  sent 5401 03d924ed33e13799 "--pulsusdb-external-tables-7"
+  sent 5401 9ee2c187c0c2ba6e "--pulsusdb-external-tables-7"
   sent 1150 b657ba282847a64f "(SELECT toUInt8(3) AS arm, f"
   sent 1150 e1b62fdf7980211c "(SELECT toUInt8(3) AS arm, f"
 explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (6, 0)
   sent as plain: true
 explain-only
-  listed 5499 91a8816da0f2088b "WITH 1764984960000 AS grid_s"
-  listed 5499 22c5592ce06d3cc7 "WITH 1764984960000 AS grid_s"
-  listed 2885 6ebed0e6570e8de4 "WITH 1764984960000 AS grid_s"
-  listed 4863 c5f49fa54643528f "WITH 1764984960000 AS grid_s"
+  listed 4956 e417952428ab064d "WITH 1764984960000 AS grid_s"
+  listed 4956 ca3e00d39c7e564c "WITH 1764984960000 AS grid_s"
+  listed 2885 27700a79f3759c44 "WITH 1764984960000 AS grid_s"
+  listed 4320 917df1925900bf2b "WITH 1764984960000 AS grid_s"
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
   stage series_resolution [label cache: 2 matching series] None
-  stage pushed_aggregate [70046c1da60dd939] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
+  stage pushed_aggregate [0fb1c434b9841c60] Some("sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
   stage series_resolution [label cache: 2 matching series] None
   stage pushed_aggregate [fe924e11e2d41c8b] Some("max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (2 rows)")
-  stage pushed_aggregate [2157d3981a95872c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
-  stage pushed_aggregate [7bf158ed871c683d] Some("sum; * on (job); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [6cbab74d04cbf63c] Some("sum; / on (job); rate[5m]; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
+  stage pushed_aggregate [67e31fb4fed537d0] Some("sum; * on (job); rate[10m]; rate[10m]; the series are sent beside the statement as an external table: ids_lhs (4 rows)")
   metrics Some(RoutingDecision { chosen: Raw, reason: "no rollup levels" }) rollup false started true plans ea1d4cb3801cafd3
   undetermined node 86: its selectors are read again if this statement's rows decline it
   undetermined node 0: its selectors are read again if this statement's rows decline it
@@ -220,18 +220,18 @@ explain-only
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (7, 0)
   sent 3257 c5379f9b9e57f8c9 "WITH ifNull((SELECT count() "
-  sent 6718 9d9cd800631e5a18 "--pulsusdb-external-tables-7"
-  sent 6718 b2812888d0d46c87 "--pulsusdb-external-tables-7"
-  sent 5940 1de3361d63d703bf "--pulsusdb-external-tables-7"
-  sent 5940 ec61c6baf1867e7a "--pulsusdb-external-tables-7"
+  sent 6718 289aecba0f887079 "--pulsusdb-external-tables-7"
+  sent 6718 5310577c70f871fc "--pulsusdb-external-tables-7"
+  sent 5397 b48ca9468ed57ce3 "--pulsusdb-external-tables-7"
+  sent 5397 ef6c610210894482 "--pulsusdb-external-tables-7"
   sent 1146 19f67da68e8ce0f8 "(SELECT toUInt8(3) AS arm, f"
   sent 1146 61c05fa8fec18bea "(SELECT toUInt8(3) AS arm, f"
 explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (7, 0)
   sent as plain: true
 explain-only
-  listed 6273 0c430c7489ba32c8 "WITH 1764984960000 AS grid_s"
-  listed 6273 34baf82b28bf4b98 "WITH 1764984960000 AS grid_s"
+  listed 6273 3ae237eb36e2f463 "WITH 1764984960000 AS grid_s"
+  listed 6273 cd6bd078cc188596 "WITH 1764984960000 AS grid_s"
   listed 3257 c5379f9b9e57f8c9 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
@@ -257,18 +257,18 @@ explain-only
 plain Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (7, 0)
   sent 3265 52a3029307b52972 "WITH ifNull((SELECT count() "
-  sent 6724 2d3f80200f7d9b02 "--pulsusdb-external-tables-7"
-  sent 6724 6f84c066279cb12a "--pulsusdb-external-tables-7"
-  sent 5944 0c84b694a342837e "--pulsusdb-external-tables-7"
-  sent 5944 cf91c675b9ad86dd "--pulsusdb-external-tables-7"
+  sent 6724 9f660f0413fd59e2 "--pulsusdb-external-tables-7"
+  sent 6724 cbbbc0e1d0c72166 "--pulsusdb-external-tables-7"
+  sent 5401 c5e2ff10442a4d72 "--pulsusdb-external-tables-7"
+  sent 5401 ed7c1f2193413fd2 "--pulsusdb-external-tables-7"
   sent 1150 62f6eb0370ab74fe "(SELECT toUInt8(3) AS arm, f"
   sent 1150 6620a96d9ac61db6 "(SELECT toUInt8(3) AS arm, f"
 explained Promql(BadMatching { detail: "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"m\", i=\"1\", job=\"x\"}, {__name__=\"m\", i=\"0\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side" })
   requests (7, 0)
   sent as plain: true
 explain-only
-  listed 6279 22542831a4a7b8d4 "WITH 1764984960000 AS grid_s"
-  listed 6279 8c4c34f9121d457a "WITH 1764984960000 AS grid_s"
+  listed 6279 6d062b493f9141ce "WITH 1764984960000 AS grid_s"
+  listed 6279 f9349a16668d4c4c "WITH 1764984960000 AS grid_s"
   listed 3265 52a3029307b52972 "WITH ifNull((SELECT count() "
   stage rollup_lattice [] Some("lattice 12m on the request's steps")
   stage series_resolution [label cache: 2 matching series] None
