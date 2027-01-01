@@ -283,7 +283,7 @@ fn declined(path: &[&PlanExpr], cause: Cause) -> Option<String> {
             "{} of more than two vectors, matched by chosen labels",
             operator()
         ),
-        Cause::Parameter => "a number that can change with the step".to_string(),
+        Cause::Parameter => "a number that a function gives".to_string(),
     };
     let around = around.map(|outer| match operator_of(outer) {
         Some(operator) => format!("\"{operator}\" of "),

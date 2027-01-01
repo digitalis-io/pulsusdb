@@ -3134,13 +3134,14 @@ impl MetricsEngine {
             None => (super::grouped::RangeRows::default(), None),
         };
         let histograms = rows.histograms();
-        if let Some(refused) = push.refused(histograms) {
-            return Err(refused.into());
-        }
-        // One that counted a histogram is read again raw first.
+        // A level can not tell whether a step reads the histogram it met: the
+        // request is read again raw first, which then decides.
         let seen = rows.hist_n() > 0.0;
-        if let Some(wrong) = push.wrong_match(&rows, built).filter(|_| !seen) {
-            return Err(wrong.into());
+        if !seen {
+            let refused = push.refused(histograms);
+            if let Some(refused) = refused.or_else(|| push.wrong_match(&rows, built)) {
+                return Err(refused.into());
+            }
         }
         // No step after the built point is answered, nor refused.
         let at_ms = |step: u32| grid.point(step).start_ms;

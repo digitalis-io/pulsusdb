@@ -1574,7 +1574,7 @@ The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delt
 | Nothing is selected, or everything is, or an argument has no series | no answer for that step |
 | The input has a value below 0, an infinite one or `NaN` at a step | no answer for that step, and the notice `compare() needs finite values of 0 or more in its first argument: steps with others have no answer`. `compare(x >= 0, …)` leaves such series out |
 | A native histogram in a selector by itself | it is left out, with the notice `ignored histogram in compare aggregation` |
-| A native histogram under a function or with a number applied | `422`, `not yet supported: compare() over rate() of native histograms` |
+| A native histogram under a function or with a number applied, where a step reads it | `422`, `not yet supported: compare() over rate() of native histograms` |
 | A native histogram under an aggregation | as in that aggregation by itself where it leaves one out or counts it: `max` has its notice, `count` counts it. Under any other, `422`, `not yet supported: compare() over sum() of native histograms` |
 | A native histogram that no step reads, as between two steps an hour apart under `rate(a[5m])` | nothing: the answer is the one without it |
 | An aggregation over a vector match with more than one series on a side that must have one | `422`, with the first such step: `compare(): the second argument has more than one series for the same match group of "/" at 2026-01-05T14:20:00Z; ask it alone to see which` |
