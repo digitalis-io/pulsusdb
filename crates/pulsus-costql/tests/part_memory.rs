@@ -311,11 +311,10 @@ fn memory_of_a_file() {
         256,
     );
 
-    // 1,024 levels of 1; then one block of 2^28 lengths, each as the one
-    // before it, which takes no byte.
-    let many = [0x80, 0x80, 0x80, 0x80, 1];
+    // 1,024 levels of 1; then the lengths of 2^28 texts, in blocks of 128.
     let levels = [3, 0, 0, 0, 0x80, 0x10, 1];
-    let lengths = [&levels[..], &many, &[1], &many, &[0, 0, 0]].concat();
+    let many = [0x80, 0x80, 0x80, 0x80, 1];
+    let lengths = [&levels[..], &[0x80, 1, 1], &many, &[0, 0, 0]].concat();
     let size = lengths.len() as i64;
     let page = header(0, size, size, 5, &[1024, 6, 3, 3]);
     let plain = file(
