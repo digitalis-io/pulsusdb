@@ -5375,7 +5375,8 @@ impl LevelsOf {
             }
             let series = super::render::names::Set::Table(table);
             let served = side.served(level.window);
-            let window = counted.at_level(FoldNode::window(leaf), served, side, range_ms);
+            let raw = FoldNode::window(leaf);
+            let window = counted.at_level(raw, served, level.res_ms, side, range_ms);
             own.push(counted.part(series, window, side, range_ms));
         }
         (BuiltLeaves::of(starts.into_iter()), own)

@@ -383,17 +383,19 @@ impl HistogramsOf {
     /// `served` and its samples would be `raw`, each step of `grid` reading
     /// `range_ms`. For the steps it is from the start of the first's window to
     /// the end of what is read. One window alone can end before its step, where
-    /// the level is built to, so it can begin wherever the level is read from.
+    /// the level is built to, so it can begin wherever the level is read from:
+    /// with the whole bucket, `res_ms` long, that lies across that time.
     pub fn at_level(
         self,
         raw: (i64, i64),
         served: (i64, i64),
+        res_ms: i64,
         grid: Grid,
         range_ms: i64,
     ) -> (i64, i64) {
         match self {
             HistogramsOf::Window => raw,
-            HistogramsOf::Steps(_) if grid.one_window => served,
+            HistogramsOf::Steps(_) if grid.one_window => (served.0 - res_ms, served.1),
             HistogramsOf::Steps(_) => (range_window(grid, range_ms).0, served.1),
         }
     }
@@ -441,7 +443,13 @@ impl HistogramsOf {
 /// The window a leaf's native histograms, those `of`, are counted over.
 pub(super) fn histogram_window(side: &SideSql<'_>, of: HistogramsOf) -> (i64, i64) {
     match side.level {
-        Some(level) => of.at_level(side.window, level.served, side.grid, side.range_ms),
+        Some(level) => of.at_level(
+            side.window,
+            level.served,
+            level.res_ms,
+            side.grid,
+            side.range_ms,
+        ),
         None => range_window(side.grid, side.range_ms),
     }
 }

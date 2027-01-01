@@ -728,7 +728,7 @@ WITH 1764990000000 AS grid_start, 1 AS grid_step, 1 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM second_lhs) AS series,
   series.2 AS series_ids,
   series.3 AS grouped,
-  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM second_lhs) AND unix_milli > 1764988440000 AND unix_milli <= 1764990000000))), 0) AS hist_n
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM second_lhs) AND unix_milli > 1764987720000 AND unix_milli <= 1764990000000))), 0) AS hist_n
 SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
 FROM (
 SELECT g, gi,
