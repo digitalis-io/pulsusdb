@@ -3630,7 +3630,10 @@ impl LeafBoundedInput {
             QueryResult::VectorHist(_) => (0, 0),
             // LogQL never produces these (`QueryResult`'s own doc), and
             // the client-aggregation seam produces none of them.
-            QueryResult::Streams { .. } | QueryResult::Scalar(_) | QueryResult::String(_) => (0, 0),
+            QueryResult::Streams { .. }
+            | QueryResult::Scalar(_)
+            | QueryResult::String(_)
+            | QueryResult::Exact(_) => (0, 0),
         };
         LeafBoundedInput {
             hydrated_streams: meta.len() as u64,

@@ -130,7 +130,10 @@ pub fn result_series_breach(result: &QueryResult) -> Option<u64> {
         QueryResult::Matrix(m) => m.len() as u64,
         QueryResult::VectorHist(v) => v.len() as u64,
         QueryResult::MatrixHist(m) => m.len() as u64,
-        QueryResult::Streams { .. } | QueryResult::Scalar(_) | QueryResult::String(_) => {
+        QueryResult::Streams { .. }
+        | QueryResult::Scalar(_)
+        | QueryResult::String(_)
+        | QueryResult::Exact(_) => {
             return None;
         }
     };

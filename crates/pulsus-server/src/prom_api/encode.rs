@@ -903,6 +903,7 @@ pub(crate) fn query_response_annotated(
             );
             json_response(Body::from(format!("{data_body}}}{annos}}}")))
         }
+        QueryResult::Exact(_) => json_response(Body::empty()),
         // Unreachable: `MetricsEngine` never produces `QueryResult::Streams`
         // (a `LogQlEngine`-only variant of the shared `QueryResult` type,
         // mirrors `logs_api::encode`'s own historical handling of
@@ -1576,6 +1577,157 @@ mod tests {
         assert_eq!(warnings.len(), 11, "10 kept + 1 overflow line");
         assert_eq!(warnings[10], "2 more warning annotations omitted");
         assert!(json.get("infos").is_none(), "omitempty: no infos at all");
+    }
+
+    // -- an answer of exact amounts ------------------------------------
+
+    use pulsus_costql::query::Series;
+    use pulsus_read::ExactAnswer;
+    use pulsus_read::languages::{LANGUAGES, Language};
+
+    const REPORTED: &str =
+        "published bills only: a day a provider has not reported yet is missing here, not zero";
+    /// 1 December 2026, in Unix milliseconds.
+    const DECEMBER: i64 = 1_796_083_200_000;
+
+    /// A series of an exact answer, its labels in the order of a statement.
+    fn exact_series(provider: &str, currency: &str, points: &[(i64, &str)]) -> Series {
+        let labels = [
+            ("provider", provider),
+            ("currency", currency),
+            ("billing_currency", currency),
+            ("cost_basis", "effective"),
+            ("cost_origin", "provider"),
+            ("cost_kind", "money"),
+        ];
+        Series {
+            labels: labels
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect(),
+            points: points
+                .iter()
+                .map(|(time, amount)| (*time, (*amount).to_owned()))
+                .collect(),
+        }
+    }
+
+    fn exact_metric(provider: &str, currency: &str) -> String {
+        format!(
+            r#"{{"metric":{{"billing_currency":"{currency}","cost_basis":"effective","cost_kind":"money","cost_origin":"provider","currency":"{currency}","provider":"{provider}"}},"#
+        )
+    }
+
+    async fn exact_body(
+        answer: ExactAnswer,
+        limit: Option<usize>,
+        explain: Option<PlanExplain>,
+    ) -> String {
+        let mut annotations = pulsus_promql::Annotations::new();
+        annotations.plain_info(REPORTED);
+        let shape = shape(false, limit);
+        let result = QueryResult::Exact(answer);
+        let response =
+            query_response_annotated(result, explain, DECEMBER, "up", annotations, shape);
+        body_string(response).await
+    }
+
+    /// T12.
+    #[tokio::test]
+    async fn an_exact_answer() {
+        let answer = |range: bool, series: Vec<Series>| ExactAnswer {
+            range,
+            series,
+            language: &LANGUAGES[0],
+            facts: serde_json::json!({"attribution": "charge_start"}),
+        };
+        let infos = format!(r#""infos":["{REPORTED}"]"#);
+        let cost = r#""cost":{"attribution":"charge_start"}"#;
+        let vector = r#"{"status":"success","data":{"resultType":"vector","result":["#;
+        let pounds = exact_series("GCP", "GBP", &[(DECEMBER, "330.01")]);
+        let of_pounds = format!(
+            r#"{}"value":[1796083200,"330.01"]}}"#,
+            exact_metric("GCP", "GBP")
+        );
+
+        let body = exact_body(answer(false, vec![pounds.clone()]), None, None).await;
+        assert_eq!(body, format!("{vector}{of_pounds}]}},{infos},{cost}}}"));
+
+        // By their labels, and the first of them at a limit of one.
+        let three = || {
+            let amounts = [("AWS", "USD", "30.50"), ("AWS", "JPY", "1234")];
+            let others = amounts.map(|(provider, currency, amount)| {
+                exact_series(provider, currency, &[(DECEMBER, amount)])
+            });
+            [&others[..], std::slice::from_ref(&pounds)].concat()
+        };
+        let body = exact_body(answer(false, three()), None, None).await;
+        let of_yen = format!(
+            r#"{}"value":[1796083200,"1234"]}}"#,
+            exact_metric("AWS", "JPY")
+        );
+        let of_dollars = format!(
+            r#"{}"value":[1796083200,"30.50"]}}"#,
+            exact_metric("AWS", "USD")
+        );
+        assert_eq!(
+            body,
+            format!("{vector}{of_pounds},{of_yen},{of_dollars}]}},{infos},{cost}}}")
+        );
+        let body = exact_body(answer(false, three()), Some(1), None).await;
+        let warnings = r#""warnings":["results truncated due to limit"]"#;
+        assert_eq!(
+            body,
+            format!("{vector}{of_pounds}]}},{warnings},{infos},{cost}}}")
+        );
+
+        // A chart of two.
+        let day = 86_400_000;
+        let chart = vec![
+            exact_series("AWS", "JPY", &[(DECEMBER - 29 * day, "1234")]),
+            exact_series(
+                "GCP",
+                "GBP",
+                &[
+                    (DECEMBER - 20 * day, "130.01"),
+                    (DECEMBER - 10 * day, "200.00"),
+                ],
+            ),
+        ];
+        let body = exact_body(answer(true, chart), None, None).await;
+        let pounds_of = exact_metric("GCP", "GBP");
+        let yen_of = exact_metric("AWS", "JPY");
+        assert_eq!(
+            body,
+            format!(
+                r#"{{"status":"success","data":{{"resultType":"matrix","result":[{pounds_of}"values":[[1794355200,"130.01"],[1795219200,"200.00"]]}},{yen_of}"values":[[1793577600,"1234"]]}}]}},{infos},{cost}}}"#
+            )
+        );
+
+        let body = exact_body(answer(false, Vec::new()), None, None).await;
+        assert_eq!(body, format!("{vector}]}},{infos},{cost}}}"));
+
+        // With an explain, and of another language.
+        static OTHER: Language = Language {
+            prefix: "test:",
+            parameters: "test_",
+            member: "test",
+            compile: pulsus_costql::query::compile,
+        };
+        let other = ExactAnswer {
+            language: &OTHER,
+            ..answer(false, vec![pounds.clone()])
+        };
+        let mut explain = PlanExplain::new("metrics");
+        explain.push("test", "SELECT 1", Some("tenant = t1".to_owned()));
+        let shown = explain_json(&explain);
+        assert!(shown.contains(r#""name":"test""#), "{shown}");
+        let body = exact_body(other, None, Some(explain)).await;
+        let member = r#""test":{"attribution":"charge_start"}"#;
+        assert_eq!(
+            body,
+            format!("{vector}{of_pounds}],\"explain\":{shown}}},{infos},{member}}}")
+        );
     }
 
     // -- issue #499: `limit` and `stats` on the query routes -----------

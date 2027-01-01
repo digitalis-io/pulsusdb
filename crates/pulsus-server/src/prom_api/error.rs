@@ -322,7 +322,7 @@ fn read_error_parts(error: &ReadError) -> (StatusCode, &'static str, String) {
         }
         // Issue #989 step 6.3a: a compiler contract breach is the engine's
         // defect: 500 `internal` (design part 7 §1).
-        ReadError::Contract(_) => {
+        ReadError::Contract(_) | ReadError::Cost(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
         }
         // Issue #85 (M6-08c): the name-less-selector fan-out cap

@@ -1,0 +1,281 @@
+//! Which plan asks which question, and what is refused before any read.
+
+use pulsus_model::MatchOp;
+use pulsus_promql::QueryPlan;
+use pulsus_promql::parser::Expr;
+
+use super::grid::Grid;
+use super::registry::{CostName, Label};
+use crate::errors::CostError;
+
+/// What one statement answers.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Question {
+    pub amount: &'static CostName,
+    /// The labels the statement groups by, in the registry's order, each
+    /// once, the fixed texts left out.
+    pub labels: Vec<&'static Label>,
+    pub filters: Vec<(&'static Label, MatchOp, String)>,
+    pub grid: Grid,
+}
+
+impl Question {
+    /// `parameters` are those of the request that are this language's.
+    pub fn new(
+        _expr: &Expr,
+        _plan: &QueryPlan,
+        _parameters: &[(String, String)],
+    ) -> Result<Question, CostError> {
+        Err(CostError::Overflow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::testing::{DECEMBER, Times, planned};
+
+    fn asked(query: &str, parameters: &[&str]) -> Result<Question, CostError> {
+        let (expr, plan) = planned(query, Times::instant(DECEMBER));
+        let parameters: Vec<(String, String)> = parameters
+            .iter()
+            .map(|name| ((*name).to_owned(), "1".to_owned()))
+            .collect();
+        Question::new(&expr, &plan, &parameters)
+    }
+
+    const CURRENCIES: [&str; 2] = ["currency", "billing_currency"];
+    const DEFAULTS: [&str; 8] = [
+        "provider",
+        "billing_account",
+        "sub_account",
+        "region",
+        "service_category",
+        "cloud_service",
+        "charge_category",
+        "resource_id",
+    ];
+
+    /// T2.
+    #[test]
+    fn what_a_plan_asks() {
+        let effective = "costql:effective";
+        let summed = "sum_over_time(costql:effective[1d])";
+        let without_resource = &DEFAULTS[..7];
+        let with_zone = [without_resource, &["zone"]].concat();
+        let with_sku = [&DEFAULTS[..], &["sku_id"]].concat();
+        let cases: Vec<(String, &str, &[&str], &[&str])> = vec![
+            (summed.to_owned(), effective, &DEFAULTS, &[]),
+            (
+                format!("sum by (provider) ({summed})"),
+                effective,
+                &["provider"],
+                &[],
+            ),
+            (
+                format!("sum by (provider, currency) ({summed})"),
+                effective,
+                &["provider"],
+                &[],
+            ),
+            (
+                format!("sum by (cost_kind) ({summed})"),
+                effective,
+                &[],
+                &[],
+            ),
+            (
+                format!("sum by (zone, provider) ({summed})"),
+                effective,
+                &["provider", "zone"],
+                &[],
+            ),
+            (
+                format!("sum without (resource_id) ({summed})"),
+                effective,
+                without_resource,
+                &[],
+            ),
+            (
+                "sum without (resource_id) (sum_over_time(costql:effective{zone=\"a\"}[1d]))"
+                    .to_owned(),
+                effective,
+                &with_zone,
+                &["zone = a"],
+            ),
+            (
+                "sum_over_time(costql:effective{sku_id!=\"a\", region=~\"eu.*\", \
+                 cost_kind!~\"b\"}[1d])"
+                    .to_owned(),
+                effective,
+                &with_sku,
+                &["sku_id != a", "region =~ eu.*", "cost_kind !~ b"],
+            ),
+            (format!("sum({summed})"), effective, &[], &[]),
+            (
+                "(sum by (region) ((sum_over_time((costql:effective[1d])))))".to_owned(),
+                effective,
+                &["region"],
+                &[],
+            ),
+            (
+                "sum(sum_over_time({__name__=\"costql:billed\"}[1d]))".to_owned(),
+                "costql:billed",
+                &[],
+                &[],
+            ),
+        ];
+        for (query, name, labels, filters) in cases {
+            let question = match asked(&query, &[]) {
+                Ok(question) => question,
+                Err(refused) => panic!("{query}: {}", refused.text()),
+            };
+            assert_eq!(question.amount.name, name, "{query}");
+            let of_question: Vec<&str> = question.labels.iter().map(|label| label.name).collect();
+            assert_eq!(of_question, [labels, &CURRENCIES].concat(), "{query}");
+            let of_question: Vec<String> = question
+                .filters
+                .iter()
+                .map(|(label, operator, value)| {
+                    let operator = match operator {
+                        MatchOp::Eq => "=",
+                        MatchOp::Neq => "!=",
+                        MatchOp::Re => "=~",
+                        MatchOp::Nre => "!~",
+                    };
+                    format!("{} {operator} {value}", label.name)
+                })
+                .collect();
+            assert_eq!(of_question, filters, "{query}");
+        }
+    }
+
+    /// T3.
+    #[test]
+    fn what_is_refused() {
+        const UNKNOWN: &str = "UNKNOWN_COST_NAME: costql:efective is not a cost name; this server \
+                               has costql:billed, costql:effective";
+        const UNKNOWN_LABEL: &str = "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
+             billing_account, sub_account, region, service_category, cloud_service, \
+             charge_category, resource_id, zone, resource_type, charge_class, \
+             service_subcategory, host_provider, invoice_issuer, sku_id, sku_price_id, \
+             commitment_discount_id, commitment_discount_status, commitment_discount_type, \
+             currency, billing_currency, cost_basis, cost_origin, cost_kind";
+        const PARAMETER: &str =
+            "INVALID_CONTEXT: cost_fill_policy is not a parameter of this server";
+        const DATE_FILTER: &str = "INVALID_CONTEXT: the time range picks the charges; \
+                                   billing_month cannot stand in a filter";
+        let later = |name: &str| {
+            format!("FUNCTION_NOT_AVAILABLE: {name} is not available on this server yet")
+        };
+        let without_range = |name: &str| {
+            format!("INVALID_CONTEXT: {name} is read over a range: sum_over_time({name}[$__range])")
+        };
+        let form = |step: &str| {
+            format!(
+                "FUNCTION_NOT_AVAILABLE: {step} is not available for cost names on this server \
+                 yet; it answers sum_over_time of a cost name, and one sum, sum by or sum without \
+                 of it"
+            )
+        };
+        let currency = |label: &str| {
+            format!("CURRENCY_MISMATCH: sum without ({label}) would add different currencies")
+        };
+        let unit = |label: &str| {
+            format!("UNIT_MISMATCH: sum without ({label}) would add amounts of different kinds")
+        };
+        const SUMMED: &str = "sum_over_time(costql:effective[1d])";
+
+        let cases: Vec<(String, String)> = [
+            ("sum_over_time(costql:efective[1d])", UNKNOWN.to_owned()),
+            ("sum_over_time(costql:invoice[1d])", later("costql:invoice")),
+            (
+                "sum_over_time(costql:capacity:cpu_cores[1d])",
+                later("costql:capacity:cpu_cores"),
+            ),
+            ("costql:effective", without_range("costql:effective")),
+            ("sum(costql:billed)", without_range("costql:billed")),
+            (
+                "sum_over_time(costql:effective[1d:1h])",
+                without_range("costql:effective"),
+            ),
+            ("costql:effective[1d]", form("a range without a function")),
+            ("rate(costql:effective[1d])", form("rate")),
+            ("avg_over_time(costql:effective[1d])", form("avg_over_time")),
+            ("avg(SUMMED)", form("avg")),
+            ("topk(1, SUMMED)", form("topk")),
+            ("SUMMED * 2", form("*")),
+            ("up + SUMMED", form("+")),
+            ("-SUMMED", form("-")),
+            ("sum(sum(SUMMED))", form("a second sum")),
+            ("sum(avg(SUMMED))", form("avg")),
+            ("abs(sum(SUMMED))", form("abs")),
+            ("max_over_time(SUMMED[7d:1d])", form("a subquery")),
+            (
+                "sum_over_time({__name__=\"costql:effective\", __name__=~\"costql:.*\"}[1d])",
+                form("a second filter on __name__"),
+            ),
+            (
+                "sum_over_time(costql:effective{billing_month=\"2026-11\"}[1d])",
+                DATE_FILTER.to_owned(),
+            ),
+            (
+                "sum by (billing_month) (SUMMED)",
+                "FUNCTION_NOT_AVAILABLE: billing_month is not available for grouping on this \
+                 server yet"
+                    .to_owned(),
+            ),
+            (
+                "sum without (charge_month) (SUMMED)",
+                "FUNCTION_NOT_AVAILABLE: charge_month is not available for grouping on this \
+                 server yet"
+                    .to_owned(),
+            ),
+            (
+                "sum_over_time(costql:effective{service=\"a\"}[1d])",
+                UNKNOWN_LABEL.to_owned(),
+            ),
+            ("sum by (service) (SUMMED)", UNKNOWN_LABEL.to_owned()),
+            ("sum without (currency) (SUMMED)", currency("currency")),
+            (
+                "sum without (billing_currency) (SUMMED)",
+                currency("billing_currency"),
+            ),
+            ("sum without (cost_basis) (SUMMED)", unit("cost_basis")),
+            ("sum without (cost_origin) (SUMMED)", unit("cost_origin")),
+            ("sum without (cost_kind) (SUMMED)", unit("cost_kind")),
+            // Which refusal comes first.
+            (
+                "sum_over_time(costql:efective{service=\"a\"}[1d])",
+                UNKNOWN.to_owned(),
+            ),
+            (
+                "sum_over_time(costql:invoice[1d]) + sum_over_time(costql:efective[1d])",
+                UNKNOWN.to_owned(),
+            ),
+            ("avg(costql:effective)", without_range("costql:effective")),
+            ("rate(costql:effective{service=\"a\"}[1d])", form("rate")),
+            (
+                "sum without (currency) (sum_over_time(costql:effective{billing_month=\"a\"}[1d]))",
+                DATE_FILTER.to_owned(),
+            ),
+            (
+                "sum_over_time(costql:effective{service=\"a\", billing_month=\"a\"}[1d])",
+                UNKNOWN_LABEL.to_owned(),
+            ),
+        ]
+        .into_iter()
+        .map(|(query, text)| (query.replace("SUMMED", SUMMED), text))
+        .collect();
+        let text_of = |query: &str, parameters: &[&str]| match asked(query, parameters) {
+            Ok(question) => panic!("{query} is accepted: {question:?}"),
+            Err(refused) => refused.text(),
+        };
+        for (query, text) in &cases {
+            assert_eq!(&text_of(query, &[]), text, "{query}");
+        }
+        for query in [SUMMED, "sum_over_time(costql:efective[1d])"] {
+            assert_eq!(text_of(query, &["cost_fill_policy"]), PARAMETER);
+        }
+    }
+}

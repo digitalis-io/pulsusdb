@@ -7,6 +7,7 @@ mod canonical_labels;
 mod compare;
 pub mod compile;
 pub mod eval_gate;
+pub mod languages;
 pub mod logql;
 pub mod metrics;
 pub mod profiles;
@@ -17,9 +18,9 @@ pub use eval_gate::{DEFAULT_EVAL_CONCURRENCY, EvalGate, EvalGateSnapshot};
 pub use logql::{
     CatchUpPage, DEFAULT_NARROW_ABOVE_STREAMS, DetectedFieldOut, DetectedFieldValues,
     DetectedFields, DetectedLabelOut, Direction, DiscoveryAnswer, EngineConfig, EntryCategories,
-    ExplainStage, HistMatrixSeries, HistOrFloat, HistVectorSample, LogQlEngine, LogStats,
-    MatrixSeries, PatternSeries, PlanCtx, PlanExplain, QueryParams, QueryResult, QuerySpec,
-    ReadError, ResponseOptions, RouteChoice, RoutingDecision, StreamResult,
+    ExactAnswer, ExplainStage, HistMatrixSeries, HistOrFloat, HistVectorSample, LogQlEngine,
+    LogStats, MatrixSeries, PatternSeries, PlanCtx, PlanExplain, QueryParams, QueryResult,
+    QuerySpec, ReadError, ResponseOptions, RouteChoice, RoutingDecision, StreamResult,
     TAIL_CATCH_UP_RECHECK_NS, TAIL_REGISTRATION_GRACE_NS, TailAttempt, TailCeiling, TailCursor,
     TailLower, TailPage, TailSetup, TimeBounds, VectorSample, VolumeAggregateBy, VolumeEntry,
     VolumeQuery, Warnings, WireArity, WithheldRun, commit_tail_attempt,

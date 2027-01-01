@@ -3765,3 +3765,103 @@ async fn a_comparison_is_answered_in_its_order() {
         })
     );
 }
+
+/// T16 (issue #1044): a metric query beside stored bills, with a parameter
+/// that only a cost query refuses: its answer, and its statements' texts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_metric_query_is_left_alone() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live ClickHouse to run this test");
+        return;
+    }
+    let db = pulsus_testkit::test_db("pulsus_prom_cost_it");
+    live_db::fresh_db(&db).await;
+    live_db::build_cost_tables(&db).await;
+    let port: u16 = 31_535;
+    let client = ChClient::new(test_ch_config(&db))
+        .await
+        .expect("connect to seed data");
+    client
+        .execute(
+            "INSERT INTO focus_rows_CostAndUsage (tenant_id, source_id, batch_id, row_ordinal) \
+             VALUES ('', 's', toUUID('00000000-0000-4000-8000-000000000001'), 1)",
+            &QuerySettings::new(),
+            pulsus_clickhouse::Idempotency::NonIdempotent,
+        )
+        .await
+        .expect("a line of a bill");
+    let guard = spawn_prom_server(port, &db, &[]);
+    // 14 November 2023: outside the time a server keeps in memory.
+    const START: i64 = 1_700_000_000_000;
+    client
+        .insert_series(&[SeedSeriesRow {
+            metric_name: "up".to_string(),
+            fingerprint: 77,
+            unix_milli: START,
+            labels: r#"{"job":"a"}"#.to_string(),
+        }])
+        .await
+        .expect("seed a series");
+    let samples: Vec<SeedSampleRow> = (0..=4)
+        .map(|i| SeedSampleRow {
+            org_id: String::new(),
+            fingerprint: 77,
+            unix_milli: START + i * 15_000,
+            value: 3.0 * i as f64,
+        })
+        .collect();
+    client
+        .insert_block("metric_samples", &samples)
+        .await
+        .expect("seed samples");
+    let of_up = "/api/v1/series?match[]=up&start=1700000000&end=1700000060";
+    let _ = wait_for_body(port, of_up, |json| {
+        json["data"] == serde_json::json!([{"__name__": "up", "job": "a"}])
+    });
+
+    let asked_at = now_ms();
+    for (query, labels, value) in [
+        ("up", r#"{"__name__":"up","job":"a"}"#, "12"),
+        ("rate(up[1m])", r#"{"job":"a"}"#, "0.19999999999999998"),
+        ("sum(up)", "{}", "12"),
+    ] {
+        let path = format!(
+            "/api/v1/query?query={}&time=1700000060&cost_x=1",
+            urlencode_query(query)
+        );
+        let body = format!(
+            r#"{{"status":"success","data":{{"resultType":"vector","result":[{{"metric":{labels},"value":[1700000060,"{value}"]}}]}}}}"#
+        );
+        assert_eq!(http_get(port, &path), Some((200, body)), "{query}");
+    }
+    flush_logs(&client).await;
+    let texts = sample_reads(&client, &db, asked_at).await;
+    drop(guard);
+    drop_db(&db).await;
+    assert_eq!(
+        texts.join(";\n\n"),
+        include_str!("fixtures/prom_api_statements.sql").trim_end()
+    );
+}
+
+/// The texts of the statements that have read samples since `asked_at`, in
+/// milliseconds, in the order they were sent.
+async fn sample_reads(client: &ChClient, db: &str, asked_at: i64) -> Vec<String> {
+    use futures::StreamExt;
+    let sql = format!(
+        "SELECT query FROM system.query_log WHERE current_database = '{db}' \
+         AND type != 'QueryStart' AND query_kind = 'Select' AND is_initial_query \
+         AND query LIKE '%FROM metric_samples%' \
+         AND toUnixTimestamp64Milli(query_start_time_microseconds) >= {asked_at} \
+         ORDER BY query_start_time_microseconds"
+    );
+    let mut stream = client
+        .query_stream::<StatementTextRow>(&sql, &QuerySettings::new())
+        .await
+        .expect("query system.query_log");
+    let mut texts = Vec::new();
+    while let Some(row) = stream.next().await {
+        texts.push(row.expect("a text").query);
+    }
+    texts
+}

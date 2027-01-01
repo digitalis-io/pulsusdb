@@ -1,0 +1,165 @@
+//! Issue #1044: what something costs, asked of a PulsusDB at each of three
+//! ClickHouse servers **A**, **B** and **C** of two shards, one of which may
+//! lack lines.
+//!
+//! Gated by `PULSUS_TEST_CLICKHOUSE=1`; the servers are reached the way
+//! `read_cache_cluster_live.rs` reaches them.
+
+#[path = "support/costql.rs"]
+mod costql;
+#[path = "support/costql_cluster.rs"]
+mod costql_cluster;
+#[path = "support/costql_query.rs"]
+mod costql_query;
+
+use std::time::Duration;
+
+use costql::{Server, envelope, run};
+use costql_cluster::{Cluster, Node, copied};
+use costql_query::{
+    DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, Times, batch, body, get, path, questions, rows_read,
+};
+
+const LINES: &str = "focus_rows_CostAndUsage";
+const AT: Times = Times::At(DECEMBER);
+
+/// A PulsusDB at `node` with every role, and with these settings.
+fn spawn(cluster: &Cluster, port: u16, node: &Node, env: &[(&str, &str)]) -> Server {
+    let roles = [("PULSUS_MODE", "all")];
+    cluster.spawn_at(port, &node.address(), &[&roles[..], env].concat())
+}
+
+/// Stores 200 lines of GBP 1 each under this batch on `node`.
+async fn store_200(cluster: &Cluster, node: &Node, number: u64) {
+    let sql = format!(
+        "INSERT INTO {}.{LINES} (tenant_id, source_id, batch_id, row_ordinal, BillingCurrency, \
+         BilledCost, EffectiveCost, ChargePeriodStart, ChargePeriodEnd, BillingPeriodStart, \
+         BillingPeriodEnd) SELECT 't3', 'gcp-main', toUUID('{}'), number, 'GBP', 1, 1, \
+         {NOVEMBER}, {NOVEMBER} + 3600, {NOVEMBER}, {DECEMBER} FROM numbers(200)",
+        cluster.database,
+        batch(number)
+    );
+    run(&node.client, &sql).await;
+}
+
+/// T15.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_gives_the_same_money() {
+    if !pulsus_testkit::live_clickhouse_enabled() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live two-shard cluster");
+        return;
+    }
+    let port_a: u16 = 31_282;
+    let port_b: u16 = 31_283;
+    let port_c: u16 = 31_284;
+    let limited_port: u16 = 31_285;
+    let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_query_cluster_it")).await;
+    let ledger = Ledger {
+        database: &cluster.database,
+        clients: &[&cluster.node_a.client, &cluster.node_b.client],
+    };
+    ledger.fill().await;
+    copied(&cluster, LINES, &cluster.node_c).await;
+    for node in cluster.nodes() {
+        copied(&cluster, "cost_publications", node).await;
+    }
+    let servers = [
+        spawn(&cluster, port_a, &cluster.node_a, &[]),
+        spawn(&cluster, port_b, &cluster.node_b, &[]),
+        spawn(&cluster, port_c, &cluster.node_c, &[]),
+    ];
+
+    for question in questions() {
+        let path = path(&question.query, question.times);
+        for (i, server) in servers.iter().enumerate() {
+            for (tenant, series) in [("t1", &question.of_t1), ("t2", &question.of_t2)] {
+                let reply = get(server.port, tenant, &path);
+                assert_eq!(
+                    (reply.status, reply.body),
+                    (200, body(question.basis, question.times, series)),
+                    "{}, {tenant}, server {i}",
+                    question.ctx
+                );
+            }
+        }
+    }
+
+    // The limit of rows counts those of all servers together.
+    let first = path(FIRST_QUERY, AT);
+    let whole = get(port_a, "t1", &first);
+    let rows = rows_read(&cluster.node_a.client, &whole.query_id).await;
+    for (limit, status) in [(rows, 200), (rows - 1, 422)] {
+        let setting = [("PULSUS_COST_MAX_ROWS_READ", limit.to_string())];
+        let setting = setting
+            .each_ref()
+            .map(|(name, value)| (*name, value.as_str()));
+        let limited = spawn(&cluster, limited_port, &cluster.node_a, &setting);
+        let reply = get(limited.port, "t1", &first);
+        assert_eq!(reply.status, status, "{limit} of {rows}: {}", reply.body);
+        if status == 200 {
+            assert_eq!(reply.body, whole.body);
+        } else {
+            assert!(reply.body.contains(&format!("more than {limit} rows")));
+        }
+    }
+
+    // 400 lines, one server of the first shard without its 200.
+    let (node_a, node_b, node_c) = (&cluster.node_a, &cluster.node_b, &cluster.node_c);
+    let dates = [NOVEMBER, NOVEMBER + 3600];
+    let total = path("sum(sum_over_time(costql:effective[30d]))", AT);
+    let whole_sum = |amount: &'static str| {
+        let series = [("", "GBP", vec![(DECEMBER, amount)])];
+        (200, body("effective", AT, &series))
+    };
+    let asked = |server: &Server| {
+        let reply = get(server.port, "t3", &total);
+        (reply.status, reply.body)
+    };
+    cluster.copying(LINES, node_c, "STOP").await;
+    store_200(&cluster, node_a, 11).await;
+    store_200(&cluster, node_b, 12).await;
+    let batches = [batch(11), batch(12)];
+    ledger
+        .publish("t3", 1, "gcp-main", 1, &batches, dates)
+        .await;
+    for node in cluster.nodes() {
+        copied(&cluster, "cost_publications", node).await;
+    }
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    for server in &servers {
+        for _ in 0..4 {
+            assert_eq!(asked(server), whole_sum("400.00"));
+        }
+    }
+
+    // Both servers of that shard without lines that the other has.
+    cluster.copying(LINES, node_a, "STOP").await;
+    store_200(&cluster, node_c, 13).await;
+    store_200(&cluster, node_a, 14).await;
+    let batches = [batch(11), batch(12), batch(13), batch(14)];
+    ledger
+        .publish("t3", 2, "gcp-main", 1, &batches, dates)
+        .await;
+    for node in cluster.nodes() {
+        copied(&cluster, "cost_publications", node).await;
+    }
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    let not_readable = envelope(
+        "unavailable",
+        "SOURCE_UNAVAILABLE: not every bill line can be read now; send it again",
+    );
+    for server in &servers {
+        assert_eq!(asked(server), (503, not_readable.clone()));
+    }
+    for node in [node_a, node_c] {
+        cluster.copying(LINES, node, "START").await;
+    }
+    for node in [node_a, node_c] {
+        copied(&cluster, LINES, node).await;
+    }
+    // A server's lag is measured each second.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for server in &servers {
+        assert_eq!(asked(server), whole_sum("800.00"));
+    }
+}

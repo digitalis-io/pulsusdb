@@ -443,6 +443,16 @@ const ROWS: &[Row] = &[
         check: |c| c.reader.promql_max_metric_fanout == 250,
     },
     Row {
+        var: "PULSUS_COST_MAX_SERIES",
+        value: "12",
+        check: |config| config.reader.cost_max_series == 12,
+    },
+    Row {
+        var: "PULSUS_COST_MAX_ROWS_READ",
+        value: "34",
+        check: |config| config.reader.cost_max_rows_read == 34,
+    },
+    Row {
         var: "PULSUS_PROMQL_MAX_CACHE_SCAN",
         value: "500",
         check: |c| c.reader.promql_max_cache_scan == 500,
@@ -1167,6 +1177,49 @@ fn the_room_for_parts_of_bills_is_checked_at_start_up() {
     let defaults = pulsus_config::parse(None, None).expect("the defaults are accepted");
     assert_eq!(defaults.writer.cost_tenant_parts, 3);
     assert_eq!(defaults.writer.cost_spool_bytes, ByteSize(8 << 30));
+}
+
+/// T17 (issue #1044).
+#[test]
+fn the_limits_of_a_cost_query_are_checked_at_start_up() {
+    let _guard = support::lock_env();
+    for (name, value, refused) in [
+        (
+            "PULSUS_COST_MAX_SERIES",
+            "0",
+            Some("reader.cost_max_series"),
+        ),
+        ("PULSUS_COST_MAX_SERIES", "1", None),
+        ("PULSUS_COST_MAX_SERIES", "1000000", None),
+        (
+            "PULSUS_COST_MAX_SERIES",
+            "1000001",
+            Some("reader.cost_max_series"),
+        ),
+        (
+            "PULSUS_COST_MAX_ROWS_READ",
+            "0",
+            Some("reader.cost_max_rows_read"),
+        ),
+        ("PULSUS_COST_MAX_ROWS_READ", "1", None),
+    ] {
+        support::clear_all();
+        support::set(name, value);
+        let parsed = pulsus_config::parse(None, None)
+            .and_then(|config| pulsus_config::validate(&config))
+            .map_err(|failure| failure.to_string());
+        match refused {
+            None => assert!(parsed.is_ok(), "{name} {value}: {parsed:?}"),
+            Some(field) => assert!(
+                parsed.as_ref().is_err_and(|text| text.contains(field)),
+                "{name} {value}: {parsed:?}"
+            ),
+        }
+    }
+    support::clear_all();
+    let defaults = pulsus_config::parse(None, None).expect("the defaults are accepted");
+    assert_eq!(defaults.reader.cost_max_series, 10_000);
+    assert_eq!(defaults.reader.cost_max_rows_read, 1_000_000_000);
 }
 
 /// `PULSUS_MEMORY_LIMIT_BYTES` (issue #990): unset by default; from the

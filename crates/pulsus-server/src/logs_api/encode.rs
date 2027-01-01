@@ -1585,8 +1585,8 @@ pub(crate) fn query_response_warned(
         // `QueryResult::Streams` variant.
         // Issue #264: rendered through the same plain-text writer as every
         // other logs-surface error, so the surface never speaks two error
-        // containers.
-        QueryResult::String(_) => super::error::plain_text_error(
+        // containers. An exact answer is a PromQL one too.
+        QueryResult::String(_) | QueryResult::Exact(_) => super::error::plain_text_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "unexpected string result from a logs query".to_string(),
         ),

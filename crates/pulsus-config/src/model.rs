@@ -737,6 +737,12 @@ pub struct ReaderConfig {
     /// Issue #823: the largest node count a flame graph request may send.
     /// >= 1.
     pub profiles_max_nodes_max: u64,
+    /// `PULSUS_COST_MAX_SERIES`: the most series a query of what something
+    /// costs may answer with. 1 to [`crate::COST_MAX_SERIES_CEILING`].
+    pub cost_max_series: u64,
+    /// `PULSUS_COST_MAX_ROWS_READ`: the most rows such a query may read, on
+    /// all servers together. >= 1.
+    pub cost_max_rows_read: u64,
 }
 
 impl Default for ReaderConfig {
@@ -792,6 +798,8 @@ impl Default for ReaderConfig {
             profiles_query_memory_bytes: 4_294_967_296,
             profiles_max_nodes_default: 8_192,
             profiles_max_nodes_max: 1_048_576,
+            cost_max_series: 0,
+            cost_max_rows_read: 0,
         }
     }
 }

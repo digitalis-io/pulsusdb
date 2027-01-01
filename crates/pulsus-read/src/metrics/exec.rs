@@ -4206,6 +4206,8 @@ pub(super) enum ReadShape {
     Series,
     /// An exemplar statement: `exemplar_settings`.
     Exemplar(ExemplarStatement),
+    /// The lines of bills: a row that is missing would make a sum smaller.
+    Lines { most_rows_read: u64 },
 }
 
 /// Issue #989 step 9c: what a read is sent with, all but what is the same for
@@ -4311,7 +4313,7 @@ impl MetricsEngine {
         let config = &self.config;
         let lag_guard_secs = of.lag_guard.then_some(config.max_replica_delay_secs);
         let settings = match of.shape {
-            ReadShape::Samples => metrics_read_settings(
+            ReadShape::Samples | ReadShape::Lines { .. } => metrics_read_settings(
                 config.read_max_memory_bytes,
                 config.skip_unavailable_shards,
                 lag_guard_secs,
@@ -10391,6 +10393,41 @@ pub(in crate::metrics) mod read_settings_tests {
             }
         }
         assert!(failures.is_empty(), "T5-10:\n{}", failures.join("\n"));
+    }
+
+    /// T11: a cost read's whole list.
+    #[tokio::test]
+    async fn the_settings_of_a_cost_read() {
+        let mut engine = engine(true).await;
+        engine.config.max_replica_delay_secs = 7;
+        let list = engine.sent_settings(ReadSettings {
+            shape: ReadShape::Lines { most_rows_read: 5 },
+            lag_guard: true,
+            grid_functions: false,
+            groups: false,
+        });
+        let mut expected: Vec<(&str, &str)> = vec![
+            ("skip_unavailable_shards", "0"),
+            ("max_query_size", "8388608"),
+            ("max_memory_usage", "1000"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_block_size", "65409"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("max_replica_delay_for_distributed_queries", "7"),
+            ("fallback_to_stale_replicas_for_distributed_queries", "0"),
+            ("prefer_localhost_replica", "1"),
+            ("max_rows_to_read", "5"),
+        ];
+        let pins = QuerySettings::new().answer_pins(false, false);
+        let pinned = pins
+            .entries()
+            .filter(|(name, _)| *name != "skip_unavailable_shards");
+        expected.extend(pinned);
+        expected.sort();
+        let mut sent: Vec<(&str, &str)> = list.entries().collect();
+        sent.sort();
+        assert_eq!(sent, expected);
     }
 
     /// **T5-12 (d)**: a fan-out read's shape follows whether it nests the

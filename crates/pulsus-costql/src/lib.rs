@@ -11,6 +11,7 @@
 //! | [`delivery`] | what becomes of a delivery: its create, its parts, its state |
 //! | [`bill`] | what a create has to say for Cost and Usage |
 //! | [`part`] | what a part of a bill holds, and what is wrong with it |
+//! | [`query`] | what a cost name asked through PromQL answers |
 //! | [`errors`] | the code, the HTTP status and the `errorType` of a refusal |
 
 pub mod answer;
@@ -21,6 +22,7 @@ pub mod errors;
 pub mod fields;
 pub mod focus;
 pub mod part;
+pub mod query;
 pub mod source;
 
 // The builder of bill lines is the live suites' too, and names this crate.

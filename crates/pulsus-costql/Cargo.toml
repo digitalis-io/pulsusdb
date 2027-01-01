@@ -10,6 +10,8 @@ publish = false
 pulsus-catalogue = { path = "../pulsus-catalogue" }
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-model = { path = "../pulsus-model" }
+# A cost name is asked through PromQL: its plan's types.
+pulsus-promql = { path = "../pulsus-promql" }
 # `#[derive(Row)]` expands to paths rooted at `clickhouse::`.
 clickhouse.workspace = true
 futures.workspace = true

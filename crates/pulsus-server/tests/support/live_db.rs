@@ -275,6 +275,34 @@ pub fn build_schema_blocking_with_retention(db: &str, retention_days: u32) {
     .expect("the schema-build thread");
 }
 
+/// Adds the cost tables (issue #1043), which a schema has only when both
+/// of their retentions are given.
+pub async fn build_cost_tables(db: &str) {
+    let client = ChClient::new(conn_config("default"))
+        .await
+        .unwrap_or_else(|failure| panic!("connect to build {db}: {failure}"));
+    let params = pulsus_schema::RenderCtx {
+        cost: Some(pulsus_schema::CostRetention {
+            // The fixtures are bills of fixed months.
+            months: 1200,
+            revision_days: 90,
+        }),
+        ..pulsus_schema::RenderCtx::for_tests(db, SCHEMA_RETENTION_DAYS)
+    };
+    for statement in pulsus_schema::rendered_statements(&params) {
+        if !["cost_", "focus_rows_"]
+            .iter()
+            .any(|family| statement.contains(&format!(" {db}.{family}")))
+        {
+            continue;
+        }
+        client
+            .execute(&statement, &QuerySettings::new(), Idempotency::Idempotent)
+            .await
+            .unwrap_or_else(|failure| panic!("{statement}: {failure}"));
+    }
+}
+
 /// A throwaway database name that drops its database on the way **in** and
 /// on the way **out**.
 ///
@@ -353,32 +381,9 @@ impl ScopedDb {
         Self { name }
     }
 
-    /// Adds the cost tables (issue #1043), which a schema has only when both
-    /// of their retentions are given.
+    /// The same with [`build_cost_tables`].
     pub async fn with_cost_tables(self) -> Self {
-        let client = ChClient::new(conn_config("default"))
-            .await
-            .unwrap_or_else(|failure| panic!("connect to build {self}: {failure}"));
-        let params = pulsus_schema::RenderCtx {
-            cost: Some(pulsus_schema::CostRetention {
-                // The fixtures are bills of fixed months.
-                months: 1200,
-                revision_days: 90,
-            }),
-            ..pulsus_schema::RenderCtx::for_tests(&self.name, SCHEMA_RETENTION_DAYS)
-        };
-        for statement in pulsus_schema::rendered_statements(&params) {
-            if !["cost_", "focus_rows_"]
-                .iter()
-                .any(|family| statement.contains(&format!(" {self}.{family}")))
-            {
-                continue;
-            }
-            client
-                .execute(&statement, &QuerySettings::new(), Idempotency::Idempotent)
-                .await
-                .unwrap_or_else(|failure| panic!("{statement}: {failure}"));
-        }
+        build_cost_tables(&self.name).await;
         self
     }
 
