@@ -22,8 +22,8 @@ use super::receive::now;
 const CHECKS: usize = 4;
 const TENANT_CHECKS: usize = 3;
 
-/// How long the digests of a part are waited for, and how long a read that
-/// did not find them all rests before the next.
+/// How long the digests of a part are waited for, a read that stalls among
+/// them, and how long one that did not find them all rests before the next.
 const WAIT: Duration = Duration::from_secs(10);
 const READ_EVERY: Duration = Duration::from_millis(50);
 
@@ -108,7 +108,7 @@ impl Committed {
         let began = Instant::now();
         let outcome = match self.find_verdict(client, tables).await {
             Ok(Some(verdict)) => self.record(client, tables, verdict).await,
-            Ok(None) => Err("the server asked does not hold all digests yet".to_owned()),
+            Ok(None) => Err("the digests of a part could not all be read in time".to_owned()),
             Err(failure) => Err(failure.to_string()),
         };
         let took_ms = began.elapsed().as_millis() as u64;
@@ -160,14 +160,17 @@ impl Committed {
             let deadline = Instant::now() + WAIT;
             loop {
                 let mut reading = hash.read(&wanted);
-                part_digests(
+                let read = part_digests(
                     client,
                     tables,
                     &self.tenant,
                     wanted.batch_id,
                     |first_row, digests| reading.take(first_row, digests),
-                )
-                .await?;
+                );
+                match tokio::time::timeout_at(deadline, read).await {
+                    Ok(read) => read?,
+                    Err(_) => return Ok(None),
+                }
                 if hash.keep(&wanted, reading) {
                     break;
                 }

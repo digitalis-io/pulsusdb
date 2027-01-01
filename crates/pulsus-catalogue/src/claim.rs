@@ -20,6 +20,10 @@
 //! A row that is not there at all has no holders to count. Whoever can tell
 //! that one has to be there says so to [`confirmed_when`] or
 //! [`standing_when`], which then read again for it too.
+//!
+//! What one try has shown, a later one has to show as well. The server that
+//! alone held a row may go away between two tries, and those left would then
+//! agree on what stood before it ([`Readings`]).
 
 use std::time::Duration;
 
@@ -298,6 +302,10 @@ impl<Values: StandingValues> Counted for Stands<Values> {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        self.claims >= earlier.claims
+    }
 }
 
 /// The claim's read: who holds what under one key.
@@ -369,6 +377,10 @@ pub trait Counted: ChRow {
     /// The servers that answered.
     fn servers(&self) -> u64;
 
+    /// Whether this shows each claimed row that `earlier`, an answer to the
+    /// same statement, was made from, or a newer one in its place.
+    fn covers(&self, earlier: &Self) -> bool;
+
     /// Whether each of its rows counts, by the module's rule.
     fn is_confirmed(&self, insert_quorum: u64) -> bool {
         let needed = self.servers().max(insert_quorum);
@@ -378,25 +390,36 @@ pub trait Counted: ChRow {
 }
 
 /// The answers to one statement that is sent until its rows are confirmed.
-pub struct Readings {
+pub struct Readings<Answer> {
     insert_quorum: u64,
+    /// What earlier tries have shown and no later one has yet.
+    unseen_since: Vec<Answer>,
 }
 
-impl Readings {
+impl<Answer: Counted> Readings<Answer> {
     pub fn new(insert_quorum: u64) -> Self {
-        Readings { insert_quorum }
+        Readings {
+            insert_quorum,
+            unseen_since: Vec::new(),
+        }
     }
 
     /// `answers` when they may be told: see the module's text.
-    pub fn take<Answer: Counted>(
+    pub fn take(
         &mut self,
         answers: Vec<Answer>,
         is_complete: impl Fn(&[Answer]) -> bool,
     ) -> Option<Vec<Answer>> {
+        self.unseen_since
+            .retain(|earlier| !answers.iter().any(|answer| answer.covers(earlier)));
         let are_confirmed = answers
             .iter()
             .all(|answer| answer.is_confirmed(self.insert_quorum));
-        (is_complete(&answers) && are_confirmed).then_some(answers)
+        if self.unseen_since.is_empty() && are_confirmed && is_complete(&answers) {
+            return Some(answers);
+        }
+        self.unseen_since.extend(answers);
+        None
     }
 }
 

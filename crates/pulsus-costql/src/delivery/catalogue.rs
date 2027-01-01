@@ -416,6 +416,11 @@ impl Counted for AttemptRead {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        let highest = |read: &Self| read.steps.last().map(|(number, ..)| *number);
+        self.attempt == earlier.attempt && highest(self) >= highest(earlier)
+    }
 }
 
 const IMPORT_ATTEMPTS: &str = "\
@@ -584,6 +589,10 @@ impl Counted for HeldPart {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        self.part == earlier.part
+    }
 }
 
 const PARTS_HELD: &str = "\
@@ -725,6 +734,12 @@ impl Counted for NewestImport {
 
     fn servers(&self) -> u64 {
         self.servers
+    }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        let highest = |read: &Self| read.steps.last().map(|(number, _)| *number);
+        self.source_id == earlier.source_id
+            && (&self.place, highest(self)) >= (&earlier.place, highest(earlier))
     }
 }
 

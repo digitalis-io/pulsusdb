@@ -159,6 +159,13 @@ impl Counted for NewestManifest {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        self.source_claims >= earlier.source_claims
+            && self.versions >= earlier.versions
+            && self.newest >= earlier.newest
+            && self.registered >= earlier.registered
+    }
 }
 
 const MANIFEST_NEWEST: &str = "\
@@ -229,6 +236,12 @@ impl Counted for ListedSource {
 
     fn servers(&self) -> u64 {
         self.servers
+    }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        let mut versions = earlier.mapping_versions.iter();
+        self.source_id == earlier.source_id
+            && versions.all(|version| self.mapping_versions.contains(version))
     }
 }
 
