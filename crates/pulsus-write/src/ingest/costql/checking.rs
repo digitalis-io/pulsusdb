@@ -1,4 +1,6 @@
-//! The check of a committed bill, beside the request that found it due.
+//! The check of a committed bill, beside the request that found it due. A
+//! bill that passes goes on to its publication ([`super::publishing`]), in
+//! the same place.
 //!
 //! Nothing waits here: a request that finds no place starts nothing, and the
 //! next one that shows the import tries again.
@@ -15,10 +17,11 @@ use pulsus_costql::delivery::verdict::{HashOfParts, Verdict};
 use pulsus_costql::delivery::{Delivery, ImportId, are_all_parts};
 use tokio::time::Instant;
 
+use super::publishing::{Turns, publish};
 use super::receive::now;
 
-/// How many checks one PulsusDB runs at a time, and how many of them for one
-/// tenant: one alone always leaves a place to another.
+/// How many bills one PulsusDB checks or publishes at a time, and how many of
+/// them for one tenant: one alone always leaves a place to another.
 const CHECKS: usize = 4;
 const TENANT_CHECKS: usize = 3;
 
@@ -27,11 +30,12 @@ const TENANT_CHECKS: usize = 3;
 const WAIT: Duration = Duration::from_secs(10);
 const READ_EVERY: Duration = Duration::from_millis(50);
 
-/// The checks that one PulsusDB is running.
+/// The bills that one PulsusDB is checking or publishing.
 #[derive(Debug, Default)]
 pub struct Checks {
     /// Of each, its tenant and its import's ID.
     running: Mutex<HashSet<(String, String)>>,
+    turns: Turns,
 }
 
 /// An import, as the request that shows it has read it.
@@ -45,34 +49,40 @@ pub struct Committed {
 }
 
 impl Checks {
-    /// Starts the check of `import` if it is due, and does not wait for it.
+    /// Starts what is due for `import`, its check or its publication, and does
+    /// not wait for it.
     pub fn carry_on(
         self: &Arc<Self>,
         client: ChClient,
         tables: CatalogueTables,
-        import: Committed,
+        mut import: Committed,
     ) {
         let parts = import.parts.iter().map(|held| held.part);
-        let is_due = import.attempt.state() == ImportState::Committed
-            && are_all_parts(parts, import.delivery.part_count);
-        if !is_due {
+        let is_due = import.is_to_check() || import.is_to_publish();
+        if !is_due || !are_all_parts(parts, import.delivery.part_count) {
             return;
         }
         let Some(place) = self.take(&import.tenant, &import.id) else {
             return;
         };
-        let tables = CatalogueTables {
-            log_comment: Some(format!("check of {}", import.id)),
-            ..tables
+        let checks = Arc::clone(self);
+        let tables_of = |work: &str| CatalogueTables {
+            log_comment: Some(format!("{work} of {}", import.id)),
+            ..tables.clone()
         };
+        let (for_check, for_publication) = (tables_of("check"), tables_of("publication"));
         tokio::spawn(async move {
             let _place = place;
-            import.check(&client, &tables).await;
+            if import.is_to_check() {
+                import.check(&client, &for_check).await;
+            }
+            if import.is_to_publish() {
+                publish(&client, &for_publication, &checks.turns, &mut import).await;
+            }
         });
     }
 
-    /// A place for the check of `id`, unless it is being checked already or
-    /// no place is free.
+    /// A place for `id`, unless it has one already or none is free.
     fn take(self: &Arc<Self>, tenant: &str, id: &ImportId) -> Option<Place> {
         let mut running = self.running();
         let of_tenant = running.iter().filter(|(other, _)| other == tenant).count();
@@ -89,7 +99,7 @@ impl Checks {
     }
 }
 
-/// One check that is running. Its place is given back when this is dropped.
+/// One bill that is being checked or published. Its place is given back when this is dropped.
 struct Place {
     checks: Arc<Checks>,
     import: (String, String),
@@ -102,9 +112,23 @@ impl Drop for Place {
 }
 
 impl Committed {
+    fn is_to_check(&self) -> bool {
+        self.attempt.state() == ImportState::Committed
+    }
+
+    /// Whether it has passed its check and is a bill that may count.
+    fn is_to_publish(&self) -> bool {
+        self.attempt.state() == ImportState::Validated && self.delivery.validates.is_none()
+    }
+
+    /// How many lines its parts hold.
+    pub(super) fn lines(&self) -> u64 {
+        self.parts.iter().map(HeldPart::row_count).sum()
+    }
+
     /// Checks the delivery and records what was found. What keeps it from
     /// doing so is logged; the import then stays committed.
-    async fn check(mut self, client: &ChClient, tables: &CatalogueTables) {
+    async fn check(&mut self, client: &ChClient, tables: &CatalogueTables) {
         let began = Instant::now();
         let outcome = match self.find_verdict(client, tables).await {
             Ok(Some(verdict)) => self.record(client, tables, verdict).await,
@@ -112,7 +136,7 @@ impl Committed {
             Err(failure) => Err(failure.to_string()),
         };
         let took_ms = began.elapsed().as_millis() as u64;
-        let lines: u64 = self.parts.iter().map(HeldPart::row_count).sum();
+        let lines = self.lines();
         let (import, parts) = (&self.id, self.parts.len());
         match outcome {
             Ok(step) => tracing::info!(

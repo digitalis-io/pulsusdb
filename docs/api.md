@@ -2673,7 +2673,7 @@ Keyword resolution. The reference resolves keywords at **lex** time, so a keywor
 
 ## 11. Cost API (CostQL)
 
-Issue #1043. A bill source is registered with the files it will deliver, and listed; a bill is created as an import, sent in parts, committed and checked. Its lines are stored where no query sees them: publishing a bill and querying it are not built yet.
+Issue #1043. A bill source is registered with the files it will deliver, and listed; a bill is created as an import, sent in parts, committed, checked and then published: from that moment it counts, in place of the bill that its scope had before. Querying bills is not built yet.
 
 ```
 POST /api/v1/cost/sources                                          register a source
@@ -2683,6 +2683,7 @@ POST /api/v1/cost/sources/{source_id}/imports                      create an imp
 PUT  /api/v1/cost/imports/{import_id}/parts/{part}                 send a part of it
 POST /api/v1/cost/imports/{import_id}/commit                       say that it is whole
 GET  /api/v1/cost/imports/{import_id}                              see how it stands
+POST /api/v1/cost/imports/{import_id}/replay                       try again to publish it
 ```
 
 The routes are mounted in the modes `all` and `writer`. They need CostQL's tables: set `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). Bodies, but for a part's, are JSON of at most 1 MiB, whatever `Content-Type` says. `X-Scope-OrgID` names the tenant, as on every route.
@@ -2722,10 +2723,10 @@ After the loss of a ClickHouse server these routes can for a time answer from an
               "currency_exponents": {"CREDITS": 2}, "registered_at": "2026-11-16T09:00:00.000Z",
               "mapping_versions": [1, 2],
               "manifest": {"mapping_version": 2, "focus_version": "1.5", "datasets": ["CostAndUsage"], "sequence_elements": ["export_time_us"]},
-              "health": {"import_state": "none", "last_publication_at": null}}]}
+              "health": {"import_state": "published", "last_publication_at": "2026-11-16T09:04:11.512Z"}}]}
 ```
 
-The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.7), `none` without one; a validation and a refused create do not count. `last_publication_at` is `null` until bills can be published.
+The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.7), `none` without one; a validation does not count, nor does a create that left no import. It is `published` also where a later publication has replaced that import. `last_publication_at` is when the source last had a bill published, `null` before the first.
 
 ### 11.3 `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`
 
@@ -2797,10 +2798,13 @@ A line's digest is the SHA-256 of its text, which is the RFC 8785 array of its v
 | The create | Answer |
 |---|---|
 | A delivery ID new to the source | `201`, the import (§11.7), `receiving` |
-| The same, under a mapping version below the source's newest | `409`, the import, `quarantined`, `reason` `stale_sequence`. It takes no part |
+| The same, under a mapping version below the source's newest, or earlier than the bill that is published for its scope, below | `409`, the import, `quarantined`, `reason` `stale_sequence`. It takes no part |
+| The same, with the sequence of the bill that is published for its scope | `409`, the import, `quarantined`, `reason` `sequence_conflict`, whatever its content |
 | A delivery ID the source holds, with the same `content_hash` | `200`, the import as it stands: its own `rows_per_part` and the parts it holds. This is how a sender goes on after a stop |
 | The same, with another `content_hash` | `409`, an import answer with `import_id` `null` and `reason` `sequence_conflict`. The import that is held stands |
 | The same content again, when the import has expired | as a new delivery, under the next attempt |
+
+**Which bill of a scope counts.** A scope is the source, the dataset and the texts of `scope`. Its bill is the one that was published last, and a bill is published only if it is later than that one. Where the manifest has `sequence_elements`, the one with the higher `sequence` is later: the first element that differs decides, as a number, so `[1, 5, 10]` is later than `[1, 5, 9]`. A sequence of another length, which only a newer manifest can bring, is later too. Where the manifest has none, the bill whose create came later is. This is asked at the create and again when the bill is published, since another may have been published between the two. A validation is never compared.
 
 A validation is the same import again when its source, dataset, scope, sequence, manifest and `content_hash` are; its `delivery_id` does not count.
 
@@ -2849,14 +2853,18 @@ Says that every part has been sent. It takes no body.
 {"status": "error", "errorType": "conflict", "error": "2 of 3 parts are missing", "missing_parts": [2, 3]}
 ```
 
-`missing_parts` has the first 1,000. An import that is quarantined or has expired is `409` too (§11.8).
+`missing_parts` has the first 1,000. An import that is quarantined or has expired is `409` too (§11.9).
 
 | `check` | Fault of the delivery as a whole |
 |---|---|
 | `content_hash` | the SHA-256 of all line digests is not the create's `content_hash` |
 | `control_totals` | the lines have a currency that the create does not name, or the other way round, or a sum differs; `column` is `BilledCost`, `EffectiveCost`, or one fault for each. The sums are compared to the 12th place |
 
-These two are looked at only when no part has a fault. A verdict is final: a bill that `failed` is mended and sent as a new delivery. Four checks run at a time in one PulsusDB, three of them for one tenant; where no place is free the import stays `committed`, and a later commit, `GET` or repeated create begins its check. So a sender asks again until the state changes.
+These two are looked at only when no part has a fault. A verdict is final: a bill with the state `failed` and the reason `checks` is mended and sent as a new delivery.
+
+**A bill that passes is published, without another request.** First every ClickHouse server that answers has to have its lines, which is asked for 10 s at a time; then the bill takes the place of the one its scope had, all its lines at once. If a later bill was published meanwhile, it is `quarantined` instead. If some server still lacks lines 10 minutes after the verdict, it is `failed` with the reason `load`, and can be replayed (§11.8). Until the new bill is published the old one counts. A validation ends at `validated`.
+
+Four bills are checked or published at a time in one PulsusDB, three of them for one tenant. Where no place is free, and where a try ended before the bill was published, the import stays `committed` or `validated`, and the next commit, `GET`, repeated create or replay goes on with it. So a sender asks again until the state is another.
 
 ### 11.7 `GET /api/v1/cost/imports/{import_id}`
 
@@ -2867,18 +2875,28 @@ These two are looked at only when no part has a fault. A verdict is final: a bil
  "failures_total": 1, "replay_eligible": false, "control_totals": null}
 ```
 
-Always these ten fields. `failures` names at most 1,000 faults of each part, then those of the delivery as a whole, whose `part` is `null`; `failures_total` counts all. `control_totals` has the sums of the delivered lines once the import is checked and none of its parts has a fault, as `{"USD": {"billed": "11.691500000000", "effective": "18.891500000000"}}`, also when it `failed`, so that they can be compared with the declared ones; otherwise `null`. `active_sequence` and `replay_eligible` do not change yet.
+Always these ten fields. `failures` names at most 1,000 faults of each part, then those of the delivery as a whole, whose `part` is `null`; `failures_total` counts all. `control_totals` has the sums of the delivered lines once the import is checked and none of its parts has a fault, as `{"USD": {"billed": "11.691500000000", "effective": "18.891500000000"}}`, also when it `failed`, so that they can be compared with the declared ones; otherwise `null`. `active_sequence` is the sequence of the bill that its scope has, for the states `published`, `superseded` and `quarantined` and for the `409` of another `content_hash` (§11.4): `[]` where the source has no sequence, and `null` when the scope has no bill. In every other state it is `null`. `replay_eligible` is `true` for `failed` with the reason `load` alone.
 
 | `state` | `reason` | |
 |---|---|---|
 | `receiving` | `null` | it takes parts |
 | `committed` | `null` | it has all its parts and has not been checked yet |
-| `validated` | `null` | no fault was found |
+| `validated` | `null` | no fault was found. A bill is then published; a validation ends here |
+| `published` | `null` | it is the bill of its scope |
+| `superseded` | `null` | it was, and a later one has replaced it |
 | `failed` | `checks` | `failures` says why |
-| `quarantined` | `stale_sequence` | its manifest was not the source's newest at the create |
+| `failed` | `load` | its lines did not reach every server within 10 minutes. It can be replayed |
+| `quarantined` | `stale_sequence` | its scope has a later bill, or its source a newer manifest (§11.4). It will not count |
+| `quarantined` | `sequence_conflict` | its scope's bill has the same sequence and came from another delivery |
 | `failed` | `expired` | 60 days have passed since its create. Its parts are dropped, and the same delivery may be created again |
 
-### 11.8 Errors
+### 11.8 `POST /api/v1/cost/imports/{import_id}/replay`
+
+Tries again to publish a bill that is `failed` with the reason `load`. Nothing is sent or stored again. It takes no body.
+
+`202` with the import (§11.7), `validated`; it has 10 more minutes. The same again is `202` with the import as it stands, also once it is published, superseded or quarantined. An import whose load never failed is `409`, whatever its state.
+
+### 11.9 Errors
 
 `{"status":"error","errorType":"...","error":"..."}`, §3's envelope, except in the first two rows and for `X-Pulsus-Explain: only`, which answer as on every other route. The first that applies is the answer.
 
@@ -2901,7 +2919,7 @@ A part is refused in this order, after the first three rows above:
 |---|---|---|---|
 | `X-Pulsus-Part-SHA256` absent, given twice or against its rule | `400` | `bad_data` | `X-Pulsus-Part-SHA256: must be 64 lowercase hex digits` |
 | The database was built without CostQL's settings | `503` | `unavailable` | as above |
-| An import the tenant does not have; also for the commit and the `GET` | `404` | `not_found` | `no import 40c8…-1` |
+| An import the tenant does not have; also for the commit, the `GET` and the replay | `404` | `not_found` | `no import 40c8…-1` |
 | A part the import does not have | `400` | `bad_data` | `part: must be 1 to 3`, or `part: this import has no parts` |
 | The import takes no parts; also for the commit | `409` | `conflict` | `VERSION_CONFLICT: import 40c8…-1 is quarantined`, or `… has expired; create it again` |
 | A body over 2 GiB | `413` | `bad_data` | `the part is over 2147483648 bytes; send fewer rows per part` |
@@ -2910,4 +2928,4 @@ A part is refused in this order, after the first three rows above:
 | The part is held with other content | `409` | `conflict` | `IDEMPOTENCY_CONFLICT: part 1 is held with another SHA-256` |
 | ClickHouse did not store the part, or not in time | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 
-After a commit, a part that is held is answered as before: `200` with the same SHA-256, `409` with another. A commit is also `409` `conflict` while parts are missing (§11.6).
+After a commit, a part that is held is answered as before: `200` with the same SHA-256, `409` with another. A commit is also `409` `conflict` while parts are missing (§11.6). A replay of an import whose load never failed is `409` `conflict`, `VERSION_CONFLICT: import 40c8…-1 is validated; only a failed load can be replayed`, with its state.

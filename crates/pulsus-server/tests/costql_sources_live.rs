@@ -202,7 +202,7 @@ async fn a_source_and_its_manifests() {
         (&[], format!("{{{},{without}}}", answer_of(&of_default))),
     ] {
         let ctx = format!("the list of {headers:?}");
-        let reply = counted(list(headers), 200, 2, &ctx);
+        let reply = counted(list(headers), 200, 3, &ctx);
         assert_eq!(reply.body, format!(r#"{{"sources":[{listed}]}}"#), "{ctx}");
     }
 

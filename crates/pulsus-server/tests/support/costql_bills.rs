@@ -503,7 +503,7 @@ impl Books<'_> {
         let of_scope = u128::from(scope.as_bytes()[0]);
         let before = scope_publications(client, tables, tenant, of_scope).await;
         let before = before.expect("the scope's publications");
-        let newest = newest_epoch(client, tables, tenant).await;
+        let newest = newest_epoch(client, tables, tenant, 0).await;
         let epoch = newest
             .expect("the newest epoch")
             .map_or(0, |newest| newest.epoch)
@@ -547,7 +547,7 @@ impl Books<'_> {
                 .filter(|line| batches.contains(&line.0) && line.1 == "gcp-main")
                 .count();
             self.claim(tenant, scope, batches, lines as u64).await;
-            let newest = newest_epoch(self.first, &self.tables, tenant).await;
+            let newest = newest_epoch(self.first, &self.tables, tenant, 0).await;
             let newest = newest.expect("the newest epoch").map(|newest| newest.epoch);
             assert_eq!(newest, Some(epoch));
         }

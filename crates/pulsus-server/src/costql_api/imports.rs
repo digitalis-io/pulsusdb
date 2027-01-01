@@ -1,5 +1,5 @@
-//! The handlers of a delivery: its create, its parts, its commit, and how it
-//! stands.
+//! The handlers of a delivery: its create, its parts, its commit, its replay,
+//! and how it stands.
 //! What each is answered is decided in `pulsus_costql::delivery`.
 
 use std::sync::Arc;
@@ -16,14 +16,15 @@ use pulsus_catalogue::claim::{self, Standing};
 use pulsus_costql::bill;
 use pulsus_costql::catalogue::newest_manifest;
 use pulsus_costql::delivery::answer::{
-    CommitImport, CreateImport, PART_SHA256, Registered, Sent, commit_import, create_import,
-    created_status, may_send_part, part_sha256,
+    CommitImport, CreateImport, PART_SHA256, Registered, ReplayImport, Sent, commit_import,
+    create_import, created_status, may_send_part, part_sha256, replay_import,
 };
 use pulsus_costql::delivery::catalogue::{
     Attempt, HeldPart, ImportRow, expire_if_due, import_attempts, new_batch_id, parts_held,
     take_step,
 };
-use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED, ImportView, Quarantine};
+use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED, ImportView, Quarantine, REPLAYED};
+use pulsus_costql::delivery::publications::{Publication, scope_publications};
 use pulsus_costql::delivery::{Delivery, ImportId};
 use pulsus_costql::errors::CostError;
 use pulsus_write::ingest::costql::{ArrivingPart, Checks, Committed, Destination, Intake};
@@ -84,11 +85,43 @@ pub(super) async fn commit(
             CommitImport::ReadParts => {
                 held = Some(imports.parts(&id, &attempt, &delivery).await?);
             }
-            CommitImport::Claim => imports.commit(&id, &mut attempt).await?,
+            CommitImport::Claim => {
+                let step = (COMMIT_STEP, COMMITTED);
+                imports.take_step(&id, &mut attempt, step).await?;
+            }
             CommitImport::Stands => break,
         }
     }
+    imports
+        .read_scope_if_needed(&mut attempt, &delivery)
+        .await?;
     let view = imports.shown(&checks, id, attempt, delivery, held.unwrap_or_default());
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
+}
+
+/// `POST /api/v1/cost/imports/{import_id}/replay`.
+pub(super) async fn replay(
+    State(state): State<AppState>,
+    Extension(checks): Extension<Arc<Checks>>,
+    caller: CostCaller,
+) -> Result<Response, Refused> {
+    let imports = Imports {
+        storage: storage(&state).await?,
+        tenant: caller.tenant.as_str().to_owned(),
+    };
+    let (id, mut attempt) = imports.named(caller.path("import_id")).await?;
+    let delivery = stored_delivery(&attempt)?;
+    imports
+        .read_scope_if_needed(&mut attempt, &delivery)
+        .await?;
+    match replay_import(&id, &attempt)? {
+        ReplayImport::Claim { step } => {
+            let step = (step, REPLAYED);
+            imports.take_step(&id, &mut attempt, step).await?;
+        }
+        ReplayImport::Stands => {}
+    }
+    let view = imports.stands(&checks, id, attempt).await?;
     Ok((StatusCode::ACCEPTED, Json(view)).into_response())
 }
 
@@ -162,6 +195,7 @@ impl Imports {
         };
         let mut newest = self.attempts(&identity).await?.pop();
         let mut registered: Option<Registered> = None;
+        let mut scope: Option<Vec<Publication>> = None;
         let created_at = now_ms();
         let sent = Sent {
             delivery: &delivery,
@@ -173,9 +207,15 @@ impl Imports {
             if let Some(newest) = &mut newest {
                 self.expire(&identity, newest).await?;
             }
-            match create_import(&sent, newest.as_ref(), registered.as_ref(), Some(&[]))? {
+            match create_import(
+                &sent,
+                newest.as_ref(),
+                registered.as_ref(),
+                scope.as_deref(),
+            )? {
                 CreateImport::Conflict => {
-                    let view = ImportView::conflict(delivery.rows_per_part, &[]);
+                    let scope = self.scope(source_id, &delivery).await?;
+                    let view = ImportView::conflict(delivery.rows_per_part, &scope);
                     return Ok((StatusCode::CONFLICT, view));
                 }
                 CreateImport::Again(held) => {
@@ -189,7 +229,9 @@ impl Imports {
                         newest_manifest(client, tables, &self.tenant, source_id, version).await?;
                     registered = Some(bill::registered(&found)?);
                 }
-                CreateImport::ReadScope => {}
+                CreateImport::ReadScope => {
+                    scope = Some(self.scope(source_id, &delivery).await?);
+                }
                 CreateImport::Claim {
                     attempt,
                     quarantine,
@@ -211,7 +253,10 @@ impl Imports {
                     };
                     match claim::claim(client, tables, row).await? {
                         Standing::Ours(row) => {
-                            let created = Attempt::created(row);
+                            let created = Attempt {
+                                publications: scope,
+                                ..Attempt::created(row)
+                            };
                             let status = http_status(created_status(created.state()));
                             let view = ImportView::of(&id(attempt), &delivery, &created, &[]);
                             return Ok((status, view));
@@ -254,11 +299,40 @@ impl Imports {
         Ok(())
     }
 
-    async fn commit(&self, id: &ImportId, attempt: &mut Attempt) -> Result<(), CostError> {
+    async fn take_step(
+        &self,
+        id: &ImportId,
+        attempt: &mut Attempt,
+        (number, outcome): (u32, &str),
+    ) -> Result<(), CostError> {
         let Storage { client, tables } = &self.storage;
-        let step = (COMMIT_STEP, COMMITTED, Vec::new());
+        let step = (number, outcome, Vec::new());
         let (tenant, identity) = (&self.tenant, &id.identity);
         take_step(client, tables, tenant, identity, attempt, step, now_ms()).await?;
+        Ok(())
+    }
+
+    /// Every publication of the delivery's scope, the newest first.
+    async fn scope(
+        &self,
+        source_id: &str,
+        delivery: &Delivery,
+    ) -> Result<Vec<Publication>, CostError> {
+        let Storage { client, tables } = &self.storage;
+        let scope_key = delivery.scope_key(source_id);
+        Ok(scope_publications(client, tables, &self.tenant, scope_key).await?)
+    }
+
+    /// Reads what else it takes to tell the state of `attempt`.
+    async fn read_scope_if_needed(
+        &self,
+        attempt: &mut Attempt,
+        delivery: &Delivery,
+    ) -> Result<(), CostError> {
+        if attempt.publications.is_none() && attempt.depends_on_scope(delivery) {
+            let scope = self.scope(&attempt.import.source_id, delivery).await?;
+            attempt.publications = Some(scope);
+        }
         Ok(())
     }
 
@@ -282,14 +356,16 @@ impl Imports {
         self,
         checks: &Arc<Checks>,
         id: ImportId,
-        attempt: Attempt,
+        mut attempt: Attempt,
     ) -> Result<ImportView, CostError> {
         let delivery = stored_delivery(&attempt)?;
+        self.read_scope_if_needed(&mut attempt, &delivery).await?;
         let parts = self.parts(&id, &attempt, &delivery).await?;
         Ok(self.shown(checks, id, attempt, delivery, parts))
     }
 
-    /// The view of an import, whose check is started if it is due.
+    /// The view of an import, whose check or publication is started if it is
+    /// due.
     fn shown(
         self,
         checks: &Arc<Checks>,

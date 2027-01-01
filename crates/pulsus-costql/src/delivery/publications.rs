@@ -4,7 +4,7 @@
 use clickhouse::Row;
 use pulsus_catalogue::claim::{
     CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
-    confirmed,
+    confirmed, confirmed_when,
 };
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
@@ -136,14 +136,17 @@ pub(crate) fn newest_epoch_statement(tables: &CatalogueTables, tenant: &str) -> 
     }
 }
 
-/// `None` when the tenant has published nothing yet.
+/// `None` when the tenant has published nothing yet. Read again until it is
+/// at least `seen`, an epoch that is known to be taken.
 pub async fn newest_epoch(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
+    seen: u64,
 ) -> Result<Option<NewestEpoch>, ClaimError> {
     let statement = newest_epoch_statement(tables, tenant);
-    let newest = confirmed(client, tables, &statement).await?;
+    let shows_it = |newest: &[NewestEpoch]| newest.first().map_or(0, |newest| newest.epoch) >= seen;
+    let newest = confirmed_when(client, tables, &statement, shows_it).await?;
     Ok(newest.into_iter().next())
 }
 

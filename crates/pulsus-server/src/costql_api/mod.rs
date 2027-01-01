@@ -1,6 +1,6 @@
 //! The cost API (issue #1043, docs/api.md): a bill source and its manifests
-//! are registered and listed, and a bill arrives in parts, is committed and
-//! checked. Mounted where the writer is.
+//! are registered and listed, and a bill arrives in parts, is committed,
+//! checked and published. Mounted where the writer is.
 //!
 //! Every handler takes a [`request::CostCaller`] or the
 //! [`request::CostRequest`] it is part of, which is where the login is asked
@@ -39,6 +39,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route(
             "/api/v1/cost/imports/{import_id}/commit",
             post(imports::commit),
+        )
+        .route(
+            "/api/v1/cost/imports/{import_id}/replay",
+            post(imports::replay),
         )
         .layer(Extension(Arc::new(Checks::default())))
 }
