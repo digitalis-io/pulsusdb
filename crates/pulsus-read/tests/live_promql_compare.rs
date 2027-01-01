@@ -1350,13 +1350,11 @@ async fn compare_and_histograms() {
         for (name, query, want) in &cases {
             let name = format!("{name}, {reads:?}");
             let reply = fixture.ask(reads, query, &range).await;
-            // At a level the histograms are met there; an answer without them
-            // is then read raw.
-            let again = reads == Reads::Level && !query.contains("count_over_time");
-            let sent = match (again, want.is_ok()) {
-                (false, _) => [0, 0, 1, 0],
-                (true, false) => [0, 1, 0, 0],
-                (true, true) => [0, 1, 1, 0],
+            // At a level the histograms are met there; the samples then say
+            // what comes of it.
+            let sent = match reads == Reads::Level && !query.contains("count_over_time") {
+                false => [0, 0, 1, 0],
+                true => [0, 1, 1, 0],
             };
             match want {
                 Ok((want, infos)) => failures.answer(&name, &reply, &range, |_| want, infos),
@@ -1451,10 +1449,7 @@ async fn compare_is_refused_before_it_reads() {
             "sum(label_replace(up, \"a\", \"$1\", \"rack\", \"(.*)\") / up) * 2",
             "sum() of \"/\" of label_replace()",
         ),
-        (
-            "up * scalar(memory_gib)",
-            "a number that can change with the step",
-        ),
+        ("up * scalar(memory_gib)", "a number that a function gives"),
         ("compare(up, up == 0)", "compare()"),
         ("up ^ 2", "\"^\" with a number"),
     ] {
@@ -1746,9 +1741,10 @@ async fn compare_has_one_outcome() {
             let one = if raw { [0, 0, 1, 0] } else { [0, 1, 0, 0] };
             let sent = match &want {
                 Nothing => [0; 4],
-                Empty | Refused => one,
-                Told(_, infos) if infos.is_empty() || raw => one,
-                Told(..) => [0, 1, 1, 0],
+                Empty => one,
+                Told(_, infos) if infos.is_empty() => one,
+                Refused | Told(..) if raw => one,
+                Refused | Told(..) => [0, 1, 1, 0],
             };
             match &want {
                 Nothing | Empty => failures.answer(&name, &reply, &hour, |_| &[], &[]),
@@ -2290,10 +2286,9 @@ async fn compare_of_aggregations_and_histograms() {
                 }
             }
             let sent = fixture.sent(&reply, 1).await;
-            let want = match (reads, want.is_ok()) {
-                (Reads::Raw, _) => [0, 0, 1, 0],
-                (Reads::Level, false) => [0, 1, 0, 0],
-                (Reads::Level, true) => [0, 1, 1, 0],
+            let want = match reads {
+                Reads::Raw => [0, 0, 1, 0],
+                Reads::Level => [0, 1, 1, 0],
             };
             failures.sent(&name, &sent, want);
         }
@@ -2367,6 +2362,10 @@ async fn compare_and_a_histogram_between_the_steps() {
         15 * MINUTE,
     );
     for reads in BOTH {
+        let twice = match reads {
+            Reads::Raw => [0, 0, 1, 0],
+            Reads::Level => [0, 1, 1, 0],
+        };
         for (query, want, over) in &cases {
             for (name, asked) in [("between", &between), ("between, apart", &unaligned)] {
                 let name = format!("{query}, {name}, {reads:?}");
@@ -2385,6 +2384,29 @@ async fn compare_and_a_histogram_between_the_steps() {
                 let reply = fixture.ask(reads, query, asked).await;
                 let text = format!("not yet supported: compare() over {over} of native histograms");
                 failures.refused(&name, &reply, &text);
+                let sent = fixture.sent(&reply, 1).await;
+                failures.sent(&name, &sent, twice);
+            }
+        }
+        // A level tells of the histogram, but not that an ordinary sample came
+        // after it, nor that the query reads less than a level does.
+        for (query, want) in [
+            ("compare(over * 1, over * 1 > 5)", P1_ALONE),
+            (
+                "compare(rate(requests[1m]), rate(requests{status=~\"5..\"}[1m]))",
+                M1,
+            ),
+            (
+                "compare(sum by (pod) (over * 1), sum by (pod) (over) > 5)",
+                P1_ALONE,
+            ),
+        ] {
+            for (name, asked) in [("read", &read), ("read, apart", &read_unaligned)] {
+                let name = format!("{query}, {name}, {reads:?}");
+                let reply = fixture.ask(reads, query, asked).await;
+                failures.answer(&name, &reply, asked, |_| want, &[]);
+                let sent = fixture.sent(&reply, 1).await;
+                failures.sent(&name, &sent, twice);
             }
         }
         // By itself the aggregation answers every step too.

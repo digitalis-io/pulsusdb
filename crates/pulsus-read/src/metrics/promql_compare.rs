@@ -752,7 +752,7 @@ mod tests {
             ),
             (
                 "avg(m_total * scalar(n_total))",
-                Some("avg() of a number that can change with the step"),
+                Some("avg() of a number that a function gives"),
             ),
             (
                 "abs(label_join(m_total, \"a\", \"\", \"i\"))",
@@ -804,9 +804,11 @@ mod tests {
                 r#"rate({__name__="m_total", __name__!="n"}[5m])"#,
                 Some("rate() of a metric name with a second matcher on the name"),
             ),
+            ("m_total * pi()", Some("a number that a function gives")),
+            ("time() - m_total", Some("a number that a function gives")),
             (
                 "m_total * scalar(n_total)",
-                Some("a number that can change with the step"),
+                Some("a number that a function gives"),
             ),
         ] {
             for query in [
