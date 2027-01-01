@@ -124,6 +124,18 @@ impl Server {
     }
 }
 
+/// A manifest's path.
+pub fn manifest_path(source_id: &str, version: u64) -> String {
+    format!("{SOURCES}/{source_id}/manifests/{version}")
+}
+
+/// A manifest of `version`, its content told apart by `elements`.
+pub fn manifest(version: u64, elements: &str) -> String {
+    format!(
+        r#"{{"mapping_version":{version},"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":[{elements}]}}"#
+    )
+}
+
 /// A registration of `source_id`, its content told apart by `within_hours`.
 pub fn source(source_id: &str, within_hours: u32) -> String {
     format!(
