@@ -1815,6 +1815,14 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test costql_sources_cluster_live
 
+      # Issue #1043: the parts of a bill from a PulsusDB on each of three
+      # servers: lines on the shard they belong to, one row for each part,
+      # and nobody told of a row that a server lacks.
+      - name: The parts of a bill on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test costql_imports_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v
@@ -2166,6 +2174,16 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
           PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
         run: cargo test -p pulsus-read --test live_logql_compare
+
+      # Issue #873: `compare(…)` over metrics whose series are split between
+      # the shards: the answers of the case list, raw and at the 60 s level,
+      # for both tenants, histograms, refusals, the built end where the two
+      # shards' levels end apart, and the statements each request takes.
+      - name: Live PromQL compare (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+          PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
+        run: cargo test -p pulsus-read --test live_promql_compare
 
       - name: Tear down the cluster
         if: always()

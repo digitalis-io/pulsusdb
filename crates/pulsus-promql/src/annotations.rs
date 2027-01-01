@@ -116,23 +116,23 @@ impl ForcedMonotonicityDetail {
     /// `histogramQuantileForcedMonotonicityErr.Merge`
     /// (`annotations.go:353-376`): min/max the timestamp and bucket
     /// spans, max the diff, `o.count += e.count + 1`.
-    fn merge_from(&mut self, e: &ForcedMonotonicityDetail) {
-        if e.min_ts_ms < self.min_ts_ms {
-            self.min_ts_ms = e.min_ts_ms;
+    fn merge_from(&mut self, other: &ForcedMonotonicityDetail) {
+        if other.min_ts_ms < self.min_ts_ms {
+            self.min_ts_ms = other.min_ts_ms;
         }
-        if e.max_ts_ms > self.max_ts_ms {
-            self.max_ts_ms = e.max_ts_ms;
+        if other.max_ts_ms > self.max_ts_ms {
+            self.max_ts_ms = other.max_ts_ms;
         }
-        if e.min_bucket < self.min_bucket {
-            self.min_bucket = e.min_bucket;
+        if other.min_bucket < self.min_bucket {
+            self.min_bucket = other.min_bucket;
         }
-        if e.max_bucket > self.max_bucket {
-            self.max_bucket = e.max_bucket;
+        if other.max_bucket > self.max_bucket {
+            self.max_bucket = other.max_bucket;
         }
-        if e.max_diff > self.max_diff {
-            self.max_diff = e.max_diff;
+        if other.max_diff > self.max_diff {
+            self.max_diff = other.max_diff;
         }
-        self.count += e.count + 1;
+        self.count += other.count + 1;
     }
 
     /// The rendered detail suffix — the query-set arm of the pin's
@@ -467,26 +467,26 @@ pub(crate) mod go_float {
     /// layout thresholds, `±0`/`±Inf`/`NaN`/`MAX`/`MIN_POSITIVE`/
     /// `5e-324`, and fixed-precision tie cases — for `format_g` and
     /// `format_g_precision(_, 1|2|5)`.
-    fn format(v: f64, prec: Option<usize>) -> String {
-        if v.is_nan() {
+    fn format(value: f64, prec: Option<usize>) -> String {
+        if value.is_nan() {
             return "NaN".to_string();
         }
-        if v.is_infinite() {
-            return if v > 0.0 {
+        if value.is_infinite() {
+            return if value > 0.0 {
                 "+Inf".to_string()
             } else {
                 "-Inf".to_string()
             };
         }
-        let negative = v.is_sign_negative();
-        if v == 0.0 {
+        let negative = value.is_sign_negative();
+        if value == 0.0 {
             return if negative {
                 "-0".to_string()
             } else {
                 "0".to_string()
             };
         }
-        let abs = v.abs();
+        let abs = value.abs();
         let sci = match prec {
             None => shortest_digits(abs),
             Some(p) => format!("{:.*e}", p.saturating_sub(1), abs),
@@ -640,13 +640,13 @@ pub(crate) mod go_float {
         /// is e-form while a 7-digit exp-5 value stays fixed-form.
         #[test]
         fn format_g_matches_ryu_nearest_digit_choice_and_the_exp_6_layout_threshold() {
-            let v: f64 = -887777373534812.2;
+            let value: f64 = -887777373534812.2;
             assert_eq!(
-                format!("{:e}", v),
+                format!("{:e}", value),
                 "-8.877773735348123e14",
                 "precondition: Rust's raw shortest diverges (if this fails, Rust changed its picker and the correction below is vacuous)"
             );
-            assert_eq!(format_g(v), "-8.877773735348122e+14");
+            assert_eq!(format_g(value), "-8.877773735348122e+14");
             // Layout threshold: exp >= 6 switches to e-form in shortest mode.
             assert_eq!(format_g(999999.5), "999999.5");
             assert_eq!(format_g(1e6), "1e+06");
@@ -943,6 +943,14 @@ pub mod messages {
         format!("PromQL info: ignored histogram in {aggregation} aggregation")
     }
 
+    /// **Info** (issue #873): steps `compare` has no answer at, since its
+    /// first argument has a value no share can be taken of.
+    pub fn compare_needs_finite_values_info() -> String {
+        "PromQL info: compare() needs finite values of 0 or more in its first argument: steps \
+         with others have no answer"
+            .to_string()
+    }
+
     /// **Info** (M7-A5b-iii). Upstream `NewIncompatibleTypesInBinOpInfo`
     /// (`annotations.go:394-401`): a binary operator's operand TYPES don't
     /// support the requested op — a float/histogram or histogram/histogram
@@ -1029,9 +1037,9 @@ mod tests {
     /// annotation path).
     #[test]
     fn as_strings_appends_the_position_suffix_only_when_a_query_is_set() {
-        let mut a = Annotations::new();
-        a.warning_at(19, messages::invalid_quantile_warning(1.5));
-        let (warnings, _) = a.as_strings("histogram_quantile(1.5, up)", 10, 10);
+        let mut collected = Annotations::new();
+        collected.warning_at(19, messages::invalid_quantile_warning(1.5));
+        let (warnings, _) = collected.as_strings("histogram_quantile(1.5, up)", 10, 10);
         assert_eq!(
             warnings,
             vec![
@@ -1040,7 +1048,7 @@ mod tests {
             ]
         );
         // Empty query → the base message untouched.
-        let (warnings, _) = a.as_strings("", 10, 10);
+        let (warnings, _) = collected.as_strings("", 10, 10);
         assert_eq!(
             warnings,
             vec!["PromQL warning: quantile value should be between 0 and 1, got 1.5".to_string()]
@@ -1092,12 +1100,12 @@ mod tests {
         assert_eq!(warnings, vec!["dup (2:1)".to_string()]);
 
         // The cross-`Annotations` merge path.
-        let mut a = Annotations::new();
-        a.warning_at(0, "dup");
+        let mut collected = Annotations::new();
+        collected.warning_at(0, "dup");
         let mut b = Annotations::new();
         b.warning_at(5, "dup");
-        a.merge(b);
-        let (warnings, _) = a.as_strings("sum(\n  up\n)", 0, 0);
+        collected.merge(b);
+        let (warnings, _) = collected.as_strings("sum(\n  up\n)", 0, 0);
         assert_eq!(warnings, vec!["dup (2:1)".to_string()]);
     }
 
@@ -1111,36 +1119,36 @@ mod tests {
     fn forced_monotonicity_collision_keeps_the_first_position() {
         let base = messages::histogram_quantile_forced_monotonicity_info("m");
         // Direct repeated add.
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut collected = Annotations::new();
+        collected.forced_monotonicity_info_at(
             5,
             base.clone(),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
-        a.forced_monotonicity_info_at(
+        collected.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
-        let (_, infos) = a.as_strings("sum(\n  up\n)", 0, 0);
+        let (_, infos) = collected.as_strings("sum(\n  up\n)", 0, 0);
         assert_eq!(infos.len(), 1);
         assert!(infos[0].ends_with(" (2:1)"), "{}", infos[0]);
 
         // The cross-`Annotations` merge path.
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut first = Annotations::new();
+        first.forced_monotonicity_info_at(
             5,
             base.clone(),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
-        let mut b = Annotations::new();
-        b.forced_monotonicity_info_at(
+        let mut second = Annotations::new();
+        second.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
-        a.merge(b);
-        let (_, infos) = a.as_strings("sum(\n  up\n)", 0, 0);
+        first.merge(second);
+        let (_, infos) = first.as_strings("sum(\n  up\n)", 0, 0);
         assert_eq!(infos.len(), 1);
         assert!(infos[0].ends_with(" (2:1)"), "{}", infos[0]);
     }
@@ -1150,13 +1158,13 @@ mod tests {
     /// element of the format string).
     #[test]
     fn forced_monotonicity_renders_base_then_detail_then_position() {
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut collected = Annotations::new();
+        collected.forced_monotonicity_info_at(
             26,
             messages::histogram_quantile_forced_monotonicity_info(""),
             ForcedMonotonicityDetail::single(0, 0.1, 0.5, 2.0),
         );
-        let (_, infos) = a.as_strings("histogram_quantile(0.5,\n  h_bucket)", 0, 0);
+        let (_, infos) = collected.as_strings("histogram_quantile(0.5,\n  h_bucket)", 0, 0);
         assert_eq!(
             infos,
             vec![
@@ -1171,14 +1179,14 @@ mod tests {
     /// 1223-1226`) is byte-identical pre/post retrofit.
     #[test]
     fn base_messages_of_a_positioned_annotation_has_no_suffix() {
-        let mut a = Annotations::new();
-        a.warning_at(19, messages::invalid_quantile_warning(1.5));
-        a.forced_monotonicity_info_at(
+        let mut collected = Annotations::new();
+        collected.warning_at(19, messages::invalid_quantile_warning(1.5));
+        collected.forced_monotonicity_info_at(
             23,
             messages::histogram_quantile_forced_monotonicity_info("m"),
             ForcedMonotonicityDetail::single(0, 0.1, 0.5, 2.0),
         );
-        let (warnings, infos) = a.base_messages();
+        let (warnings, infos) = collected.base_messages();
         assert_eq!(
             warnings,
             vec!["PromQL warning: quantile value should be between 0 and 1, got 1.5".to_string()]
@@ -1191,16 +1199,16 @@ mod tests {
 
     #[test]
     fn add_dedups_by_exact_message_text() {
-        let mut a = Annotations::new();
-        a.warning_at(0, "dup");
-        a.warning_at(0, "dup");
-        a.info_at(0, "dup"); // Same text, different kind — upstream dedups by the
+        let mut collected = Annotations::new();
+        collected.warning_at(0, "dup");
+        collected.warning_at(0, "dup");
+        collected.info_at(0, "dup"); // Same text, different kind — upstream dedups by the
         // full `err.Error()`, which for different constructors differs
         // structurally (different kind text), but a hand-built identical
         // string across kinds is a contrived edge case exercised here to
         // pin the observed behavior: kind is not part of the dedup key,
         // only the message string is — the FIRST kind wins.
-        let (warnings, infos) = a.as_strings("", 0, 0);
+        let (warnings, infos) = collected.as_strings("", 0, 0);
         assert_eq!(warnings, vec!["dup".to_string()]);
         assert!(infos.is_empty());
     }
@@ -1248,12 +1256,12 @@ mod tests {
 
     #[test]
     fn as_strings_caps_infos_independently_of_warnings() {
-        let mut a = Annotations::new();
+        let mut collected = Annotations::new();
         for i in 0..11 {
-            a.info_at(0, format!("i{i}"));
+            collected.info_at(0, format!("i{i}"));
         }
-        a.warning_at(0, "w0");
-        let (warnings, infos) = a.as_strings("", 10, 10);
+        collected.warning_at(0, "w0");
+        let (warnings, infos) = collected.as_strings("", 10, 10);
         assert_eq!(warnings, vec!["w0".to_string()]);
         assert_eq!(infos.len(), 11);
         assert_eq!(infos[10], "1 more info annotations omitted");
@@ -1261,13 +1269,13 @@ mod tests {
 
     #[test]
     fn merge_preserves_dedup_across_both_sides() {
-        let mut a = Annotations::new();
-        a.warning_at(0, "shared");
+        let mut collected = Annotations::new();
+        collected.warning_at(0, "shared");
         let mut b = Annotations::new();
         b.warning_at(0, "shared");
         b.warning_at(0, "only-in-b");
-        a.merge(b);
-        let (warnings, _) = a.as_strings("", 0, 0);
+        collected.merge(b);
+        let (warnings, _) = collected.as_strings("", 0, 0);
         assert_eq!(
             warnings,
             vec!["shared".to_string(), "only-in-b".to_string()]
@@ -1344,13 +1352,13 @@ mod tests {
 
     #[test]
     fn forced_monotonicity_info_renders_the_base_plus_single_firing_detail() {
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut collected = Annotations::new();
+        collected.forced_monotonicity_info_at(
             0,
             messages::histogram_quantile_forced_monotonicity_info(""),
             ForcedMonotonicityDetail::single(0, 0.1, 0.5, 2.0),
         );
-        let (_, infos) = a.as_strings("", 0, 0);
+        let (_, infos) = collected.as_strings("", 0, 0);
         assert_eq!(
             infos,
             vec![
@@ -1367,13 +1375,13 @@ mod tests {
     /// non-epoch, non-UTC-midnight timestamp.
     #[test]
     fn forced_monotonicity_info_formats_max_diff_with_two_significant_digits() {
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut collected = Annotations::new();
+        collected.forced_monotonicity_info_at(
             0,
             messages::histogram_quantile_forced_monotonicity_info(""),
             ForcedMonotonicityDetail::single(1_705_314_645_000, 1.0, 100.0, 123.456),
         );
-        let (_, infos) = a.as_strings("", 0, 0);
+        let (_, infos) = collected.as_strings("", 0, 0);
         let msg = &infos[0];
         assert!(
             msg.contains("with a max diff of 1.2e+02"),
@@ -1393,26 +1401,26 @@ mod tests {
     #[test]
     fn forced_monotonicity_infos_merge_across_firings_widening_bounds_and_counting() {
         let base = messages::histogram_quantile_forced_monotonicity_info("m");
-        let mut a = Annotations::new();
+        let mut collected = Annotations::new();
         // Step 1: buckets 0.5..1, diff 2, at t=0.
-        a.forced_monotonicity_info_at(
+        collected.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
         // Step 2: buckets 0.1..0.5, diff 7, at t=60s.
-        a.forced_monotonicity_info_at(
+        collected.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(60_000, 0.1, 0.5, 7.0),
         );
         // Step 3: buckets 1..2, diff 3, at t=120s.
-        a.forced_monotonicity_info_at(
+        collected.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(120_000, 1.0, 2.0, 3.0),
         );
-        let (warnings, infos) = a.as_strings("", 0, 0);
+        let (warnings, infos) = collected.as_strings("", 0, 0);
         assert!(warnings.is_empty());
         assert_eq!(infos.len(), 1, "one merged info, not one per firing");
         assert_eq!(
@@ -1430,25 +1438,25 @@ mod tests {
     #[test]
     fn forced_monotonicity_detail_merges_through_annotations_merge_too() {
         let base = messages::histogram_quantile_forced_monotonicity_info("m");
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut first = Annotations::new();
+        first.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
-        a.forced_monotonicity_info_at(
+        first.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(30_000, 0.5, 1.0, 2.0),
         );
-        let mut b = Annotations::new();
-        b.forced_monotonicity_info_at(
+        let mut second = Annotations::new();
+        second.forced_monotonicity_info_at(
             0,
             base.clone(),
             ForcedMonotonicityDetail::single(60_000, 0.25, 1.0, 4.0),
         );
-        a.merge(b);
-        let (_, infos) = a.as_strings("", 0, 0);
+        first.merge(second);
+        let (_, infos) = first.as_strings("", 0, 0);
         assert_eq!(infos.len(), 1);
         assert!(
             infos[0].contains("from buckets 0.25 to 1, with a max diff of 4, over 3 samples from 1970-01-01T00:00:00Z to 1970-01-01T00:01:00Z"),
@@ -1460,18 +1468,18 @@ mod tests {
     /// upstream keys the map on `err.Error()`.
     #[test]
     fn forced_monotonicity_infos_for_different_metric_names_stay_separate() {
-        let mut a = Annotations::new();
-        a.forced_monotonicity_info_at(
+        let mut collected = Annotations::new();
+        collected.forced_monotonicity_info_at(
             0,
             messages::histogram_quantile_forced_monotonicity_info("m1"),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
-        a.forced_monotonicity_info_at(
+        collected.forced_monotonicity_info_at(
             0,
             messages::histogram_quantile_forced_monotonicity_info("m2"),
             ForcedMonotonicityDetail::single(0, 0.5, 1.0, 2.0),
         );
-        let (_, infos) = a.as_strings("", 0, 0);
+        let (_, infos) = collected.as_strings("", 0, 0);
         assert_eq!(infos.len(), 2);
     }
 

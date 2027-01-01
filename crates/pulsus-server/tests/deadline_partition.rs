@@ -92,11 +92,19 @@ const PUSH_PATHS: &[&str] = &[
     "/api/profiles/v1/ingest",
 ];
 
-/// The two cost paths (issue #1043), which answer it as the PromQL paths do.
+/// The cost paths with a deadline (issue #1043), which answer it as the
+/// PromQL paths do.
 const COST_PATHS: &[&str] = &[
     "/api/v1/cost/sources",
     "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
+    "/api/v1/cost/sources/{source_id}/imports",
+    "/api/v1/cost/imports/{import_id}",
 ];
+
+/// The one cost path without a request deadline: a part of a bill may take
+/// longer than that to arrive. It stands outside the deadline layer, whose
+/// class for it is therefore never asked.
+const COST_PATH_WITHOUT_DEADLINE: &str = "/api/v1/cost/imports/{import_id}/parts/{part}";
 
 fn set(paths: &[&str]) -> BTreeSet<String> {
     paths.iter().map(|p| (*p).to_string()).collect()
@@ -147,10 +155,36 @@ fn the_push_paths_are_exactly_the_mounted_ingest_routes() {
     assert_eq!(ingest.len(), 12);
 }
 
-/// Issue #1043: the cost paths are exactly the mounted cost routes.
+/// Issue #1043: the cost paths are exactly the mounted cost routes, and the
+/// router inside the deadline has those with one.
 #[test]
 fn the_cost_paths_are_exactly_the_mounted_cost_routes() {
-    assert_eq!(mounted_of(Surface::CostApi), set(COST_PATHS));
+    let mut paths = set(COST_PATHS);
+    assert_eq!(
+        cost_routes("router"),
+        paths,
+        "the routes inside the deadline"
+    );
+    assert_eq!(
+        cost_routes("upload_router"),
+        set(&[COST_PATH_WITHOUT_DEADLINE])
+    );
+    paths.insert(COST_PATH_WITHOUT_DEADLINE.to_owned());
+    assert_eq!(mounted_of(Surface::CostApi), paths);
+}
+
+/// The paths `costql_api`'s function `name` mounts, read from its source.
+fn cost_routes(name: &str) -> BTreeSet<String> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/costql_api/mod.rs");
+    let source = std::fs::read_to_string(path).expect("the cost API's source");
+    let (_, body) = source
+        .split_once(&format!("fn {name}("))
+        .unwrap_or_else(|| panic!("no function {name}"));
+    let (body, _) = body.split_once("\n}\n").expect("the function's end");
+    body.split('"')
+        .filter(|text| text.starts_with("/api/"))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// (c) The production constant agrees with (b). Without this the two
@@ -170,7 +204,9 @@ fn the_two_classes_partition_the_mounted_prefix_exactly_once() {
     let mut envelope = BTreeSet::new();
     let mut pushed = BTreeSet::new();
     for route in mounted_api_v1() {
-        if push.contains(route.path) {
+        if route.path == COST_PATH_WITHOUT_DEADLINE {
+            continue;
+        } else if push.contains(route.path) {
             pushed.insert(route.path.to_string());
         } else {
             envelope.insert(route.path.to_string());
@@ -180,7 +216,7 @@ fn the_two_classes_partition_the_mounted_prefix_exactly_once() {
     assert_eq!(pushed, set(&["/api/v1/write"]));
     assert!(envelope.is_disjoint(&pushed));
     let distinct: BTreeSet<&str> = mounted_api_v1().iter().map(|route| route.path).collect();
-    assert_eq!(envelope.len() + pushed.len(), distinct.len());
+    assert_eq!(envelope.len() + pushed.len() + 1, distinct.len());
 }
 
 /// Issue #821 (#823, #824, #827, #825 and #828 add two each; #830 ten paths

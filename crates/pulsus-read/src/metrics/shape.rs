@@ -4,16 +4,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pulsus_promql::SelectorId;
+use pulsus_promql::{PromqlError, QueryPlan, SelectorId};
 
 use super::exec::{Fallback, NodeLeaf, PushSide, SideSpec};
 use super::grouped::{
-    Arm, BuiltLeaves, Grid, JoinShape, Leaf, LeafShape, OnHistogram, OverGroup, RangePush,
-    ScalarSteps,
+    Arm, BuiltLeaves, COUNTS, Grid, JoinShape, Leaf, LeafShape, OnHistogram, OnMet, OverGroup,
+    RangePush, ScalarSteps,
 };
 use super::labels::MetricGroups;
-use super::pair_table::{PairTable, SideRule};
-use super::render::grouped::SideSql;
+use super::pair_table::{NumberedSide, PairTable, SideRule};
+use super::promql_compare::{CompareShape, CompareTable, refusal};
 use super::render::names::TableName;
 use super::render::stages::PairSql;
 use super::render::{Statement, Then};
@@ -48,6 +48,7 @@ impl Candidates {
                 let at = join.inputs.iter().position(|input| input.selector == id)?;
                 Some(Wanted::Side(SideRule::of(join)(at)))
             }
+            Stage::Compare(_) => Some(Wanted::Side(SideRule::whole())),
         }
     }
 
@@ -58,12 +59,19 @@ impl Candidates {
             .filter_map(|verdict| verdict.as_ref().ok())
     }
 
-    /// The accepted joins, in the same order.
-    pub(super) fn joins(&self) -> impl Iterator<Item = (&PushShape, &JoinShape)> {
+    /// The accepted nodes over several selectors, in the same order.
+    pub(super) fn joins(&self) -> impl Iterator<Item = (&PushShape, Several<'_>)> {
         self.nodes().filter_map(|node| match &node.kind {
-            Stage::Join(shape) => Some((node, &**shape)),
-            _ => None,
+            Stage::Join(shape) => Some((node, Several::Pair(shape))),
+            Stage::Compare(shape) => Some((node, Several::Compare(shape))),
+            Stage::Fold(_) => None,
         })
+    }
+
+    /// What the query of `plan` is refused with: a comparison that is
+    /// declined, for nothing else works one out.
+    pub(super) fn refused_query(&self, plan: &QueryPlan) -> Option<PromqlError> {
+        self.refused().find_map(|refused| refusal(plan, refused))
     }
 
     /// Why each declined node is not offered, in verdict order.
@@ -117,6 +125,38 @@ pub(super) struct NodePlan<'n> {
 pub(super) enum FoldShape<'n> {
     One(&'n LeafShape),
     Pair(&'n JoinShape),
+    Compare(&'n CompareShape),
+}
+
+/// What a node over several selectors works out.
+#[derive(Clone, Copy)]
+pub(super) enum Several<'n> {
+    Pair(&'n JoinShape),
+    Compare(&'n CompareShape),
+}
+
+impl Several<'_> {
+    /// The series of its `sides`, in written order, each read by the leaf
+    /// `leaf_of` tells: matched, or compared.
+    fn series(self, sides: Vec<NumberedSide>, leaf_of: &[usize]) -> NodeSeries {
+        match self {
+            Several::Pair(join) => NodeSeries::Pair(PairTable::of(join, sides, leaf_of)),
+            Several::Compare(_) => {
+                let one_read = leaf_of.iter().all(|leaf| *leaf == 0);
+                let sides = sides.try_into().expect("an argument each");
+                NodeSeries::Compare(Box::new(CompareTable::of(sides, one_read)))
+            }
+        }
+    }
+}
+
+impl<'n> From<Several<'n>> for FoldShape<'n> {
+    fn from(several: Several<'n>) -> Self {
+        match several {
+            Several::Pair(join) => FoldShape::Pair(join),
+            Several::Compare(compare) => FoldShape::Compare(compare),
+        }
+    }
 }
 
 impl<'n> FoldShape<'n> {
@@ -124,6 +164,7 @@ impl<'n> FoldShape<'n> {
         match &node.kind {
             Stage::Fold(shape) => FoldShape::One(shape),
             Stage::Join(join) => FoldShape::Pair(join),
+            Stage::Compare(compare) => FoldShape::Compare(compare),
         }
     }
 
@@ -131,22 +172,18 @@ impl<'n> FoldShape<'n> {
         match self {
             FoldShape::One(shape) => shape.leaf.grid,
             FoldShape::Pair(join) => join.grid(),
+            FoldShape::Compare(compare) => compare.grid(),
         }
     }
 
-    pub(super) fn op(self) -> OverGroup {
+    /// The aggregation of its groups, and the numbers applied to a member of
+    /// one: a pair's are applied where its result is made. `None` for a
+    /// comparison, which has no groups.
+    pub(super) fn fold(self) -> Option<(OverGroup, &'n ScalarSteps)> {
         match self {
-            FoldShape::One(shape) => shape.op,
-            FoldShape::Pair(join) => join.op,
-        }
-    }
-
-    /// The numbers applied to a member of a group: a pair's are applied where
-    /// its result is made.
-    pub(super) fn steps(self) -> &'n ScalarSteps {
-        match self {
-            FoldShape::One(shape) => &shape.leaf.steps,
-            FoldShape::Pair(_) => &ScalarSteps::NONE,
+            FoldShape::One(shape) => Some((shape.op, &shape.leaf.steps)),
+            FoldShape::Pair(join) => Some((join.op, &ScalarSteps::NONE)),
+            FoldShape::Compare(_) => None,
         }
     }
 
@@ -156,6 +193,8 @@ impl<'n> FoldShape<'n> {
         match self {
             FoldShape::One(shape) => shape.leaf.drops_name(),
             FoldShape::Pair(join) => join.drops_name(),
+            // Its answer has no metric's name.
+            FoldShape::Compare(_) => false,
         }
     }
 
@@ -164,25 +203,61 @@ impl<'n> FoldShape<'n> {
         match self {
             FoldShape::One(shape) => vec![spec_of(&shape.leaf)],
             FoldShape::Pair(join) => join.inputs.iter().map(spec_of).collect(),
+            FoldShape::Compare(compare) => {
+                let arguments = compare.arguments.iter();
+                arguments.map(|argument| spec_of(&argument.leaf)).collect()
+            }
         }
     }
 
-    /// What a native histogram does to it.
+    /// What a native histogram does to it; to a comparison, one in its first
+    /// argument.
     pub(super) fn on_histogram(self) -> OnHistogram {
         match self {
             FoldShape::One(shape) => shape.on_histogram(),
             FoldShape::Pair(_) => OnHistogram::ReadIn,
+            FoldShape::Compare(compare) => compare.arguments[0].on_histogram(),
         }
     }
 
     /// How many members of a group it keeps, where it does.
     pub(super) fn members(self) -> Option<f64> {
-        self.op().pick().map(|pick| pick.keep as f64)
+        self.fold()?.0.pick().map(|pick| pick.keep as f64)
     }
 
-    /// The note a native histogram its rows tell of raises, and where.
-    pub(super) fn left_out(self) -> Option<(&'static str, usize)> {
-        self.on_histogram().left_out()
+    /// What each count of native histograms its rows tell does.
+    pub(super) fn met(self) -> [OnMet; COUNTS] {
+        match self {
+            FoldShape::One(_) | FoldShape::Pair(_) => {
+                [self.on_histogram().on_met(), OnMet::Nothing]
+            }
+            FoldShape::Compare(compare) => {
+                compare
+                    .arguments
+                    .each_ref()
+                    .map(|argument| match argument.on_histogram() {
+                        OnHistogram::Refused => OnMet::Refused(argument.of_histograms().into()),
+                        other => other.on_met(),
+                    })
+            }
+        }
+    }
+
+    /// What it is refused with where its statement is too long: `None` for an
+    /// aggregate, whose selectors are read in then.
+    pub(super) fn too_long(self) -> Option<PromqlError> {
+        match self {
+            FoldShape::One(_) | FoldShape::Pair(_) => None,
+            FoldShape::Compare(_) => Some(super::promql_compare::too_long()),
+        }
+    }
+
+    /// Where a note about values no share can be taken of points.
+    pub(super) fn shares_at(self) -> Option<usize> {
+        match self {
+            FoldShape::One(_) | FoldShape::Pair(_) => None,
+            FoldShape::Compare(compare) => Some(compare.self_pos),
+        }
     }
 
     /// The stages its explain entry begins with.
@@ -190,25 +265,17 @@ impl<'n> FoldShape<'n> {
         match self {
             FoldShape::One(shape) => shape.stages(),
             FoldShape::Pair(join) => join.stages(),
+            FoldShape::Compare(compare) => compare.stages(),
         }
     }
 
     /// How its statement combines two results, `None` for an aggregate over
-    /// one selector;
-    /// `others` are its reads after the first.
-    pub(super) fn pair<'a>(
-        self,
-        series: &NodeSeries,
-        others: Vec<SideSql<'a>>,
-    ) -> Option<PairSql<'a>>
-    where
-        'n: 'a,
-    {
+    /// one selector.
+    pub(super) fn pair(self, series: &NodeSeries) -> Option<PairSql<'n>> {
         let (FoldShape::Pair(join), NodeSeries::Pair(pair)) = (self, series) else {
             return None;
         };
         Some(PairSql {
-            others,
             inputs: join.inputs.iter().map(|input| &input.steps).collect(),
             result: &join.result,
             one_is_left: join.copied().map(|_| join.many_at() == 1),
@@ -274,11 +341,11 @@ impl<'n> NodePlan<'n> {
         Self::fold(node, shape, series, found, vec![(selector, leaf)])
     }
 
-    /// An aggregate over a pair, its `sides` in written order: the one place
-    /// their series are matched, and the one that says whether one read gives
-    /// both.
-    pub(super) fn pair(node: &'n PushShape, join: &'n JoinShape, sides: Vec<PushSide>) -> Self {
-        let specs = FoldShape::Pair(join).specs();
+    /// A node over several selectors, its `sides` in written order: the one
+    /// place their series are matched, and the one that says whether one read
+    /// gives two of them.
+    pub(super) fn pair(node: &'n PushShape, several: Several<'n>, sides: Vec<PushSide>) -> Self {
+        let specs = FoldShape::from(several).specs();
         let (mut leaf_of, mut reads) = (Vec::with_capacity(sides.len()), 0);
         for (at, side) in sides.iter().enumerate() {
             let alike = |before: &usize| {
@@ -301,8 +368,8 @@ impl<'n> NodePlan<'n> {
                 side.series
             })
             .collect();
-        let series = Arc::new(NodeSeries::Pair(PairTable::of(join, series, &leaf_of)));
-        Self::fold(node, FoldShape::Pair(join), series, found, leaves)
+        let series = Arc::new(several.series(series, &leaf_of));
+        Self::fold(node, several.into(), series, found, leaves)
     }
 
     /// Issue #989 step P9: a node read again, its series the numbers they

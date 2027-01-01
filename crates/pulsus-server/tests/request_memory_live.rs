@@ -29,6 +29,8 @@ use pulsus_profiles_wire::google_v1::Profile;
 const ROUTES_PORT: u16 = 31_587;
 const IDLE_PORT: u16 = 31_599;
 const LIMITED_PORT: u16 = 31_610;
+const MANY_IDLE_PORT: u16 = 31_038;
+const MANY_LIMITED_PORT: u16 = 31_039;
 
 const MIB: u64 = 1 << 20;
 const JSON: (&str, &str) = ("Content-Type", "application/json");
@@ -1353,5 +1355,98 @@ async fn the_shipped_server_ends_the_query_that_holds_the_most() {
     assert_eq!(server.metric("pulsus_memory_stopped_requests_total"), 1);
     // The server goes on.
     let small = Question::get("/api/v1/query?query=1").ask(server.port);
+    assert_eq!(small.status, 200);
+}
+
+/// Issue #873: a comparison of more series than a server has memory for is
+/// ended as any query is, and the server goes on. 150,000 series of eight
+/// labels, whose tables and pairs need more than the 24 MiB there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_of_too_many_series_is_ended() {
+    if !is_live() {
+        return;
+    }
+    const SERIES: u64 = 150_000;
+    let db =
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_request_memory_it_compare")).await;
+    let client = ChClient::new(live_db::conn_config(db.name()))
+        .await
+        .expect("connect");
+    let end_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the time")
+        .as_millis() as i64
+        / 1_000
+        * 1_000;
+    let labels = [
+        "pod", "node", "zone", "route", "status", "team", "image", "job",
+    ];
+    let labels: Vec<String> = labels
+        .iter()
+        .zip([150_000, 900, 3, 40, 5, 12, 700, 9])
+        .map(|(name, values)| format!("'\"{name}\":\"{name}-', toString(number % {values}), '\"'"))
+        .collect();
+    let series = format!(
+        "SELECT 'many' AS metric, concat('{{', {}, '}}') AS labels, \
+         bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric), 32)), 96), \
+         bitAnd(toUInt128(cityHash64(metric, number)), bitShiftLeft(toUInt128(1), 96) - 1)) AS id, \
+         number FROM numbers({SERIES})",
+        labels.join(", ',', ")
+    );
+    for statement in [
+        format!(
+            "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+             unix_milli, labels, value_type) SELECT '', {end_ms}, 2, metric, id, \
+             {end_ms} - 3600000 * toInt64(hour.number), labels, 0 \
+             FROM ({series}) AS series, numbers(2) AS hour"
+        ),
+        format!(
+            "INSERT INTO metric_samples (org_id, fingerprint, unix_milli, value) \
+             SELECT '', id, {end_ms} - 30000, 1 FROM ({series})"
+        ),
+    ] {
+        let settings = QuerySettings::new();
+        let stored = client.execute(&statement, &settings, Idempotency::Idempotent);
+        stored.await.expect("stored");
+    }
+    let many = [("PULSUS_CACHE_MAX_SERIES", "200000")];
+    let listed = |server: &Server| {
+        settled("the series listed", Duration::from_secs(120), || {
+            server.metric("pulsus_label_cache_series_count") == SERIES
+        });
+    };
+    let idle = {
+        let server = Server::spawn(MANY_IDLE_PORT, &db, &many);
+        listed(&server);
+        std::thread::sleep(Duration::from_secs(3));
+        server.metric("pulsus_memory_used_bytes")
+    };
+    let limit = (idle + 24 * MIB) / 3 * 4;
+    let setting = limit.to_string();
+    let server = Server::spawn(
+        MANY_LIMITED_PORT,
+        &db,
+        &[many[0], ("PULSUS_MEMORY_LIMIT_BYTES", setting.as_str())],
+    );
+    listed(&server);
+    let query = encoded(r#"compare(many, many{zone="zone-1"})"#);
+    let answer = Question::get(format!(
+        "/api/v1/query?query={query}&time={}",
+        end_ms / 1_000
+    ))
+    .ask(server.port);
+    let text = String::from_utf8_lossy(&answer.body[..answer.body.len().min(600)]).into_owned();
+    assert_eq!(answer.status, 422, "{text}");
+    assert_eq!(answer.json()["errorType"], "execution", "{text}");
+    assert!(
+        text.contains("query stopped") && text.contains(&setting),
+        "{text}"
+    );
+    let small = encoded(r#"compare(many{pod=~"pod-[0-9]"}, many{pod="pod-1"})"#);
+    let small = Question::get(format!(
+        "/api/v1/query?query={small}&time={}",
+        end_ms / 1_000
+    ))
+    .ask(server.port);
     assert_eq!(small.status, 200);
 }

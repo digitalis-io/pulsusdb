@@ -1,7 +1,12 @@
 //! What `compare` keeps of the values it finds, and in which order (issue
 //! #873): the same for every signal. A signal's own module writes the rows
-//! this text stands over, with the columns `label`, `value` and `gap`; the
-//! row of the totals has the empty label and a `gap` above every share.
+//! this text stands over, with a column `gap`; the row of the totals has one
+//! above every share.
+
+/// The label that tells which side a series of the answer is about, and its
+/// two values in the order of the series.
+pub(crate) const META_TYPE: &str = "__meta_type";
+pub(crate) const SIDES: [&str; 2] = ["selection", "baseline"];
 
 /// The smallest gap between the two shares of a value that is kept.
 const KEPT_GAP: f64 = 0.01;
@@ -13,19 +18,33 @@ const VALUES_IN_ALL: u32 = 100;
 /// just at the limit does not depend on how its two shares were rounded.
 const GAP_DECIMALS: u32 = 9;
 
-/// The order of the answer: the widest gap first.
-pub(crate) const VALUE_ORDER: &str = "gap DESC, label, value";
-
 /// How far apart two shares are, as SQL over the two expressions.
 pub(crate) fn gap(selected: &str, others: &str) -> String {
     format!("round(abs({selected} - {others}), {GAP_DECIMALS})")
 }
 
-/// The clauses that keep the values with the widest gaps, and with them the
-/// row of the totals.
-pub(crate) fn kept_values() -> String {
+/// The rows that are kept, each with its `place`: the widest gap first, and
+/// what `tie` orders by where two are as wide. `rows` have a `gap`, and
+/// `label` tells the label of each. With a `step` every step is ranked by
+/// itself. The row of the totals has the place 0.
+pub(crate) fn ranked(rows: &str, label: &str, tie: &str, step: Option<&str>) -> String {
+    let (partition, step) = match step {
+        Some(step) => (format!("PARTITION BY {step} "), format!("{step}, ")),
+        None => (String::new(), String::new()),
+    };
     format!(
-        "WHERE gap >= {KEPT_GAP}\nORDER BY {VALUE_ORDER}\nLIMIT {VALUES_OF_A_LABEL} BY label\nLIMIT {}",
-        VALUES_IN_ALL + 1
+        "\
+SELECT * FROM (
+  SELECT *, row_number() OVER ({partition}ORDER BY gap DESC, {tie}) - 1 AS place
+  FROM (
+    SELECT * FROM (
+{rows}
+    )
+    WHERE gap >= {KEPT_GAP}
+    ORDER BY gap DESC, {tie}
+    LIMIT {VALUES_OF_A_LABEL} BY {step}{label}
+  )
+)
+WHERE place <= {VALUES_IN_ALL}"
     )
 }

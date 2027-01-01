@@ -83,11 +83,11 @@ Site	Literal	crates/pulsus-logql/src/parser.rs:826	-	-	b	accept	accept	-	-
 Site	Literal	crates/pulsus-logql/tests/snapshots.rs:951	-	-	request.headers.User-Agent	accept	reject	-	-	a PARSER-level snapshot (crates/pulsus-logql/tests/snapshots.rs). The reference accepts it in ParseExpr too -- a json expression is refused at Stage(), one layer later -- and that test never compiles a pipeline, so it is unaffected. The expression itself is now correctly refused: `-` is not an identifier character (jsonexpr/lexer.go:80)
 Site	Literal	crates/pulsus-logql/tests/snapshots.rs:951	-	-	servers[0]	accept	accept	-	-	
 Site	LogqlUnparseable	crates/pulsus-logql/tests/string_escapes.rs:368	-	-	\d	-	-	-	-	the sweep's text is not a valid LogQL string body, so no expression reaches the sub-grammar from this site (an invalid escape, or a `format!` placeholder). Outside the compile domain; no verdict is recorded rather than a made-up one
-Site	Literal	crates/pulsus-read/src/logql/compare.rs:562	-	-	x	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/compare.rs:562	-	-	y	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/compare.rs:562	-	-	z	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/compare.rs:565	-	-	x	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/compare.rs:565	-	-	x	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:566	-	-	x	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:566	-	-	y	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:566	-	-	z	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:569	-	-	x	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:569	-	-	x	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/error.rs:390	-	-	b.c	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/logfmt_expr.rs:168	-	-	b c	accept	reject	-	-	PROSE and FIXTURE about this expression, never a query that must keep working: one of the two #394 glosses that said it was `accepted here` (which this change makes false and rewrites), and b26_json_expr.test's own eval_fail row, which pins the new verdict
 Site	Literal	crates/pulsus-read/src/logql/logfmt_expr.rs:169	-	-	b-c	accept	reject	-	-	the same: the second #394 gloss, this issue's two corpus-file headers, and b26_json_expr.test's eval_fail row pinning the new verdict

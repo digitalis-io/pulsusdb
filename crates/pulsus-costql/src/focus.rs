@@ -55,6 +55,11 @@ impl Version {
     pub fn parse(text: &str) -> Option<Version> {
         named(&Self::ALL, text)
     }
+
+    pub fn name(self) -> &'static str {
+        let (_, name) = Self::ALL[self as usize];
+        name
+    }
 }
 
 /// A column's type, as the specification names it.

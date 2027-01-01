@@ -757,6 +757,7 @@ docs/query-lowering.md	plan.rs:1307	ambiguous_basename
 docs/query-lowering.md	plan.rs:1316	ambiguous_basename
 docs/query-lowering.md	plan.rs:1528	ambiguous_basename
 docs/query-lowering.md	plan.rs:1552	ambiguous_basename
+docs/query-lowering.md	plan.rs:1569	ambiguous_basename
 docs/query-lowering.md	plan.rs:1570	ambiguous_basename
 docs/query-lowering.md	plan.rs:1686	ambiguous_basename
 docs/query-lowering.md	plan.rs:171	ambiguous_basename
@@ -767,6 +768,7 @@ docs/query-lowering.md	plan.rs:180	ambiguous_basename
 docs/query-lowering.md	plan.rs:2298	ambiguous_basename
 docs/query-lowering.md	plan.rs:2697	ambiguous_basename
 docs/query-lowering.md	plan.rs:2698	ambiguous_basename
+docs/query-lowering.md	plan.rs:3680	ambiguous_basename
 docs/query-lowering.md	plan.rs:3687	ambiguous_basename
 docs/query-lowering.md	plan.rs:3696	ambiguous_basename
 docs/query-lowering.md	plan.rs:3714	ambiguous_basename
@@ -951,6 +953,7 @@ docs/query-to-sql.md	pkg/logql/log/pattern/pattern.go:66-116	pinned_to_another_v
 docs/query-to-sql.md	pkg/logql/log/pattern/pattern.go:96-101	pinned_to_another_version
 docs/query-to-sql.md	pkg/util/marshal/query.go:301	not_in_this_repository
 docs/query-to-sql.md	pkg/util/marshal/query.go:322-324	not_in_this_repository
+docs/query-to-sql.md	plan.rs:1569	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1678	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1696	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1751	ambiguous_basename

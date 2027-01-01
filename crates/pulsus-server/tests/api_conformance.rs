@@ -822,6 +822,8 @@ fn resolve_path(path: &str) -> String {
         .replace("{kind}", "logs")
         .replace("{source_id}", "gcp-main")
         .replace("{mapping_version}", "1")
+        .replace("{import_id}", "40c89f1246805bcf90c313cc3fb2e958-1")
+        .replace("{part}", "1")
 }
 
 fn undocumented_method(spec: &RouteSpec) -> &'static str {
@@ -871,6 +873,11 @@ fn valid_request(spec: &RouteSpec, method: Method) -> manifest::Req {
         if method != Method::Get {
             req.content_type = Some("application/json");
             req.body = spec.base_query.as_bytes().to_vec();
+        }
+        // A part is its bytes, and its SHA-256 as a header.
+        if spec.path.ends_with("/parts/{part}") {
+            req.content_type = None;
+            req.headers.push(("x-pulsus-part-sha256", "0".repeat(64)));
         }
         return req;
     }
@@ -1878,14 +1885,11 @@ fn assert_full_route_matrix(port: u16, spec: &RouteSpec, spawn: &str) {
     assert_405_with_allow(&res, &ctx, spec.methods);
 
     let ctx = format!("[{spawn}] GET {} case=sibling-nonexistent-404", spec.path);
-    // Issue #830: a template ending in `{name}` takes any last segment, so
-    // its sibling differs in the segment before it. Issue #1043: likewise
-    // `{mapping_version}`.
-    let head = ["/{name}", "/{mapping_version}"]
-        .iter()
-        .find_map(|last| spec.path.strip_suffix(last));
-    let sibling = match head {
-        Some(head) => format!("{}-conformance-nonexistent/env", resolve_path(head)),
+    // Issues #830 and #1043: a template that ends in a parameter takes any
+    // last segment, so its sibling differs in the segment before it.
+    let last = spec.path.rsplit_once('/');
+    let sibling = match last.filter(|(_, last)| last.starts_with('{')) {
+        Some((head, _)) => format!("{}-conformance-nonexistent/env", resolve_path(head)),
         None => format!("{}-conformance-nonexistent", resolve_path(spec.path)),
     };
     let res = get(port, &sibling, &ctx);

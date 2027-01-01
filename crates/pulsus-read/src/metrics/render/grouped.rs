@@ -1036,7 +1036,7 @@ pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> Str
 mod tests {
     use super::super::super::grouped::{BuiltLeaves, Combined, OnHistogram, OverGroup, ScalarStep};
     use super::super::super::series::tests::metrics_product;
-    use super::super::stages::{FoldSql, PairSql, fold_statement};
+    use super::super::stages::{FoldSql, LeavesSql, PairSql, fold_statement};
     use super::*;
     use pulsus_promql::BinOp;
 
@@ -1145,14 +1145,17 @@ mod tests {
             level,
         };
         fold_statement(&FoldSql {
-            grid,
-            side,
-            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+            leaves: LeavesSql {
+                grid,
+                side,
+                built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+                on_histogram: OnHistogram::of(value, OverGroup::Fold(op), steps, 0),
+                hist_samples_table: "metric_hist_samples",
+                others: vec![],
+            },
             pair: None,
             op: OverGroup::Fold(op),
             steps,
-            on_histogram: OnHistogram::of(value, OverGroup::Fold(op), steps, 0),
-            hist_samples_table: "metric_hist_samples",
             hist_parts: level.map(|_| "P"),
         })
     }
@@ -1312,7 +1315,6 @@ mod tests {
         let alone = has("alone");
         let second = (has("two") && !alone).then_some(second);
         let pair = PairSql {
-            others: second.into_iter().collect(),
             inputs: vec![&left, &right],
             result: Combined::for_test(
                 if has("above") {
@@ -1334,14 +1336,17 @@ mod tests {
             leads_apart: None,
         };
         fold_statement(&FoldSql {
-            grid,
-            side: first,
-            built: BuiltLeaves::of_sides(grid, &[Some(first), second]),
+            leaves: LeavesSql {
+                grid,
+                side: first,
+                built: BuiltLeaves::of_sides(grid, &[Some(first), second]),
+                on_histogram: OnHistogram::ReadIn,
+                hist_samples_table: "metric_hist_samples",
+                others: second.into_iter().collect(),
+            },
             pair: (!alone).then_some(pair),
             op,
             steps: &ScalarSteps::NONE,
-            on_histogram: OnHistogram::ReadIn,
-            hist_samples_table: "metric_hist_samples",
             hist_parts: has("level").then_some("P"),
         })
     }
@@ -1538,7 +1543,6 @@ mod tests {
             .collect();
         let pair = match &node.kind {
             stage::Stage::Join(join) => Some(PairSql {
-                others: sides[1..].to_vec(),
                 inputs: join.inputs.iter().map(|input| &input.steps).collect(),
                 result: &join.result,
                 one_is_left: None,
@@ -1550,15 +1554,19 @@ mod tests {
             _ => None,
         };
         let leaves: Vec<Option<SideSql<'_>>> = sides.iter().copied().map(Some).collect();
+        let (op, steps) = shape.fold().expect("an aggregate");
         fold_statement(&FoldSql {
-            grid,
-            side: sides[0],
-            built: BuiltLeaves::of_sides(grid, &leaves),
+            leaves: LeavesSql {
+                grid,
+                side: sides[0],
+                built: BuiltLeaves::of_sides(grid, &leaves),
+                on_histogram: shape.on_histogram(),
+                hist_samples_table: "metric_hist_samples",
+                others: sides[1..].to_vec(),
+            },
             pair,
-            op: shape.op(),
-            steps: shape.steps(),
-            on_histogram: shape.on_histogram(),
-            hist_samples_table: "metric_hist_samples",
+            op,
+            steps,
             hist_parts: at_a_level.then_some("P"),
         })
     }
@@ -1799,10 +1807,15 @@ mod tests {
             level: None,
         };
         let fold = |second: Option<SideSql<'static>>| FoldSql {
-            grid: grid(),
-            side: side(TableName::Lhs, 300_000),
-            pair: Some(PairSql {
+            leaves: LeavesSql {
+                grid: grid(),
+                side: side(TableName::Lhs, 300_000),
+                on_histogram: OnHistogram::ReadIn,
+                hist_samples_table: "metric_hist_samples",
+                built: None,
                 others: second.into_iter().collect(),
+            },
+            pair: Some(PairSql {
                 inputs: vec![&ScalarSteps::NONE; 2],
                 result: Combined::for_test(
                     JoinOp::of(BinOp::Add).expect("a pushed operator"),
@@ -1817,22 +1830,21 @@ mod tests {
             }),
             op: OverGroup::Fold(RangeAggOp::Sum),
             steps: &ScalarSteps::NONE,
-            on_histogram: OnHistogram::ReadIn,
-            hist_samples_table: "metric_hist_samples",
             hist_parts: None,
-            built: None,
         };
         let one = "(fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000)";
         eq(
             &mut failures,
             "one read's",
-            fold(None).own_histograms(),
+            fold(None).leaves.own_histograms(),
             one,
         );
         eq(
             &mut failures,
             "two reads'",
-            fold(Some(side(TableName::Rhs, 600_000))).own_histograms(),
+            fold(Some(side(TableName::Rhs, 600_000)))
+                .leaves
+                .own_histograms(),
             &format!(
                 "{one} OR (fingerprint IN (SELECT fp FROM ids_rhs) AND unix_milli > 1782906600000 AND unix_milli <= 1782910800000)"
             ),
@@ -1864,17 +1876,23 @@ mod tests {
             },
             ..side(TableName::Lhs, Some(t11_level()))
         };
-        let fold = |level, pair, hist_parts| {
+        let fold = |level, pair: Option<PairSql<'_>>, hist_parts| {
             fold_statement(&FoldSql {
-                grid: grid(),
-                side: side(TableName::Lhs, level),
+                leaves: LeavesSql {
+                    grid: grid(),
+                    side: side(TableName::Lhs, level),
+                    on_histogram: OnHistogram::ReadIn,
+                    hist_samples_table: "metric_hist_samples",
+                    built: None,
+                    others: pair
+                        .iter()
+                        .map(|_| side(TableName::Rhs, Some(t11_level())))
+                        .collect(),
+                },
                 pair,
                 op: OverGroup::Fold(RangeAggOp::Sum),
                 steps: &ScalarSteps::NONE,
-                on_histogram: OnHistogram::ReadIn,
-                hist_samples_table: "metric_hist_samples",
                 hist_parts,
-                built: None,
             })
         };
         check(
@@ -1889,7 +1907,6 @@ mod tests {
                     fold(
                         None,
                         Some(PairSql {
-                            others: vec![side(TableName::Rhs, Some(t11_level()))],
                             inputs: vec![&ScalarSteps::NONE; 2],
                             result: Combined::for_test(
                                 JoinOp::of(BinOp::Add).expect("a pushed operator"),

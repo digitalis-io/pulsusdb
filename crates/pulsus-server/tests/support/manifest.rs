@@ -1857,6 +1857,9 @@ const PROFILES_CONNECT_BASE_BODY: &str = r#"{"start":"1000","end":"4000"}"#;
 const COST_SOURCE_BODY: &str = r#"{"source_id":"gcp-main","account_scope":["01AB-23CD"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24}}"#;
 const COST_MANIFEST_BODY: &str = r#"{"mapping_version":1,"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":["mapping_version","export_time_us","row_count"]}"#;
 
+/// Issue #1043: a delivery's create.
+const COST_IMPORT_BODY: &str = r#"{"delivery_id":"d1","dataset":"CostAndUsage","scope":["A"],"correction_style":"replacement","sequence":[1,2,3],"mapping_version":1,"focus_version":"1.5","format":"parquet","rows_per_part":1000,"part_count":1,"row_count":5,"content_hash":"d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e","control_totals":{}}"#;
+
 /// Issue #829: `render`'s base request: a type, the empty selector and the
 /// same window, in seconds.
 const PROFILES_RENDER_BASE_QUERY: &str =
@@ -2170,6 +2173,39 @@ static MANIFEST: &[RouteSpec] = &[
         doc_ref: DocRef::Verbatim,
         success_status: 503,
         base_query: COST_MANIFEST_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/cost/sources/{source_id}/imports",
+        methods: &[Method::Post],
+        surface: Surface::CostApi,
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: COST_IMPORT_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/cost/imports/{import_id}",
+        methods: &[Method::Get],
+        surface: Surface::CostApi,
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/cost/imports/{import_id}/parts/{part}",
+        methods: &[Method::Put],
+        surface: Surface::CostApi,
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
         cases: &[],
     },
     // Issue #817: the reference's `/ingest`, served for pprof bodies, at its
@@ -3924,7 +3960,7 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/app.rs",
         function: "build_router",
-        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} if modes::mounted(config).contains(&modes::Subsystem::Writer) {authed = crate::costql_api::router().layer(middleware::timeout_layer(config)).merge(authed);} authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept)); authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
+        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} if modes::mounted(config).contains(&modes::Subsystem::Writer) {authed = crate::costql_api::router().layer(middleware::timeout_layer(config)).merge(crate::costql_api::upload_router(config)).merge(authed);} authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept)); authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
     },
     // Issue #746 part B: the admin UI's router, merged ahead of the
     // data-plane router in `build_router`. Re-pinned when it became always

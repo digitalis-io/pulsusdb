@@ -591,35 +591,38 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
         one_window: case.points == 1,
     };
     let text = stages::fold_statement(&stages::FoldSql {
-        grid,
-        side: SideSql {
-            tenant: &tenant,
-            samples_table: "metric_samples",
-            table: names::TableName::Lhs,
-            value: LeafValue::Window(case.func),
-            range_ms: case.range,
-            scale: case.scale,
+        leaves: stages::LeavesSql {
             grid,
-            window,
-            level: Some(LevelRead {
-                use_: pulsus_promql::RollupUse::Counter,
-                table: &level,
-                res_ms: case.res,
-                served: window,
-                built: BuiltCut {
-                    shard: if case.dist { "_shard_num" } else { "1" },
-                    shards: 1,
-                },
-                markers_hi: window.1,
-            }),
+            side: SideSql {
+                tenant: &tenant,
+                samples_table: "metric_samples",
+                table: names::TableName::Lhs,
+                value: LeafValue::Window(case.func),
+                range_ms: case.range,
+                scale: case.scale,
+                grid,
+                window,
+                level: Some(LevelRead {
+                    use_: pulsus_promql::RollupUse::Counter,
+                    table: &level,
+                    res_ms: case.res,
+                    served: window,
+                    built: BuiltCut {
+                        shard: if case.dist { "_shard_num" } else { "1" },
+                        shards: 1,
+                    },
+                    markers_hi: window.1,
+                }),
+            },
+            on_histogram: OnHistogram::ReadIn,
+            hist_samples_table: &format!("metric_hist_samples{suffix}"),
+            built: BuiltLeaves::of([window.0].into_iter().filter(|_| case.points > 1)),
+            others: vec![],
         },
         pair: None,
         op: OverGroup::Fold(case.op),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-        on_histogram: OnHistogram::ReadIn,
-        hist_samples_table: &format!("metric_hist_samples{suffix}"),
         hist_parts: Some(&hist_parts),
-        built: BuiltLeaves::of([window.0].into_iter().filter(|_| case.points > 1)),
     });
     assert!(
         text.contains("FROM ids_lhs"),
@@ -964,35 +967,38 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
     let table = table.finish();
     let hist_parts = hist_part(Set::Table(names::TableName::Lhs), window);
     let sql = stages::fold_statement(&stages::FoldSql {
-        grid,
-        side: SideSql {
-            tenant: &tenant,
-            samples_table: "metric_samples",
-            table: names::TableName::Lhs,
-            value: LeafValue::Window(PushedRangeFn::Rate),
-            range_ms: step,
-            scale: None,
+        leaves: stages::LeavesSql {
             grid,
-            window,
-            level: Some(LevelRead {
-                use_: pulsus_promql::RollupUse::Counter,
-                table: "metric_samples_720s",
-                res_ms: 720_000,
-                served: window,
-                built: BuiltCut {
-                    shard: "1",
-                    shards: 1,
-                },
-                markers_hi: window.1,
-            }),
+            side: SideSql {
+                tenant: &tenant,
+                samples_table: "metric_samples",
+                table: names::TableName::Lhs,
+                value: LeafValue::Window(PushedRangeFn::Rate),
+                range_ms: step,
+                scale: None,
+                grid,
+                window,
+                level: Some(LevelRead {
+                    use_: pulsus_promql::RollupUse::Counter,
+                    table: "metric_samples_720s",
+                    res_ms: 720_000,
+                    served: window,
+                    built: BuiltCut {
+                        shard: "1",
+                        shards: 1,
+                    },
+                    markers_hi: window.1,
+                }),
+            },
+            on_histogram: OnHistogram::ReadIn,
+            hist_samples_table: "metric_hist_samples",
+            built: BuiltLeaves::of([window.0].into_iter()),
+            others: vec![],
         },
         pair: None,
         op: OverGroup::Fold(RangeAggOp::Sum),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-        on_histogram: OnHistogram::ReadIn,
-        hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&hist_parts),
-        built: BuiltLeaves::of([window.0].into_iter()),
     });
     let sum = format!("{sum}0");
     assert_eq!(sql.matches(&sum).count(), 1, "the sum, once");

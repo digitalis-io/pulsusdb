@@ -63,7 +63,7 @@ Fixes proposed elsewhere that this design deliberately **rejects**, and why:
 - **`minmax` skip indexes on unclustered string columns** — near-zero granule skipping unless data is physically clustered by that column; where we need that clustering we buy it explicitly (ordering key or projection).
 - **`ReplacingMergeTree` for sample data** — merge-time dedup forces `FINAL` or wrong results. Sample tables are plain `MergeTree`; only metadata tables use `ReplacingMergeTree`, and their read shapes (`LIMIT 1 BY`, `GROUP BY`) are duplicate-tolerant by construction.
 
-Conventions used below: `<db>` defaults to `pulsus`; in clustered mode every table but the rollup stages (`metric_samples_60s_stage`, `metric_samples_720s_stage`) becomes `Replicated*`, and every per-shard table but `metric_label_values`, `service_edges` and the rollup stages also gets a `_dist` Distributed wrapper — those and the cluster-wide tables get none (§7 lists all fifteen at the default levels, CostQL's two included); a `TTL` clause shows the token of the setting it renders: `{{retention_days}}` is `PULSUS_RETENTION_DAYS`, which has no default; `{{metrics_catalogue_retention_days}}`, on the five metric catalogue tables, the largest of that and every rollup level's retention; `{{level_retention_days}}`, a rollup level's `PULSUS_ROLLUP_RETENTION_DAYS` item, or `PULSUS_RETENTION_DAYS` when that is unset; and `{{metrics_landing_retention_hours}}`, `{{log_landing_retention_hours}}`, `{{trace_landing_retention_hours}}` and `{{profile_landing_retention_hours}}`, the four landing tables' hours ([configuration.md §7](configuration.md)). Label keys follow the canonical label model ([architecture.md §2.3](architecture.md)): log label keys are normalized at ingest (`service.name` → `service_name`, before fingerprinting); trace attribute keys are stored verbatim; **OTLP metric names and label keys follow Prometheus v3.13.0's OTLP receiver instead** (issue #461) — the metric name gains its unit and type suffixes, attribute keys are sanitized with the reference's `key`/`key_` prefix rule and collisions merge with `;`, resource attributes become `job`/`instance` plus a `target_info` series rather than per-series labels, and the strategy is selectable with `PULSUS_OTLP_TRANSLATION_STRATEGY` ([configuration.md §5](configuration.md)); remote-write names and labels arrive already translated and are stored verbatim; the promoted physical column is named `service` on the logs, traces, and profiles tables (metrics deliberately have none — reads there are `metric_name` + `fingerprint` driven). **Every DDL block in this document mirrors `schema/schema.sql`, which is applied to a fresh ClickHouse in CI** (`crates/pulsus-schema/tests/live_schema.rs`) — an unapplyable table definition is a build failure, not a docs bug. **The generated-SQL examples below are a different matter and no suite executes one**: several carry `{placeholders}` and could not run as written. Each is instead bound to the code that renders it where one exists — §2.3's grouped instant read is asserted byte for byte against its builder by `the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders`, and §4.2's shapes by the TraceQL SQL suites' doc-consistency tests. Latency figures in §9 are targets to validate, not guarantees.
+Conventions used below: `<db>` defaults to `pulsus`; in clustered mode every table but the rollup stages (`metric_samples_60s_stage`, `metric_samples_720s_stage`) becomes `Replicated*`, and every per-shard table but `metric_label_values`, `service_edges` and the rollup stages also gets a `_dist` Distributed wrapper — those and the cluster-wide tables get none (§7 lists all nineteen at the default levels, CostQL's six included); a `TTL` clause shows the token of the setting it renders: `{{retention_days}}` is `PULSUS_RETENTION_DAYS`, which has no default; `{{metrics_catalogue_retention_days}}`, on the five metric catalogue tables, the largest of that and every rollup level's retention; `{{level_retention_days}}`, a rollup level's `PULSUS_ROLLUP_RETENTION_DAYS` item, or `PULSUS_RETENTION_DAYS` when that is unset; and `{{metrics_landing_retention_hours}}`, `{{log_landing_retention_hours}}`, `{{trace_landing_retention_hours}}` and `{{profile_landing_retention_hours}}`, the four landing tables' hours ([configuration.md §7](configuration.md)). Label keys follow the canonical label model ([architecture.md §2.3](architecture.md)): log label keys are normalized at ingest (`service.name` → `service_name`, before fingerprinting); trace attribute keys are stored verbatim; **OTLP metric names and label keys follow Prometheus v3.13.0's OTLP receiver instead** (issue #461) — the metric name gains its unit and type suffixes, attribute keys are sanitized with the reference's `key`/`key_` prefix rule and collisions merge with `;`, resource attributes become `job`/`instance` plus a `target_info` series rather than per-series labels, and the strategy is selectable with `PULSUS_OTLP_TRANSLATION_STRATEGY` ([configuration.md §5](configuration.md)); remote-write names and labels arrive already translated and are stored verbatim; the promoted physical column is named `service` on the logs, traces, and profiles tables (metrics deliberately have none — reads there are `metric_name` + `fingerprint` driven). **Every DDL block in this document mirrors `schema/schema.sql`, which is applied to a fresh ClickHouse in CI** (`crates/pulsus-schema/tests/live_schema.rs`) — an unapplyable table definition is a build failure, not a docs bug. **The generated-SQL examples below are a different matter and no suite executes one**: several carry `{placeholders}` and could not run as written. Each is instead bound to the code that renders it where one exists — §2.3's grouped instant read is asserted byte for byte against its builder by `the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders`, and §4.2's shapes by the TraceQL SQL suites' doc-consistency tests. Latency figures in §9 are targets to validate, not guarantees.
 
 ---
 
@@ -1177,7 +1177,7 @@ The script reads the same environment variables the binary does ([configuration.
 
 ## 7. Distributed layout
 
-Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `ReplicatedMergeTree`-family, and every **per-shard** table but `metric_label_values`, `service_edges` and the rollup stages gets a Distributed wrapper. Thirteen tables get none at the default levels, and with CostQL's two fifteen. The four landing tables have a wrapper each, and on a cluster are written through it (issue #494). `metric_label_values` is per-shard and gets none because every statement names it locally, inside a read dispatched with `distributed_product_mode = 'local'`, beside the same shard's label index rows (issue #635). `service_edges` is per-shard and has none because the service graph reads it only through `cluster(…, view(…))`, one per-shard statement that also pairs that shard's spans (issue #599). The rollup stages, `metric_samples_60s_stage` and `metric_samples_720s_stage` at the default levels, have none because only their shard's builder reads them. The others are the cluster-wide ones, one replica set each spanning every shard (`/clickhouse/tables/all/<db>.<table>`), read from the local replica without fan-out, so a wrapper would put a row on one shard and leave every other shard's read missing it permanently: `metric_metadata`, `resources`, `tag_names`, `tag_values`, `tag_bucket_values`, `service_bucket_resources`, `profile_stacks`, `profile_locations`, `profile_settings`, and CostQL's `cost_sources` and `cost_manifests`, which are read from every server at once (§10) — the last row of the table below is theirs. **Sharding keys are chosen so that reads join and aggregate shard-locally** (finding #2):
+Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `ReplicatedMergeTree`-family, and every **per-shard** table but `metric_label_values`, `service_edges` and the rollup stages gets a Distributed wrapper. Thirteen tables get none at the default levels, and with CostQL's six nineteen. The four landing tables have a wrapper each, and on a cluster are written through it (issue #494). `metric_label_values` is per-shard and gets none because every statement names it locally, inside a read dispatched with `distributed_product_mode = 'local'`, beside the same shard's label index rows (issue #635). `service_edges` is per-shard and has none because the service graph reads it only through `cluster(…, view(…))`, one per-shard statement that also pairs that shard's spans (issue #599). The rollup stages, `metric_samples_60s_stage` and `metric_samples_720s_stage` at the default levels, have none because only their shard's builder reads them. The others are the cluster-wide ones, one replica set each spanning every shard (`/clickhouse/tables/all/<db>.<table>`), read from the local replica without fan-out, so a wrapper would put a row on one shard and leave every other shard's read missing it permanently: `metric_metadata`, `resources`, `tag_names`, `tag_values`, `tag_bucket_values`, `service_bucket_resources`, `profile_stacks`, `profile_locations`, `profile_settings`, and CostQL's `cost_sources`, `cost_manifests`, `cost_imports`, `cost_import_steps`, `cost_import_parts` and `cost_import_digests`, which are read from every server at once (§10) — the last row of the table below is theirs. **Sharding keys are chosen so that reads join and aggregate shard-locally** (finding #2):
 
 | Table | Sharding key | Why |
 |-------|--------------|-----|
@@ -1187,6 +1187,7 @@ Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `Replicat
 | `spans`, `traces`, `error_spans` | `cityHash64(trace_id)` | a trace is whole on one shard; span-level intersections, trace assembly, and the service-graph half-row pairing (both edge halves share `trace_id`, so the query-time join is shard-local) are all shard-local. `spans` and `traces` are the two tables the TraceQL read design queries (issues #584 to #586); their wrappers carry the key as a literal rather than through `Ddl::Dist`, and `the_routing_wrappers_use_the_family_sharding_expression` is what keeps the two forms identical |
 | `profile_samples`, `profile_entries`, `profile_series` | `cityHash64(fingerprint)` | reads only. On a cluster a batch reaches `profile_landing` through its wrapper, keyed `cityHash64(received_ms)`, so it is one block on one shard, and the views write that shard's tables: a series' entries and samples sit beside the series rows of the same block |
 | `profile_adhoc` | `cityHash64(upload_id)` | reads only. An upload is one block of one `received_ms`, written through `profile_landing`'s wrapper, so it sits on one shard |
+| `focus_rows_CostAndUsage` | `cityHash64(batch_id, intDiv(row_ordinal, 65536))` | a bill's lines (§10). An insert holds lines of one value of the key alone, so it is one block on one shard |
 | `rules`, catalogs, bookkeeping | (replicated to all shards via a shard-less replication path — one cluster-wide replica set, no Distributed writes) | tiny, read-everywhere; **prerequisite: `{replica}` macros must be unique across the whole cluster**, not merely within a shard |
 
 Fan-out analysis for the canonical operations:
@@ -1316,3 +1317,174 @@ SETTINGS
 - A row is written once and stands, so neither table has a partition or a TTL. `claim_id`, 128 random bits, tells a request whether the row that stands is its own.
 - The insert carries the deduplication token `<tenant>/<source_id>`, and for a manifest `/<mapping_version>` after it. The window of 2,000,000,000 tokens, on a cluster for 100 years, outlives every row, so a second row under one key is never stored.
 - On a cluster each table is one replica set over every server of every shard, and every read asks all of them (`clusterAllReplicas`), so a server that has just come back and lacks a row cannot hide it.
+
+### 10.1 Deliveries and their lines
+
+```sql
+CREATE TABLE IF NOT EXISTS <db>.cost_imports
+(
+    tenant_id LowCardinality(String),
+    identity String,
+    attempt UInt32,
+    source_id String,
+    content_hash String,
+    content String CODEC(ZSTD(3)),
+    quarantine_reason LowCardinality(String),
+    validate_only Bool,
+    created_at DateTime64(3, 'UTC'),
+    claim_id UInt128
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, identity, attempt)
+SETTINGS
+    non_replicated_deduplication_window = 1000000,
+    old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+
+CREATE TABLE IF NOT EXISTS <db>.cost_import_steps
+(
+    tenant_id LowCardinality(String),
+    identity String,
+    attempt UInt32,
+    step_number UInt32,
+    outcome LowCardinality(String),
+    happened_at DateTime64(3, 'UTC'),
+    claim_id UInt128
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, identity, attempt, step_number)
+SETTINGS
+    non_replicated_deduplication_window = 1000000,
+    old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+
+CREATE TABLE IF NOT EXISTS <db>.cost_import_parts
+(
+    tenant_id LowCardinality(String),
+    identity String,
+    attempt UInt32,
+    part UInt64,
+    sha256 String,
+    bytes UInt64,
+    row_count UInt64,
+    batch_id UUID,
+    totals Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
+    faults Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
+    faults_total UInt64,
+    held_at DateTime64(3, 'UTC'),
+    claim_id UInt128
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, identity, attempt, part)
+SETTINGS
+    non_replicated_deduplication_window = 1000000,
+    old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+
+CREATE TABLE IF NOT EXISTS <db>.cost_import_digests
+(
+    tenant_id LowCardinality(String),
+    batch_id UUID,
+    first_row UInt64,
+    digests String CODEC(NONE),
+    arrived_at DateTime('UTC')
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(arrived_at)
+ORDER BY (tenant_id, batch_id, first_row)
+TTL arrived_at + INTERVAL 90 DAY
+SETTINGS
+    ttl_only_drop_parts = 1, old_parts_lifetime = 60, index_granularity = 8192{{storage_policy_local}};
+
+CREATE TABLE IF NOT EXISTS <db>.focus_rows_CostAndUsage
+(
+    tenant_id LowCardinality(String),
+    source_id LowCardinality(String),
+    batch_id UUID,
+    row_ordinal UInt64,
+    AllocatedMethodDetails Nullable(String),
+    AllocatedMethodId Nullable(String),
+    AllocatedResourceId Nullable(String),
+    AllocatedResourceName Nullable(String),
+    AllocatedServiceName Nullable(String),
+    AllocatedTags Nullable(String),
+    AvailabilityZone Nullable(String),
+    BilledCost Nullable(Decimal(38, 12)),
+    BillingAccountId Nullable(String),
+    BillingAccountName Nullable(String),
+    BillingAccountType Nullable(String),
+    BillingCurrency Nullable(String),
+    BillingPeriodEnd Nullable(DateTime('UTC')),
+    BillingPeriodStart DateTime('UTC'),
+    CapacityReservationId Nullable(String),
+    CapacityReservationStatus Nullable(String),
+    ChargeCategory Nullable(String),
+    ChargeClass Nullable(String),
+    ChargeDescription Nullable(String),
+    ChargeFrequency Nullable(String),
+    ChargePeriodEnd Nullable(DateTime('UTC')),
+    ChargePeriodStart DateTime('UTC'),
+    CommitmentDiscountCategory Nullable(String),
+    CommitmentDiscountId Nullable(String),
+    CommitmentDiscountName Nullable(String),
+    CommitmentDiscountQuantity Nullable(Decimal(38, 12)),
+    CommitmentDiscountStatus Nullable(String),
+    CommitmentDiscountType Nullable(String),
+    CommitmentDiscountUnit Nullable(String),
+    CommitmentProgramEligibilityDetails Nullable(String),
+    ConsumedQuantity Nullable(Decimal(38, 12)),
+    ConsumedUnit Nullable(String),
+    ContractApplied Nullable(String),
+    ContractedCost Nullable(Decimal(38, 12)),
+    ContractedUnitPrice Nullable(Decimal(38, 12)),
+    CredentialId Nullable(String),
+    EffectiveCost Nullable(Decimal(38, 12)),
+    HostProviderName Nullable(String),
+    InvoiceDetailId Nullable(String),
+    InvoiceId Nullable(String),
+    InvoiceIssuerName Nullable(String),
+    ListCost Nullable(Decimal(38, 12)),
+    ListUnitPrice Nullable(Decimal(38, 12)),
+    PricingCategory Nullable(String),
+    PricingCurrency Nullable(String),
+    PricingCurrencyContractedUnitPrice Nullable(Decimal(38, 12)),
+    PricingCurrencyEffectiveCost Nullable(Decimal(38, 12)),
+    PricingCurrencyListUnitPrice Nullable(Decimal(38, 12)),
+    PricingQuantity Nullable(Decimal(38, 12)),
+    PricingUnit Nullable(String),
+    PrincipalId Nullable(String),
+    RegionId Nullable(String),
+    RegionName Nullable(String),
+    RequesterDetails Nullable(String),
+    ResourceId Nullable(String),
+    ResourceName Nullable(String),
+    ResourceType Nullable(String),
+    ServiceCategory Nullable(String),
+    ServiceName Nullable(String),
+    ServiceProviderName Nullable(String),
+    ServiceSubcategory Nullable(String),
+    SkuId Nullable(String),
+    SkuMeter Nullable(String),
+    SkuPriceDetails Nullable(String),
+    SkuPriceId Nullable(String),
+    SubAccountId Nullable(String),
+    SubAccountName Nullable(String),
+    SubAccountType Nullable(String),
+    Tags Nullable(String),
+    extensions Map(String, String),
+    resource_key Nullable(String),
+    INDEX charge_period ChargePeriodStart TYPE minmax GRANULARITY 1
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(BillingPeriodStart)
+ORDER BY (tenant_id, source_id, batch_id, ServiceName, ChargePeriodStart, row_ordinal)
+TTL addMonths(toStartOfMonth(BillingPeriodStart), {{cost_retention_months}} + 1)
+SETTINGS
+    allow_nullable_key = 1, ttl_only_drop_parts = 1, default_compression_codec = 'ZSTD(3)', index_granularity = 8192{{storage_policy_local}};
+```
+
+On a cluster the line table is a table of each shard, with a Distributed wrapper (§7); the other four are one replica set each, as `cost_sources` is.
+
+- An import is one attempt at a delivery. `identity` is the first 32 hex digits of the SHA-256 of the RFC 8785 array `["production", tenant, source_id, delivery_id]`; a validation's array names what it validates instead. The import's ID is `<identity>-<attempt>`.
+- `cost_imports`, `cost_import_steps` and `cost_import_parts` are claimed like the two tables above, with the tokens `<tenant>/<import>`, `<tenant>/<import>/step/<step_number>` and `<tenant>/<import>/part/<part>`. A token is kept 30 days, on a single server the last 1,000,000 of them: it is needed only by an insert whose request read "no row" before the row was there.
+- `quarantine_reason` is empty for an import that takes parts. Step 1 with the outcome `expired` ends an import that waited 60 days.
+- A part's row says what the part is and what is wrong with it. `totals` are the sums of `BilledCost` and `EffectiveCost` by `BillingCurrency`. A part with a fault has no totals and the all-zero `batch_id`, which no line has; `faults` holds the first 1,000, `faults_total` counts all.
+- `digests` holds 32 bytes a line, those of one insert, `first_row` being the `row_ordinal` of the first. A delivery's content hash is the SHA-256 of all its digests in order.
+- A line is in the table as soon as it has arrived, and counts only when its `batch_id` is named. `extensions` holds the columns whose name begins `x_`, and `ProviderName` and `PublisherName` of the FOCUS versions that have them. `ListCost` and `ContractedCost` are NULL where the manifest's `unsupplied` says that the delivered value is none. `resource_key` is `ResourceId`, or an RFC 8785 array with what it is unique within.

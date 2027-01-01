@@ -684,6 +684,14 @@ async fn s1_an_instant_query_is_served_from_memory() {
         let sent = statements_of(&rig.db, &query_id(&asked)).await;
         assert!(sent[0].contains(form), "{query}: {sent:?}");
     }
+    // Issue #873: a comparison is worked out in the database alone, though the
+    // memory has the samples of each of its arguments.
+    let compared = "compare(count_over_time(m[30s]), count_over_time(m{job=\"j1\"}[30s]))";
+    for query in [compared.to_string(), format!("{compared} * 1")] {
+        let body = declined(&rig, &query, at, "shape", Some(1)).await;
+        let selected = r#""__meta_type":"selection","job":"j1""#;
+        assert_eq!(value_of(&body, selected), "1", "{query}: {body}");
+    }
 }
 
 /// **S1b**: a cutting `limit` cuts the memory route's answer where it cuts

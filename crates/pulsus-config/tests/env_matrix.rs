@@ -378,6 +378,16 @@ const ROWS: &[Row] = &[
         check: |c| c.writer.profile_max_body_bytes == ByteSize(1024 * 1024),
     },
     Row {
+        var: "PULSUS_COST_TENANT_PARTS",
+        value: "2",
+        check: |config| config.writer.cost_tenant_parts == 2,
+    },
+    Row {
+        var: "PULSUS_COST_SPOOL_BYTES",
+        value: "10GiB",
+        check: |config| config.writer.cost_spool_bytes == ByteSize(10 << 30),
+    },
+    Row {
         var: "PULSUS_LANDING_BATCH_MS",
         value: "250",
         check: |c| c.writer.landing_batch_ms == 250,
@@ -1112,6 +1122,51 @@ fn the_profile_body_cap_defaults_to_256_mib_and_zero_turns_it_off() {
     let cfg = pulsus_config::parse(None, None).expect("0 parses");
     assert_eq!(cfg.writer.profile_max_body_bytes, ByteSize(0));
     support::clear_all();
+}
+
+/// T22 (issue #1043): one tenant alone always leaves a reader, and room for
+/// the largest part, to another.
+#[test]
+fn the_room_for_parts_of_bills_is_checked_at_start_up() {
+    let _guard = support::lock_env();
+    for (parts, bytes, refused) in [
+        (None, None, None),
+        (Some("3"), Some("8GiB"), None),
+        (Some("2"), Some("6GiB"), None),
+        (Some("1"), Some("4GiB"), None),
+        (Some("0"), None, Some("writer.cost_tenant_parts")),
+        (Some("4"), None, Some("writer.cost_tenant_parts")),
+        (
+            Some("3"),
+            Some("8589934591"),
+            Some("writer.cost_spool_bytes"),
+        ),
+        (None, Some("6GiB"), Some("writer.cost_spool_bytes")),
+    ] {
+        support::clear_all();
+        for (name, value) in [
+            ("PULSUS_COST_TENANT_PARTS", parts),
+            ("PULSUS_COST_SPOOL_BYTES", bytes),
+        ] {
+            if let Some(value) = value {
+                support::set(name, value);
+            }
+        }
+        let parsed = pulsus_config::parse(None, None)
+            .and_then(|config| pulsus_config::validate(&config))
+            .map_err(|failure| failure.to_string());
+        match refused {
+            None => assert!(parsed.is_ok(), "{parts:?}, {bytes:?}: {parsed:?}"),
+            Some(field) => assert!(
+                parsed.as_ref().is_err_and(|text| text.contains(field)),
+                "{parts:?}, {bytes:?}: {parsed:?}"
+            ),
+        }
+    }
+    support::clear_all();
+    let defaults = pulsus_config::parse(None, None).expect("the defaults are accepted");
+    assert_eq!(defaults.writer.cost_tenant_parts, 3);
+    assert_eq!(defaults.writer.cost_spool_bytes, ByteSize(8 << 30));
 }
 
 /// `PULSUS_MEMORY_LIMIT_BYTES` (issue #990): unset by default; from the

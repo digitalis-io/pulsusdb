@@ -1,8 +1,15 @@
 //! A proxy before ClickHouse's HTTP port that loses or holds back the one
-//! insert it is told to (issue #1043).
+//! request it is told to (issue #1043).
+//!
+//! A request has a name by which a fault finds it: an insert that claims a
+//! row has its key without the tenant, the end of its deduplication token
+//! `<tenant>/<key>`; any other insert has its table's name; and a read has
+//! `read `, and the last of the cost tables it names.
 //!
 //! Each connection carries one request: the proxy asks ClickHouse to close
 //! after its answer, so the end of an answer is the end of the stream.
+
+#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -10,7 +17,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// What becomes of the next insert that claims a source.
+/// What becomes of a request.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// ClickHouse gets it; its sender's connection is closed unanswered.
@@ -20,12 +27,26 @@ pub enum Fault {
     /// ClickHouse gets it when [`LossyProxy::release`] says so; the
     /// connection is closed then, unanswered.
     HoldBack,
+    /// ClickHouse gets it when [`LossyProxy::release`] says so, and its
+    /// answer is passed on.
+    Delay,
+}
+
+/// Where a fault is laid.
+#[derive(Clone, Copy)]
+struct Laid {
+    fault: Fault,
+    /// The requests of the name that are let through before it.
+    after: usize,
+    /// Every later one as well, or this one alone.
+    every: bool,
 }
 
 #[derive(Default)]
 struct Shared {
-    faults: HashMap<String, Fault>,
-    arrived: HashSet<String>,
+    faults: HashMap<String, Laid>,
+    /// How many requests of a name met a fault.
+    arrived: HashMap<String, usize>,
     released: HashSet<String>,
     answered: HashSet<String>,
 }
@@ -51,49 +72,90 @@ impl LossyProxy {
         LossyProxy { address, shared }
     }
 
-    /// Lays `fault` on the next insert that claims `source_id`.
-    pub fn lay(&self, source_id: &str, fault: Fault) {
+    /// Lays `fault` on the next request called `name`.
+    pub fn lay(&self, name: &str, fault: Fault) {
+        self.lay_after(name, 0, fault);
+    }
+
+    /// Lays `fault` on the next but `after` request called `name`.
+    pub fn lay_after(&self, name: &str, after: usize, fault: Fault) {
+        self.put(
+            name,
+            Laid {
+                fault,
+                after,
+                every: false,
+            },
+        );
+    }
+
+    /// Lays `fault` on every request called `name` from now on.
+    pub fn lay_on_every(&self, name: &str, fault: Fault) {
+        self.put(
+            name,
+            Laid {
+                fault,
+                after: 0,
+                every: true,
+            },
+        );
+    }
+
+    fn put(&self, name: &str, laid: Laid) {
         let mut shared = self.shared.0.lock().expect("the proxy's state");
-        shared.faults.insert(source_id.to_owned(), fault);
+        shared.arrived.remove(name);
+        shared.released.remove(name);
+        shared.answered.remove(name);
+        shared.faults.insert(name.to_owned(), laid);
     }
 
-    /// Waits until that insert has come.
-    pub fn wait_arrived(&self, source_id: &str) {
-        self.wait(source_id, |shared| &shared.arrived);
+    /// The requests called `name` that met their fault.
+    pub fn arrived(&self, name: &str) -> usize {
+        let shared = self.shared.0.lock().expect("the proxy's state");
+        shared.arrived.get(name).copied().unwrap_or(0)
     }
 
-    /// Sends an insert that was held back, and waits for ClickHouse's answer.
-    pub fn release(&self, source_id: &str) {
+    /// Waits until the request has come.
+    pub fn wait_arrived(&self, name: &str) {
+        self.wait_arrived_times(name, 1);
+    }
+
+    pub fn wait_arrived_times(&self, name: &str, times: usize) {
+        wait_for(&self.shared, name, |shared| {
+            shared.arrived.get(name).copied().unwrap_or(0) >= times
+        });
+    }
+
+    /// Lets requests that were held back go on, without waiting.
+    pub fn let_go(&self, name: &str) {
         let (state, changed) = &*self.shared;
         let mut shared = state.lock().expect("the proxy's state");
-        shared.released.insert(source_id.to_owned());
+        shared.released.insert(name.to_owned());
         changed.notify_all();
-        drop(shared);
-        self.wait_answered(source_id);
     }
 
-    /// Waits until ClickHouse has answered that insert.
-    pub fn wait_answered(&self, source_id: &str) {
-        self.wait(source_id, |shared| &shared.answered);
+    /// Sends a request that was held back, and waits for ClickHouse's answer.
+    pub fn release(&self, name: &str) {
+        self.let_go(name);
+        self.wait_answered(name);
     }
 
-    fn wait(&self, source_id: &str, of: fn(&Shared) -> &HashSet<String>) {
-        wait_for(&self.shared, source_id, of);
+    /// Waits until ClickHouse has answered that request.
+    pub fn wait_answered(&self, name: &str) {
+        wait_for(&self.shared, name, |shared| shared.answered.contains(name));
     }
 }
 
 fn wait_for(
     (state, changed): &(Mutex<Shared>, Condvar),
-    source_id: &str,
-    of: fn(&Shared) -> &HashSet<String>,
+    name: &str,
+    holds: impl Fn(&Shared) -> bool,
 ) {
     let shared = state.lock().expect("the proxy's state");
     let (_shared, waited) = changed
-        .wait_timeout_while(shared, Duration::from_secs(60), |shared| {
-            !of(shared).contains(source_id)
-        })
+        .wait_timeout_while(shared, Duration::from_secs(60), |shared| !holds(shared))
         .expect("the proxy's state");
-    assert!(!waited.timed_out(), "{source_id}: the proxy waited 60 s");
+    assert!(!waited.timed_out(), "{name}: the proxy waited 60 s");
 }
 
 /// One request and its answer, or what its fault leaves of them.
@@ -102,34 +164,44 @@ fn serve(client: TcpStream, upstream: &str, shared: &(Mutex<Shared>, Condvar)) -
     let request = read_request(&mut reader)?;
     let mut client = reader.into_inner();
     let (state, changed) = shared;
-    let claimed = claimed_source(&request.line);
-    let fault = claimed.as_ref().and_then(|source_id| {
+    let fault = name_of(&request).and_then(|name| {
         let mut shared = state.lock().expect("the proxy's state");
-        let fault = shared.faults.remove(source_id)?;
-        shared.arrived.insert(source_id.clone());
+        let laid = shared.faults.get_mut(&name)?;
+        if laid.after > 0 {
+            laid.after -= 1;
+            return None;
+        }
+        let Laid { fault, every, .. } = *laid;
+        if !every {
+            shared.faults.remove(&name);
+        }
+        *shared.arrived.entry(name.clone()).or_default() += 1;
         changed.notify_all();
-        Some((source_id.clone(), fault))
+        Some((name, fault))
     });
-    let Some((source_id, fault)) = fault else {
+    let Some((name, fault)) = fault else {
         client.write_all(&forward(upstream, &request.bytes)?).ok()?;
         return client.shutdown(Shutdown::Both).ok();
     };
     if fault == Fault::LoseInsert {
         return client.shutdown(Shutdown::Both).ok();
     }
-    if fault == Fault::HoldBack {
-        wait_for(shared, &source_id, |shared| &shared.released);
+    if matches!(fault, Fault::HoldBack | Fault::Delay) {
+        wait_for(shared, &name, |shared| shared.released.contains(&name));
     }
     let answer = forward(upstream, &request.bytes)?;
     assert!(
         answer.starts_with(b"HTTP/1.1 200"),
-        "{source_id}: {}",
+        "{name}: {}",
         String::from_utf8_lossy(&answer)
     );
     let mut shared = state.lock().expect("the proxy's state");
-    shared.answered.insert(source_id);
+    shared.answered.insert(name);
     changed.notify_all();
     drop(shared);
+    if fault == Fault::Delay {
+        client.write_all(&answer).ok()?;
+    }
     client.shutdown(Shutdown::Both).ok()
 }
 
@@ -177,11 +249,27 @@ fn take(reader: &mut impl BufRead, size: usize, bytes: &mut Vec<u8>) -> Option<(
     reader.read_exact(&mut bytes[start..]).ok()
 }
 
-/// The source an insert claims, by its deduplication token `<tenant>/<source>`.
-fn claimed_source(line: &str) -> Option<String> {
-    let (_, token) = line.split_once("insert_deduplication_token=")?;
-    let token = token.split(['&', ' ']).next()?.replace("%2F", "/");
-    Some(token.split_once('/')?.1.to_owned())
+/// The name by which a fault finds the request: see the module's text.
+fn name_of(request: &Request) -> Option<String> {
+    let mut line = request.line.replace('+', " ");
+    for (code, letter) in [("%20", " "), ("%28", "("), ("%2F", "/"), ("%60", "")] {
+        line = line.replace(code, letter);
+    }
+    if let Some((_, token)) = line.split_once("insert_deduplication_token=") {
+        let token = token.split(['&', ' ']).next()?;
+        return Some(token.split_once('/')?.1.to_owned());
+    }
+    if let Some((_, insert)) = line.split_once("INSERT INTO ") {
+        let table = insert.split(['(', '&', ' ']).next()?;
+        return Some(table.replace('`', ""));
+    }
+    let statement = String::from_utf8_lossy(&request.bytes);
+    if !statement.contains("SELECT ") {
+        return None;
+    }
+    let (_, table) = statement.rsplit_once(".cost_")?;
+    let table = table.split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_');
+    Some(format!("read cost_{}", table.into_iter().next()?))
 }
 
 fn forward(upstream: &str, request: &[u8]) -> Option<Vec<u8>> {

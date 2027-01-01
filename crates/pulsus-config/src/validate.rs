@@ -324,6 +324,35 @@ pub const METRICS_LANDING_INSERTERS_FLOOR: u32 = 1;
 /// See [`METRICS_LANDING_INSERTERS_FLOOR`].
 pub const METRICS_LANDING_INSERTERS_CEILING: u32 = 64;
 
+/// The parts of bills that are read and stored at a time (issue #1043).
+pub const COST_READERS: u32 = 4;
+/// The largest part of a bill.
+pub const COST_PART_MAX_BYTES: u64 = 2 << 30;
+
+/// `writer.cost_tenant_parts` and `writer.cost_spool_bytes`: whatever one
+/// tenant sends, a reader and the room of one part are left for another.
+fn cost_room(tenant_parts: u32, spool_bytes: u64) -> Result<(), ConfigError> {
+    let most = COST_READERS - 1;
+    if !(1..=most).contains(&tenant_parts) {
+        return Err(range_err(
+            "writer.cost_tenant_parts",
+            u64::from(tenant_parts),
+            1,
+            u64::from(most),
+            "parts",
+        ));
+    }
+    let least = COST_PART_MAX_BYTES * u64::from(tenant_parts + 1);
+    if spool_bytes < least {
+        return Err(value_err(
+            "writer.cost_spool_bytes",
+            &format!("{spool_bytes} bytes hold less than one part more than a tenant may send"),
+            &format!("at least {least} bytes, for writer.cost_tenant_parts = {tenant_parts}"),
+        ));
+    }
+    Ok(())
+}
+
 /// `writer.metrics_landing_max_rows` — the per-push landing row ceiling, and
 /// the `max_insert_block_size` every landing insert pins. The floor is a
 /// thousand rows, below which an ordinary scrape is refused; the ceiling is
@@ -695,6 +724,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
             "blocks",
         ));
     }
+    cost_room(cfg.writer.cost_tenant_parts, cfg.writer.cost_spool_bytes.0)?;
     if cfg.writer.metrics_landing_retries > METRICS_LANDING_RETRIES_CEILING {
         return Err(range_err(
             "writer.metrics_landing_retries",

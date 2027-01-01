@@ -1,7 +1,8 @@
 //! Why a cost request is refused, and how that is answered.
 
-use crate::catalogue::ClaimError;
-use crate::source::Refusal;
+use pulsus_catalogue::claim::ClaimError;
+
+use crate::fields::Refusal;
 
 /// Every refusal of a cost route behind the login.
 #[derive(Debug, thiserror::Error)]
@@ -19,10 +20,23 @@ pub enum CostError {
     OtherContent(String),
     #[error("manifest {asked} is below the newest, {newest}")]
     BelowNewest { asked: u64, newest: u64 },
+    #[error("no import {0}")]
+    NoImport(String),
+    #[error("import {import} is quarantined")]
+    Quarantined { import: String },
+    #[error("import {import} has expired; create it again")]
+    Expired { import: String },
+    #[error("part {0} is held with another SHA-256")]
+    OtherPart(u64),
+    #[error("the part is over {0} bytes; send fewer rows per part")]
+    PartTooLarge(u64),
     #[error("this database was built without CostQL")]
     NotBuilt,
     #[error("the storage connection is not ready; send it again")]
     NotReady,
+    /// A part that cannot be taken just now.
+    #[error("{0}; send it again")]
+    NotNow(String),
     #[error("{0}; send it again")]
     Unavailable(ClaimError),
 }
@@ -52,16 +66,28 @@ pub struct ErrorAnswer {
 }
 
 impl CostError {
+    /// A stored body that no longer reads: only a body that passed is stored.
+    pub fn not_readable(refusal: Refusal) -> Self {
+        CostError::from(ClaimError::Server(pulsus_clickhouse::ChError::Decode(
+            format!("a stored registration does not read: {refusal}"),
+        )))
+    }
+
     pub fn answer(&self) -> ErrorAnswer {
         let (code, status, error_type) = match self {
             CostError::Tenant(_) | CostError::Refused(_) => (None, 400, "bad_data"),
-            CostError::BodyTooLarge => (None, 413, "bad_data"),
-            CostError::NoSource(_) => (None, 404, "not_found"),
-            CostError::OtherContent(_) => (Some("IDEMPOTENCY_CONFLICT"), 409, "conflict"),
-            CostError::BelowNewest { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
-            CostError::NotBuilt | CostError::NotReady | CostError::Unavailable(_) => {
-                (Some("SOURCE_UNAVAILABLE"), 503, "unavailable")
+            CostError::BodyTooLarge | CostError::PartTooLarge(_) => (None, 413, "bad_data"),
+            CostError::NoSource(_) | CostError::NoImport(_) => (None, 404, "not_found"),
+            CostError::OtherContent(_) | CostError::OtherPart(_) => {
+                (Some("IDEMPOTENCY_CONFLICT"), 409, "conflict")
             }
+            CostError::BelowNewest { .. }
+            | CostError::Quarantined { .. }
+            | CostError::Expired { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
+            CostError::NotBuilt
+            | CostError::NotReady
+            | CostError::NotNow(_)
+            | CostError::Unavailable(_) => (Some("SOURCE_UNAVAILABLE"), 503, "unavailable"),
         };
         ErrorAnswer {
             code,
@@ -128,6 +154,54 @@ mod tests {
                     409,
                     "conflict",
                     "VERSION_CONFLICT: manifest 1 is below the newest, 2",
+                ),
+            ),
+            (
+                CostError::NoImport("40c8-1".to_owned()),
+                (404, "not_found", "no import 40c8-1"),
+            ),
+            (
+                CostError::Quarantined {
+                    import: "40c8-1".to_owned(),
+                },
+                (
+                    409,
+                    "conflict",
+                    "VERSION_CONFLICT: import 40c8-1 is quarantined",
+                ),
+            ),
+            (
+                CostError::Expired {
+                    import: "40c8-1".to_owned(),
+                },
+                (
+                    409,
+                    "conflict",
+                    "VERSION_CONFLICT: import 40c8-1 has expired; create it again",
+                ),
+            ),
+            (
+                CostError::OtherPart(1),
+                (
+                    409,
+                    "conflict",
+                    "IDEMPOTENCY_CONFLICT: part 1 is held with another SHA-256",
+                ),
+            ),
+            (
+                CostError::PartTooLarge(1 << 31),
+                (
+                    413,
+                    "bad_data",
+                    "the part is over 2147483648 bytes; send fewer rows per part",
+                ),
+            ),
+            (
+                CostError::NotNow("the part did not arrive in time".to_owned()),
+                (
+                    503,
+                    "unavailable",
+                    "SOURCE_UNAVAILABLE: the part did not arrive in time; send it again",
                 ),
             ),
             (

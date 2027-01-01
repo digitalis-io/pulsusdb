@@ -3295,6 +3295,9 @@ mod split_lookup {
     /// the base's within [`COUNT_NOISE`]; each peak (the query's and each
     /// phase's) and the live bytes at the end of the loop are at most the
     /// base's.
+    /// Issue #873: one allocation more a node, 128 bytes more at its peak and
+    /// up to 224 held while others follow: what a comparison tells of each
+    /// argument.
     #[tokio::test]
     async fn s3_7_the_series_are_held_as_the_base_holds_them() {
         let (routed, routed_sent) = phased(routed_case()).await;
@@ -3379,9 +3382,9 @@ mod split_lookup {
     // 72 bytes at the peak, 176 for a pair, 168 where its series are looked up.
     const S3_7_PUSHED: Phased = Phased {
         count: 1_399,
-        peak: 66_660,
-        phases: [33_970, 33_286, 66_660],
-        after_loop: 40_148,
+        peak: 66_788,
+        phases: [33_970, 33_286, 66_788],
+        after_loop: 40_372,
     };
 
     // -- issue #989 step 3.3: stage S decides every selector's source ------
@@ -3509,6 +3512,9 @@ mod split_lookup {
     /// did: six shapes, each answered and its statements identified; the
     /// allocations within [`COUNT_NOISE`] of the base's, every peak and the
     /// live bytes after the loop at most the base's.
+    /// Issue #873: one allocation more a node, 128 bytes more at its peak and
+    /// up to 224 held while others follow: what a comparison tells of each
+    /// argument.
     #[tokio::test]
     async fn s3_10_name_less_series_are_held_as_the_base_holds_them() {
         let lit = |k: u128| format!("'{}'", FP + 60_000 + k);
@@ -3600,9 +3606,9 @@ mod split_lookup {
         },
         Phased {
             count: 760,
-            peak: 27_779,
-            phases: [2_792, 21_806, 27_779],
-            after_loop: 6_483,
+            peak: 27_907,
+            phases: [2_792, 21_806, 27_907],
+            after_loop: 6_665,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
         // (`BuiltLeaves`): peak 116,720 on b26d5c50. Step 9b-2: its fan-out's
@@ -3614,9 +3620,9 @@ mod split_lookup {
         // 63,732 held on a1f99e27. Step P8b: a node has room for a pair's
         // match: 64 bytes in the first two phases, 48 held.
         Phased {
-            count: 1_623,
-            peak: 97_335,
-            phases: [3_034, 3_150, 97_335],
+            count: 1_624,
+            peak: 97_463,
+            phases: [3_034, 3_150, 97_463],
             after_loop: 63_596,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
@@ -4491,6 +4497,9 @@ mod split_lookup {
     /// allocations at most [`COUNT_NOISE`] above the base's (one-sided: a
     /// clone is removed), every peak and the live bytes after the loop at
     /// most the base's.
+    /// Issue #873: one allocation more a node, 128 bytes more at its peak and
+    /// up to 224 held while others follow: what a comparison tells of each
+    /// argument.
     #[tokio::test]
     async fn t4_3_the_push_shapes_are_held_as_the_base_holds_them() {
         let mut failures = Vec::new();
@@ -4593,27 +4602,27 @@ mod split_lookup {
     const T4_3: [Phased; 8] = [
         Phased {
             count: 1_425,
-            peak: 71_585,
-            phases: [33_769, 33_085, 71_585],
-            after_loop: 42_504,
+            peak: 71_713,
+            phases: [33_769, 33_085, 71_713],
+            after_loop: 42_728,
         },
         Phased {
             count: 2_509,
-            peak: 129_311,
-            phases: [66_013, 65_329, 129_311],
+            peak: 129_439,
+            phases: [66_013, 65_329, 129_439],
             after_loop: 91_873,
         },
         Phased {
             count: 1_734,
-            peak: 83_160,
-            phases: [33_882, 41_796, 83_160],
-            after_loop: 52_976,
+            peak: 83_288,
+            phases: [33_882, 41_796, 83_288],
+            after_loop: 53_200,
         },
         Phased {
             count: 2_401,
-            peak: 112_997,
-            phases: [3_034, 3_150, 112_997],
-            after_loop: 81_284,
+            peak: 113_125,
+            phases: [3_034, 3_150, 113_125],
+            after_loop: 81_508,
         },
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
         // 20 runs agreeing.
@@ -4639,14 +4648,14 @@ mod split_lookup {
         // 13,309 (each side's list held until the node is staged).
         Phased {
             count: 569,
-            peak: 38_994,
-            phases: [6_349, 6_441, 38_994],
+            peak: 39_122,
+            phases: [6_349, 6_441, 39_122],
             after_loop: 8_153,
         },
         Phased {
             count: 669,
-            peak: 43_634,
-            phases: [9_409, 9_461, 43_634],
+            peak: 43_762,
+            phases: [9_409, 9_461, 43_762],
             after_loop: 12_453,
         },
     ];
@@ -5710,43 +5719,46 @@ mod split_lookup {
     /// Issue #1120, in cursors ([`Phased`]): each allocates 10 more, a fetch's
     /// 8 and its statement's 2. SF's and SB's peak holds all 10, A's the
     /// pushed node's 2, AS's and SFS's none.
+    /// Issue #873: A and AS allocate one more, 707 bytes in all, A's peak is
+    /// 128 higher and both hold 224 more after the loop: what a comparison
+    /// tells of each argument.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            15_870,
-            25_855_993,
-            3_862_433,
-            [320_550, 312_666, 3_862_433],
-            365_680,
+            15_871,
+            25_856_700,
+            3_862_561,
+            [320_550, 312_666, 3_862_561],
+            365_904,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            15_870,
-            25_856_035,
-            3_862_433,
-            [320_550, 312_666, 3_862_433],
-            365_684,
+            15_871,
+            25_856_742,
+            3_862_561,
+            [320_550, 312_666, 3_862_561],
+            365_908,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            26_600,
-            12_372_793,
+            26_601,
+            12_373_500,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            333_980,
+            334_204,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            26_600,
-            12_372_835,
+            26_601,
+            12_373_542,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            333_984,
+            334_208,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -10980,6 +10992,9 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
             /// statement is the peak and in each raw round's peak, 8 where a
             /// fetch is, 18 for a node beside two fetches. "no name F6": its
             /// peak is now a fetch's, 8 bytes below the one before: 504.
+            /// Issue #873: one allocation more a node, 128 bytes more at its
+            /// peak and up to 224 held while others follow: what a comparison
+            /// tells of each argument.
             #[tokio::test]
             async fn t9b2_5_an_unsent_fallback_holds_no_text() {
                 use super::super::super::super::promql_recent::tests::alloc_meter;
@@ -10993,13 +11008,13 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 for (name, count, peak, raw, want_held) in [
                     ("range kept", 1_525, 75_815, 0, 0),
                     ("range F6", 1_905, 89_477, 0, 0),
-                    ("kept, the query raw", 2_352, 103_765, 76_574, 41_703),
+                    ("kept, the query raw", 2_353, 103_893, 76_774, 41_775),
                     (
                         "level instant kept, the query raw",
-                        2_344,
-                        100_649,
-                        73_824,
-                        41_796,
+                        2_345,
+                        100_777,
+                        74_024,
+                        41_868,
                     ),
                     ("names by regex F6", 3_198, 124_706, 0, 0),
                     ("no name F6", 1_173, 33_205, 0, 0),
@@ -11007,24 +11022,24 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                     ("looked up, range F6", 1_196, 38_813, 0, 0),
                     (
                         "looked up and kept, the query raw",
-                        1_665,
-                        60_736,
-                        35_830,
-                        6_107,
+                        1_666,
+                        60_864,
+                        36_030,
+                        6_179,
                     ),
                     (
                         "level instant looked up, the query raw",
-                        1_658,
-                        57_609,
-                        33_068,
-                        6_188,
+                        1_659,
+                        57_737,
+                        33_268,
+                        6_260,
                     ),
                     (
                         "level instant kept, its lookup recorded, the query raw",
-                        2_359,
-                        70_825,
-                        44_000,
-                        11_972,
+                        2_360,
+                        70_953,
+                        44_200,
+                        12_044,
                     ),
                 ] {
                     let mut case = cases()
@@ -11638,22 +11653,25 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// bytes more a join, three empty lists of numbers. Issue #990:
                 /// room for a selector's grouping, 136 bytes each. Issue #1120:
                 /// 2 cursors a node ([`Phased`]).
+                /// Issue #873: one allocation more a node, 128 bytes more at
+                /// its peak and up to 224 held while others follow: what a
+                /// comparison tells of each argument.
                 #[test]
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
                     for (name, statements, peak) in [
-                        ("listed instant", 1, 68826),
-                        ("listed instant, a small text limit", 1, 68826),
-                        ("groups instant", 1, 115376),
-                        ("groups instant, a small text limit", 1, 115376),
-                        ("no-name instant", 2, 30198),
-                        ("looked-up instant", 2, 30086),
-                        ("raw range", 1, 71603),
-                        ("raw range, a small text limit", 1, 71603),
-                        ("raw join", 1, 129329),
-                        ("level join kept", 1, 136069),
-                        ("a join before an instant", 2, 171340),
-                        ("a join before an instant, a small text limit", 2, 171340),
+                        ("listed instant", 1, 68954),
+                        ("listed instant, a small text limit", 1, 68954),
+                        ("groups instant", 1, 115504),
+                        ("groups instant, a small text limit", 1, 115504),
+                        ("no-name instant", 2, 30326),
+                        ("looked-up instant", 2, 30214),
+                        ("raw range", 1, 71731),
+                        ("raw range, a small text limit", 1, 71731),
+                        ("raw join", 1, 129457),
+                        ("level join kept", 1, 136197),
+                        ("a join before an instant", 2, 171564),
+                        ("a join before an instant, a small text limit", 2, 171564),
                         ("two joins and a range", 3, 275294),
                         ("four joins", 4, 440056),
                         ("five joins", 5, 555529),
@@ -11963,6 +11981,9 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// bytes. Issue #1120, in cursors ([`Phased`]): 8 a selector and
                 /// 2 a node, each with one more past 30: twelve 120, forty 410,
                 /// twelve joins 216, forty 730, thirty of 40 selectors 388.
+                /// Issue #873: one allocation more a node, 128 bytes more at
+                /// its peak and up to 224 held while others follow: what a
+                /// comparison tells of each argument.
                 #[test]
                 fn t9b4_2_many_nodes_hold_no_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -11980,13 +12001,13 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                     };
                     let mut failures = Vec::new();
                     for (name, query, statements, peak) in [
-                        ("twelve instants", of(12, &instant), 12, 228500),
-                        ("forty instants", of(40, &instant), 40, 786200),
-                        ("twelve looked up", of(12, &looked), 24, 196412),
+                        ("twelve instants", of(12, &instant), 12, 230932),
+                        ("forty instants", of(40, &instant), 40, 795032),
+                        ("twelve looked up", of(12, &looked), 24, 198844),
                         ("twelve ranges", of(12, &range), 12, 244208),
                         ("forty ranges", of(40, &range), 40, 838700),
-                        ("twelve joins", of(12, &join), 12, 428944),
-                        ("forty joins", of(40, &join), 40, 1466156),
+                        ("twelve joins", of(12, &join), 12, 430492),
+                        ("forty joins", of(40, &join), 40, 1472212),
                         ("thirty of three kinds", of(30, &any), 30, 764042),
                     ] {
                         let case = Case {
@@ -12611,6 +12632,9 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// unsent read. Step P8b: a join is one statement.
                 /// Issue #990: room for each selector's grouping, 456 to 483 bytes.
                 /// Issue #1120: cursors as in T9b4-2, where a figure was passed.
+                /// Issue #873: one allocation more a node, 128 bytes more at
+                /// its peak and up to 224 held while others follow: what a
+                /// comparison tells of each argument.
                 #[test]
                 fn t9b7_2_no_outcome_holds_more() {
                     let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
@@ -12652,7 +12676,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             true,
                             answered(),
                             1,
-                            [35735, 40266],
+                            [35863, 40394],
                         ),
                         (
                             "twelve level instants",
@@ -12660,7 +12684,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             true,
                             answered(),
                             12,
-                            [292176, 381010],
+                            [292176, 382066],
                         ),
                         (
                             "forty level instants",
@@ -12668,7 +12692,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             true,
                             answered(),
                             40,
-                            [1315624, 1972206],
+                            [1323240, 1974502],
                         ),
                         (
                             "forty level ranges",
@@ -12692,7 +12716,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             true,
                             again(),
                             81,
-                            [1342357, 2018196],
+                            [1350957, 2021476],
                         ),
                         (
                             "one looked up",
@@ -12732,7 +12756,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             false,
                             vec![(GRID, kept_row())],
                             40,
-                            [1489056, 1819454],
+                            [1495112, 1819454],
                         ),
                     ] {
                         let case = Case {
@@ -14368,6 +14392,9 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// 18 for a declined node beside two fetches; 2 for a read made
                 /// again. Forty routed: 40 fetches, of 41 one done; and with one
                 /// more selector, 41.
+                /// Issue #873: one allocation more a node, 128 bytes more at
+                /// its peak and up to 224 held while others follow: what a
+                /// comparison tells of each argument.
                 #[test]
                 fn t10_2_no_request_holds_more() {
                     let empty = || vec![("SELECT", Reply::Empty(paired_header()))];
@@ -14481,7 +14508,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             3,
-                            [129_329, 140_660],
+                            [129_457, 140_687],
                         ),
                         (
                             "a pair declined",
@@ -14491,7 +14518,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             4,
-                            [279_392, 287_275],
+                            [279_544, 287_422],
                         ),
                         (
                             "fan-out",

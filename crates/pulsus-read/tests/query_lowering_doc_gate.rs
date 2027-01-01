@@ -996,7 +996,8 @@ fn total_of(col: SummedColumn, rows: &[&LoweringStageRow]) -> Result<u64, String
     t.get(col.headers().0)
 }
 
-/// Accepts `m / 10^p` as a rendering of the exact quotient `n / d` iff it
+/// Accepts `mantissa / 10^places` (`m`, `p`) as a rendering of the exact
+/// quotient `numerator / denominator` (`n`, `d`) iff it
 /// is within half of its last printed place:
 ///
 /// ```text
@@ -1006,14 +1007,16 @@ fn total_of(col: SummedColumn, rows: &[&LoweringStageRow]) -> Result<u64, String
 /// Evaluated exactly in `u128`. **`None` is a refusal**, not a verdict:
 /// the exact comparison does not fit, so the check fails rather than
 /// approximating. No floating point anywhere.
-fn accepts(n: u64, d: u64, m: u64, p: u32) -> Option<bool> {
-    if d == 0 {
+fn accepts(numerator: u64, denominator: u64, mantissa: u64, places: u32) -> Option<bool> {
+    if denominator == 0 {
         return None;
     }
-    let pow = 10u128.checked_pow(p)?;
-    let lhs = 2u128.checked_mul(n as u128)?.checked_mul(pow)?;
-    let rhs = 2u128.checked_mul(m as u128)?.checked_mul(d as u128)?;
-    Some(lhs.abs_diff(rhs) <= d as u128)
+    let pow = 10u128.checked_pow(places)?;
+    let lhs = 2u128.checked_mul(numerator as u128)?.checked_mul(pow)?;
+    let rhs = 2u128
+        .checked_mul(mantissa as u128)?
+        .checked_mul(denominator as u128)?;
+    Some(lhs.abs_diff(rhs) <= denominator as u128)
 }
 
 /// The three groups every row-schema field falls into.
@@ -1054,7 +1057,7 @@ impl Partition {
 /// A field that is BOTH summed and declared is `uncovered`, because two
 /// answers to "is this totalled?" is not an answer.
 fn partition(accumulators: &[SummedColumn], excluded: &[(RowField, NotSummed)]) -> Partition {
-    let mut p = Partition {
+    let mut partition = Partition {
         summed: Vec::new(),
         declared_not_summed: Vec::new(),
         uncovered: Vec::new(),
@@ -1067,12 +1070,14 @@ fn partition(accumulators: &[SummedColumn], excluded: &[(RowField, NotSummed)]) 
             .collect();
         let declared = excluded.iter().find(|(f, _)| *f == field).map(|(_, w)| *w);
         match (headers.is_empty(), declared) {
-            (false, None) => p.summed.push((field.name(), headers)),
-            (true, Some(why)) => p.declared_not_summed.push((field.name(), why.rendered())),
-            _ => p.uncovered.push(field.name()),
+            (false, None) => partition.summed.push((field.name(), headers)),
+            (true, Some(why)) => partition
+                .declared_not_summed
+                .push((field.name(), why.rendered())),
+            _ => partition.uncovered.push(field.name()),
         }
     }
-    p
+    partition
 }
 
 /// The committed partition, byte for byte.
@@ -1740,18 +1745,21 @@ fn check_per_stage_row(
                     total_of(SummedColumn::GranuleMarks, rows).unwrap_or_else(|e| panic!("{e}"));
                 let queries =
                     total_of(SummedColumn::Queries, rows).unwrap_or_else(|e| panic!("{e}"));
-                let ((m, p), range) = granules_cell(cell);
+                let ((mantissa, places), range) = granules_cell(cell);
                 if label == "total" {
                     // The total row states the SUM, not a mean.
                     assert_eq!(
-                        m, numerator,
-                        "{section_name} states {m} total granules; the artefact totals to \
+                        mantissa, numerator,
+                        "{section_name} states {mantissa} total granules; the artefact totals to \
                          {numerator}"
                     );
-                    assert_eq!(p, 0, "{section_name}'s granule total is a whole number");
+                    assert_eq!(
+                        places, 0,
+                        "{section_name}'s granule total is a whole number"
+                    );
                 } else {
                     assert_eq!(
-                        accepts(numerator, queries, m, p),
+                        accepts(numerator, queries, mantissa, places),
                         Some(true),
                         "docs/query-lowering.md {section_name}: {numerator} / {queries} is not \
                          within half of the last printed place of {cell:?} for {label} granules \
@@ -1848,13 +1856,13 @@ fn every_ratio_in_section_9_2_is_the_quotient_of_two_printed_figures() {
 
     let mut checked = 0usize;
     for (i, header) in headers.iter().enumerate().skip(1) {
-        let n = figure(&today[i], header);
-        let d = figure(&lowered[i], header);
-        let (m, p) = rendering(&ratio[i], header);
+        let numerator = figure(&today[i], header);
+        let denominator = figure(&lowered[i], header);
+        let (mantissa, places) = rendering(&ratio[i], header);
         assert_eq!(
-            accepts(n, d, m, p),
+            accepts(numerator, denominator, mantissa, places),
             Some(true),
-            "docs/query-lowering.md §9.2: {n} / {d} is not within half of the last printed place \
+            "docs/query-lowering.md §9.2: {numerator} / {denominator} is not within half of the last printed place \
              of {} for the {header} ratio",
             ratio[i]
         );
@@ -1926,21 +1934,21 @@ fn every_ratio_in_section_9_2_is_the_quotient_of_two_printed_figures() {
             let open = head
                 .rfind("**")
                 .unwrap_or_else(|| panic!("{name}: a prose ratio is not opened with `**`"));
-            let (m, p) = rendering(&head[open + 2..], "prose ratio");
+            let (mantissa, places) = rendering(&head[open + 2..], "prose ratio");
             let tail = &slice[i + "×** = ".len()..];
             let expr: &str = tail.split(['.', ';', '\n']).next().unwrap_or("");
-            let (n_text, d_text) = expr
-                .split_once(" / ")
-                .unwrap_or_else(|| panic!("{name}: prose ratio {m}/10^{p} does not print `n / d`"));
-            let n = figure(n_text, "prose ratio numerator");
-            let d = figure(
+            let (n_text, d_text) = expr.split_once(" / ").unwrap_or_else(|| {
+                panic!("{name}: prose ratio {mantissa}/10^{places} does not print `n / d`")
+            });
+            let numerator = figure(n_text, "prose ratio numerator");
+            let denominator = figure(
                 d_text.split_whitespace().next().unwrap_or(""),
                 "prose ratio denominator",
             );
             assert_eq!(
-                accepts(n, d, m, p),
+                accepts(numerator, denominator, mantissa, places),
                 Some(true),
-                "docs/query-lowering.md {name}: {n} / {d} is not within half of the last printed \
+                "docs/query-lowering.md {name}: {numerator} / {denominator} is not within half of the last printed \
                  place of the ratio it is printed beside"
             );
             prose_ratios += 1;
@@ -2076,9 +2084,13 @@ fn enum_variants(rel: &str, name: &str) -> Vec<String> {
     let mut depth = 0usize;
     let mut out = Vec::new();
     for line in body.lines() {
-        let t = line.trim();
-        if depth == 0 && !t.starts_with("///") && !t.starts_with("//") && !t.starts_with('#') {
-            let ident: String = t
+        let trimmed = line.trim();
+        if depth == 0
+            && !trimmed.starts_with("///")
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with('#')
+        {
+            let ident: String = trimmed
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
@@ -2086,9 +2098,14 @@ fn enum_variants(rel: &str, name: &str) -> Vec<String> {
                 out.push(ident);
             }
         }
-        depth = depth + t.matches('{').count() + t.matches('(').count() + t.matches('[').count();
+        depth = depth
+            + trimmed.matches('{').count()
+            + trimmed.matches('(').count()
+            + trimmed.matches('[').count();
         depth = depth.saturating_sub(
-            t.matches('}').count() + t.matches(')').count() + t.matches(']').count(),
+            trimmed.matches('}').count()
+                + trimmed.matches(')').count()
+                + trimmed.matches(']').count(),
         );
     }
     assert!(!out.is_empty(), "{rel}: parsed no variants out of `{head}`");
@@ -2230,8 +2247,8 @@ fn every_lql_link_variant_has_a_row_in_the_lowering_document() {
 /// Every `pulsus_promql::PlanExpr` variant has a row in §13.1 (issue
 /// #548).
 ///
-/// The planner's tree has 29 variants and §13.1 decomposes them without
-/// remainder: one chain root, 24 links, and four that are on no chain —
+/// The planner's tree has 30 variants and §13.1 decomposes them without
+/// remainder: one chain root, 25 links, and four that are on no chain —
 /// three leaves that bear no entry and the metadata join, which always
 /// consumes two. A row is required for every one, so a variant added to
 /// the planner and not written down here fails rather than becoming an
@@ -2241,18 +2258,18 @@ fn every_promql_plan_node_has_a_row_in_the_lowering_document() {
     let md = repo_file(QUERY_LOWERING);
     let s131 = section(&md, S131_HEADING, S132_HEADING);
     let variants = enum_variants("crates/pulsus-promql/src/plan.rs", "PlanExpr");
-    assert_eq!(variants.len(), 29, "pulsus_promql::PlanExpr: {variants:?}");
+    assert_eq!(variants.len(), 30, "pulsus_promql::PlanExpr: {variants:?}");
     assert_every_variant_has_a_row("PlanExpr", &variants, &link_row_labels(s131), "§13.1");
 }
 
-/// Every `NodeKind` variant has a row in §13.1 (issue #548) — the 24 of
-/// the 29 that become chain links.
+/// Every `NodeKind` variant has a row in §13.1 (issue #548) — the 25 of
+/// the 30 that become chain links.
 #[test]
 fn every_promql_node_kind_has_a_row_in_the_lowering_document() {
     let md = repo_file(QUERY_LOWERING);
     let s131 = section(&md, S131_HEADING, S132_HEADING);
     let variants = enum_variants("crates/pulsus-read/src/metrics/compile.rs", "NodeKind");
-    assert_eq!(variants.len(), 24, "NodeKind: {variants:?}");
+    assert_eq!(variants.len(), 25, "NodeKind: {variants:?}");
     assert_every_variant_has_a_row("NodeKind", &variants, &link_row_labels(s131), "§13.1");
 }
 
@@ -2374,19 +2391,19 @@ fn the_document_states_the_residual_effect_counts_the_gates_assert() {
         .into_iter()
         .find(|p| p.contains("effects in all."))
         .expect("§11.2b must state the effect total");
-    let n = bold_numbers(para);
+    let numbers = bold_numbers(para);
     assert!(
-        n.len() >= 3,
-        "§11.2b's effect paragraph must state §3.1's count, §7.1's and their sum; it states {n:?}"
+        numbers.len() >= 3,
+        "§11.2b's effect paragraph must state §3.1's count, §7.1's and their sum; it states {numbers:?}"
     );
     assert_eq!(
-        (n[0], n[1], n[2]),
+        (numbers[0], numbers[1], numbers[2]),
         (
             t_stated as u64,
             l_stated as u64,
             (t_stated + l_stated) as u64
         ),
-        "§11.2b states {n:?}; the tables carry {t_stated} and {l_stated}, summing to {}",
+        "§11.2b states {numbers:?}; the tables carry {t_stated} and {l_stated}, summing to {}",
         t_stated + l_stated
     );
 
@@ -2558,9 +2575,9 @@ fn every_chain_link_row_states_a_continuation() {
         }
     }
     assert!(
-        checked >= 69,
+        checked >= 70,
         "only {checked} link rows were checked; §3.1 carries 23, §7.1 carries 24 and §13.1 \
-         carries 29"
+         carries 30"
     );
 }
 
@@ -2640,8 +2657,8 @@ struct Observation {
 fn observations() -> Vec<Observation> {
     let tsv = repo_file(REBUILDS_TSV);
     let mut out = Vec::new();
-    for (n, line) in tsv.lines().enumerate() {
-        if n == 0 {
+    for (line_index, line) in tsv.lines().enumerate() {
+        if line_index == 0 {
             assert_eq!(
                 line,
                 "observation\tscope\tprovenance\tcolumn\tstatements_moved\tlargest_change\t\
@@ -2653,27 +2670,32 @@ fn observations() -> Vec<Observation> {
         if line.trim().is_empty() {
             continue;
         }
-        let f: Vec<&str> = line.split('\t').collect();
-        assert_eq!(f.len(), 7, "{REBUILDS_TSV}:{}: seven columns", n + 1);
-        assert!(
-            !f[2].trim().is_empty(),
-            "{REBUILDS_TSV}:{}: every observation states where it came from",
-            n + 1
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            fields.len(),
+            7,
+            "{REBUILDS_TSV}:{}: seven columns",
+            line_index + 1
         );
         assert!(
-            f[1] == "per_statement" || f[1] == "group_total",
+            !fields[2].trim().is_empty(),
+            "{REBUILDS_TSV}:{}: every observation states where it came from",
+            line_index + 1
+        );
+        assert!(
+            fields[1] == "per_statement" || fields[1] == "group_total",
             "{REBUILDS_TSV}:{}: unknown scope {:?}",
-            n + 1,
-            f[1]
+            line_index + 1,
+            fields[1]
         );
         out.push(Observation {
-            id: f[0].into(),
-            scope: f[1].into(),
-            provenance: f[2].into(),
-            column: f[3].into(),
-            statements_moved: f[4].into(),
-            largest_change: f[5].into(),
-            total_change: f[6].into(),
+            id: fields[0].into(),
+            scope: fields[1].into(),
+            provenance: fields[2].into(),
+            column: fields[3].into(),
+            statements_moved: fields[4].into(),
+            largest_change: fields[5].into(),
+            total_change: fields[6].into(),
         });
     }
     assert!(!out.is_empty(), "{REBUILDS_TSV} is empty");
@@ -2745,13 +2767,13 @@ fn rebuild_block() -> String {
     out.push('\n');
 
     for id in &ids {
-        let p = per_statement
+        let provenance = per_statement
             .iter()
             .find(|o| o.id == *id)
             .expect("an id has rows")
             .provenance
             .clone();
-        out.push_str(&format!("**{id}** is {p}.\n\n"));
+        out.push_str(&format!("**{id}** is {provenance}.\n\n"));
     }
 
     // Observations that recorded group totals rather than per-statement
@@ -2764,13 +2786,13 @@ fn rebuild_block() -> String {
         .collect::<BTreeSet<String>>()
     {
         let rows: Vec<&&Observation> = group.iter().filter(|o| o.id == id).collect();
-        let p = &rows[0].provenance;
+        let provenance = &rows[0].provenance;
         let listed: Vec<String> = rows
             .iter()
             .map(|o| format!("`{}` {}", o.column, o.total_change))
             .collect();
         out.push_str(&format!(
-            "**{id}** is {p}, so it appears in no column above: {}.\n\n",
+            "**{id}** is {provenance}, so it appears in no column above: {}.\n\n",
             listed.join("; ")
         ));
     }
@@ -2892,13 +2914,13 @@ fn rebuild_block() -> String {
 }
 
 fn block_in(md: &str, begin: &str, end: &str) -> String {
-    let a = md
+    let start = md
         .find(begin)
         .unwrap_or_else(|| panic!("{QUERY_LOWERING} must carry {begin}"));
-    let b = md[a..]
+    let length = md[start..]
         .find(end)
         .unwrap_or_else(|| panic!("{begin} is not closed by {end}"));
-    md[a..a + b + end.len()].to_string()
+    md[start..start + length + end.len()].to_string()
 }
 
 /// **The rebuild block in §9.2b is the one the dataset produces**, byte
