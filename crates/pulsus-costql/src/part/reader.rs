@@ -207,9 +207,7 @@ impl Part<'_> {
                     }
                 }
                 self.row_count += 1;
-                if self.faults.is_empty()
-                    && let Err(column) = add(&self.maker, &line, &mut self.totals)
-                {
+                if let Err(column) = add(&self.maker, &line, &mut self.totals) {
                     self.faults.of_line(row_ordinal, column, Check::TooLarge);
                 }
                 if self.faults.is_empty() {

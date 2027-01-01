@@ -28,24 +28,23 @@ use parquet::arrow::{ProjectionMask, parquet_to_arrow_field_levels, parquet_to_a
 use parquet::basic::{Compression, ConvertedType, Encoding, Type as PhysicalType};
 use parquet::column::page::{Page, PageIterator, PageMetadata, PageReader};
 use parquet::errors::{ParquetError, Result as ParquetResult};
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
+use parquet::file::metadata::{ParquetMetaData, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::SchemaDescriptor;
 
 use super::check::Check;
 use super::columns::NUMBER_BYTES;
+use super::footer;
+use super::lengths::{Lengths, count_at};
 
 /// Lines in memory at a time.
-const LINES_AT_ONCE: usize = 1024;
+pub(super) const LINES_AT_ONCE: usize = 1024;
 
 /// The most bytes of one file in memory at a time. Seventy columns whose
 /// every page and dictionary is 1 MiB, as writers make them at most unless
 /// told otherwise, are 140 MiB.
 const ALLOWED_BYTES: usize = 256 << 20;
-
-/// What a byte of the footer becomes when it is read.
-const FOOTER_GROWS: usize = 16;
 
 /// What a column takes beside its pages: a view for each line of a batch.
 const COLUMN_BYTES: usize = VIEW_BYTES * LINES_AT_ONCE;
@@ -55,7 +54,7 @@ const VIEW_BYTES: usize = 16;
 
 /// What a file has in memory.
 #[derive(Debug, Default)]
-struct Allowance {
+pub(super) struct Allowance {
     taken: AtomicUsize,
     /// Of `taken`, what the batch that was read last may still hold.
     done_with: AtomicUsize,
@@ -63,7 +62,7 @@ struct Allowance {
 }
 
 impl Allowance {
-    fn take(&self, bytes: usize) -> ParquetResult<()> {
+    pub(super) fn take(&self, bytes: usize) -> ParquetResult<()> {
         self.taken.store(self.with(bytes)?, Relaxed);
         Ok(())
     }
@@ -98,7 +97,7 @@ fn guarded<Read>(read: impl FnOnce() -> ParquetResult<Read>) -> ParquetResult<Re
     catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| Err(refused("no Parquet file")))
 }
 
-fn refused(why: &str) -> ParquetError {
+pub(super) fn refused(why: &str) -> ParquetError {
     ParquetError::General(why.to_owned())
 }
 
@@ -114,12 +113,8 @@ pub(super) struct Opened {
 impl Opened {
     pub(super) fn of(file: File) -> Result<Opened, Check> {
         let allowance = Arc::new(Allowance::default());
-        let footer = Footer {
-            file: &file,
-            allowance: &allowance,
-        };
-        let metadata = guarded(|| ParquetMetaDataReader::new().parse_and_finish(&footer))
-            .map_err(|_| allowance.fault())?;
+        let metadata =
+            guarded(|| footer::read(&file, &allowance)).map_err(|_| allowance.fault())?;
         let line_count = line_count(&metadata).filter(|_| is_readable(&metadata));
         Ok(Opened {
             file: Arc::new(file),
@@ -152,11 +147,14 @@ impl Opened {
     }
 }
 
+/// The lines of all row groups, if the file has as many by its own word.
 fn line_count(metadata: &ParquetMetaData) -> Option<u64> {
     let mut groups = metadata.row_groups().iter();
-    groups.try_fold(0_u64, |lines, group| {
+    let lines = groups.try_fold(0_u64, |lines, group| {
         lines.checked_add(u64::try_from(group.num_rows()).ok()?)
-    })
+    })?;
+    let in_file = u64::try_from(metadata.file_metadata().num_rows()).ok()?;
+    (lines == in_file).then_some(lines)
 }
 
 /// Whether each column is compressed in a way that is read.
@@ -191,31 +189,6 @@ impl Batches {
     pub(super) fn next(&mut self) -> Result<Option<RecordBatch>, Check> {
         self.allowance.batch_is_gone();
         guarded(|| Ok(self.batches.next().transpose()?)).map_err(|_| self.allowance.fault())
-    }
-}
-
-/// The file as its footer is read.
-struct Footer<'a> {
-    file: &'a File,
-    allowance: &'a Allowance,
-}
-
-impl Length for Footer<'_> {
-    fn len(&self) -> u64 {
-        Length::len(self.file)
-    }
-}
-
-impl ChunkReader for Footer<'_> {
-    type T = BufReader<File>;
-
-    fn get_read(&self, start: u64) -> ParquetResult<Self::T> {
-        self.file.get_read(start)
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> ParquetResult<Bytes> {
-        self.allowance.take(length.saturating_mul(FOOTER_GROWS))?;
-        self.file.get_bytes(start, length)
     }
 }
 
@@ -349,8 +322,12 @@ impl ChunkReader for Chunk {
 
 const DICTIONARY_PAGE: u32 = 2;
 
-/// Of one text of a page that has the lengths of all its texts first.
+/// Of one length of a page that has the lengths of all its texts first.
 const LENGTH_BYTES: usize = 4;
+
+/// What a copied text takes: a buffer that grows is twice as large after it,
+/// and then there beside what it was.
+const COPY_GROWS: usize = 3;
 
 /// What a page's header begins with: its kind, and its size unfolded and as
 /// it was sent. A page that is not compressed is held as it was sent.
@@ -370,21 +347,6 @@ fn next_number(bytes: &[u8]) -> Option<(u32, &[u8])> {
     Some(((number >> 1).try_into().ok()?, rest)).filter(|_| !is_negative)
 }
 
-/// A count, seven bits a byte, the lowest first; and what comes after it.
-fn count_at(bytes: &[u8]) -> Option<(u64, &[u8])> {
-    let mut rest = bytes;
-    let mut number: u64 = 0;
-    for shift in (0..35).step_by(7) {
-        let (byte, after) = rest.split_first()?;
-        rest = after;
-        number |= u64::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Some((number, rest));
-        }
-    }
-    None
-}
-
 /// The pages of one column of one row group.
 struct Pages {
     /// The column holds numbers of any length.
@@ -395,10 +357,10 @@ struct Pages {
 }
 
 impl Pages {
-    /// Refuses a page whose values would take far more than its bytes.
+    /// Counts what the page's values take beside its bytes.
     fn checked(&self, page: Page) -> ParquetResult<Page> {
         let chunk = &self.chunk;
-        let is_kept = match (&page, page.encoding()) {
+        match (&page, page.encoding()) {
             (
                 Page::DictionaryPage {
                     buf, num_values, ..
@@ -407,44 +369,67 @@ impl Pages {
             ) => {
                 let views = (*num_values as usize).saturating_mul(VIEW_BYTES);
                 chunk.takes(&chunk.dictionary, views)?;
-                !self.has_long_numbers || are_short_enough(buf)
+                if self.has_long_numbers && !are_short_enough(buf) {
+                    return Err(refused("a number that is too long"));
+                }
             }
-            // All lengths are read at once.
             (_, Encoding::DELTA_LENGTH_BYTE_ARRAY) => {
-                let count = self.length_count(&page);
-                let count = count.ok_or_else(|| refused("no count of lengths"))?;
-                chunk.takes(&chunk.page, count.saturating_mul(LENGTH_BYTES))?;
-                true
+                self.lengths(self.values(&page))?;
             }
-            // Each text is the one before it and what differs.
-            (_, encoding) => encoding != Encoding::DELTA_BYTE_ARRAY,
-        };
-        is_kept
-            .then_some(page)
-            .ok_or_else(|| refused("values that take more than their page"))
+            // Each value is the beginning of the one before it and what
+            // differs, and is copied: first all lengths of the one, then of
+            // the other.
+            (_, Encoding::DELTA_BYTE_ARRAY) => {
+                let begun = self.lengths(self.values(&page))?;
+                let (begun, rest) = begun.most_at_once().ok_or_else(no_lengths)?;
+                let differs = self.lengths(Some(rest))?;
+                let (differs, _) = differs.most_at_once().ok_or_else(no_lengths)?;
+                let copied = begun.saturating_add(differs);
+                chunk.takes(&chunk.page, copied.saturating_mul(COPY_GROWS))?;
+            }
+            _ => {}
+        }
+        Ok(page)
     }
 
-    /// How many lengths the texts of a page begin with, by its own word.
-    fn length_count(&self, page: &Page) -> Option<usize> {
-        let texts = match page {
+    /// A list of lengths, which is read at once.
+    fn lengths<'a>(&self, bytes: Option<&'a [u8]>) -> ParquetResult<Lengths<'a>> {
+        let lengths = bytes.and_then(Lengths::at).ok_or_else(no_lengths)?;
+        let bytes = lengths.count.saturating_mul(LENGTH_BYTES);
+        self.chunk.takes(&self.chunk.page, bytes)?;
+        Ok(lengths)
+    }
+
+    /// The values of a page, which come after the levels that say which
+    /// lines have one.
+    fn values<'a>(&self, page: &'a Page) -> Option<&'a [u8]> {
+        match page {
             Page::DataPageV2 {
                 buf,
                 def_levels_byte_len,
                 rep_levels_byte_len,
                 ..
-            } => buf.get((*def_levels_byte_len + *rep_levels_byte_len) as usize..)?,
-            Page::DataPage { buf, .. } if self.has_nulls => {
-                let (levels, rest) = buf.split_first_chunk()?;
-                rest.get(u32::from_le_bytes(*levels) as usize..)?
-            }
-            Page::DataPage { buf, .. } | Page::DictionaryPage { buf, .. } => buf,
-        };
-        // A block's values, its parts, and then all values.
-        let (_, rest) = count_at(texts)?;
-        let (_, rest) = count_at(rest)?;
-        let (count, _) = count_at(rest)?;
-        count.try_into().ok()
+            } => buf.get((*def_levels_byte_len + *rep_levels_byte_len) as usize..),
+            Page::DataPage {
+                buf,
+                num_values,
+                def_level_encoding,
+                ..
+            } if self.has_nulls => match def_level_encoding {
+                Encoding::RLE => {
+                    let (levels, rest) = buf.split_first_chunk()?;
+                    rest.get(u32::from_le_bytes(*levels) as usize..)
+                }
+                // A bit for each line.
+                _ => buf.get(num_values.div_ceil(8) as usize..),
+            },
+            Page::DataPage { buf, .. } | Page::DictionaryPage { buf, .. } => Some(buf),
+        }
     }
+}
+
+fn no_lengths() -> ParquetError {
+    refused("no list of lengths")
 }
 
 /// Whether no number of a dictionary is longer than one that is kept: each
