@@ -717,7 +717,7 @@ fn rows_of(tables: &str) -> Vec<DocRow> {
 /// `PULSUS_ROLLUP_LEVELS`, and its follow-up `PULSUS_ROLLUP_RANGES` and
 /// `PULSUS_ROLLUP_COUNTER_BUCKETS`. Issue #743 part A added the four tiering
 /// variables. Issue #743 part B added the two level lists, and issue #813
-/// the profiles' landing hours and move age.
+/// the profiles' landing hours and move age. Issue #1043 added CostQL's two.
 #[test]
 fn section_7_names_the_script_s_retention_variables_and_the_binary_reads_none() {
     let mut got: Vec<String> = rows_of(&sections().1)
@@ -730,6 +730,8 @@ fn section_7_names_the_script_s_retention_variables_and_the_binary_reads_none() 
         got,
         [
             "PULSUS_COLD_VOLUME",
+            "PULSUS_COST_RETENTION_MONTHS",
+            "PULSUS_COST_REVISION_RETENTION_DAYS",
             "PULSUS_LOGS_HOT_DAYS",
             "PULSUS_LOG_LANDING_RETENTION_HOURS",
             "PULSUS_METRICS_HOT_DAYS",
@@ -783,8 +785,8 @@ fn each_variable_sets_exactly_one_yaml_key() {
     // password, which has a default (issue #746), is compared by its value.
     let leaves_of = |cfg: &Config| {
         let mut leaves = support::leaf_values(&serde_norway::to_value(cfg).expect("serialise"));
-        if let Some(p) = &cfg.admin_password {
-            leaves.insert("admin_password".to_string(), p.expose().into());
+        if let Some(password) = &cfg.admin_password {
+            leaves.insert("admin_password".to_string(), password.expose().into());
         }
         leaves
     };
@@ -1000,7 +1002,7 @@ fn the_admin_pair_defaults_to_admin_and_either_variable_loads_alone() {
             cfg.admin_password.as_ref().map(|s| s.expose().to_string()),
         )
     };
-    let some = |s: &str| Some(s.to_string());
+    let some = |some_text: &str| Some(some_text.to_string());
     for (vars, want) in [
         (&[][..], (some("admin"), some("admin"))),
         (
@@ -1071,8 +1073,8 @@ fn the_replica_delay_variable_takes_whole_seconds_in_range() {
         support::clear_all();
         // SAFETY: the guard is held, as `support::set` requires.
         unsafe { std::env::remove_var(var) };
-        if let Some(v) = value {
-            support::set(var, v);
+        if let Some(value) = value {
+            support::set(var, value);
         }
         let got = pulsus_config::load(None, None)
             .map(|c| c.reader.promql_max_replica_delay.0)

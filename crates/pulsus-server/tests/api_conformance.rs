@@ -820,6 +820,8 @@ fn resolve_path(path: &str) -> String {
         .replace("{traceId}", manifest::ABSENT_TRACE_ID)
         .replace("{tag}", "service.name")
         .replace("{kind}", "logs")
+        .replace("{source_id}", "gcp-main")
+        .replace("{mapping_version}", "1")
 }
 
 fn undocumented_method(spec: &RouteSpec) -> &'static str {
@@ -863,6 +865,13 @@ fn valid_request(spec: &RouteSpec, method: Method) -> manifest::Req {
         // Issue #821: a Connect call's request is a JSON body.
         req.content_type = Some("application/json");
         req.body = spec.base_query.as_bytes().to_vec();
+        return req;
+    }
+    if spec.surface == Surface::CostApi {
+        if method != Method::Get {
+            req.content_type = Some("application/json");
+            req.body = spec.base_query.as_bytes().to_vec();
+        }
         return req;
     }
     match method {
@@ -1512,6 +1521,19 @@ fn assert_success_envelope(spec: &RouteSpec, res: &RawResponse, ctx: &str) {
         (Surface::Ingest, _) => {
             unreachable!("{ctx}: ingest routes assert via assert_ingest_family")
         }
+        (Surface::CostApi, _) => {
+            // Issue #1043: this suite's databases are built without the cost
+            // settings. What a built one answers is `costql_sources_live.rs`.
+            assert_eq!(
+                res.json(ctx),
+                serde_json::json!({
+                    "status": "error",
+                    "errorType": "unavailable",
+                    "error": "SOURCE_UNAVAILABLE: this database was built without CostQL",
+                }),
+                "{ctx}: the cost routes' answer"
+            );
+        }
         (Surface::OtlpGrpc, _) => {
             unreachable!("{ctx}: gRPC routes assert via assert_otlp_grpc_route")
         }
@@ -1857,9 +1879,13 @@ fn assert_full_route_matrix(port: u16, spec: &RouteSpec, spawn: &str) {
 
     let ctx = format!("[{spawn}] GET {} case=sibling-nonexistent-404", spec.path);
     // Issue #830: a template ending in `{name}` takes any last segment, so
-    // its sibling differs in the segment before it.
-    let sibling = match spec.path.strip_suffix("/{name}") {
-        Some(head) => format!("{head}-conformance-nonexistent/env"),
+    // its sibling differs in the segment before it. Issue #1043: likewise
+    // `{mapping_version}`.
+    let head = ["/{name}", "/{mapping_version}"]
+        .iter()
+        .find_map(|last| spec.path.strip_suffix(last));
+    let sibling = match head {
+        Some(head) => format!("{}-conformance-nonexistent/env", resolve_path(head)),
         None => format!("{}-conformance-nonexistent", resolve_path(spec.path)),
     };
     let res = get(port, &sibling, &ctx);
@@ -3254,6 +3280,9 @@ async fn writer_only_mode_reader_routes_404() {
                 );
                 assert_success_envelope(spec, &res, &ctx);
             }
+            Gate::WriterMode if spec.surface == Surface::CostApi => {
+                assert_full_route_matrix(port, spec, spawn)
+            }
             Gate::WriterMode => assert_ingest_route(port, spec, spawn),
             // Issue #77: writer role + compat flag ON is exactly the
             // condition that mounts the Loki push receiver — the POSITIVE
@@ -3292,6 +3321,18 @@ async fn reader_only_mode_writer_routes_404() {
                 let res = raw_request(port, &grpc_request(spec.path))
                     .unwrap_or_else(|| panic!("{ctx}: must be reachable"));
                 assert_404_empty(&res, &ctx);
+            }
+            Gate::WriterMode if spec.surface == Surface::CostApi => {
+                for &method in spec.methods {
+                    let ctx = format!(
+                        "[{spawn}] {} {} case=out-of-mode-404",
+                        method.as_str(),
+                        spec.path
+                    );
+                    let res = raw_request(port, &valid_request(spec, method))
+                        .unwrap_or_else(|| panic!("{ctx}: must be reachable"));
+                    assert_404_empty(&res, &ctx);
+                }
             }
             Gate::WriterMode if profile_ingest_request(spec.path).is_some() => {
                 let ctx = format!("[{spawn}] POST {} case=out-of-mode-404", spec.path);

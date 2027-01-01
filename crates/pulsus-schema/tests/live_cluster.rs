@@ -163,6 +163,7 @@ fn cluster_ctx(db: &str) -> SchemaParams {
         profiles_hot_days: None,
         rollup_retention_days: Vec::new(),
         rollup_hot_days: Vec::new(),
+        cost: None,
     }
 }
 
@@ -340,11 +341,11 @@ async fn run_init_clustered_creates_dist_wrappers_on_every_shard_with_identical_
     // `system.tables` rather than from our own renderer.
     let metrics_dist = ["metric_series_dist", "metric_samples_dist"];
     let metrics_exprs: Vec<String> = {
-        let mut v = Vec::new();
-        for t in metrics_dist {
-            v.push(create_table_query(&shard1, &TEST_DB_DIST, t).await);
+        let mut tables = Vec::new();
+        for table in metrics_dist {
+            tables.push(create_table_query(&shard1, &TEST_DB_DIST, table).await);
         }
-        v
+        tables
     };
     for ddl in &metrics_exprs {
         assert!(ddl.contains(METRICS_KEY));
@@ -356,14 +357,14 @@ async fn run_init_clustered_creates_dist_wrappers_on_every_shard_with_identical_
         "log_samples_dist",
         "log_metrics_5s_dist",
     ];
-    for t in logs_dist {
-        let ddl = create_table_query(&shard1, &TEST_DB_DIST, t).await;
+    for table in logs_dist {
+        let ddl = create_table_query(&shard1, &TEST_DB_DIST, table).await;
         assert!(ddl.contains(LOGS_KEY));
     }
 
     let traces_dist = ["spans_dist", "traces_dist", "error_spans_dist"];
-    for t in traces_dist {
-        let ddl = create_table_query(&shard1, &TEST_DB_DIST, t).await;
+    for table in traces_dist {
+        let ddl = create_table_query(&shard1, &TEST_DB_DIST, table).await;
         assert!(ddl.contains(TRACES_KEY));
     }
 
@@ -502,11 +503,11 @@ where
 {
     let mut last = (Vec::new(), Vec::new());
     for _ in 0..40 {
-        let (a, b) = fetch().await;
-        if !a.is_empty() && a == b {
-            return (a, b);
+        let (on_shard1, on_shard2) = fetch().await;
+        if !on_shard1.is_empty() && on_shard1 == on_shard2 {
+            return (on_shard1, on_shard2);
         }
-        last = (a, b);
+        last = (on_shard1, on_shard2);
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     last
@@ -959,7 +960,8 @@ async fn trace_ids(client: &ChClient, db: &str, table: &str) -> Vec<String> {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 async fn count_on(client: &ChClient, sql: &str) -> u64 {
@@ -967,7 +969,7 @@ async fn count_on(client: &ChClient, sql: &str) -> u64 {
         .query_stream::<CountRow>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("count failed: {e}\nSQL:\n{sql}"));
-    stream.next().await.expect("one row").expect("decode").n
+    stream.next().await.expect("one row").expect("decode").count
 }
 
 fn cluster_now_ns() -> i64 {
@@ -991,7 +993,8 @@ struct MetricSampleRow {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct SettingRow {
-    v: String,
+    #[serde(rename = "v")]
+    text: String,
 }
 
 /// Issue #560 criterion 22, clustered: under a user profile that disables
@@ -1107,7 +1110,7 @@ async fn a_disabling_profile_keeps_repeated_log_and_metric_blocks_and_drops_the_
             )
             .await
             .expect("read the user's setting");
-        settings.push(stream.next().await.expect("a row").expect("decode").v);
+        settings.push(stream.next().await.expect("a row").expect("decode").text);
     }
     eprintln!("T32 counts log/metric/spans={counts:?}; settings={settings:?}");
 
@@ -1185,8 +1188,8 @@ fn trace_t0() -> i64 {
 async fn two_ids_on_two_shards(client: &ChClient) -> (String, String) {
     let mut zero = None;
     let mut one = None;
-    for n in 1..256u32 {
-        let hex = format!("{n:032x}");
+    for candidate in 1..256u32 {
+        let hex = format!("{candidate:032x}");
         // `toUInt64`, because `%` over a `UInt64` and a literal `2`
         // answers `UInt8` and the row type this reads into takes a `u64`.
         let slot = count_on(
@@ -1220,13 +1223,13 @@ fn trace_landing_insert_sql(
     let t0 = trace_t0();
     let mut rows: Vec<String> = Vec::new();
     for (i, (trace_hex, service)) in traces.iter().enumerate() {
-        for s in 0..spans {
+        for span in 0..spans {
             rows.push(format!(
                 "(1, 0, unhex('{trace_hex}'), unhex('{:016x}'), unhex('0000000000000000'), \
                  {}, 1000, {}, 'GET /api', 2, '{service}', '{attrs}', toDate(0), '', '', '', '', \
                  'string')",
-                0x100 + (i * spans + s),
-                t0 + (i * spans + s) as i64,
+                0x100 + (i * spans + span),
+                t0 + (i * spans + span) as i64,
                 i + 1,
             ));
         }
@@ -1324,11 +1327,11 @@ async fn a_trace_lands_whole_on_one_shard() {
 
     let db = &TEST_DB_TRACE_SHARDS;
     fresh_cluster_db(&shard1, db).await;
-    let (a, b) = two_ids_on_two_shards(&shard1).await;
+    let (on_shard1, on_shard2) = two_ids_on_two_shards(&shard1).await;
     push_landing(
         &shard1,
         db,
-        &[(&a, "checkout"), (&b, "cart")],
+        &[(&on_shard1, "checkout"), (&on_shard2, "cart")],
         10,
         "{}",
         "cluster-whole-1",
@@ -1396,8 +1399,8 @@ async fn distributed_foreground_insert_reaches_the_views_insert() {
 
     let db = &TEST_DB_TRACE_FOREGROUND;
     fresh_cluster_db(&shard1, db).await;
-    let (a, b) = two_ids_on_two_shards(&shard1).await;
-    let traces: Vec<(&str, &str)> = vec![(&a, "checkout"), (&b, "cart")];
+    let (on_shard1, on_shard2) = two_ids_on_two_shards(&shard1).await;
+    let traces: Vec<(&str, &str)> = vec![(&on_shard1, "checkout"), (&on_shard2, "cart")];
 
     exec_on(
         &shard2,
@@ -1423,9 +1426,9 @@ async fn distributed_foreground_insert_reaches_the_views_insert() {
     );
     for (i, shard) in [&shard1, &shard2].into_iter().enumerate() {
         let table = if i == 0 { "spans" } else { "spans_parked" };
-        let n = count_on(shard, &format!("SELECT count() AS n FROM {db}.{table}")).await;
+        let count = count_on(shard, &format!("SELECT count() AS n FROM {db}.{table}")).await;
         eprintln!(
-            "foreground: shard{} {table} held {n} rows (recorded)",
+            "foreground: shard{} {table} held {count} rows (recorded)",
             i + 1
         );
     }
@@ -1474,11 +1477,18 @@ async fn a_json_and_an_aggregate_column_cross_the_hop() {
 
     let db = &TEST_DB_TRACE_COLUMNS;
     fresh_cluster_db(&shard1, db).await;
-    let (_a, b) = two_ids_on_two_shards(&shard1).await;
+    let (_a, on_shard2) = two_ids_on_two_shards(&shard1).await;
     let attrs = r#"{\"s\":\"v\",\"i\":1,\"f\":1.5,\"b\":true,\"arr\":[\"x\",\"y\"]}"#;
-    push_landing(&shard1, db, &[(&b, "checkout")], 1, attrs, "cluster-json-1")
-        .await
-        .expect("the routed push commits");
+    push_landing(
+        &shard1,
+        db,
+        &[(&on_shard2, "checkout")],
+        1,
+        attrs,
+        "cluster-json-1",
+    )
+    .await
+    .expect("the routed push commits");
     for table in ["spans_dist", "traces_dist"] {
         wait_distribution_drained(&shard1, db, table).await;
     }
@@ -1547,8 +1557,8 @@ async fn a_shard_that_refuses_loses_whole_traces_and_a_retry_restores_them() {
 
     let db = &TEST_DB_TRACE_REFUSAL;
     fresh_cluster_db(&shard1, db).await;
-    let (a, b) = two_ids_on_two_shards(&shard1).await;
-    let traces: Vec<(&str, &str)> = vec![(&a, "checkout"), (&b, "cart")];
+    let (on_shard1, on_shard2) = two_ids_on_two_shards(&shard1).await;
+    let traces: Vec<(&str, &str)> = vec![(&on_shard1, "checkout"), (&on_shard2, "cart")];
 
     // Shard 2's span table replaced by one that refuses every insert.
     exec_on(
@@ -1658,8 +1668,8 @@ async fn a_hostile_profile_cannot_move_rows_off_their_shard() {
 
     let db = &TEST_DB_TRACE_PROFILE;
     fresh_cluster_db(&shard1, db).await;
-    let (a, b) = two_ids_on_two_shards(&shard1).await;
-    let traces: Vec<(&str, &str)> = vec![(&a, "checkout"), (&b, "cart")];
+    let (on_shard1, on_shard2) = two_ids_on_two_shards(&shard1).await;
+    let traces: Vec<(&str, &str)> = vec![(&on_shard1, "checkout"), (&on_shard2, "cart")];
 
     let user = format!("{db}_hostile");
     exec_on(
@@ -1810,11 +1820,11 @@ async fn the_catalog_targets_reach_every_shard() {
 
     let db = &TEST_DB_TRACE_CATALOGS;
     fresh_cluster_db(&shard1, db).await;
-    let (a, b) = two_ids_on_two_shards(&shard1).await;
+    let (on_shard1, on_shard2) = two_ids_on_two_shards(&shard1).await;
     push_landing(
         &shard1,
         db,
-        &[(&a, "checkout"), (&b, "cart")],
+        &[(&on_shard1, "checkout"), (&on_shard2, "cart")],
         2,
         "{}",
         "cluster-catalogs-1",
@@ -1931,8 +1941,8 @@ async fn the_profile_stacks_and_locations_reach_every_shard() {
         ("shard2", &shard2, "profile_samples"),
         ("shard1b", &shard1b, "profile_samples"),
     ] {
-        let n = count_on(client, &format!("SELECT count() AS n FROM {db}.{table}")).await;
-        got.push((on(name, table), n));
+        let count = count_on(client, &format!("SELECT count() AS n FROM {db}.{table}")).await;
+        got.push((on(name, table), count));
     }
     assert_eq!(
         got,
@@ -2031,7 +2041,8 @@ async fn every_replica_must_state_the_same_retention() {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct IntRow {
-    v: i64,
+    #[serde(rename = "v")]
+    value: i64,
 }
 
 async fn ints_on(client: &ChClient, sql: &str) -> Vec<i64> {
@@ -2041,7 +2052,7 @@ async fn ints_on(client: &ChClient, sql: &str) -> Vec<i64> {
         .unwrap_or_else(|e| panic!("read failed: {e}\nSQL:\n{sql}"));
     let mut out = Vec::new();
     while let Some(row) = stream.next().await {
-        out.push(row.expect("decode IntRow").v);
+        out.push(row.expect("decode IntRow").value);
     }
     out
 }
@@ -2129,18 +2140,18 @@ async fn a_late_row_keeps_the_newest_instant_on_every_replica() {
         } else {
             vec![("shard1", &shard1), ("shard1b", &shard1b)]
         };
-        for (_, r) in &replicas {
-            exec_on(r, &format!("SYSTEM SYNC REPLICA {db}.{table}")).await;
+        for (_, replica) in &replicas {
+            exec_on(replica, &format!("SYSTEM SYNC REPLICA {db}.{table}")).await;
         }
         exec_on(
             &shard1,
             &format!("OPTIMIZE TABLE {db}.{table} FINAL SETTINGS alter_sync = 2"),
         )
         .await;
-        for (name, r) in &replicas {
-            exec_on(r, &format!("SYSTEM SYNC REPLICA {db}.{table}")).await;
+        for (name, replica) in &replicas {
+            exec_on(replica, &format!("SYSTEM SYNC REPLICA {db}.{table}")).await;
             let sql = format!("SELECT toInt64({column}) AS v FROM {db}.{table} WHERE {filter}");
-            got.push((table, *name, ints_on(r, &sql).await));
+            got.push((table, *name, ints_on(replica, &sql).await));
             want.push((table, *name, vec![newest]));
         }
     }
@@ -2195,17 +2206,17 @@ async fn each_shard_builds_its_slice_once() {
     let replicas = [&shard1, &shard1b, &shard2];
     // Each view ran once at creation; wait for it, stop every view, and
     // empty the levels, so the runs below are the test's own.
-    for r in replicas {
+    for replica in replicas {
         for view in LEVEL_VIEWS {
-            exec_on(r, &format!("SYSTEM WAIT VIEW {db}.{view}")).await;
-            exec_on(r, &format!("SYSTEM STOP VIEW {db}.{view}")).await;
+            exec_on(replica, &format!("SYSTEM WAIT VIEW {db}.{view}")).await;
+            exec_on(replica, &format!("SYSTEM STOP VIEW {db}.{view}")).await;
         }
     }
-    for r in [&shard1, &shard2] {
+    for replica in [&shard1, &shard2] {
         for view in LEVEL_VIEWS {
             let table = view.trim_end_matches("_mv");
             exec_on(
-                r,
+                replica,
                 &format!("TRUNCATE TABLE {db}.{table} SETTINGS alter_sync = 2"),
             )
             .await;
@@ -2213,10 +2224,14 @@ async fn each_shard_builds_its_slice_once() {
     }
     // Issue #800: a stage is local to its replica, so each replica's is
     // emptied.
-    for r in replicas {
+    for replica in replicas {
         for view in LEVEL_VIEWS {
             let table = view.trim_end_matches("_mv");
-            exec_on(r, &format!("TRUNCATE TABLE IF EXISTS {db}.{table}_stage")).await;
+            exec_on(
+                replica,
+                &format!("TRUNCATE TABLE IF EXISTS {db}.{table}_stage"),
+            )
+            .await;
         }
     }
 
@@ -2230,9 +2245,9 @@ async fn each_shard_builds_its_slice_once() {
     // run's window whatever minute it starts in.
     let seed = now / MINUTE * MINUTE - 10 * MINUTE;
     let fp: u128 = 1;
-    for r in [&shard1, &shard2] {
+    for replica in [&shard1, &shard2] {
         exec_on(
-            r,
+            replica,
             &format!(
                 "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, built_at) \
                  VALUES (1, '', 0, {seed}, {}, 0)",
@@ -2241,20 +2256,20 @@ async fn each_shard_builds_its_slice_once() {
         )
         .await;
     }
-    let landing = |t: i64, v: f64| {
+    let landing = |time_ms: i64, value: f64| {
         format!(
             "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-             VALUES ('', {}, 0, '', {fp}, {t}, {v:?})",
-            t + 5_000
+             VALUES ('', {}, 0, '', {fp}, {time_ms}, {value:?})",
+            time_ms + 5_000
         )
     };
     let mut pushed: std::collections::BTreeMap<i64, i64> = Default::default();
-    for k in 1..=20i64 {
-        let t = seed + k * 15_000;
-        let to = if k % 2 == 0 { &shard1 } else { &shard2 };
-        exec_on(to, &landing(t, k as f64)).await;
+    for sample in 1..=20i64 {
+        let time_ms = seed + sample * 15_000;
+        let to = if sample % 2 == 0 { &shard1 } else { &shard2 };
+        exec_on(to, &landing(time_ms, sample as f64)).await;
         *pushed
-            .entry((t - 1) / MINUTE * MINUTE + MINUTE)
+            .entry((time_ms - 1) / MINUTE * MINUTE + MINUTE)
             .or_default() += 1;
     }
     exec_on(
@@ -2281,11 +2296,11 @@ async fn each_shard_builds_its_slice_once() {
     // first, a view whose minute passed while it was stopped runs at once
     // for the missed tick, and the refresh then adds a second run.
     let view = LEVEL_VIEWS[0];
-    for r in replicas {
-        exec_on(r, &format!("SYSTEM REFRESH VIEW {db}.{view}")).await;
-        exec_on(r, &format!("SYSTEM START VIEW {db}.{view}")).await;
-        exec_on(r, &format!("SYSTEM WAIT VIEW {db}.{view}")).await;
-        exec_on(r, &format!("SYSTEM STOP VIEW {db}.{view}")).await;
+    for replica in replicas {
+        exec_on(replica, &format!("SYSTEM REFRESH VIEW {db}.{view}")).await;
+        exec_on(replica, &format!("SYSTEM START VIEW {db}.{view}")).await;
+        exec_on(replica, &format!("SYSTEM WAIT VIEW {db}.{view}")).await;
+        exec_on(replica, &format!("SYSTEM STOP VIEW {db}.{view}")).await;
     }
     exec_on(
         &shard1b,
@@ -2330,16 +2345,16 @@ async fn each_shard_builds_its_slice_once() {
     // the builder's holds the run's rows, while the level itself is
     // replicated to both.
     let mut staged_here = Vec::new();
-    for (name, r) in [("shard 1", &shard1), ("shard 1's second replica", &shard1b)] {
-        let n = ints_on(
-            r,
+    for (name, replica) in [("shard 1", &shard1), ("shard 1's second replica", &shard1b)] {
+        let count = ints_on(
+            replica,
             &format!(
                 "SELECT toInt64(count()) AS v FROM system.tables \
                  WHERE database = '{db}' AND name = 'metric_samples_60s_stage'"
             ),
         )
         .await[0];
-        staged_here.push((name, n));
+        staged_here.push((name, count));
     }
     let staged_runs = if staged_here.iter().all(|(_, n)| *n == 1) {
         let runs_on_builder = ints_on(
@@ -2368,20 +2383,20 @@ async fn each_shard_builds_its_slice_once() {
     let level_on_second = strings_on(&shard1b, &level_rows).await;
 
     let mut runs = Vec::new();
-    for (name, r) in [
+    for (name, replica) in [
         ("shard 1", &shard1),
         ("shard 1's second replica", &shard1b),
         ("shard 2", &shard2),
     ] {
-        let n = ints_on(
-            r,
+        let count = ints_on(
+            replica,
             &format!(
                 "SELECT toInt64(count()) AS v FROM {db}.metric_samples_60s \
                  WHERE kind = 1 AND t_end > {seed}"
             ),
         )
         .await[0];
-        runs.push((name, n));
+        runs.push((name, count));
     }
     exec_on(
         &shard1,
@@ -2466,23 +2481,23 @@ async fn the_script_refuses_a_policy_missing_on_one_host_before_it_drops() {
         clients.push((*name, ChClient::new(cfg.clone()).await.expect("connect")));
     }
     let shard1 = &clients[0].1;
-    let d = TEST_DB_TIER_REFUSE.name();
-    drop_cluster_db(shard1, d).await;
+    let database = TEST_DB_TIER_REFUSE.name();
+    drop_cluster_db(shard1, database).await;
     exec_on(
         shard1,
-        &format!("CREATE DATABASE {d} ON CLUSTER '{CLUSTER_NAME}'"),
+        &format!("CREATE DATABASE {database} ON CLUSTER '{CLUSTER_NAME}'"),
     )
     .await;
     exec_on(
         shard1,
         &format!(
-            "CREATE TABLE {d}.keep ON CLUSTER '{CLUSTER_NAME}' (x UInt8) \
+            "CREATE TABLE {database}.keep ON CLUSTER '{CLUSTER_NAME}' (x UInt8) \
              ENGINE = MergeTree ORDER BY x"
         ),
     )
     .await;
     let keep = format!(
-        "SELECT toString(count()) AS s FROM system.tables WHERE database = '{d}' AND name = 'keep'"
+        "SELECT toString(count()) AS s FROM system.tables WHERE database = '{database}' AND name = 'keep'"
     );
 
     let cfg = &servers[0].1;
@@ -2499,7 +2514,7 @@ async fn the_script_refuses_a_policy_missing_on_one_host_before_it_drops() {
             .env("CLICKHOUSE_HTTP_PORT", cfg.http_port.to_string())
             .env("PULSUS_SCHEMA_WAIT_SECONDS", "30")
             .env("PULSUS_CLUSTER", CLUSTER_NAME)
-            .env("CLICKHOUSE_DB", d)
+            .env("CLICKHOUSE_DB", database)
             .env("PULSUS_RETENTION_DAYS", "7")
             .env("PULSUS_STORAGE_POLICY", policy)
             .env("PULSUS_COLD_VOLUME", "cold")
@@ -2537,11 +2552,14 @@ async fn the_script_refuses_a_policy_missing_on_one_host_before_it_drops() {
     assert_eq!(code, Some(0), "(2) a policy on every host: {err}");
     for (name, client) in &clients {
         assert_eq!(one_on(client, &keep).await, "0", "(2) {name}: rebuilt");
-        let q = create_table_query(client, d, "metric_samples").await;
-        assert!(q.contains("TO VOLUME 'cold'"), "(2) {name}: {q}");
+        let created = create_table_query(client, database, "metric_samples").await;
+        assert!(
+            created.contains("TO VOLUME 'cold'"),
+            "(2) {name}: {created}"
+        );
     }
 
-    drop_cluster_db(shard1, d).await;
+    drop_cluster_db(shard1, database).await;
 }
 
 /// **A7 (issue #743 part A): each replica moves its own copy.** A day past
@@ -2882,8 +2900,8 @@ async fn a_merge_and_a_fetch_flush_their_part_and_an_insert_does_not() {
          ORDER BY event_time_microseconds, part_name"
     );
     let parse = |row: &str| -> (String, u64) {
-        let (event, n) = row.split_once(' ').expect("`<event> <n>`");
-        (event.to_string(), n.parse().expect("a count"))
+        let (event, count) = row.split_once(' ').expect("`<event> <n>`");
+        (event.to_string(), count.parse().expect("a count"))
     };
 
     let on_shard1: Vec<(String, u64)> = strings_on(&shard1, &sql)

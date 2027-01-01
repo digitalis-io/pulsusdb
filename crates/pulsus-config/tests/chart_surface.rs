@@ -236,9 +236,9 @@ fn every_chart_config_key_is_a_binary_key_at_the_binary_default() {
     for (path, leaf) in &all {
         let mut doc = leaf.clone();
         for step in path.rsplit('.') {
-            let mut m = serde_norway::Mapping::new();
-            m.insert(serde_norway::Value::String(step.to_string()), doc);
-            doc = serde_norway::Value::Mapping(m);
+            let mut mapping = serde_norway::Mapping::new();
+            mapping.insert(serde_norway::Value::String(step.to_string()), doc);
+            doc = serde_norway::Value::Mapping(mapping);
         }
         let cfg: Config = serde_norway::from_value(doc).unwrap_or_else(|e| {
             panic!("values.yaml pulsusdb.config.{path}: the binary rejects it: {e}")
@@ -266,6 +266,9 @@ const README_WORD_DEFAULTS: &[(&str, &str)] = &[
         "initJob.retentionDays",
         "none: required while `initJob.enabled`",
     ),
+    // Issue #1043: without them the schema has no cost table.
+    ("initJob.costRetentionMonths", "unset"),
+    ("initJob.costRevisionRetentionDays", "unset"),
 ];
 
 /// The chart README's "Values reference" table and `values.yaml`, both ways:
@@ -383,8 +386,8 @@ fn every_mode_the_chart_passes_is_one_the_binary_accepts() {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         for pair in lines.windows(2) {
             if pair[0] == "- --mode" {
-                let m = pair[1].strip_prefix("- ").expect("a mode follows --mode");
-                modes.push((format!("{golden}.yaml"), m.to_string()));
+                let mode = pair[1].strip_prefix("- ").expect("a mode follows --mode");
+                modes.push((format!("{golden}.yaml"), mode.to_string()));
             }
         }
     }
@@ -397,13 +400,14 @@ fn every_mode_the_chart_passes_is_one_the_binary_accepts() {
         let text = std::fs::read_to_string(&path).expect("read spec");
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
         for (_, rest) in text.split("\"--mode\", \"").enumerate().skip(1) {
-            let m = rest.split('"').next().unwrap_or_default();
-            modes.push((file.clone(), m.to_string()));
+            let mode = rest.split('"').next().unwrap_or_default();
+            modes.push((file.clone(), mode.to_string()));
         }
     }
-    for (file, m) in &modes {
-        m.parse::<pulsus_config::Mode>()
-            .unwrap_or_else(|e| panic!("{file} passes --mode {m}, which the binary rejects: {e}"));
+    for (file, mode) in &modes {
+        mode.parse::<pulsus_config::Mode>().unwrap_or_else(|e| {
+            panic!("{file} passes --mode {mode}, which the binary rejects: {e}")
+        });
     }
     let seen: BTreeSet<&str> = modes.iter().map(|(_, m)| m.as_str()).collect();
     assert_eq!(
@@ -595,8 +599,8 @@ fn server_verdict(path: &str, value: &serde_norway::Value) -> Result<(), String>
     pulsus_config::validate(&cfg).map_err(|e| e.to_string())
 }
 
-fn server_accepts(path: &str, v: &serde_norway::Value) -> bool {
-    server_verdict(path, v).is_ok()
+fn server_accepts(path: &str, value: &serde_norway::Value) -> bool {
+    server_verdict(path, value).is_ok()
 }
 
 /// The values the server accepts and the schema refuses by decision, with
@@ -652,7 +656,7 @@ fn int(number: i128) -> serde_norway::Value {
 /// The smallest and largest integers the server accepts at `path`, by
 /// bisection from one it accepts towards each end of the integer range.
 fn integer_bounds(path: &str, seed: i128) -> (i128, i128) {
-    let ok = |x: i128| server_accepts(path, &int(x));
+    let ok = |number: i128| server_accepts(path, &int(number));
     let search = |mut good: i128, mut bad: i128| {
         if ok(bad) {
             return bad;
@@ -677,7 +681,8 @@ const UNITS: &[&str] = &[
 /// The largest `n` for which the server accepts the string `"<n><unit>"` at
 /// `path`, by bisection over `1..=u64::MAX`; `None` when it refuses `1<unit>`.
 fn largest_count(path: &str, unit: &str) -> Option<u128> {
-    let ok = |n: u128| server_accepts(path, &serde_norway::Value::String(format!("{n}{unit}")));
+    let ok =
+        |count: u128| server_accepts(path, &serde_norway::Value::String(format!("{count}{unit}")));
     if !ok(1) {
         return None;
     }
@@ -759,8 +764,8 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
                 }
             }
         } else if let Some(xs) = node.as_sequence() {
-            for x in xs {
-                members(root, x, out);
+            for number in xs {
+                members(root, number, out);
             }
         }
     }
@@ -782,9 +787,9 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
         });
         if let Some(seed) = seed {
             let (lo, hi) = integer_bounds(path, seed);
-            for x in [lo - 1, lo, hi, hi + 1] {
-                if x >= i64::MIN as i128 && x <= u64::MAX as i128 {
-                    candidates.push(int(x));
+            for number in [lo - 1, lo, hi, hi + 1] {
+                if number >= i64::MIN as i128 && number <= u64::MAX as i128 {
+                    candidates.push(int(number));
                 }
             }
         }
@@ -795,9 +800,9 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
                 .get(key)
                 .and_then(|m| m.as_i64().map(i128::from).or(m.as_u64().map(i128::from)))
             {
-                for x in [limit - 1, limit, limit + 1] {
-                    if x >= i64::MIN as i128 && x <= u64::MAX as i128 {
-                        candidates.push(int(x));
+                for number in [limit - 1, limit, limit + 1] {
+                    if number >= i64::MIN as i128 && number <= u64::MAX as i128 {
+                        candidates.push(int(number));
                     }
                 }
             }
@@ -806,9 +811,9 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
         // server accepts with it, and the one beyond.
         let unit_probes_from = candidates.len();
         for unit in UNITS {
-            if let Some(n) = largest_count(path, unit) {
-                for x in [n, n + 1] {
-                    candidates.push(serde_norway::Value::String(format!("{x}{unit}")));
+            if let Some(largest) = largest_count(path, unit) {
+                for number in [largest, largest + 1] {
+                    candidates.push(serde_norway::Value::String(format!("{number}{unit}")));
                 }
             }
         }
@@ -830,8 +835,12 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
                 .chain(own.iter())
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
-            for s in strings {
-                for padded in [format!(" {s}"), format!("{s} "), format!("\t{s}\n")] {
+            for text in strings {
+                for padded in [
+                    format!(" {text}"),
+                    format!("{text} "),
+                    format!("\t{text}\n"),
+                ] {
                     reverse.push(serde_norway::Value::String(padded));
                 }
             }
@@ -1285,8 +1294,8 @@ fn count_regex(hi: u64) -> String {
         let lo_first = if ra[1..].bytes().all(|c| c == b'0') {
             fa
         } else {
-            for x in same_len(&ra[1..], &"9".repeat(tail)) {
-                out.push(format!("{prefix}{}{x}", &ra[..1]));
+            for text in same_len(&ra[1..], &"9".repeat(tail)) {
+                out.push(format!("{prefix}{}{text}", &ra[..1]));
             }
             fa + 1
         };
@@ -1304,8 +1313,8 @@ fn count_regex(hi: u64) -> String {
             out.push(format!("{prefix}{class}{}", any(tail)));
         }
         if !rb[1..].bytes().all(|c| c == b'9') {
-            for x in same_len(&"0".repeat(tail), &rb[1..]) {
-                out.push(format!("{prefix}{}{x}", &rb[..1]));
+            for text in same_len(&"0".repeat(tail), &rb[1..]) {
+                out.push(format!("{prefix}{}{text}", &rb[..1]));
             }
         }
         out
@@ -1409,8 +1418,8 @@ fn every_schema_maximum_is_a_json_safe_integer() {
                 walk(child, &format!("{path}/{key}"), out);
             }
         } else if let Some(xs) = value.as_sequence() {
-            for (i, x) in xs.iter().enumerate() {
-                walk(x, &format!("{path}/{i}"), out);
+            for (i, number) in xs.iter().enumerate() {
+                walk(number, &format!("{path}/{i}"), out);
             }
         }
     }

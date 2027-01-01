@@ -353,6 +353,31 @@ impl ScopedDb {
         Self { name }
     }
 
+    /// Adds the cost tables (issue #1043), which a schema has only when both
+    /// of their retentions are given.
+    pub async fn with_cost_tables(self) -> Self {
+        let client = ChClient::new(conn_config("default"))
+            .await
+            .unwrap_or_else(|failure| panic!("connect to build {self}: {failure}"));
+        let params = pulsus_schema::RenderCtx {
+            cost: Some(pulsus_schema::CostRetention {
+                months: 24,
+                revision_days: 90,
+            }),
+            ..pulsus_schema::RenderCtx::for_tests(&self.name, SCHEMA_RETENTION_DAYS)
+        };
+        for statement in pulsus_schema::rendered_statements(&params) {
+            if !statement.contains(&format!(" {self}.cost_")) {
+                continue;
+            }
+            client
+                .execute(&statement, &QuerySettings::new(), Idempotency::Idempotent)
+                .await
+                .unwrap_or_else(|failure| panic!("{statement}: {failure}"));
+        }
+        self
+    }
+
     /// The composed database name.
     pub fn name(&self) -> &str {
         &self.name

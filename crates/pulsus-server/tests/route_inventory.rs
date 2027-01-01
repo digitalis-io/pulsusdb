@@ -1153,6 +1153,8 @@ fn every_mounted_route_spec_has_a_surface_consistent_gate() {
             // Issue #816: the gRPC export paths are mounted with the HTTP
             // ingest routes.
             Surface::OtlpGrpc => spec.gate == Gate::WriterMode,
+            // Issue #1043: bills are written, so the writer serves them.
+            Surface::CostApi => spec.gate == Gate::WriterMode,
         };
         assert!(
             ok,

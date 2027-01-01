@@ -185,6 +185,11 @@ initJob:
   # table's expiry is in docs/configuration.md §7. The serving pods read it
   # back from the database the Job builds. Set it with
   # `--set initJob.retentionDays=<days>`.
+  #
+  # `costRetentionMonths` and `costRevisionRetentionDays` have no value here
+  # either: set both to build CostQL's tables, as
+  # `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS`
+  # (docs/configuration.md §7). Unset, the schema has none of them.
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: "1", memory: 1Gi }

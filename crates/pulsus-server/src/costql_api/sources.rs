@@ -1,0 +1,217 @@
+//! The three handlers: each checks what was sent, claims or reads, and
+//! answers.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+
+use pulsus_clickhouse::ChError;
+use pulsus_costql::answer::{self, Registered};
+use pulsus_costql::catalogue::{
+    self, CatalogueTables, ClaimError, ListedSource, ManifestRow, SourceRow, Standing,
+};
+use pulsus_costql::errors::CostError;
+use pulsus_costql::source::{
+    MAPPING_VERSION_RULE, MAX_MAPPING_VERSION, Manifest, Refusal, Registration, SOURCE_ID_RULE,
+    SentFields,
+};
+
+use crate::app::AppState;
+
+use super::request::{CostRequest, Refused, Storage, storage};
+
+/// `POST /api/v1/cost/sources`.
+pub(super) async fn register(
+    State(state): State<AppState>,
+    request: CostRequest,
+) -> Result<Response, Refused> {
+    let registration = Registration::parse(&request.body)?;
+    let sent = SourceRow {
+        tenant_id: request.tenant.as_str().to_owned(),
+        source_id: registration.source_id,
+        sha256: registration.sha256,
+        content: content(&request),
+        registered_at: now_ms(),
+        claim_id: catalogue::new_claim_id()?,
+    };
+    let Storage { client, tables } = storage(&state).await?;
+    let standing = catalogue::claim(&client, &tables, sent.clone()).await?;
+    let registered = answer::register_source(&sent, &standing)?;
+    let (Standing::Ours(row) | Standing::Theirs(row)) = standing;
+    let body = RegisteredSource::read(&row.content, row.registered_at)?;
+    Ok((status(registered), Json(body)).into_response())
+}
+
+/// `GET /api/v1/cost/sources`.
+pub(super) async fn list(
+    State(state): State<AppState>,
+    request: CostRequest,
+) -> Result<Response, Refused> {
+    let Storage { client, tables } = storage(&state).await?;
+    let listed = catalogue::list_sources(&client, &tables, request.tenant.as_str()).await?;
+    let sources = listed
+        .into_iter()
+        .map(Source::read)
+        .collect::<Result<Vec<Source>, CostError>>()?;
+    Ok(Json(Sources { sources }).into_response())
+}
+
+/// `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`.
+pub(super) async fn register_manifest(
+    State(state): State<AppState>,
+    request: CostRequest,
+) -> Result<Response, Refused> {
+    let source_id = request.path("source_id").to_owned();
+    if !pulsus_model::is_identifier(source_id.as_bytes()) {
+        return Err(Refusal::new("source_id", SOURCE_ID_RULE).into());
+    }
+    let mapping_version = path_version(request.path("mapping_version"))?;
+    let manifest = Manifest::parse(&request.body)?;
+    if manifest.mapping_version != mapping_version {
+        let must = format!("must be the path's, {mapping_version}");
+        return Err(Refusal::new("mapping_version", must).into());
+    }
+    let sent = ManifestRow {
+        tenant_id: request.tenant.as_str().to_owned(),
+        source_id,
+        mapping_version,
+        sha256: manifest.sha256,
+        content: content(&request),
+        registered_at: now_ms(),
+        claim_id: catalogue::new_claim_id()?,
+    };
+    let Storage { client, tables } = storage(&state).await?;
+    let registered = claim_manifest(&client, &tables, sent).await?;
+    Ok((
+        status(registered),
+        Json(RegisteredManifest { mapping_version }),
+    )
+        .into_response())
+}
+
+async fn claim_manifest(
+    client: &pulsus_clickhouse::ChClient,
+    tables: &CatalogueTables,
+    sent: ManifestRow,
+) -> Result<Registered, CostError> {
+    let newest =
+        catalogue::newest_manifest(client, tables, &sent.tenant_id, &sent.source_id).await?;
+    answer::may_register_manifest(&sent, &newest)?;
+    let standing = catalogue::claim(client, tables, sent.clone()).await?;
+    answer::register_manifest(&sent, &standing)
+}
+
+/// The version a path names, written as the number is.
+fn path_version(text: &str) -> Result<u64, Refusal> {
+    text.parse::<u64>()
+        .ok()
+        .filter(|version| *version <= MAX_MAPPING_VERSION && version.to_string() == text)
+        .ok_or_else(|| Refusal::new("mapping_version", MAPPING_VERSION_RULE))
+}
+
+/// The body as it was sent: JSON, so UTF-8.
+fn content(request: &CostRequest) -> String {
+    String::from_utf8_lossy(&request.body).into_owned()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64)
+}
+
+fn status(registered: Registered) -> StatusCode {
+    match registered {
+        Registered::New => StatusCode::CREATED,
+        Registered::Again => StatusCode::OK,
+    }
+}
+
+// --- The answers' bodies ---
+
+/// What a source's registration is answered.
+#[derive(Serialize)]
+struct RegisteredSource {
+    #[serde(flatten)]
+    registration: SentFields,
+    registered_at: String,
+}
+
+impl RegisteredSource {
+    /// From a stored row.
+    fn read(content: &str, registered_at: i64) -> Result<Self, CostError> {
+        let registration = Registration::parse(content.as_bytes()).map_err(not_readable)?;
+        let registered_at = chrono::DateTime::from_timestamp_millis(registered_at)
+            .unwrap_or_default()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        Ok(RegisteredSource {
+            registration: registration.fields,
+            registered_at,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct RegisteredManifest {
+    mapping_version: u64,
+}
+
+#[derive(Serialize)]
+struct Sources {
+    sources: Vec<Source>,
+}
+
+#[derive(Serialize)]
+struct Source {
+    #[serde(flatten)]
+    registered: RegisteredSource,
+    mapping_versions: Vec<u64>,
+    /// The newest.
+    manifest: Option<SentFields>,
+    health: Health,
+}
+
+impl Source {
+    fn read(listed: ListedSource) -> Result<Self, CostError> {
+        let (content, registered_at) = listed.standing;
+        let manifest = match listed.newest_manifest.as_str() {
+            "" => None,
+            content => Some(
+                Manifest::parse(content.as_bytes())
+                    .map_err(not_readable)?
+                    .fields,
+            ),
+        };
+        Ok(Source {
+            registered: RegisteredSource::read(&content, registered_at)?,
+            mapping_versions: listed.mapping_versions,
+            manifest,
+            health: Health::default(),
+        })
+    }
+}
+
+/// How a source's deliveries fare. Nothing can be delivered yet.
+#[derive(Serialize)]
+struct Health {
+    import_state: &'static str,
+    last_publication_at: Option<String>,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Health {
+            import_state: "none",
+            last_publication_at: None,
+        }
+    }
+}
+
+/// A stored body that no longer reads: only a body that passed is stored.
+fn not_readable(refusal: Refusal) -> CostError {
+    CostError::from(ClaimError::Server(ChError::Decode(format!(
+        "a stored registration does not read: {refusal}"
+    ))))
+}

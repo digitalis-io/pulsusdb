@@ -14,8 +14,18 @@ pub const TENANT_HEADER: &str = "x-scope-orgid";
 /// The longest tenant, in bytes.
 pub const MAX_TENANT_BYTES: usize = 150;
 
+/// Whether `text` can name a tenant, or a tenant's bill source: 1 to
+/// [`MAX_TENANT_BYTES`] bytes, each in `[A-Za-z0-9_.-]`, so that it stands in
+/// a path and in an insert's token as it is.
+pub fn is_identifier(text: &[u8]) -> bool {
+    (1..=MAX_TENANT_BYTES).contains(&text.len())
+        && text
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
 /// A validated tenant: the empty tenant `''` when the request named none,
-/// else 1 to [`MAX_TENANT_BYTES`] bytes, each in `[A-Za-z0-9_.-]`.
+/// else an identifier ([`is_identifier`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Tenant(Arc<str>);
 
@@ -39,12 +49,7 @@ impl Tenant {
             return Ok(Tenant(Arc::from("")));
         };
         let bytes = value.as_bytes();
-        let valid = !bytes.is_empty()
-            && bytes.len() <= MAX_TENANT_BYTES
-            && bytes
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-        if !valid {
+        if !is_identifier(bytes) {
             return Err(TenantError);
         }
         // Every byte is ASCII, so the text is the bytes.

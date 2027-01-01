@@ -317,6 +317,11 @@ pub enum Surface {
     /// conformance matrix sends one gRPC frame over HTTP/1.1 and reads the
     /// trailers-only answer from the headers.
     OtlpGrpc,
+    /// The cost routes (issue #1043, docs/api.md §11): JSON in, JSON out,
+    /// the PromQL error envelope, and the login asked for by the handlers.
+    /// The conformance databases are built without the cost settings, so the
+    /// answer that shows a route is mounted is its `503` saying so.
+    CostApi,
 }
 
 /// Mode/flag gating (issue #36 plan v2 finding 3): mirrors
@@ -1848,6 +1853,10 @@ const PROFILES_GET_BASE_QUERY: &str = "from=1000&until=4000";
 /// Issue #821: the same window as a Connect JSON body, in milliseconds.
 const PROFILES_CONNECT_BASE_BODY: &str = r#"{"start":"1000","end":"4000"}"#;
 
+/// Issue #1043: a source's registration and a manifest, as JSON bodies.
+const COST_SOURCE_BODY: &str = r#"{"source_id":"gcp-main","account_scope":["01AB-23CD"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24}}"#;
+const COST_MANIFEST_BODY: &str = r#"{"mapping_version":1,"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":["mapping_version","export_time_us","row_count"]}"#;
+
 /// Issue #829: `render`'s base request: a type, the empty selector and the
 /// same window, in seconds.
 const PROFILES_RENDER_BASE_QUERY: &str =
@@ -2139,6 +2148,29 @@ static MANIFEST: &[RouteSpec] = &[
         success_status: 204,
         base_query: "",
         cases: REMOTE_WRITE_CASES,
+    },
+    // -- Bills (issue #1043, docs/api.md §11) -----------------------------
+    RouteSpec {
+        path: "/api/v1/cost/sources",
+        methods: &[Method::Get, Method::Post],
+        surface: Surface::CostApi,
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: COST_SOURCE_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
+        methods: &[Method::Put],
+        surface: Surface::CostApi,
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: COST_MANIFEST_BODY,
+        cases: &[],
     },
     // Issue #817: the reference's `/ingest`, served for pprof bodies, at its
     // native path. Success is `200` with an empty body.
@@ -3888,10 +3920,11 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
     // Re-pinned for issue #914: the explain-only refusal joins as a route layer.
     // Re-pinned for issue #956: the slow query log wraps the authenticated routes.
     // Re-pinned for issue #990: `Vary` on every answer of the routes that answer by `Accept`.
+    // Re-pinned for issue #1043: the cost routes, outside the login layer.
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/app.rs",
         function: "build_router",
-        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept)); authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
+        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} if modes::mounted(config).contains(&modes::Subsystem::Writer) {authed = crate::costql_api::router().layer(middleware::timeout_layer(config)).merge(authed);} authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept)); authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
     },
     // Issue #746 part B: the admin UI's router, merged ahead of the
     // data-plane router in `build_router`. Re-pinned when it became always
