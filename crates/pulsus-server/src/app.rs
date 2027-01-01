@@ -207,6 +207,7 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
     if modes::mounted(config).contains(&modes::Subsystem::Writer) {
         authed = crate::costql_api::router()
             .layer(middleware::timeout_layer(config))
+            .merge(crate::costql_api::upload_router(config))
             .merge(authed);
     }
 

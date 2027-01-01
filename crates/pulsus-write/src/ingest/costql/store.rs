@@ -1,0 +1,200 @@
+//! The inserts of a part's lines, beside the thread that reads them.
+//!
+//! ```text
+//! a thread of its own          a task of its own          the request
+//! read_part ── one piece ───►  insert lines, then
+//!              at a time       one row of digests  ─────►  the part's row
+//! ```
+//!
+//! The task outlives a request that ends: an insert that was begun is
+//! finished, no other is begun, and then the thread ends too. Until then the
+//! part's place and its reader are taken.
+
+use std::fs::File;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+
+use axum::body::Bytes;
+use futures::Stream;
+use pulsus_catalogue::claim::ClaimError;
+use pulsus_clickhouse::{BrokenOff, ChClient, ChError, QuerySettings};
+use pulsus_costql::delivery::catalogue::DigestRow;
+use pulsus_costql::errors::CostError;
+use pulsus_costql::part::encode::line_columns;
+use pulsus_costql::part::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
+
+use super::places::Place;
+use super::receive::{Destination, now};
+
+/// What the thread hands to the task.
+enum Piece {
+    Lines(Bytes),
+    InsertEnds(Digests),
+    BreakOff,
+}
+
+/// Of the lines of one insert.
+struct Digests {
+    first_row: u64,
+    digests: Vec<u8>,
+}
+
+/// Reads the part and stores its lines and their digests. Its place and its
+/// turn are given back when the last insert has ended and the thread has
+/// closed the file.
+pub(super) async fn store_lines(
+    to: &Destination,
+    plan: Plan,
+    (file, place): (File, Place),
+    turn: OwnedSemaphorePermit,
+) -> Result<PartSummary, CostError> {
+    let (answer, answered) = oneshot::channel();
+    let inserts = Inserts {
+        client: Arc::clone(&to.client),
+        table: to.line_table.clone(),
+        tenant: plan.tenant.clone(),
+        batch_id: plan.batch_id,
+        // A batch is never inserted twice, and the answer comes when the
+        // shard has the lines.
+        settings: to
+            .tables
+            .settings()
+            .set("deduplicate_insert", "disable")
+            .set("distributed_foreground_insert", 1),
+    };
+    tokio::spawn(async move {
+        let _turn = turn;
+        inserts.run(plan, (file, place), answer).await;
+    });
+    match answered.await {
+        Ok(read) => read,
+        // The task has panicked.
+        Err(_) => Err(CostError::NotNow("the part could not be read".to_owned())),
+    }
+}
+
+struct Inserts {
+    client: Arc<ChClient>,
+    table: String,
+    tenant: String,
+    batch_id: (u64, u64),
+    settings: QuerySettings,
+}
+
+type Answer = oneshot::Sender<Result<PartSummary, CostError>>;
+
+impl Inserts {
+    async fn run(self, plan: Plan, (file, place): (File, Place), answer: Answer) {
+        let (sink, mut pieces) = mpsc::channel(1);
+        let reader =
+            tokio::task::spawn_blocking(move || (read_part(file, &plan, &mut Pieces(sink)), place));
+        let stored = self.store(&mut pieces, &answer).await;
+        // The thread ends at the next piece it hands on.
+        drop(pieces);
+        let read = reader.await.map(|(read, _place)| read);
+        let _ = answer.send(match (stored, read) {
+            (Err(failure), _) => Err(ClaimError::from(failure).into()),
+            (Ok(()), Ok(Ok(summary))) => Ok(summary),
+            (Ok(()), _) => Err(CostError::NotNow("the part could not be read".to_owned())),
+        });
+    }
+
+    /// Until the thread has no more, or the request has ended.
+    async fn store(
+        &self,
+        pieces: &mut mpsc::Receiver<Piece>,
+        answer: &Answer,
+    ) -> Result<(), ChError> {
+        while let Some(piece) = pieces.recv().await {
+            if answer.is_closed() {
+                return Ok(());
+            }
+            let ended = match piece {
+                Piece::Lines(first) => self.insert_lines(first, pieces).await?,
+                Piece::InsertEnds(digests) => Some(digests),
+                Piece::BreakOff => None,
+            };
+            if let Some(Digests { first_row, digests }) = ended {
+                let row = DigestRow {
+                    tenant_id: self.tenant.clone(),
+                    batch_id: self.batch_id,
+                    first_row,
+                    digests,
+                    arrived_at: now().as_secs() as u32,
+                };
+                self.client
+                    .insert_block_with(DigestRow::TABLE, &[row], &self.settings)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One insert; the digests of its lines, unless it was broken off.
+    async fn insert_lines(
+        &self,
+        first: Bytes,
+        pieces: &mut mpsc::Receiver<Piece>,
+    ) -> Result<Option<Digests>, ChError> {
+        let mut insert = OpenInsert {
+            first: Some(first),
+            pieces,
+            ended: None,
+        };
+        self.client
+            .insert_row_binary(&self.table, &line_columns(), &mut insert, &self.settings)
+            .await?;
+        Ok(insert.ended)
+    }
+}
+
+/// The pieces of one insert, as its body.
+struct OpenInsert<'a> {
+    first: Option<Bytes>,
+    pieces: &'a mut mpsc::Receiver<Piece>,
+    ended: Option<Digests>,
+}
+
+impl Stream for OpenInsert<'_> {
+    type Item = Result<Bytes, BrokenOff>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(first) = self.first.take() {
+            return Poll::Ready(Some(Ok(first)));
+        }
+        Poll::Ready(match ready!(self.pieces.poll_recv(cx)) {
+            Some(Piece::Lines(bytes)) => Some(Ok(bytes)),
+            Some(Piece::InsertEnds(digests)) => {
+                self.ended = Some(digests);
+                None
+            }
+            // Without an end, the thread has stopped: the insert is not whole.
+            Some(Piece::BreakOff) | None => Some(Err(BrokenOff)),
+        })
+    }
+}
+
+/// The thread's end of the channel.
+struct Pieces(mpsc::Sender<Piece>);
+
+impl Pieces {
+    fn hand_on(&self, piece: Piece) -> Result<(), SinkError> {
+        self.0.blocking_send(piece).map_err(|_| SinkError)
+    }
+}
+
+impl LineSink for Pieces {
+    fn chunk(&mut self, bytes: Bytes) -> Result<(), SinkError> {
+        self.hand_on(Piece::Lines(bytes))
+    }
+
+    fn insert_ends(&mut self, first_row: u64, digests: Vec<u8>) -> Result<(), SinkError> {
+        self.hand_on(Piece::InsertEnds(Digests { first_row, digests }))
+    }
+
+    fn break_off(&mut self) -> Result<(), SinkError> {
+        self.hand_on(Piece::BreakOff)
+    }
+}

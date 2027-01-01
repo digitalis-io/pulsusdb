@@ -1,23 +1,33 @@
 //! The handlers of a delivery: its create, its parts, and how it stands.
 //! What each is answered is decided in `pulsus_costql::delivery`.
 
-use axum::Json;
+use std::sync::Arc;
+
+use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde::Serialize;
+use tokio::time::Instant;
 
 use pulsus_catalogue::claim::{self, Standing};
 use pulsus_costql::bill;
 use pulsus_costql::catalogue::newest_manifest;
-use pulsus_costql::delivery::answer::{CreateImport, Registered, create_import, created_status};
+use pulsus_costql::delivery::answer::{
+    CreateImport, PART_SHA256, Registered, create_import, created_status, may_send_part,
+    part_sha256,
+};
 use pulsus_costql::delivery::catalogue::{
-    Attempt, ImportRow, expire_if_due, import_attempts, parts_held,
+    Attempt, ImportRow, expire_if_due, import_attempts, new_batch_id, parts_held,
 };
 use pulsus_costql::delivery::import::ImportView;
 use pulsus_costql::delivery::{Delivery, ImportId};
 use pulsus_costql::errors::CostError;
+use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake};
 
 use crate::app::AppState;
+use crate::chconfig;
 
 use super::request::{CostCaller, CostRequest, Refused, Storage, http_status, now_ms, storage};
 
@@ -49,6 +59,54 @@ pub(super) async fn show(
     };
     let (id, attempt) = imports.named(caller.path("import_id")).await?;
     Ok(Json(imports.view(&id, &attempt).await?).into_response())
+}
+
+/// `PUT /api/v1/cost/imports/{import_id}/parts/{part}`.
+pub(super) async fn send_part(
+    State(state): State<AppState>,
+    Extension(intake): Extension<Arc<Intake>>,
+    caller: CostCaller,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Refused> {
+    let began = Instant::now();
+    let sent: Vec<&[u8]> = headers
+        .get_all(PART_SHA256)
+        .iter()
+        .map(|value| value.as_bytes())
+        .collect();
+    let sha256 = part_sha256(&sent)?;
+    let imports = Imports {
+        storage: storage(&state).await?,
+        tenant: caller.tenant.as_str().to_owned(),
+    };
+    let (id, attempt) = imports.named(caller.path("import_id")).await?;
+    let delivery = stored_delivery(&attempt)?;
+    let (part, rows) = may_send_part(&id, &attempt.state(), &delivery, caller.path("part"))?;
+    let Imports { storage, tenant } = imports;
+    let to = Destination::new(
+        storage.client,
+        storage.tables,
+        chconfig::landing_suffix(&state.config),
+    );
+    let arriving = ArrivingPart {
+        tenant,
+        id,
+        source_id: attempt.import.source_id,
+        delivery,
+        part,
+        rows,
+        sha256,
+        batch_id: new_batch_id()?,
+        began,
+    };
+    intake.receive(&to, arriving, body).await?;
+    Ok(Json(HeldPart { part }).into_response())
+}
+
+#[derive(Serialize)]
+struct HeldPart {
+    part: u64,
 }
 
 /// The imports of one tenant, as one request reaches them.

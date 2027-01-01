@@ -2,20 +2,27 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
-use pulsus_catalogue::claim::CatalogueTables;
+use axum::body::{Body, HttpBody};
+use pulsus_catalogue::claim::{self, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::ChClient;
 use pulsus_config::{COST_PART_MAX_BYTES, COST_READERS, Config};
-use pulsus_costql::delivery::catalogue::Uuid;
+use pulsus_costql::bill;
+use pulsus_costql::catalogue::newest_manifest;
+use pulsus_costql::delivery::answer::{ReceivePart, receive_part};
+use pulsus_costql::delivery::catalogue::{NO_BATCH, PartRow, Uuid, part_key};
 use pulsus_costql::delivery::{Delivery, ImportId, PartRows};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::part::encode::LINE_TABLE;
+use pulsus_costql::part::reader::{PartSummary, Plan};
+use pulsus_costql::source::Manifest;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::places::Places;
+use super::spool::{Arrival, Spooled, spool};
+use super::store::store_lines;
 
 /// Where parts lie while they are read, below the working directory.
 const SPOOL_DIRECTORY: &str = "./spool/costql";
@@ -120,6 +127,156 @@ impl Intake {
         sent: ArrivingPart,
         body: Body,
     ) -> Result<(), CostError> {
-        Err(CostError::NotReady)
+        let spooled = self.arrive(&sent, body).await?;
+        tokio::time::timeout(self.limits.storing, self.store(to, sent, spooled))
+            .await
+            .unwrap_or_else(|_| {
+                Err(CostError::NotNow(
+                    "the part was not stored in time".to_owned(),
+                ))
+            })
+    }
+
+    async fn arrive(&self, sent: &ArrivingPart, body: Body) -> Result<Spooled, CostError> {
+        let most_bytes = self.limits.bytes;
+        let bytes = body.size_hint().exact().unwrap_or(most_bytes);
+        if bytes > most_bytes {
+            return Err(CostError::PartTooLarge(most_bytes));
+        }
+        let place = self.places.take(&sent.tenant, bytes)?;
+        let name = format!("{:032x}", claim::new_claim_id()?);
+        let arrival = Arrival {
+            most_bytes,
+            silence: self.limits.silence,
+            whole_by: sent.began + self.limits.arrival,
+        };
+        spool(&self.directory, &name, body, place, &arrival).await
+    }
+
+    async fn store(
+        &self,
+        to: &Destination,
+        sent: ArrivingPart,
+        spooled: Spooled,
+    ) -> Result<(), CostError> {
+        let stands =
+            |held: Option<&str>| receive_part(sent.part, &sent.sha256, &spooled.sha256, held);
+        // A body that is not as it was sent is no part, held or not.
+        stands(None)?;
+        let key = part_key(&sent.tenant, &sent.id, sent.part);
+        let held = claim::standing::<PartRow>(&to.client, &to.tables, &key).await?;
+        let held = held.map(|stands| stands.standing.0);
+        if stands(held.as_deref())? == ReceivePart::Held {
+            return Ok(());
+        }
+        let manifest = manifest_of(to, &sent).await?;
+        let plan = Plan {
+            tenant: sent.tenant.clone(),
+            source_id: sent.source_id.clone(),
+            batch_id: sent.batch_id,
+            focus_version: manifest.focus_version,
+            unsupplied: manifest.unsupplied,
+            resource_id: manifest.resource_id,
+            first_row: sent.rows.first,
+            row_count: sent.rows.count,
+            stores_lines: sent.delivery.validates.is_none(),
+        };
+        let Spooled {
+            file,
+            place,
+            sha256,
+            bytes,
+        } = spooled;
+        let Ok(turn) = Arc::clone(&self.readers).acquire_owned().await else {
+            return Err(CostError::NotReady);
+        };
+        let began = Instant::now();
+        let read = store_lines(to, plan, (file, place), turn).await?;
+        let row = part_row(&sent, sha256, bytes, &read)?;
+        tracing::info!(
+            import = %sent.id,
+            part = sent.part,
+            batch = %Batch(row.batch_id),
+            lines = row.row_count,
+            bytes,
+            took_ms = began.elapsed().as_millis() as u64,
+            faults = row.faults_total,
+            "a part of a bill has arrived"
+        );
+        let (Standing::Ours(row) | Standing::Theirs(row)) =
+            claim::claim(&to.client, &to.tables, row).await?;
+        receive_part(sent.part, &sent.sha256, &sent.sha256, Some(&row.sha256)).map(drop)
+    }
+}
+
+/// The manifest the part's lines are read by: a validation brings its own.
+async fn manifest_of(to: &Destination, sent: &ArrivingPart) -> Result<Manifest, CostError> {
+    if let Some(inline) = &sent.delivery.validates {
+        return bill::stored_manifest(&inline.content);
+    }
+    let version = sent.delivery.mapping_version;
+    let newest = newest_manifest(
+        &to.client,
+        &to.tables,
+        &sent.tenant,
+        &sent.source_id,
+        version,
+    )
+    .await?;
+    match newest.named_manifest() {
+        Some(content) => bill::stored_manifest(content),
+        // It was there at the import's create, and a manifest stands for good.
+        None => Err(ClaimError::NotOnEveryServer.into()),
+    }
+}
+
+fn part_row(
+    sent: &ArrivingPart,
+    sha256: String,
+    bytes: u64,
+    read: &PartSummary,
+) -> Result<PartRow, CostError> {
+    Ok(PartRow {
+        tenant_id: sent.tenant.clone(),
+        identity: sent.id.identity.clone(),
+        attempt: sent.id.attempt,
+        part: sent.part,
+        sha256,
+        bytes,
+        row_count: read.row_count,
+        batch_id: match read.faults.is_empty() {
+            true => sent.batch_id,
+            false => NO_BATCH,
+        },
+        totals: read.totals.rows(),
+        faults: read.faults.rows(),
+        faults_total: read.faults.total,
+        held_at: now().as_millis() as i64,
+        claim_id: claim::new_claim_id()?,
+    })
+}
+
+/// Since 1970.
+pub(super) fn now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// A batch as ClickHouse writes its UUID.
+struct Batch(Uuid);
+
+impl std::fmt::Display for Batch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Batch((upper, lower)) = self;
+        write!(
+            f,
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            upper >> 32,
+            upper >> 16 & 0xFFFF,
+            upper & 0xFFFF,
+            lower >> 48,
+            lower & 0xFFFF_FFFF_FFFF
+        )
     }
 }

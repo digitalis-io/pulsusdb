@@ -254,9 +254,9 @@ pub(crate) fn engine_config_from(config: &Config) -> EngineConfig {
     }
 }
 
-/// The suffix the writers append to their landing table: `PULSUS_DIST_SUFFIX`
-/// on a cluster, none single-node.
-fn landing_suffix(config: &Config) -> Option<&str> {
+/// The suffix the writers append to the tables they insert into through a
+/// wrapper: `PULSUS_DIST_SUFFIX` on a cluster, none single-node.
+pub(crate) fn landing_suffix(config: &Config) -> Option<&str> {
     config.cluster.as_ref().map(|_| config.dist_suffix.as_str())
 }
 

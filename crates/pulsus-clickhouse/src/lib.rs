@@ -35,7 +35,9 @@ pub use clickhouse::EXTERNAL_TABLES_QUERY_MAX as TABLE_QUERY_TEXT_MAX;
 /// Whether a finished query fits a read with external tables: at most
 /// [`TABLE_QUERY_TEXT_MAX`] bytes. Every path that chooses tables asks it.
 pub use clickhouse::fits_with_external_tables as fits_with_tables;
-pub use client::{ChClient, ChRow, ChRowStream, Row, WithheldStatement};
+pub use client::{
+    BrokenOff, ChClient, ChRow, ChRowStream, Row, RowBinaryInsert, WithheldStatement,
+};
 pub use config::{
     ChConnConfig, ChEndpoint, ChProto, ConsistencyConfig, ReadSpread, ResolvedEndpoint,
 };

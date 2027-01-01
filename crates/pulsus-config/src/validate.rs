@@ -332,6 +332,24 @@ pub const COST_PART_MAX_BYTES: u64 = 2 << 30;
 /// `writer.cost_tenant_parts` and `writer.cost_spool_bytes`: whatever one
 /// tenant sends, a reader and the room of one part are left for another.
 fn cost_room(tenant_parts: u32, spool_bytes: u64) -> Result<(), ConfigError> {
+    let most = COST_READERS - 1;
+    if !(1..=most).contains(&tenant_parts) {
+        return Err(range_err(
+            "writer.cost_tenant_parts",
+            u64::from(tenant_parts),
+            1,
+            u64::from(most),
+            "parts",
+        ));
+    }
+    let least = COST_PART_MAX_BYTES * u64::from(tenant_parts + 1);
+    if spool_bytes < least {
+        return Err(value_err(
+            "writer.cost_spool_bytes",
+            &format!("{spool_bytes} bytes hold less than one part more than a tenant may send"),
+            &format!("at least {least} bytes, for writer.cost_tenant_parts = {tenant_parts}"),
+        ));
+    }
     Ok(())
 }
 

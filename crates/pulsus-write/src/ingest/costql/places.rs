@@ -2,7 +2,7 @@
 //! of all, counted under one lock.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pulsus_costql::errors::CostError;
 
@@ -32,6 +32,20 @@ impl Places {
 
     /// A place for a part of `bytes`, until the guard is dropped.
     pub fn take(self: &Arc<Self>, tenant: &str, bytes: u64) -> Result<Place, CostError> {
+        let mut taken = self.taken();
+        let parts = taken.parts.get(tenant).copied().unwrap_or(0);
+        if parts >= self.tenant_parts {
+            return Err(CostError::NotNow(format!(
+                "{parts} parts of this tenant are under way"
+            )));
+        }
+        if self.spool_bytes - taken.bytes < bytes {
+            return Err(CostError::NotNow(
+                "the disk space for arriving parts is taken".to_owned(),
+            ));
+        }
+        taken.parts.insert(tenant.to_owned(), parts + 1);
+        taken.bytes += bytes;
         Ok(Place {
             places: Arc::clone(self),
             tenant: tenant.to_owned(),
@@ -41,7 +55,11 @@ impl Places {
 
     /// The parts of `tenant` under way.
     pub fn parts_of(&self, tenant: &str) -> u32 {
-        0
+        self.taken().parts.get(tenant).copied().unwrap_or(0)
+    }
+
+    fn taken(&self) -> MutexGuard<'_, Taken> {
+        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -54,7 +72,14 @@ pub struct Place {
 }
 
 impl Drop for Place {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        let mut taken = self.places.taken();
+        taken.bytes -= self.bytes;
+        let parts = taken.parts.remove(&self.tenant).unwrap_or(0);
+        if parts > 1 {
+            taken.parts.insert(self.tenant.clone(), parts - 1);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -11,8 +11,12 @@ mod imports;
 mod request;
 mod sources;
 
-use axum::Router;
+use std::sync::Arc;
+
 use axum::routing::{get, post, put};
+use axum::{Extension, Router};
+use pulsus_config::Config;
+use pulsus_write::ingest::costql::Intake;
 
 use crate::app::AppState;
 
@@ -32,6 +36,17 @@ pub(crate) fn router() -> Router<AppState> {
             post(imports::create),
         )
         .route("/api/v1/cost/imports/{import_id}", get(imports::show))
+}
+
+/// The one cost route without a request deadline: a part may take longer to
+/// arrive. Its own limits are the intake's.
+pub(crate) fn upload_router(config: &Config) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/cost/imports/{import_id}/parts/{part}",
+            put(imports::send_part),
+        )
+        .layer(Extension(Arc::new(Intake::new(config))))
 }
 
 #[cfg(test)]
