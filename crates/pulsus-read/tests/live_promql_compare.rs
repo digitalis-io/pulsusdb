@@ -75,6 +75,9 @@ struct Made {
     labels: Vec<(String, String)>,
     kind: Kind,
     parts: Vec<(i64, f64)>,
+    /// How long after minute 0 its last sample is, where that is before the
+    /// fixture's end, in milliseconds.
+    until_ms: Option<i64>,
 }
 
 /// A series of the metric `metric`; `labels` are written `a=b c=d`.
@@ -89,6 +92,7 @@ fn series(kind: Kind, metric: &str, labels: &str, parts: &[(i64, f64)]) -> Made 
         labels: pairs.collect(),
         kind,
         parts: parts.to_vec(),
+        until_ms: None,
     }
 }
 
@@ -405,6 +409,10 @@ fn long_series() -> Vec<Made> {
             &[(0, 1.), (61, 0.)],
         ),
         gauge("alone", "pod=a zone=z1", 4.),
+        Made {
+            until_ms: Some(164 * MINUTE + SCRAPE),
+            ..gauge("brief", "pod=a zone=z1", 1.)
+        },
     ]);
     made.extend(matched_wrong(&[
         ("wrong_late", &[(0, 0.), (168, 1.)]),
@@ -829,16 +837,17 @@ fn landing(made: &[Made], from: i64, end: i64) -> Vec<String> {
                     })
                     .collect();
                 format!(
-                    "('{}', '{}', toUInt128('{id}'), '{labels}', {}, CAST([{}], 'Array(Tuple(Int64, Float64))'))",
+                    "('{}', '{}', toUInt128('{id}'), '{labels}', {}, CAST([{}], 'Array(Tuple(Int64, Float64))'), toInt64({}))",
                     one.org,
                     one.metric,
                     one.kind as u8,
-                    changes.join(", ")
+                    changes.join(", "),
+                    one.until_ms.map_or(end, |until_ms| from + until_ms)
                 )
             })
             .collect();
         let made = format!(
-            "(SELECT row.1 AS org, row.2 AS metric, row.3 AS id, row.4 AS labels, row.5 AS kind, row.6 AS changes \
+            "(SELECT row.1 AS org, row.2 AS metric, row.3 AS id, row.4 AS labels, row.5 AS kind, row.6 AS changes, row.7 AS until \
              FROM (SELECT arrayJoin([{}]) AS row))",
             rows.join(",\n")
         );
@@ -853,7 +862,8 @@ fn landing(made: &[Made], from: i64, end: i64) -> Vec<String> {
              {settings} SELECT org, toUnixTimestamp64Milli(now64(3)), 0, metric, id, at, \
                if(kind = {gauge}, arraySum(change -> if(at >= change.1, change.2, 0.), changes), \
                   1000. + arraySum(change -> change.2 * greatest(at - change.1, 0) / 1000., changes)) AS value \
-             FROM (SELECT *, toInt64({first}) + arrayJoin(range({samples})) * {SCRAPE} AS at FROM {made} WHERE kind != {histogram})",
+             FROM (SELECT *, toInt64({first}) + arrayJoin(range({samples})) * {SCRAPE} AS at FROM {made} WHERE kind != {histogram}) \
+             WHERE at <= until",
             gauge = Kind::Gauge as u8,
             histogram = Kind::Histogram as u8,
         ));
@@ -2481,6 +2491,48 @@ async fn compare_and_a_histogram_at_the_ends() {
                 let sent = fixture.sent(&reply, 1).await;
                 failures.sent(&name, &sent, statements);
             }
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// At one fixed time a level is read up to the minute it is built to. All of
+/// the first bucket read counts, the part before the start of the read too: a
+/// float and then a histogram in it send the query to the samples.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_at_a_fixed_time_and_a_histogram_in_the_first_bucket() {
+    skip_unless_live!();
+    let fixture = Fixture::apart().await;
+    let mut failures = Failures::default();
+    // At minute 179 the 60 s level is read from 164:30 on, 14 and a half
+    // minutes before, and is built to 165. The last float of `brief` is at
+    // 164:15, so the samples of the five minutes before 179 have none.
+    let fixed = (fixture.from + 179 * MINUTE) / 1000;
+    let asked = fixture.minutes(170, 179, 3);
+    let queries = [
+        ("plain @ T", "brief @ T"),
+        (
+            "sum by (pod, zone) (plain @ T)",
+            "sum by (pod, zone) (brief @ T)",
+        ),
+    ]
+    .map(|(first, second)| format!("compare({first}, {second})").replace('T', &fixed.to_string()));
+    for query in &queries {
+        let reply = fixture.ask(Reads::Level, query, &asked).await;
+        failures.answer(query, &reply, &asked, |_| A_AND_B, &[]);
+        let sent = fixture.sent(&reply, 1).await;
+        failures.sent(query, &sent, [0, 1, 0, 0]);
+    }
+    let at = fixture.from + 164 * MINUTE + SCRAPE + 5_000;
+    fixture.histograms_at("brief", at).await;
+    for query in &queries {
+        for (reads, statements) in [(Reads::Raw, [0, 0, 1, 0]), (Reads::Level, [0, 1, 1, 0])] {
+            let name = format!("{query}, a histogram, {reads:?}");
+            let reply = fixture.ask(reads, query, &asked).await;
+            failures.answer(&name, &reply, &asked, |_| &[], &[]);
+            let sent = fixture.sent(&reply, 1).await;
+            failures.sent(&name, &sent, statements);
         }
     }
     fixture.finish().await;
