@@ -211,7 +211,7 @@ impl<'a> LeavesSql<'a> {
     /// is the same text and is counted once.
     fn histograms_of(&self, of: HistogramsOf) -> String {
         let part = |side: &SideSql<'_>| {
-            let window = histogram_window(side);
+            let window = histogram_window(side, of);
             of.part(Set::Table(side.table), window, side.grid, side.range_ms)
         };
         let parts = self.counted().map(part);
@@ -379,6 +379,25 @@ pub enum HistogramsOf {
 }
 
 impl HistogramsOf {
+    /// The window `(lo, hi]` they are counted over where a level is read
+    /// `served` and its samples would be `raw`, each step of `grid` reading
+    /// `range_ms`. For the steps it is from the start of the first's window to
+    /// the end of what is read. One window alone can end before its step, where
+    /// the level is built to, so it can begin wherever the level is read from.
+    pub fn at_level(
+        self,
+        raw: (i64, i64),
+        served: (i64, i64),
+        grid: Grid,
+        range_ms: i64,
+    ) -> (i64, i64) {
+        match self {
+            HistogramsOf::Window => raw,
+            HistogramsOf::Steps(_) if grid.one_window => served,
+            HistogramsOf::Steps(_) => (range_window(grid, range_ms).0, served.1),
+        }
+    }
+
     /// The condition that counts them, of the series `set`, where each step of
     /// `grid` reads `range_ms`, and all of them `window`.
     pub fn part(self, set: Set<'_>, window: (i64, i64), grid: Grid, range_ms: i64) -> String {
@@ -419,10 +438,10 @@ impl HistogramsOf {
     }
 }
 
-/// The window a leaf's native histograms are counted over.
-pub(super) fn histogram_window(side: &SideSql<'_>) -> (i64, i64) {
+/// The window a leaf's native histograms, those `of`, are counted over.
+pub(super) fn histogram_window(side: &SideSql<'_>, of: HistogramsOf) -> (i64, i64) {
     match side.level {
-        Some(_) => side.window,
+        Some(level) => of.at_level(side.window, level.served, side.grid, side.range_ms),
         None => range_window(side.grid, side.range_ms),
     }
 }

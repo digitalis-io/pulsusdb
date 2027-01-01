@@ -93,7 +93,7 @@ WITH 1764826560000 AS grid_start, 720000 AS grid_step, 241 AS grid_n,
   series.3 AS matched,
   series.4 AS side,
   series.5 AS pairs,
-  (SELECT (countIf((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764825540000 AND unix_milli <= 1764999360000)), countIf((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 1)) AND unix_milli > 1764825540000 AND unix_milli <= 1764999360000))) FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764825540000 AND unix_milli <= 1764999360000) OR (fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 1)) AND unix_milli > 1764825540000 AND unix_milli <= 1764999360000))) AS met
+  (SELECT (countIf((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764825840000 AND unix_milli <= 1764999360000)), countIf((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 1)) AND unix_milli > 1764825840000 AND unix_milli <= 1764999360000))) FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764825840000 AND unix_milli <= 1764999360000) OR (fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 1)) AND unix_milli > 1764825840000 AND unix_milli <= 1764999360000))) AS met
 SELECT sn, points FROM (
 SELECT told.1 AS sn, arraySort(groupArray((told.2, told.3))) AS points, min(place) AS first_place
 FROM (
@@ -332,7 +332,7 @@ WITH 1764826560000 AS grid_start, 720000 AS grid_step, 241 AS grid_n,
   arrayConcat(series.3, second.3) AS matched,
   arrayConcat(series.4, second.4) AS side,
   arrayConcat(series.5, second.5) AS pairs,
-  (SELECT (countIf((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764826260000 AND unix_milli <= 1764999360000 AND positiveModulo(unix_milli - 1764826260001, 720000) < 300000)), countIf((fingerprint IN (SELECT fp FROM ids_rhs WHERE bitTest(side, 1)) AND unix_milli > 1764825540000 AND unix_milli <= 1764999360000))) FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764826260000 AND unix_milli <= 1764999360000 AND positiveModulo(unix_milli - 1764826260001, 720000) < 300000) OR (fingerprint IN (SELECT fp FROM ids_rhs WHERE bitTest(side, 1)) AND unix_milli > 1764825540000 AND unix_milli <= 1764999360000))) AS met
+  (SELECT (countIf((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764826260000 AND unix_milli <= 1764999360000 AND positiveModulo(unix_milli - 1764826260001, 720000) < 300000)), countIf((fingerprint IN (SELECT fp FROM ids_rhs WHERE bitTest(side, 1)) AND unix_milli > 1764825840000 AND unix_milli <= 1764999360000))) FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM ids_lhs WHERE bitTest(side, 0)) AND unix_milli > 1764826260000 AND unix_milli <= 1764999360000 AND positiveModulo(unix_milli - 1764826260001, 720000) < 300000) OR (fingerprint IN (SELECT fp FROM ids_rhs WHERE bitTest(side, 1)) AND unix_milli > 1764825840000 AND unix_milli <= 1764999360000))) AS met
 SELECT sn, points FROM (
 SELECT told.1 AS sn, arraySort(groupArray((told.2, told.3))) AS points, min(place) AS first_place
 FROM (
@@ -508,7 +508,7 @@ WITH 1764826560000 AS grid_start, 720000 AS grid_step, 241 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM first_lhs) AS series,
   series.2 AS series_ids,
   series.3 AS grouped,
-  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM first_lhs) AND unix_milli > 1764825540000 AND unix_milli <= 1764999360000))), 0) AS hist_n
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM first_lhs) AND unix_milli > 1764825840000 AND unix_milli <= 1764999360000))), 0) AS hist_n
 SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
 FROM (
 SELECT g, gi,
@@ -728,7 +728,7 @@ WITH 1764990000000 AS grid_start, 1 AS grid_step, 1 AS grid_n,
   (SELECT arraySort(groupArray((rank, fp, toUInt32(labels)))) FROM second_lhs) AS series,
   series.2 AS series_ids,
   series.3 AS grouped,
-  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM second_lhs) AND unix_milli > 1764989700000 AND unix_milli <= 1764990000000))), 0) AS hist_n
+  ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (SELECT fp FROM second_lhs) AND unix_milli > 1764988440000 AND unix_milli <= 1764990000000))), 0) AS hist_n
 SELECT g AS sn, arraySort(groupArray((gi, agg))) AS points
 FROM (
 SELECT g, gi,

@@ -220,8 +220,8 @@ SELECT sn AS number, arrayJoin(points) AS point FROM (
         let of_argument: [Option<String>; ARGUMENTS] = std::array::from_fn(|argument| {
             let side = self.leaves.each().nth(self.leaf_of(argument))?.counted()?;
             let set = Set::SideOf(side.table, argument);
-            let window = histogram_window(side);
             let counted = self.histograms_counted();
+            let window = histogram_window(side, counted);
             Some(counted.part(set, window, side.grid, side.range_ms))
         });
         let parts: Vec<&str> = of_argument.iter().flatten().map(String::as_str).collect();

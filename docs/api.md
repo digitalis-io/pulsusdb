@@ -1583,7 +1583,7 @@ The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delt
 | Any other argument | `422`, which names it: `not yet supported: compare() over label_replace()`, `… over "or" between two vectors`, `… over "^" with a number`, `… over sum() of max()` |
 | A `compare` inside a subquery | `422`, `not yet supported: compare() inside a subquery` |
 
-Around it stands whatever takes an instant vector, as in `topk(3, compare(…))`. The database works a comparison out in one statement, so it is never answered from the read cache (§3.2) or from the recent samples in memory (§3.1). Read at a rollup level (§3.6), it ends at the newest bucket that every server has built; where one of its arguments has no level, both are read raw.
+Around it stands whatever takes an instant vector, as in `topk(3, compare(…))`. The database works a comparison out in one statement, so it is never answered from the read cache (§3.2) or from the recent samples in memory (§3.1). A second statement is sent where the first read a rollup level (§3.6) and a step's window there has a native histogram: a level holds none, so the second reads the raw samples, and its answer is the one returned. Read at a level, a comparison ends at the newest bucket that every server has built; where one of its arguments has no level, both are read raw.
 
 ## 4. Traces query API
 
