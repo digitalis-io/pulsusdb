@@ -1153,10 +1153,13 @@ async fn no_route_leaves_memory_on_its_request() {
         .expect("the time")
         .as_nanos() as u64;
     let now_s = now / 1_000_000_000;
+    // First: the service graph's totals of a five-minute interval are made
+    // three minutes after it ends, and leave out a call pushed after that.
+    // The other pushes can take longer than the call has left.
+    let trace = stored::traces(&server, now);
     stored::counters(&server, (now / 1_000_000) as i64);
     stored::native_histograms(&server, (now / 1_000_000) as i64);
     stored::lines(&server, now);
-    let trace = stored::traces(&server, now);
     let [first_upload, second_upload] = stored::profiles(&server, now_s);
 
     let from_s = now_s - 3_600;
