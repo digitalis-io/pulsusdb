@@ -28,37 +28,63 @@ pub struct Stamps {
 }
 
 impl Grid {
-    pub fn new(_selector: &SelectorSpec, _params: &PlanParams) -> Grid {
+    pub fn new(selector: &SelectorSpec, params: &PlanParams) -> Grid {
+        let step = params.step_ms.max(1);
+        let stamps = Stamps {
+            first: params.start_ms,
+            step,
+            last: (params.end_ms.saturating_sub(params.start_ms) / step).max(0),
+            of_one_window: selector.at_ms.is_some(),
+        };
+        let first = selector.at_ms.unwrap_or(stamps.first);
         Grid {
-            first_end: 0,
-            step: 0,
-            last: 0,
-            range: 0,
-            stamps: Stamps {
-                first: 0,
-                step: 0,
-                last: 0,
-                of_one_window: false,
-            },
+            first_end: first.saturating_sub(selector.offset_ms),
+            step,
+            last: if stamps.of_one_window { 0 } else { stamps.last },
+            range: selector.range_ms.unwrap_or(0),
+            stamps,
         }
     }
 
     /// Between which Unix seconds, the second one not in it, a charge starts
     /// that is in a window.
     pub fn span(&self) -> (u32, u32) {
-        (0, 0)
+        let last_end = self
+            .first_end
+            .saturating_add(self.last.saturating_mul(self.step));
+        (
+            first_second(self.first_end.saturating_sub(self.range)),
+            first_second(last_end),
+        )
     }
+}
+
+/// The first whole second at `time` or after it, as far as a column can hold
+/// it: charges start at whole seconds.
+fn first_second(time: i64) -> u32 {
+    let second = time.div_euclid(1_000) + i64::from(time.rem_euclid(1_000) > 0);
+    second.clamp(0, i64::from(u32::MAX)) as u32
 }
 
 impl Stamps {
     /// How many points show one window.
     pub fn of_each_window(&self) -> u64 {
-        0
+        if self.of_one_window {
+            self.last.unsigned_abs().saturating_add(1)
+        } else {
+            1
+        }
     }
 
     /// The times of the points that show window `number`.
-    pub fn of_window(&self, _number: u64) -> impl Iterator<Item = i64> + '_ {
-        std::iter::empty()
+    pub fn of_window(&self, number: u64) -> impl Iterator<Item = i64> + '_ {
+        let number = i64::try_from(number).unwrap_or(i64::MAX);
+        let numbers = if self.of_one_window {
+            0..=self.last
+        } else {
+            number..=number
+        };
+        numbers.map(|number| self.first.saturating_add(number.saturating_mul(self.step)))
     }
 }
 
@@ -70,12 +96,16 @@ mod tests {
     const SECOND: i64 = 1_000;
     const MOST_SECONDS: u32 = u32::MAX;
 
+    /// A query's range, its request, the first end, the step, the last number
+    /// and the range of its windows, their seconds, and the points' times.
+    type Case<'a> = (&'a str, Times, [i64; 4], [u32; 2], &'a [i64]);
+
     /// T4.
     #[test]
     fn times_into_windows() {
         let chart = Times::chart(DECEMBER - 29 * DAY, DECEMBER, DAY);
         let three_points = Times::chart(DECEMBER, DECEMBER + 2 * DAY, DAY);
-        let cases: Vec<(&str, Times, [i64; 4], [u32; 2], &[i64])> = vec![
+        let cases: Vec<Case<'_>> = vec![
             (
                 "[30d]",
                 Times::instant(DECEMBER),

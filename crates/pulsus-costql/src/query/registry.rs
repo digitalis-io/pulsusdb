@@ -13,13 +13,51 @@ pub struct CostName {
     pub basis: &'static str,
 }
 
-pub static NAMES: &[CostName] = &[];
+pub static NAMES: &[CostName] = &[
+    CostName {
+        name: "costql:billed",
+        column: "BilledCost",
+        basis: "billed",
+    },
+    CostName {
+        name: "costql:effective",
+        column: "EffectiveCost",
+        basis: "effective",
+    },
+];
 
 /// What follows [`PREFIX`] in the names that are not answered yet.
-static LATER: &[&str] = &[];
+static LATER: &[&str] = &[
+    "list",
+    "contracted",
+    "pricing_currency_effective",
+    "consumed_quantity",
+    "pricing_quantity",
+    "invoice",
+    "invoice_effective",
+    "invoice_list",
+    "invoice_contracted",
+    "invoice_consumed_quantity",
+    "invoice_pricing_quantity",
+    "list_unit_price",
+    "contracted_unit_price",
+    "pricing_currency_list_unit_price",
+    "pricing_currency_contracted_unit_price",
+    "allocated_billed",
+    "allocated_effective",
+    "allocated_list",
+    "allocated_contracted",
+    "estimated",
+    "reconciled_effective",
+    "reconciled_billed",
+    "commitment_utilisation",
+    "commitment_coverage",
+    "commitment_amount",
+    "source_observed",
+];
 
 /// What follows [`PREFIX`] at the beginning of more of them.
-static LATER_BEGINNINGS: &[&str] = &[];
+static LATER_BEGINNINGS: &[&str] = &["demand:", "capacity:", "utilisation:"];
 
 /// Where a label's value comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,7 +88,73 @@ pub struct Label {
     pub shown: Shown,
 }
 
-pub static LABELS: &[Label] = &[];
+const fn of_column(name: &'static str, column: &'static str, shown: Shown) -> Label {
+    Label {
+        name,
+        source: Source::Column(column),
+        shown,
+    }
+}
+
+const fn of_all_lines(name: &'static str, source: Source) -> Label {
+    Label {
+        name,
+        source,
+        shown: Shown::Always,
+    }
+}
+
+const fn date(name: &'static str) -> Label {
+    Label {
+        name,
+        source: Source::Date,
+        shown: Shown::Named,
+    }
+}
+
+pub static LABELS: &[Label] = &[
+    of_column("provider", "ServiceProviderName", Shown::Default),
+    of_column("billing_account", "BillingAccountId", Shown::Default),
+    of_column("sub_account", "SubAccountId", Shown::Default),
+    of_column("region", "RegionId", Shown::Default),
+    of_column("service_category", "ServiceCategory", Shown::Default),
+    of_column("cloud_service", "ServiceName", Shown::Default),
+    of_column("charge_category", "ChargeCategory", Shown::Default),
+    of_column("resource_id", "ResourceId", Shown::Default),
+    of_column("zone", "AvailabilityZone", Shown::Named),
+    of_column("resource_type", "ResourceType", Shown::Named),
+    of_column("charge_class", "ChargeClass", Shown::Named),
+    of_column("service_subcategory", "ServiceSubcategory", Shown::Named),
+    of_column("host_provider", "HostProviderName", Shown::Named),
+    of_column("invoice_issuer", "InvoiceIssuerName", Shown::Named),
+    of_column("sku_id", "SkuId", Shown::Named),
+    of_column("sku_price_id", "SkuPriceId", Shown::Named),
+    of_column(
+        "commitment_discount_id",
+        "CommitmentDiscountId",
+        Shown::Named,
+    ),
+    of_column(
+        "commitment_discount_status",
+        "CommitmentDiscountStatus",
+        Shown::Named,
+    ),
+    of_column(
+        "commitment_discount_type",
+        "CommitmentDiscountType",
+        Shown::Named,
+    ),
+    of_column("currency", "BillingCurrency", Shown::Always),
+    of_column("billing_currency", "BillingCurrency", Shown::Always),
+    of_all_lines("cost_basis", Source::Basis),
+    of_all_lines("cost_origin", Source::Fixed("provider")),
+    of_all_lines("cost_kind", Source::Fixed("money")),
+    date("billing_month"),
+    date("billing_period_start"),
+    date("charge_month"),
+    date("charge_period_start"),
+    date("charge_period_end"),
+];
 
 /// What a name that begins with [`PREFIX`] is.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,35 +165,57 @@ pub enum Named {
     Unknown,
 }
 
-pub fn named(_name: &str) -> Named {
-    Named::Unknown
+pub fn named(name: &str) -> Named {
+    if let Some(cost) = NAMES.iter().find(|cost| cost.name == name) {
+        return Named::Cost(cost);
+    }
+    let is_later = name.strip_prefix(PREFIX).is_some_and(|rest| {
+        LATER.contains(&rest)
+            || LATER_BEGINNINGS
+                .iter()
+                .any(|beginning| rest.starts_with(beginning))
+    });
+    if is_later {
+        Named::Later
+    } else {
+        Named::Unknown
+    }
 }
 
-pub fn label(_name: &str) -> Option<&'static Label> {
-    None
+pub fn label(name: &str) -> Option<&'static Label> {
+    LABELS.iter().find(|label| label.name == name)
 }
 
 impl Label {
     /// Amounts that differ in it are in different currencies.
     pub fn is_currency(&self) -> bool {
-        false
+        self.shown == Shown::Always && matches!(self.source, Source::Column(_))
     }
 
     /// Its value when every line of a statement has the same: a text of this
     /// program.
-    pub fn fixed(&self, _amount: &CostName) -> Option<&'static str> {
-        None
+    pub fn fixed(&self, amount: &CostName) -> Option<&'static str> {
+        match self.source {
+            Source::Basis => Some(amount.basis),
+            Source::Fixed(text) => Some(text),
+            Source::Column(_) | Source::Date => None,
+        }
     }
 }
 
 /// The names, as a refusal lists them.
 pub fn name_list() -> String {
-    String::new()
+    let names: Vec<&str> = NAMES.iter().map(|cost| cost.name).collect();
+    names.join(", ")
 }
 
 /// The labels, as a refusal lists them.
 pub fn label_list() -> String {
-    String::new()
+    let labels = LABELS.iter().filter(|label| label.source != Source::Date);
+    labels
+        .map(|label| label.name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]

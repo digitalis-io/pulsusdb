@@ -1,15 +1,68 @@
 //! Money: whole numbers of a unit's 10⁻¹², and the one place that prints
 //! them.
 
+/// The decimals of a unit.
+const DECIMALS: usize = 12;
+
+const USUAL_DECIMALS: usize = 2;
+
+/// The currencies with other decimals than the usual ones.
+static OTHER_DECIMALS: &[(usize, &[&str])] = &[
+    (
+        0,
+        &[
+            "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI",
+            "VND", "VUV", "XAF", "XOF", "XPF",
+        ],
+    ),
+    (3, &["BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"]),
+    (4, &["CLF", "UYW"]),
+];
+
 /// The number of units that `text`, a decimal number with at most twelve
 /// decimals, names; `None` for one that does not fit.
-pub fn units(_text: &str) -> Option<i128> {
-    Some(0)
+pub fn units(text: &str) -> Option<i128> {
+    let (whole, decimals) = text.split_once('.').unwrap_or((text, ""));
+    if decimals.len() > DECIMALS {
+        return None;
+    }
+    format!("{whole}{decimals:0<DECIMALS$}").parse().ok()
 }
 
 /// `units` as an amount in `currency`, rounded once, half to even.
-pub fn print(_units: i128, _currency: &str) -> String {
-    String::new()
+pub fn print(units: i128, currency: &str) -> String {
+    let decimals = decimals_of(currency).unwrap_or_else(|| {
+        let decimals = format!("{:0DECIMALS$}", units.unsigned_abs() % ten_to(DECIMALS));
+        decimals.trim_end_matches('0').len().max(USUAL_DECIMALS)
+    });
+    let step = ten_to(DECIMALS - decimals);
+    let units_left = units.unsigned_abs() % step;
+    let mut amount = units.unsigned_abs() / step;
+    if units_left * 2 > step || (units_left * 2 == step && amount % 2 == 1) {
+        amount += 1;
+    }
+    let sign = if units < 0 && amount > 0 { "-" } else { "" };
+    let (whole, rest) = (amount / ten_to(decimals), amount % ten_to(decimals));
+    match decimals {
+        0 => format!("{sign}{whole}"),
+        _ => format!("{sign}{whole}.{rest:0decimals$}"),
+    }
+}
+
+/// The decimals that a currency is printed with; `None` for a text that is no
+/// currency's code: as many as the amount has, and at least the usual ones.
+fn decimals_of(currency: &str) -> Option<usize> {
+    let is_code = currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_uppercase());
+    let listed = || {
+        OTHER_DECIMALS
+            .iter()
+            .find(|(_, currencies)| currencies.contains(&currency))
+    };
+    is_code.then(|| listed().map_or(USUAL_DECIMALS, |(decimals, _)| *decimals))
+}
+
+fn ten_to(exponent: usize) -> u128 {
+    10_u128.pow(exponent as u32)
 }
 
 #[cfg(test)]

@@ -124,10 +124,20 @@ impl CostError {
             | CostError::Expired { .. }
             | CostError::NotReplayable { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
             CostError::NotBuilt
+            | CostError::NotReadable
             | CostError::NotReady
             | CostError::NotNow(_)
             | CostError::Unavailable(_) => (Some("SOURCE_UNAVAILABLE"), 503, "unavailable"),
-            _ => (None, 500, "internal"),
+            CostError::Context(_) => (Some("INVALID_CONTEXT"), 400, "bad_data"),
+            CostError::UnknownName(_) => (Some("UNKNOWN_COST_NAME"), 400, "bad_data"),
+            CostError::UnknownLabel(_) => (Some("UNKNOWN_DIMENSION"), 400, "bad_data"),
+            CostError::NotAvailable(..) => (Some("FUNCTION_NOT_AVAILABLE"), 400, "bad_data"),
+            CostError::CurrencyMismatch(_) => (Some("CURRENCY_MISMATCH"), 422, "execution"),
+            CostError::UnitMismatch(_) => (Some("UNIT_MISMATCH"), 422, "execution"),
+            CostError::TooManySeries(_) | CostError::TooManyRows(_) => {
+                (Some("QUERY_LIMIT_EXCEEDED"), 422, "execution")
+            }
+            CostError::Overflow => (Some("NUMERIC_OVERFLOW"), 422, "execution"),
         };
         ErrorAnswer {
             code,
