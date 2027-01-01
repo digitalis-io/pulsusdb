@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 
 use costql::bill_lines::{BillLines, CHARGED, DECEMBER, Written};
 use costql::{
-    Server, Statements, agent_manifest, call, envelope, import_of, manifest, manifest_path, source,
-    texts, view, with, with_active,
+    Server, Statements, agent_manifest, call, envelope, import_of, manifest, manifest_path, run,
+    source, texts, view, with, with_active,
 };
 use costql_bills::{
     Bill, Books, DAY, IN_DECEMBER, IN_NOVEMBER, OCTOBER, Reports, at, epochs_of, now_ms, pounds,
@@ -59,11 +59,8 @@ macro_rules! skip_unless_live {
     };
 }
 
-async fn fresh(name: &str) -> ScopedDb {
-    ScopedDb::fresh(pulsus_testkit::test_db(name))
-        .await
-        .with_cost_tables()
-        .await
+async fn fresh(name: String) -> ScopedDb {
+    ScopedDb::fresh(name).await.with_cost_tables().await
 }
 
 fn reports<'a>(client: &'a ChClient, database: &ScopedDb) -> Reports<'a> {
@@ -111,7 +108,7 @@ fn months(october: [&str; 2], november: [&str; 2], december: [&str; 2]) -> [[Str
 async fn a_bill_is_published() {
     skip_unless_live!();
     let port = 31_086;
-    let database = fresh("pulsus_costql_publish_it_bills").await;
+    let database = fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_bills")).await;
     let client = client(&database).await;
     let server = spawn(port, &database);
     let reports = reports(&client, &database);
@@ -291,7 +288,7 @@ async fn in_november(reports: &Reports<'_>) -> String {
 async fn the_hand_cases() {
     skip_unless_live!();
     let port = 31_087;
-    let database = fresh("pulsus_costql_publish_it_cases").await;
+    let database = fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_cases")).await;
     let client = client(&database).await;
     let server = spawn(port, &database);
     let reports = reports(&client, &database);
@@ -461,6 +458,7 @@ async fn sequences_of_a_scope(server: &Server, reports: &Reports<'_>) {
         &of(&third, "DL22", [3, 7, 4200]),
         json!({"validate_only": true, "manifest": agent_manifest(3)}),
     );
+    let since = now_ms();
     let import = third.send(server, "t1", &trial);
     assert_eq!(server.commit("t1", &import).status, 202);
     let checked = server.checked("t1", &import);
@@ -468,6 +466,14 @@ async fn sequences_of_a_scope(server: &Server, reports: &Reports<'_>) {
     assert_eq!(checked.body, validated);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(server.import("t1", &import).body, validated);
+    // Its lines are stored nowhere: a try to publish it would only wait.
+    let tries = format!(
+        "SELECT toString(count()) AS s FROM system.query_log \
+         WHERE log_comment = 'publication of {import}' \
+         AND query_start_time_microseconds >= fromUnixTimestamp64Milli({since})"
+    );
+    run(reports.client, "SYSTEM FLUSH LOGS query_log").await;
+    assert_eq!(texts(reports.client, &tries).await, ["0"]);
     let again = server.create("t1", &trial);
     assert_eq!((again.status, &again.body), (200, &validated));
     assert_eq!(in_november(reports).await, "GBP 270 3");
@@ -676,7 +682,7 @@ async fn a_publication_is_cut_off() {
     skip_unless_live!();
     let port_x = 31_088;
     let port_y = 31_089;
-    let database = fresh("pulsus_costql_publish_it_cut_off").await;
+    let database = fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_cut_off")).await;
     let client = client(&database).await;
     let proxy = LossyProxy::before(clickhouse_address());
     let behind = || spawn_at(port_x, &database, &proxy.address.to_string());
@@ -763,7 +769,7 @@ async fn two_bills_at_once() {
     skip_unless_live!();
     let port_x = 31_090;
     let port_y = 31_091;
-    let database = fresh("pulsus_costql_publish_it_at_once").await;
+    let database = fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_at_once")).await;
     let client = client(&database).await;
     let proxy = LossyProxy::before(clickhouse_address());
     let log_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -1008,7 +1014,7 @@ async fn a_report_sees_one_bill() {
     skip_unless_live!();
     const LINES_OF_A_PART: usize = 12_500;
     let port = 31_092;
-    let database = fresh("pulsus_costql_publish_it_one_bill").await;
+    let database = fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_one_bill")).await;
     let client = client(&database).await;
     let server = spawn(port, &database);
     for tenant in ["t1", "t2"] {
@@ -1066,7 +1072,7 @@ async fn a_report_sees_one_bill() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_reads_its_own_bills() {
     skip_unless_live!();
-    let database = fresh("pulsus_costql_publish_it_ranges").await;
+    let database = fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_ranges")).await;
     let client = client(&database).await;
     let books = Books {
         tables: tables(&database),
@@ -1081,7 +1087,7 @@ async fn a_report_reads_its_own_bills() {
 async fn what_cannot_be_replayed() {
     skip_unless_live!();
     let port = 31_093;
-    let database = fresh("pulsus_costql_publish_it_replay").await;
+    let database = fresh(pulsus_testkit::test_db("pulsus_costql_publish_it_replay")).await;
     let client = client(&database).await;
     let server = spawn(port, &database);
     let mut sent = Statements::default();

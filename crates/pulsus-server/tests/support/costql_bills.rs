@@ -561,7 +561,8 @@ impl Books<'_> {
         let sql = format!(
             "INSERT INTO {database}.cost_publications SELECT * REPLACE(9 AS epoch, \
              'InvoiceDetail' AS dataset, toUInt128(8) AS scope_key, [toUUID('{}')] AS batches) \
-             FROM {database}.cost_publications WHERE tenant_id = '{tenant}' AND epoch = 3",
+             FROM (SELECT * FROM {database}.cost_publications \
+             WHERE tenant_id = '{tenant}' AND epoch = 3)",
             pulsus_costql::delivery::catalogue::uuid_text(batch(OF_ANOTHER_DATASET)),
         );
         super::costql::run(self.first, &sql).await;
