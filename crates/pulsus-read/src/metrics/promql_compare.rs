@@ -145,25 +145,26 @@ impl CompareShape {
     }
 
     /// What is refused of the series of `table`: groups it can not list, or a
-    /// match it can not make.
+    /// match it can not make. That match can leave an argument no series here
+    /// and some in the query by itself, so an empty table is asked too.
     pub fn refused_over(&self, table: &CompareTable) -> Option<PromqlError> {
         let refused = |(argument, series): (&Argument, &Option<NodeSeries>)| {
             let NodeSeries::Pair(pair) = series.as_ref()? else {
                 return None;
             };
             let why = if pair.metadata() {
-                "a type or a unit among its labels"
+                "of this match of series with the label __type__ or __unit__"
             } else if pair.adds() {
-                "a copied label that changes within the range"
+                "with a copied label that changes within the range"
             } else {
                 return None;
             };
             let aggregation = argument.results()?.name();
-            let construct = not_over(&format!("{aggregation}() with {why}"));
+            let construct = not_over(&format!("{aggregation}() {why}"));
             Some(PromqlError::Unsupported { construct })
         };
-        let arguments = self.arguments.iter().zip(&table.results);
-        arguments.filter(|_| !table.is_empty).find_map(refused)
+        let mut arguments = self.arguments.iter().zip(&table.results);
+        arguments.find_map(refused)
     }
 
     /// The stages of its statement, as its explain entry begins with them.

@@ -1578,6 +1578,7 @@ The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delt
 | A native histogram under an aggregation | as in that aggregation by itself where it leaves one out or counts it: `max` has its notice, `count` counts it. Under any other, `422`, `not yet supported: compare() over sum() of native histograms` |
 | An aggregation over a vector match with more than one series on a side that must have one | `422`, with the first such step: `compare(): the second argument has more than one series for the same match group of "/" at 2026-01-05T14:20:00Z; ask it alone to see which` |
 | An aggregation over a match that copies a label, as `group_left (node)`, where that label changes within the range and decides the group | `422`, `not yet supported: compare() over sum() with a copied label that changes within the range` |
+| An aggregation over two or more operators between metrics, or over `or`, `and` or `unless`, where a series has the label `__type__` or `__unit__` and arithmetic takes it away or the aggregation keeps it | `422`, `not yet supported: compare() over sum() of this match of series with the label __type__ or __unit__`. `sum by (pod) (a / b)` is answered |
 | Any other argument | `422`, which names it: `not yet supported: compare() over label_replace()`, `… over "or" between two vectors`, `… over "^" with a number`, `… over sum() of max()` |
 | A `compare` inside a subquery | `422`, `not yet supported: compare() inside a subquery` |
 
