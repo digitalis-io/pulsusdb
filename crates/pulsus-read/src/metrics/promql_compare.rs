@@ -564,65 +564,44 @@ mod tests {
         }
     }
 
-    /// A value whose last digits may be others than those the query has by
-    /// itself does not decide which series an argument has: by no comparison
-    /// and no function that jumps, in either argument, raw and at a level.
-    /// Left as it is, or only scaled and bounded, it is read.
+    /// A value whose last digits can be others than those the query has by
+    /// itself may still decide which series an argument has, by a comparison
+    /// or a function that jumps, in either argument, raw and at a level:
+    /// nothing else can work a comparison out.
     #[tokio::test]
-    async fn no_last_digit_decides() {
-        for function in [
-            "avg_over_time",
-            "stddev_over_time",
-            "stdvar_over_time",
-            "delta",
-            "deriv",
+    async fn a_last_digit_is_no_reason_to_refuse() {
+        for of in [
+            "avg_over_time(m_total[12m])",
+            "stddev_over_time(m_total[12m])",
+            "stdvar_over_time(m_total[12m])",
+            "delta(m_total[12m])",
+            "deriv(m_total[12m])",
+            "predict_linear(m_total[12m], 60)",
+            "rate(m_total[12m])",
+            "sum_over_time(m_total[12m])",
         ] {
-            let of = format!("{function}(m_total[12m])");
-            let compared = format!("a comparison of {function}() with a number");
-            let mut cases: Vec<(String, Option<String>)> = Vec::new();
+            let mut arguments = vec![
+                of.to_string(),
+                format!("{of} * 100 > 10 < 20"),
+                format!("clamp_max(abs({of}) * 8 / 2, 1)"),
+            ];
             for by in ["==", "!=", ">", "<", ">=", "<=", "> bool", "== bool"] {
-                cases.push((format!("{of} {by} 0.1"), Some(compared.clone())));
-                cases.push((format!("0.1 {by} {of} * 2"), Some(compared.clone())));
+                arguments.push(format!("{of} {by} 0.1"));
+                arguments.push(format!("0.1 {by} {of} * 2"));
             }
-            cases.push((format!("{of} * 100 > 10 < 20"), Some(compared.clone())));
             for jump in ["floor", "ceil", "round", "sgn", "sqrt"] {
-                let over = format!("{jump}() of {function}()");
-                cases.push((format!("{jump}({of} * 10) > 1"), Some(over)));
+                arguments.push(format!("{jump}({of} * 10) > 1"));
             }
-            cases.push((of.clone(), None));
-            cases.push((format!("clamp_max(abs({of}) * 8 / 2, 1)"), None));
-            for (argument, over) in cases {
+            for argument in arguments {
                 for query in [
                     format!("compare({argument}, rate(m_total[12m]))"),
                     format!("compare(rate(m_total[12m]), {argument})"),
                 ] {
                     for back_ms in [0, 2 * DAY] {
-                        let step_ms = if back_ms == 0 { 0 } else { 12 * MINUTE };
-                        let told = explain_only_back(&query, back_ms, step_ms, None).await;
-                        let told = told.map(|sent| texts(&sent).len());
-                        let told = told.map_err(|refused| refused.to_string());
-                        let want = match &over {
-                            None => Ok(1),
-                            Some(over) => {
-                                Err(format!("promql: not yet supported: compare() over {over}"))
-                            }
-                        };
-                        assert_eq!(told, want, "{query}, {back_ms}");
+                        let sent = sent(&query, back_ms).await;
+                        assert_eq!(texts(&sent).len(), 1, "{query}, {back_ms}");
                     }
                 }
-            }
-        }
-        // The others have the last digits of the query by itself.
-        for function in [
-            "rate",
-            "increase",
-            "sum_over_time",
-            "max_over_time",
-            "last_over_time",
-        ] {
-            let query = format!("compare(m_total, floor({function}(m_total[12m])) > 5)");
-            for back_ms in [0, 2 * DAY] {
-                assert_eq!(texts(&sent(&query, back_ms).await).len(), 1, "{query}");
             }
         }
     }
