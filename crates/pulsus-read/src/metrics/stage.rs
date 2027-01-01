@@ -12,7 +12,7 @@ use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, Selec
 use super::grouped::{
     Arm, Combine, Combined, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MOST_INPUTS, MatchSpec,
     OverGroup, RangeCall, ScalarStep, ScalarSteps, Term, ValueFn, ValueStep, by_name, constant_of,
-    grid_of, is_general, range_scale, turns_on_last_digits,
+    decides_by_last_digit, grid_of, is_general, range_scale, turns_on_last_digits,
 };
 use super::promql_compare::{Argument, CompareShape};
 use super::render::grouped::leaf_fits;
@@ -99,6 +99,10 @@ pub enum NodeDecline {
     /// An operand that is a number not worked out beforehand: one that can
     /// change with the step, or `pi()`.
     Parameter,
+    /// Of a comparison: a number compared with a range function's value, or a
+    /// function that jumps, would decide by last digits that can be others
+    /// than the evaluator's.
+    LastDigits,
     /// What is applied to the values takes more text than
     /// [`MOST_TEXT`](super::render::grouped::MOST_TEXT).
     StatementTooLarge,
@@ -120,10 +124,10 @@ pub struct Refused {
 
 /// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
 /// applied to its value, or the decline for an operator no statement
-/// computes.
+/// computes, with the expression it is of.
 struct Operand<'e> {
     leaf: &'e PlanExpr,
-    steps: Result<ScalarSteps, NodeDecline>,
+    steps: Result<ScalarSteps, (NodeDecline, &'e PlanExpr)>,
 }
 
 impl<'e> Operand<'e> {
@@ -163,7 +167,7 @@ impl<'e> Operand<'e> {
                     bool_modifier: *bool_modifier,
                     drops_name: binop::vector_scalar_drops_name(*bin, *bool_modifier),
                 })),
-                Err(decline) => declined = Some(decline),
+                Err(decline) => declined = Some((decline, leaf)),
             }
             leaf = inner;
         }
@@ -179,10 +183,22 @@ impl<'e> Operand<'e> {
     }
 }
 
-/// The expression a comparison's `argument` is, the numbers and the functions
-/// of one value around it left out, as its leaf is found.
-pub(super) fn under_numbers(argument: &PlanExpr) -> &PlanExpr {
-    Operand::of(argument).leaf
+/// What of a comparison's `argument` was declined for `why`: an operator with
+/// a number, or the expression inside the numbers and the functions of one
+/// value.
+pub(super) fn declined_in(argument: &PlanExpr, why: NodeDecline) -> &PlanExpr {
+    let Operand { leaf, steps } = Operand::of(argument);
+    match steps {
+        // A leaf that is a pair was declined before what is around it.
+        Err((decline, operator)) if why == decline && !combines(leaf) => operator,
+        _ => leaf,
+    }
+}
+
+/// What is applied in a comparison's `argument` that last digits would decide.
+pub(super) fn decided_in(argument: &PlanExpr) -> Option<ValueStep> {
+    let steps = Operand::of(argument).steps.ok()?;
+    decides_by_last_digit(&steps).copied()
 }
 
 /// What [`Stage::of`] reads beside the aggregate: the query's selectors and
@@ -286,7 +302,7 @@ fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, Node
         range_ms,
     } = read_of(operand.leaf, asked)?;
     let metric_name = plain_metric_name(selector).ok_or(NodeDecline::Selector)?;
-    let steps = operand.steps?;
+    let steps = operand.steps.map_err(|(decline, _)| decline)?;
     let Some(grid) = grid_of(selector, asked.params, range_ms) else {
         return Ok(None);
     };
@@ -380,11 +396,13 @@ impl Stage {
         true
     }
 
-    /// The leaf a comparison's argument is. Its last digits are no reason to
-    /// decline it: the evaluator never answers a comparison, so there is none
-    /// for it to differ from.
+    /// The leaf a comparison's argument is. Its series are those the
+    /// expression has by itself, so none is there by a last digit.
     fn argument(expr: &PlanExpr, asked: &Asked<'_>) -> Result<Leaf, NodeDecline> {
         let leaf = leaf_of(Operand::of(expr), asked)?.ok_or(NodeDecline::GridOverflow)?;
+        if leaf.turns_on_last_digits() {
+            return Err(NodeDecline::LastDigits);
+        }
         match leaf_fits(&leaf.steps) {
             true => Ok(leaf),
             false => Err(NodeDecline::StatementTooLarge),
@@ -551,7 +569,7 @@ fn combined(
         Ok(Combined {
             by: by?,
             sides: [sides.0?, sides.1?],
-            steps: operand.steps?,
+            steps: operand.steps.map_err(|(decline, _)| decline)?,
         })
     };
     Ok(made())

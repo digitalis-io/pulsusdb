@@ -619,6 +619,12 @@ impl Leaf {
         window || self.steps.drops_name()
     }
 
+    /// Whether what is applied to its value decides by last digits that can be
+    /// others than the evaluator's.
+    pub fn turns_on_last_digits(&self) -> bool {
+        self.value.close() && decides_by_last_digit(&self.steps).is_some()
+    }
+
     /// What it reads, as an explain entry says it.
     pub(super) fn told(&self) -> String {
         let range = super::rollup::duration_text(self.range_ms);
@@ -852,14 +858,19 @@ struct Close {
 }
 
 impl Close {
-    /// Whether a value is close once `steps` are applied to it, or `None`
-    /// where one of them decides by it.
-    fn after(&self, close: bool, steps: &ScalarSteps) -> Option<bool> {
-        let decides = |step: &ValueStep| match step {
+    /// The first of `steps` that decides by a value, where it is `close`.
+    fn decides<'s>(&self, close: bool, steps: &'s ScalarSteps) -> Option<&'s ValueStep> {
+        let decides = |step: &&ValueStep| match step {
             ValueStep::Number(step) => self.strict && step.op.is_cmp(),
             ValueStep::Function(func) => func.jumps(),
         };
-        (!close || !steps.iter().any(decides)).then_some(close)
+        steps.iter().filter(|_| close).find(decides)
+    }
+
+    /// Whether a value is close once `steps` are applied to it, or `None`
+    /// where one of them decides by it.
+    fn after(&self, close: bool, steps: &ScalarSteps) -> Option<bool> {
+        self.decides(close, steps).is_none().then_some(close)
     }
 
     fn result(&self, result: &Combined, inputs: &[bool]) -> Option<bool> {
@@ -876,6 +887,11 @@ impl Close {
         }
         self.after(close, &result.steps)
     }
+}
+
+/// The first of `steps` that a value's last digits could decide.
+pub fn decides_by_last_digit(steps: &ScalarSteps) -> Option<&ValueStep> {
+    Close { strict: true }.decides(true, steps)
 }
 
 /// Whether an aggregate over `inputs`, or over the `result` of them, is more
@@ -1210,7 +1226,8 @@ impl ValueFn {
         Some((ValueFn::of(*func, scalar_args)?, arg))
     }
 
-    fn told(self) -> String {
+    /// It, and the number it is given: `clamp_min 0`.
+    pub(super) fn told(self) -> String {
         match self {
             ValueFn::Abs => "abs".to_string(),
             ValueFn::Ceil => "ceil".to_string(),

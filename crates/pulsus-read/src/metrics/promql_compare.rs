@@ -4,11 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use pulsus_promql::plan::{RangeSource, for_each_child};
+use pulsus_promql::plan::{OverTimeParamFn, RangeSource, for_each_child};
 use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId};
 
 use super::compile::spelled;
-use super::grouped::{Grid, Leaf, MadeInto, OnHistogram};
+use super::grouped::{Grid, Leaf, MadeInto, OnHistogram, RangeCall, ValueStep};
 use super::pair_table::NumberedSide;
 use super::stage::{NodeDecline, Refused};
 use crate::compare::{META_TYPE, SIDES};
@@ -118,8 +118,16 @@ fn argument_of(expr: &PlanExpr, self_pos: usize, at: usize) -> Option<&PlanExpr>
 }
 
 fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
-    let node = super::stage::under_numbers(argument);
+    let node = super::stage::declined_in(argument, why);
     not_over(&match why {
+        NodeDecline::LastDigits => match super::stage::decided_in(argument) {
+            Some(ValueStep::Function(func)) => {
+                let func = func.told();
+                let (name, _) = func.split_once(' ').unwrap_or((&func, ""));
+                format!("{name}() of {}", spelled(node))
+            }
+            _ => format!("a comparison of {} with a number", spelled(node)),
+        },
         NodeDecline::Parameter => "a number that can change with the step".to_string(),
         NodeDecline::GridOverflow => "times this far apart".to_string(),
         NodeDecline::StatementTooLarge => return TOO_LONG.to_string(),
@@ -128,11 +136,10 @@ fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
             if inside {
                 return "compare() inside a subquery".to_string();
             }
-            unread_selector(node)
+            unread_selector(plan, node)
         }
+        NodeDecline::RangeFunction | NodeDecline::Function => unread_function(node),
         NodeDecline::Aggregation
-        | NodeDecline::RangeFunction
-        | NodeDecline::Function
         | NodeDecline::NameGrouping
         | NodeDecline::Operator
         | NodeDecline::Matching => spelled(node),
@@ -157,12 +164,37 @@ fn selector_of(node: &PlanExpr) -> Option<SelectorId> {
     }
 }
 
+/// A function that is not worked out; one that is, but for the numbers it is
+/// given, or for its fixed time.
+fn unread_function(node: &PlanExpr) -> String {
+    let name = spelled(node);
+    match node {
+        PlanExpr::MathFn { scalar_args, .. } if !scalar_args.is_empty() => {
+            format!("{name} with these numbers")
+        }
+        PlanExpr::OverTimeParam {
+            func: OverTimeParamFn::Quantile | OverTimeParamFn::PredictLinear,
+            ..
+        } => match RangeCall::of(node).and_then(|call| call.parts().0) {
+            None => format!("{name} with this number"),
+            Some(_) => format!("{name} at a fixed time"),
+        },
+        _ => name,
+    }
+}
+
 /// What of a selector is not read: what stands around it, or its name.
-fn unread_selector(node: &PlanExpr) -> String {
+fn unread_selector(plan: &QueryPlan, node: &PlanExpr) -> String {
     match (node, range_of(node)) {
         (PlanExpr::Selector(_), _) => "a metric name with a second matcher on the name".to_string(),
         (_, Some(RangeSource::Subquery(_))) => format!("{} of a subquery", spelled(node)),
-        (_, Some(RangeSource::Selector(_))) => format!("{} of an anchored range", spelled(node)),
+        (_, Some(RangeSource::Selector(id))) => {
+            let range = match plan.selectors[*id].smoothed {
+                true => "a smoothed range",
+                false => "an anchored range",
+            };
+            format!("{} of {range}", spelled(node))
+        }
         (_, None) => spelled(node),
     }
 }
@@ -529,6 +561,34 @@ mod tests {
             ),
             ("(m_total ^ n_total) > 5", Some("\"^\" between two vectors")),
             ("rate(m_total[1h:1m])", Some("rate() of a subquery")),
+            ("m_total ^ 2", Some("\"^\" with a number")),
+            ("2 ^ m_total > 5", Some("\"^\" with a number")),
+            ("rate(m_total[5m]) * 8 % 2 > 1", Some("\"%\" with a number")),
+            ("abs(m_total atan2 2)", Some("\"atan2\" with a number")),
+            ("(m_total / n_total) ^ 2", Some("\"/\" between two vectors")),
+            ("exp(m_total) * 2", Some("exp()")),
+            ("clamp(m_total, 5, 1)", Some("clamp() with these numbers")),
+            ("round(m_total, 1 / 0)", Some("round() with these numbers")),
+            (
+                "quantile_over_time(2, m_total[5m])",
+                Some("quantile_over_time() with this number"),
+            ),
+            (
+                "predict_linear(m_total[5m], scalar(n_total))",
+                Some("predict_linear() with this number"),
+            ),
+            (
+                "double_exponential_smoothing(m_total[5m], 0.5, 0.5)",
+                Some("double_exponential_smoothing()"),
+            ),
+            (
+                "rate(m_total[5m] anchored)",
+                Some("rate() of an anchored range"),
+            ),
+            (
+                "rate(m_total[5m] smoothed)",
+                Some("rate() of a smoothed range"),
+            ),
             (
                 "max_over_time(rate(m_total[5m])[1h:1m])",
                 Some("max_over_time() of a subquery"),
@@ -557,6 +617,69 @@ mod tests {
                     (Ok(sent), Some(_)) => panic!("{query}: {:?}", texts(&sent)),
                     (Err(refused), None) => panic!("{query}: {refused}"),
                 }
+            }
+        }
+    }
+
+    /// A value whose last digits may be others than those the query has by
+    /// itself does not decide which series an argument has: by no comparison
+    /// and no function that jumps, in either argument, raw and at a level.
+    /// Left as it is, or only scaled and bounded, it is read.
+    #[tokio::test]
+    async fn no_last_digit_decides() {
+        for function in [
+            "avg_over_time",
+            "stddev_over_time",
+            "stdvar_over_time",
+            "delta",
+            "deriv",
+        ] {
+            let of = format!("{function}(m_total[12m])");
+            let compared = format!("a comparison of {function}() with a number");
+            let mut cases: Vec<(String, Option<String>)> = Vec::new();
+            for by in ["==", "!=", ">", "<", ">=", "<=", "> bool", "== bool"] {
+                cases.push((format!("{of} {by} 0.1"), Some(compared.clone())));
+                cases.push((format!("0.1 {by} {of} * 2"), Some(compared.clone())));
+            }
+            cases.push((format!("{of} * 100 > 10 < 20"), Some(compared.clone())));
+            for jump in ["floor", "ceil", "round", "sgn", "sqrt"] {
+                let over = format!("{jump}() of {function}()");
+                cases.push((format!("{jump}({of} * 10) > 1"), Some(over)));
+            }
+            cases.push((of.clone(), None));
+            cases.push((format!("clamp_max(abs({of}) * 8 / 2, 1)"), None));
+            for (argument, over) in cases {
+                for query in [
+                    format!("compare({argument}, rate(m_total[12m]))"),
+                    format!("compare(rate(m_total[12m]), {argument})"),
+                ] {
+                    for back_ms in [0, 2 * DAY] {
+                        let step_ms = if back_ms == 0 { 0 } else { 12 * MINUTE };
+                        let told = explain_only_back(&query, back_ms, step_ms, None).await;
+                        let told = told.map(|sent| texts(&sent).len());
+                        let told = told.map_err(|refused| refused.to_string());
+                        let want = match &over {
+                            None => Ok(1),
+                            Some(over) => {
+                                Err(format!("promql: not yet supported: compare() over {over}"))
+                            }
+                        };
+                        assert_eq!(told, want, "{query}, {back_ms}");
+                    }
+                }
+            }
+        }
+        // The others have the last digits of the query by itself.
+        for function in [
+            "rate",
+            "increase",
+            "sum_over_time",
+            "max_over_time",
+            "last_over_time",
+        ] {
+            let query = format!("compare(m_total, floor({function}(m_total[12m])) > 5)");
+            for back_ms in [0, 2 * DAY] {
+                assert_eq!(texts(&sent(&query, back_ms).await).len(), 1, "{query}");
             }
         }
     }
