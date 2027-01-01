@@ -10254,7 +10254,7 @@ fn t1_render(
     use pulsus_read::metrics::render::names::{Set, TableName};
     use pulsus_read::metrics::render::routed::hist_part;
     use pulsus_read::metrics::render::sample::render_fingerprint_list;
-    use pulsus_read::metrics::render::stages::{FoldSql, fold_statement};
+    use pulsus_read::metrics::render::stages::{FoldSql, LeavesSql, fold_statement};
     let other_lists: Vec<String> = others
         .iter()
         .map(|pairs| {
@@ -10281,35 +10281,38 @@ fn t1_render(
         one_window: points == 1,
     };
     fold_statement(&FoldSql {
-        grid,
-        side: SideSql {
-            tenant: &no_tenant(),
-            samples_table: "metric_samples",
-            table: TableName::Lhs,
-            value: LeafValue::Window(PushedRangeFn::Rate),
-            range_ms: 24 * MIN,
-            scale: None,
+        leaves: LeavesSql {
             grid,
-            window,
-            level: Some(LevelRead {
-                use_: pulsus_promql::RollupUse::Counter,
-                table: "metric_samples_720s",
-                res_ms: 720_000,
-                served: (window.0, grid_end.min(window.1)),
-                built: BuiltCut {
-                    shard: "1",
-                    shards: 1,
-                },
-                markers_hi: window.1,
-            }),
+            side: SideSql {
+                tenant: &no_tenant(),
+                samples_table: "metric_samples",
+                table: TableName::Lhs,
+                value: LeafValue::Window(PushedRangeFn::Rate),
+                range_ms: 24 * MIN,
+                scale: None,
+                grid,
+                window,
+                level: Some(LevelRead {
+                    use_: pulsus_promql::RollupUse::Counter,
+                    table: "metric_samples_720s",
+                    res_ms: 720_000,
+                    served: (window.0, grid_end.min(window.1)),
+                    built: BuiltCut {
+                        shard: "1",
+                        shards: 1,
+                    },
+                    markers_hi: window.1,
+                }),
+            },
+            on_histogram: OnHistogram::ReadIn,
+            hist_samples_table: "metric_hist_samples",
+            built: BuiltLeaves::of([window.0].into_iter()),
+            others: vec![],
         },
         pair: None,
         op: OverGroup::Fold(RangeAggOp::Sum),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
-        on_histogram: OnHistogram::ReadIn,
-        hist_samples_table: "metric_hist_samples",
         hist_parts: Some(&parts.join(" OR ")),
-        built: BuiltLeaves::of([window.0].into_iter()),
     })
 }
 

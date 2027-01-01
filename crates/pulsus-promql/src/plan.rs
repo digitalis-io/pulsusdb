@@ -1052,6 +1052,18 @@ pub enum PlanExpr {
         expr: Box<PlanExpr>,
         grouping: Option<Grouping>,
     },
+    /// `compare(first, second)` (issue #873): the labels that set the series
+    /// of `first` that have a partner in `second` apart from the others. Only
+    /// the database works it out, so the evaluator reads neither argument.
+    Compare {
+        first: Box<PlanExpr>,
+        second: Box<PlanExpr>,
+        /// Start byte offsets: of the call, which the node's answer is found
+        /// by, and of each argument, for the notes about it.
+        self_pos: usize,
+        first_pos: usize,
+        second_pos: usize,
+    },
     Binary {
         op: BinOp,
         lhs: Box<PlanExpr>,
@@ -1605,6 +1617,11 @@ fn detect_histogram_stats(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
                 }
             }
             PlanExpr::CountValues { expr, .. } => walk(expr, in_accessor, in_stop, selectors),
+            // Its answer is numbers, whatever is asked of it.
+            PlanExpr::Compare { first, second, .. } => {
+                walk(first, in_accessor, true, selectors);
+                walk(second, in_accessor, true, selectors);
+            }
             PlanExpr::Binary { op, lhs, rhs, .. } => {
                 // The pin's `BinaryExpr` arm (`engine.go:4692-4696`):
                 // "Trimming depends on buckets, we will not skip them" —
@@ -1768,6 +1785,10 @@ pub fn for_each_child<'q>(expr: &'q PlanExpr, visit: &mut dyn FnMut(&'q PlanExpr
             }
         }
         PlanExpr::CountValues { expr, .. } => visit(expr),
+        PlanExpr::Compare { first, second, .. } => {
+            visit(first);
+            visit(second);
+        }
         PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => {
             visit(lhs);
             visit(rhs);
@@ -2361,6 +2382,22 @@ fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<SubqueryPla
     })
 }
 
+/// A `compare()` (issue #873). Apart from [`plan_call`], whose frame every
+/// nested call takes again.
+#[inline(never)]
+fn plan_compare(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError> {
+    let [first, second] = call.args.args.as_slice() else {
+        return Err(unsupported("compare() with != 2 arguments"));
+    };
+    Ok(PlanExpr::Compare {
+        first_pos: first.pos_start().unwrap_or(0),
+        second_pos: second.pos_start().unwrap_or(0),
+        first: Box::new(plan_expr(planner, first)?),
+        second: Box::new(plan_expr(planner, second)?),
+        self_pos: call.pos.start().unwrap_or(0),
+    })
+}
+
 fn plan_call(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError> {
     let name = call.func.name;
     let args = &call.args.args;
@@ -2670,6 +2707,10 @@ fn plan_call(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError
         };
         let arg = plan_expr(planner, arg)?;
         return Ok(PlanExpr::VectorOf { arg: Box::new(arg) });
+    }
+
+    if name == "compare" {
+        return plan_compare(planner, call);
     }
 
     // Issue #68 (M6-05): sort family. Pure pass-through reorders — no
@@ -3828,6 +3869,10 @@ impl<'a> StepInvariance<'a> {
             // is trivially exact for it.
             PlanExpr::Aggregate { expr, .. } | PlanExpr::CountValues { expr, .. } => {
                 self.classify(expr)
+            }
+            PlanExpr::Compare { first, second, .. } => {
+                let inv = self.classify(first).0 && self.classify(second).0;
+                (inv, inv)
             }
             PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => {
                 let inv = self.classify(lhs).0 && self.classify(rhs).0;

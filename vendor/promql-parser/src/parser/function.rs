@@ -195,6 +195,15 @@ lazy_static! {
             ValueType::Vector,
             false
         ),
+        // Not in the upstream parser: an addition of this project (issue
+        // #873).
+        function!(
+            "compare",
+            vec![ValueType::Vector, ValueType::Vector],
+            0,
+            ValueType::Vector,
+            false
+        ),
         function!("cos", vec![ValueType::Vector], 0, ValueType::Vector, false),
         function!("cosh", vec![ValueType::Vector], 0, ValueType::Vector, false),
         function!(

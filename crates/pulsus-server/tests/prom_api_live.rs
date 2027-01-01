@@ -3568,3 +3568,200 @@ async fn an_otlp_end_of_series_marker_stops_the_series() {
     drop(guard);
     drop_db(db).await;
 }
+
+/// A remote write of one native histogram.
+fn histogram_873(labels: &[(&str, &str)], at_ms: i64) -> Vec<u8> {
+    use prost::Message;
+    use pulsus_write::protocols::remote_write::{
+        BucketSpan, Histogram, HistogramCount, Label, TimeSeries, WriteRequest,
+    };
+    let labels = labels.iter().map(|(name, value)| Label {
+        name: name.to_string(),
+        value: value.to_string(),
+    });
+    let histogram = Histogram {
+        count: Some(HistogramCount::Int(3)),
+        sum: 1.5,
+        schema: 0,
+        zero_threshold: 0.001,
+        zero_count: Some(HistogramCount::Int(0)),
+        positive_spans: vec![BucketSpan {
+            offset: 0,
+            length: 3,
+        }],
+        positive_deltas: vec![1, 0, 0],
+        timestamp: at_ms,
+        ..Default::default()
+    };
+    let request = WriteRequest {
+        timeseries: vec![TimeSeries {
+            labels: labels.collect(),
+            histograms: vec![histogram],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    snap::raw::Encoder::new()
+        .compress_vec(&request.encode_to_vec())
+        .expect("snappy-compress the write")
+}
+
+/// The whole answer to `query` at `at_ms`: the status, and the body.
+fn answer_873(port: u16, query: &str, at_ms: i64) -> (u16, serde_json::Value) {
+    get_json(
+        port,
+        &format!(
+            "/api/v1/query?query={}&time={}",
+            urlencode_query(query),
+            at_ms / 1000
+        ),
+    )
+}
+
+/// **Issue #873**: a comparison's answer as it is sent: two series for each
+/// value, the widest gap first and not in the order of the labels, with the
+/// notes and the refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_is_answered_in_its_order() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live ClickHouse to run this test");
+        return;
+    }
+    let db = &pulsus_testkit::test_db("pulsus_prom_api_873_it");
+    drop_db(db).await;
+    let port: u16 = 31_037;
+    let _guard = spawn_prom_server(port, db, &[]);
+    let anchor = anchor_495();
+
+    // What each of three pods answers and fails.
+    let requests = [
+        ("a", "z1", "200", 400.),
+        ("b", "z1", "200", 300.),
+        ("c", "z2", "200", 300.),
+        ("a", "z1", "500", 0.5),
+        ("b", "z1", "500", 0.5),
+        ("c", "z2", "500", 9.),
+    ]
+    .map(|(pod, zone, status, value)| {
+        let labels = [
+            ("__name__", "requests"),
+            ("pod", pod),
+            ("zone", zone),
+            ("status", status),
+        ];
+        (labels.to_vec(), value)
+    });
+    let racks = ["r7", "r7", "r8", "r9"]
+        .iter()
+        .zip(["i0", "i1", "i2", "i3"]);
+    let up = racks.map(|(rack, instance)| {
+        let labels = vec![("__name__", "up"), ("rack", *rack), ("instance", instance)];
+        (labels, if *rack == "r7" { 0. } else { 1. })
+    });
+    let below = [("a", 2.), ("b", -1.)]
+        .map(|(pod, value)| (vec![("__name__", "below"), ("pod", pod)], value));
+    let plain =
+        [("a", 3.), ("b", 1.)].map(|(pod, value)| (vec![("__name__", "met"), ("pod", pod)], value));
+    let pushed: Vec<(Vec<(&str, &str)>, f64)> = requests
+        .into_iter()
+        .chain(up)
+        .chain(below)
+        .chain(plain)
+        .collect();
+    let series: Vec<Series495<'_>> = pushed
+        .iter()
+        .map(|(labels, value)| (&labels[..], *value, anchor))
+        .collect();
+    let body = remote_write_495(&series);
+    let (status, body) = http_post_bytes(port, "/api/v1/write", "application/x-protobuf", &body);
+    assert_eq!(status, 204, "the remote write: {body}");
+    let histogram = histogram_873(&[("__name__", "met"), ("pod", "c")], anchor);
+    let (status, body) =
+        http_post_bytes(port, "/api/v1/write", "application/x-protobuf", &histogram);
+    assert_eq!(status, 204, "the histogram: {body}");
+    for (metric, series) in [("requests", 6), ("up", 4), ("below", 2), ("met", 3)] {
+        wait_for_series_495(port, metric, anchor, series);
+    }
+
+    // The label and its value, the share of the selection, that of the others.
+    type Told = [(&'static str, &'static str, f64, f64)];
+    let m1: &Told = &[
+        ("status", "200", 0., 1.),
+        ("status", "500", 1., 0.),
+        ("pod", "c", 0.9, 0.3),
+        ("zone", "z1", 0.1, 0.7),
+        ("zone", "z2", 0.9, 0.3),
+        ("pod", "a", 0.05, 0.4),
+        ("pod", "b", 0.05, 0.3),
+    ];
+    let m4: &Told = &[
+        ("rack", "r7", 1., 0.),
+        ("instance", "i0", 0.5, 0.),
+        ("instance", "i1", 0.5, 0.),
+        ("instance", "i2", 0., 0.5),
+        ("instance", "i3", 0., 0.5),
+        ("rack", "r8", 0., 0.5),
+        ("rack", "r9", 0., 0.5),
+    ];
+    let met: &Told = &[("pod", "a", 1., 0.), ("pod", "b", 0., 1.)];
+    let at = anchor + 15_000;
+    for (query, want, infos) in [
+        (r#"compare(requests, requests{status="500"})"#, m1, None),
+        ("compare(up >= bool 0, up == 0)", m4, None),
+        (
+            r#"compare(met, met{pod="a"})"#,
+            met,
+            Some("PromQL info: ignored histogram in compare aggregation"),
+        ),
+        (
+            r#"compare(below, below{pod="a"})"#,
+            &[],
+            Some(
+                "PromQL info: compare() needs finite values of 0 or more in its first argument: \
+                 steps with others have no answer",
+            ),
+        ),
+    ] {
+        let (status, json) = answer_873(port, query, at);
+        assert_eq!(
+            (status, &json["status"]),
+            (200, &"success".into()),
+            "{query}: {json}"
+        );
+        let result = json["data"]["result"].as_array().expect("a result");
+        assert_eq!(result.len(), 2 * want.len(), "{query}: {json}");
+        for (two, (label, value, selection, baseline)) in result.chunks(2).zip(want) {
+            for (one, (side, share)) in two
+                .iter()
+                .zip([("selection", selection), ("baseline", baseline)])
+            {
+                let labels = serde_json::json!({*label: value, "__meta_type": side});
+                assert_eq!(one["metric"], labels, "{query}: {json}");
+                let told: f64 = one["value"][1]
+                    .as_str()
+                    .and_then(|text| text.parse().ok())
+                    .expect("a number");
+                assert!((told - share).abs() < 1e-9, "{query}: {labels} {told}");
+            }
+        }
+        let told: Vec<&str> = json["infos"].as_array().map_or_else(Vec::new, |infos| {
+            infos.iter().filter_map(|info| info.as_str()).collect()
+        });
+        let as_wanted = match infos {
+            None => told.is_empty(),
+            Some(text) => matches!(told[..], [one] if one.starts_with(text)),
+        };
+        assert!(as_wanted, "{query}: {told:?}");
+    }
+    let query = r#"compare(count_over_time(met[5m]), count_over_time(met{pod="a"}[5m]))"#;
+    let (status, json) = answer_873(port, query, at);
+    assert_eq!(status, 422, "{json}");
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "status": "error",
+            "errorType": "execution",
+            "error": "not yet supported: compare() over count_over_time() of native histograms",
+        })
+    );
+}

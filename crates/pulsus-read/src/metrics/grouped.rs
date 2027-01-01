@@ -150,6 +150,12 @@ impl Grid {
         }
     }
 
+    /// The first of the steps `asked` for and the step, in step time, as data
+    /// time; `None` for a pinned grid, whose one answer holds at every step.
+    pub fn asked(self, (first_ms, step_ms): (i64, i64)) -> Option<(i64, i64)> {
+        Some((first_ms.saturating_sub(self.later_ms?), step_ms))
+    }
+
     /// How much later this grid's points are than those of `side`, a grid
     /// of the same node: what takes `side`'s data time to this one's.
     pub fn ahead_of(self, side: Grid) -> i64 {
@@ -503,22 +509,51 @@ pub enum OnHistogram {
     },
     /// The database has no answer: the selector is read in instead.
     ReadIn,
+    /// Neither has the evaluator: the query is refused.
+    Refused,
+}
+
+/// What a leaf's values are made into.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MadeInto {
+    Group(OverGroup),
+    /// An argument of `compare()` (issue #873).
+    Comparison,
+}
+
+impl From<OverGroup> for MadeInto {
+    fn from(op: OverGroup) -> Self {
+        MadeInto::Group(op)
+    }
 }
 
 impl OnHistogram {
-    /// The one place that says it, for `op` over `value`, with the numbers
+    /// The one place that says it, for what `value` is made into, with the numbers
     /// `steps` applied, a note about it at `noted_at` in the query. A number
     /// applied first may drop a histogram, scale it or raise an annotation, so
     /// such an aggregate answers over numbers alone, as one over a range
     /// function does. Members kept by their value leave one out, as `min` and
     /// `max` do; one kept by its place would be a member.
-    pub fn of(value: LeafValue, op: OverGroup, steps: &ScalarSteps, noted_at: usize) -> Self {
+    pub fn of(
+        value: LeafValue,
+        made_into: impl Into<MadeInto>,
+        steps: &ScalarSteps,
+        noted_at: usize,
+    ) -> Self {
+        let made_into = made_into.into();
         if value != LeafValue::LastReading || !steps.is_empty() {
-            return OnHistogram::ReadIn;
+            return match made_into {
+                MadeInto::Group(_) => OnHistogram::ReadIn,
+                MadeInto::Comparison => OnHistogram::Refused,
+            };
         }
         let left_out = |aggregation| OnHistogram::LeftOut {
             aggregation,
             noted_at,
+        };
+        let op = match made_into {
+            MadeInto::Group(op) => op,
+            MadeInto::Comparison => return left_out("compare"),
         };
         match op {
             OverGroup::Fold(RangeAggOp::Count | RangeAggOp::Group) => OnHistogram::Counted,
@@ -531,14 +566,14 @@ impl OnHistogram {
         }
     }
 
-    /// The note it raises, and where.
-    pub fn left_out(self) -> Option<(&'static str, usize)> {
+    /// What an aggregate does that met one.
+    pub fn on_met(self) -> OnMet {
         match self {
             OnHistogram::LeftOut {
                 aggregation,
                 noted_at,
-            } => Some((aggregation, noted_at)),
-            OnHistogram::Counted | OnHistogram::ReadIn => None,
+            } => OnMet::LeftOut(aggregation, noted_at),
+            OnHistogram::Counted | OnHistogram::ReadIn | OnHistogram::Refused => OnMet::Nothing,
         }
     }
 }
@@ -585,7 +620,7 @@ impl Leaf {
     }
 
     /// What it reads, as an explain entry says it.
-    fn told(&self) -> String {
+    pub(super) fn told(&self) -> String {
         let range = super::rollup::duration_text(self.range_ms);
         let read = match self.value {
             LeafValue::LastReading => format!("the last reading within {range}"),
@@ -1277,11 +1312,42 @@ pub struct RangePush {
     pub series: std::sync::Arc<super::series_table::NodeSeries>,
     /// The output's delayed name drop.
     pub drop_name: bool,
-    /// The note a native histogram its rows tell of raises, and where; `None`
-    /// where it raises none, the node being read in or counting it.
-    pub left_out: Option<(&'static str, usize)>,
+    /// What each count of native histograms its rows tell does.
+    pub met: [OnMet; COUNTS],
+    /// Where a note about values no share can be taken of points (issue
+    /// #873); `None` for a node that takes none.
+    pub shares_at: Option<usize>,
     /// How many members of a group it keeps, where it does.
     pub kept: Option<f64>,
+}
+
+/// How many counts of native histograms a node's rows tell: an aggregate's
+/// one, and one for each argument of a comparison.
+pub const COUNTS: usize = super::promql_compare::ARGUMENTS;
+
+/// What it does that a node's rows count a native histogram.
+#[derive(Debug, Clone, Default)]
+pub enum OnMet {
+    /// The node is read in, or counts it.
+    #[default]
+    Nothing,
+    /// The note that the aggregation named left it out, and where.
+    LeftOut(&'static str, usize),
+    /// The query is refused, with this.
+    Refused(Box<str>),
+}
+
+impl RangePush {
+    /// What the query is refused with for the native histograms `counted`.
+    pub fn refused(&self, counted: [f64; COUNTS]) -> Option<PromqlError> {
+        let mut met = self.met.iter().zip(counted);
+        met.find_map(|(on_met, count)| match on_met {
+            OnMet::Refused(construct) if count > 0. => Some(PromqlError::Unsupported {
+                construct: construct.to_string(),
+            }),
+            _ => None,
+        })
+    }
 }
 
 /// D4: `by (__name__)`: the one test of whether a group has its series'
@@ -1361,8 +1427,10 @@ pub fn runs_class(row: &super::grouped_rows::RunsRow) -> RunsClass {
 /// they arrive: each number's runs, and number 0's facts.
 #[derive(Debug, Default)]
 pub struct RangeRows {
-    histograms: f64,
+    histograms: [f64; COUNTS],
     hist_n: f64,
+    /// Whether an answered step has a value no share can be taken of.
+    undivided: bool,
     /// Issue #989 step P8b: the first step, in grid order, at which a match
     /// is wrong.
     first_bad: Option<u32>,
@@ -1381,7 +1449,9 @@ impl RangeRows {
         class: RunsClass,
         points: u32,
     ) {
-        use super::render::stages::{NODE_HISTOGRAMS, SCOPE_HISTOGRAMS};
+        use super::render::stages::{
+            NODE_HISTOGRAMS, SCOPE_HISTOGRAMS, SECOND_HISTOGRAMS, UNDIVIDED,
+        };
         match class {
             RunsClass::Facts => {
                 for (gi, value) in row.points {
@@ -1390,7 +1460,11 @@ impl RangeRows {
                     } else if gi == points {
                         self.built = Some(self.built.map_or(value as i64, |b| b.min(value as i64)));
                     } else if gi == points + NODE_HISTOGRAMS {
-                        self.histograms += value;
+                        self.histograms[0] += value;
+                    } else if gi == points + SECOND_HISTOGRAMS {
+                        self.histograms[1] += value;
+                    } else if gi == points + UNDIVIDED {
+                        self.undivided = true;
                     } else if gi == points + SCOPE_HISTOGRAMS {
                         self.hist_n += value;
                     }
@@ -1404,8 +1478,9 @@ impl RangeRows {
         }
     }
 
-    /// How many histogram samples the node's own series have (F6).
-    pub fn histograms(&self) -> f64 {
+    /// How many histogram samples the node's own series have (F6), for a
+    /// comparison those of each argument.
+    pub fn histograms(&self) -> [f64; COUNTS] {
         self.histograms
     }
 
@@ -1480,16 +1555,24 @@ pub fn range_rows_node(
     cancel: &CancelToken,
 ) -> Result<PushedNode, PromqlError> {
     let mut annotations = Annotations::new();
-    if let Some((aggregation, at)) = push.left_out.filter(|_| rows.histograms > 0.) {
-        use pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info;
-        annotations.info_at(at, histogram_ignored_in_aggregation_info(aggregation));
+    for (on_met, counted) in push.met.iter().zip(rows.histograms) {
+        if let (OnMet::LeftOut(aggregation, at), true) = (on_met, counted > 0.) {
+            use pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info;
+            annotations.info_at(*at, histogram_ignored_in_aggregation_info(aggregation));
+        }
+    }
+    if let Some(at) = push.shares_at.filter(|_| rows.undivided) {
+        use pulsus_promql::annotations::messages::compare_needs_finite_values_info;
+        annotations.info_at(at, compare_needs_finite_values_info());
     }
     let RangeRows {
         mut spans,
         mut places,
         ..
     } = rows;
-    places.sort_unstable_by_key(|(number, _)| *number);
+    if !push.series.as_sent() {
+        places.sort_unstable_by_key(|(number, _)| *number);
+    }
     spans.shrink_to_fit();
     let groups = until_cancelled(places, cancel).map(|(number, place)| {
         let (labels, name) = push.series.told(number);
@@ -1535,7 +1618,7 @@ impl RangeAggOp {
 impl PushedRangeFn {
     /// Its name in PromQL, and the number it is given, if one:
     /// `quantile_over_time(0.9)`.
-    fn name(self) -> String {
+    pub(super) fn name(self) -> String {
         match self {
             PushedRangeFn::Rate => "rate".to_string(),
             PushedRangeFn::Irate => "irate".to_string(),
@@ -1802,7 +1885,7 @@ mod tests {
             .into_iter()
             .filter_map(|node| match node.kind {
                 Stage::Fold(shape) if shape.leaf.value == LeafValue::LastReading => Some(shape),
-                Stage::Fold(_) | Stage::Join(_) => None,
+                Stage::Fold(_) | Stage::Join(_) | Stage::Compare(_) => None,
             })
             .collect();
         (plain.len() == 1).then(|| plain.remove(0))
@@ -1829,13 +1912,15 @@ mod tests {
             (2, vec![(0, 5.), (1, 5.), (2, 6.)]),
             (0, vec![(3, 100.), (5, 7.)]),
             (1, vec![(1, 9.)]),
+            (0, vec![(6, 2.), (7, 4.)]),
         ] {
             let row = RunsRow { sn, points };
             let class = runs_class(&row);
             read.push_runs_as(row, class, 3);
         }
         assert_eq!(read.built, Some(100));
-        assert_eq!((read.histograms, read.hist_n), (2., 7.));
+        assert_eq!((read.histograms, read.hist_n), ([2., 4.], 7.));
+        assert!(read.undivided);
         assert_eq!(read.places, [(2, 0..2), (1, 2..3)]);
         let spans: Vec<_> = read
             .spans
@@ -1929,7 +2014,8 @@ mod tests {
             grid,
             series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
             drop_name: shape.leaf.drops_name(),
-            left_out: shape.on_histogram().left_out(),
+            met: [shape.on_histogram().on_met(), OnMet::Nothing],
+            shares_at: None,
             kept: None,
         };
         let mut read = RangeRows::default();
@@ -2082,7 +2168,7 @@ mod tests {
             )
             .expect("aggregate");
             let mut got = Annotations::new();
-            if let Some((aggregation, at)) = on_histogram(&query).left_out() {
+            if let OnMet::LeftOut(aggregation, at) = on_histogram(&query).on_met() {
                 use pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info;
                 got.info_at(at, histogram_ignored_in_aggregation_info(aggregation));
             }
@@ -2629,6 +2715,7 @@ mod tests {
                 join.grid(),
                 join.inputs.iter().map(|side| side.grid).collect(),
             ),
+            Stage::Compare(_) => panic!("{query}: a comparison"),
         }
     }
 
@@ -3033,6 +3120,7 @@ mod tests {
                     [shape] => match &shape.kind {
                         Stage::Fold(range) => range.leaf.value.windowed(),
                         Stage::Join(join) => join.inputs[1].value.windowed(),
+                        Stage::Compare(_) => panic!("{query}: a comparison"),
                     },
                     other => panic!("{query}: {other:?}"),
                 };

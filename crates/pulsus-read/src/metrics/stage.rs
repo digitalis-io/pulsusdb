@@ -14,6 +14,7 @@ use super::grouped::{
     OverGroup, RangeCall, ScalarStep, ScalarSteps, Term, ValueFn, ValueStep, by_name, constant_of,
     grid_of, is_general, range_scale, turns_on_last_digits,
 };
+use super::promql_compare::{Argument, CompareShape};
 use super::render::grouped::leaf_fits;
 use super::render::stages::result_fits;
 
@@ -29,6 +30,8 @@ pub enum Stage {
     /// metric. Boxed: each side has its own grid (step P7b), and a node of
     /// another kind does not hold it.
     Join(Box<JoinShape>),
+    /// `compare()` over two selectors (issue #873).
+    Compare(Box<CompareShape>),
 }
 
 /// Issue #579: one `Aggregate` node the database can answer, keyed by its
@@ -45,6 +48,7 @@ impl PushShape {
         match &self.kind {
             Stage::Fold(shape) => shape.leaf.selector,
             Stage::Join(join) => join.inputs[0].selector,
+            Stage::Compare(compare) => compare.arguments[0].leaf.selector,
         }
     }
 
@@ -52,13 +56,15 @@ impl PushShape {
     /// allocating: a join's left side then its right, else the one
     /// selector.
     pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
-        let (alone, inputs): (_, &[Leaf]) = match &self.kind {
-            Stage::Fold(shape) => (Some(shape.leaf.selector), &[]),
-            Stage::Join(join) => (None, &join.inputs),
+        let (alone, inputs, arguments): (_, &[Leaf], &[Argument]) = match &self.kind {
+            Stage::Fold(shape) => (Some(shape.leaf.selector), &[], &[]),
+            Stage::Join(join) => (None, &join.inputs, &[]),
+            Stage::Compare(compare) => (None, &[], &compare.arguments),
         };
+        let arguments = arguments.iter().map(|argument| &argument.leaf);
         alone
             .into_iter()
-            .chain(inputs.iter().map(|input| input.selector))
+            .chain(inputs.iter().chain(arguments).map(|leaf| leaf.selector))
     }
 }
 
@@ -107,14 +113,63 @@ pub type Verdict = Result<PushShape, Refused>;
 pub struct Refused {
     pub self_pos: Option<usize>,
     pub why: NodeDecline,
+    /// Of a comparison, the place of what in it is declined: nothing else can
+    /// work that one out, so the query is refused, and says this.
+    pub declined: Option<Place>,
+}
+
+/// Where an expression stands in a query: how many [`for_each_child`] meets
+/// before it, from the whole of it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place(usize);
+
+impl Place {
+    /// The place of `node`, an expression of `plan` itself.
+    fn of(plan: &QueryPlan, node: &PlanExpr) -> Option<Place> {
+        let mut met = 0;
+        first_met(&plan.root, &mut |expr| {
+            met += 1;
+            std::ptr::eq(expr, node)
+        })?;
+        Some(Place(met - 1))
+    }
+
+    /// The expression of `plan` that stands here.
+    pub fn in_query(self, plan: &QueryPlan) -> Option<&PlanExpr> {
+        let mut before = self.0;
+        first_met(&plan.root, &mut |_| match before.checked_sub(1) {
+            Some(left) => {
+                before = left;
+                false
+            }
+            None => true,
+        })
+    }
+}
+
+/// The first expression of `expr`, itself included, that is `wanted`.
+fn first_met<'e>(
+    expr: &'e PlanExpr,
+    wanted: &mut dyn FnMut(&PlanExpr) -> bool,
+) -> Option<&'e PlanExpr> {
+    if wanted(expr) {
+        return Some(expr);
+    }
+    let mut found = None;
+    for_each_child(expr, &mut |child| {
+        if found.is_none() {
+            found = first_met(child, wanted);
+        }
+    });
+    found
 }
 
 /// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
 /// applied to its value, or the decline for an operator no statement
-/// computes.
+/// computes, with the expression it is of.
 struct Operand<'e> {
     leaf: &'e PlanExpr,
-    steps: Result<ScalarSteps, NodeDecline>,
+    steps: Result<ScalarSteps, (NodeDecline, &'e PlanExpr)>,
 }
 
 impl<'e> Operand<'e> {
@@ -154,7 +209,7 @@ impl<'e> Operand<'e> {
                     bool_modifier: *bool_modifier,
                     drops_name: binop::vector_scalar_drops_name(*bin, *bool_modifier),
                 })),
-                Err(decline) => declined = Some(decline),
+                Err(decline) => declined = Some((decline, leaf)),
             }
             leaf = inner;
         }
@@ -237,6 +292,7 @@ fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, NodeDecli
         | PlanExpr::Absent { .. }
         | PlanExpr::AbsentOverTime { .. }
         | PlanExpr::VectorOf { .. }
+        | PlanExpr::Compare { .. }
         | PlanExpr::Sort { .. }
         | PlanExpr::SortByLabel { .. }
         | PlanExpr::LabelReplace { .. }
@@ -270,7 +326,7 @@ fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, Node
         range_ms,
     } = read_of(operand.leaf, asked)?;
     let metric_name = plain_metric_name(selector).ok_or(NodeDecline::Selector)?;
-    let steps = operand.steps?;
+    let steps = operand.steps.map_err(|(decline, _)| decline)?;
     let Some(grid) = grid_of(selector, asked.params, range_ms) else {
         return Ok(None);
     };
@@ -318,6 +374,7 @@ impl Stage {
                     Err(why) => Err(Refused {
                         self_pos: Some(self_pos),
                         why,
+                        declined: None,
                     }),
                 })
             }
@@ -325,8 +382,59 @@ impl Stage {
             PlanExpr::CountValues { .. } => Some(Err(Refused {
                 self_pos: None,
                 why: NodeDecline::Aggregation,
+                declined: None,
             })),
+            PlanExpr::Compare {
+                first,
+                second,
+                self_pos,
+                first_pos,
+                second_pos,
+            } => {
+                let self_pos = *self_pos;
+                let argument = |expr: &PlanExpr, noted_at: usize| {
+                    let leaf = Self::argument(expr, asked).map_err(|(why, node)| Refused {
+                        self_pos: Some(self_pos),
+                        why,
+                        declined: Place::of(asked.plan, node),
+                    })?;
+                    Ok(Argument { leaf, noted_at })
+                };
+                let both = argument(first, *first_pos)
+                    .and_then(|input| Ok([input, argument(second, *second_pos)?]));
+                Some(both.map(|arguments| PushShape {
+                    self_pos,
+                    kind: Stage::Compare(Box::new(CompareShape {
+                        arguments,
+                        self_pos,
+                    })),
+                }))
+            }
             _ => None,
+        }
+    }
+
+    /// The leaf a comparison's argument is, or what of it is declined, and
+    /// why: the expression inside the numbers and the functions of one value
+    /// first, then an operator with a number. The one place that orders them;
+    /// the refusal names what is given here. Its last digits are no reason to
+    /// decline it: nothing else can work a comparison out. `docs/api.md` §3.8
+    /// says what they do.
+    fn argument<'e>(
+        expr: &'e PlanExpr,
+        asked: &Asked<'_>,
+    ) -> Result<Leaf, (NodeDecline, &'e PlanExpr)> {
+        let Operand { leaf: node, steps } = Operand::of(expr);
+        let by_itself = Operand {
+            leaf: node,
+            steps: Ok(ScalarSteps::NONE),
+        };
+        let leaf = leaf_of(by_itself, asked).map_err(|why| (why, node))?;
+        let steps = steps?;
+        let leaf = leaf.ok_or((NodeDecline::GridOverflow, node))?;
+        match leaf_fits(&steps) {
+            true => Ok(Leaf { steps, ..leaf }),
+            false => Err((NodeDecline::StatementTooLarge, node)),
         }
     }
 
@@ -490,7 +598,7 @@ fn combined(
         Ok(Combined {
             by: by?,
             sides: [sides.0?, sides.1?],
-            steps: operand.steps?,
+            steps: operand.steps.map_err(|(decline, _)| decline)?,
         })
     };
     Ok(made())
@@ -582,6 +690,7 @@ mod tests {
                     LeafValue::LastReading => "plain".to_string(),
                 },
                 Ok(Stage::Join(_)) => "join".to_string(),
+                Ok(Stage::Compare(_)) => "compare".to_string(),
                 Err(refused) => format!("{:?}", refused.why),
             })
             .collect()
@@ -951,6 +1060,7 @@ mod tests {
         match verdicts.remove(0).map(|node| node.kind) {
             Ok(Stage::Fold(shape)) => shape.stages(),
             Ok(Stage::Join(_)) => panic!("{query}: a pair"),
+            Ok(Stage::Compare(_)) => panic!("{query}: a comparison"),
             Err(refused) => format!("declined: {:?}", refused.why),
         }
     }

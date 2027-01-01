@@ -5695,20 +5695,20 @@ Select(i) -> Node -> Node -> ... -> Node
    read and its complementary histogram read, one SQL part each (a grouped read is one part)
 ```
 
-The planner's tree has **29** `PlanExpr` variants and they decompose without remainder:
+The planner's tree has **30** `PlanExpr` variants and they decompose without remainder:
 
 ```
    1   Selector                      the chain ROOT -> PqlLink::Select(i)
    3   Scalar, StringLiteral, Time   bear no entry, ever -> on no chain
    1   Info                          always consumes two entries -> on no chain
-  24   everything else               PqlLink::Node(NodeKind), one variant each
+  25   everything else               PqlLink::Node(NodeKind), one variant each
   --
-  29
+  30
 ```
 
-`every_promql_plan_node_has_a_row_in_the_lowering_document` reads the 29 out of
+`every_promql_plan_node_has_a_row_in_the_lowering_document` reads the 30 out of
 `crates/pulsus-promql/src/plan.rs` and requires a row below for each;
-`every_promql_node_kind_has_a_row_in_the_lowering_document` does the same for the 24 `NodeKind`
+`every_promql_node_kind_has_a_row_in_the_lowering_document` does the same for the 25 `NodeKind`
 variants. Neither holds a hand list, so a variant added to either enum and not written down here
 fails the build.
 
@@ -5751,6 +5751,7 @@ address in any case.
 | `HistogramAccessor` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `HistogramFraction` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `Aggregate` | `Series` → `Series` grouped, or `GroupedRuns` → `GroupedRuns` | **lowers** for the node the grouped statement was sent for, when the relation's shape is `GroupedRuns { node }` naming it; `NotYetLowered` for every other link, an outer aggregate over the pushed one included | **none — the identity** | `Yes` on `GroupedRuns { node }` naming this link, else residual `No(NotYetLowered)` | *none*: the engine part when residual, and **no engine part at all** when it lowers and no later link is residual (an outer aggregate over it keeps the engine part). **A pushed aggregate is not a plain `GROUP BY` over the fetched rows** — the source is `Wider`, so the statement produces the per-step grid itself, from each sample's coverage interval, and the group key never enters the SQL: each series' group number is sent beside the statement (issues #549 and #989) |
+| `Compare` | `Series` × `Series` → `Series` | none: a comparison is **only** ever worked out by the statement of its node, both arguments and the numbers applied to them inside it, and a query with one the statement cannot make is refused (issue #873). Like a `Binary` with two entries below it, it is on no chain | **none — the identity** | residual, `No(NotYetLowered)`, for want of a chain | *none*: the evaluator takes the node's answer |
 | `CountValues` | `Series` → `Series` grouped | as `Aggregate`, and its parameter is an injected LABEL name | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `Binary` | `Series` × `Series` → `Series` | **a tree, not a chain.** A left fold cannot represent two operands; when both operands bear entries the link is on no chain at all, and when one does it is on that entry's. **Lowers** under a pushed aggregate, where its other operand is a number, or where each operand is a plain selector, a range function of one, or another such result, eight selectors at most, with or without numbers and functions applied to it or to the result: the reader matches their series from the labels and the statement applies the operators to each match, by number (issues #989 and #1125) | **none — the identity** | `Yes` before the node of `GroupedRuns { node }`, else residual `No(NotYetLowered)` | *none*: the engine part when residual |
 | `SetOp` | `Series` × `Series` → `Series` | as `Binary`, and **lowers** as it does, without `on` or `ignoring` (issue #1125) | **none — the identity** | `Yes` before the node of `GroupedRuns { node }`, else residual `No(NotYetLowered)` | *none*: the engine part when residual |

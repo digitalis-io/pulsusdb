@@ -3878,6 +3878,8 @@ mod tests {
             ("ScalarOf", "scalar(x)", 60_000),
             ("VectorOf", "vector(1)", 60_000),
             ("Info", "info(x)", 60_000),
+            ("Compare", "compare(x, x > 5)", 60_000),
+            ("Compare, in an aggregate", "sum(compare(x, x > 5))", 60_000),
             ("Sort", "sort(x)", 0),
             ("SortByLabel", "sort_by_label(x, \"i\")", 0),
             ("RangeVector", "x[5m]", 0),
