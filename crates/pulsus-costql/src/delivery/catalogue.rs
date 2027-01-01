@@ -690,6 +690,9 @@ pub async fn part_digests(
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct NewestImport {
     pub source_id: String,
+    /// When it was created, in Unix milliseconds, its identity and its
+    /// attempt: of two imports the newer has the greater.
+    place: (i64, String, u32),
     quarantine_reason: String,
     import_claims: u64,
     import_holders: u64,
@@ -728,8 +731,8 @@ impl Counted for NewestImport {
 const NEWEST_IMPORTS: &str = "\
 WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
                 FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
-SELECT source_id, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
-FROM (SELECT source_id, identity, attempt, any(quarantine_reason) AS quarantine_reason,
+SELECT source_id, place, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
+FROM (SELECT source_id, identity, attempt, (any(created_at), identity, attempt) AS place, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
@@ -767,7 +770,96 @@ pub async fn newest_imports(
 
 #[cfg(test)]
 mod tests {
+    use pulsus_catalogue::claim::Readings;
+
     use super::*;
+
+    /// What a read of one attempt answers, from the steps that each server
+    /// which answers holds.
+    fn attempts_of(servers: &[&[u32]]) -> Vec<AttemptRead> {
+        let mut steps: Vec<u32> = servers.concat();
+        steps.sort_unstable();
+        steps.dedup();
+        let holders = |step: &u32| servers.iter().filter(|held| held.contains(step)).count();
+        let count = servers.len() as u64;
+        vec![AttemptRead {
+            attempt: 1,
+            import: Default::default(),
+            import_claims: 1,
+            import_holders: count,
+            steps_claims: u64::from(!steps.is_empty()),
+            steps_holders: steps.iter().map(holders).min().unwrap_or(0) as u64,
+            steps: steps
+                .into_iter()
+                .map(|number| (number, String::new(), Vec::new()))
+                .collect(),
+            servers: count,
+        }]
+    }
+
+    /// One server of three holds the verdict and goes away. The two others
+    /// agree on the commit, and may not say that there is no verdict.
+    #[test]
+    fn a_step_that_was_seen_is_not_forgotten() {
+        let mut readings = Readings::new(2);
+        for (servers, highest) in [
+            (&[&[1][..], &[1], &[1, 2]][..], None),
+            (&[&[1], &[1]], None),
+            (&[&[1, 2], &[1]], None),
+            (&[&[1, 2], &[1, 2]], Some(2)),
+        ] {
+            let told = readings.take(attempts_of(servers), |_| true);
+            let told = told.map(|attempts| attempts[0].steps.len());
+            assert_eq!(told, highest, "{servers:?}");
+        }
+    }
+
+    #[test]
+    fn a_part_that_was_seen_is_not_forgotten() {
+        let held = |part, holders, servers| HeldPart {
+            holders,
+            servers,
+            ..HeldPart::confirmed(part, Vec::new(), Vec::new(), 0)
+        };
+        let mut readings = Readings::new(2);
+        for (parts, is_told) in [
+            (vec![held(1, 3, 3), held(2, 1, 3)], false),
+            (vec![held(1, 2, 2)], false),
+            (vec![held(1, 2, 2), held(2, 2, 2), held(3, 2, 2)], true),
+        ] {
+            let case = format!("{parts:?}");
+            assert_eq!(readings.take(parts, |_| true).is_some(), is_told, "{case}");
+        }
+    }
+
+    /// A source's newest import, where only a newer one may take its place.
+    #[test]
+    fn an_import_that_was_seen_is_not_forgotten() {
+        let newest = |created_at, steps: &[u32], holders, servers| NewestImport {
+            source_id: "gcp-main".to_owned(),
+            place: (created_at, String::new(), 1),
+            quarantine_reason: String::new(),
+            import_claims: 1,
+            import_holders: holders,
+            steps: steps.iter().map(|step| (*step, String::new())).collect(),
+            steps_claims: 1,
+            steps_holders: holders,
+            servers,
+        };
+        for (later, is_told) in [
+            (newest(5, &[1, 2], 2, 2), true),
+            (newest(5, &[1], 2, 2), false),
+            (newest(4, &[1, 2], 2, 2), false),
+            (newest(6, &[], 2, 2), true),
+        ] {
+            let mut readings = Readings::new(2);
+            let first = readings.take(vec![newest(5, &[1, 2], 1, 3)], |_| true);
+            assert_eq!(first, None);
+            let case = format!("{later:?}");
+            let told = readings.take(vec![later], |_| true);
+            assert_eq!(told.is_some(), is_told, "{case}");
+        }
+    }
 
     /// T10: an import's row and its steps each have to be confirmed.
     #[test]

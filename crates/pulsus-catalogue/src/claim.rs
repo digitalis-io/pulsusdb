@@ -377,6 +377,29 @@ pub trait Counted: ChRow {
     }
 }
 
+/// The answers to one statement that is sent until its rows are confirmed.
+pub struct Readings {
+    insert_quorum: u64,
+}
+
+impl Readings {
+    pub fn new(insert_quorum: u64) -> Self {
+        Readings { insert_quorum }
+    }
+
+    /// `answers` when they may be told: see the module's text.
+    pub fn take<Answer: Counted>(
+        &mut self,
+        answers: Vec<Answer>,
+        is_complete: impl Fn(&[Answer]) -> bool,
+    ) -> Option<Vec<Answer>> {
+        let are_confirmed = answers
+            .iter()
+            .all(|answer| answer.is_confirmed(self.insert_quorum));
+        (is_complete(&answers) && are_confirmed).then_some(answers)
+    }
+}
+
 /// Sends `statement` until each row it answers with is confirmed: every 50
 /// ms, and for at most 10 s.
 pub async fn confirmed<Answer: Counted>(
@@ -407,6 +430,7 @@ async fn read_confirmed<Answer: Counted>(
     is_complete: impl Fn(&[Answer]) -> bool,
 ) -> Result<Vec<Answer>, ClaimError> {
     let deadline = Instant::now() + WAIT;
+    let mut readings = Readings::new(tables.insert_quorum);
     loop {
         let answers = tokio::time::timeout_at(deadline, read::<Answer>(client, tables, statement))
             .await
@@ -418,9 +442,7 @@ async fn read_confirmed<Answer: Counted>(
                 if most_claims > 1 {
                     return Err(ClaimError::two_rows(statement));
                 }
-                let quorum = tables.insert_quorum;
-                if is_complete(&answers) && answers.iter().all(|answer| answer.is_confirmed(quorum))
-                {
+                if let Some(answers) = readings.take(answers, &is_complete) {
                     return Ok(answers);
                 }
                 ClaimError::NotOnEveryServer
@@ -486,5 +508,29 @@ mod tests {
                 "{read:?}, quorum {quorum}"
             );
         }
+    }
+
+    /// The one of three servers that held the row went away: the two others
+    /// say that there is none, and what was seen says that there is.
+    #[test]
+    fn a_row_that_was_seen_is_not_forgotten() {
+        let read = |holders, servers| {
+            vec![Stands {
+                claims: u64::from(holders > 0),
+                standing_claim: 1,
+                standing: (String::new(),),
+                holders,
+                servers,
+            }]
+        };
+        let mut readings = Readings::new(2);
+        for (holders, servers, is_told) in
+            [(1, 3, false), (0, 2, false), (0, 2, false), (2, 2, true)]
+        {
+            let told = readings.take(read(holders, servers), |_| true);
+            assert_eq!(told.is_some(), is_told, "{holders} of {servers}");
+        }
+        let none = Readings::new(2).take(read(0, 3), |_| true);
+        assert!(none.is_some(), "nobody has seen a row");
     }
 }
