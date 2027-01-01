@@ -12,7 +12,7 @@ use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, Selec
 use super::grouped::{
     Arm, Combine, Combined, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MOST_INPUTS, MatchSpec,
     OverGroup, RangeCall, ScalarStep, ScalarSteps, Term, ValueFn, ValueStep, by_name, constant_of,
-    decides_by_last_digit, grid_of, is_general, range_scale, turns_on_last_digits,
+    grid_of, is_general, range_scale, turns_on_last_digits,
 };
 use super::promql_compare::{Argument, CompareShape};
 use super::render::grouped::leaf_fits;
@@ -99,10 +99,6 @@ pub enum NodeDecline {
     /// An operand that is a number not worked out beforehand: one that can
     /// change with the step, or `pi()`.
     Parameter,
-    /// Of a comparison: a number compared with a range function's value, or a
-    /// function that jumps, would decide by last digits that can be others
-    /// than the evaluator's.
-    LastDigits,
     /// What is applied to the values takes more text than
     /// [`MOST_TEXT`](super::render::grouped::MOST_TEXT).
     StatementTooLarge,
@@ -193,12 +189,6 @@ pub(super) fn declined_in(argument: &PlanExpr, why: NodeDecline) -> &PlanExpr {
         Err((decline, operator)) if why == decline && !combines(leaf) => operator,
         _ => leaf,
     }
-}
-
-/// What is applied in a comparison's `argument` that last digits would decide.
-pub(super) fn decided_in(argument: &PlanExpr) -> Option<ValueStep> {
-    let steps = Operand::of(argument).steps.ok()?;
-    decides_by_last_digit(&steps).copied()
 }
 
 /// What [`Stage::of`] reads beside the aggregate: the query's selectors and
@@ -396,13 +386,11 @@ impl Stage {
         true
     }
 
-    /// The leaf a comparison's argument is. Its series are those the
-    /// expression has by itself, so none is there by a last digit.
+    /// The leaf a comparison's argument is. Its last digits are no reason to
+    /// decline it: nothing else can work a comparison out. `docs/api.md` §3.8
+    /// says what they do.
     fn argument(expr: &PlanExpr, asked: &Asked<'_>) -> Result<Leaf, NodeDecline> {
         let leaf = leaf_of(Operand::of(expr), asked)?.ok_or(NodeDecline::GridOverflow)?;
-        if leaf.turns_on_last_digits() {
-            return Err(NodeDecline::LastDigits);
-        }
         match leaf_fits(&leaf.steps) {
             true => Ok(leaf),
             false => Err(NodeDecline::StatementTooLarge),

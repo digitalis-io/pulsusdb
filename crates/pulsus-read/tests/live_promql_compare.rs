@@ -222,7 +222,7 @@ fn case_series() -> Vec<Made> {
         counter("h25", "pod=p1 zone=z1", 4.),
         histogram("h25", "pod=p2 zone=z2"),
         gauge("alone", "pod=p1 zone=z1", 4.),
-        // Its average has another last digit in the database.
+        // Over three samples its average is just above 0.1 in the database.
         gauge("tenth", "pod=p1 zone=z1", 0.1),
         gauge("tenth", "pod=p2 zone=z2", 0.),
     ]);
@@ -1911,6 +1911,14 @@ async fn compare_of_aggregations() {
             format!("compare(count by (zone) (place), {copied} > 4)"),
             ZONES,
         ),
+        // What decides is an average, whose last digit is the database's.
+        (
+            "an average",
+            "compare(1 + 0 * sum by (pod) (tenth), \
+             sum by (pod) (floor(avg_over_time(tenth[3m]) * 20)) > 1)"
+                .to_string(),
+            P1_ALONE,
+        ),
         // Numbers applied to what is added up, and to each value before.
         (
             "M5, numbers applied",
@@ -2419,56 +2427,80 @@ async fn compare_of_aggregations_is_refused() {
     failures.end();
 }
 
-/// What is compared is what the query has by itself: an average of readings
-/// of 0.1 is 0.1 there, and 0.10000000000000002 in the database. So no
-/// argument is decided by one, raw or at the level, and nothing is sent.
+/// An average is compared as the database works it out, raw and at the level,
+/// in one statement. Three samples of 0.1 have an average just above 0.1 there,
+/// by itself and in an argument, as `docs/api.md` §3.8 says.
 #[tokio::test(flavor = "multi_thread")]
-async fn compare_is_not_decided_by_a_last_digit() {
+async fn compare_of_an_average() {
     skip_unless_live!();
     let fixture = Fixture::cases().await;
     let mut failures = Failures::default();
     let range = fixture.minutes(50, 60, 5);
-    let average = "avg_over_time(tenth[5m])";
-    let text = "not yet supported: compare() over a comparison of avg_over_time() with a number";
+    let average = "avg_over_time(tenth[3m])";
+    let p1_is_selected: &[Row4] = &[
+        ("pod", "p1", 1., 0.),
+        ("pod", "p2", 0., 1.),
+        ("zone", "z1", 1., 0.),
+        ("zone", "z2", 0., 1.),
+    ];
+    let p2_is_selected: &[Row4] = &[
+        ("pod", "p1", 0., 1.),
+        ("pod", "p2", 1., 0.),
+        ("zone", "z1", 0., 1.),
+        ("zone", "z2", 1., 0.),
+    ];
+    let above = format!("{average} > 0.1");
+    let over_all = "1 + 0 * tenth";
     for reads in BOTH {
-        for (by, alone) in [("==", 1), ("!=", 1), (">", 0), ("<=", 2)] {
-            let filtered = format!("{average} {by} 0.1");
-            // Asked alone: both pods, or the one that is not the other.
-            let engine = fixture.engine(reads, |_| ()).await;
-            let expr = parse(&filtered).expect("a query");
-            let told = engine.query(&tenant(""), &expr, &range).await;
-            let (answer, _) = told.unwrap_or_else(|e| panic!("{filtered}: {e}"));
-            let QueryResult::Matrix(series) = answer else {
-                panic!("{filtered}: a range");
-            };
-            let wrong = (series.len() != alone).then(|| format!("  {} series", series.len()));
-            failures.note(format!("{filtered}, {reads:?}, alone"), wrong);
-            for query in [
-                format!("compare(tenth >= 0, {filtered})"),
-                format!("compare({filtered}, tenth)"),
-            ] {
-                let reply = fixture.ask(reads, &query, &range).await;
-                failures.refused(&format!("{query}, {reads:?}"), &reply, text);
-                let sent = fixture.sent(&reply, 0).await;
-                failures.sent(&query, &sent, [0; 4]);
+        for (query, want) in [
+            (
+                format!("compare({over_all}, {average} > 0.05)"),
+                p1_is_selected,
+            ),
+            (
+                format!("compare({over_all}, {average} < 0.05)"),
+                p2_is_selected,
+            ),
+            (
+                format!("compare({over_all}, floor({average} * 20) > 1)"),
+                p1_is_selected,
+            ),
+            // The documented case.
+            (format!("compare({over_all}, {above})"), p1_is_selected),
+            // By other readings than the average it is: p2 is selected by them.
+            (
+                format!("compare(1 + 0 * {average}, tenth < 0.05)"),
+                p2_is_selected,
+            ),
+        ] {
+            let name = format!("{query}, {reads:?}");
+            let reply = fixture.ask(reads, &query, &range).await;
+            failures.answer(&name, &reply, &range, |_| want, &[]);
+            if reply.answer.is_err() {
+                continue;
             }
+            let sent = fixture.sent(&reply, 1).await;
+            let one = match reads {
+                Reads::Raw => [0, 0, 1, 0],
+                Reads::Level => [0, 1, 0, 0],
+            };
+            failures.sent(&name, &sent, one);
         }
-        // By other readings than the average it is: p2 is selected by them.
-        let query = format!("compare(1 + 0 * {average}, tenth < 0.05)");
-        let reply = fixture.ask(reads, &query, &range).await;
-        let p2_and_p1: &[Row4] = &[
-            ("pod", "p1", 0., 1.),
-            ("pod", "p2", 1., 0.),
-            ("zone", "z1", 0., 1.),
-            ("zone", "z2", 1., 0.),
-        ];
-        failures.answer(
-            &format!("{query}, {reads:?}"),
-            &reply,
-            &range,
-            |_| p2_and_p1,
-            &[],
-        );
+        // Alone it has the same last digit.
+        let counted = format!("count({above})");
+        let engine = fixture.engine(reads, |_| ()).await;
+        let expr = parse(&counted).expect("a query");
+        let told = engine.query(&tenant(""), &expr, &range).await;
+        let (answer, _) = told.unwrap_or_else(|e| panic!("{counted}: {e}"));
+        let QueryResult::Matrix(series) = answer else {
+            panic!("{counted}: a range");
+        };
+        let counts: Vec<Vec<f64>> = series
+            .iter()
+            .map(|one| one.points.iter().map(|(_, count)| *count).collect())
+            .collect();
+        let wrong = (counts != [[1.; 3]]).then(|| format!("  {counts:?}"));
+        failures.note(format!("{counted}, {reads:?}"), wrong);
     }
     fixture.finish().await;
     failures.end();

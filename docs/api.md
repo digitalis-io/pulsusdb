@@ -1567,13 +1567,14 @@ Pod `c` in zone `z2` gives 90% of the failing requests and 30% of the others. Ea
 
 **What an argument can be.** A selector, with a metric name or without, or a range function of one that the database works out, each with numbers and comparisons with numbers around it: `up == 0`, `{job="api"}`, `rate(a[5m]) * 60 > 5`.
 
+The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delta`, `deriv` and `predict_linear` can differ in the database (§3.6). A series whose value is exactly the number it is compared with can then be on the other side than in the same expression asked alone: over three samples of 0.1, `avg_over_time(m[1m]) > 0.1` selects the series. `floor`, `ceil`, `round`, `sgn` and `sqrt` of such a value can be off by a whole step in the same way.
+
 | Where | What happens |
 |---|---|
 | Nothing is selected, or everything is, or an argument has no series | no answer for that step |
 | The input has a value below 0, an infinite one or `NaN` at a step | no answer for that step, and the notice `compare() needs finite values of 0 or more in its first argument: steps with others have no answer`. `compare(x >= 0, …)` leaves such series out |
 | A native histogram in a selector by itself | it is left out, with the notice `ignored histogram in compare aggregation` |
 | A native histogram under a function or with a number applied | `422`, `not yet supported: compare() over rate() of native histograms` |
-| `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delta`, `deriv` or `predict_linear` compared with a number, or under `floor`, `ceil`, `round`, `sgn` or `sqrt` | `422`, `not yet supported: compare() over a comparison of avg_over_time() with a number`. Their last digits can differ in the database (§3.6), and would decide which series are there |
 | Any other argument | `422`, which names it: `not yet supported: compare() over sum()`, `… over label_replace()`, `… over "or" between two vectors`, `… over "^" with a number` |
 | A `compare` inside a subquery | `422`, `not yet supported: compare() inside a subquery` |
 
