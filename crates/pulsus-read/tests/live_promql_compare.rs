@@ -396,6 +396,8 @@ fn long_series() -> Vec<Made> {
     ]);
     made.extend(matched_wrong(&[
         ("wrong_late", &[(0, 0.), (168, 1.)]),
+        // Ten minutes back, an argument built to minute 175 is wrong at 168.
+        ("wrong_back", &[(0, 0.), (158, 1.)]),
         // The buckets that end at minutes 62, nobody's, and 63.
         ("wrong_between", &[(0, 0.), (62, 1.), (63, 0.)]),
         ("wrong_asked", &[(0, 0.), (63, 1.), (64, 0.)]),
@@ -2389,7 +2391,8 @@ async fn compare_tells_a_wrong_match() {
     // After the end every server has built to, and between two steps, it is
     // nobody's.
     let between = params(minute(60) + MINUTE / 2, minute(64) + MINUTE / 2, 2 * MINUTE);
-    for (query, argument) in both("wrong_late") {
+    let late = [both("wrong_late"), both("wrong_back offset 10m")];
+    for (query, argument) in late.into_iter().flatten() {
         let reply = fixture.ask(Reads::Level, &query, &hours).await;
         let last = last_minute(&reply, &hours).or(reply.answer.is_ok().then_some(165));
         let wrong = (last != Some(165)).then(|| format!("  {last:?}: {:?}", reply.answer));
