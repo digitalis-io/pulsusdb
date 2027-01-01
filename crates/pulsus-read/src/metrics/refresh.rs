@@ -392,7 +392,7 @@ pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<(
             let mut next_poll = now_unix_ms();
             loop {
                 let now = now_unix_ms();
-                let wake = next_wake_ms(now, next_poll, cache.earliest_next_own_at(now));
+                let wake = next_wake_ms(now, next_poll, cache.earliest_next_own_at(peers.now_ms()));
                 if wake > now {
                     tokio::time::sleep(Duration::from_millis((wake - now) as u64)).await;
                 }
@@ -405,7 +405,7 @@ pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<(
                         next_poll = woke + poll_ms;
                     }
                 }
-                cache.tick(woke).await;
+                cache.tick(peers.now_ms()).await;
             }
         }
         let mut interval = tokio::time::interval(ttl);
@@ -495,23 +495,32 @@ mod tests {
                 watermark = now;
             }
         }
-        for t in (-300_000..660_000).step_by(1_000) {
-            let settled = feeds.iter().filter(|f| f.3 <= t && t < f.4).count();
-            assert_eq!(settled, 1, "receipt {t} is in one settled slice: {feeds:?}");
+        for received in (-300_000..660_000).step_by(1_000) {
+            let settled = feeds
+                .iter()
+                .filter(|f| f.3 <= received && received < f.4)
+                .count();
+            assert_eq!(
+                settled, 1,
+                "receipt {received} is in one settled slice: {feeds:?}"
+            );
         }
-        for &(w, now, fresh_from_ms, _, _) in &feeds {
-            for t in (w - 30_000..now).step_by(1_000) {
+        for &(mark, now, fresh_from_ms, _, _) in &feeds {
+            for received in (mark - 30_000..now).step_by(1_000) {
                 assert!(
-                    fresh_from_ms <= t,
-                    "receipt {t} is in the fresh range of the feed at {now}"
+                    fresh_from_ms <= received,
+                    "receipt {received} is in the fresh range of the feed at {now}"
                 );
             }
         }
-        for t in (0..260_000).step_by(1_000) {
-            let fresh = feeds.iter().filter(|f| f.2 <= t && t < f.1).count();
+        for received in (0..260_000).step_by(1_000) {
+            let fresh = feeds
+                .iter()
+                .filter(|f| f.2 <= received && received < f.1)
+                .count();
             assert!(
                 fresh <= 2,
-                "receipt {t} is in {fresh} fresh ranges: {feeds:?}"
+                "receipt {received} is in {fresh} fresh ranges: {feeds:?}"
             );
         }
     }
@@ -520,15 +529,16 @@ mod tests {
     /// guard's delay before the watermark.
     #[test]
     fn the_fresh_range_starts_the_replica_guards_delay_before_the_watermark() {
-        let w = 1_788_823_620_000;
-        let PassKind::Feed { fresh_from_ms, .. } = pass_kind(1, w, w + 60_000, 300_000, 86_400_000)
+        let watermark = 1_788_823_620_000;
+        let PassKind::Feed { fresh_from_ms, .. } =
+            pass_kind(1, watermark, watermark + 60_000, 300_000, 86_400_000)
         else {
             panic!("a feed");
         };
-        assert_eq!(fresh_from_ms, w - 30_000);
+        assert_eq!(fresh_from_ms, watermark - 30_000);
         assert_eq!(
             fresh_from_ms,
-            w - CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000
+            watermark - CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000
         );
     }
 
@@ -544,11 +554,11 @@ mod tests {
         };
         assert_eq!(next_own_at(0, 0, 5_000, None, ttl, true), i64::MIN);
         assert_eq!(next_own_at(0, 0, 5_000, None, ttl, false), 125_000);
-        let w = 1_000_000;
-        assert!(!due(3, w, 0, None, true, w + 59_999));
-        assert!(due(3, w, 0, None, true, w + 60_000));
-        assert!(!due(3, w, 0, None, false, w + 119_999));
-        assert!(due(3, w, 0, None, false, w + 120_000));
+        let watermark = 1_000_000;
+        assert!(!due(3, watermark, 0, None, true, watermark + 59_999));
+        assert!(due(3, watermark, 0, None, true, watermark + 60_000));
+        assert!(!due(3, watermark, 0, None, false, watermark + 119_999));
+        assert!(due(3, watermark, 0, None, false, watermark + 120_000));
         // The pass started at 0 and committed at 1,000: the watermark is its
         // start.
         assert_eq!(next_own_at(1, 0, 0, None, ttl, true), 60_000);
@@ -589,7 +599,7 @@ mod tests {
     /// copy is younger than 2 × TTL, so it never falls due.
     #[test]
     fn a_follower_copies_before_its_deadline_at_any_poll_phase() {
-        let (d, c) = (100, 50);
+        let (pass_ms, copy_ms) = (100, 50);
         for ttl in [2_000i64, 60_000] {
             let poll = poll_every(Duration::from_millis(ttl as u64)).as_millis() as i64;
             let period = ttl + 3;
@@ -597,23 +607,23 @@ mod tests {
             for phase in (0..poll).step_by(10) {
                 // The watermark the follower holds, and when its copy lands.
                 let mut held: Option<(i64, i64)> = None;
-                let mut t = phase;
-                while t <= end {
-                    if let Some((w, landed)) = held
-                        && landed <= t
+                let mut now = phase;
+                while now <= end {
+                    if let Some((watermark, landed)) = held
+                        && landed <= now
                     {
                         assert!(
-                            t - w < 2 * ttl,
-                            "TTL {ttl}, phase {phase}: at {t} the copy of {w} is {} ms old",
-                            t - w
+                            now - watermark < 2 * ttl,
+                            "TTL {ttl}, phase {phase}: at {now} the copy of {watermark} is {} ms old",
+                            now - watermark
                         );
                     }
                     // The newest pass committed by now: started at 3 + k * period.
-                    if t >= 3 + d {
-                        let k = (t - 3 - d) / period;
-                        held = Some((3 + k * period, t + c));
+                    if now >= 3 + pass_ms {
+                        let pass_index = (now - 3 - pass_ms) / period;
+                        held = Some((3 + pass_index * period, now + copy_ms));
                     }
-                    t += poll;
+                    now += poll;
                 }
             }
         }
@@ -636,10 +646,10 @@ mod tests {
         assert_eq!(schedule(60_000, 5_000, true, 0, 0), vec![3, 60_006]);
         assert_eq!(schedule(10_000, 5_000, true, 0, 0), every(10_000, 5_000));
         assert_eq!(schedule(7_000, 5_000, true, 0, 0), every(7_000, 5_000));
-        let w = 1_000;
-        let first = schedule(7_000, 5_000, false, 1, w)[0];
-        assert_eq!(first, w + 2 * 7_000 + 3);
-        assert!(first < w + 3 * 7_000);
+        let watermark = 1_000;
+        let first = schedule(7_000, 5_000, false, 1, watermark)[0];
+        assert_eq!(first, watermark + 2 * 7_000 + 3);
+        assert!(first < watermark + 3 * 7_000);
     }
 
     #[test]

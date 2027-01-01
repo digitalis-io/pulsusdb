@@ -139,9 +139,9 @@ impl Push {
             samples: self
                 .floats
                 .iter()
-                .map(|(t, bits)| Sample {
+                .map(|(at_ms, bits)| Sample {
                     value: f64::from_bits(*bits),
-                    timestamp: *t,
+                    timestamp: *at_ms,
                 })
                 .collect(),
             histograms: self
@@ -296,10 +296,14 @@ fn c_s0(at_ms: i64) -> Vec<Push> {
                 metric: "http_requests_total".to_string(),
                 labels: lbl(&[("status", status), ("instance", &format!("i{inst}"))]),
                 floats: (0..=8)
-                    .map(|k| {
-                        let since_reset = if resets && k >= 5 { k - 5 } else { k };
+                    .map(|step_index| {
+                        let since_reset = if resets && step_index >= 5 {
+                            step_index - 5
+                        } else {
+                            step_index
+                        };
                         (
-                            stamp(k),
+                            stamp(step_index),
                             (f64::from(j) * since_reset as f64 * 0.7).to_bits(),
                         )
                     })
@@ -2150,8 +2154,8 @@ impl H2c {
                 lo,
                 hi,
             }],
-            |c| {
-                out = c.clone();
+            |counted| {
+                out = counted.clone();
                 false
             },
             |_, _| std::ops::ControlFlow::Continue(()),
@@ -3282,8 +3286,8 @@ async fn s30b_the_second_attempt_keeps_the_first_deadline() {
     let sends: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
     let hook: Arc<dyn Fn(PeerEvent) + Send + Sync> = {
         let (clock, sends) = (Arc::clone(&clock), Arc::clone(&sends));
-        Arc::new(move |e| {
-            if e == PeerEvent::Sent {
+        Arc::new(move |event| {
+            if event == PeerEvent::Sent {
                 sends.lock().expect("sends").push(clock.now());
             }
         })
@@ -4482,11 +4486,11 @@ fn one_warning(
         Some(outcome),
         "outcome"
     );
-    let num = |k: &str| -> u64 {
+    let num = |name: &str| -> u64 {
         fields
-            .get(k)
+            .get(name)
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| panic!("{k} in {fields:?}"))
+            .unwrap_or_else(|| panic!("{name} in {fields:?}"))
     };
     let (crossed, peak) = (num("held_at_crossing"), num("peak_bytes"));
     assert!(crossed > warn, "crossed at {crossed}, threshold {warn}");
@@ -4947,9 +4951,9 @@ async fn s16r_a_range_below_the_bound_declines() {
     let older: Vec<Push> = fx
         .iter()
         .cloned()
-        .map(|mut p| {
-            p.floats.retain(|(at, _)| *at <= at_ms - 60_000);
-            p
+        .map(|mut push| {
+            push.floats.retain(|(at, _)| *at <= at_ms - 60_000);
+            push
         })
         .collect();
     let newer: Vec<Push> = fx.into_iter().map(|p| p.after(at_ms - 60_000)).collect();
@@ -5197,9 +5201,9 @@ impl H2s {
             .await
             .expect("the query log");
         rows.iter()
-            .map(|r| {
-                r.parse()
-                    .unwrap_or_else(|_| panic!("{comment}: no grid_n in {r:?}"))
+            .map(|row| {
+                row.parse()
+                    .unwrap_or_else(|_| panic!("{comment}: no grid_n in {row:?}"))
             })
             .collect()
     }
@@ -5209,10 +5213,10 @@ impl H2s {
         let peers = &self.cached.cluster.peers;
         ["b", "c"]
             .iter()
-            .flat_map(|p| {
+            .flat_map(|peer| {
                 CallResult::ALL
                     .iter()
-                    .map(move |r| peers.calls_total(p, Call::Cache, *r))
+                    .map(move |r| peers.calls_total(peer, Call::Cache, *r))
             })
             .collect()
     }
@@ -5952,6 +5956,8 @@ async fn l3_a_removed_server_sends_earlier_windows_to_clickhouse() {
         let answer = a_peers.leave(Some("c")).await;
         match (answer.status, answer.body["state"].as_str()) {
             (202, Some("left")) => break,
+            // B and A have not heard C for `fail_ms`: removed already.
+            (404, _) if !members.node("a").asks("c") => break,
             (202, Some("leaving")) => panic!("the stopped C answered the leave: {answer:?}"),
             (409, _) => {
                 assert!(Instant::now() < deadline, "C was never removed: {answer:?}");
@@ -6277,6 +6283,56 @@ async fn via_handler(
     (status, recent, cached, body)
 }
 
+/// **L6**: two servers are cut apart while a new one joins on each side.
+/// A sample that A takes then is in B's answer, from ClickHouse: B has not
+/// stopped counting on A's memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l6_a_push_to_a_server_cut_off_during_a_join_is_in_the_answer() {
+    skip_unless_live!();
+    let db = &promql_recent_dbs::L6;
+    let base = h2(db, 4, now_ms() - 3_600_000).await;
+    let all = m_list(&["a", "b", "c", "d"]);
+    let nodes = vec![
+        MNode::start(&base.db, "a", &m_sub(&all, &["a", "b", "d"])).await,
+        MNode::start(&base.db, "b", &m_sub(&all, &["a", "b", "c"])).await,
+    ];
+    let mut members = H2m { base, nodes, all };
+    members.wait_fresh().await;
+    members.node("a").peers.block_outbound("b");
+    members.node("b").peers.block_outbound("a");
+    members.node("a").peers.block_outbound("c");
+    members.node("b").peers.block_outbound("d");
+    for (name, near, far) in [("c", "b", ["a", "d"]), ("d", "a", ["b", "c"])] {
+        let own = m_sub(&members.all, &[name]);
+        members.node(near).peers.block_outbound(name);
+        let joined = MNode::start(&members.base.db, name, &own).await;
+        while !joined.fresh() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for other in far {
+            joined.peers.block_outbound(other);
+        }
+        members.node(near).peers.unblock_outbound(name);
+        members.nodes.push(joined);
+    }
+    // Twice the time after which a majority would remove A.
+    let fail_ms = pulsus_recent::members::Timings::for_tests().fail_ms;
+    tokio::time::sleep(Duration::from_millis(2 * fail_ms as u64)).await;
+    let at = now_ms();
+    members
+        .push_to("a", &one_sample("l6_a_only", at, 3.0))
+        .await;
+    members.base.settle().await;
+    members.on("b");
+    let (body, moved) = members
+        .base
+        .pair("l6_a_only", at, Some(1_000), None, Expect::Declined(1))
+        .await;
+    assert_eq!(moved, [(Outcome::Peers.label(), 1)]);
+    assert!(body.text().contains("l6_a_only"), "{}", body.text());
+    members.finish().await;
+}
+
 /// **L5**: one view per request. The handler takes the view once; a member
 /// marked `left` right after is still asked by that request, through its
 /// copy and its tail, and not by the next.
@@ -6306,6 +6362,8 @@ async fn l5_a_request_uses_the_view_its_handler_took() {
     let state_o = m_state(&members.base, None, Arc::clone(&cache_o)).await;
     // The hook: right after A's handler takes its view, C is marked left.
     {
+        // C does not learn of its removal, so it does not come back.
+        members.node("c").peers.freeze_map(true);
         let a_peers = Arc::clone(&members.node("a").peers);
         let hook_on = Arc::clone(&members.node("a").peers);
         hook_on.on_request_view(Arc::new(move || a_peers.force_left("c")));
@@ -6474,9 +6532,9 @@ fn c4_series(org: &str, at_ms: i64) -> Vec<Push> {
             metric: "m_total".to_string(),
             labels: lbl(&[("i", pod), ("job", "x")]),
             floats: (1..=40)
-                .map(|n| {
-                    let value = (n * (k0 + pod_index as i64)) as f64;
-                    (at_ms - 600_000 + n * 15_000, value.to_bits())
+                .map(|step_index| {
+                    let value = (step_index * (k0 + pod_index as i64)) as f64;
+                    (at_ms - 600_000 + step_index * 15_000, value.to_bits())
                 })
                 .collect(),
             ..Default::default()
