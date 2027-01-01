@@ -1284,13 +1284,13 @@ mod tests {
                     }),
                 )
         };
-        let data_plane = |m: Option<&'static RequestMetrics>| {
-            outer_layers(fixture(), &Config::default(), m)
+        let data_plane = |metrics: Option<&'static RequestMetrics>| {
+            outer_layers(fixture(), &Config::default(), metrics)
                 .unwrap()
                 .with_state(test_state())
         };
-        let admin = |m: Option<&'static RequestMetrics>| {
-            crate::admin::router(&Config::default(), m).with_state(test_state())
+        let admin = |metrics: Option<&'static RequestMetrics>| {
+            crate::admin::router(&Config::default(), metrics).with_state(test_state())
         };
         let get_ready = || Request::get("/ready").body(Body::empty()).unwrap();
         let preflight = || {

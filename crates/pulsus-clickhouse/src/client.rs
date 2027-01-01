@@ -360,9 +360,9 @@ impl ChClient {
     /// timeout the insert deadline would preempt (or a dangerous zero). The
     /// `ChClient::new` path enforces the same invariant via
     /// [`ChConnConfig::validate`].
-    pub fn with_consistency(mut self, c: ConsistencyConfig) -> Result<Self, ChError> {
-        c.validate_for_deadline(self.default_timeout)?;
-        self.consistency = c;
+    pub fn with_consistency(mut self, consistency: ConsistencyConfig) -> Result<Self, ChError> {
+        consistency.validate_for_deadline(self.default_timeout)?;
+        self.consistency = consistency;
         Ok(self)
     }
 
@@ -400,8 +400,8 @@ impl ChClient {
     /// the rows that do NOT were test-fixture `execute()` seeding and the
     /// migration bookkeeping since removed, neither of which is this path.
     #[cfg(test)]
-    fn insert_settings_of(c: &ConsistencyConfig, timeout: Duration) -> QuerySettings {
-        Self::insert_settings_with(c, timeout, &QuerySettings::new())
+    fn insert_settings_of(consistency: &ConsistencyConfig, timeout: Duration) -> QuerySettings {
+        Self::insert_settings_with(consistency, timeout, &QuerySettings::new())
     }
 
     /// [`Self::insert_settings_of`] plus a caller's `extra` settings, placed
@@ -413,8 +413,8 @@ impl ChClient {
         extra: &QuerySettings,
     ) -> QuerySettings {
         let mut settings = consistency.insert_settings().set("async_insert", 0);
-        for (k, v) in extra.entries() {
-            settings = settings.set(k, v);
+        for (key, value) in extra.entries() {
+            settings = settings.set(key, value);
         }
         settings.with_max_execution_time(timeout)
     }
@@ -425,11 +425,13 @@ impl ChClient {
     /// and pure, so [`Self::query_stream`]'s exact injected set is
     /// unit-testable directly.
     fn read_settings_of(
-        c: &ConsistencyConfig,
+        consistency: &ConsistencyConfig,
         base: &QuerySettings,
         timeout: Duration,
     ) -> QuerySettings {
-        c.apply_read(base.clone()).with_max_execution_time(timeout)
+        consistency
+            .apply_read(base.clone())
+            .with_max_execution_time(timeout)
     }
 
     /// Columnar block insert into `table`.
@@ -511,8 +513,8 @@ impl ChClient {
                 ChError::Timeout(format!("insert_select exceeded {:?}", self.default_timeout))
             })
             .and_then(|inner| inner.map_err(ChError::from));
-        if let Err(ref e) = result {
-            conn.report_transport_failure(e);
+        if let Err(ref failure) = result {
+            conn.report_transport_failure(failure);
         }
         result
     }
@@ -618,9 +620,9 @@ impl ChClient {
     pub fn query_stream<'c, 'q, R: ChRow>(
         &'c self,
         sql: &'q str,
-        s: &'q QuerySettings,
+        settings: &'q QuerySettings,
     ) -> impl Future<Output = Result<ChRowStream<'c, R>, ChError>> + use<'c, 'q, R> {
-        self.read_stream(sql, s, NoTables)
+        self.read_stream(sql, settings, NoTables)
     }
 
     /// Issue #989 step P3a: [`Self::query_stream`] with `tables` sent beside
@@ -631,10 +633,10 @@ impl ChClient {
     pub async fn query_stream_with_tables<R: ChRow>(
         &self,
         sql: &str,
-        s: &QuerySettings,
+        settings: &QuerySettings,
         tables: Vec<ExternalTable>,
     ) -> Result<ChRowStream<'_, R>, ChError> {
-        self.read_stream(sql, s, tables).await
+        self.read_stream(sql, settings, tables).await
     }
 
     /// The one read body, generic over what rides beside the SQL.
@@ -859,10 +861,10 @@ impl<R> ChRowStream<'_, R> {
 
     /// Issue #956: a read that waited on the response has returned.
     fn read_returned(&mut self) {
-        if let Some(n) = &mut self.noted
-            && let Some(since) = n.pending_since.take()
+        if let Some(noted) = &mut self.noted
+            && let Some(since) = noted.pending_since.take()
         {
-            n.waited += since.elapsed();
+            noted.waited += since.elapsed();
         }
     }
 
@@ -1036,8 +1038,8 @@ mod tests {
                 select_sequential_consistency: true,
             },
         ] {
-            let s = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
-            assert_eq!(s.get("async_insert"), Some("0"), "{consistency:?}");
+            let settings = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
+            assert_eq!(settings.get("async_insert"), Some("0"), "{consistency:?}");
         }
     }
 
@@ -1066,11 +1068,11 @@ mod tests {
             insert_quorum_timeout: Duration::from_secs(5),
             select_sequential_consistency: false,
         };
-        let s = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
-        assert_eq!(s.get("insert_quorum"), Some("3"));
-        assert_eq!(s.get("insert_quorum_parallel"), Some("0"));
-        assert_eq!(s.get("insert_quorum_timeout"), Some("5000"));
-        assert_eq!(s.get("max_execution_time"), Some("120.000"));
+        let settings = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
+        assert_eq!(settings.get("insert_quorum"), Some("3"));
+        assert_eq!(settings.get("insert_quorum_parallel"), Some("0"));
+        assert_eq!(settings.get("insert_quorum_timeout"), Some("5000"));
+        assert_eq!(settings.get("max_execution_time"), Some("120.000"));
     }
 
     /// AC4b (issue #114): an enabled sequential-consistency read emits the
@@ -1082,10 +1084,10 @@ mod tests {
             ..ConsistencyConfig::default()
         };
         let base = QuerySettings::new().set("max_bytes_to_read", 42u64);
-        let s = ChClient::read_settings_of(&consistency, &base, Duration::from_secs(120));
-        assert_eq!(s.get("select_sequential_consistency"), Some("1"));
-        assert_eq!(s.get("max_bytes_to_read"), Some("42"));
-        assert_eq!(s.get("max_execution_time"), Some("120.000"));
+        let settings = ChClient::read_settings_of(&consistency, &base, Duration::from_secs(120));
+        assert_eq!(settings.get("select_sequential_consistency"), Some("1"));
+        assert_eq!(settings.get("max_bytes_to_read"), Some("42"));
+        assert_eq!(settings.get("max_execution_time"), Some("120.000"));
     }
 
     // ---- issue #803: one read request, one server ----
@@ -1427,8 +1429,11 @@ mod tests {
             let bound = pool.bind_read();
             let _w =
                 ChClient::withholding_from_shared_pool(Arc::clone(&pool), Duration::from_secs(5));
-            let y = pool.bind_read();
-            assert_ne!(y, bound, "the next bind takes the endpoint after {bound}");
+            let next = pool.bind_read();
+            assert_ne!(
+                next, bound,
+                "the next bind takes the endpoint after {bound}"
+            );
             bound
         };
         // Control: an ordinary client between the two binds moves it.
@@ -1446,10 +1451,10 @@ mod tests {
         use crate::request_record::{RequestRecord, scope};
         let pool = pool3();
         async fn read(client: ChClient) -> Vec<WithheldStatement> {
-            let r = client
+            let result = client
                 .query_stream::<StringRow>("SELECT 'a' AS s", &QuerySettings::new())
                 .await;
-            assert!(matches!(r, Err(ChError::NotSent)), "withheld");
+            assert!(matches!(result, Err(ChError::NotSent)), "withheld");
             client.withheld()
         }
         let withholding =

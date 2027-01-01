@@ -346,7 +346,7 @@ impl RouteCells {
         // status never takes two cells.
         for cell in &self.statuses {
             match cell.code.load(Relaxed) {
-                c if c == status => {
+                held if held == status => {
                     cell.count.fetch_add(1, Relaxed);
                     return;
                 }
@@ -355,7 +355,7 @@ impl RouteCells {
                         cell.count.fetch_add(1, Relaxed);
                         return;
                     }
-                    Err(c) if c == status => {
+                    Err(held) if held == status => {
                         cell.count.fetch_add(1, Relaxed);
                         return;
                     }

@@ -50,10 +50,10 @@ pub(crate) fn conn_config_from(config: &Config) -> ChConnConfig {
             .clickhouse
             .servers
             .iter()
-            .map(|s| ChEndpoint {
-                host: s.host.clone(),
-                http_port: s.http_port.unwrap_or(config.clickhouse.http_port),
-                zone: s.zone.clone(),
+            .map(|server| ChEndpoint {
+                host: server.host.clone(),
+                http_port: server.http_port.unwrap_or(config.clickhouse.http_port),
+                zone: server.zone.clone(),
             })
             .collect(),
         local_zone: config.availability_zone.clone(),
@@ -600,16 +600,19 @@ mod tests {
             pulsus_config::HumanDuration(std::time::Duration::from_secs(90));
         config.clickhouse.select_sequential_consistency = true;
 
-        let c = consistency_from(&config);
-        assert_eq!(c.insert_quorum, 3);
-        assert!(!c.insert_quorum_parallel);
-        assert_eq!(c.insert_quorum_timeout, std::time::Duration::from_secs(90));
-        assert!(c.select_sequential_consistency);
+        let consistency = consistency_from(&config);
+        assert_eq!(consistency.insert_quorum, 3);
+        assert!(!consistency.insert_quorum_parallel);
+        assert_eq!(
+            consistency.insert_quorum_timeout,
+            std::time::Duration::from_secs(90)
+        );
+        assert!(consistency.select_sequential_consistency);
 
         // The production carrier: conn_config_from populates the field.
-        assert_eq!(conn_config_from(&config).consistency, c);
+        assert_eq!(conn_config_from(&config).consistency, consistency);
         // bootstrap inherits it via `..conn_config_from`.
-        assert_eq!(bootstrap_conn_config_from(&config).consistency, c);
+        assert_eq!(bootstrap_conn_config_from(&config).consistency, consistency);
     }
 
     #[test]

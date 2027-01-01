@@ -82,7 +82,9 @@ fn at_once(one: impl FnOnce() -> Reply + Send, other: impl FnOnce() -> Reply + S
 }
 
 /// The answers of `requests`, sent side by side.
-fn all_of<const N: usize>(requests: [&(dyn Fn() -> Reply + Sync); N]) -> [Reply; N] {
+fn all_of<const REQUESTS: usize>(
+    requests: [&(dyn Fn() -> Reply + Sync); REQUESTS],
+) -> [Reply; REQUESTS] {
     std::thread::scope(|scope| {
         requests
             .map(|request| scope.spawn(request))
@@ -91,7 +93,10 @@ fn all_of<const N: usize>(requests: [&(dyn Fn() -> Reply + Sync); N]) -> [Reply;
 }
 
 /// Of each of them: 503, and no word of what only some servers know.
-fn assert_unknown<const N: usize>(ctx: &str, requests: [&(dyn Fn() -> Reply + Sync); N]) {
+fn assert_unknown<const REQUESTS: usize>(
+    ctx: &str,
+    requests: [&(dyn Fn() -> Reply + Sync); REQUESTS],
+) {
     for (i, reply) in all_of(requests).into_iter().enumerate() {
         assert_eq!(reply.status, 503, "{ctx}, {i}: {}", reply.body);
         assert!(

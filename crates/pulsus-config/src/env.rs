@@ -219,54 +219,54 @@ fn parse_tz(var: &str, value: &str) -> Result<TemplateTimezone, ConfigError> {
 /// Overlays every documented environment variable onto `cfg` (YAML < env
 /// precedence). Variables absent or set to the empty string are skipped.
 pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
-    if let Some(v) = read("PULSUS_MODE") {
-        cfg.mode = parse_enum("PULSUS_MODE", &v)?;
+    if let Some(value) = read("PULSUS_MODE") {
+        cfg.mode = parse_enum("PULSUS_MODE", &value)?;
     }
-    if let Some(v) = read("PULSUS_HOST") {
-        cfg.host = v;
+    if let Some(value) = read("PULSUS_HOST") {
+        cfg.host = value;
     }
-    if let Some(v) = read("PULSUS_PORT") {
-        cfg.port = parse_int("PULSUS_PORT", &v)?;
+    if let Some(value) = read("PULSUS_PORT") {
+        cfg.port = parse_int("PULSUS_PORT", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOG_LEVEL") {
-        cfg.log_level = parse_enum("PULSUS_LOG_LEVEL", &v)?;
+    if let Some(value) = read("PULSUS_LOG_LEVEL") {
+        cfg.log_level = parse_enum("PULSUS_LOG_LEVEL", &value)?;
     }
-    if let Some(v) = read("PULSUS_AUTH_USER") {
-        cfg.auth_user = Some(v);
+    if let Some(value) = read("PULSUS_AUTH_USER") {
+        cfg.auth_user = Some(value);
     }
-    if let Some(v) = read("PULSUS_AUTH_PASSWORD") {
-        cfg.auth_password = Some(Secret::new(v));
+    if let Some(value) = read("PULSUS_AUTH_PASSWORD") {
+        cfg.auth_password = Some(Secret::new(value));
     }
-    if let Some(v) = read("PULSUS_ADMIN_USER") {
-        cfg.admin_user = Some(v);
+    if let Some(value) = read("PULSUS_ADMIN_USER") {
+        cfg.admin_user = Some(value);
     }
-    if let Some(v) = read("PULSUS_ADMIN_PASSWORD") {
-        cfg.admin_password = Some(Secret::new(v));
+    if let Some(value) = read("PULSUS_ADMIN_PASSWORD") {
+        cfg.admin_password = Some(Secret::new(value));
     }
-    if let Some(v) = read("PULSUS_COMPAT_ENDPOINTS") {
-        cfg.compat_endpoints = parse_bool("PULSUS_COMPAT_ENDPOINTS", &v)?;
+    if let Some(value) = read("PULSUS_COMPAT_ENDPOINTS") {
+        cfg.compat_endpoints = parse_bool("PULSUS_COMPAT_ENDPOINTS", &value)?;
     }
-    if let Some(v) = read("PULSUS_CORS_ORIGIN") {
-        cfg.cors_origin = v;
+    if let Some(value) = read("PULSUS_CORS_ORIGIN") {
+        cfg.cors_origin = value;
     }
-    if let Some(v) = read("PULSUS_QUERY_TIMEOUT") {
-        cfg.query_timeout = parse_dur("PULSUS_QUERY_TIMEOUT", &v)?;
+    if let Some(value) = read("PULSUS_QUERY_TIMEOUT") {
+        cfg.query_timeout = parse_dur("PULSUS_QUERY_TIMEOUT", &value)?;
     }
-    if let Some(v) = read("PULSUS_SLOW_QUERY_THRESHOLD") {
-        cfg.slow_query_threshold = crate::units::off_or_duration::parse(&v)
+    if let Some(value) = read("PULSUS_SLOW_QUERY_THRESHOLD") {
+        cfg.slow_query_threshold = crate::units::off_or_duration::parse(&value)
             .map_err(|e| env_err("PULSUS_SLOW_QUERY_THRESHOLD", e.to_string()))?;
     }
-    if let Some(v) = read("PULSUS_MEMORY_LIMIT_BYTES") {
-        cfg.memory_limit_bytes = Some(parse_size("PULSUS_MEMORY_LIMIT_BYTES", &v)?);
+    if let Some(value) = read("PULSUS_MEMORY_LIMIT_BYTES") {
+        cfg.memory_limit_bytes = Some(parse_size("PULSUS_MEMORY_LIMIT_BYTES", &value)?);
     }
-    if let Some(v) = read("PULSUS_TLS_CERT") {
-        cfg.tls_cert = Some(v);
+    if let Some(value) = read("PULSUS_TLS_CERT") {
+        cfg.tls_cert = Some(value);
     }
-    if let Some(v) = read("PULSUS_TLS_KEY") {
-        cfg.tls_key = Some(v);
+    if let Some(value) = read("PULSUS_TLS_KEY") {
+        cfg.tls_key = Some(value);
     }
-    if let Some(v) = read("CLICKHOUSE_SERVER") {
-        cfg.clickhouse.server = v;
+    if let Some(value) = read("CLICKHOUSE_SERVER") {
+        cfg.clickhouse.server = value;
     }
     if let Some(listed) = read("CLICKHOUSE_SERVERS") {
         // Comma-separated `host[:port][=zone]`; empty items (e.g. a trailing
@@ -284,45 +284,46 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
         }
         cfg.clickhouse.servers = servers;
     }
-    if let Some(v) = read("CLICKHOUSE_PORT") {
-        cfg.clickhouse.port = parse_int("CLICKHOUSE_PORT", &v)?;
+    if let Some(value) = read("CLICKHOUSE_PORT") {
+        cfg.clickhouse.port = parse_int("CLICKHOUSE_PORT", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_HTTP_PORT") {
-        cfg.clickhouse.http_port = parse_int("CLICKHOUSE_HTTP_PORT", &v)?;
+    if let Some(value) = read("CLICKHOUSE_HTTP_PORT") {
+        cfg.clickhouse.http_port = parse_int("CLICKHOUSE_HTTP_PORT", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_DB") {
-        cfg.clickhouse.database = v;
+    if let Some(value) = read("CLICKHOUSE_DB") {
+        cfg.clickhouse.database = value;
     }
-    if let Some(v) = read("CLICKHOUSE_AUTH") {
-        cfg.clickhouse.auth = v
+    if let Some(value) = read("CLICKHOUSE_AUTH") {
+        cfg.clickhouse.auth = value
             .parse::<ChAuth>()
             .map_err(|msg| env_err("CLICKHOUSE_AUTH", msg))?;
     }
-    if let Some(v) = read("CLICKHOUSE_PROTO") {
-        cfg.clickhouse.proto = parse_enum("CLICKHOUSE_PROTO", &v)?;
+    if let Some(value) = read("CLICKHOUSE_PROTO") {
+        cfg.clickhouse.proto = parse_enum("CLICKHOUSE_PROTO", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_TLS_SKIP_VERIFY") {
-        cfg.clickhouse.tls_skip_verify = parse_bool("CLICKHOUSE_TLS_SKIP_VERIFY", &v)?;
+    if let Some(value) = read("CLICKHOUSE_TLS_SKIP_VERIFY") {
+        cfg.clickhouse.tls_skip_verify = parse_bool("CLICKHOUSE_TLS_SKIP_VERIFY", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_TLS_CA_FILE") {
-        cfg.clickhouse.tls_ca_file = Some(v);
+    if let Some(value) = read("CLICKHOUSE_TLS_CA_FILE") {
+        cfg.clickhouse.tls_ca_file = Some(value);
     }
-    if let Some(v) = read("PULSUS_CH_POOL_SIZE") {
-        cfg.clickhouse.pool_size = parse_int("PULSUS_CH_POOL_SIZE", &v)?;
+    if let Some(value) = read("PULSUS_CH_POOL_SIZE") {
+        cfg.clickhouse.pool_size = parse_int("PULSUS_CH_POOL_SIZE", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_INSERT_QUORUM") {
-        cfg.clickhouse.insert_quorum = parse_int("CLICKHOUSE_INSERT_QUORUM", &v)?;
+    if let Some(value) = read("CLICKHOUSE_INSERT_QUORUM") {
+        cfg.clickhouse.insert_quorum = parse_int("CLICKHOUSE_INSERT_QUORUM", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_INSERT_QUORUM_PARALLEL") {
+    if let Some(value) = read("CLICKHOUSE_INSERT_QUORUM_PARALLEL") {
         cfg.clickhouse.insert_quorum_parallel =
-            parse_bool("CLICKHOUSE_INSERT_QUORUM_PARALLEL", &v)?;
+            parse_bool("CLICKHOUSE_INSERT_QUORUM_PARALLEL", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_INSERT_QUORUM_TIMEOUT") {
-        cfg.clickhouse.insert_quorum_timeout = parse_dur("CLICKHOUSE_INSERT_QUORUM_TIMEOUT", &v)?;
+    if let Some(value) = read("CLICKHOUSE_INSERT_QUORUM_TIMEOUT") {
+        cfg.clickhouse.insert_quorum_timeout =
+            parse_dur("CLICKHOUSE_INSERT_QUORUM_TIMEOUT", &value)?;
     }
-    if let Some(v) = read("CLICKHOUSE_SELECT_SEQUENTIAL_CONSISTENCY") {
+    if let Some(value) = read("CLICKHOUSE_SELECT_SEQUENTIAL_CONSISTENCY") {
         cfg.clickhouse.select_sequential_consistency =
-            parse_bool("CLICKHOUSE_SELECT_SEQUENTIAL_CONSISTENCY", &v)?;
+            parse_bool("CLICKHOUSE_SELECT_SEQUENTIAL_CONSISTENCY", &value)?;
     }
     if let Some(attributes) = read("PULSUS_TRACEQL_INDEXED_ATTRIBUTES") {
         cfg.traceql_indexed_attributes = if attributes.is_empty() {
@@ -331,11 +332,11 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
             attributes.split(',').map(str::to_string).collect()
         };
     }
-    if let Some(v) = read("PULSUS_STORAGE_POLICY") {
-        cfg.storage_policy = Some(v);
+    if let Some(value) = read("PULSUS_STORAGE_POLICY") {
+        cfg.storage_policy = Some(value);
     }
-    if let Some(v) = read("PULSUS_LOG_ROLLUP_RESOLUTION") {
-        cfg.log_rollup_resolution = parse_log_rollup_resolution(&v)
+    if let Some(value) = read("PULSUS_LOG_ROLLUP_RESOLUTION") {
+        cfg.log_rollup_resolution = parse_log_rollup_resolution(&value)
             .map(HumanDuration)
             .ok_or_else(|| {
                 env_err(
@@ -345,135 +346,137 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
                 )
             })?;
     }
-    if let Some(v) = read("PULSUS_METRICS_DEDUP_WINDOW") {
-        cfg.metrics_dedup_window = parse_dedup_window(&v).ok_or_else(|| {
+    if let Some(value) = read("PULSUS_METRICS_DEDUP_WINDOW") {
+        cfg.metrics_dedup_window = parse_dedup_window(&value).ok_or_else(|| {
             env_err(
                 "PULSUS_METRICS_DEDUP_WINDOW",
                 "must be a whole number of blocks from 1 to 1000000, no sign or leading zero",
             )
         })?;
     }
-    if let Some(v) = read("PULSUS_LOG_DEDUP_WINDOW") {
-        cfg.log_dedup_window = parse_dedup_window(&v).ok_or_else(|| {
+    if let Some(value) = read("PULSUS_LOG_DEDUP_WINDOW") {
+        cfg.log_dedup_window = parse_dedup_window(&value).ok_or_else(|| {
             env_err(
                 "PULSUS_LOG_DEDUP_WINDOW",
                 "must be a whole number of blocks from 1 to 1000000, no sign or leading zero",
             )
         })?;
     }
-    if let Some(v) = read("PULSUS_TRACE_DEDUP_WINDOW") {
-        cfg.trace_dedup_window = parse_dedup_window(&v).ok_or_else(|| {
+    if let Some(value) = read("PULSUS_TRACE_DEDUP_WINDOW") {
+        cfg.trace_dedup_window = parse_dedup_window(&value).ok_or_else(|| {
             env_err(
                 "PULSUS_TRACE_DEDUP_WINDOW",
                 "must be a whole number of blocks from 1 to 1000000, no sign or leading zero",
             )
         })?;
     }
-    if let Some(v) = read("PULSUS_PROFILE_DEDUP_WINDOW") {
-        cfg.profile_dedup_window = parse_dedup_window(&v).ok_or_else(|| {
+    if let Some(value) = read("PULSUS_PROFILE_DEDUP_WINDOW") {
+        cfg.profile_dedup_window = parse_dedup_window(&value).ok_or_else(|| {
             env_err(
                 "PULSUS_PROFILE_DEDUP_WINDOW",
                 "must be a whole number of blocks from 1 to 1000000, no sign or leading zero",
             )
         })?;
     }
-    if let Some(v) = read("PULSUS_CLUSTER") {
-        cfg.cluster = Some(v);
+    if let Some(value) = read("PULSUS_CLUSTER") {
+        cfg.cluster = Some(value);
     }
-    if let Some(v) = read("PULSUS_DIST_SUFFIX") {
-        cfg.dist_suffix = v;
+    if let Some(value) = read("PULSUS_DIST_SUFFIX") {
+        cfg.dist_suffix = value;
     }
-    if let Some(v) = read("PULSUS_SKIP_UNAVAILABLE_SHARDS") {
-        cfg.skip_unavailable_shards = parse_bool("PULSUS_SKIP_UNAVAILABLE_SHARDS", &v)?;
+    if let Some(value) = read("PULSUS_SKIP_UNAVAILABLE_SHARDS") {
+        cfg.skip_unavailable_shards = parse_bool("PULSUS_SKIP_UNAVAILABLE_SHARDS", &value)?;
     }
-    if let Some(v) = read("PULSUS_AVAILABILITY_ZONE") {
-        cfg.availability_zone = Some(v);
+    if let Some(value) = read("PULSUS_AVAILABILITY_ZONE") {
+        cfg.availability_zone = Some(value);
     }
-    if let Some(v) = read("PULSUS_AZ_DETECT") {
-        cfg.az_detect = parse_enum("PULSUS_AZ_DETECT", &v)?;
+    if let Some(value) = read("PULSUS_AZ_DETECT") {
+        cfg.az_detect = parse_enum("PULSUS_AZ_DETECT", &value)?;
     }
-    if let Some(v) = read("PULSUS_READ_SPREAD") {
-        cfg.read_spread = parse_enum("PULSUS_READ_SPREAD", &v)?;
+    if let Some(value) = read("PULSUS_READ_SPREAD") {
+        cfg.read_spread = parse_enum("PULSUS_READ_SPREAD", &value)?;
     }
     // Issue #917: comma-separated `name=host:port` entries; validated by
     // `validate::validate`.
-    if let Some(v) = read("PULSUS_PEERS") {
-        cfg.peers = v.split(',').map(|e| e.trim().to_string()).collect();
+    if let Some(value) = read("PULSUS_PEERS") {
+        cfg.peers = value.split(',').map(|e| e.trim().to_string()).collect();
     }
-    if let Some(v) = read("PULSUS_PEER_SELF") {
-        cfg.peer_self = Some(v);
+    if let Some(value) = read("PULSUS_PEER_SELF") {
+        cfg.peer_self = Some(value);
     }
-    if let Some(v) = read("PULSUS_PEER_LISTEN") {
-        cfg.peer_listen = Some(v);
+    if let Some(value) = read("PULSUS_PEER_LISTEN") {
+        cfg.peer_listen = Some(value);
     }
-    if let Some(v) = read("PULSUS_PEER_TLS_CA_FILE") {
-        cfg.peer_tls_ca_file = Some(v);
+    if let Some(value) = read("PULSUS_PEER_TLS_CA_FILE") {
+        cfg.peer_tls_ca_file = Some(value);
     }
-    if let Some(v) = read("PULSUS_BATCH_BYTES") {
-        cfg.writer.batch_bytes = parse_size("PULSUS_BATCH_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_BATCH_BYTES") {
+        cfg.writer.batch_bytes = parse_size("PULSUS_BATCH_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_BATCH_MS") {
-        cfg.writer.batch_ms = parse_int("PULSUS_BATCH_MS", &v)?;
+    if let Some(value) = read("PULSUS_BATCH_MS") {
+        cfg.writer.batch_ms = parse_int("PULSUS_BATCH_MS", &value)?;
     }
-    if let Some(v) = read("PULSUS_INSERT_MODE") {
-        cfg.writer.insert_mode = parse_enum("PULSUS_INSERT_MODE", &v)?;
+    if let Some(value) = read("PULSUS_INSERT_MODE") {
+        cfg.writer.insert_mode = parse_enum("PULSUS_INSERT_MODE", &value)?;
     }
-    if let Some(v) = read("PULSUS_INGEST_QUEUE_BYTES") {
-        cfg.writer.ingest_queue_bytes = parse_size("PULSUS_INGEST_QUEUE_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_INGEST_QUEUE_BYTES") {
+        cfg.writer.ingest_queue_bytes = parse_size("PULSUS_INGEST_QUEUE_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOG_PATTERNS") {
-        cfg.writer.log_patterns = parse_bool("PULSUS_LOG_PATTERNS", &v)?;
+    if let Some(value) = read("PULSUS_LOG_PATTERNS") {
+        cfg.writer.log_patterns = parse_bool("PULSUS_LOG_PATTERNS", &value)?;
     }
-    if let Some(v) = read("PULSUS_DISCOVER_LOG_LEVELS") {
-        cfg.writer.discover_log_levels = parse_bool("PULSUS_DISCOVER_LOG_LEVELS", &v)?;
+    if let Some(value) = read("PULSUS_DISCOVER_LOG_LEVELS") {
+        cfg.writer.discover_log_levels = parse_bool("PULSUS_DISCOVER_LOG_LEVELS", &value)?;
     }
-    if let Some(v) = read("PULSUS_INGEST_DEDUP") {
-        cfg.writer.ingest_dedup = parse_bool("PULSUS_INGEST_DEDUP", &v)?;
+    if let Some(value) = read("PULSUS_INGEST_DEDUP") {
+        cfg.writer.ingest_dedup = parse_bool("PULSUS_INGEST_DEDUP", &value)?;
     }
-    if let Some(v) = read("PULSUS_INGEST_DEDUP_WINDOW") {
-        cfg.writer.ingest_dedup_window = parse_dur("PULSUS_INGEST_DEDUP_WINDOW", &v)?;
+    if let Some(value) = read("PULSUS_INGEST_DEDUP_WINDOW") {
+        cfg.writer.ingest_dedup_window = parse_dur("PULSUS_INGEST_DEDUP_WINDOW", &value)?;
     }
-    if let Some(v) = read("PULSUS_INGEST_DEDUP_MAX_BYTES") {
-        cfg.writer.ingest_dedup_max_bytes = parse_size("PULSUS_INGEST_DEDUP_MAX_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_INGEST_DEDUP_MAX_BYTES") {
+        cfg.writer.ingest_dedup_max_bytes = parse_size("PULSUS_INGEST_DEDUP_MAX_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_METRICS_LANDING_RETRIES") {
-        cfg.writer.metrics_landing_retries = parse_int("PULSUS_METRICS_LANDING_RETRIES", &v)?;
+    if let Some(value) = read("PULSUS_METRICS_LANDING_RETRIES") {
+        cfg.writer.metrics_landing_retries = parse_int("PULSUS_METRICS_LANDING_RETRIES", &value)?;
     }
-    if let Some(v) = read("PULSUS_METRICS_LANDING_INSERTERS") {
-        cfg.writer.metrics_landing_inserters = parse_int("PULSUS_METRICS_LANDING_INSERTERS", &v)?;
+    if let Some(value) = read("PULSUS_METRICS_LANDING_INSERTERS") {
+        cfg.writer.metrics_landing_inserters =
+            parse_int("PULSUS_METRICS_LANDING_INSERTERS", &value)?;
     }
-    if let Some(v) = read("PULSUS_METRICS_LANDING_MAX_ROWS") {
-        cfg.writer.metrics_landing_max_rows = parse_int("PULSUS_METRICS_LANDING_MAX_ROWS", &v)?;
+    if let Some(value) = read("PULSUS_METRICS_LANDING_MAX_ROWS") {
+        cfg.writer.metrics_landing_max_rows = parse_int("PULSUS_METRICS_LANDING_MAX_ROWS", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOG_LANDING_RETRIES") {
-        cfg.writer.log_landing_retries = parse_int("PULSUS_LOG_LANDING_RETRIES", &v)?;
+    if let Some(value) = read("PULSUS_LOG_LANDING_RETRIES") {
+        cfg.writer.log_landing_retries = parse_int("PULSUS_LOG_LANDING_RETRIES", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOG_LANDING_INSERTERS") {
-        cfg.writer.log_landing_inserters = parse_int("PULSUS_LOG_LANDING_INSERTERS", &v)?;
+    if let Some(value) = read("PULSUS_LOG_LANDING_INSERTERS") {
+        cfg.writer.log_landing_inserters = parse_int("PULSUS_LOG_LANDING_INSERTERS", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOG_LANDING_MAX_ROWS") {
-        cfg.writer.log_landing_max_rows = parse_int("PULSUS_LOG_LANDING_MAX_ROWS", &v)?;
+    if let Some(value) = read("PULSUS_LOG_LANDING_MAX_ROWS") {
+        cfg.writer.log_landing_max_rows = parse_int("PULSUS_LOG_LANDING_MAX_ROWS", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACE_LANDING_RETRIES") {
-        cfg.writer.trace_landing_retries = parse_int("PULSUS_TRACE_LANDING_RETRIES", &v)?;
+    if let Some(value) = read("PULSUS_TRACE_LANDING_RETRIES") {
+        cfg.writer.trace_landing_retries = parse_int("PULSUS_TRACE_LANDING_RETRIES", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACE_LANDING_INSERTERS") {
-        cfg.writer.trace_landing_inserters = parse_int("PULSUS_TRACE_LANDING_INSERTERS", &v)?;
+    if let Some(value) = read("PULSUS_TRACE_LANDING_INSERTERS") {
+        cfg.writer.trace_landing_inserters = parse_int("PULSUS_TRACE_LANDING_INSERTERS", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACE_LANDING_MAX_ROWS") {
-        cfg.writer.trace_landing_max_rows = parse_int("PULSUS_TRACE_LANDING_MAX_ROWS", &v)?;
+    if let Some(value) = read("PULSUS_TRACE_LANDING_MAX_ROWS") {
+        cfg.writer.trace_landing_max_rows = parse_int("PULSUS_TRACE_LANDING_MAX_ROWS", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILE_LANDING_RETRIES") {
-        cfg.writer.profile_landing_retries = parse_int("PULSUS_PROFILE_LANDING_RETRIES", &v)?;
+    if let Some(value) = read("PULSUS_PROFILE_LANDING_RETRIES") {
+        cfg.writer.profile_landing_retries = parse_int("PULSUS_PROFILE_LANDING_RETRIES", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILE_LANDING_INSERTERS") {
-        cfg.writer.profile_landing_inserters = parse_int("PULSUS_PROFILE_LANDING_INSERTERS", &v)?;
+    if let Some(value) = read("PULSUS_PROFILE_LANDING_INSERTERS") {
+        cfg.writer.profile_landing_inserters =
+            parse_int("PULSUS_PROFILE_LANDING_INSERTERS", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILE_LANDING_MAX_ROWS") {
-        cfg.writer.profile_landing_max_rows = parse_int("PULSUS_PROFILE_LANDING_MAX_ROWS", &v)?;
+    if let Some(value) = read("PULSUS_PROFILE_LANDING_MAX_ROWS") {
+        cfg.writer.profile_landing_max_rows = parse_int("PULSUS_PROFILE_LANDING_MAX_ROWS", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILE_MAX_BODY_BYTES") {
-        cfg.writer.profile_max_body_bytes = parse_size("PULSUS_PROFILE_MAX_BODY_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_PROFILE_MAX_BODY_BYTES") {
+        cfg.writer.profile_max_body_bytes = parse_size("PULSUS_PROFILE_MAX_BODY_BYTES", &value)?;
     }
     if let Some(value) = read("PULSUS_COST_TENANT_PARTS") {
         cfg.writer.cost_tenant_parts = parse_int("PULSUS_COST_TENANT_PARTS", &value)?;
@@ -481,174 +484,181 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(value) = read("PULSUS_COST_SPOOL_BYTES") {
         cfg.writer.cost_spool_bytes = parse_size("PULSUS_COST_SPOOL_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_LANDING_BATCH_MS") {
-        cfg.writer.landing_batch_ms = parse_int("PULSUS_LANDING_BATCH_MS", &v)?;
+    if let Some(value) = read("PULSUS_LANDING_BATCH_MS") {
+        cfg.writer.landing_batch_ms = parse_int("PULSUS_LANDING_BATCH_MS", &value)?;
     }
-    if let Some(v) = read("PULSUS_METRICS_EXP_HISTOGRAM_MODE") {
-        cfg.exp_histogram_mode = parse_enum("PULSUS_METRICS_EXP_HISTOGRAM_MODE", &v)?;
+    if let Some(value) = read("PULSUS_METRICS_EXP_HISTOGRAM_MODE") {
+        cfg.exp_histogram_mode = parse_enum("PULSUS_METRICS_EXP_HISTOGRAM_MODE", &value)?;
     }
-    if let Some(v) = read("PULSUS_OTLP_TRANSLATION_STRATEGY") {
-        cfg.otlp_translation_strategy = parse_enum("PULSUS_OTLP_TRANSLATION_STRATEGY", &v)?;
+    if let Some(value) = read("PULSUS_OTLP_TRANSLATION_STRATEGY") {
+        cfg.otlp_translation_strategy = parse_enum("PULSUS_OTLP_TRANSLATION_STRATEGY", &value)?;
     }
-    if let Some(v) = read("PULSUS_OTLP_PROMOTE_SCOPE_METADATA") {
-        cfg.otlp_promote_scope_metadata = parse_bool("PULSUS_OTLP_PROMOTE_SCOPE_METADATA", &v)?;
+    if let Some(value) = read("PULSUS_OTLP_PROMOTE_SCOPE_METADATA") {
+        cfg.otlp_promote_scope_metadata = parse_bool("PULSUS_OTLP_PROMOTE_SCOPE_METADATA", &value)?;
     }
-    if let Some(v) = read("PULSUS_CACHE_TTL") {
-        cfg.reader.cache_ttl = parse_dur("PULSUS_CACHE_TTL", &v)?;
+    if let Some(value) = read("PULSUS_CACHE_TTL") {
+        cfg.reader.cache_ttl = parse_dur("PULSUS_CACHE_TTL", &value)?;
     }
-    if let Some(v) = read("PULSUS_CACHE_MAX_SERIES") {
-        cfg.reader.cache_max_series = parse_int("PULSUS_CACHE_MAX_SERIES", &v)?;
+    if let Some(value) = read("PULSUS_CACHE_MAX_SERIES") {
+        cfg.reader.cache_max_series = parse_int("PULSUS_CACHE_MAX_SERIES", &value)?;
     }
-    if let Some(v) = read("PULSUS_CACHE_WINDOW") {
-        cfg.reader.cache_window = parse_dur("PULSUS_CACHE_WINDOW", &v)?;
+    if let Some(value) = read("PULSUS_CACHE_WINDOW") {
+        cfg.reader.cache_window = parse_dur("PULSUS_CACHE_WINDOW", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_MAX_SAMPLES") {
-        cfg.reader.promql_max_samples = parse_int("PULSUS_PROMQL_MAX_SAMPLES", &v)?;
+    if let Some(value) = read("PULSUS_PROMQL_MAX_SAMPLES") {
+        cfg.reader.promql_max_samples = parse_int("PULSUS_PROMQL_MAX_SAMPLES", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_LOOKBACK") {
-        cfg.reader.promql_lookback = parse_dur("PULSUS_PROMQL_LOOKBACK", &v)?;
+    if let Some(value) = read("PULSUS_PROMQL_LOOKBACK") {
+        cfg.reader.promql_lookback = parse_dur("PULSUS_PROMQL_LOOKBACK", &value)?;
     }
     // Issue #18 part 2c: whole seconds from 1 s to 3600 s, `validate`'s
     // rule, so the YAML key and the variable get the same one.
-    if let Some(v) = read("PULSUS_PROMQL_MAX_REPLICA_DELAY") {
-        cfg.reader.promql_max_replica_delay = parse_dur("PULSUS_PROMQL_MAX_REPLICA_DELAY", &v)?;
+    if let Some(value) = read("PULSUS_PROMQL_MAX_REPLICA_DELAY") {
+        cfg.reader.promql_max_replica_delay = parse_dur("PULSUS_PROMQL_MAX_REPLICA_DELAY", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS") {
+    if let Some(value) = read("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS") {
         cfg.reader.promql_experimental_functions =
-            parse_bool("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS", &v)?;
+            parse_bool("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_MAX_METRIC_FANOUT") {
-        cfg.reader.promql_max_metric_fanout = parse_int("PULSUS_PROMQL_MAX_METRIC_FANOUT", &v)?;
+    if let Some(value) = read("PULSUS_PROMQL_MAX_METRIC_FANOUT") {
+        cfg.reader.promql_max_metric_fanout = parse_int("PULSUS_PROMQL_MAX_METRIC_FANOUT", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_MAX_CACHE_SCAN") {
-        cfg.reader.promql_max_cache_scan = parse_int("PULSUS_PROMQL_MAX_CACHE_SCAN", &v)?;
+    if let Some(value) = read("PULSUS_PROMQL_MAX_CACHE_SCAN") {
+        cfg.reader.promql_max_cache_scan = parse_int("PULSUS_PROMQL_MAX_CACHE_SCAN", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_MAX_INFO_SERIES") {
-        cfg.reader.promql_max_info_series = parse_int("PULSUS_PROMQL_MAX_INFO_SERIES", &v)?;
+    if let Some(value) = read("PULSUS_PROMQL_MAX_INFO_SERIES") {
+        cfg.reader.promql_max_info_series = parse_int("PULSUS_PROMQL_MAX_INFO_SERIES", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOGQL_SCAN_BUDGET_BYTES") {
-        cfg.reader.logql_scan_budget_bytes = parse_size("PULSUS_LOGQL_SCAN_BUDGET_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_LOGQL_SCAN_BUDGET_BYTES") {
+        cfg.reader.logql_scan_budget_bytes = parse_size("PULSUS_LOGQL_SCAN_BUDGET_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOGQL_PIPELINE_SCAN_FACTOR") {
-        cfg.reader.logql_pipeline_scan_factor = parse_int("PULSUS_LOGQL_PIPELINE_SCAN_FACTOR", &v)?;
+    if let Some(value) = read("PULSUS_LOGQL_PIPELINE_SCAN_FACTOR") {
+        cfg.reader.logql_pipeline_scan_factor =
+            parse_int("PULSUS_LOGQL_PIPELINE_SCAN_FACTOR", &value)?;
     }
-    if let Some(v) = read("PULSUS_TEMPLATE_TIMEZONE") {
-        cfg.reader.template_timezone = parse_tz("PULSUS_TEMPLATE_TIMEZONE", &v)?;
+    if let Some(value) = read("PULSUS_TEMPLATE_TIMEZONE") {
+        cfg.reader.template_timezone = parse_tz("PULSUS_TEMPLATE_TIMEZONE", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACEQL_SCAN_BUDGET_ROWS") {
-        cfg.reader.traceql_scan_budget_rows = parse_int("PULSUS_TRACEQL_SCAN_BUDGET_ROWS", &v)?;
+    if let Some(value) = read("PULSUS_TRACEQL_SCAN_BUDGET_ROWS") {
+        cfg.reader.traceql_scan_budget_rows = parse_int("PULSUS_TRACEQL_SCAN_BUDGET_ROWS", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACEQL_MAX_DEPTH") {
-        cfg.reader.traceql_max_depth = parse_int("PULSUS_TRACEQL_MAX_DEPTH", &v)?;
+    if let Some(value) = read("PULSUS_TRACEQL_MAX_DEPTH") {
+        cfg.reader.traceql_max_depth = parse_int("PULSUS_TRACEQL_MAX_DEPTH", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACEQL_MAX_SERIES") {
-        cfg.reader.traceql_max_series = parse_int("PULSUS_TRACEQL_MAX_SERIES", &v)?;
+    if let Some(value) = read("PULSUS_TRACEQL_MAX_SERIES") {
+        cfg.reader.traceql_max_series = parse_int("PULSUS_TRACEQL_MAX_SERIES", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACEQL_TAG_LOOKBACK") {
-        cfg.reader.traceql_tag_lookback = parse_dur("PULSUS_TRACEQL_TAG_LOOKBACK", &v)?;
+    if let Some(value) = read("PULSUS_TRACEQL_TAG_LOOKBACK") {
+        cfg.reader.traceql_tag_lookback = parse_dur("PULSUS_TRACEQL_TAG_LOOKBACK", &value)?;
     }
     // Issue #821: the profiles read limits and ceilings.
-    if let Some(v) = read("PULSUS_PROFILES_MAX_QUERY_LENGTH") {
-        cfg.reader.profiles_max_query_length = parse_dur("PULSUS_PROFILES_MAX_QUERY_LENGTH", &v)?;
+    if let Some(value) = read("PULSUS_PROFILES_MAX_QUERY_LENGTH") {
+        cfg.reader.profiles_max_query_length =
+            parse_dur("PULSUS_PROFILES_MAX_QUERY_LENGTH", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILES_MAX_QUERY_LOOKBACK") {
+    if let Some(value) = read("PULSUS_PROFILES_MAX_QUERY_LOOKBACK") {
         cfg.reader.profiles_max_query_lookback =
-            parse_dur("PULSUS_PROFILES_MAX_QUERY_LOOKBACK", &v)?;
+            parse_dur("PULSUS_PROFILES_MAX_QUERY_LOOKBACK", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILES_SCAN_BUDGET_ROWS") {
-        cfg.reader.profiles_scan_budget_rows = parse_int("PULSUS_PROFILES_SCAN_BUDGET_ROWS", &v)?;
+    if let Some(value) = read("PULSUS_PROFILES_SCAN_BUDGET_ROWS") {
+        cfg.reader.profiles_scan_budget_rows =
+            parse_int("PULSUS_PROFILES_SCAN_BUDGET_ROWS", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILES_MAX_TREE_NODES") {
-        cfg.reader.profiles_max_tree_nodes = parse_int("PULSUS_PROFILES_MAX_TREE_NODES", &v)?;
+    if let Some(value) = read("PULSUS_PROFILES_MAX_TREE_NODES") {
+        cfg.reader.profiles_max_tree_nodes = parse_int("PULSUS_PROFILES_MAX_TREE_NODES", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILES_MAX_RESULT_BYTES") {
-        cfg.reader.profiles_max_result_bytes = parse_int("PULSUS_PROFILES_MAX_RESULT_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_PROFILES_MAX_RESULT_BYTES") {
+        cfg.reader.profiles_max_result_bytes =
+            parse_int("PULSUS_PROFILES_MAX_RESULT_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILES_QUERY_MEMORY_BYTES") {
+    if let Some(value) = read("PULSUS_PROFILES_QUERY_MEMORY_BYTES") {
         cfg.reader.profiles_query_memory_bytes =
-            parse_int("PULSUS_PROFILES_QUERY_MEMORY_BYTES", &v)?;
+            parse_int("PULSUS_PROFILES_QUERY_MEMORY_BYTES", &value)?;
     }
     // Issue #823: the flame graph's node counts.
-    if let Some(v) = read("PULSUS_PROFILES_MAX_NODES_DEFAULT") {
-        cfg.reader.profiles_max_nodes_default = parse_int("PULSUS_PROFILES_MAX_NODES_DEFAULT", &v)?;
+    if let Some(value) = read("PULSUS_PROFILES_MAX_NODES_DEFAULT") {
+        cfg.reader.profiles_max_nodes_default =
+            parse_int("PULSUS_PROFILES_MAX_NODES_DEFAULT", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROFILES_MAX_NODES_MAX") {
-        cfg.reader.profiles_max_nodes_max = parse_int("PULSUS_PROFILES_MAX_NODES_MAX", &v)?;
+    if let Some(value) = read("PULSUS_PROFILES_MAX_NODES_MAX") {
+        cfg.reader.profiles_max_nodes_max = parse_int("PULSUS_PROFILES_MAX_NODES_MAX", &value)?;
     }
     // Issue #398: the three per-surface read memory ceilings. Plain
     // integers (bytes), rather than the `ByteSize`-parsed `PULSUS_LOGQL_SCAN_BUDGET_BYTES`.
-    if let Some(v) = read("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES") {
+    if let Some(value) = read("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES") {
         cfg.reader.logql_read_max_memory_bytes =
-            parse_int("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES", &v)?;
+            parse_int("PULSUS_LOGQL_READ_MAX_MEMORY_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_LOGQL_MAX_ENTRIES_LIMIT") {
-        cfg.reader.logql_max_entries_limit = parse_int("PULSUS_LOGQL_MAX_ENTRIES_LIMIT", &v)?;
+    if let Some(value) = read("PULSUS_LOGQL_MAX_ENTRIES_LIMIT") {
+        cfg.reader.logql_max_entries_limit = parse_int("PULSUS_LOGQL_MAX_ENTRIES_LIMIT", &value)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_READ_MAX_MEMORY_BYTES") {
+    if let Some(value) = read("PULSUS_PROMQL_READ_MAX_MEMORY_BYTES") {
         cfg.reader.promql_read_max_memory_bytes =
-            parse_int("PULSUS_PROMQL_READ_MAX_MEMORY_BYTES", &v)?;
+            parse_int("PULSUS_PROMQL_READ_MAX_MEMORY_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES") {
+    if let Some(value) = read("PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES") {
         cfg.reader.traceql_read_max_memory_bytes =
-            parse_int("PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES", &v)?;
+            parse_int("PULSUS_TRACEQL_READ_MAX_MEMORY_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_QUERY_EVAL_CONCURRENCY") {
-        cfg.reader.query_eval_concurrency = parse_int("PULSUS_QUERY_EVAL_CONCURRENCY", &v)?;
+    if let Some(value) = read("PULSUS_QUERY_EVAL_CONCURRENCY") {
+        cfg.reader.query_eval_concurrency = parse_int("PULSUS_QUERY_EVAL_CONCURRENCY", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_POLL_INTERVAL") {
-        cfg.reader.tail_poll_interval = parse_dur("PULSUS_TAIL_POLL_INTERVAL", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_POLL_INTERVAL") {
+        cfg.reader.tail_poll_interval = parse_dur("PULSUS_TAIL_POLL_INTERVAL", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_MAX_DELAY") {
-        cfg.reader.tail_max_delay = parse_dur("PULSUS_TAIL_MAX_DELAY", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_MAX_DELAY") {
+        cfg.reader.tail_max_delay = parse_dur("PULSUS_TAIL_MAX_DELAY", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_MAX_CONNECTIONS") {
-        cfg.reader.tail_max_connections = parse_int("PULSUS_TAIL_MAX_CONNECTIONS", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_MAX_CONNECTIONS") {
+        cfg.reader.tail_max_connections = parse_int("PULSUS_TAIL_MAX_CONNECTIONS", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_MAX_ENTRIES_PER_FRAME") {
-        cfg.reader.tail_max_entries_per_frame = parse_int("PULSUS_TAIL_MAX_ENTRIES_PER_FRAME", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_MAX_ENTRIES_PER_FRAME") {
+        cfg.reader.tail_max_entries_per_frame =
+            parse_int("PULSUS_TAIL_MAX_ENTRIES_PER_FRAME", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_CHANNEL_DEPTH") {
-        cfg.reader.tail_channel_depth = parse_int("PULSUS_TAIL_CHANNEL_DEPTH", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_CHANNEL_DEPTH") {
+        cfg.reader.tail_channel_depth = parse_int("PULSUS_TAIL_CHANNEL_DEPTH", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_SEND_TIMEOUT") {
-        cfg.reader.tail_send_timeout = parse_dur("PULSUS_TAIL_SEND_TIMEOUT", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_SEND_TIMEOUT") {
+        cfg.reader.tail_send_timeout = parse_dur("PULSUS_TAIL_SEND_TIMEOUT", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_MAX_FETCH_LIMIT") {
-        cfg.reader.tail_max_fetch_limit = parse_int("PULSUS_TAIL_MAX_FETCH_LIMIT", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_MAX_FETCH_LIMIT") {
+        cfg.reader.tail_max_fetch_limit = parse_int("PULSUS_TAIL_MAX_FETCH_LIMIT", &value)?;
     }
-    if let Some(v) = read("PULSUS_TAIL_CATCHUP_SLICE") {
-        cfg.reader.tail_catchup_slice = parse_dur("PULSUS_TAIL_CATCHUP_SLICE", &v)?;
+    if let Some(value) = read("PULSUS_TAIL_CATCHUP_SLICE") {
+        cfg.reader.tail_catchup_slice = parse_dur("PULSUS_TAIL_CATCHUP_SLICE", &value)?;
     }
-    if let Some(v) = read("PULSUS_READ_CACHE_BYTES") {
-        cfg.reader.read_cache_bytes = parse_size("PULSUS_READ_CACHE_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_READ_CACHE_BYTES") {
+        cfg.reader.read_cache_bytes = parse_size("PULSUS_READ_CACHE_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_READ_CACHE_TENANT_SHARE") {
-        cfg.reader.read_cache_tenant_share = parse_int("PULSUS_READ_CACHE_TENANT_SHARE", &v)?;
+    if let Some(value) = read("PULSUS_READ_CACHE_TENANT_SHARE") {
+        cfg.reader.read_cache_tenant_share = parse_int("PULSUS_READ_CACHE_TENANT_SHARE", &value)?;
     }
-    if let Some(v) = read("PULSUS_RECENT_METRICS_BYTES") {
-        cfg.reader.recent_metrics_bytes = parse_size("PULSUS_RECENT_METRICS_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_RECENT_METRICS_BYTES") {
+        cfg.reader.recent_metrics_bytes = parse_size("PULSUS_RECENT_METRICS_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_RECENT_REQUEST_WARN_BYTES") {
-        cfg.reader.recent_request_warn_bytes = parse_size("PULSUS_RECENT_REQUEST_WARN_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_RECENT_REQUEST_WARN_BYTES") {
+        cfg.reader.recent_request_warn_bytes =
+            parse_size("PULSUS_RECENT_REQUEST_WARN_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_RECENT_REQUEST_LIMIT_BYTES") {
+    if let Some(value) = read("PULSUS_RECENT_REQUEST_LIMIT_BYTES") {
         cfg.reader.recent_request_limit_bytes =
-            parse_size("PULSUS_RECENT_REQUEST_LIMIT_BYTES", &v)?;
+            parse_size("PULSUS_RECENT_REQUEST_LIMIT_BYTES", &value)?;
     }
-    if let Some(v) = read("PULSUS_RECENT_MAX_CONCURRENT") {
-        cfg.reader.recent_max_concurrent = parse_int("PULSUS_RECENT_MAX_CONCURRENT", &v)?;
+    if let Some(value) = read("PULSUS_RECENT_MAX_CONCURRENT") {
+        cfg.reader.recent_max_concurrent = parse_int("PULSUS_RECENT_MAX_CONCURRENT", &value)?;
     }
-    if let Some(v) = read("PULSUS_PEER_MAX_CONCURRENT") {
-        cfg.reader.peer_max_concurrent = parse_int("PULSUS_PEER_MAX_CONCURRENT", &v)?;
+    if let Some(value) = read("PULSUS_PEER_MAX_CONCURRENT") {
+        cfg.reader.peer_max_concurrent = parse_int("PULSUS_PEER_MAX_CONCURRENT", &value)?;
     }
-    if let Some(v) = read("PULSUS_RULER_ENABLED") {
-        cfg.ruler.enabled = parse_bool("PULSUS_RULER_ENABLED", &v)?;
+    if let Some(value) = read("PULSUS_RULER_ENABLED") {
+        cfg.ruler.enabled = parse_bool("PULSUS_RULER_ENABLED", &value)?;
     }
-    if let Some(v) = read("PULSUS_RULER_POLL_INTERVAL") {
-        cfg.ruler.poll_interval = parse_dur("PULSUS_RULER_POLL_INTERVAL", &v)?;
+    if let Some(value) = read("PULSUS_RULER_POLL_INTERVAL") {
+        cfg.ruler.poll_interval = parse_dur("PULSUS_RULER_POLL_INTERVAL", &value)?;
     }
-    if let Some(v) = read("PULSUS_RULER_MAX_RESULT_BYTES") {
-        cfg.ruler.max_result_bytes = parse_size("PULSUS_RULER_MAX_RESULT_BYTES", &v)?;
+    if let Some(value) = read("PULSUS_RULER_MAX_RESULT_BYTES") {
+        cfg.ruler.max_result_bytes = parse_size("PULSUS_RULER_MAX_RESULT_BYTES", &value)?;
     }
 
     Ok(())
