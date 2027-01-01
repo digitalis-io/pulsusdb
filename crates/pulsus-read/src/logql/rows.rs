@@ -65,13 +65,13 @@ pub struct SampleRxRow {
 }
 
 impl From<SampleRxRow> for SampleRow {
-    fn from(r: SampleRxRow) -> Self {
+    fn from(row: SampleRxRow) -> Self {
         SampleRow {
-            fingerprint: r.fingerprint,
-            timestamp_ns: r.timestamp_ns,
-            body: r.body,
-            structured_metadata: r.structured_metadata,
-            rx: r.rx,
+            fingerprint: row.fingerprint,
+            timestamp_ns: row.timestamp_ns,
+            body: row.body,
+            structured_metadata: row.structured_metadata,
+            rx: row.rx,
         }
     }
 }
@@ -110,14 +110,14 @@ pub struct TailSampleRxRow {
 }
 
 impl From<TailSampleRxRow> for TailSampleRow {
-    fn from(r: TailSampleRxRow) -> Self {
+    fn from(row: TailSampleRxRow) -> Self {
         TailSampleRow {
-            fingerprint: r.fingerprint,
-            timestamp_ns: r.timestamp_ns,
-            body: r.body,
-            body_hash: r.body_hash,
-            structured_metadata: r.structured_metadata,
-            rx: r.rx,
+            fingerprint: row.fingerprint,
+            timestamp_ns: row.timestamp_ns,
+            body: row.body,
+            body_hash: row.body_hash,
+            structured_metadata: row.structured_metadata,
+            rx: row.rx,
         }
     }
 }
@@ -171,13 +171,13 @@ pub struct MetricScanRxRow {
 }
 
 impl From<MetricScanRxRow> for MetricScanRow {
-    fn from(r: MetricScanRxRow) -> Self {
+    fn from(row: MetricScanRxRow) -> Self {
         MetricScanRow {
-            fingerprint: r.fingerprint,
-            timestamp_ns: r.timestamp_ns,
-            body: r.body,
-            structured_metadata: r.structured_metadata,
-            rx: r.rx,
+            fingerprint: row.fingerprint,
+            timestamp_ns: row.timestamp_ns,
+            body: row.body,
+            structured_metadata: row.structured_metadata,
+            rx: row.rx,
         }
     }
 }
@@ -243,7 +243,8 @@ pub struct LabelValueRow {
 /// A selectivity probe result (`count()` over one matcher's index prefix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct ProbeRow {
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub hits: u64,
 }
 
 /// A range-query metric bucket: one `(fingerprint, step, n)` point, from
@@ -254,7 +255,8 @@ pub struct ProbeRow {
 pub struct MetricBucketRow {
     pub fingerprint: Fingerprint,
     pub step: i64,
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub amount: u64,
 }
 
 /// An instant-query metric point: one `(fingerprint, structured_metadata, n)`
@@ -277,7 +279,8 @@ pub struct MetricBucketRow {
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct MetricInstantRow {
     pub fingerprint: Fingerprint,
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub amount: u64,
     pub structured_metadata: String,
 }
 
@@ -286,8 +289,23 @@ pub struct MetricInstantRow {
 /// (`count()` or `sum(length(body))`). No row when `c` is `0`.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct MetricSumRow {
-    pub c: u64,
-    pub n: u64,
+    #[serde(rename = "c")]
+    pub lines: u64,
+    #[serde(rename = "n")]
+    pub amount: u64,
+}
+
+/// One value of one label at one step of `compare(…)` (issue #873): how many
+/// of the chosen lines and how many of the others have it. Place 0 has the
+/// totals.
+#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct CompareRow {
+    pub place: i64,
+    pub label: String,
+    pub value: String,
+    pub gi: u64,
+    pub selected: u64,
+    pub others: u64,
 }
 
 /// A bucketed range-query partial (issue #507, W2): one
@@ -316,7 +334,8 @@ pub struct MetricSumRow {
 pub struct MetricRangeBucketRow {
     pub fingerprint: Fingerprint,
     pub bucket_ns: i64,
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub amount: u64,
     pub structured_metadata: String,
     /// Whether the group's lines matched the `regexp` stage (issue #624,
     /// part 3a). Never a column of this type: decoded by
@@ -349,15 +368,19 @@ pub struct MetricRangeBucketRow {
 /// extrapolates from, and zero for every other reducer.
 #[derive(Debug, Clone, PartialEq, Row, Serialize, Deserialize)]
 pub struct MetricReducedRow {
-    pub c: u128,
+    #[serde(rename = "c")]
+    pub class: u128,
     pub kv: Vec<(String, String)>,
     /// The parser's key labels (issue #624, part 4b): `(name, text)`, or
     /// one `('', fields)` pair for `| logfmt`; empty with no parser.
     pub pk: Vec<(String, String)>,
-    pub e: u8,
+    #[serde(rename = "e")]
+    pub failed: u8,
     pub bucket_ns: i64,
-    pub n: u64,
-    pub r: f64,
+    #[serde(rename = "n")]
+    pub samples: u64,
+    #[serde(rename = "r")]
+    pub reduced: f64,
     pub t1: i64,
     pub t2: i64,
     pub v1: f64,
@@ -369,21 +392,22 @@ pub struct MetricReducedRow {
 pub struct MetricRangeRegexpRow {
     pub fingerprint: Fingerprint,
     pub bucket_ns: i64,
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub amount: u64,
     pub structured_metadata: String,
     pub matched: u8,
     pub caps: Vec<String>,
 }
 
 impl From<MetricRangeRegexpRow> for MetricRangeBucketRow {
-    fn from(r: MetricRangeRegexpRow) -> Self {
+    fn from(row: MetricRangeRegexpRow) -> Self {
         MetricRangeBucketRow {
-            fingerprint: r.fingerprint,
-            bucket_ns: r.bucket_ns,
-            n: r.n,
-            structured_metadata: r.structured_metadata,
-            matched: r.matched,
-            caps: r.caps,
+            fingerprint: row.fingerprint,
+            bucket_ns: row.bucket_ns,
+            amount: row.amount,
+            structured_metadata: row.structured_metadata,
+            matched: row.matched,
+            caps: row.caps,
             keys: Vec::new(),
             fields: String::new(),
         }
@@ -396,21 +420,22 @@ impl From<MetricRangeRegexpRow> for MetricRangeBucketRow {
 pub struct MetricRangeJsonRow {
     pub fingerprint: Fingerprint,
     pub bucket_ns: i64,
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub amount: u64,
     pub structured_metadata: String,
     pub keys: Vec<(u8, String)>,
 }
 
 impl From<MetricRangeJsonRow> for MetricRangeBucketRow {
-    fn from(r: MetricRangeJsonRow) -> Self {
+    fn from(row: MetricRangeJsonRow) -> Self {
         MetricRangeBucketRow {
-            fingerprint: r.fingerprint,
-            bucket_ns: r.bucket_ns,
-            n: r.n,
-            structured_metadata: r.structured_metadata,
+            fingerprint: row.fingerprint,
+            bucket_ns: row.bucket_ns,
+            amount: row.amount,
+            structured_metadata: row.structured_metadata,
             matched: 0,
             caps: Vec::new(),
-            keys: r.keys,
+            keys: row.keys,
             fields: String::new(),
         }
     }
@@ -422,22 +447,23 @@ impl From<MetricRangeJsonRow> for MetricRangeBucketRow {
 pub struct MetricRangeLogfmtRow {
     pub fingerprint: Fingerprint,
     pub bucket_ns: i64,
-    pub n: u64,
+    #[serde(rename = "n")]
+    pub amount: u64,
     pub structured_metadata: String,
     pub fields: String,
 }
 
 impl From<MetricRangeLogfmtRow> for MetricRangeBucketRow {
-    fn from(r: MetricRangeLogfmtRow) -> Self {
+    fn from(row: MetricRangeLogfmtRow) -> Self {
         MetricRangeBucketRow {
-            fingerprint: r.fingerprint,
-            bucket_ns: r.bucket_ns,
-            n: r.n,
-            structured_metadata: r.structured_metadata,
+            fingerprint: row.fingerprint,
+            bucket_ns: row.bucket_ns,
+            amount: row.amount,
+            structured_metadata: row.structured_metadata,
             matched: 0,
             caps: Vec::new(),
             keys: Vec::new(),
-            fields: r.fields,
+            fields: row.fields,
         }
     }
 }
@@ -448,36 +474,36 @@ mod tests {
 
     #[test]
     fn stream_row_derives_are_usable() {
-        let a = StreamRow {
+        let row = StreamRow {
             fingerprint: Fingerprint::from_raw(1),
         };
-        let b = a.clone();
-        assert_eq!(a, b);
+        let copy = row.clone();
+        assert_eq!(row, copy);
     }
 
     #[test]
     fn label_name_row_derives_are_usable() {
-        let a = LabelNameRow {
+        let row = LabelNameRow {
             name: "env".to_string(),
         };
-        assert_eq!(a.clone(), a);
+        assert_eq!(row.clone(), row);
     }
 
     #[test]
     fn label_value_row_derives_are_usable() {
-        let a = LabelValueRow {
+        let row = LabelValueRow {
             value: "prod".to_string(),
         };
-        assert_eq!(a.clone(), a);
+        assert_eq!(row.clone(), row);
     }
 
     #[test]
     fn metric_bucket_row_derives_are_usable() {
-        let a = MetricBucketRow {
+        let row = MetricBucketRow {
             fingerprint: Fingerprint::from_raw(1),
             step: 0,
-            n: 5,
+            amount: 5,
         };
-        assert_eq!(a, a);
+        assert_eq!(row, row);
     }
 }

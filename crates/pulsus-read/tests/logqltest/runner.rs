@@ -152,27 +152,29 @@ fn ctx() -> PlanCtx<'static> {
 
 /// Parses a Loki/Prometheus-style duration (`0s`, `250ms`, `1m`, `1h30m`,
 /// `1ns`) into nanoseconds. Compound units accumulate left to right.
-pub fn parse_duration_ns(s: &str) -> Result<i64, String> {
-    let s = s.trim();
-    if s.is_empty() {
+pub fn parse_duration_ns(text: &str) -> Result<i64, String> {
+    let text = text.trim();
+    if text.is_empty() {
         return Err("empty duration".to_string());
     }
-    let (neg, body) = match s.strip_prefix('-') {
+    let (neg, body) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
-        None => (false, s),
+        None => (false, text),
     };
     let mut total: i64 = 0;
     let mut chars = body.char_indices().peekable();
     let mut any = false;
-    while let Some(&(start, c)) = chars.peek() {
-        if !c.is_ascii_digit() {
-            return Err(format!("duration {s:?}: expected a number at {c:?}"));
+    while let Some(&(start, character)) = chars.peek() {
+        if !character.is_ascii_digit() {
+            return Err(format!(
+                "duration {text:?}: expected a number at {character:?}"
+            ));
         }
         // Scan the numeric run.
         let mut end = start;
-        while let Some(&(i, d)) = chars.peek() {
-            if d.is_ascii_digit() {
-                end = i + d.len_utf8();
+        while let Some(&(i, digit)) = chars.peek() {
+            if digit.is_ascii_digit() {
+                end = i + digit.len_utf8();
                 chars.next();
             } else {
                 break;
@@ -180,13 +182,16 @@ pub fn parse_duration_ns(s: &str) -> Result<i64, String> {
         }
         let num: i64 = body[start..end]
             .parse()
-            .map_err(|e| format!("duration {s:?}: bad number: {e}"))?;
+            .map_err(|e| format!("duration {text:?}: bad number: {e}"))?;
         // Scan the unit run (alphabetic + the micro sign).
         let unit_start = end;
         let mut unit_end = end;
-        while let Some(&(i, u)) = chars.peek() {
-            if u.is_ascii_alphabetic() || u == 'µ' || u == 'μ' {
-                unit_end = i + u.len_utf8();
+        while let Some(&(i, unit_character)) = chars.peek() {
+            if unit_character.is_ascii_alphabetic()
+                || unit_character == 'µ'
+                || unit_character == 'μ'
+            {
+                unit_end = i + unit_character.len_utf8();
                 chars.next();
             } else {
                 break;
@@ -202,8 +207,8 @@ pub fn parse_duration_ns(s: &str) -> Result<i64, String> {
             "h" => 3_600_000_000_000,
             "d" => 86_400_000_000_000,
             "w" => 604_800_000_000_000,
-            "" => return Err(format!("duration {s:?}: missing unit after {num}")),
-            other => return Err(format!("duration {s:?}: unknown unit {other:?}")),
+            "" => return Err(format!("duration {text:?}: missing unit after {num}")),
+            other => return Err(format!("duration {text:?}: unknown unit {other:?}")),
         };
         total = total
             .checked_add(num.checked_mul(mult).ok_or("duration overflow")?)
@@ -211,7 +216,7 @@ pub fn parse_duration_ns(s: &str) -> Result<i64, String> {
         any = true;
     }
     if !any {
-        return Err(format!("duration {s:?}: no components"));
+        return Err(format!("duration {text:?}: no components"));
     }
     Ok(if neg { -total } else { total })
 }
@@ -220,14 +225,14 @@ pub fn parse_duration_ns(s: &str) -> Result<i64, String> {
 /// returning the (unsorted) pairs and the byte length consumed (just past
 /// the closing `}`). Values are double-quoted with `\"`, `\\`, `\n`, `\t`,
 /// `\r` escapes; keys are bare identifiers.
-pub fn parse_labelset(s: &str) -> Result<(Vec<(String, String)>, usize), String> {
-    let bytes = s.as_bytes();
+pub fn parse_labelset(text: &str) -> Result<(Vec<(String, String)>, usize), String> {
+    let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
     if i >= bytes.len() || bytes[i] != b'{' {
-        return Err(format!("expected a label set `{{...}}` at {s:?}"));
+        return Err(format!("expected a label set `{{...}}` at {text:?}"));
     }
     i += 1;
     let mut pairs = Vec::new();
@@ -236,7 +241,7 @@ pub fn parse_labelset(s: &str) -> Result<(Vec<(String, String)>, usize), String>
             i += 1;
         }
         if i >= bytes.len() {
-            return Err(format!("unterminated label set in {s:?}"));
+            return Err(format!("unterminated label set in {text:?}"));
         }
         if bytes[i] == b'}' {
             i += 1;
@@ -254,33 +259,33 @@ pub fn parse_labelset(s: &str) -> Result<(Vec<(String, String)>, usize), String>
             i += 1;
         }
         if i == key_start {
-            return Err(format!("expected a label name at byte {i} in {s:?}"));
+            return Err(format!("expected a label name at byte {i} in {text:?}"));
         }
-        let key = s[key_start..i].to_string();
+        let key = text[key_start..i].to_string();
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
-            return Err(format!("expected `=` after {key:?} in {s:?}"));
+            return Err(format!("expected `=` after {key:?} in {text:?}"));
         }
         i += 1;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'"' {
-            return Err(format!("expected a quoted value for {key:?} in {s:?}"));
+            return Err(format!("expected a quoted value for {key:?} in {text:?}"));
         }
         i += 1;
         let mut value = String::new();
         loop {
             if i >= bytes.len() {
-                return Err(format!("unterminated string value for {key:?} in {s:?}"));
+                return Err(format!("unterminated string value for {key:?} in {text:?}"));
             }
-            let c = bytes[i];
-            if c == b'\\' {
+            let byte = bytes[i];
+            if byte == b'\\' {
                 i += 1;
                 if i >= bytes.len() {
-                    return Err(format!("dangling escape for {key:?} in {s:?}"));
+                    return Err(format!("dangling escape for {key:?} in {text:?}"));
                 }
                 match bytes[i] {
                     b'"' => value.push('"'),
@@ -294,13 +299,13 @@ pub fn parse_labelset(s: &str) -> Result<(Vec<(String, String)>, usize), String>
                     }
                 }
                 i += 1;
-            } else if c == b'"' {
+            } else if byte == b'"' {
                 i += 1;
                 break;
             } else {
                 // Copy one UTF-8 char.
-                let ch_len = utf8_len(c);
-                value.push_str(&s[i..i + ch_len]);
+                let ch_len = utf8_len(byte);
+                value.push_str(&text[i..i + ch_len]);
                 i += ch_len;
             }
         }
@@ -327,22 +332,22 @@ fn labels_to_json(pairs: &[(String, String)]) -> String {
     let mut sorted = pairs.to_vec();
     sorted.sort();
     let mut out = String::from("{");
-    for (idx, (k, v)) in sorted.iter().enumerate() {
+    for (idx, (name, value)) in sorted.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        json_string(k, &mut out);
+        json_string(name, &mut out);
         out.push(':');
-        json_string(v, &mut out);
+        json_string(value, &mut out);
     }
     out.push('}');
     out
 }
 
-fn json_string(s: &str, out: &mut String) {
+fn json_string(text: &str, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
+    for character in text.chars() {
+        match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
@@ -509,8 +514,8 @@ pub struct FileRun {
 // ---------------------------------------------------------------------
 
 fn is_comment_or_blank(line: &str) -> bool {
-    let t = line.trim();
-    t.is_empty() || t.starts_with('#')
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#')
 }
 
 fn is_indented(line: &str) -> bool {
@@ -736,21 +741,21 @@ fn parse_eval(
                 "eval_approx needs `<tolerance> instant at <T> <query>`".into(),
             )
         })?;
-        let t: f64 = tok.parse().map_err(|e| {
+        let tolerance: f64 = tok.parse().map_err(|error| {
             fmt_err(
                 file,
                 directive_idx,
-                format!("eval_approx tolerance {tok:?} is not a number: {e}"),
+                format!("eval_approx tolerance {tok:?} is not a number: {error}"),
             )
         })?;
-        if !t.is_finite() || t < 0.0 {
+        if !tolerance.is_finite() || tolerance < 0.0 {
             return Err(fmt_err(
                 file,
                 directive_idx,
                 format!("eval_approx tolerance must be finite and non-negative, got {tok:?}"),
             ));
         }
-        (Some(t), tail.trim_start())
+        (Some(tolerance), tail.trim_start())
     } else {
         (None, rest)
     };
@@ -910,7 +915,7 @@ fn parse_eval(
         // `msg:`/`msg_exact:` — a query that ERRORS produces no response
         // envelope, so a warning assertion there could never be
         // satisfied and is a mistake rather than an expectation.
-        if let Some(w) = content.strip_prefix("warning:") {
+        if let Some(warning) = content.strip_prefix("warning:") {
             if mode == EvalMode::Fail {
                 return Err(fmt_err(
                     file,
@@ -920,15 +925,15 @@ fn parse_eval(
                         .into(),
                 ));
             }
-            let w = w.trim();
-            if w.is_empty() {
+            let warning = warning.trim();
+            if warning.is_empty() {
                 return Err(fmt_err(
                     file,
                     idx,
                     "`warning:` line has an empty value".into(),
                 ));
             }
-            expected_warnings.push(w.to_string());
+            expected_warnings.push(warning.to_string());
             idx += 1;
             continue;
         }
@@ -1285,16 +1290,16 @@ fn evaluate(store: &Store, query: &str, spec: QuerySpec) -> Result<Outcome, Stri
             // instead.
             let result = match plan(&expr, &params, &ctx()).map_err(|e| e.to_string())? {
                 Plan::Metric(mp) => {
-                    let r = eval_leaf(&mp, store)?;
-                    ensure_result_series(&r).map_err(|e| e.to_string())?;
-                    r
+                    let result = eval_leaf(&mp, store)?;
+                    ensure_result_series(&result).map_err(|e| e.to_string())?;
+                    result
                 }
                 Plan::MetricBinary(node) => {
-                    let r = eval_node(&node, store, &mut warnings)?;
+                    let result = eval_node(&node, store, &mut warnings)?;
                     if final_series_gate_applies(&node) {
-                        ensure_result_series(&r).map_err(|e| e.to_string())?;
+                        ensure_result_series(&result).map_err(|e| e.to_string())?;
                     }
-                    r
+                    result
                 }
                 Plan::Streams(_) => {
                     return Err("a metric expression planned to a streams query".to_string());
@@ -1412,8 +1417,8 @@ pub fn eval_node(
     let mut nodes = Vec::new();
     pulsus_logql::walk::postorder_into::<pulsus_read::logql::MetricNodeScc>(node, &mut nodes);
     let mut vals: Vec<QueryResult> = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        let v = match n {
+    for node in nodes {
+        let value = match node {
             MetricNode::Scalar(v) => QueryResult::Scalar(*v),
             MetricNode::VectorLit { value, window } => {
                 materialize_vector_lit(*value, window).map_err(|e| e.to_string())?
@@ -1425,9 +1430,9 @@ pub fn eval_node(
                 matching,
                 ..
             } => {
-                let r = vals.pop().expect("post-order pushes rhs");
-                let l = vals.pop().expect("post-order pushes lhs");
-                combine_binary(*op, *return_bool, matching.as_ref(), l, r)
+                let right = vals.pop().expect("post-order pushes rhs");
+                let left = vals.pop().expect("post-order pushes lhs");
+                combine_binary(*op, *return_bool, matching.as_ref(), left, right)
                     .map_err(|e| e.to_string())?
             }
             MetricNode::VectorAgg { aggs, .. } => {
@@ -1440,6 +1445,8 @@ pub fn eval_node(
                 let inner = vals.pop().expect("post-order pushes inner");
                 apply_label_replace(inner, spec).map_err(|e| e.to_string())?
             }
+            // Issue #873: the database counts, and there is none here.
+            MetricNode::Compare(_) => return Err("compare() needs a database".to_string()),
             // `variants(...) of (...)` (issue #221): the pure twin of the
             // live engine's fan-out — the SAME `VariantArena` +
             // `VariantsAggState`, so corpus cases exercise the identical
@@ -1478,7 +1485,7 @@ pub fn eval_node(
                 .map_err(|e| e.to_string())?
             }
         };
-        vals.push(v);
+        vals.push(value);
     }
     Ok(vals.pop().expect("a post-order fold leaves one value"))
 }
@@ -1562,12 +1569,12 @@ fn compare_detected(expected: &[String], actual: &[DetectedFieldOut]) -> (bool, 
     }
     let got: Vec<(String, String, u64, Vec<String>)> = actual
         .iter()
-        .map(|f| {
+        .map(|field| {
             (
-                f.label.clone(),
-                f.field_type.to_string(),
-                f.cardinality,
-                f.parsers.iter().map(|p| p.to_string()).collect(),
+                field.label.clone(),
+                field.field_type.to_string(),
+                field.cardinality,
+                field.parsers.iter().map(|p| p.to_string()).collect(),
             )
         })
         .collect();
@@ -1577,13 +1584,13 @@ fn compare_detected(expected: &[String], actual: &[DetectedFieldOut]) -> (bool, 
         let fmt = |items: &[(String, String, u64, Vec<String>)]| {
             items
                 .iter()
-                .map(|(l, t, c, p)| {
-                    let parsers = if p.is_empty() {
+                .map(|(label, kind, cardinality, parsers)| {
+                    let parsers = if parsers.is_empty() {
                         "-".to_string()
                     } else {
-                        p.join(",")
+                        parsers.join(",")
                     };
-                    format!("{l} {t} {c} {parsers}")
+                    format!("{label} {kind} {cardinality} {parsers}")
                 })
                 .collect::<Vec<_>>()
                 .join("; ")
@@ -1616,11 +1623,11 @@ fn parse_expected_detected(line: &str) -> Result<(String, String, u64, Vec<Strin
     } else {
         toks[3]
             .split(',')
-            .map(|p| {
-                if p == "json" || p == "logfmt" {
-                    Ok(p.to_string())
+            .map(|pattern| {
+                if pattern == "json" || pattern == "logfmt" {
+                    Ok(pattern.to_string())
                 } else {
-                    Err(format!("unknown parser {p:?} (json/logfmt or `-`)"))
+                    Err(format!("unknown parser {pattern:?} (json/logfmt or `-`)"))
                 }
             })
             .collect::<Result<_, String>>()?
@@ -1688,10 +1695,10 @@ fn compare_metric(cmd: &EvalCmd, result: QueryResult) -> (bool, String) {
         QueryResult::Vector(items) => {
             let mut actual: Vec<VectorEntry> = items
                 .into_iter()
-                .map(|s| {
-                    let mut labels = s.labels;
+                .map(|series| {
+                    let mut labels = series.labels;
                     labels.sort();
-                    (labels, s.value)
+                    (labels, series.value)
                 })
                 .collect();
             let mut want: Vec<VectorEntry> = Vec::new();
@@ -1755,10 +1762,10 @@ fn compare_matrix(
     }
     let mut got: Vec<(Labels, Vec<(i64, f64)>)> = series
         .into_iter()
-        .map(|s| {
-            let mut labels = s.labels;
+        .map(|sample| {
+            let mut labels = sample.labels;
             labels.sort();
-            let mut points = s.points;
+            let mut points = sample.points;
             points.sort_by_key(|(t, _)| *t);
             (labels, points)
         })
@@ -1775,35 +1782,35 @@ fn compare_matrix(
             ),
         );
     }
-    for (w, g) in want.iter().zip(&got) {
-        if w.0 != g.0 {
+    for (wanted, found) in want.iter().zip(&got) {
+        if wanted.0 != found.0 {
             return (
                 false,
                 format!(
                     "series label mismatch: got {}, want {}",
-                    fmt_labels(&g.0),
-                    fmt_labels(&w.0)
+                    fmt_labels(&found.0),
+                    fmt_labels(&wanted.0)
                 ),
             );
         }
-        if w.1.len() != g.1.len() {
+        if wanted.1.len() != found.1.len() {
             return (
                 false,
                 format!(
                     "point count mismatch for {}: got {:?}, want {:?}",
-                    fmt_labels(&w.0),
-                    g.1,
-                    w.1
+                    fmt_labels(&wanted.0),
+                    found.1,
+                    wanted.1
                 ),
             );
         }
-        for ((wt, wv), (gt, gv)) in w.1.iter().zip(&g.1) {
+        for ((wt, wv), (gt, gv)) in wanted.1.iter().zip(&found.1) {
             if wt != gt || !values_agree(*wv, *gv, tolerance) {
                 return (
                     false,
                     format!(
                         "point mismatch for {}: got ({gt}, {gv}), want ({wt}, {wv})",
-                        fmt_labels(&w.0),
+                        fmt_labels(&wanted.0),
                     ),
                 );
             }
@@ -1825,10 +1832,10 @@ fn parse_expected_matrix(line: &str) -> Result<(Labels, Vec<(i64, f64)>), String
     let mut points = Vec::new();
     for pair in toks.chunks(2) {
         let ts = parse_duration_ns(pair[0])?;
-        let v = pair[1]
+        let value = pair[1]
             .parse::<f64>()
             .map_err(|e| format!("bad value {:?}: {e}", pair[1]))?;
-        points.push((ts, v));
+        points.push((ts, value));
     }
     Ok((labels, points))
 }
@@ -1855,7 +1862,7 @@ fn parse_expected_matrix(line: &str) -> Result<(Labels, Vec<(i64, f64)>), String
 ///   where the exact path rejects them. That is the dimension the
 ///   tolerance must not silently widen.
 pub fn values_agree(want: f64, got: f64, tolerance: Option<f64>) -> bool {
-    let Some(t) = tolerance else {
+    let Some(tolerance) = tolerance else {
         return want.to_bits() == got.to_bits();
     };
     if want.is_nan() || got.is_nan() {
@@ -1864,7 +1871,7 @@ pub fn values_agree(want: f64, got: f64, tolerance: Option<f64>) -> bool {
     if want == 0.0 && got == 0.0 {
         return want.is_sign_negative() == got.is_sign_negative();
     }
-    (want - got).abs() <= t
+    (want - got).abs() <= tolerance
 }
 
 fn compare_vector_ordered(
@@ -1884,25 +1891,25 @@ fn compare_vector_ordered(
             ),
         );
     }
-    for (i, (w, g)) in want.iter().zip(actual).enumerate() {
-        if w.0 != g.0 {
+    for (i, (wanted, found)) in want.iter().zip(actual).enumerate() {
+        if wanted.0 != found.0 {
             return (
                 false,
                 format!(
                     "label mismatch at position {i}: got {}, want {}",
-                    fmt_labels(&g.0),
-                    fmt_labels(&w.0)
+                    fmt_labels(&found.0),
+                    fmt_labels(&wanted.0)
                 ),
             );
         }
-        if !values_agree(w.1, g.1, tolerance) {
+        if !values_agree(wanted.1, found.1, tolerance) {
             return (
                 false,
                 format!(
                     "value mismatch at position {i} for {}: got {}, want {} (exact f64 bits differ)",
-                    fmt_labels(&w.0),
-                    g.1,
-                    w.1
+                    fmt_labels(&wanted.0),
+                    found.1,
+                    wanted.1
                 ),
             );
         }
@@ -1922,13 +1929,13 @@ fn parse_expected_vector(line: &str) -> Result<VectorEntry, String> {
 
 fn fmt_labels(labels: &[(String, String)]) -> String {
     let mut out = String::from("{");
-    for (i, (k, v)) in labels.iter().enumerate() {
+    for (i, (name, value)) in labels.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(k);
+        out.push_str(name);
         out.push('=');
-        out.push_str(&format!("{v:?}"));
+        out.push_str(&format!("{value:?}"));
     }
     out.push('}');
     out

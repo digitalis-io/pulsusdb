@@ -17,10 +17,11 @@ use super::pipeline::{CompiledPipeline, ParentSum};
 use super::plan::{self, ClientAgg, ClientValue, MetricNode, MetricPlan, Plan, StreamsPlan};
 use super::predicate::{BucketGridRefusal, CheckedFragment, CheckedLiteral};
 use super::rows::{
-    DetectedLabelRow, FirstLineRow, LabelNameRow, LabelValueRow, LogStatsRow, MetricInstantRow,
-    MetricRangeBucketRow, MetricRangeJsonRow, MetricRangeLogfmtRow, MetricRangeRegexpRow,
-    MetricReducedRow, MetricScanRow, MetricScanRxRow, MetricSumRow, PatternFetchRow, SampleRow,
-    SampleRxRow, StreamMetaRow, StreamRow, TailSampleRow, TailSampleRxRow, VolumeRow,
+    CompareRow, DetectedLabelRow, FirstLineRow, LabelNameRow, LabelValueRow, LogStatsRow,
+    MetricInstantRow, MetricRangeBucketRow, MetricRangeJsonRow, MetricRangeLogfmtRow,
+    MetricRangeRegexpRow, MetricReducedRow, MetricScanRow, MetricScanRxRow, MetricSumRow,
+    PatternFetchRow, SampleRow, SampleRxRow, StreamMetaRow, StreamRow, TailSampleRow,
+    TailSampleRxRow, VolumeRow,
 };
 use futures::Stream;
 use futures::StreamExt;
@@ -36,6 +37,7 @@ use super::charge::{
     charge_group_bytes, charge_result_points, group_entry_bytes, map_entry_bytes,
 };
 use super::client_agg::check_surviving_error;
+use super::compare::{CompareFold, ComparePlan};
 use super::labels::render_series_labels;
 use super::sql::ScanProjection;
 use std::borrow::Cow;
@@ -245,12 +247,12 @@ impl LogQlEngine {
         let statements = self.client.take_withheld();
         let mut explain = self.kept.lock().unwrap_or_else(|p| p.into_inner()).take();
         if statements.is_empty()
-            && let Some(e) = explain.as_mut()
+            && let Some(explain) = explain.as_mut()
         {
-            e.stages.clear();
+            explain.stages.clear();
         }
-        let lead = explain.as_ref().is_some_and(|e| {
-            e.stages.iter().any(|st| {
+        let lead = explain.as_ref().is_some_and(|explain| {
+            explain.stages.iter().any(|st| {
                 matches!(
                     st.name,
                     "stage1_stream_resolution" | "series_activity_filter"
@@ -267,9 +269,9 @@ impl LogQlEngine {
 
     /// Issue #914: keeps `e` when this engine's client withholds; nothing
     /// otherwise.
-    fn keep(&self, e: &PlanExplain) {
+    fn keep(&self, explain: &PlanExplain) {
         if self.client.withholding() {
-            *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+            *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(explain.clone());
         }
     }
 
@@ -313,8 +315,8 @@ impl LogQlEngine {
     /// Lowers the discovery answer's row bound (issue #399). Test-only: it
     /// makes the bound reachable on a three-stream corpus.
     #[doc(hidden)]
-    pub fn with_discovery_max_rows(mut self, n: u64) -> Self {
-        self.discovery_max_rows = n;
+    pub fn with_discovery_max_rows(mut self, max_rows: u64) -> Self {
+        self.discovery_max_rows = max_rows;
         self
     }
 
@@ -369,11 +371,15 @@ impl LogQlEngine {
     /// The caps the lowered range fold runs under: the defaults, with the
     /// test hook's overrides laid over them (issue #624, part 2).
     fn lowered_caps(&self) -> AggCaps {
-        let o = self.key_route_test.agg_caps;
+        let overrides = self.key_route_test.agg_caps;
         AggCaps {
-            group_bytes: o.group_bytes.unwrap_or(AggCaps::DEFAULT.group_bytes),
-            result_points: o.result_points.unwrap_or(AggCaps::DEFAULT.result_points),
-            retention_points: o
+            group_bytes: overrides
+                .group_bytes
+                .unwrap_or(AggCaps::DEFAULT.group_bytes),
+            result_points: overrides
+                .result_points
+                .unwrap_or(AggCaps::DEFAULT.result_points),
+            retention_points: overrides
                 .retention_points
                 .unwrap_or(AggCaps::DEFAULT.retention_points),
             ..AggCaps::DEFAULT

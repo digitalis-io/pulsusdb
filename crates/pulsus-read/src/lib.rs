@@ -4,6 +4,7 @@
 /// The one decoder of the canonical flat-label JSON the writer stores
 /// (issue #539). Private: nothing outside this crate reads those columns.
 mod canonical_labels;
+mod compare;
 pub mod compile;
 pub mod eval_gate;
 pub mod logql;

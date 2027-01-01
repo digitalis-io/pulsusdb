@@ -460,8 +460,8 @@ fn ordered_entries(body: &serde_json::Value) -> Result<OrderedEntries> {
     let mut out: OrderedEntries = Vec::with_capacity(total);
     for _ in 0..total {
         let mut pick: Option<(usize, i64)> = None;
-        for (si, s) in streams.iter().enumerate() {
-            if let Some(entry) = s.get(heads[si])
+        for (si, stream) in streams.iter().enumerate() {
+            if let Some(entry) = stream.get(heads[si])
                 && pick.is_none_or(|(_, best)| entry.1 < best)
             {
                 pick = Some((si, entry.1));
@@ -513,11 +513,12 @@ fn labels_of(sample: &serde_json::Value) -> Result<std::collections::BTreeMap<St
         .collect())
 }
 
-fn parse_value_str(v: &serde_json::Value) -> Result<f64> {
-    v.as_str()
-        .with_context(|| format!("metric value was not a string: {v}"))?
+fn parse_value_str(value: &serde_json::Value) -> Result<f64> {
+    value
+        .as_str()
+        .with_context(|| format!("metric value was not a string: {value}"))?
         .parse::<f64>()
-        .with_context(|| format!("metric value was not a float: {v}"))
+        .with_context(|| format!("metric value was not a float: {value}"))
 }
 
 /// Normalizes either store's INSTANT metric response (`resultType:
@@ -576,11 +577,11 @@ fn matrix_result_set(body: &serde_json::Value) -> Result<MetricMatrix> {
 /// Tight relative tolerance: both stores execute the same f64
 /// operations over identical inputs; this only absorbs
 /// summation-order/last-ulp noise, never a semantic delta.
-fn approx_eq(a: f64, b: f64) -> bool {
-    if a == b {
+fn approx_eq(left: f64, right: f64) -> bool {
+    if left == right {
         return true;
     }
-    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
+    (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1e-300)
 }
 
 fn vectors_match(got: &MetricVector, expected: &MetricVector) -> bool {
@@ -593,11 +594,11 @@ fn vectors_match(got: &MetricVector, expected: &MetricVector) -> bool {
 fn matrices_match(got: &MetricMatrix, expected: &MetricMatrix) -> bool {
     got.len() == expected.len()
         && expected.iter().all(|(labels, points)| {
-            got.get(labels).is_some_and(|g| {
-                g.len() == points.len()
+            got.get(labels).is_some_and(|found| {
+                found.len() == points.len()
                     && points
                         .iter()
-                        .all(|(ts, v)| g.get(ts).is_some_and(|gv| approx_eq(*gv, *v)))
+                        .all(|(ts, v)| found.get(ts).is_some_and(|gv| approx_eq(*gv, *v)))
             })
         })
 }
@@ -786,7 +787,7 @@ fn log_completeness_progress(
 /// The run-scoped completeness probe both logs gates re-run on timeout —
 /// bundled so the diagnostic fn stays within clippy's argument threshold.
 struct CompletenessProbe<'a> {
-    q: &'a str,
+    query: &'a str,
     window: QueryWindow,
     limit: u32,
     query_timeout: Duration,
@@ -808,7 +809,7 @@ async fn completeness_timeout_diagnostic(
     timeout_err: anyhow::Error,
 ) -> anyhow::Error {
     let CompletenessProbe {
-        q,
+        query,
         window,
         limit,
         query_timeout,
@@ -820,8 +821,10 @@ async fn completeness_timeout_diagnostic(
     let mut stores = serde_json::Map::new();
     for store in completeness_stores(with_oracle) {
         let body = match store {
-            CompletenessStore::Pulsus => query_pulsus(ctx, q, window, limit, query_timeout).await,
-            CompletenessStore::Oracle => query_loki(ctx, q, window, limit, query_timeout).await,
+            CompletenessStore::Pulsus => {
+                query_pulsus(ctx, query, window, limit, query_timeout).await
+            }
+            CompletenessStore::Oracle => query_loki(ctx, query, window, limit, query_timeout).await,
         };
         let entry = match body {
             Ok(body) => {
@@ -853,7 +856,7 @@ async fn completeness_timeout_diagnostic(
     let artifact = serde_json::json!({
         "surface": surface,
         "kind": "completeness_timeout",
-        "query": q,
+        "query": query,
         "limit": limit,
         "expected_total": set_entry_count(expected),
         "stores": stores,
@@ -889,7 +892,7 @@ async fn wait_for_completeness(
     window: QueryWindow,
     limit: u32,
 ) -> Result<()> {
-    let q = run_scope_query(&corpus.run_id);
+    let query = run_scope_query(&corpus.run_id);
     let expected = corpus.expected_all_records();
     let expected_total = set_entry_count(&expected);
     let query_timeout = query_request_timeout(corpus.scale);
@@ -919,10 +922,10 @@ async fn wait_for_completeness(
             for store in completeness_stores(with_oracle) {
                 let body = match store {
                     CompletenessStore::Pulsus => {
-                        query_pulsus(ctx, &q, window, limit, query_timeout).await?
+                        query_pulsus(ctx, &query, window, limit, query_timeout).await?
                     }
                     CompletenessStore::Oracle => {
-                        query_loki(ctx, &q, window, limit, query_timeout).await?
+                        query_loki(ctx, &query, window, limit, query_timeout).await?
                     }
                 };
                 bodies.push((store.label(), body));
@@ -935,7 +938,7 @@ async fn wait_for_completeness(
                         "surface": "logs_pipeline_completeness",
                         "kind": "truncation",
                         "store": store,
-                        "query": q,
+                        "query": query,
                         "raw_entries": raw,
                         "limit": limit,
                         "result": body,
@@ -955,7 +958,7 @@ async fn wait_for_completeness(
                         "surface": "logs_pipeline_completeness",
                         "kind": "duplicate_delivery",
                         "store": store,
-                        "query": q,
+                        "query": query,
                         "raw_entries": raw,
                         "distinct_entries": distinct,
                         "result": body,
@@ -1003,7 +1006,7 @@ async fn wait_for_completeness(
             "logs_pipeline_completeness",
             "completeness-timeout",
             &CompletenessProbe {
-                q: &q,
+                query: &query,
                 window,
                 limit,
                 query_timeout,
@@ -1051,7 +1054,7 @@ async fn run_case(
 /// silently reduced/empty success. Oracle-verified live during plan D1's
 /// mandated probe; this pins it in the nightly differential.
 async fn run_metric_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) -> Result<()> {
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let eval_ns = metric_eval_ns(corpus);
     let query_timeout = query_request_timeout(corpus.scale);
     println!(
@@ -1061,13 +1064,13 @@ async fn run_metric_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) ->
     );
 
     let fetch = |url: String| {
-        let q = q.clone();
+        let query = query.clone();
         async move {
             let time = eval_ns.to_string();
             let res = ctx
                 .http
                 .get(&url)
-                .query(&[("query", q.as_str()), ("time", time.as_str())])
+                .query(&[("query", query.as_str()), ("time", time.as_str())])
                 .timeout(query_timeout) // issue #92/#106, see query_store
                 .send()
                 .await
@@ -1089,7 +1092,7 @@ async fn run_metric_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) ->
         let oracle_elapsed = oracle_started.elapsed();
         // Per-case elapsed line (issue #92, see `run_streams_case`).
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle {}ms",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle {}ms",
             case.case_id,
             pulsus_elapsed.as_millis(),
             oracle_elapsed.as_millis(),
@@ -1097,7 +1100,7 @@ async fn run_metric_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) ->
         (Some(status), body)
     } else {
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
             case.case_id,
             pulsus_elapsed.as_millis(),
         );
@@ -1110,7 +1113,7 @@ async fn run_metric_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) ->
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": "unwrap_error_witness",
-            "query": q,
+            "query": query,
             "eval_ns": eval_ns,
             "pulsusdb_status": pulsus_status,
             "pulsusdb_body": pulsus_body,
@@ -1156,7 +1159,7 @@ async fn run_metric_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) ->
 /// recorded in docs/benchmarks/logs-differential-ledger.md. Both stores
 /// must still return SOME error (>= 400).
 async fn run_metric_match_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) -> Result<()> {
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let eval_ns = metric_eval_ns(corpus);
     let query_timeout = query_request_timeout(corpus.scale);
     let substr = case.expect_error_substr.as_deref().with_context(|| {
@@ -1172,13 +1175,13 @@ async fn run_metric_match_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseR
     );
 
     let fetch = |url: String| {
-        let q = q.clone();
+        let query = query.clone();
         async move {
             let time = eval_ns.to_string();
             let res = ctx
                 .http
                 .get(&url)
-                .query(&[("query", q.as_str()), ("time", time.as_str())])
+                .query(&[("query", query.as_str()), ("time", time.as_str())])
                 .timeout(query_timeout) // issue #92/#106, see query_store
                 .send()
                 .await
@@ -1205,7 +1208,7 @@ async fn run_metric_match_error_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseR
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": "matching_error_witness",
-            "query": q,
+            "query": query,
             "eval_ns": eval_ns,
             "expect_error_substr": substr,
             "pulsusdb_status": pulsus_status,
@@ -1290,7 +1293,7 @@ async fn query_instant(
 /// fully gated. Values compare with a tight relative tolerance; label
 /// sets compare exactly.
 async fn run_metric_instant_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) -> Result<()> {
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let expected = corpus.expected_metric_vector(&case.case_id);
     let gated = case.mode == "gated";
     let eval_ns = metric_eval_ns(corpus);
@@ -1311,7 +1314,7 @@ async fn run_metric_instant_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) 
     let pulsus_body = query_instant(
         ctx,
         &ctx.url("/api/logs/v1/query"),
-        &q,
+        &query,
         eval_ns,
         query_timeout,
     )
@@ -1322,7 +1325,7 @@ async fn run_metric_instant_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) 
         let oracle_body = query_instant(
             ctx,
             &format!("{}/loki/api/v1/query", ctx.loki_url),
-            &q,
+            &query,
             eval_ns,
             query_timeout,
         )
@@ -1330,7 +1333,7 @@ async fn run_metric_instant_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) 
         let oracle_elapsed = oracle_started.elapsed();
         // Per-case elapsed line (issue #92, see `run_streams_case`).
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle {}ms",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle {}ms",
             case.case_id,
             pulsus_elapsed.as_millis(),
             oracle_elapsed.as_millis(),
@@ -1342,7 +1345,7 @@ async fn run_metric_instant_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) 
         (oracle_body, oracle_set)
     } else {
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
             case.case_id,
             pulsus_elapsed.as_millis(),
         );
@@ -1356,7 +1359,7 @@ async fn run_metric_instant_case(ctx: &Ctx, corpus: &LogCorpus, case: &CaseRaw) 
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": kind,
-            "query": q,
+            "query": query,
             "eval_ns": eval_ns,
             "expected": expected.iter().map(|(l, v)| serde_json::json!({"labels": l, "value": v})).collect::<Vec<_>>(),
             "pulsusdb_result": pulsus_body,
@@ -1533,12 +1536,12 @@ fn value_ordered_sequences_agree(
             oracle.len()
         ));
     }
-    for (i, (p, o)) in pulsus.iter().zip(oracle.iter()).enumerate() {
-        if !approx_eq(p.1, o.1) {
+    for (i, (ours, theirs)) in pulsus.iter().zip(oracle.iter()).enumerate() {
+        if !approx_eq(ours.1, theirs.1) {
             return Err(format!(
                 "value diverged at position {i}: pulsusdb {} vs oracle {} \
                  (pulsusdb {pulsus:?} vs oracle {oracle:?})",
-                p.1, o.1
+                ours.1, theirs.1
             ));
         }
     }
@@ -1579,9 +1582,9 @@ async fn run_metric_instant_ordered_case(
     corpus: &LogCorpus,
     case: &CaseRaw,
 ) -> Result<()> {
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let expected = corpus.expected_metric_vector(&case.case_id);
-    let descending = q.contains("sort_desc");
+    let descending = query.contains("sort_desc");
     let eval_ns = metric_eval_ns(corpus);
     let query_timeout = query_request_timeout(corpus.scale);
     println!(
@@ -1604,7 +1607,7 @@ async fn run_metric_instant_ordered_case(
     let pulsus_body = query_instant(
         ctx,
         &ctx.url("/api/logs/v1/query"),
-        &q,
+        &query,
         eval_ns,
         query_timeout,
     )
@@ -1613,7 +1616,7 @@ async fn run_metric_instant_ordered_case(
         let oracle_body = query_instant(
             ctx,
             &format!("{}/loki/api/v1/query", ctx.loki_url),
-            &q,
+            &query,
             eval_ns,
             query_timeout,
         )
@@ -1635,7 +1638,7 @@ async fn run_metric_instant_ordered_case(
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": "metric_instant_ordered",
-            "query": q,
+            "query": query,
             "eval_ns": eval_ns,
             "descending": descending,
             "expected_set": expected.iter().map(|(l, v)| serde_json::json!({"labels": l, "value": v})).collect::<Vec<_>>(),
@@ -1667,11 +1670,11 @@ async fn run_metric_instant_ordered_case(
         );
     }
     // (a) PulsusDB's value sequence is monotone in the sort direction.
-    let monotone = pulsus_ordered.windows(2).all(|w| {
+    let monotone = pulsus_ordered.windows(2).all(|pair| {
         if descending {
-            w[0].1 >= w[1].1
+            pair[0].1 >= pair[1].1
         } else {
-            w[0].1 <= w[1].1
+            pair[0].1 <= pair[1].1
         }
     });
     if !monotone {
@@ -1731,7 +1734,7 @@ async fn run_metric_range_case(
     case: &CaseRaw,
     window: QueryWindow,
 ) -> Result<()> {
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let step_s = case
         .step_s
         .with_context(|| format!("case {:?} is metric_range but has no step_s", case.case_id))?;
@@ -1756,7 +1759,7 @@ async fn run_metric_range_case(
     );
 
     let query_range = |url: String| {
-        let q = q.clone();
+        let query = query.clone();
         async move {
             let start = window.start_ns.to_string();
             let end = window.end_ns.to_string();
@@ -1765,7 +1768,7 @@ async fn run_metric_range_case(
                 .http
                 .get(&url)
                 .query(&[
-                    ("query", q.as_str()),
+                    ("query", query.as_str()),
                     ("start", start.as_str()),
                     ("end", end.as_str()),
                     ("step", step.as_str()),
@@ -1777,7 +1780,7 @@ async fn run_metric_range_case(
             if !res.status().is_success() {
                 let status = res.status();
                 let body = res.text().await.unwrap_or_default();
-                bail!("{url} for {q:?} returned {status}: {body}");
+                bail!("{url} for {query:?} returned {status}: {body}");
             }
             res.json::<serde_json::Value>()
                 .await
@@ -1797,7 +1800,7 @@ async fn run_metric_range_case(
         let oracle_elapsed = oracle_started.elapsed();
         // Per-case elapsed line (issue #92, see `run_streams_case`).
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle {}ms",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle {}ms",
             case.case_id,
             pulsus_elapsed.as_millis(),
             oracle_elapsed.as_millis(),
@@ -1806,7 +1809,7 @@ async fn run_metric_range_case(
         (oracle_body, oracle_set)
     } else {
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
             case.case_id,
             pulsus_elapsed.as_millis(),
         );
@@ -1820,7 +1823,7 @@ async fn run_metric_range_case(
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": kind,
-            "query": q,
+            "query": query,
             "window": {
                 "start_ns": window.start_ns,
                 "end_ns": window.end_ns,
@@ -1899,7 +1902,7 @@ async fn run_streams_case(
     case: &CaseRaw,
     window: QueryWindow,
 ) -> Result<()> {
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let expected = corpus.expected_case_result(&case.case_id);
     let gated = case.mode == "gated";
     let query_timeout = query_request_timeout(corpus.scale);
@@ -1922,14 +1925,14 @@ async fn run_streams_case(
     // null and `loki_set` empty (neither is consulted below the guard).
     let with_oracle = oracle_present(ctx);
     let pulsus_started = std::time::Instant::now();
-    let pulsus_body = query_pulsus(ctx, &q, window, fixture.limit, query_timeout).await?;
+    let pulsus_body = query_pulsus(ctx, &query, window, fixture.limit, query_timeout).await?;
     let pulsus_elapsed = pulsus_started.elapsed();
     let (loki_body, loki_set) = if with_oracle {
         let loki_started = std::time::Instant::now();
-        let loki_body = query_loki(ctx, &q, window, fixture.limit, query_timeout).await?;
+        let loki_body = query_loki(ctx, &query, window, fixture.limit, query_timeout).await?;
         let loki_elapsed = loki_started.elapsed();
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle {}ms",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle {}ms",
             case.case_id,
             pulsus_elapsed.as_millis(),
             loki_elapsed.as_millis(),
@@ -1938,7 +1941,7 @@ async fn run_streams_case(
         (loki_body, loki_set)
     } else {
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
             case.case_id,
             pulsus_elapsed.as_millis(),
         );
@@ -1952,7 +1955,7 @@ async fn run_streams_case(
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": kind,
-            "query": q,
+            "query": query,
             "window": { "start_ns": window.start_ns, "end_ns": window.end_ns, "limit": fixture.limit },
             "expected_entry_count": set_entry_count(&expected),
             "pulsusdb_result": pulsus_body,
@@ -2156,7 +2159,7 @@ async fn run_streams_limited_case(
         return Ok(());
     }
 
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let expected = corpus.expected_ordered_limited(&case.case_id, limit);
     let gated = case.mode == "gated";
     let query_timeout = query_request_timeout(corpus.scale);
@@ -2174,14 +2177,14 @@ async fn run_streams_limited_case(
     // and compared only on the single overlay.
     let with_oracle = oracle_present(ctx);
     let pulsus_started = std::time::Instant::now();
-    let pulsus_body = query_pulsus(ctx, &q, window, limit, query_timeout).await?;
+    let pulsus_body = query_pulsus(ctx, &query, window, limit, query_timeout).await?;
     let pulsus_elapsed = pulsus_started.elapsed();
     let loki_body = if with_oracle {
         let loki_started = std::time::Instant::now();
-        let loki_body = query_loki(ctx, &q, window, limit, query_timeout).await?;
+        let loki_body = query_loki(ctx, &query, window, limit, query_timeout).await?;
         let loki_elapsed = loki_started.elapsed();
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle {}ms",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle {}ms",
             case.case_id,
             pulsus_elapsed.as_millis(),
             loki_elapsed.as_millis(),
@@ -2189,7 +2192,7 @@ async fn run_streams_limited_case(
         loki_body
     } else {
         println!(
-            "pulsus-e2e: query {q:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
+            "pulsus-e2e: query {query:?} (case {:?}) pulsusdb {}ms oracle n/a (oracle-less cluster)",
             case.case_id,
             pulsus_elapsed.as_millis(),
         );
@@ -2202,7 +2205,7 @@ async fn run_streams_limited_case(
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": kind,
-            "query": q,
+            "query": query,
             "window": { "start_ns": window.start_ns, "end_ns": window.end_ns, "limit": limit },
             "expected_ordered": expected
                 .iter()
@@ -2526,7 +2529,7 @@ async fn wait_for_sm_completeness(
     limit: u32,
     scale: Scale,
 ) -> Result<()> {
-    let q = run_scope_query(&corpus.run_id);
+    let query = run_scope_query(&corpus.run_id);
     let expected = logs_sm_corpus::expected_all_records(corpus);
     let expected_total = set_entry_count(&expected);
     let query_timeout = query_request_timeout(scale);
@@ -2539,11 +2542,11 @@ async fn wait_for_sm_completeness(
             let bodies = [
                 (
                     "pulsusdb",
-                    query_pulsus(ctx, &q, window, limit, query_timeout).await?,
+                    query_pulsus(ctx, &query, window, limit, query_timeout).await?,
                 ),
                 (
                     "oracle",
-                    query_loki(ctx, &q, window, limit, query_timeout).await?,
+                    query_loki(ctx, &query, window, limit, query_timeout).await?,
                 ),
             ];
             let mut sets = Vec::with_capacity(bodies.len());
@@ -2554,7 +2557,7 @@ async fn wait_for_sm_completeness(
                         "surface": "logs_sm_completeness",
                         "kind": "truncation",
                         "store": store,
-                        "query": q,
+                        "query": query,
                         "raw_entries": raw,
                         "limit": limit,
                         "result": body,
@@ -2578,7 +2581,7 @@ async fn wait_for_sm_completeness(
                         "surface": "logs_sm_completeness",
                         "kind": "duplicate_delivery",
                         "store": store,
-                        "query": q,
+                        "query": query,
                         "raw_entries": raw,
                         "distinct_entries": distinct,
                         "result": body,
@@ -2622,7 +2625,7 @@ async fn wait_for_sm_completeness(
             "logs_sm_completeness",
             "sm-completeness-timeout",
             &CompletenessProbe {
-                q: &q,
+                query: &query,
                 window,
                 limit,
                 query_timeout,
@@ -2657,7 +2660,7 @@ async fn run_sm_case(
             case.mode
         );
     }
-    let q = case.query.replace("{R}", &corpus.run_id);
+    let query = case.query.replace("{R}", &corpus.run_id);
     let expected = logs_sm_corpus::expected_case_result(corpus, &case.case_id);
     let query_timeout = query_request_timeout(scale);
     println!(
@@ -2670,13 +2673,13 @@ async fn run_sm_case(
     );
 
     let pulsus_started = std::time::Instant::now();
-    let pulsus_body = query_pulsus(ctx, &q, window, fixture.limit, query_timeout).await?;
+    let pulsus_body = query_pulsus(ctx, &query, window, fixture.limit, query_timeout).await?;
     let pulsus_elapsed = pulsus_started.elapsed();
     let loki_started = std::time::Instant::now();
-    let loki_body = query_loki(ctx, &q, window, fixture.limit, query_timeout).await?;
+    let loki_body = query_loki(ctx, &query, window, fixture.limit, query_timeout).await?;
     let loki_elapsed = loki_started.elapsed();
     println!(
-        "pulsus-e2e: query {q:?} (SM case {:?}) pulsusdb {}ms oracle {}ms",
+        "pulsus-e2e: query {query:?} (SM case {:?}) pulsusdb {}ms oracle {}ms",
         case.case_id,
         pulsus_elapsed.as_millis(),
         loki_elapsed.as_millis(),
@@ -2690,7 +2693,7 @@ async fn run_sm_case(
             "case_id": case.case_id,
             "mode": case.mode,
             "kind": kind,
-            "query": q,
+            "query": query,
             "window": { "start_ns": window.start_ns, "end_ns": window.end_ns, "limit": fixture.limit },
             "expected_entry_count": set_entry_count(&expected),
             "pulsusdb_result": pulsus_body,
@@ -3097,9 +3100,9 @@ pub(crate) mod tests {
             panic!("a range case must evaluate to a matrix");
         };
         let mut out = MetricMatrix::new();
-        for s in series {
-            let labels: BTreeMap<String, String> = s.labels.into_iter().collect();
-            let points: BTreeMap<i64, f64> = s
+        for series in series {
+            let labels: BTreeMap<String, String> = series.labels.into_iter().collect();
+            let points: BTreeMap<i64, f64> = series
                 .points
                 .into_iter()
                 .map(|(ts_ns, v)| (logs_corpus::point_key_ms(ts_ns), v))
@@ -3157,9 +3160,9 @@ pub(crate) mod tests {
             for leaf in leaves {
                 if let Some(client) = &leaf.client {
                     pulsus_read::logql::CompiledPipeline::compile(&client.pipeline).unwrap_or_else(
-                        |e| {
+                        |error| {
                             panic!(
-                                "case {:?} client pipeline does not compile: {e}",
+                                "case {:?} client pipeline does not compile: {error}",
                                 case.case_id
                             )
                         },
@@ -3262,11 +3265,11 @@ pub(crate) mod tests {
                 panic!("case {:?} did not evaluate to a vector", case.case_id);
             };
             let mut evaluated = MetricVector::new();
-            for s in samples {
+            for sample in samples {
                 let labels: std::collections::BTreeMap<String, String> =
-                    s.labels.into_iter().collect();
+                    sample.labels.into_iter().collect();
                 assert!(
-                    evaluated.insert(labels, s.value).is_none(),
+                    evaluated.insert(labels, sample.value).is_none(),
                     "duplicate label set in the evaluated vector"
                 );
             }
@@ -3277,10 +3280,10 @@ pub(crate) mod tests {
                 "case {:?}: label sets diverged",
                 case.case_id
             );
-            for (labels, v) in &expected {
+            for (labels, value) in &expected {
                 assert!(
-                    approx_eq(evaluated[labels], *v),
-                    "case {:?}: value diverged for {labels:?}: {} vs {v}",
+                    approx_eq(evaluated[labels], *value),
+                    "case {:?}: value diverged for {labels:?}: {} vs {value}",
                     case.case_id,
                     evaluated[labels]
                 );
@@ -3437,10 +3440,10 @@ pub(crate) mod tests {
                 points.keys().collect::<Vec<_>>(),
                 "case {case_id:?}: step points diverged for {labels:?}"
             );
-            for (ts_ms, v) in points {
+            for (ts_ms, value) in points {
                 assert!(
-                    approx_eq(got_points[ts_ms], *v),
-                    "case {case_id:?}: value diverged at {ts_ms} for {labels:?}: {} vs {v}",
+                    approx_eq(got_points[ts_ms], *value),
+                    "case {case_id:?}: value diverged at {ts_ms} for {labels:?}: {} vs {value}",
                     got_points[ts_ms]
                 );
             }
@@ -3517,14 +3520,14 @@ pub(crate) mod tests {
         };
         samples
             .into_iter()
-            .map(|s| {
-                let grp = s
+            .map(|series| {
+                let grp = series
                     .labels
                     .iter()
                     .find(|(k, _)| k == "grp")
                     .map(|(_, v)| v.clone())
                     .expect("grp label");
-                (grp, s.value)
+                (grp, series.value)
             })
             .collect()
     }
@@ -3733,21 +3736,21 @@ pub(crate) mod tests {
     /// and this test fails. That is the point of it.
     #[test]
     fn tie_groups_anchors_each_run_on_its_first_value() {
-        let a = 1.0_f64;
-        let b = 1.000_000_000_6_f64;
-        let c = 1.000_000_001_2_f64;
+        let first = 1.0_f64;
+        let second = 1.000_000_000_6_f64;
+        let third = 1.000_000_001_2_f64;
         assert_eq!(
-            tie_groups(&grp_seq(&[("p", a), ("q", b)])),
+            tie_groups(&grp_seq(&[("p", first), ("q", second)])),
             vec![TieGroup { start: 0, end: 2 }],
             "adjacent pair a/b is inside the tolerance",
         );
         assert_eq!(
-            tie_groups(&grp_seq(&[("q", b), ("r", c)])),
+            tie_groups(&grp_seq(&[("q", second), ("r", third)])),
             vec![TieGroup { start: 0, end: 2 }],
             "adjacent pair b/c is inside the tolerance",
         );
         assert_eq!(
-            tie_groups(&grp_seq(&[("p", a), ("q", b), ("r", c)])),
+            tie_groups(&grp_seq(&[("p", first), ("q", second), ("r", third)])),
             vec![TieGroup { start: 0, end: 2 }, TieGroup { start: 2, end: 3 },],
             "the run is anchored on `a`, so `c` starts a new one",
         );
@@ -3829,8 +3832,8 @@ pub(crate) mod tests {
     const MARKER_PHRASES: &[&str] = &["Not covered", "#406"];
 
     /// The `[A-Za-z0-9_]+` runs of `s`, in order.
-    fn identifier_tokens(s: &str) -> Vec<&str> {
-        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+    fn identifier_tokens(text: &str) -> Vec<&str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|t| !t.is_empty())
             .collect()
     }
@@ -4248,8 +4251,8 @@ pub(crate) mod tests {
     /// "exactly one" clause is load-bearing — `sort(sort(X))` has a sort
     /// at the root AND a second, non-terminal sort beneath it.
     fn sort_is_terminal(rendered: &str) -> bool {
-        let s = sort_shape(rendered);
-        s.sorts == 0 || (s.sorts == 1 && s.root_is_sort)
+        let shape = sort_shape(rendered);
+        shape.sorts == 0 || (shape.sorts == 1 && shape.root_is_sort)
     }
 
     /// The inner metric expression the AC20 break/control rows are built
@@ -4304,27 +4307,27 @@ pub(crate) mod tests {
     /// fails the AST rule.
     #[test]
     fn sort_terminality_rejects_a_composed_or_repeated_sort() {
-        let b = AC20_INNER;
+        let inner = AC20_INNER;
         // THE named break case: `sort(B) + 5` starts with `sort(`, so a
         // `starts_with("sort(")` test passes it, but its root is
         // `Binary(Add)` and the sort is an operand.
-        assert!(!sort_is_terminal(&format!("sort({b}) + 5")));
+        assert!(!sort_is_terminal(&format!("sort({inner}) + 5")));
         // Whitespace before the paren: no literal `sort(` at all, so a
         // substring rule passes it vacuously.
-        assert!(!sort_is_terminal(&format!("sort ({b}) + 5")));
+        assert!(!sort_is_terminal(&format!("sort ({inner}) + 5")));
         // A root sort with a second sort beneath it.
-        assert!(!sort_is_terminal(&format!("sort(sort({b}))")));
+        assert!(!sort_is_terminal(&format!("sort(sort({inner}))")));
         // A k-selector wrapping a sort — the composed case R1 records.
-        assert!(!sort_is_terminal(&format!("topk(1, sort({b}))")));
+        assert!(!sort_is_terminal(&format!("topk(1, sort({inner}))")));
         // The k-selector half, which a literal-substring rule also misses
         // because the keywords are case-insensitive
         // (`VectorAggOp::from_ident` lowercases first).
-        for k in [
-            format!("TopK(1, {b})"),
-            format!("bottomk(2, {b})"),
-            format!("approx_topk(2, {b})"),
+        for spelling in [
+            format!("TopK(1, {inner})"),
+            format!("bottomk(2, {inner})"),
+            format!("approx_topk(2, {inner})"),
         ] {
-            assert_eq!(sort_shape(&k).k_selectors, 1, "{k}");
+            assert_eq!(sort_shape(&spelling).k_selectors, 1, "{spelling}");
         }
     }
 
@@ -4333,11 +4336,11 @@ pub(crate) mod tests {
     /// so the new rule cannot be "stronger" merely by rejecting more.
     #[test]
     fn sort_terminality_accepts_the_committed_and_parenthesised_forms() {
-        let b = AC20_INNER;
-        assert!(sort_is_terminal(&format!("sort({b})")));
-        assert!(sort_is_terminal(&format!("sort_desc({b})")));
+        let inner = AC20_INNER;
+        assert!(sort_is_terminal(&format!("sort({inner})")));
+        assert!(sort_is_terminal(&format!("sort_desc({inner})")));
         // Parenthesised: no `sort(` at position 0.
-        assert!(sort_is_terminal(&format!("(sort({b}))")));
+        assert!(sort_is_terminal(&format!("(sort({inner}))")));
         // `sort(` inside a label-filter string literal, in a log query
         // that has no metric tree at all.
         assert!(sort_is_terminal(
@@ -4423,10 +4426,10 @@ pub(crate) mod tests {
             .records
             .iter()
             .filter(|r| r.service == service)
-            .map(|r| pulsus_read::logql::rows::MetricScanRow {
+            .map(|record| pulsus_read::logql::rows::MetricScanRow {
                 fingerprint: Fingerprint::from_raw(1),
-                timestamp_ns: r.ts_ns,
-                body: r.body.clone(),
+                timestamp_ns: record.ts_ns,
+                body: record.body.clone(),
                 // The shared logs corpus carries no per-entry structured
                 // metadata, so the hermetic mirror of the metric path sees
                 // exactly what the live one does (issue #249).
@@ -4472,7 +4475,7 @@ pub(crate) mod tests {
         };
         pulsus_logql::walk::find_preorder::<pulsus_logql::MetricScc, String>(
             pulsus_logql::MeNode::Expr(me),
-            |n| match n {
+            |node| match node {
                 pulsus_logql::MeNode::Expr(pulsus_logql::MetricExpr::Range { range, .. }) => {
                     match service_of(&range.selector.selector) {
                         Some(s) => ControlFlow::Break(s),
@@ -4607,10 +4610,10 @@ pub(crate) mod tests {
             .records
             .iter()
             .filter(|r| r.service == service)
-            .map(|r| pulsus_read::logql::rows::MetricScanRow {
+            .map(|record| pulsus_read::logql::rows::MetricScanRow {
                 fingerprint: Fingerprint::from_raw(1),
-                timestamp_ns: r.ts_ns,
-                body: r.body.clone(),
+                timestamp_ns: record.ts_ns,
+                body: record.body.clone(),
                 // The shared logs corpus carries no per-entry structured
                 // metadata, so the hermetic mirror of the metric path sees
                 // exactly what the live one does (issue #249).
@@ -4644,7 +4647,7 @@ pub(crate) mod tests {
         pulsus_logql::walk::postorder_into::<pulsus_read::logql::MetricNodeScc>(node, &mut nodes);
         let mut vals: Vec<pulsus_read::logql::QueryResult> = Vec::with_capacity(nodes.len());
         for node in nodes {
-            let v = match node {
+            let value = match node {
                 pulsus_read::logql::MetricNode::Leaf(mp) => {
                     evaluate_leaf_hermetically(corpus, mp, service)
                 }
@@ -4666,10 +4669,16 @@ pub(crate) mod tests {
                     matching,
                     ..
                 } => {
-                    let r = vals.pop().expect("post-order pushes rhs");
-                    let l = vals.pop().expect("post-order pushes lhs");
-                    pulsus_read::logql::combine_binary(*op, *return_bool, matching.as_ref(), l, r)
-                        .expect("combine")
+                    let right = vals.pop().expect("post-order pushes rhs");
+                    let left = vals.pop().expect("post-order pushes lhs");
+                    pulsus_read::logql::combine_binary(
+                        *op,
+                        *return_bool,
+                        matching.as_ref(),
+                        left,
+                        right,
+                    )
+                    .expect("combine")
                 }
                 // No differential fixture declares a `variants(...)` case (the
                 // approx_topk precedent set the bar at hermetic corpus + syntax
@@ -4678,6 +4687,9 @@ pub(crate) mod tests {
                 // arm means a fixture drifted (issue #221).
                 pulsus_read::logql::MetricNode::Variants { .. } => {
                     panic!("no differential fixture declares variants (issue #221)")
+                }
+                pulsus_read::logql::MetricNode::Compare(_) => {
+                    panic!("no differential fixture declares compare (issue #873)")
                 }
                 // `label_replace(...)` (issue #276): the engine's exact
                 // post-fetch transform, so a future fixture case replays
@@ -4688,7 +4700,7 @@ pub(crate) mod tests {
                         .expect("a differential fixture is far below MAX_POST_AGG_BYTES")
                 }
             };
-            vals.push(v);
+            vals.push(value);
         }
         vals.pop().expect("a post-order fold leaves one value")
     }
@@ -4728,17 +4740,17 @@ pub(crate) mod tests {
                 .expect("compile");
 
             let mut evaluated = ExpectedResult::new();
-            for r in corpus
+            for record in corpus
                 .records
                 .iter()
                 .filter(|r| r.service == selector_service)
             {
                 let base = vec![
                     ("run_id".to_string(), corpus.run_id.clone()),
-                    ("service_name".to_string(), r.service.to_string()),
+                    ("service_name".to_string(), record.service.to_string()),
                 ];
                 let Some(out) = compiled
-                    .run(&r.body, &base, r.ts_ns)
+                    .run(&record.body, &base, record.ts_ns)
                     .expect("no template budget breach")
                 else {
                     continue;
@@ -4751,7 +4763,7 @@ pub(crate) mod tests {
                 evaluated
                     .entry(labels)
                     .or_default()
-                    .insert((r.ts_ns, out.line.into_owned()));
+                    .insert((record.ts_ns, out.line.into_owned()));
             }
             assert_eq!(
                 evaluated,
@@ -4902,9 +4914,9 @@ pub(crate) mod tests {
         let corpus = shipped_corpus(&fixture, fixture.full.record_count);
         let expected = corpus.expected_ordered_limited(&case.case_id, limit);
         assert_eq!(expected.len(), limit as usize);
-        for w in expected.windows(2) {
+        for pair in expected.windows(2) {
             assert!(
-                w[0].1 < w[1].1,
+                pair[0].1 < pair[1].1,
                 "expected prefix timestamps must be strictly increasing: {expected:?}"
             );
         }
@@ -4937,13 +4949,13 @@ pub(crate) mod tests {
         let compiled = pulsus_read::logql::pipeline::CompiledPipeline::compile(&log.pipeline)
             .expect("compile");
         let mut evaluated: OrderedEntries = Vec::new();
-        for r in corpus.records.iter().filter(|r| r.service == service) {
+        for record in corpus.records.iter().filter(|r| r.service == service) {
             let base = vec![
                 ("run_id".to_string(), corpus.run_id.clone()),
-                ("service_name".to_string(), r.service.to_string()),
+                ("service_name".to_string(), record.service.to_string()),
             ];
             let Some(out) = compiled
-                .run(&r.body, &base, r.ts_ns)
+                .run(&record.body, &base, record.ts_ns)
                 .expect("no template budget breach")
             else {
                 continue;
@@ -4953,7 +4965,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            evaluated.push((labels, r.ts_ns, out.line.into_owned()));
+            evaluated.push((labels, record.ts_ns, out.line.into_owned()));
             if evaluated.len() == limit {
                 break;
             }
@@ -5691,9 +5703,9 @@ pub(crate) mod tests {
             format!("http://{oracle_addr}"),
             crate::scenarios::Variant::Cluster,
         );
-        let q = run_scope_query(&corpus.run_id);
+        let query = run_scope_query(&corpus.run_id);
         let probe = CompletenessProbe {
-            q: &q,
+            query: &query,
             window,
             limit: 1000,
             query_timeout: Duration::from_secs(2),

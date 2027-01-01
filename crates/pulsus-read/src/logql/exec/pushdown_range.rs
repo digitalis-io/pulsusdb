@@ -423,7 +423,7 @@ impl PushdownRangeGroups {
             }
         };
         let cell = cell.ok_or_else(|| range_fold_off_grid(row.bucket_ns))?;
-        *cell = Some(cell.unwrap_or(0).saturating_add(row.n));
+        *cell = Some(cell.unwrap_or(0).saturating_add(row.amount));
         Ok(())
     }
 
@@ -560,7 +560,7 @@ impl PushdownRangeGroups {
         let cell = slots
             .get_mut(slot)
             .ok_or_else(|| range_fold_off_grid(row.bucket_ns))?;
-        *cell = Some(cell.unwrap_or(0).saturating_add(row.n));
+        *cell = Some(cell.unwrap_or(0).saturating_add(row.amount));
         Ok(())
     }
 
@@ -580,7 +580,7 @@ impl PushdownRangeGroups {
                 };
                 match points.entry(row.bucket_ns) {
                     std::collections::hash_map::Entry::Occupied(mut p) => {
-                        *p.get_mut() = p.get().saturating_add(row.n);
+                        *p.get_mut() = p.get().saturating_add(row.amount);
                     }
                     std::collections::hash_map::Entry::Vacant(p) => {
                         charge_group_bytes(
@@ -588,7 +588,7 @@ impl PushdownRangeGroups {
                             map_entry_bytes(PUSHDOWN_RANGE_POINT_SLOT),
                             self.caps.group_bytes,
                         )?;
-                        p.insert(row.n);
+                        p.insert(row.amount);
                     }
                 }
             }
@@ -597,7 +597,7 @@ impl PushdownRangeGroups {
                     .saturating_add(map_entry_bytes(PUSHDOWN_RANGE_POINT_SLOT));
                 charge_group_bytes(&mut self.charged, cost, self.caps.group_bytes)?;
                 let mut points = HashMap::new();
-                points.insert(row.bucket_ns, row.n);
+                points.insert(row.bucket_ns, row.amount);
                 e.insert((labels, SeriesPoints::Sparse(points)));
             }
         }
@@ -730,7 +730,7 @@ mod tests {
         MetricRangeBucketRow {
             fingerprint: fp,
             bucket_ns,
-            n,
+            amount: n,
             structured_metadata: sm.to_string(),
             matched: 0,
             caps: Vec::new(),

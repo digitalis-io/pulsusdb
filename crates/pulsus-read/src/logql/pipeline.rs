@@ -93,6 +93,9 @@ use super::labels::{EMPTY_STRUCTURED_METADATA, StructuredMetadataCtx};
 use super::logfmt_expr;
 use super::pattern_expr;
 use super::template::{self, Part as TmplPart, Template, TemplateEnv, TemplateKind};
+
+pub(in crate::logql) mod stage_sql;
+
 // Shared Go-stdlib string-quoting ports (issue #70): `go_quote` mirrors
 // Go stdlib `strconv.Quote` (number branch), `go_time_quote` mirrors Go
 // stdlib `time`'s internal `quote` (duration branch) — reused here so the

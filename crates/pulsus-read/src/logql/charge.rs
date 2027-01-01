@@ -369,8 +369,8 @@ pub(crate) fn grown_alloc_bytes(content: u64) -> u64 {
 /// against the renderer itself, so the two cannot drift.
 fn json_string_len(text: &str) -> u64 {
     let mut bytes: u64 = 2; // the enclosing quotes
-    for c in text.chars() {
-        bytes = bytes.saturating_add(match c {
+    for character in text.chars() {
+        bytes = bytes.saturating_add(match character {
             '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0C}' => 2,
             c if (c as u32) < 0x20 => 6, // `\u00xx`
             c => c.len_utf8() as u64,
@@ -1344,8 +1344,8 @@ pub(in crate::logql) fn entry_category_bytes(cats: &super::exec::EntryCategories
     let pairs = |labels: &Vec<(String, String)>| -> u64 {
         let content: u64 = labels
             .iter()
-            .map(|(k, val)| {
-                alloc_block_bytes(k.len() as u64)
+            .map(|(key, val)| {
+                alloc_block_bytes(key.len() as u64)
                     .saturating_add(alloc_block_bytes(val.len() as u64))
             })
             .fold(0u64, u64::saturating_add);
@@ -1644,8 +1644,8 @@ pub fn truncate_or_refuse(
             matrix.truncate(keep);
             if let Some(stop) = stop {
                 for series in &mut matrix {
-                    let n = series.points.partition_point(|&(t, _)| t <= stop);
-                    series.points.truncate(n);
+                    let until_stop = series.points.partition_point(|&(t, _)| t <= stop);
+                    series.points.truncate(until_stop);
                 }
             }
             QueryResult::Matrix(matrix)
@@ -2002,7 +2002,7 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
         };
-        let reversed = |r: QueryResult| match r {
+        let reversed = |result: QueryResult| match result {
             QueryResult::Vector(mut v) => {
                 v.reverse();
                 QueryResult::Vector(v)
@@ -2176,12 +2176,15 @@ mod tests {
                 if !line.contains("MAX_QUERY_SERIES") {
                     continue;
                 }
-                let t = line.trim();
+                let trimmed = line.trim();
                 // The definition and doc/line comments are not reads.
-                if t.starts_with("///") || t.starts_with("//") || t.starts_with("pub const") {
+                if trimmed.starts_with("///")
+                    || trimmed.starts_with("//")
+                    || trimmed.starts_with("pub const")
+                {
                     continue;
                 }
-                reads.push(format!("{name}:{}: {t}", i + 1));
+                reads.push(format!("{name}:{}: {trimmed}", i + 1));
             }
         }
         // Exactly two production lines mention it, both inside
@@ -2191,8 +2194,8 @@ mod tests {
             2,
             "MAX_QUERY_SERIES must be read only by result_series_breach; found {reads:#?}"
         );
-        for r in &reads {
-            assert!(r.starts_with("charge.rs:"), "unexpected reader: {r}");
+        for read in &reads {
+            assert!(read.starts_with("charge.rs:"), "unexpected reader: {read}");
         }
         // ...and the deleted mid-scan group cap must not return, under
         // its own name, anywhere in the tree (tests included). The
@@ -3321,6 +3324,11 @@ mod tests {
             // counter — but the census is over the DIRECTORY, so leaving
             // it out would make the search cover less than the module.
             ("compile.rs", include_str!("compile.rs")),
+            ("compare.rs", include_str!("compare.rs")),
+            (
+                "pipeline/stage_sql.rs",
+                include_str!("pipeline/stage_sql.rs"),
+            ),
             // Issue #272: `MetricNode`'s drop oracle. A `plan_`-prefixed
             // sibling rather than `plan/drop_order.rs`, because a `plan/`
             // directory is swallowed by a common global gitignore rule
@@ -3404,8 +3412,8 @@ mod tests {
     /// above the declaration.
     fn is_test_only_mod(mod_rs: &str, name: &str) -> bool {
         let decl = format!("mod {name};");
-        mod_rs.lines().enumerate().any(|(i, l)| {
-            l.trim() == decl
+        mod_rs.lines().enumerate().any(|(i, line)| {
+            line.trim() == decl
                 && i > 0
                 && mod_rs
                     .lines()

@@ -65,8 +65,8 @@ fn window() -> pulsus_read::logql::GridWindow {
     }
 }
 
-fn build(s: &Shape) -> MetricNode {
-    match s {
+fn build(shape: &Shape) -> MetricNode {
+    match shape {
         Shape::Scalar(i) => MetricNode::Scalar(f64::from(*i)),
         Shape::VectorLit => MetricNode::VectorLit {
             value: 1.5,
@@ -86,8 +86,8 @@ fn build(s: &Shape) -> MetricNode {
     }
 }
 
-fn build_shadow(s: &Shape) -> shadow::MetricNode {
-    match s {
+fn build_shadow(shape: &Shape) -> shadow::MetricNode {
+    match shape {
         Shape::Scalar(i) => shadow::MetricNode::Scalar(f64::from(*i)),
         Shape::VectorLit => shadow::MetricNode::VectorLit {
             value: 1.5,
@@ -109,37 +109,40 @@ fn build_shadow(s: &Shape) -> shadow::MetricNode {
 
 fn matrix() -> Vec<(&'static str, Shape)> {
     use Shape::{Binary, Scalar, VectorAgg, VectorLit};
-    let b = |op, rb, l: Shape, r: Shape| Binary(op, rb, Box::new(l), Box::new(r));
+    let binary = |op, rb, left: Shape, r: Shape| Binary(op, rb, Box::new(left), Box::new(r));
     vec![
         ("scalar", Scalar(3)),
         ("vector literal", VectorLit),
         ("vector agg over a scalar", VectorAgg(Box::new(Scalar(7)))),
-        ("binary plain", b(BinOp::Add, false, Scalar(1), Scalar(2))),
+        (
+            "binary plain",
+            binary(BinOp::Add, false, Scalar(1), Scalar(2)),
+        ),
         (
             "binary with the bool modifier",
-            b(BinOp::Gt, true, Scalar(1), VectorLit),
+            binary(BinOp::Gt, true, Scalar(1), VectorLit),
         ),
         (
             "left-deep chain",
-            b(
+            binary(
                 BinOp::Or,
                 false,
-                b(BinOp::Or, false, Scalar(1), VectorLit),
+                binary(BinOp::Or, false, Scalar(1), VectorLit),
                 VectorAgg(Box::new(Scalar(2))),
             ),
         ),
         (
             "right-deep chain",
-            b(
+            binary(
                 BinOp::Add,
                 false,
                 Scalar(1),
-                b(BinOp::Sub, false, VectorLit, VectorAgg(Box::new(Scalar(4)))),
+                binary(BinOp::Sub, false, VectorLit, VectorAgg(Box::new(Scalar(4)))),
             ),
         ),
         (
             "vector agg over a binary",
-            VectorAgg(Box::new(b(BinOp::Mul, false, Scalar(5), VectorLit))),
+            VectorAgg(Box::new(binary(BinOp::Mul, false, Scalar(5), VectorLit))),
         ),
     ]
 }
@@ -206,21 +209,21 @@ fn compiled_debug(query: &str) -> (String, String) {
 fn render_golden() -> String {
     let mut out = String::new();
     out.push_str("##### MetricNode #####\n");
-    for (name, s) in matrix() {
-        let v = build(&s);
+    for (name, shape) in matrix() {
+        let node = build(&shape);
         out.push_str("=== ");
         out.push_str(name);
         out.push_str(" ===\n--- Debug {:?} ---\n");
-        out.push_str(&format!("{v:?}"));
+        out.push_str(&format!("{node:?}"));
         out.push_str("\n--- Debug {:#?} ---\n");
-        out.push_str(&format!("{v:#?}"));
+        out.push_str(&format!("{node:#?}"));
         out.push('\n');
     }
     out.push_str("\n##### CompiledPipeline (pre-Wave-2) #####\n");
-    for q in LABEL_FILTER_QUERIES {
-        let (compact, alt) = compiled_debug(q);
+    for query in LABEL_FILTER_QUERIES {
+        let (compact, alt) = compiled_debug(query);
         out.push_str("=== ");
-        out.push_str(q);
+        out.push_str(query);
         out.push_str(" ===\n--- Debug {:?} ---\n");
         out.push_str(&compact);
         out.push_str("\n--- Debug {:#?} ---\n");
@@ -244,9 +247,9 @@ fn the_committed_golden_still_describes_the_shipped_types() {
 
 #[test]
 fn metric_node_debug_is_byte_identical_to_the_derive() {
-    for (name, s) in matrix() {
-        let real = build(&s);
-        let shadow = build_shadow(&s);
+    for (name, shape) in matrix() {
+        let real = build(&shape);
+        let shadow = build_shadow(&shape);
         assert_eq!(
             format!("{real:?}"),
             format!("{shadow:?}"),
@@ -260,8 +263,8 @@ fn metric_node_debug_is_byte_identical_to_the_derive() {
         // Nested inside another derived `{:#?}`, which is where a wrong
         // padding level shows up.
         assert_eq!(
-            format!("{:#?}", (1u8, build(&s), "tail")),
-            format!("{:#?}", (1u8, build_shadow(&s), "tail")),
+            format!("{:#?}", (1u8, build(&shape), "tail")),
+            format!("{:#?}", (1u8, build_shadow(&shape), "tail")),
             "nested alternate Debug diverged for {name}"
         );
     }
@@ -269,11 +272,11 @@ fn metric_node_debug_is_byte_identical_to_the_derive() {
 
 #[test]
 fn metric_node_partial_eq_agrees_with_the_derive_over_the_cross_product() {
-    let m = matrix();
-    for (an, a) in &m {
-        for (bn, b) in &m {
-            let want = build_shadow(a) == build_shadow(b);
-            let got = build(a) == build(b);
+    let shapes = matrix();
+    for (an, left) in &shapes {
+        for (bn, right) in &shapes {
+            let want = build_shadow(left) == build_shadow(right);
+            let got = build(left) == build(right);
             assert_eq!(got, want, "PartialEq diverged for {an} vs {bn}");
         }
     }
@@ -281,8 +284,8 @@ fn metric_node_partial_eq_agrees_with_the_derive_over_the_cross_product() {
 
 #[test]
 fn metric_node_clone_reproduces_the_original() {
-    for (name, s) in matrix() {
-        let real = build(&s);
+    for (name, shape) in matrix() {
+        let real = build(&shape);
         let copy = real.clone();
         assert!(real == copy, "clone diverged for {name}");
         assert_eq!(format!("{real:#?}"), format!("{copy:#?}"));
@@ -291,8 +294,8 @@ fn metric_node_clone_reproduces_the_original() {
 
 #[test]
 fn post_order_is_children_before_parents_left_to_right() {
-    fn expect(s: &Shape, out: &mut Vec<&'static str>) {
-        match s {
+    fn expect(shape: &Shape, out: &mut Vec<&'static str>) {
+        match shape {
             Shape::Scalar(_) => out.push("Scalar"),
             Shape::VectorLit => out.push("VectorLit"),
             Shape::VectorAgg(inner) => {
@@ -306,13 +309,13 @@ fn post_order_is_children_before_parents_left_to_right() {
             }
         }
     }
-    for (name, s) in matrix() {
-        let tree = build(&s);
+    for (name, shape) in matrix() {
+        let tree = build(&shape);
         let mut nodes = Vec::new();
         pulsus_logql::walk::postorder_into::<MetricNodeScc>(&tree, &mut nodes);
         let got: Vec<&'static str> = nodes
             .iter()
-            .map(|n| match n {
+            .map(|node| match node {
                 MetricNode::Leaf(_) => "Leaf",
                 MetricNode::Scalar(_) => "Scalar",
                 MetricNode::VectorLit { .. } => "VectorLit",
@@ -320,10 +323,11 @@ fn post_order_is_children_before_parents_left_to_right() {
                 MetricNode::VectorAgg { .. } => "VectorAgg",
                 MetricNode::Variants { .. } => "Variants",
                 MetricNode::LabelReplace { .. } => "LabelReplace",
+                MetricNode::Compare(_) => "Compare",
             })
             .collect();
         let mut want = Vec::new();
-        expect(&s, &mut want);
+        expect(&shape, &mut want);
         assert_eq!(got, want, "post-order sequence for {name}");
     }
 }

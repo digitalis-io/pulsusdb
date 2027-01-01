@@ -591,37 +591,14 @@ fn parse_log_expr(cursor: &mut Cursor<'_>) -> Result<LogExpr, LogQlError> {
     let mut saw_unwrap = false;
     loop {
         let stage_span = cursor.peek().span;
-        let line_filter_op = match &cursor.peek().kind {
-            TokenKind::PipeExact => Some(LineFilterOp::Contains),
-            TokenKind::Neq => Some(LineFilterOp::NotContains),
-            TokenKind::PipeMatch => Some(LineFilterOp::Regex),
-            TokenKind::Nre => Some(LineFilterOp::NotRegex),
-            _ => None,
-        };
-        if let Some(op) = line_filter_op {
-            if saw_unwrap {
-                return Err(post_unwrap_stage_error(
-                    describe(&cursor.peek().kind),
-                    stage_span,
-                ));
-            }
-            cursor.advance();
-            let head = parse_line_match(cursor, op)?;
-            // `or`-chained alternatives (M8-LQ2 `linefilter.or`): greedily
-            // consume `or <line-match>` — a line-level `or` only ever
-            // follows a line-match value, so it never collides with the
-            // metric-level `or` binary op (which appears after the range
-            // closes, outside this log expression).
-            let mut or_matches = Vec::new();
-            while matches!(&cursor.peek().kind, TokenKind::Ident(n) if is_kw(n, "or")) {
-                cursor.advance();
-                or_matches.push(parse_line_match(cursor, op)?);
-            }
-            pipeline.push(Stage::LineFilter(LineFilter {
-                op,
-                head,
-                or_matches,
-            }));
+        if saw_unwrap && line_filter_op(&cursor.peek().kind).is_some() {
+            return Err(post_unwrap_stage_error(
+                describe(&cursor.peek().kind),
+                stage_span,
+            ));
+        }
+        if let Some(line_filter) = parse_line_filter(cursor)? {
+            pipeline.push(Stage::LineFilter(line_filter));
             continue;
         }
         if matches!(cursor.peek().kind, TokenKind::Pipe) {
@@ -644,6 +621,42 @@ fn parse_log_expr(cursor: &mut Cursor<'_>) -> Result<LogExpr, LogQlError> {
         break;
     }
     Ok(LogExpr { selector, pipeline })
+}
+
+/// `<line filter op> <line match> ("or" <line match>)*`, or `None` when no
+/// line filter begins here. A stage of a pipeline, and the selection of a
+/// `compare(…)` by the line (issue #873).
+fn parse_line_filter(cursor: &mut Cursor<'_>) -> Result<Option<LineFilter>, LogQlError> {
+    let Some(op) = line_filter_op(&cursor.peek().kind) else {
+        return Ok(None);
+    };
+    cursor.advance();
+    let head = parse_line_match(cursor, op)?;
+    // `or`-chained alternatives (M8-LQ2 `linefilter.or`): greedily
+    // consume `or <line-match>` — a line-level `or` only ever
+    // follows a line-match value, so it never collides with the
+    // metric-level `or` binary op (which appears after the range
+    // closes, outside this log expression).
+    let mut or_matches = Vec::new();
+    while matches!(&cursor.peek().kind, TokenKind::Ident(name) if is_kw(name, "or")) {
+        cursor.advance();
+        or_matches.push(parse_line_match(cursor, op)?);
+    }
+    Ok(Some(LineFilter {
+        op,
+        head,
+        or_matches,
+    }))
+}
+
+fn line_filter_op(kind: &TokenKind) -> Option<LineFilterOp> {
+    match kind {
+        TokenKind::PipeExact => Some(LineFilterOp::Contains),
+        TokenKind::Neq => Some(LineFilterOp::NotContains),
+        TokenKind::PipeMatch => Some(LineFilterOp::Regex),
+        TokenKind::Nre => Some(LineFilterOp::NotRegex),
+        _ => None,
+    }
 }
 
 fn post_unwrap_stage_error(found: String, span: crate::token::Span) -> LogQlError {
@@ -1273,6 +1286,12 @@ fn parse_metric_expr(
         cursor.advance();
         return parse_label_replace_call(cursor, depth);
     }
+    // `compare(<range>, <selection>)` (issue #873): ours, a leaf that stands
+    // wherever a metric expression may.
+    if is_kw(&name, "compare") {
+        cursor.advance();
+        return parse_compare_call(cursor);
+    }
     // `variants(...) of (...)` (issue #221) — recognized ONLY in the
     // positions the reference grammar admits (`allow_variants`, see
     // `parse_binary_expr`). In a disallowed position the identifier falls
@@ -1664,6 +1683,24 @@ fn parse_label_replace_call(
         src,
         regex,
     })
+}
+
+/// `compare "(" LogRange "," (LineFilter | LabelFilter) ")"` (issue #873).
+/// The keyword itself has already been consumed. A function of its own for
+/// [`parse_label_replace_call`]'s reason.
+fn parse_compare_call(cursor: &mut Cursor<'_>) -> Result<MetricExpr, LogQlError> {
+    cursor.expect(&TokenKind::LParen, "'('")?;
+    let input = parse_log_range(cursor)?;
+    cursor.expect(&TokenKind::Comma, "','")?;
+    let selection = match parse_line_filter(cursor)? {
+        Some(line_filter) => ast::CompareSelection::Line(line_filter),
+        None => ast::CompareSelection::Labels(parse_label_filter_or(cursor, 0)?),
+    };
+    cursor.expect(&TokenKind::RParen, "')'")?;
+    Ok(MetricExpr::Compare(Box::new(ast::CompareExpr {
+        input,
+        selection,
+    })))
 }
 
 fn parse_vector_agg_call(

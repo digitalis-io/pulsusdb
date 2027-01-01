@@ -313,6 +313,10 @@ fn check_c_pipeline_invalid_constructions_are_canonical_and_counted() {
         ("exec/tail_state.rs", 1),
         ("exec/volume.rs", 3),
         ("client_agg.rs", 1),
+        // Issue #873: a stage of the range that is refused, and a grid that
+        // cannot be laid. #240's sweep numbers stand: neither carries a
+        // regex or reference-verbatim text.
+        ("compare.rs", 2),
         ("fold.rs", 1),
         ("post_agg.rs", 5),
         ("variants.rs", 1),
@@ -2123,8 +2127,9 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
     // case-insensitive `match(identity(body), …)` and a plain
     // `match(body, …)`.
     // Issue #839 adds one: the expected text of the test that pins a check
-    // per alternative.
-    ("pulsus-read/src/logql/predicate.rs", 24),
+    // per alternative. Issue #873 adds two: `label_test`'s pattern and its
+    // opposite.
+    ("pulsus-read/src/logql/predicate.rs", 26),
     // Issue #624, part 3d adds three to `sql.rs`: the `| logfmt` line
     // grammar in its `decided` column, and the out-of-range integer test in
     // each of the two `| json` key readers. Issue #624, part 4 adds twelve:
@@ -2178,7 +2183,7 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
 
 /// The separately-asserted total, so "a file appeared" reads differently
 /// from "a file grew".
-const MATCH_RENDER_TOTAL: usize = 167;
+const MATCH_RENDER_TOTAL: usize = 169;
 
 /// Every string-literal CONTENT in a Rust source: ordinary `"…"`, raw
 /// `r"…"`/`r#"…"#`, byte `b"…"` and byte-raw. Comments are dropped.
@@ -2443,6 +2448,7 @@ const PREDICATE_ITEMS: &[&str] = &[
     "use super::escape::ch_like_contains",
     "use super::escape::ch_regex_capture_checked",
     "use super::escape::{ch_regex_anchored_checked, ch_regex_unanchored_checked, ch_string}",
+    "use super::ip::IpMatcher",
     "use super::pipeline::{JsonPathSeg, PipelineError}",
     "const UUID_RE: &str = r_",
     "#[derive(Debug, Clone, PartialEq, Eq)]",
@@ -2466,11 +2472,15 @@ const PREDICATE_ITEMS: &[&str] = &[
     "pub fn index_neq_branch(key: &str, value: &str) -> CheckedFragment",
     "pub fn index_nre_branch(key: &str, pattern: &str) -> Result<CheckedFragment, PipelineError>",
     "pub fn line_filter(lf: &LineFilter) -> Result<CheckedFragment, PipelineError>",
+    "pub(crate) fn comparison_sql(op: CompareOp) -> &'static str",
+    "pub(crate) fn label_test(text: &str, op: MatchOp, value: &str) -> Result<CheckedFragment, PipelineError>",
+    "pub(crate) fn address_test(text: &str, matcher: &IpMatcher) -> CheckedFragment",
+    "fn address_in_line(matcher: &IpMatcher) -> String",
     "pub const LINE_FILTER_CHECK_BUDGET_BYTES: usize = 65_536",
     "pub(crate) fn line_filter_within(lf: &LineFilter, check_budget: &mut usize) -> Result<CheckedFragment, PipelineError>",
     "fn alternative_checks(lf: &LineFilter, check_budget: &mut usize) -> Vec<Option<String>>",
     "fn render_check(sets: &[Vec<String>]) -> String",
-    "fn render_check(sets: &[Vec<String>]) -> String :: fn lit(s: &str) -> String",
+    "fn render_check(sets: &[Vec<String>]) -> String :: fn lit(text: &str) -> String",
     "fn render_check(sets: &[Vec<String>]) -> String :: fn any(lits: &[String]) -> String",
     "pub fn regexp_captures_column(patterns: &[super::pipeline::RxSource]) -> Result<CheckedFragment, PipelineError>",
     "pub fn regexp_captures_column_skipping(patterns: &[super::pipeline::RxSource], skipped: &[bool]) -> Result<CheckedFragment, PipelineError>",
@@ -2592,8 +2602,8 @@ const PREDICATE_ITEMS: &[&str] = &[
     "pub fn metadata_string_filter(name: &str, op: MatchOp, value: &str, classes: MetadataNameClasses<'_>, budget_remaining: usize) -> Result<(CheckedFragment, Option<ComplementClass>), MetadataFilterRefusal>",
     "fn class_list<'a>(classes: &MetadataNameClasses<'a>, which: ComplementClass) -> &'a [FpLiteral]",
     "fn render_encoding(name: &str, cmp: &str, value: &str, classes: &MetadataNameClasses<'_>, complement: Option<ComplementClass>, a_all: bool) -> String",
-    "pub fn metadata_filter_and(a: &CheckedFragment, b: &CheckedFragment) -> CheckedFragment",
-    "pub fn metadata_filter_or(a: &CheckedFragment, b: &CheckedFragment) -> CheckedFragment",
+    "pub fn metadata_filter_and(left: &CheckedFragment, right: &CheckedFragment) -> CheckedFragment",
+    "pub fn metadata_filter_or(left: &CheckedFragment, right: &CheckedFragment) -> CheckedFragment",
     "fn check_partition(classes: &MetadataNameClasses<'_>) -> Result<(), MetadataFilterRefusal>",
     "fn classified_line_filter(lf: &LineFilter, check_budget: &mut usize) -> Result<Option<CheckedFragment>, PipelineError>",
     "pub fn index_eq_empty_failure_branch(key: &str) -> CheckedFragment",
@@ -2641,7 +2651,7 @@ const PREDICATE_ITEMS: &[&str] = &[
     "mod tests :: pub(crate) struct Witness :: pub(crate) body: String,",
     "mod tests :: pub(crate) struct Witness :: pub(crate) keeps: bool,",
     "mod tests :: pub(crate) fn witnesses() -> Vec<Witness>",
-    "mod tests :: pub(crate) fn witness_query(w: &Witness) -> String",
+    "mod tests :: pub(crate) fn witness_query(witness: &Witness) -> String",
     "mod tests :: #[test]",
     "mod tests :: fn every_witness_row_states_the_answer_the_pipeline_gives()",
     "mod tests :: fn json_parser() -> ParserStage",
@@ -2657,7 +2667,7 @@ const PREDICATE_ITEMS: &[&str] = &[
     "mod tests :: fn a_parsed_name_filter_refuses_with_the_stated_reason()",
     "mod tests :: #[test]",
     "mod tests :: fn the_metadata_column_is_named_in_one_place()",
-    "mod tests :: fn fps(n: usize) -> Vec<FpLiteral>",
+    "mod tests :: fn fps(count: usize) -> Vec<FpLiteral>",
     "mod tests :: fn classes<'a>(selected: &'a [FpLiteral], stream_label: &'a [FpLiteral], stream_label_true: &'a [FpLiteral], unsuffixed: &'a [FpLiteral], direct: &'a [FpLiteral], base_name: Option<&'a str>) -> MetadataNameClasses<'a>",
     "mod tests :: const TRACE_ID: &str = _",
     "mod tests :: #[test]",
@@ -2677,12 +2687,14 @@ const PREDICATE_ITEMS: &[&str] = &[
     "mod tests :: fn the_metadata_cell_refuses_what_it_says_it_refuses()",
     "mod tests :: #[test]",
     "mod tests :: fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render()",
-    "mod tests :: fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render() :: const S: i64 = 1_700_000_000_000_000_000",
+    "mod tests :: fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render() :: const START: i64 = 1_700_000_000_000_000_000",
     "mod tests :: fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render() :: const STEP: i64 = 60_000_000_000",
     "mod tests :: fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render() :: const RANGE: i64 = 150_000_000_000",
-    "mod tests :: fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render() :: const E: i64 = S + 3_600_000_000_000",
+    "mod tests :: fn the_sliding_cover_is_its_symbols_and_refuses_what_it_cannot_render() :: const END: i64 = START + 3_600_000_000_000",
     "mod tests :: #[test]",
     "mod tests :: fn the_line_filter_mint_classifies_filters_that_cannot_exclude_a_line()",
+    "mod tests :: #[test]",
+    "mod tests :: fn an_ip_line_filter_renders_the_addresses_found_in_the_line()",
 ];
 
 /// The number of MINT-shaped entries: an `fn` whose OWN signature (the last
@@ -2723,8 +2735,10 @@ const PREDICATE_ITEMS: &[&str] = &[
 /// and `index_re_failure_branch`, the failure branches of a `=`/`=~` whose
 /// key no matcher requires. **29 at issue #839**: `line_filter_within`,
 /// `line_filter` drawing its lowered-literal checks from a budget the
-/// query's filters share.
-const MINT_COUNT: usize = 29;
+/// query's filters share. **31 at issue #873**: `label_test`, a label
+/// matcher over an expression of the caller's, and `address_test`, whether
+/// such an expression is an address in a range.
+const MINT_COUNT: usize = 31;
 
 /// Attributes permitted anywhere in `predicate.rs`.
 const PREDICATE_ATTRIBUTES: &[&str] = &[

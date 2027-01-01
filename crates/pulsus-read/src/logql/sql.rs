@@ -56,7 +56,7 @@ impl ScanLowerBound {
     /// are plain range predicates on the `ORDER BY` time column, so
     /// primary-key pruning is identical (`>=` at `i64::MIN` trivially
     /// covers every part, exactly like the saturated `>` did).
-    fn sql_op(self) -> &'static str {
+    pub(in crate::logql) fn sql_op(self) -> &'static str {
         match self {
             ScanLowerBound::Exclusive => ">",
             ScanLowerBound::Inclusive => ">=",
@@ -391,11 +391,11 @@ impl GroupExtraction<'_> {
         match self {
             GroupExtraction::Regexp(r) => regexp_extraction_lines(r, indent).to_vec(),
             GroupExtraction::Json(j) => {
-                let n = j.readers.len();
+                let count = j.readers.len();
                 j.readers
                     .iter()
                     .enumerate()
-                    .map(|(i, r)| format!("{indent}{r}{}", if i + 1 < n { "," } else { "" }))
+                    .map(|(i, r)| format!("{indent}{r}{}", if i + 1 < count { "," } else { "" }))
                     .collect()
             }
             GroupExtraction::Logfmt([decided, fields]) => {
@@ -426,47 +426,50 @@ pub fn json_count_columns(
     keys: &[UnwrapKeyLabel],
 ) -> Result<JsonCountColumns, KeyStatementRefusal> {
     use super::predicate::{ReaderColumns, json_depth_bound, json_flatten_key_budget_bound};
-    let mut w: Vec<String> = Vec::new();
+    let mut columns: Vec<String> = Vec::new();
     let mut decided: Vec<String> = Vec::new();
     for (i, key) in keys.iter().enumerate() {
-        let t = format!("l{i}");
-        w.extend(json_value_reader(
+        let prefix = format!("l{i}");
+        columns.extend(json_value_reader(
             ReaderColumns::Key(i),
             std::slice::from_ref(&key.source),
             form,
         )?);
-        decided.push(format!("toUInt8(({t}_str + {t}_int + {t}_absent) > 0)"));
+        decided.push(format!(
+            "toUInt8(({prefix}_str + {prefix}_int + {prefix}_absent) > 0)"
+        ));
     }
-    w.push(format!(
+    columns.push(format!(
         "toUInt8({}) AS depth_ok",
         json_depth_bound().as_sql()
     ));
     decided.push("depth_ok".to_string());
     if form == UnwrapForm::Bare {
-        w.push(format!(
+        columns.push(format!(
             "toUInt8({}) AS keybudget_ok",
             json_flatten_key_budget_bound().as_sql()
         ));
-        w.push("toUInt8(isValidJSON(body) AND JSONType(body) = 'Object') AS doc_ok".to_string());
+        columns
+            .push("toUInt8(isValidJSON(body) AND JSONType(body) = 'Object') AS doc_ok".to_string());
         decided.push("keybudget_ok".to_string());
         decided.push("doc_ok".to_string());
     }
-    w.push(format!("toUInt8({}) AS decided", decided.join(" * ")));
+    columns.push(format!("toUInt8({}) AS decided", decided.join(" * ")));
     if keys.is_empty() {
-        w.push("CAST([], 'Array(Tuple(UInt8, String))') AS keys".to_string());
+        columns.push("CAST([], 'Array(Tuple(UInt8, String))') AS keys".to_string());
     } else {
         let items: Vec<String> = (0..keys.len())
             .map(|i| {
-                let t = format!("l{i}");
+                let prefix = format!("l{i}");
                 format!(
-                    "(toUInt8(decided * ({t}_str + {t}_int)), if(decided = 1, if({t}_str = 1, \
-                     substring({t}_r, 2, length({t}_r) - 2), if({t}_int = 1, {t}_r, '')), ''))"
+                    "(toUInt8(decided * ({prefix}_str + {prefix}_int)), if(decided = 1, if({prefix}_str = 1, \
+                     substring({prefix}_r, 2, length({prefix}_r) - 2), if({prefix}_int = 1, {prefix}_r, '')), ''))"
                 )
             })
             .collect();
-        w.push(format!("[{}] AS keys", items.join(", ")));
+        columns.push(format!("[{}] AS keys", items.join(", ")));
     }
-    Ok(JsonCountColumns { readers: w })
+    Ok(JsonCountColumns { readers: columns })
 }
 
 /// #507's readers of one JSON value at `path` (issue #624, parts 3b and
@@ -482,7 +485,7 @@ fn json_value_reader(
     use super::predicate::{
         literal, unwrap_label_integer_text, unwrap_name_absence, unwrap_name_ambiguity,
     };
-    let t = columns.prefix();
+    let prefix = columns.prefix();
     let backslash = literal("\\");
     let segments: Vec<String> = path
         .iter()
@@ -491,9 +494,9 @@ fn json_value_reader(
     let segments = segments.join(", ");
     let name = path.first().map_or("", String::as_str);
     Ok(vec![
-        format!("JSONExtractRaw(body, {segments}) AS {t}_r"),
+        format!("JSONExtractRaw(body, {segments}) AS {prefix}_r"),
         format!(
-            "{} AS {t}_amb",
+            "{} AS {prefix}_amb",
             match form {
                 UnwrapForm::Targeted => "toUInt8(0)".to_string(),
                 UnwrapForm::Bare => unwrap_name_ambiguity(name)?.as_sql().to_string(),
@@ -503,15 +506,15 @@ fn json_value_reader(
         // `[-2^63, 2^64)` reads back quoted, as a string; a quoted value of
         // 19 or more digits is left to today's route.
         format!(
-            "toUInt8({t}_amb = 0 AND startsWith({t}_r, '\"') AND position({t}_r, {}) = 0 AND NOT match({t}_r, '^\"-?[0-9]{{19,}}\"$')) AS {t}_str",
+            "toUInt8({prefix}_amb = 0 AND startsWith({prefix}_r, '\"') AND position({prefix}_r, {}) = 0 AND NOT match({prefix}_r, '^\"-?[0-9]{{19,}}\"$')) AS {prefix}_str",
             backslash.as_sql()
         ),
         format!(
-            "toUInt8({t}_amb = 0 AND {} AND JSONType(body, {segments}) IN ('Int64', 'UInt64')) AS {t}_int",
+            "toUInt8({prefix}_amb = 0 AND {} AND JSONType(body, {segments}) IN ('Int64', 'UInt64')) AS {prefix}_int",
             unwrap_label_integer_text(columns).as_sql()
         ),
         format!(
-            "{} AS {t}_absent",
+            "{} AS {prefix}_absent",
             unwrap_name_absence(columns, name, form)?.as_sql()
         ),
     ])
@@ -565,14 +568,14 @@ pub enum KeyStatementRefusal {
 }
 
 impl From<super::predicate::BucketGridRefusal> for KeyStatementRefusal {
-    fn from(r: super::predicate::BucketGridRefusal) -> Self {
-        KeyStatementRefusal::Grid(r)
+    fn from(refusal: super::predicate::BucketGridRefusal) -> Self {
+        KeyStatementRefusal::Grid(refusal)
     }
 }
 
 impl From<super::predicate::KeyReaderRefusal> for KeyStatementRefusal {
-    fn from(r: super::predicate::KeyReaderRefusal) -> Self {
-        KeyStatementRefusal::Reader(r)
+    fn from(refusal: super::predicate::KeyReaderRefusal) -> Self {
+        KeyStatementRefusal::Reader(refusal)
     }
 }
 
@@ -601,9 +604,9 @@ impl From<super::predicate::KeyReaderRefusal> for KeyStatementRefusal {
 ///
 /// **It is rendered into the statement text rather than sent as a
 /// connection setting**, so the EXPLAIN payload reports the query that
-/// executes. It belongs to [`metric_range_reduced`]: no other builder
-/// converts text to a float in SQL.
-const UNWRAP_PARSER_SETTING: &str = "precise_float_parsing = 1";
+/// executes. It belongs to the two builders that convert text to a float in
+/// SQL: [`metric_range_reduced`] and `compare(…)`'s (issue #873).
+pub(in crate::logql) const UNWRAP_PARSER_SETTING: &str = "precise_float_parsing = 1";
 
 /// Which physical table a metric read targets, and that table's
 /// bucket/aggregate column shape — the rollup-vs-raw routing decision
@@ -1045,7 +1048,7 @@ pub fn stage3_with_rx(
     limit: u32,
     rx: Option<&CheckedFragment>,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     // The read's lower-bound operator, decided once for `WHERE` and `PREWHERE`.
     let lower_op = ">";
     let service_pred = samples_prewhere(
@@ -1065,7 +1068,7 @@ pub fn stage3_with_rx(
     let rx = rx_projection(rx);
 
     let mut sql = format!(
-        "SELECT fingerprint, timestamp_ns, body, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
+        "SELECT fingerprint, timestamp_ns, body, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in line_filters {
         sql.push_str("\n  AND ");
@@ -1178,7 +1181,7 @@ pub fn stage3_keyset_with_rx(
     limit: u32,
     rx: Option<&CheckedFragment>,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     // The page's time bounds, decided once: its `WHERE` carries them, and
@@ -1203,7 +1206,7 @@ pub fn stage3_keyset_with_rx(
     let rx = rx_projection(rx);
 
     let mut sql = format!(
-        "SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {lo} AND timestamp_ns <= {hi}"
+        "SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {lo} AND timestamp_ns <= {hi}"
     );
     match (direction, lower) {
         (_, KeysetLower::First) => {}
@@ -1263,11 +1266,11 @@ pub fn log_stats_rollup(
     fingerprints: StreamSet<'_>,
     window: TimeWindow,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     format!(
-        "SELECT uniqExact(fingerprint) AS streams, uniqExact(toDate(fromUnixTimestamp64Nano(bucket_ns), 'UTC')) AS chunks, sum(count) AS entries, sum(bytes) AS bytes\nFROM {rollup_table}\nWHERE org_id = {t} AND fingerprint IN ({fp_list}) AND bucket_ns > {start_ns} AND bucket_ns <= {end_ns}"
+        "SELECT uniqExact(fingerprint) AS streams, uniqExact(toDate(fromUnixTimestamp64Nano(bucket_ns), 'UTC')) AS chunks, sum(count) AS entries, sum(bytes) AS bytes\nFROM {rollup_table}\nWHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list}) AND bucket_ns > {start_ns} AND bucket_ns <= {end_ns}"
     )
 }
 
@@ -1285,7 +1288,7 @@ pub fn log_stats_raw(
     window: TimeWindow,
     line_filters: &[CheckedFragment],
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     // The read's lower-bound operator, decided once for `WHERE` and `PREWHERE`.
     let lower_op = ">";
     let service_pred = samples_prewhere(
@@ -1299,7 +1302,7 @@ pub fn log_stats_raw(
     let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let mut sql = format!(
-        "SELECT uniqExact(fingerprint) AS streams, uniqExact(toDate(fromUnixTimestamp64Nano(timestamp_ns), 'UTC')) AS chunks, count() AS entries, sum(length(body)) AS bytes\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
+        "SELECT uniqExact(fingerprint) AS streams, uniqExact(toDate(fromUnixTimestamp64Nano(timestamp_ns), 'UTC')) AS chunks, count() AS entries, sum(length(body)) AS bytes\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in line_filters {
         sql.push_str("\n  AND ");
@@ -1322,11 +1325,11 @@ pub fn log_volume_rollup(
     fingerprints: StreamSet<'_>,
     window: TimeWindow,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     format!(
-        "SELECT fingerprint, sum(bytes) AS bytes\nFROM {rollup_table}\nWHERE org_id = {t} AND fingerprint IN ({fp_list}) AND bucket_ns > {start_ns} AND bucket_ns <= {end_ns}\nGROUP BY fingerprint"
+        "SELECT fingerprint, sum(bytes) AS bytes\nFROM {rollup_table}\nWHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list}) AND bucket_ns > {start_ns} AND bucket_ns <= {end_ns}\nGROUP BY fingerprint"
     )
 }
 
@@ -1353,12 +1356,12 @@ pub fn log_patterns_read(
     window: TimeWindow,
     step_ns: u64,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let limit = MAX_PATTERNS;
     format!(
-        "SELECT pattern, level, total, arrayFlatten(arrayMap((p, c, n) -> arrayConcat(if(p.2 > 0 OR c > 0, [(p.1, p.2)], []), if(c > 0, arrayMap(z -> (toInt64(z), toUInt64(0)), range(p.1 + {step_ns}, n, {step_ns})), [])), pts, arrayCumSum(arrayMap(p -> p.3, pts)), arrayPushBack(arrayPopFront(arrayMap(p -> p.1, pts)), 0))) AS samples\nFROM (\n  SELECT pattern, level, sum(cnt) AS total, arraySort(groupArray((ts_ns, cnt, delta))) AS pts\n  FROM (\n    SELECT pattern, level, point.1 AS ts_ns, sum(point.2) AS cnt, sum(point.3) AS delta\n    FROM (\n      SELECT pattern, level, arraySort(groupArray((bucket_ns, toUInt64(count)))) AS rows\n      FROM {patterns_table}\n      WHERE org_id = {t} AND fingerprint IN ({fp_list}) AND bucket_ns >= {start_ns} AND bucket_ns < {end_ns}\n      GROUP BY fingerprint, pattern, level\n    )\n    ARRAY JOIN arrayConcat(arrayMap(r -> (intDiv(r.1, {step_ns}) * {step_ns}, r.2, toInt64(0)), rows), arrayFlatten(arrayMap((a, b) -> if(b.1 - a.1 < if({step_ns} = 10000000000, 0, 3600000000000) AND intDiv(a.1, {step_ns}) * {step_ns} + {step_ns} < intDiv(b.1, {step_ns}) * {step_ns}, [(intDiv(a.1, {step_ns}) * {step_ns} + {step_ns}, toUInt64(0), toInt64(1)), (intDiv(b.1, {step_ns}) * {step_ns}, toUInt64(0), toInt64(-1))], []), arrayPopBack(rows), arrayPopFront(rows)))) AS point\n    GROUP BY pattern, level, ts_ns\n  )\n  GROUP BY pattern, level\n  ORDER BY total DESC, pattern ASC, level ASC\n  LIMIT {limit}\n)\nORDER BY total DESC, pattern ASC, level ASC"
+        "SELECT pattern, level, total, arrayFlatten(arrayMap((p, c, n) -> arrayConcat(if(p.2 > 0 OR c > 0, [(p.1, p.2)], []), if(c > 0, arrayMap(z -> (toInt64(z), toUInt64(0)), range(p.1 + {step_ns}, n, {step_ns})), [])), pts, arrayCumSum(arrayMap(p -> p.3, pts)), arrayPushBack(arrayPopFront(arrayMap(p -> p.1, pts)), 0))) AS samples\nFROM (\n  SELECT pattern, level, sum(cnt) AS total, arraySort(groupArray((ts_ns, cnt, delta))) AS pts\n  FROM (\n    SELECT pattern, level, point.1 AS ts_ns, sum(point.2) AS cnt, sum(point.3) AS delta\n    FROM (\n      SELECT pattern, level, arraySort(groupArray((bucket_ns, toUInt64(count)))) AS rows\n      FROM {patterns_table}\n      WHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list}) AND bucket_ns >= {start_ns} AND bucket_ns < {end_ns}\n      GROUP BY fingerprint, pattern, level\n    )\n    ARRAY JOIN arrayConcat(arrayMap(r -> (intDiv(r.1, {step_ns}) * {step_ns}, r.2, toInt64(0)), rows), arrayFlatten(arrayMap((a, b) -> if(b.1 - a.1 < if({step_ns} = 10000000000, 0, 3600000000000) AND intDiv(a.1, {step_ns}) * {step_ns} + {step_ns} < intDiv(b.1, {step_ns}) * {step_ns}, [(intDiv(a.1, {step_ns}) * {step_ns} + {step_ns}, toUInt64(0), toInt64(1)), (intDiv(b.1, {step_ns}) * {step_ns}, toUInt64(0), toInt64(-1))], []), arrayPopBack(rows), arrayPopFront(rows)))) AS point\n    GROUP BY pattern, level, ts_ns\n  )\n  GROUP BY pattern, level\n  ORDER BY total DESC, pattern ASC, level ASC\n  LIMIT {limit}\n)\nORDER BY total DESC, pattern ASC, level ASC"
     )
 }
 
@@ -1395,7 +1398,7 @@ pub fn metric_range(
     step_ns: u64,
     extra_predicates: &[CheckedFragment],
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let MetricSource { table, shape } = source;
     let (bucket_col, agg_expr) = (shape.bucket_col(), shape.agg_expr());
     let fp_list = fingerprints;
@@ -1410,7 +1413,7 @@ pub fn metric_range(
         end_ns,
     );
     let mut sql = format!(
-        "SELECT fingerprint, intDiv({bucket_col}, {step_ns}) * {step_ns} AS step, {agg_expr} AS n\nFROM {table}\n{prewhere}WHERE org_id = {t} AND fingerprint IN ({fp_list}) AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
+        "SELECT fingerprint, intDiv({bucket_col}, {step_ns}) * {step_ns} AS step, {agg_expr} AS n\nFROM {table}\n{prewhere}WHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list}) AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
     );
     for clause in extra_predicates {
         sql.push_str(" AND ");
@@ -1454,7 +1457,7 @@ pub fn metric_instant(
     extra_predicates: &[CheckedFragment],
     projection: ScanProjection,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let MetricSource { table, shape } = source;
     let (bucket_col, agg_expr) = (shape.bucket_col(), shape.agg_expr());
     let fp_list = fingerprints;
@@ -1470,7 +1473,7 @@ pub fn metric_instant(
     );
     let sm = projection.column_suffix();
     let mut sql = format!(
-        "SELECT fingerprint, {agg_expr} AS n{sm}\nFROM {table}\n{prewhere}WHERE org_id = {t} AND fingerprint IN ({fp_list}) AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
+        "SELECT fingerprint, {agg_expr} AS n{sm}\nFROM {table}\n{prewhere}WHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list}) AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
     );
     for clause in extra_predicates {
         sql.push_str(" AND ");
@@ -1598,7 +1601,7 @@ pub fn metric_raw_samples_with_rx(
     projection: ScanProjection,
     rx: Option<&CheckedFragment>,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let service_pred = samples_prewhere(
         services,
         fingerprints,
@@ -1613,7 +1616,7 @@ pub fn metric_raw_samples_with_rx(
     let sm = projection.column_suffix();
     let rx = rx_projection(rx);
     let mut sql = format!(
-        "SELECT fingerprint, timestamp_ns, body{sm}{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
+        "SELECT fingerprint, timestamp_ns, body{sm}{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in extra_predicates {
         sql.push_str("\n  AND ");
@@ -1685,7 +1688,7 @@ pub fn metric_raw_samples_sliding_with_rx(
     projection: ScanProjection,
     rx: Option<&CheckedFragment>,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let service_pred = samples_prewhere(
         services,
         fingerprints,
@@ -1700,7 +1703,7 @@ pub fn metric_raw_samples_sliding_with_rx(
     let sm = projection.column_suffix();
     let rx = rx_projection(rx);
     let mut sql = format!(
-        "SELECT fingerprint, timestamp_ns, body{sm}{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id IN ({t}) AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
+        "SELECT fingerprint, timestamp_ns, body{sm}{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id IN ({tenant_sql}) AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in extra_predicates {
         sql.push_str("\n  AND ");
@@ -1796,7 +1799,7 @@ pub fn metric_range_bucketed_with_regexp(
     projection: ScanProjection,
     regexp: Option<GroupExtraction<'_>>,
 ) -> Result<String, super::predicate::BucketGridRefusal> {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let MetricSource { table, shape } = source;
     let (bucket_col, agg_expr) = (shape.bucket_col(), shape.agg_expr());
     let BucketedScan {
@@ -1850,7 +1853,7 @@ pub fn metric_range_bucketed_with_regexp(
             lines.push(prewhere);
         }
         lines.push(format!(
-            "  WHERE org_id = {t} AND fingerprint IN ({fp_list})"
+            "  WHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})"
         ));
         lines.push(format!(
             "    AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
@@ -1867,7 +1870,7 @@ pub fn metric_range_bucketed_with_regexp(
         return Ok(lines.join("\n"));
     }
     let mut sql = format!(
-        "SELECT fingerprint, {bucket_sql} AS bucket_ns, {agg_expr} AS n{sm}\nFROM {table}\n{prewhere}WHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
+        "SELECT fingerprint, {bucket_sql} AS bucket_ns, {agg_expr} AS n{sm}\nFROM {table}\n{prewhere}WHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})\n  AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
     );
     for clause in extra_predicates {
         sql.push_str("\n  AND ");
@@ -1992,7 +1995,7 @@ pub fn metric_range_sliding_projected(
     projection: ScanProjection,
     regexp: Option<GroupExtraction<'_>>,
 ) -> Result<String, super::predicate::BucketGridRefusal> {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let MetricSource { table, shape } = source;
     if shape.bucket_col() != "timestamp_ns" {
         return Err(super::predicate::BucketGridRefusal::RollupSource);
@@ -2076,7 +2079,7 @@ pub fn metric_range_sliding_projected(
         lines.push(prewhere);
     }
     lines.push(format!(
-        "{inner}WHERE org_id = {t} AND fingerprint IN ({fp_list})"
+        "{inner}WHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})"
     ));
     lines.push(format!(
         "{filter}AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
@@ -2084,9 +2087,9 @@ pub fn metric_range_sliding_projected(
     for clause in extra_predicates {
         lines.push(format!("{filter}AND {}", clause.as_sql()));
     }
-    if let Some(x) = regexp {
+    if let Some(extraction) = regexp {
         lines.push("      )".to_string());
-        lines.extend(x.throw_line("      "));
+        lines.extend(extraction.throw_line("      "));
     }
     lines.extend([
         format!("      GROUP BY {key}, lo, hi"),
@@ -2151,7 +2154,7 @@ pub fn reduced_conversion_columns(conversion: UnwrapConversion) -> String {
                 .iter()
                 .map(|(u, _)| format!("'{u}'"))
                 .collect();
-            let (u, alt) = (
+            let (names, alt) = (
                 format!("[{}]", units.join(", ")),
                 REDUCED_DURATION_UNITS
                     .iter()
@@ -2159,7 +2162,7 @@ pub fn reduced_conversion_columns(conversion: UnwrapConversion) -> String {
                     .collect::<Vec<_>>()
                     .join("|"),
             );
-            let m = format!(
+            let factors = format!(
                 "[{}]",
                 REDUCED_DURATION_UNITS
                     .iter()
@@ -2167,7 +2170,7 @@ pub fn reduced_conversion_columns(conversion: UnwrapConversion) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            let p = format!(
+            let powers = format!(
                 "[{}]",
                 (0..=18)
                     .map(|i| format!("1e{i}"))
@@ -2176,15 +2179,15 @@ pub fn reduced_conversion_columns(conversion: UnwrapConversion) -> String {
             );
             format!(
                 "match(ut, '^[+-]?(([0-9]{{1,18}}([.][0-9]{{0,18}})?|[.][0-9]{{1,18}})({alt}))+$') AS ug, \
-                 arraySum(arrayMap(c -> toUInt128(toUInt64OrZero(c[1])) * toUInt128(transform(c[3], {u}, {m}, 0)) \
+                 arraySum(arrayMap(c -> toUInt128(toUInt64OrZero(c[1])) * toUInt128(transform(c[3], {names}, {factors}, 0)) \
                  + toUInt128(if(toUInt64OrZero(c[2]) = 0, 0, \
-                 toUInt64(toFloat64(toUInt64OrZero(c[2])) * (toFloat64(transform(c[3], {u}, {m}, 0)) / {p}[length(c[2]) + 1])))), \
+                 toUInt64(toFloat64(toUInt64OrZero(c[2])) * (toFloat64(transform(c[3], {names}, {factors}, 0)) / {powers}[length(c[2]) + 1])))), \
                  extractAllGroups(ut, '([0-9]*)(?:[.]([0-9]*))?({alt})'))) AS ua, \
                  toUInt8(multiIf(match(ut, '^[+-]?0$'), 0, ug AND ua <= 9223372036854775807, 0, \
                  NOT match(ut, '[0-9]') OR NOT match(ut, '^[+-]?[0-9.]') \
                  OR match(ut, '^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)$') \
                  OR (match(ut, '^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)[^0-9.]+$') \
-                 AND regexpExtract(ut, '([^0-9.]+)$', 1) NOT IN {u}), 1, 2)) AS us, \
+                 AND regexpExtract(ut, '([^0-9.]+)$', 1) NOT IN {names}), 1, 2)) AS us, \
                  if(us = 0 AND ug, if(startsWith(ut, '-'), -toInt64(ua), toInt64(ua)), toInt64(0)) AS ud, \
                  if(us = 0, toFloat64(intDiv(ud, toInt64(1000000000))) \
                  + toFloat64(ud % toInt64(1000000000)) / 1e9, 0.) AS uv"
@@ -2192,7 +2195,7 @@ pub fn reduced_conversion_columns(conversion: UnwrapConversion) -> String {
         }
         UnwrapConversion::Bytes => {
             let units = super::pipeline::BYTES_UNITS;
-            let b = format!(
+            let names = format!(
                 "[{}]",
                 units
                     .iter()
@@ -2200,7 +2203,7 @@ pub fn reduced_conversion_columns(conversion: UnwrapConversion) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            let f = format!(
+            let factors = format!(
                 "[{}]",
                 units
                     .iter()
@@ -2218,7 +2221,7 @@ pub fn reduced_conversion_columns(conversion: UnwrapConversion) -> String {
                 "lower(ut) AS ul, \
                  match(ul, '^([0-9]+[.]?[0-9]*|[.][0-9]+) *({alt})? *$') AS ug, \
                  regexpExtract(ul, '^([0-9]+[.]?[0-9]*|[.][0-9]+)', 1) AS un, \
-                 toFloat64OrNull(un) * transform(trimBoth(substring(ul, length(un) + 1)), {b}, {f}, 0.) AS up, \
+                 toFloat64OrNull(un) * transform(trimBoth(substring(ul, length(un) + 1)), {names}, {factors}, 0.) AS up, \
                  toUInt8(multiIf(ug AND up IS NOT NULL AND up < 18446744073709551616., 0, \
                  NOT match(ut, '[0-9]') OR NOT match(ut, '^[0-9.,]') \
                  OR match(ul, '^([0-9]+[.]?[0-9]*|[.][0-9]+) *[a-z]+ *$'), 1, 2)) AS us, \
@@ -2255,8 +2258,8 @@ pub fn reduced_parser_columns(
         metadata_holds_name,
     };
     let keep = matches!(value.mode, KeyMode::Keep(_));
-    let x = literal(&value.label);
-    let x = x.as_sql().to_string();
+    let label = literal(&value.label);
+    let label = label.as_sql().to_string();
     // A name of `pk` is left out where a stream label or, in keep mode, a
     // metadata entry of that name shadows the parser's value.
     let shown = |name: &str| -> String {
@@ -2295,7 +2298,7 @@ pub fn reduced_parser_columns(
             cols.push("toUInt8(1) AS kd".to_string());
             cols.push(format!("{empty_pk} AS pk"));
             (
-                format!("JSONExtractString(structured_metadata, {x})"),
+                format!("JSONExtractString(structured_metadata, {label})"),
                 "toUInt8(0)".to_string(),
                 None,
             )
@@ -2308,16 +2311,18 @@ pub fn reduced_parser_columns(
             let mut kd: Vec<String> = Vec::new();
             let mut items: Vec<String> = Vec::new();
             for (i, key) in names.iter().enumerate() {
-                let t = format!("l{i}");
+                let prefix = format!("l{i}");
                 cols.extend(json_value_reader(
                     ReaderColumns::Key(i),
                     std::slice::from_ref(&key.source),
                     *form,
                 )?);
-                kd.push(format!("({t}_str + {t}_int + {t}_absent) > 0"));
+                kd.push(format!(
+                    "({prefix}_str + {prefix}_int + {prefix}_absent) > 0"
+                ));
                 items.push(format!(
-                    "(toUInt8({t}_str + {t}_int = 1 AND {}), {}, if({t}_str = 1, \
-                         substring({t}_r, 2, length({t}_r) - 2), {t}_r))",
+                    "(toUInt8({prefix}_str + {prefix}_int = 1 AND {}), {}, if({prefix}_str = 1, \
+                         substring({prefix}_r, 2, length({prefix}_r) - 2), {prefix}_r))",
                     shown(&key.label),
                     literal(&key.source).as_sql()
                 ));
@@ -2391,10 +2396,10 @@ pub fn reduced_parser_columns(
                 "extractAll(body, {}) AS fs",
                 literal(LOGFMT_FIELD).as_sql()
             ));
-            let key_of = |f: &str| {
+            let key_of = |field: &str| {
                 format!(
-                    "concat(if(substring({f}, 1, 1) BETWEEN '0' AND '9', '_', ''), \
-                         translate(substringIndex({f}, '=', 1), {}, {}))",
+                    "concat(if(substring({field}, 1, 1) BETWEEN '0' AND '9', '_', ''), \
+                         translate(substringIndex({field}, '=', 1), {}, {}))",
                     literal(LOGFMT_KEY_PUNCTUATION).as_sql(),
                     literal(&"_".repeat(LOGFMT_KEY_PUNCTUATION.len())).as_sql()
                 )
@@ -2589,10 +2594,10 @@ pub fn metric_range_reduced(
             names.sort_unstable();
             let items: Vec<String> = names
                 .iter()
-                .map(|n| {
-                    let lit = literal(n);
+                .map(|name| {
+                    let lit = literal(name);
                     let read = format!("JSONExtractString(structured_metadata, {})", lit.as_sql());
-                    let fps = blank(n);
+                    let fps = blank(name);
                     let read = if fps.is_empty() {
                         read
                     } else {
@@ -2606,9 +2611,9 @@ pub fn metric_range_reduced(
         KeyMode::Drop(names) => {
             let terms: Vec<String> = names
                 .iter()
-                .map(|n| {
-                    let fps = blank(n);
-                    let lit = literal(n);
+                .map(|name| {
+                    let fps = blank(name);
+                    let lit = literal(name);
                     if fps.is_empty() {
                         format!("p.1 = {}", lit.as_sql())
                     } else {
@@ -2627,7 +2632,7 @@ pub fn metric_range_reduced(
         }
     };
     let has_h = !keys.hashes.is_empty();
-    let h = if has_h {
+    let hash_column = if has_h {
         let fps: Vec<FpLiteral> = keys.hashes.iter().map(|(fp, _)| *fp).collect();
         let hashes: Vec<String> = keys.hashes.iter().map(|(_, h)| h.to_string()).collect();
         format!(
@@ -2649,26 +2654,26 @@ pub fn metric_range_reduced(
             "sum(rn) AS n, groupArrayArray(rv) AS wv".to_string(),
         ),
         Op::MinOverTime | Op::MaxOverTime => {
-            let f = if value.reducer == Op::MinOverTime {
+            let function = if value.reducer == Op::MinOverTime {
                 "min"
             } else {
                 "max"
             };
             (
-                format!("count() AS rn, {f}(v) AS rm"),
-                format!("sum(rn) AS n, {f}(rm) AS m"),
+                format!("count() AS rn, {function}(v) AS rm"),
+                format!("sum(rn) AS n, {function}(rm) AS m"),
             )
         }
         Op::FirstOverTime | Op::LastOverTime => {
-            let f = if value.reducer == Op::FirstOverTime {
+            let function = if value.reducer == Op::FirstOverTime {
                 "min"
             } else {
                 "max"
             };
             let tuple = if has_h { "(t, h, v)" } else { "(t, v)" };
             (
-                format!("count() AS rn, {f}({tuple}) AS rm"),
-                format!("sum(rn) AS n, {f}(rm) AS m"),
+                format!("count() AS rn, {function}({tuple}) AS rm"),
+                format!("sum(rn) AS n, {function}(rm) AS m"),
             )
         }
         _ => {
@@ -2684,7 +2689,7 @@ pub fn metric_range_reduced(
         }
     };
     let zero = ("toInt64(0)", "toInt64(0)", "toFloat64(0)");
-    let (r, t1, t2, v1) = match value.reducer {
+    let (reduced, t1, t2, v1) = match value.reducer {
         Op::SumOverTime | Op::Rate => {
             (format!("arrayCumSum({sorted})[-1]"), zero.0, zero.1, zero.2)
         }
@@ -2716,13 +2721,13 @@ pub fn metric_range_reduced(
             "s[1]",
         ),
         Op::QuantileOverTime => {
-            let q = value.quantile.unwrap_or(0.0).clamp(0.0, 1.0);
+            let quantile = value.quantile.unwrap_or(0.0).clamp(0.0, 1.0);
             (
                 format!(
                     "(arraySort(wv) AS s)[(toUInt64(floor(reinterpretAsFloat64(toUInt64({})) \
                      * (length(s) - 1) AS rk)) AS lw) + 1] * (1 - (rk - floor(rk))) \
                      + s[toUInt64(ceil(rk)) + 1] * (rk - floor(rk))",
-                    q.to_bits()
+                    quantile.to_bits()
                 ),
                 zero.0,
                 zero.1,
@@ -2746,7 +2751,7 @@ pub fn metric_range_reduced(
     let lower_op = lower.sql_op();
     let mut lines: Vec<String> = vec![
         format!(
-            "SELECT c, kv, pk, e, toInt64({grid_start_ns} + k * {step_ns}) AS bucket_ns, n, {r} AS r, \
+            "SELECT c, kv, pk, e, toInt64({grid_start_ns} + k * {step_ns}) AS bucket_ns, n, {reduced} AS r, \
              {t1} AS t1, {t2} AS t2, {v1} AS v1"
         ),
         "FROM (".to_string(),
@@ -2754,7 +2759,7 @@ pub fn metric_range_reduced(
         "  FROM (".to_string(),
         format!("    WITH {class} AS c, {kv} AS kv,"),
         format!("         {lo} AS lo, {hi} AS hi, timestamp_ns AS t,"),
-        format!("         {columns}{h}"),
+        format!("         {columns}{hash_column}"),
         format!("    SELECT c, kv, pk, e, lo, hi, {run}"),
         format!("    FROM {table}"),
     ];
@@ -3014,9 +3019,9 @@ pub fn metric_range_rollup(
     res_ns: i64,
 ) -> Result<String, super::predicate::BucketGridRefusal> {
     use super::predicate::BucketGridRefusal;
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let MetricSource { table, shape } = source;
-    let m = match shape {
+    let amount = match shape {
         MetricShape::RollupCount => "sum(lines)",
         MetricShape::RollupBytes => "sum(line_bytes)",
         MetricShape::RawCount | MetricShape::RawBytes => {
@@ -3063,14 +3068,14 @@ pub fn metric_range_rollup(
         "      SELECT fingerprint,".to_string(),
         format!("             {lo} AS lo,"),
         format!("             {hi} AS hi,"),
-        format!("             {m} AS m, sum(lines) AS c"),
+        format!("             {amount} AS m, sum(lines) AS c"),
         format!("      FROM {table}"),
         format!("      ARRAY JOIN [bucket_ns + {res_ns}, bucket_ns] AS timestamp_ns,"),
         "                 [toInt64(count) - toInt64(count_at), toInt64(count_at)] AS lines,"
             .to_string(),
         "                 [toInt64(bytes) - toInt64(bytes_at), toInt64(bytes_at)] AS line_bytes"
             .to_string(),
-        format!("      WHERE org_id = {t} AND fingerprint IN ({fp_list})"),
+        format!("      WHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})"),
         format!("        AND bucket_ns >= {start_ns} AND bucket_ns <= {end_ns}"),
         format!("        AND lines > 0 AND timestamp_ns > {start_ns} AND timestamp_ns <= {end_ns}"),
         "      GROUP BY fingerprint, lo, hi".to_string(),
@@ -3146,7 +3151,7 @@ pub fn tail_first_lines(
     fingerprints: StreamSet<'_>,
     window: TimeWindow,
 ) -> String {
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     // The read's lower-bound operator, decided once for `WHERE` and `PREWHERE`.
     let lower_op = ">";
     let service_pred = samples_prewhere(
@@ -3160,7 +3165,7 @@ pub fn tail_first_lines(
     let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     format!(
-        "SELECT fingerprint, min(timestamp_ns) AS first_ns\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}\nGROUP BY fingerprint"
+        "SELECT fingerprint, min(timestamp_ns) AS first_ns\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {tenant_sql} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}\nGROUP BY fingerprint"
     )
 }
 
@@ -3198,14 +3203,14 @@ pub fn metric_instant_sum_one_statement(
     extra_predicates: &[CheckedFragment],
 ) -> String {
     debug_assert_eq!(source.table(), samples_table);
-    let t = tenant.sql_literal();
+    let tenant_sql = tenant.sql_literal();
     let agg_expr = source.shape().agg_expr();
     let TimeWindow { start_ns, end_ns } = window;
     let lower_op = lower.sql_op();
     let mut sql = format!(
-        "SELECT count() AS c, {agg_expr} AS n\nFROM {samples_table}\nWHERE org_id = {t}\n  \
+        "SELECT count() AS c, {agg_expr} AS n\nFROM {samples_table}\nWHERE org_id = {tenant_sql}\n  \
          AND (service, fingerprint) GLOBAL IN (\n    SELECT service, fingerprint FROM \
-         {streams_table}\n    WHERE org_id = {t} AND fingerprint GLOBAL IN (\n{stage1_sql}))\n  \
+         {streams_table}\n    WHERE org_id = {tenant_sql} AND fingerprint GLOBAL IN (\n{stage1_sql}))\n  \
          AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in extra_predicates {
@@ -3421,11 +3426,11 @@ mod tests {
     /// The sealed source hands back exactly what it was built from.
     #[test]
     fn metric_source_new_is_the_only_way_in_and_reads_back_its_shape() {
-        let s = MetricSource::new("log_metrics_5s", MetricShape::RollupBytes);
-        assert_eq!(s.table(), "log_metrics_5s");
-        assert_eq!(s.shape(), MetricShape::RollupBytes);
-        assert_eq!(s.shape().bucket_col(), "bucket_ns");
-        assert_eq!(s.shape().agg_expr(), "sum(bytes)");
+        let source = MetricSource::new("log_metrics_5s", MetricShape::RollupBytes);
+        assert_eq!(source.table(), "log_metrics_5s");
+        assert_eq!(source.shape(), MetricShape::RollupBytes);
+        assert_eq!(source.shape().bucket_col(), "bucket_ns");
+        assert_eq!(source.shape().agg_expr(), "sum(bytes)");
     }
 
     #[test]
@@ -3603,10 +3608,16 @@ mod tests {
     /// the bucket CONTAINING `start_ns`.
     #[test]
     fn activity_lower_bucket_ns_floors_to_the_containing_bucket() {
-        const B: i64 = 100 * RES_5S as i64;
-        assert_eq!(activity_lower_bucket_ns(B + 1_000_000_000, RES_5S), B);
-        assert_eq!(activity_lower_bucket_ns(B, RES_5S), B);
-        assert_eq!(activity_lower_bucket_ns(B - 1, RES_5S), B - RES_5S as i64);
+        const BUCKET: i64 = 100 * RES_5S as i64;
+        assert_eq!(
+            activity_lower_bucket_ns(BUCKET + 1_000_000_000, RES_5S),
+            BUCKET
+        );
+        assert_eq!(activity_lower_bucket_ns(BUCKET, RES_5S), BUCKET);
+        assert_eq!(
+            activity_lower_bucket_ns(BUCKET - 1, RES_5S),
+            BUCKET - RES_5S as i64
+        );
         // Floor, not truncation-toward-zero: `-1 / 5e9` is `0` in Rust's
         // integer division and would round a pre-epoch bound UP.
         assert_eq!(activity_lower_bucket_ns(-1, RES_5S), -(RES_5S as i64));
@@ -3653,19 +3664,19 @@ mod tests {
     /// floor (a sample at `B + 1s` lives in bucket `B`).
     #[test]
     fn active_fingerprints_lower_bound_is_the_containing_bucket_not_the_request_start() {
-        let b = 1_751_328_000_000_000_000_i64;
+        let bucket = 1_751_328_000_000_000_000_i64;
         let sql = active_fingerprints(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_metrics_5s",
             ActivityScope::All,
             TimeWindow {
-                start_ns: b + 1_000_000_000,
-                end_ns: b + 4_000_000_000,
+                start_ns: bucket + 1_000_000_000,
+                end_ns: bucket + 4_000_000_000,
             },
             RES_5S,
         );
         assert!(
-            sql.contains(&format!("bucket_ns >= {b} AND")),
+            sql.contains(&format!("bucket_ns >= {bucket} AND")),
             "lower bound must floor to the containing bucket: {sql}"
         );
     }
@@ -4759,8 +4770,8 @@ mod tests {
     #[test]
     fn metric_raw_samples_is_byte_exact_over_projection_lower_bound_service_count_and_predicate_presence()
      {
-        let f = W0Fixtures::new();
-        let rendered: Vec<String> = f
+        let fixtures = W0Fixtures::new();
+        let rendered: Vec<String> = fixtures
             .scan_axes()
             .into_iter()
             .map(|(projection, lower, services, predicates)| {
@@ -4768,8 +4779,8 @@ mod tests {
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     "log_samples",
                     services,
-                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                    f.window,
+                    crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                    fixtures.window,
                     lower,
                     predicates,
                     projection,
@@ -4784,8 +4795,8 @@ mod tests {
     /// builder, whose `ORDER BY` is the physical primary key.
     #[test]
     fn metric_raw_samples_sliding_is_byte_exact_over_the_same_four_axes() {
-        let f = W0Fixtures::new();
-        let rendered: Vec<String> = f
+        let fixtures = W0Fixtures::new();
+        let rendered: Vec<String> = fixtures
             .scan_axes()
             .into_iter()
             .map(|(projection, lower, services, predicates)| {
@@ -4793,8 +4804,8 @@ mod tests {
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     "log_samples",
                     services,
-                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                    f.window,
+                    crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                    fixtures.window,
                     lower,
                     predicates,
                     projection,
@@ -4809,10 +4820,10 @@ mod tests {
     /// {a plain key, a key needing escaping}.
     #[test]
     fn probe_is_byte_exact_over_month_count_and_key_escaping() {
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let mut rendered = Vec::new();
-        for months in [&f.one_month, &f.two_months] {
-            for key in [&f.plain_key, &f.escaped_key] {
+        for months in [&fixtures.one_month, &fixtures.two_months] {
+            for key in [&fixtures.plain_key, &fixtures.escaped_key] {
                 rendered.push(probe(
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     "log_streams_idx",
@@ -4977,7 +4988,7 @@ mod tests {
     /// column.
     #[test]
     fn metric_range_bucketed_is_byte_exact_over_projection_shape_bound_services_and_predicate() {
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let mut rendered: Vec<String> = Vec::new();
         for projection in [ScanProjection::Lean, ScanProjection::WithStructuredMetadata] {
             for shape in [MetricShape::RawCount, MetricShape::RawBytes] {
@@ -4989,10 +5000,10 @@ mod tests {
                             &pulsus_model::Tenant::from_header(None, false)
                                 .expect("the empty tenant"),
                             MetricSource::new("log_samples", shape),
-                            &f.one_service,
-                            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+                            &fixtures.one_service,
+                            crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
                             scan,
-                            &f.no_predicate,
+                            &fixtures.no_predicate,
                             projection,
                         )
                         .expect("a renderable grid"),
@@ -5001,16 +5012,16 @@ mod tests {
             }
         }
         for (services, predicates) in [
-            (&f.three_services, &f.no_predicate),
-            (&f.one_service, &f.one_predicate),
-            (&f.no_service, &f.no_predicate),
+            (&fixtures.three_services, &fixtures.no_predicate),
+            (&fixtures.one_service, &fixtures.one_predicate),
+            (&fixtures.no_service, &fixtures.no_predicate),
         ] {
             rendered.push(
                 metric_range_bucketed(
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     MetricSource::new("log_samples", MetricShape::RawCount),
                     services,
-                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+                    crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
                     BUCKETED_SCAN,
                     predicates,
                     ScanProjection::WithStructuredMetadata,
@@ -5045,7 +5056,7 @@ mod tests {
     /// step above `lo_ns` and the two anchors render different text.
     #[test]
     fn the_bucket_anchor_is_the_emit_grid_not_the_widened_scan_start() {
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let grid_start_ns = 1_700_000_000_000_000_000i64;
         let step_ns = 60_000_000_000i64;
         let range_ns = 30_000_000_000i64;
@@ -5057,8 +5068,8 @@ mod tests {
             metric_range_bucketed(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 MetricSource::new("log_samples", MetricShape::RawCount),
-                &f.one_service,
-                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+                &fixtures.one_service,
+                crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
                 BucketedScan {
                     window: TimeWindow {
                         start_ns: scan_start_ns,
@@ -5068,7 +5079,7 @@ mod tests {
                     lo_ns: lo,
                     step_ns,
                 },
-                &f.no_predicate,
+                &fixtures.no_predicate,
                 ScanProjection::WithStructuredMetadata,
             )
             .expect("a renderable grid")
@@ -5136,14 +5147,14 @@ mod tests {
     /// renders them. Four statements, all distinct.
     #[test]
     fn metric_range_sliding_is_byte_exact() {
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let render =
             |shape: MetricShape, services: &[CheckedLiteral], predicates: &[CheckedFragment]| {
                 metric_range_sliding(
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     MetricSource::new("log_samples", shape),
                     services,
-                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+                    crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
                     SLIDING_SCAN,
                     predicates,
                 )
@@ -5165,22 +5176,38 @@ mod tests {
         let cases = [
             (
                 "count",
-                render(MetricShape::RawCount, &f.one_service, &f.no_predicate),
+                render(
+                    MetricShape::RawCount,
+                    &fixtures.one_service,
+                    &fixtures.no_predicate,
+                ),
                 count,
             ),
             (
                 "bytes",
-                render(MetricShape::RawBytes, &f.one_service, &f.no_predicate),
+                render(
+                    MetricShape::RawBytes,
+                    &fixtures.one_service,
+                    &fixtures.no_predicate,
+                ),
                 bytes,
             ),
             (
                 "three services",
-                render(MetricShape::RawCount, &f.three_services, &f.no_predicate),
+                render(
+                    MetricShape::RawCount,
+                    &fixtures.three_services,
+                    &fixtures.no_predicate,
+                ),
                 three,
             ),
             (
                 "one predicate",
-                render(MetricShape::RawCount, &f.one_service, &f.one_predicate),
+                render(
+                    MetricShape::RawCount,
+                    &fixtures.one_service,
+                    &fixtures.one_predicate,
+                ),
                 with_predicate,
             ),
         ];
@@ -5201,17 +5228,17 @@ mod tests {
     /// is `'' AS structured_metadata` in the `SELECT` list and nowhere else.
     #[test]
     fn the_blank_projection_statements_are_byte_exact() {
-        let f = W0Fixtures::new();
-        let t = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let fixtures = W0Fixtures::new();
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
         let raw = MetricSource::new("log_samples", MetricShape::RawCount);
         let instant = metric_instant(
-            &t,
+            &tenant,
             raw,
-            &f.one_service,
-            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-            f.window,
+            &fixtures.one_service,
+            crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+            fixtures.window,
             ScanLowerBound::Exclusive,
-            &f.one_predicate,
+            &fixtures.one_predicate,
             ScanProjection::MetadataBlank,
         );
         assert_eq!(
@@ -5227,12 +5254,12 @@ mod tests {
             "the blank instant statement"
         );
         let bucketed = metric_range_bucketed(
-            &t,
+            &tenant,
             raw,
-            &f.one_service,
-            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+            &fixtures.one_service,
+            crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
             BUCKETED_SCAN,
-            &f.one_predicate,
+            &fixtures.one_predicate,
             ScanProjection::MetadataBlank,
         )
         .expect("a renderable grid");
@@ -5251,12 +5278,12 @@ mod tests {
             "the blank bucketed statement"
         );
         let sliding = metric_range_sliding_projected(
-            &t,
+            &tenant,
             raw,
-            &f.one_service,
-            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+            &fixtures.one_service,
+            crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
             SLIDING_SCAN,
-            &f.one_predicate,
+            &fixtures.one_predicate,
             ScanProjection::MetadataBlank,
             None,
         )
@@ -5299,12 +5326,12 @@ mod tests {
         // projected one under `WithStructuredMetadata` is it.
         assert_eq!(
             metric_range_sliding_projected(
-                &t,
+                &tenant,
                 raw,
-                &f.one_service,
-                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+                &fixtures.one_service,
+                crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
                 SLIDING_SCAN,
-                &f.no_predicate,
+                &fixtures.no_predicate,
                 ScanProjection::WithStructuredMetadata,
                 None,
             )
@@ -5322,20 +5349,20 @@ mod tests {
     #[test]
     fn an_unrenderable_bucket_grid_refuses_rather_than_wrapping() {
         use crate::logql::predicate::BucketGridRefusal;
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let render = |lo_ns: i64, step_ns: i64, start_ns: i64, end_ns: i64| {
             metric_range_bucketed(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 MetricSource::new("log_samples", MetricShape::RawCount),
-                &f.one_service,
-                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+                &fixtures.one_service,
+                crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
                 BucketedScan {
                     window: TimeWindow { start_ns, end_ns },
                     lower: ScanLowerBound::Exclusive,
                     lo_ns,
                     step_ns,
                 },
-                &f.no_predicate,
+                &fixtures.no_predicate,
                 ScanProjection::WithStructuredMetadata,
             )
         };
@@ -5398,12 +5425,12 @@ mod tests {
         use crate::logql::rows::MetricRangeBucketRow;
         use pulsus_clickhouse::Row;
 
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let sql = metric_range_bucketed(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             MetricSource::new("log_samples", MetricShape::RawCount),
-            &f.one_service,
-            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
+            &fixtures.one_service,
+            crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
             BucketedScan {
                 window: TimeWindow {
                     start_ns: 1_699_999_940_000_000_000,
@@ -5413,7 +5440,7 @@ mod tests {
                 lo_ns: 1_699_999_940_000_000_000,
                 step_ns: 60_000_000_000,
             },
-            &f.no_predicate,
+            &fixtures.no_predicate,
             ScanProjection::WithStructuredMetadata,
         )
         .expect("an ordinary grid renders");
@@ -5430,8 +5457,8 @@ mod tests {
         let mut items: Vec<&str> = Vec::new();
         let mut depth = 0usize;
         let mut start = 0usize;
-        for (i, c) in select.char_indices() {
-            match c {
+        for (i, character) in select.char_indices() {
+            match character {
                 '(' => depth += 1,
                 ')' => depth -= 1,
                 ',' if depth == 0 => {
@@ -5464,15 +5491,15 @@ mod tests {
     /// keeps the read in key order.
     #[test]
     fn the_log_scan_leads_with_the_ordered_tenant_term() {
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let sql = metric_raw_samples_sliding_with_rx(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
-            &f.one_service,
-            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-            f.window,
+            &fixtures.one_service,
+            crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+            fixtures.window,
             ScanLowerBound::Exclusive,
-            &f.one_predicate,
+            &fixtures.one_predicate,
             ScanProjection::WithStructuredMetadata,
             None,
         );
@@ -5485,7 +5512,7 @@ mod tests {
     #[test]
     fn the_regexp_column_is_added_only_when_asked() {
         use crate::logql::predicate::regexp_captures_column;
-        let f = W0Fixtures::new();
+        let fixtures = W0Fixtures::new();
         let one = regexp_captures_column(&[super::super::pipeline::RxSource::Regexp(
             r"(?P<a>x)".to_string(),
         )])
@@ -5508,10 +5535,10 @@ mod tests {
                     stage3_with_rx(
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
-                        &f.one_service,
-                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                        f.window,
-                        &f.one_predicate,
+                        &fixtures.one_service,
+                        crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                        fixtures.window,
+                        &fixtures.one_predicate,
                         Direction::Backward,
                         100,
                         rx,
@@ -5524,12 +5551,12 @@ mod tests {
                     stage3_keyset_with_rx(
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
-                        &f.one_service,
-                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                        f.window,
+                        &fixtures.one_service,
+                        crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                        fixtures.window,
                         KeysetLower::First,
                         Direction::Forward,
-                        &f.one_predicate,
+                        &fixtures.one_predicate,
                         100,
                         rx,
                     )
@@ -5541,11 +5568,11 @@ mod tests {
                     metric_raw_samples_with_rx(
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
-                        &f.one_service,
-                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                        f.window,
+                        &fixtures.one_service,
+                        crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                        fixtures.window,
                         ScanLowerBound::Exclusive,
-                        &f.one_predicate,
+                        &fixtures.one_predicate,
                         ScanProjection::WithStructuredMetadata,
                         rx,
                     )
@@ -5557,11 +5584,11 @@ mod tests {
                     metric_raw_samples_sliding_with_rx(
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
-                        &f.one_service,
-                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                        f.window,
+                        &fixtures.one_service,
+                        crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                        fixtures.window,
                         ScanLowerBound::Exclusive,
-                        &f.one_predicate,
+                        &fixtures.one_predicate,
                         ScanProjection::WithStructuredMetadata,
                         rx,
                     )
@@ -5572,42 +5599,42 @@ mod tests {
             stage3(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
-                &f.one_service,
-                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                f.window,
-                &f.one_predicate,
+                &fixtures.one_service,
+                crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                fixtures.window,
+                &fixtures.one_predicate,
                 Direction::Backward,
                 100,
             ),
             stage3_keyset(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
-                &f.one_service,
-                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                f.window,
+                &fixtures.one_service,
+                crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                fixtures.window,
                 KeysetLower::First,
                 Direction::Forward,
-                &f.one_predicate,
+                &fixtures.one_predicate,
                 100,
             ),
             metric_raw_samples(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
-                &f.one_service,
-                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                f.window,
+                &fixtures.one_service,
+                crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                fixtures.window,
                 ScanLowerBound::Exclusive,
-                &f.one_predicate,
+                &fixtures.one_predicate,
                 ScanProjection::WithStructuredMetadata,
             ),
             metric_raw_samples_sliding(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
-                &f.one_service,
-                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
-                f.window,
+                &fixtures.one_service,
+                crate::logql::sql::StreamSet::Listed(&fixtures.fingerprints),
+                fixtures.window,
                 ScanLowerBound::Exclusive,
-                &f.one_predicate,
+                &fixtures.one_predicate,
                 ScanProjection::WithStructuredMetadata,
             ),
         ];
@@ -5942,7 +5969,7 @@ mod tests {
     /// builders over both of their forms.
     #[test]
     fn every_log_table_read_carries_the_tenant() {
-        let t = pulsus_model::Tenant::from_header(
+        let tenant = pulsus_model::Tenant::from_header(
             Some(&http::HeaderValue::from_static("tenant-q")),
             false,
         )
@@ -6008,28 +6035,28 @@ mod tests {
             (
                 "stage1",
                 "log_streams_idx",
-                stage1(&t, "log_streams_idx", &months, &pos, &[]),
+                stage1(&tenant, "log_streams_idx", &months, &pos, &[]),
             ),
             (
                 "stage1, a negative branch",
                 "log_streams_idx",
-                stage1(&t, "log_streams_idx", &months, &pos, &neg),
+                stage1(&tenant, "log_streams_idx", &months, &pos, &neg),
             ),
             (
                 "probe",
                 "log_streams_idx",
-                probe(&t, "log_streams_idx", &months, &literal("app")),
+                probe(&tenant, "log_streams_idx", &months, &literal("app")),
             ),
             (
                 "label_names",
                 "log_streams_idx",
-                label_names(&t, "log_streams_idx", &months, &tenant_scope, 100_001),
+                label_names(&tenant, "log_streams_idx", &months, &tenant_scope, 100_001),
             ),
             (
                 "label_values",
                 "log_streams_idx",
                 label_values(
-                    &t,
+                    &tenant,
                     "log_streams_idx",
                     &months,
                     &literal("app"),
@@ -6040,18 +6067,24 @@ mod tests {
             (
                 "detected_labels",
                 "log_streams_idx",
-                detected_labels(&t, "log_streams_idx", &months, &tenant_scope, 100_001),
+                detected_labels(&tenant, "log_streams_idx", &months, &tenant_scope, 100_001),
             ),
             (
                 "active_fingerprints, unscoped",
                 "log_metrics_5s",
-                active_fingerprints(&t, "log_metrics_5s", ActivityScope::All, window, RES_5S),
+                active_fingerprints(
+                    &tenant,
+                    "log_metrics_5s",
+                    ActivityScope::All,
+                    window,
+                    RES_5S,
+                ),
             ),
             (
                 "active_fingerprints, scoped",
                 "log_metrics_5s",
                 active_fingerprints(
-                    &t,
+                    &tenant,
                     "log_metrics_5s",
                     ActivityScope::Listed(crate::logql::sql::StreamSet::Listed(&fps)),
                     window,
@@ -6062,7 +6095,7 @@ mod tests {
                 "stage2",
                 "log_streams",
                 stage2(
-                    &t,
+                    &tenant,
                     "log_streams",
                     crate::logql::sql::StreamSet::Listed(&fps),
                 ),
@@ -6071,7 +6104,7 @@ mod tests {
                 "stage3",
                 "log_samples",
                 stage3(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6085,7 +6118,7 @@ mod tests {
                 "stage3_with_rx",
                 "log_samples",
                 stage3_with_rx(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6100,7 +6133,7 @@ mod tests {
                 "stage3_keyset",
                 "log_samples",
                 stage3_keyset(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6115,7 +6148,7 @@ mod tests {
                 "stage3_keyset_with_rx",
                 "log_samples",
                 stage3_keyset_with_rx(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6131,7 +6164,7 @@ mod tests {
                 "log_stats_rollup",
                 "log_metrics_5s",
                 log_stats_rollup(
-                    &t,
+                    &tenant,
                     "log_metrics_5s",
                     crate::logql::sql::StreamSet::Listed(&fps),
                     window,
@@ -6141,7 +6174,7 @@ mod tests {
                 "log_stats_raw",
                 "log_samples",
                 log_stats_raw(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6153,7 +6186,7 @@ mod tests {
                 "log_volume_rollup",
                 "log_metrics_5s",
                 log_volume_rollup(
-                    &t,
+                    &tenant,
                     "log_metrics_5s",
                     crate::logql::sql::StreamSet::Listed(&fps),
                     window,
@@ -6163,7 +6196,7 @@ mod tests {
                 "log_patterns_read",
                 "log_patterns",
                 log_patterns_read(
-                    &t,
+                    &tenant,
                     "log_patterns",
                     crate::logql::sql::StreamSet::Listed(&fps),
                     window,
@@ -6174,7 +6207,7 @@ mod tests {
                 "metric_range, rollup",
                 "log_metrics_5s",
                 metric_range(
-                    &t,
+                    &tenant,
                     rollup,
                     &[],
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6188,7 +6221,7 @@ mod tests {
                 "metric_range, raw",
                 "log_samples",
                 metric_range(
-                    &t,
+                    &tenant,
                     raw,
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6202,7 +6235,7 @@ mod tests {
                 "metric_instant",
                 "log_samples",
                 metric_instant(
-                    &t,
+                    &tenant,
                     raw,
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6216,7 +6249,7 @@ mod tests {
                 "metric_raw_samples",
                 "log_samples",
                 metric_raw_samples(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6230,7 +6263,7 @@ mod tests {
                 "metric_raw_samples_with_rx",
                 "log_samples",
                 metric_raw_samples_with_rx(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6245,7 +6278,7 @@ mod tests {
                 "metric_raw_samples_sliding",
                 "log_samples",
                 metric_raw_samples_sliding(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6259,7 +6292,7 @@ mod tests {
                 "metric_raw_samples_sliding_with_rx",
                 "log_samples",
                 metric_raw_samples_sliding_with_rx(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6274,7 +6307,7 @@ mod tests {
                 "metric_range_bucketed",
                 "log_metrics_5s",
                 metric_range_bucketed(
-                    &t,
+                    &tenant,
                     rollup,
                     &[],
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6288,7 +6321,7 @@ mod tests {
                 "metric_range_bucketed_with_regexp, no stage",
                 "log_samples",
                 metric_range_bucketed_with_regexp(
-                    &t,
+                    &tenant,
                     raw,
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6303,7 +6336,7 @@ mod tests {
                 "metric_range_bucketed_with_regexp, a regexp stage",
                 "log_samples",
                 metric_range_bucketed_with_regexp(
-                    &t,
+                    &tenant,
                     raw,
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6318,7 +6351,7 @@ mod tests {
                 "metric_range_sliding",
                 "log_samples",
                 metric_range_sliding(
-                    &t,
+                    &tenant,
                     raw,
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6331,7 +6364,7 @@ mod tests {
                 "metric_range_sliding_with_regexp, no stage",
                 "log_samples",
                 metric_range_sliding_with_regexp(
-                    &t,
+                    &tenant,
                     raw,
                     &[],
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6345,7 +6378,7 @@ mod tests {
                 "metric_range_sliding_with_regexp, a regexp stage",
                 "log_samples",
                 metric_range_sliding_with_regexp(
-                    &t,
+                    &tenant,
                     raw,
                     &services,
                     crate::logql::sql::StreamSet::Listed(&fps),
@@ -6359,7 +6392,7 @@ mod tests {
                 "metric_range_reduced",
                 "log_samples",
                 metric_range_reduced(
-                    &t,
+                    &tenant,
                     "log_samples",
                     &reduced,
                     &ReducedKeyColumns::default(),
@@ -6392,14 +6425,14 @@ mod tests {
         let open = "GLOBAL IN (";
         let start = sql.find(open)? + open.len();
         let mut depth = 1usize;
-        for (k, c) in sql[start..].char_indices() {
-            match c {
+        for (offset, character) in sql[start..].char_indices() {
+            match character {
                 '(' => depth += 1,
                 ')' => {
                     depth -= 1;
                     if depth == 0 {
-                        let inner = &sql[start..start + k];
-                        let outer = format!("{}{}", &sql[..start], &sql[start + k..]);
+                        let inner = &sql[start..start + offset];
+                        let outer = format!("{}{}", &sql[..start], &sql[start + offset..]);
                         return Some((outer, inner));
                     }
                 }
@@ -6416,7 +6449,7 @@ mod tests {
         use crate::logql::predicate::BucketGridRefusal;
         use pulsus_model::Fingerprint;
         let header = http::HeaderValue::from_static("t1");
-        let t = Tenant::from_header(Some(&header), false).expect("tenant");
+        let tenant = Tenant::from_header(Some(&header), false).expect("tenant");
         let fps = [Fingerprint::from_raw(7).sql_literal()];
         let scan = |grid_start_ns: i64, step_ns: i64, range_ns: i64, lower| SlidingScan {
             window: TimeWindow {
@@ -6437,7 +6470,7 @@ mod tests {
         let count = MetricSource::new("log_metrics_5s", MetricShape::RollupCount);
         let bytes = MetricSource::new("log_metrics_5s", MetricShape::RollupBytes);
         let sql = metric_range_rollup(
-            &t,
+            &tenant,
             count,
             crate::logql::sql::StreamSet::Listed(&fps),
             ok,
@@ -6446,7 +6479,7 @@ mod tests {
         .expect("renders");
         assert_eq!(sql, ROLLUP_COUNT_STATEMENT.join("\n"));
         let sql = metric_range_rollup(
-            &t,
+            &tenant,
             bytes,
             crate::logql::sql::StreamSet::Listed(&fps),
             ok,
@@ -6505,7 +6538,7 @@ mod tests {
         ] {
             assert_eq!(
                 metric_range_rollup(
-                    &t,
+                    &tenant,
                     source,
                     crate::logql::sql::StreamSet::Listed(&fps),
                     scan,

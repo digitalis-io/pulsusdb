@@ -62,12 +62,18 @@ impl IpMatcher {
                 .map_err(|_| IpMatchErr::InvalidAddr(spec.to_string()))?
             {
                 IpAddr::V4(a) => {
-                    let n = u32::from(a);
-                    Ok(IpMatcher::V4 { start: n, end: n })
+                    let number = u32::from(a);
+                    Ok(IpMatcher::V4 {
+                        start: number,
+                        end: number,
+                    })
                 }
                 IpAddr::V6(a) => {
-                    let n = u128::from(a);
-                    Ok(IpMatcher::V6 { start: n, end: n })
+                    let number = u128::from(a);
+                    Ok(IpMatcher::V6 {
+                        start: number,
+                        end: number,
+                    })
                 }
             }
         }
@@ -118,26 +124,26 @@ impl IpMatcher {
     }
 
     fn parse_range(spec: &str, start: &str, end: &str) -> Result<Self, IpMatchErr> {
-        let s = start
+        let first = start
             .parse::<IpAddr>()
             .map_err(|_| IpMatchErr::InvalidAddr(spec.to_string()))?;
-        let e = end
+        let last = end
             .parse::<IpAddr>()
             .map_err(|_| IpMatchErr::InvalidAddr(spec.to_string()))?;
-        match (s, e) {
+        match (first, last) {
             (IpAddr::V4(s), IpAddr::V4(e)) => {
-                let (s, e) = (u32::from(s), u32::from(e));
-                if s > e {
+                let (start, end) = (u32::from(s), u32::from(e));
+                if start > end {
                     return Err(IpMatchErr::ReversedRange(spec.to_string()));
                 }
-                Ok(IpMatcher::V4 { start: s, end: e })
+                Ok(IpMatcher::V4 { start, end })
             }
             (IpAddr::V6(s), IpAddr::V6(e)) => {
-                let (s, e) = (u128::from(s), u128::from(e));
-                if s > e {
+                let (start, end) = (u128::from(s), u128::from(e));
+                if start > end {
                     return Err(IpMatchErr::ReversedRange(spec.to_string()));
                 }
-                Ok(IpMatcher::V6 { start: s, end: e })
+                Ok(IpMatcher::V6 { start, end })
             }
             _ => Err(IpMatchErr::MixedFamily(spec.to_string())),
         }
@@ -149,24 +155,55 @@ impl IpMatcher {
     pub(crate) fn contains(&self, addr: &IpAddr) -> bool {
         match (self, addr) {
             (IpMatcher::V4 { start, end }, IpAddr::V4(a)) => {
-                let n = u32::from(*a);
-                *start <= n && n <= *end
+                let number = u32::from(*a);
+                *start <= number && number <= *end
             }
             (IpMatcher::V6 { start, end }, IpAddr::V6(a)) => {
-                let n = u128::from(*a);
-                *start <= n && n <= *end
+                let number = u128::from(*a);
+                *start <= number && number <= *end
             }
             _ => false,
         }
     }
+
+    /// The family, 4 or 6, and the first and the last address of the range
+    /// (issue #873).
+    pub(crate) fn family_and_ends(&self) -> (u8, IpAddr, IpAddr) {
+        match self {
+            IpMatcher::V4 { start, end } => (
+                4,
+                Ipv4Addr::from(*start).into(),
+                Ipv4Addr::from(*end).into(),
+            ),
+            IpMatcher::V6 { start, end } => (
+                6,
+                Ipv6Addr::from(*start).into(),
+                Ipv6Addr::from(*end).into(),
+            ),
+        }
+    }
+
+    /// The pattern of what may be an address of this family in a line.
+    pub(crate) fn candidates(&self) -> &'static str {
+        match self {
+            IpMatcher::V4 { .. } => IPV4_CANDIDATES,
+            IpMatcher::V6 { .. } => IPV6_CANDIDATES,
+        }
+    }
 }
+
+/// What may be an IPv4 address in a line, for the reader and for the
+/// database (issue #873).
+const IPV4_CANDIDATES: &str = "[0-9]{1,3}(?:[.][0-9]{1,3}){3}";
+/// The same for IPv6.
+const IPV6_CANDIDATES: &str = "[A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,}";
 
 /// The IPv4 candidate extractor (`a.b.c.d` dotted quads). Each match is then
 /// validated by `std::net` — an out-of-range octet like `999.1.1.1` simply
 /// fails to parse and is skipped.
 fn ipv4_candidate_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}").expect("static ipv4 regex"))
+    RE.get_or_init(|| Regex::new(IPV4_CANDIDATES).expect("static ipv4 regex"))
 }
 
 /// A permissive IPv6 candidate extractor: a maximal (greedy) run of hex
@@ -185,9 +222,7 @@ fn ipv4_candidate_re() -> &'static Regex {
 /// at `]`, so the port never enters the candidate and only the host matches.
 fn ipv6_candidate_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"[A-Fa-f0-9]{0,4}(?::[A-Fa-f0-9]{0,4}){2,}").expect("static ipv6 regex")
-    })
+    RE.get_or_init(|| Regex::new(IPV6_CANDIDATES).expect("static ipv6 regex"))
 }
 
 /// Scans `line` for any address (of the matcher's family) that satisfies
@@ -196,13 +231,15 @@ fn ipv6_candidate_re() -> &'static Regex {
 /// scanned (a V4 matcher never needs the IPv6 pass).
 pub(crate) fn line_has_ip_in(matcher: &IpMatcher, line: &str) -> bool {
     match matcher {
-        IpMatcher::V4 { .. } => ipv4_candidate_re().find_iter(line).any(|m| {
-            m.as_str()
+        IpMatcher::V4 { .. } => ipv4_candidate_re().find_iter(line).any(|candidate| {
+            candidate
+                .as_str()
                 .parse::<Ipv4Addr>()
                 .is_ok_and(|a| matcher.contains(&IpAddr::V4(a)))
         }),
-        IpMatcher::V6 { .. } => ipv6_candidate_re().find_iter(line).any(|m| {
-            m.as_str()
+        IpMatcher::V6 { .. } => ipv6_candidate_re().find_iter(line).any(|candidate| {
+            candidate
+                .as_str()
                 .parse::<Ipv6Addr>()
                 .is_ok_and(|a| matcher.contains(&IpAddr::V6(a)))
         }),
@@ -217,8 +254,8 @@ mod tests {
         IpMatcher::parse(spec).unwrap_or_else(|e| panic!("parse {spec:?}: {e}"))
     }
 
-    fn addr(s: &str) -> IpAddr {
-        s.parse().unwrap()
+    fn addr(text: &str) -> IpAddr {
+        text.parse().unwrap()
     }
 
     fn contains(spec: &str, ip: &str) -> bool {
@@ -334,24 +371,36 @@ mod tests {
     // --- line scan (candidate extraction inside a larger log line) ---
     #[test]
     fn line_scan_finds_a_v4_ip_embedded_in_text() {
-        let m = m("10.0.0.0/8");
-        assert!(line_has_ip_in(&m, "request from 10.1.2.3 completed in 4ms"));
-        assert!(!line_has_ip_in(&m, "request from 8.8.8.8 completed in 4ms"));
-        assert!(!line_has_ip_in(&m, "no ip here at all"));
+        let matcher = m("10.0.0.0/8");
+        assert!(line_has_ip_in(
+            &matcher,
+            "request from 10.1.2.3 completed in 4ms"
+        ));
+        assert!(!line_has_ip_in(
+            &matcher,
+            "request from 8.8.8.8 completed in 4ms"
+        ));
+        assert!(!line_has_ip_in(&matcher, "no ip here at all"));
     }
 
     #[test]
     fn line_scan_finds_a_v6_ip_embedded_in_text() {
-        let m = m("2001:db8::/32");
-        assert!(line_has_ip_in(&m, "client [2001:db8::1]:8080 connected"));
-        assert!(!line_has_ip_in(&m, "client [2001:db9::1]:8080 connected"));
+        let matcher = m("2001:db8::/32");
+        assert!(line_has_ip_in(
+            &matcher,
+            "client [2001:db8::1]:8080 connected"
+        ));
+        assert!(!line_has_ip_in(
+            &matcher,
+            "client [2001:db9::1]:8080 connected"
+        ));
     }
 
     #[test]
     fn line_scan_respects_range_boundaries() {
-        let m = m("10.0.0.1-10.0.0.5");
-        assert!(line_has_ip_in(&m, "addr=10.0.0.5 ok"));
-        assert!(!line_has_ip_in(&m, "addr=10.0.0.6 ok"));
+        let matcher = m("10.0.0.1-10.0.0.5");
+        assert!(line_has_ip_in(&matcher, "addr=10.0.0.5 ok"));
+        assert!(!line_has_ip_in(&matcher, "addr=10.0.0.6 ok"));
     }
 
     // --- addr:port boundary (M8-LQ2 review finding) ---
@@ -397,7 +446,7 @@ mod tests {
         // IPv4 `a.b.c.d:port`: the dotted-quad regex stops at `:`, so the port
         // is excluded from the candidate and the host matches normally (there
         // is no addr:port ambiguity for IPv4).
-        let m = m("10.0.0.0/8");
-        assert!(line_has_ip_in(&m, "peer 10.0.0.1:8080 up"));
+        let matcher = m("10.0.0.0/8");
+        assert!(line_has_ip_in(&matcher, "peer 10.0.0.1:8080 up"));
     }
 }

@@ -30,12 +30,13 @@ pub mod walk;
 pub mod word;
 
 pub use ast::{
-    BINARY_OP_KEYWORDS, BinModifier, BinOp, CompareOp, DropKeepElem, Duration, Expr, Grouping,
-    GroupingKind, LabelExtraction, LabelFilterExpr, LabelFilterScc, LabelFmt, LabelMatch,
-    LineFilter, LineFilterOp, LineMatch, LogExpr, LogRange, MatchGroup, MatchOp, Matcher, MeNode,
-    MeRef, MeSlot, MeSlotNode, MeVal, MetricExpr, MetricScc, NumericLiteral, ParserStage,
-    REMAINING_UNSUPPORTED_STAGES, RangeAggOp, Stage, StreamSelector, UNWRAP_CONVERSIONS, Unwrap,
-    VariantsExpr, VectorAggOp, VectorMatching, for_each_label_filter, for_each_metric_expr,
+    BINARY_OP_KEYWORDS, BinModifier, BinOp, CompareExpr, CompareOp, CompareSelection, DropKeepElem,
+    Duration, Expr, Grouping, GroupingKind, LabelExtraction, LabelFilterExpr, LabelFilterScc,
+    LabelFmt, LabelMatch, LineFilter, LineFilterOp, LineMatch, LogExpr, LogRange, MatchGroup,
+    MatchOp, Matcher, MeNode, MeRef, MeSlot, MeSlotNode, MeVal, MetricExpr, MetricScc,
+    NumericLiteral, ParserStage, REMAINING_UNSUPPORTED_STAGES, RangeAggOp, Stage, StreamSelector,
+    UNWRAP_CONVERSIONS, Unwrap, VariantsExpr, VectorAggOp, VectorMatching, for_each_label_filter,
+    for_each_metric_expr,
 };
 pub use error::LogQlError;
 pub use limits::{MAX_QUERY_BYTES, MAX_QUERY_SPAN_HOURS, MAX_QUERY_SPAN_NS};

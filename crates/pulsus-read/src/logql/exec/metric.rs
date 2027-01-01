@@ -40,7 +40,7 @@ impl LogQlEngine {
             })?;
             samples.push(VectorSample {
                 labels: Vec::new(),
-                value: row.n as f64,
+                value: row.amount as f64,
             });
         }
         Ok(QueryResult::Vector(samples))

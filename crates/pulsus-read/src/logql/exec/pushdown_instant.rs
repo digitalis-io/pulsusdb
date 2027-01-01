@@ -106,7 +106,7 @@ impl PushdownInstantGroups {
         let key = render_series_labels(&labels);
         match self.groups.entry(key) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
-                e.get_mut().1 = e.get().1.saturating_add(row.n);
+                e.get_mut().1 = e.get().1.saturating_add(row.amount);
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 charge_group_bytes(
@@ -114,7 +114,7 @@ impl PushdownInstantGroups {
                     group_entry_bytes(e.key(), &labels, PUSHDOWN_INSTANT_SLOT),
                     self.caps.group_bytes,
                 )?;
-                e.insert((labels, row.n));
+                e.insert((labels, row.amount));
             }
         }
         Ok(())
@@ -189,12 +189,12 @@ mod tests {
         });
         let instant = |sm: &str| MetricInstantRow {
             fingerprint: Fingerprint::from_raw(1),
-            n: 1,
+            amount: 1,
             structured_metadata: sm.to_string(),
         };
         let instant_fp2 = |sm: &str| MetricInstantRow {
             fingerprint: Fingerprint::from_raw(2),
-            n: 1,
+            amount: 1,
             structured_metadata: sm.to_string(),
         };
         assert!(
@@ -216,7 +216,7 @@ mod tests {
         let bucket = |sm: &str| MetricRangeBucketRow {
             fingerprint: Fingerprint::from_raw(1),
             bucket_ns: 60_000_000_000,
-            n: 1,
+            amount: 1,
             structured_metadata: sm.to_string(),
             matched: 0,
             caps: Vec::new(),
@@ -324,7 +324,7 @@ mod tests {
     fn sm_instant_rows() -> Vec<MetricInstantRow> {
         let row = |fp, n, sm: &str| MetricInstantRow {
             fingerprint: fp,
-            n,
+            amount: n,
             structured_metadata: sm.to_string(),
         };
         vec![
@@ -344,7 +344,7 @@ mod tests {
     fn sm_instant_rows_bytes() -> Vec<MetricInstantRow> {
         let row = |fp, n, sm: &str| MetricInstantRow {
             fingerprint: fp,
-            n,
+            amount: n,
             structured_metadata: sm.to_string(),
         };
         vec![
@@ -593,12 +593,12 @@ mod tests {
         let rows = vec![
             MetricInstantRow {
                 fingerprint: Fingerprint::from_raw(1),
-                n: 1,
+                amount: 1,
                 structured_metadata: String::new(),
             },
             MetricInstantRow {
                 fingerprint: Fingerprint::from_raw(1),
-                n: 8,
+                amount: 8,
                 structured_metadata: r#"{"__error_details__":"det"}"#.to_string(),
             },
         ];
@@ -674,12 +674,12 @@ mod tests {
         let rows = vec![
             MetricInstantRow {
                 fingerprint: Fingerprint::from_raw(1),
-                n: 1,
+                amount: 1,
                 structured_metadata: String::new(),
             },
             MetricInstantRow {
                 fingerprint: Fingerprint::from_raw(2),
-                n: 4,
+                amount: 4,
                 structured_metadata: String::new(),
             },
         ];
@@ -846,7 +846,7 @@ mod tests {
         let err = g
             .push_row(&MetricInstantRow {
                 fingerprint: Fingerprint::from_raw(1),
-                n: 1,
+                amount: 1,
                 structured_metadata: r#"{"__error__":"boom"}"#.to_string(),
             })
             .expect_err("a surviving __error__ fails the query");
@@ -875,7 +875,7 @@ mod tests {
         let err = g
             .push_row(&MetricInstantRow {
                 fingerprint: Fingerprint::from_raw(1),
-                n: 1,
+                amount: 1,
                 structured_metadata: format!(r#"{{"big":"{fat}"}}"#),
             })
             .expect_err("the group must be refused");

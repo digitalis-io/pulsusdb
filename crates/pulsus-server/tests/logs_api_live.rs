@@ -149,8 +149,8 @@ fn http_request_bytes_typed(
         .ok()?;
     let headers: HashMap<String, String> = lines
         .filter_map(|line| {
-            let (k, v) = line.split_once(": ")?;
-            Some((k.to_ascii_lowercase(), v.to_string()))
+            let (name, value) = line.split_once(": ")?;
+            Some((name.to_ascii_lowercase(), value.to_string()))
         })
         .collect();
 
@@ -4444,9 +4444,9 @@ async fn land_seeded_streams(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded streams failed: {e}
+                    "land seeded streams failed: {error}
 SQL:
 {sql}"
                 )
@@ -4484,9 +4484,9 @@ async fn land_seeded_lines(client: &ChClient, db: &str) {
         client
             .execute(&sql, &QuerySettings::new(), Idempotency::Idempotent)
             .await
-            .unwrap_or_else(|e| {
+            .unwrap_or_else(|error| {
                 panic!(
-                    "land seeded lines failed: {e}
+                    "land seeded lines failed: {error}
 SQL:
 {sql}"
                 )
@@ -4541,4 +4541,143 @@ async fn a_metric_query_ignores_limit_and_a_log_query_obeys_the_setting() {
     }
     let refused = ask(logs, Some("4"));
     assert_eq!(refused.status, 400, "{}", refused.body);
+}
+
+/// Issue #873, T9: `compare(…)` on the wire. The series keep the order of
+/// the answer, the greatest difference first and `selection` before
+/// `baseline`, and a refusal is a 400 with its text alone.
+#[tokio::test]
+async fn compare_answers_in_the_order_of_the_difference() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 (see module docs)");
+        return;
+    }
+    let db = &pulsus_testkit::test_db("pulsus_logs_api_it_compare");
+    let port = 31_027;
+    let (_guard, client, base_ns) = setup(db, port).await;
+    // The thousand lines: 100 errors, all of version 2.4.1 and 84 of them
+    // from eu-west-1, and 900 others, 90 of that version and 216 from there.
+    let mut values = Vec::new();
+    for (fingerprint, region) in [(9_001, "eu-west-1"), (9_002, "us-east-1")] {
+        values.push(format!(
+            "(1, toStartOfMonth(fromUnixTimestamp64Nano(toInt64({base_ns}))), {fingerprint}, \
+             'compared', '{{\"region\":\"{region}\",\"service\":\"compared\"}}', 0, 0, '', '')"
+        ));
+    }
+    let kinds = [
+        (9_001, "error", "2.4.1", 84),
+        (9_002, "error", "2.4.1", 16),
+        (9_001, "info", "2.4.0", 216),
+        (9_002, "info", "2.4.0", 594),
+        (9_002, "info", "2.4.1", 90),
+    ];
+    for (kind, (fingerprint, level, version, count)) in kinds.into_iter().enumerate() {
+        for number in 0..count {
+            let ts = base_ns - 1_000_000_000 - (kind * 1_000 + number) as i64;
+            values.push(format!(
+                "(0, toDate(0), {fingerprint}, 'compared', '', 0, {ts}, 'x', \
+                 '{{\"level\":\"{level}\",\"version\":\"{version}\"}}')"
+            ));
+        }
+    }
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {db}.log_landing (kind, month, fingerprint, service, labels, \
+                 updated_ns, timestamp_ns, body, structured_metadata) VALUES {}",
+                values.join(", ")
+            ),
+            &QuerySettings::new(),
+            Idempotency::Idempotent,
+        )
+        .await
+        .expect("seed log_landing");
+
+    let time = base_ns.to_string();
+    let ask = |query: &str| {
+        http_get(
+            port,
+            &q("/api/logs/v1/query", &[("query", query), ("time", &time)]),
+        )
+        .expect("query reachable")
+    };
+    // Each series as `<side> <label>=<value> <share>`, in the order sent.
+    let told = |res: &HttpResponse| -> Vec<String> {
+        assert_eq!(res.status, 200, "{}", res.body);
+        let body = json(res);
+        assert_eq!(body["data"]["resultType"], "vector");
+        let series = body["data"]["result"].as_array().expect("a list").clone();
+        series
+            .iter()
+            .map(|one| {
+                let labels = one["metric"].as_object().expect("labels");
+                let (name, value) = labels
+                    .iter()
+                    .find(|(name, _)| *name != "__meta_type")
+                    .expect("the label compared");
+                format!(
+                    "{} {name}={} {}",
+                    labels["__meta_type"].as_str().expect("a side"),
+                    value.as_str().expect("a value"),
+                    one["value"][1].as_str().expect("a share")
+                )
+            })
+            .collect()
+    };
+    let l1 = r#"compare({service="compared"}[10m], level="error")"#;
+    assert_eq!(
+        told(&ask(l1)),
+        [
+            "selection level=error 1",
+            "baseline level=error 0",
+            "selection level=info 0",
+            "baseline level=info 1",
+            "selection version=2.4.0 0",
+            "baseline version=2.4.0 0.9",
+            "selection version=2.4.1 1",
+            "baseline version=2.4.1 0.1",
+            "selection region=eu-west-1 0.84",
+            "baseline region=eu-west-1 0.24",
+            "selection region=us-east-1 0.16",
+            "baseline region=us-east-1 0.76",
+        ]
+    );
+    assert_eq!(told(&ask(&format!("topk(1, {l1})"))).len(), 1);
+    assert_eq!(
+        told(&ask(&format!("{l1} > 0.5"))),
+        [
+            "selection level=error 1",
+            "baseline level=info 1",
+            "baseline version=2.4.0 0.9",
+            "selection version=2.4.1 1",
+            "selection region=eu-west-1 0.84",
+            "baseline region=us-east-1 0.76",
+        ]
+    );
+
+    let refused = ask(r#"compare({service="compared"} | json [10m], level="error")"#);
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(
+        refused.body,
+        "compare() does not read the fields of a line yet: \"json\" cannot be used in it"
+    );
+
+    let start = (base_ns - 60_000_000_000).to_string();
+    let range = http_get(
+        port,
+        &q(
+            "/api/logs/v1/query_range",
+            &[
+                ("query", l1),
+                ("start", &start),
+                ("end", &time),
+                ("step", "60"),
+            ],
+        ),
+    )
+    .expect("query_range reachable");
+    assert_eq!(range.status, 200, "{}", range.body);
+    let body = json(&range);
+    assert_eq!(body["data"]["resultType"], "matrix");
+    assert_eq!(body["data"]["result"].as_array().map(Vec::len), Some(12));
 }

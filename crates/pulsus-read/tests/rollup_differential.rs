@@ -366,7 +366,7 @@ async fn query_bucket_map(client: &ChClient, sql: &str) -> BTreeMap<(Fingerprint
     let mut out = BTreeMap::new();
     while let Some(row) = stream.next().await {
         let row = row.expect("decode metric bucket row");
-        out.insert((row.fingerprint, row.step), row.n);
+        out.insert((row.fingerprint, row.step), row.amount);
     }
     out
 }

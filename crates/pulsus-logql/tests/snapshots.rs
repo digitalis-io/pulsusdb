@@ -989,8 +989,8 @@ fn every_new_pipeline_construct_round_trips() {
         // parser, owns the "unwrap needs a range aggregation" rejection).
         r#"{a="b"} | json | unwrap latency"#,
     ];
-    for q in queries {
-        assert_round_trip(q);
+    for query in queries {
+        assert_round_trip(query);
     }
 }
 
@@ -1172,8 +1172,8 @@ fn every_new_m8_lq1_stage_round_trips() {
         r#"{a="b"} | decolorize |= "err""#,
         r#"{a="b"} | logfmt | drop __error__ | keep level"#,
     ];
-    for q in queries {
-        assert_round_trip(q);
+    for query in queries {
+        assert_round_trip(query);
     }
 }
 
@@ -1201,8 +1201,8 @@ fn every_over_time_aggregation_round_trips() {
         r#"absent_over_time({a="b"} | logfmt | unwrap v [5m])"#,
         r#"rate({a="b"} | logfmt | unwrap bytes(sz) [1m])"#,
     ];
-    for q in queries {
-        assert_round_trip(q);
+    for query in queries {
+        assert_round_trip(query);
     }
 }
 
@@ -1229,8 +1229,8 @@ fn new_vector_aggregations_round_trip_with_grouping_and_params() {
         r#"sum by(app)(topk(2, count_over_time({a="b"}[5m])))"#,
         r#"sum(approx_topk(2, count_over_time({a="b"}[5m])))"#,
     ];
-    for q in queries {
-        assert_round_trip(q);
+    for query in queries {
+        assert_round_trip(query);
     }
 }
 
@@ -1292,8 +1292,8 @@ fn scalar_literals_and_both_orientations_round_trip() {
         r#"rate({a="b"}[5m]) > bool 0.5"#,
         r#"sum(rate({a="b"}[5m]) + rate({a="c"}[5m]))"#,
     ];
-    for q in queries {
-        assert_round_trip(q);
+    for query in queries {
+        assert_round_trip(query);
     }
 }
 
@@ -1307,13 +1307,13 @@ fn vector_function_parses_and_round_trips() {
         expr,
         pulsus_logql::Expr::Metric(MetricExpr::VectorFn("0".to_string()))
     );
-    for q in [
+    for query in [
         "vector(0)",
         "vector(5)",
         "vector(0.95)",
         "vector(5) + vector(2)",
     ] {
-        assert_round_trip(q);
+        assert_round_trip(query);
     }
 }
 
@@ -1498,14 +1498,14 @@ fn vector_matching_modifiers_are_captured_and_render() {
 #[test]
 fn group_modifier_without_on_or_ignoring_is_a_parse_error() {
     use pulsus_logql::LogQlError;
-    for q in [
+    for query in [
         r#"rate({a="b"}[5m]) / group_left rate({a="c"}[5m])"#,
         r#"rate({a="b"}[5m]) / group_right(x) rate({a="c"}[5m])"#,
     ] {
-        let err = parse(q).expect_err("must reject a bare grouping modifier");
+        let err = parse(query).expect_err("must reject a bare grouping modifier");
         assert!(
             matches!(err, LogQlError::UnexpectedToken { .. }),
-            "expected UnexpectedToken for {q:?}, got {err:?}"
+            "expected UnexpectedToken for {query:?}, got {err:?}"
         );
     }
 }
@@ -1603,8 +1603,8 @@ fn every_m1_subset_query_shape_from_features_md_section_2_parses() {
         r#"sum(rate({app="x"}[5m])) by(app)"#,
         r#"sum(rate({app="x"}[5m])) without(app)"#,
     ];
-    for q in queries {
-        parse(q).unwrap_or_else(|e| panic!("expected {q:?} to parse, got {e}"));
+    for query in queries {
+        parse(query).unwrap_or_else(|e| panic!("expected {query:?} to parse, got {e}"));
     }
 }
 
@@ -1631,12 +1631,12 @@ fn a_single_variant_variants_expression_parses_and_round_trips() {
 /// but grammatical).
 #[test]
 fn multi_variant_with_piped_common_range_round_trips() {
-    for q in [
+    for query in [
         r#"variants(count_over_time({app="x"}[30s]), bytes_over_time({app="x"}[5m])) of ({app="x"} | logfmt [5m])"#,
         r#"variants(sum by(env)(count_over_time({app="x"}[5m])), sum_over_time({app="x"} | unwrap d [5m])) of ({app="x"} | json [5m])"#,
         r#"variants(count_over_time({app="x"}[5m])) of ({app="x"} | json | unwrap d | d > 5 [5m])"#,
     ] {
-        assert_round_trip(q);
+        assert_round_trip(query);
     }
 }
 
@@ -1645,7 +1645,7 @@ fn multi_variant_with_piped_common_range_round_trips() {
 /// `MetricExpr::Binary` with a `Variants` operand.
 #[test]
 fn variants_is_a_legal_top_level_binary_operand() {
-    for (q, left) in [
+    for (query, left) in [
         (
             r#"variants(count_over_time({app="x"}[5m])) of ({app="x"}[5m]) + 1"#,
             true,
@@ -1655,7 +1655,7 @@ fn variants_is_a_legal_top_level_binary_operand() {
             false,
         ),
     ] {
-        let expr = parse(q).unwrap_or_else(|e| panic!("expected {q:?} to parse, got {e}"));
+        let expr = parse(query).unwrap_or_else(|e| panic!("expected {query:?} to parse, got {e}"));
         let shape = metric_shape(metric_root(&expr));
         let expected = if left {
             vec![
@@ -1674,8 +1674,8 @@ fn variants_is_a_legal_top_level_binary_operand() {
                 "Range(count_over_time)".to_string(),
             ]
         };
-        assert_eq!(shape, expected, "expected a Variants operand for {q:?}");
-        assert_round_trip(q);
+        assert_eq!(shape, expected, "expected a Variants operand for {query:?}");
+        assert_round_trip(query);
     }
 }
 
@@ -1696,7 +1696,7 @@ fn variants_or_variants_parses() {
 /// binary/`vector(n)` inner expression.
 #[test]
 fn label_replace_round_trips_in_every_metric_position() {
-    for q in [
+    for query in [
         r#"label_replace(rate({app="x"}[5m]), "dst", "v-$1", "src", "x-(.*)")"#,
         r#"(label_replace(rate({app="x"}[5m]), "dst", "v", "src", ".*"))"#,
         r#"sum(label_replace(rate({app="x"}[5m]), "dst", "v", "src", ".*"))"#,
@@ -1711,7 +1711,7 @@ fn label_replace_round_trips_in_every_metric_position() {
         // pulsus-read concern).
         r#"label_replace(rate({app="x"}[5m]), "", "", "", "")"#,
     ] {
-        assert_round_trip(q);
+        assert_round_trip(query);
     }
 }
 
@@ -1735,8 +1735,8 @@ fn label_replace_parses_to_a_label_replace_node() {
 fn metric_shape(root: &pulsus_logql::MetricExpr) -> Vec<String> {
     use pulsus_logql::{MeNode, MetricExpr};
     let mut out = Vec::new();
-    pulsus_logql::for_each_metric_expr(root, |n| {
-        out.push(match n {
+    pulsus_logql::for_each_metric_expr(root, |node| {
+        out.push(match node {
             MeNode::Expr(MetricExpr::Range { op, .. }) => format!("Range({op})"),
             MeNode::Expr(MetricExpr::Vector { op, .. }) => format!("Vector({op})"),
             MeNode::Expr(MetricExpr::Literal(raw)) => format!("Literal({raw})"),
@@ -1744,6 +1744,7 @@ fn metric_shape(root: &pulsus_logql::MetricExpr) -> Vec<String> {
             MeNode::Expr(MetricExpr::Binary { op, .. }) => format!("Binary({op})"),
             MeNode::Expr(MetricExpr::Variants(_)) => "Variants".to_string(),
             MeNode::Expr(MetricExpr::LabelReplace { dst, .. }) => format!("LabelReplace({dst})"),
+            MeNode::Expr(MetricExpr::Compare(_)) => "Compare".to_string(),
             MeNode::Var(v) => format!("VariantsExpr({})", v.variants.len()),
         });
     });
@@ -1762,8 +1763,8 @@ fn metric_root(expr: &pulsus_logql::Expr) -> &pulsus_logql::MetricExpr {
 fn label_filter_shape(root: &pulsus_logql::LabelFilterExpr) -> Vec<&'static str> {
     use pulsus_logql::LabelFilterExpr as L;
     let mut out = Vec::new();
-    pulsus_logql::for_each_label_filter(root, |n| {
-        out.push(match n {
+    pulsus_logql::for_each_label_filter(root, |node| {
+        out.push(match node {
             L::Match(_) => "Match",
             L::Compare { .. } => "Compare",
             L::Ip { .. } => "Ip",
@@ -1873,5 +1874,59 @@ fn a_word_line_filter_parses_renders_and_round_trips() {
         let reparsed = parse(&expr.to_string())
             .unwrap_or_else(|e| panic!("{query}: the rendered form must reparse, got {e}"));
         assert_eq!(reparsed, expr, "{query}");
+    }
+}
+
+/// Issue #873: `compare(<range>, <selection>)` parses wherever a metric may
+/// stand, `Display` writes it in one form, and that form reads back to the
+/// same tree.
+#[test]
+fn compare_parses_renders_and_round_trips() {
+    for (query, rendered) in [
+        (
+            r#"compare({a="x"}[10m], level="error")"#,
+            r#"compare({a="x"}[10m], level="error")"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], |= "bank timeout")"#,
+            r#"compare({a="x"}[10m], |= "bank timeout")"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], != word("bank") or ip("10.0.0.0/8"))"#,
+            r#"compare({a="x"}[10m], != word("bank") or ip("10.0.0.0/8"))"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], (level="error" or took > 1s) and addr=ip("10.0.0.0/8"))"#,
+            r#"compare({a="x"}[10m], (level="error" or took > 1s) and addr = ip("10.0.0.0/8"))"#,
+        ),
+        (
+            r#"COMPARE({a="x"}[10m], level="error")"#,
+            r#"compare({a="x"}[10m], level="error")"#,
+        ),
+        (
+            r#"compare({a="x"} |= "refused" | n > 1 [10m] offset 1h, level="error")"#,
+            r#"compare({a="x"} |= "refused" | n > 1[10m] offset 1h, level="error")"#,
+        ),
+        (
+            r#"topk(5, compare({a="x"}[10m], level="error"))"#,
+            r#"topk(5, compare({a="x"}[10m], level="error"))"#,
+        ),
+        (
+            r#"compare({a="x"}[10m], level="error") > 0.5"#,
+            r#"compare({a="x"}[10m], level="error") > 0.5"#,
+        ),
+        (
+            r#"label_replace(compare({a="x"}[10m], level="error"), "b", "$1", "a", "(.*)")"#,
+            r#"label_replace(compare({a="x"}[10m], level="error"), "b", "$1", "a", "(.*)")"#,
+        ),
+    ] {
+        let expr = parse(query).unwrap_or_else(|e| panic!("expected {query:?} to parse, got {e}"));
+        assert!(
+            matches!(expr, pulsus_logql::Expr::Metric(_)),
+            "{query}: a metric query"
+        );
+        assert_eq!(expr.to_string(), rendered, "{query}");
+        let reparsed = parse(rendered).unwrap_or_else(|e| panic!("{rendered}: {e}"));
+        assert_eq!(reparsed, expr, "{rendered}");
     }
 }

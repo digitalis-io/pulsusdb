@@ -82,7 +82,7 @@ pub(crate) fn fits_len(bytes: u64, cap: u64) -> bool {
     bytes < cap
 }
 
-fn ensure_len_fits(rendered_bytes: u64) -> Result<(), crate::logql::TooBroadReason> {
+pub(crate) fn ensure_len_fits(rendered_bytes: u64) -> Result<(), crate::logql::TooBroadReason> {
     if fits_len(rendered_bytes, MAX_QUERY_TEXT_BYTES) {
         return Ok(());
     }
