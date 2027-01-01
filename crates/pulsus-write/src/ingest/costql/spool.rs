@@ -11,7 +11,7 @@ use pulsus_costql::errors::CostError;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use super::places::Room;
+use super::places::{Place, Room};
 
 /// A part that has arrived whole.
 pub(super) struct Spooled {
@@ -24,11 +24,14 @@ pub(super) struct Spooled {
     pub(super) answer_by: Instant,
 }
 
-/// An open file and its room on the disk, which goes wherever the file goes:
-/// the fields are dropped in this order, so the file is closed first.
+/// An open file, its room on the disk and its tenant's place. They go
+/// together into all work on the file, so that whoever stops waiting for it
+/// frees neither before it has ended. The fields are dropped in this order:
+/// the file is closed first.
 pub(super) struct Kept {
     pub(super) file: File,
     pub(super) room: Room,
+    pub(super) place: Place,
 }
 
 /// How long a body may take, and how long it may be.
@@ -54,7 +57,7 @@ pub(super) async fn spool(
     directory: &Path,
     name: &str,
     body: Body,
-    room: Room,
+    (place, room): (Place, Room),
     arrival: &Arrival,
 ) -> Result<Spooled, CostError> {
     let whole_by: Deadline = (arrival.whole_by, NOT_ARRIVED);
@@ -63,7 +66,7 @@ pub(super) async fn spool(
     let mut kept = on_disk(whole_by, move || {
         std::fs::create_dir_all(directory)?;
         let file = unnamed_file(&path)?;
-        Ok(Kept { file, room })
+        Ok(Kept { file, room, place })
     })
     .await?;
     let mut chunks = body.into_data_stream();
@@ -84,7 +87,11 @@ pub(super) async fn spool(
         })
         .await?;
     }
-    kept.file.rewind().map_err(not_written)?;
+    let kept = on_disk((answer_by, NOT_STORED), move || {
+        kept.file.rewind()?;
+        Ok(kept)
+    })
+    .await?;
     Ok(Spooled {
         kept,
         sha256: format!("{:x}", digest.finalize()),
@@ -176,10 +183,10 @@ mod tests {
                 storing,
             };
             let places = Places::new(1, 100);
-            let (_place, room) = places.take("t1", 15).expect("a place");
+            let taken = places.take("t1", 15).expect("a place");
             let name = format!("pulsus-spool-{}-{slow}-{storing:?}", std::process::id());
             let body = Body::from_stream(chunks);
-            let spooled = spool(&std::env::temp_dir(), &name, body, room, &arrival).await;
+            let spooled = spool(&std::env::temp_dir(), &name, body, taken, &arrival).await;
             let took = began.elapsed();
             match spooled {
                 Ok(spooled) => {

@@ -10,7 +10,11 @@ pub(super) fn count_at(bytes: &[u8]) -> Option<(u64, &[u8])> {
     for shift in (0..64).step_by(7) {
         let (byte, after) = rest.split_first()?;
         rest = after;
-        number |= u64::from(byte & 0x7f) << shift;
+        let bits = u64::from(byte & 0x7f);
+        if bits << shift >> shift != bits {
+            return None;
+        }
+        number |= bits << shift;
         if byte & 0x80 == 0 {
             return Some((number, rest));
         }

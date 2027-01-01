@@ -48,7 +48,6 @@ struct Digests {
 pub(super) async fn store_lines(
     to: &Destination,
     plan: Plan,
-    place: Place,
     kept: Kept,
     turn: OwnedSemaphorePermit,
 ) -> Result<(PartSummary, Place), CostError> {
@@ -62,7 +61,7 @@ pub(super) async fn store_lines(
     };
     tokio::spawn(async move {
         let _turn = turn;
-        inserts.run(plan, place, kept, answer).await;
+        inserts.run(plan, kept, answer).await;
     });
     match answered.await {
         Ok(read) => read,
@@ -103,10 +102,11 @@ struct Inserts {
 type Answer = oneshot::Sender<Result<(PartSummary, Place), CostError>>;
 
 impl Inserts {
-    async fn run(self, plan: Plan, place: Place, kept: Kept, mut answer: Answer) {
+    async fn run(self, plan: Plan, kept: Kept, mut answer: Answer) {
+        // The place is given back after the last insert, the room before.
+        let Kept { file, room, place } = kept;
         let (sink, mut pieces) = mpsc::channel(1);
         let reader = tokio::task::spawn_blocking(move || {
-            let Kept { file, room } = kept;
             let read = read_part(file, &plan, &mut Pieces(sink));
             drop(room);
             read
