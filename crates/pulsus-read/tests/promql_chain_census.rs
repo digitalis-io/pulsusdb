@@ -205,8 +205,8 @@ mod corpus {
     /// A call string with the selector in every vector and matrix slot
     /// and a literal in every other. `matrix_arg` is what a matrix slot
     /// takes — a range selector, or a sub-query.
-    fn call(f: &Function, matrix_arg: &str) -> String {
-        let args: Vec<String> = f
+    fn call(function: &Function, matrix_arg: &str) -> String {
+        let args: Vec<String> = function
             .arg_types
             .iter()
             .map(|t| match t.as_str() {
@@ -215,7 +215,7 @@ mod corpus {
                 other => literal(other),
             })
             .collect();
-        format!("{}({})", f.name, args.join(", "))
+        format!("{}({})", function.name, args.join(", "))
     }
 
     /// How many chains a call over a plain selector predicts: one per
@@ -274,15 +274,15 @@ mod corpus {
         }
 
         // 27 — every function with a matrix argument, over a sub-query.
-        for f in reg
+        for function in reg
             .functions
             .iter()
             .filter(|f| f.arg_types.iter().any(|t| t.as_str() == "matrix"))
         {
             out.push(Entry {
                 family: Family::FunctionSubquery,
-                query: call(f, &format!("{M}[5m:1m]")),
-                expect_chains: Some(vector_slots(f)),
+                query: call(function, &format!("{M}[5m:1m]")),
+                expect_chains: Some(vector_slots(function)),
             });
         }
 
@@ -290,11 +290,11 @@ mod corpus {
         // slot. The selector goes in that position and a literal in every
         // other, which is what puts a selector into every non-principal
         // child slot the registry knows about.
-        for f in &reg.functions {
-            if vector_slots(f) == 0 {
+        for function in &reg.functions {
+            if vector_slots(function) == 0 {
                 continue;
             }
-            let scalar_positions: Vec<usize> = f
+            let scalar_positions: Vec<usize> = function
                 .arg_types
                 .iter()
                 .enumerate()
@@ -302,7 +302,7 @@ mod corpus {
                 .map(|(i, _)| i)
                 .collect();
             for chosen in scalar_positions {
-                let args: Vec<String> = f
+                let args: Vec<String> = function
                     .arg_types
                     .iter()
                     .enumerate()
@@ -315,8 +315,8 @@ mod corpus {
                     .collect();
                 out.push(Entry {
                     family: Family::ScalarPosition,
-                    query: format!("{}({})", f.name, args.join(", ")),
-                    expect_chains: Some(vector_slots(f) + 1),
+                    query: format!("{}({})", function.name, args.join(", ")),
+                    expect_chains: Some(vector_slots(function) + 1),
                 });
             }
         }
@@ -431,10 +431,10 @@ mod walker {
             .collect()
     }
 
-    fn fold(e: &PlanExpr) -> Node {
-        let mut entries: BTreeSet<SelectorId> = own_entries(e);
+    fn fold(expr: &PlanExpr) -> Node {
+        let mut entries: BTreeSet<SelectorId> = own_entries(expr);
         let mut chains: BTreeMap<SelectorId, Vec<String>> = BTreeMap::new();
-        for child in kids(e) {
+        for child in kids(expr) {
             let below = fold(child);
             entries.extend(below.entries);
             for (id, links) in below.chains {
@@ -445,7 +445,7 @@ mod walker {
         // reach it. The push happens after the children's, which is what
         // makes each chain read innermost first.
         if entries.len() == 1
-            && let Some(name) = link_name(e)
+            && let Some(name) = link_name(expr)
         {
             let id = *entries.iter().next().expect("one entry");
             chains.entry(id).or_default().push(name);
@@ -484,14 +484,14 @@ mod walker {
     /// Every child expression, including the one reachable only through a
     /// sub-query source. **No default arm**: a 31st `PlanExpr` variant
     /// fails to compile here.
-    fn kids(e: &PlanExpr) -> Vec<&PlanExpr> {
+    fn kids(expr: &PlanExpr) -> Vec<&PlanExpr> {
         fn sub(source: &RangeSource) -> Vec<&PlanExpr> {
             match source {
                 RangeSource::Selector(_) => Vec::new(),
                 RangeSource::Subquery(sq) => vec![sq.inner.as_ref()],
             }
         }
-        match e {
+        match expr {
             PlanExpr::Selector(_)
             | PlanExpr::Time
             | PlanExpr::Scalar(_)
@@ -852,21 +852,24 @@ fn every_corpus_entry_plans_or_is_recorded_with_its_refusal() {
     let entries = corpus::build();
     let mut reached: BTreeSet<&str> = BTreeSet::new();
     let mut refused = 0usize;
-    for e in &entries {
-        match try_plan(&e.query) {
+    for entry in &entries {
+        match try_plan(&entry.query) {
             Ok(_) => {}
             Err(message) => {
                 refused += 1;
                 let row = REFUSED
                     .iter()
-                    .find(|(q, _)| *q == e.query)
+                    .find(|(q, _)| *q == entry.query)
                     .unwrap_or_else(|| {
-                        panic!("{}: refused with {message}, and no row records it", e.query)
+                        panic!(
+                            "{}: refused with {message}, and no row records it",
+                            entry.query
+                        )
                     });
                 assert!(
                     message.contains(row.1),
                     "{}: refusal text moved.\n  recorded: {}\n   printed: {message}",
-                    e.query,
+                    entry.query,
                     row.1
                 );
                 reached.insert(row.0);
@@ -900,8 +903,8 @@ fn every_corpus_entry_plans_or_is_recorded_with_its_refusal() {
 fn every_chain_is_one_selector_list_entry() {
     let entries = corpus::build();
     let mut checked = 0usize;
-    for e in &entries {
-        let Ok(plan) = try_plan(&e.query) else {
+    for entry in &entries {
+        let Ok(plan) = try_plan(&entry.query) else {
             continue;
         };
         let chains = under_test(&plan);
@@ -909,23 +912,23 @@ fn every_chain_is_one_selector_list_entry() {
             chains.len(),
             plan.selectors.len(),
             "{}: one chain per selector-list entry",
-            e.query
+            entry.query
         );
         for (i, (id, links)) in chains.iter().enumerate() {
-            assert_eq!(*id, i, "{}: chains are in list order", e.query);
+            assert_eq!(*id, i, "{}: chains are in list order", entry.query);
             assert_eq!(
                 links.first().map(String::as_str),
                 Some(format!("Select({i})").as_str()),
                 "{}: chain {i} is rooted at its own entry",
-                e.query
+                entry.query
             );
         }
-        if let Some(n) = e.expect_chains {
+        if let Some(n) = entry.expect_chains {
             assert_eq!(
                 chains.len(),
                 n,
                 "{}: the family predicts {n} chains",
-                e.query
+                entry.query
             );
         }
         checked += 1;
@@ -944,8 +947,8 @@ fn every_corpus_query_agrees_with_the_independent_derivation() {
     let entries = corpus::build();
     let mut disagreements: Vec<String> = Vec::new();
     let mut compared = 0usize;
-    for e in &entries {
-        let Ok(plan) = try_plan(&e.query) else {
+    for entry in &entries {
+        let Ok(plan) = try_plan(&entry.query) else {
             continue;
         };
         let ours = under_test(&plan);
@@ -953,7 +956,7 @@ fn every_corpus_query_agrees_with_the_independent_derivation() {
         if ours != theirs {
             disagreements.push(format!(
                 "{}\n   chain_of: {ours:?}\n     walker: {theirs:?}",
-                e.query
+                entry.query
             ));
         }
         compared += 1;
@@ -1025,14 +1028,14 @@ fn the_metadata_join_yields_two_chains_of_one_link() {
     assert_eq!(links(&c, 0), ["Select(0)"]);
     assert_eq!(links(&c, 1), ["Select(1)"]);
 
-    let c = chains_of(&format!("abs(info({M}))"));
-    assert_eq!(c.len(), 2, "the join still consumes both entries");
+    let chains = chains_of(&format!("abs(info({M}))"));
+    assert_eq!(chains.len(), 2, "the join still consumes both entries");
     assert_eq!(
-        links(&c, 0),
+        links(&chains, 0),
         ["Select(0)"],
         "no `MathFn` above a node that consumes two entries"
     );
-    assert_eq!(links(&c, 1), ["Select(1)"]);
+    assert_eq!(links(&chains, 1), ["Select(1)"]);
 }
 
 /// Criterion 8: the census's function row. The call string and the
@@ -1153,20 +1156,20 @@ fn an_operator_over_no_selector_yields_no_chain() {
 /// above it consumes both and sits on neither.
 #[test]
 fn an_aggregate_whose_parameter_bears_a_selector_is_on_no_chain() {
-    for q in [
+    for query in [
         format!("topk(scalar({M2}), {M})"),
         // The same shape with one metric on both sides: still two
         // entries, still no aggregate link.
         format!("topk(scalar({M}), {M})"),
     ] {
-        let c = chains_of(&q);
-        assert_eq!(c.len(), 2, "{q}");
-        assert_eq!(links(&c, 0), ["Select(0)", "ScalarOf"], "{q}");
-        assert_eq!(links(&c, 1), ["Select(1)"], "{q}");
+        let c = chains_of(&query);
+        assert_eq!(c.len(), 2, "{query}");
+        assert_eq!(links(&c, 0), ["Select(0)", "ScalarOf"], "{query}");
+        assert_eq!(links(&c, 1), ["Select(1)"], "{query}");
         for (i, (_, names)) in c.iter().enumerate() {
             assert!(
                 !names.iter().any(|n| n.starts_with("Aggregate(")),
-                "{q}: chain {i} carries an aggregate link: {names:?}"
+                "{query}: chain {i} carries an aggregate link: {names:?}"
             );
         }
     }
@@ -1283,9 +1286,9 @@ fn a_bare_subquery_at_the_root_is_refused_by_the_planner() {
 fn two_entries_sharing_a_metric_name_can_have_different_windows() {
     let plan = planned(&format!("{M} offset 5m / {M}"));
     assert_eq!(plan.selectors.len(), 2);
-    let p = plan_params();
-    let w0 = plan.selectors[0].fetch_window(&p);
-    let w1 = plan.selectors[1].fetch_window(&p);
+    let params = plan_params();
+    let w0 = plan.selectors[0].fetch_window(&params);
+    let w1 = plan.selectors[1].fetch_window(&params);
     assert_eq!(w0, (1_782_906_600_000, 1_782_928_500_000));
     assert_eq!(w1, (1_782_906_900_000, 1_782_928_800_000));
     assert_ne!(w0, w1, "the offset moves the window");
@@ -1293,8 +1296,8 @@ fn two_entries_sharing_a_metric_name_can_have_different_windows() {
 
     let plan = planned(&format!("rate({M}[5m]) / rate({M}[10m])"));
     assert_eq!(plan.selectors.len(), 2);
-    let w0 = plan.selectors[0].fetch_window(&p);
-    let w1 = plan.selectors[1].fetch_window(&p);
+    let w0 = plan.selectors[0].fetch_window(&params);
+    let w1 = plan.selectors[1].fetch_window(&params);
     assert_eq!(w0, (1_782_906_600_000, 1_782_928_800_000));
     assert_eq!(w1, (1_782_906_300_000, 1_782_928_800_000));
     assert_ne!(w0, w1, "the range moves the window");
@@ -1304,8 +1307,8 @@ fn two_entries_sharing_a_metric_name_can_have_different_windows() {
     let plan = planned(&format!("sum({M} / {M})"));
     assert_eq!(plan.selectors.len(), 2);
     assert_eq!(
-        plan.selectors[0].fetch_window(&p),
-        plan.selectors[1].fetch_window(&p)
+        plan.selectors[0].fetch_window(&params),
+        plan.selectors[1].fetch_window(&params)
     );
     assert_eq!(under_test(&plan).len(), 2);
 }
