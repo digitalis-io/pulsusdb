@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 
 use futures::future::{join, join_all};
-use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings};
+use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings, request_memory};
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, NativeHistogram, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
@@ -5902,7 +5902,7 @@ where
         + 'static,
 {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let token = pulsus_promql::CancelToken::new(std::sync::Arc::clone(&flag));
+    let token = worker_token(&flag);
     let _guard = CancelOnDrop(flag);
     match gate.run_blocking(move || eval(&plan, &data, token)).await {
         Ok(res) => Ok(res?),
@@ -5929,7 +5929,7 @@ async fn nodes_offloaded(
     nodes: Vec<NodeRows>,
 ) -> Result<Vec<(usize, pulsus_promql::PushedNode)>, ReadError> {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let token = pulsus_promql::CancelToken::new(std::sync::Arc::clone(&flag));
+    let token = worker_token(&flag);
     let _guard = CancelOnDrop(flag);
     let run = move || -> Result<_, pulsus_promql::PromqlError> {
         let mut out = Vec::with_capacity(nodes.len());
@@ -5942,6 +5942,17 @@ async fn nodes_offloaded(
         Ok(res) => Ok(res?),
         Err(join) => std::panic::resume_unwind(join.into_panic()),
     }
+}
+
+/// The token of work on a blocking thread: cancelled when its caller's
+/// `flag` is set, and by the request's own stop signal (issue #990), so that
+/// it ends even while no thread is free to drop the caller.
+fn worker_token(
+    flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> pulsus_promql::CancelToken {
+    let request = request_memory::current();
+    pulsus_promql::CancelToken::new(std::sync::Arc::clone(flag))
+        .with_stop(request.as_ref().map(|request| request.stop_signal()))
 }
 
 /// Sets its flag on drop (issue #93) — armed in [`evaluate_offloaded`]'s
@@ -6545,6 +6556,9 @@ pub(super) fn group_rows(
             }
             continue;
         }
+        if request_memory::stopped() {
+            break;
+        }
         run.end_run();
         current = Some(row.fingerprint);
         current_kept = match labels_by_fp.get(&row.fingerprint) {
@@ -6590,7 +6604,7 @@ pub(super) fn group_merged_rows(
     let mut run = RunDedup::default();
     let mut out: Vec<FetchedSeries> = Vec::new();
     let (mut fi, mut hi) = (0usize, 0usize);
-    while fi < float.len() || hi < hist.len() {
+    while !request_memory::stopped() && (fi < float.len() || hi < hist.len()) {
         // Next fingerprint = the smaller of the two cursors' heads; both
         // streams are ascending, so advancing past all of `next_fp`'s rows
         // on both sides keeps the walk ascending and non-repeating.
@@ -6658,7 +6672,7 @@ pub(super) fn group_merged_runs(
     let mut out: Vec<FetchedSeries> = Vec::new();
     let mut fs: Vec<SampleRow> = Vec::new();
     let mut hs: Vec<HistSampleRow> = Vec::new();
-    loop {
+    while !request_memory::stopped() {
         let next_fp = float_runs
             .iter()
             .filter(|(c, e)| c < e)
@@ -7970,6 +7984,36 @@ mod tests {
             1,
             "the eval permit is returned after the blocking eval finishes"
         );
+    }
+
+    /// Issue #990: a request told to stop ends its worker though its caller
+    /// is not polled again: no thread may be free to do that.
+    #[tokio::test]
+    async fn a_worker_ends_while_its_caller_waits_for_a_thread() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let gate = crate::eval_gate::EvalGate::new(1);
+        let request = request_memory::Requests::default().enter("/q", "id");
+        let (plan, data) = heavy_eval_fixture();
+        let (told, hears) = mpsc::channel();
+        let eval = move |_: &_, _: &_, cancel: pulsus_promql::CancelToken| {
+            told.send(false).expect("the test waits");
+            let started = Instant::now();
+            while !cancel.is_cancelled() && started.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            told.send(cancel.is_cancelled()).expect("the test waits");
+            Err(pulsus_promql::PromqlError::Cancelled)
+        };
+        let caller = evaluate_offloaded(&gate, plan, data, eval);
+        let mut caller = std::pin::pin!(request_memory::scope(
+            std::sync::Arc::clone(&request),
+            caller
+        ));
+        assert!(futures::poll!(&mut caller).is_pending());
+        assert!(!hears.recv().expect("the worker started"));
+        request.stop();
+        assert!(hears.recv().expect("the worker ended"), "it ran on");
     }
 
     /// Issue #101 (AC6, strengthened per code-review round 1, then

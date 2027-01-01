@@ -22,6 +22,7 @@ pub mod id_table;
 pub mod json_column;
 mod pool;
 mod request;
+pub mod request_memory;
 pub mod request_record;
 mod settings;
 mod tls;

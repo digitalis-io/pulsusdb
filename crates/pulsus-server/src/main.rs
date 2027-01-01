@@ -18,6 +18,7 @@ mod explain_only;
 mod grpc;
 mod ingest;
 mod logs_api;
+mod memory_limit;
 mod middleware;
 mod modes;
 mod ops;
@@ -38,7 +39,7 @@ mod traces_api;
 // ---- issue #312: the thread-local allocation gate (TEST BUILDS ONLY) ----
 #[cfg(test)]
 pub(crate) mod probe_alloc {
-    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::alloc::{GlobalAlloc, Layout};
     use std::cell::Cell;
 
     // The house convention gives allocator gates their own test binary
@@ -95,19 +96,19 @@ pub(crate) mod probe_alloc {
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, l: Layout) -> *mut u8 {
             grew(l.size() as i64);
-            unsafe { System.alloc(l) }
+            unsafe { pulsus_meter::Counting.alloc(l) }
         }
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
             shrank(l.size() as i64);
-            unsafe { System.dealloc(p, l) }
+            unsafe { pulsus_meter::Counting.dealloc(p, l) }
         }
-        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        unsafe fn realloc(&self, old: *mut u8, layout: Layout, new: usize) -> *mut u8 {
             // Both blocks are live for the copy, then the old one is
             // freed — so the high-water mark records the realloc peak
             // honestly.
             grew(new as i64);
-            shrank(l.size() as i64);
-            unsafe { System.realloc(p, l, new) }
+            shrank(layout.size() as i64);
+            unsafe { pulsus_meter::Counting.realloc(old, layout, new) }
         }
     }
 
@@ -119,23 +120,29 @@ pub(crate) mod probe_alloc {
     /// The counters measure REQUESTED layout sizes, not allocator-rounded
     /// blocks — a model of peak in exactly the sense
     /// `pulsus_read::logql::charge::alloc_block_bytes` is one.
-    pub fn measure<T>(f: impl FnOnce() -> T) -> (T, u64, u64) {
+    pub fn measure<T>(work: impl FnOnce() -> T) -> (T, u64, u64) {
         LIVE.with(|l| l.set(0));
         PEAK.with(|pk| pk.set(0));
         N.with(|n| n.set(0));
-        let out = f();
-        let c = N.with(|n| {
+        let out = work();
+        let count = N.with(|n| {
             let v = n.get();
             n.set(-1);
             v
         });
         let peak = PEAK.with(|pk| pk.get());
-        (out, c.max(0) as u64, peak.max(0) as u64)
+        (out, count.max(0) as u64, peak.max(0) as u64)
     }
 }
 
-/// Test builds only: production binaries keep the platform allocator
-/// untouched.
+/// Issue #990: the system's allocator, which also counts what each read
+/// request holds.
+#[cfg(not(test))]
+#[global_allocator]
+static METER: pulsus_meter::Counting = pulsus_meter::Counting;
+
+/// Test builds only: the probe, around the allocator production binaries
+/// have.
 #[cfg(test)]
 #[global_allocator]
 static PROBE_ALLOC: probe_alloc::Counting = probe_alloc::Counting;

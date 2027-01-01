@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+pulsus-meter = { path = "../pulsus-meter" }
 bytes.workspace = true
 clickhouse.workspace = true
 serde.workspace = true
@@ -22,6 +23,8 @@ hyper-rustls.workspace = true
 hyper-util.workspace = true
 webpki-roots.workspace = true
 tracing.workspace = true
+# Issue #990: `sysconf`, for the size of a page.
+libc = "0.2"
 # Issue #989 step P3a: the ID-table encoder writes each label's length with
 # `put_leb128`. Issue #585 added it test-only for `DataTypeNode::new`; the
 # root `[patch.crates-io]` entry redirects it to `vendor/clickhouse-types`.

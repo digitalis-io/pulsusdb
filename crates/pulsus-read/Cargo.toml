@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+pulsus-meter = { path = "../pulsus-meter" }
 pulsus-logql = { path = "../pulsus-logql" }
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }

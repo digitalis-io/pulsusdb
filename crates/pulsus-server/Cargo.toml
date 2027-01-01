@@ -11,6 +11,7 @@ name = "pulsusdb"
 path = "src/main.rs"
 
 [dependencies]
+pulsus-meter = { path = "../pulsus-meter" }
 # Issue #587: the fetch routes' statement-id prefix — 32 hex chars per
 # request, read from the operating system's own source. The workspace entry
 # says why this crate and not `rand`, and why not `uuid`: the one opaque
@@ -101,7 +102,8 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # Issue #778: `mallopt`, to fix glibc's mapping threshold when the read
-# cache is on (`allocator.rs`). Already in the lock through other crates.
+# cache is on (`allocator.rs`); issue #990: `malloc_trim`
+# (`memory_limit.rs`). Already in the lock through other crates.
 libc = "0.2"
 # Issue #838: the request-metrics layer's pinned future and body wrapper
 # (`request_metrics.rs`), and `Frame` for that body's `poll_frame`. Both

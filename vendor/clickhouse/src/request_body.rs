@@ -42,12 +42,15 @@ enum Message {
 
 impl RequestBody {
     pub(crate) fn full(content: String) -> Self {
-        Self(Inner::Full(Bytes::from(content)))
+        // PulsusDB patch §11: the connection's task frees what it has sent.
+        Self(Inner::Full(pulsus_meter::lent(Bytes::from(content))))
     }
 
     /// PulsusDB patch §8: one frame per part, in order, none copied; the
     /// size hint is exact.
     pub(crate) fn parts(parts: Vec<Bytes>) -> Self {
+        // PulsusDB patch §11, as in `full`.
+        let parts: Vec<Bytes> = parts.into_iter().map(pulsus_meter::lent).collect();
         let remaining = parts.iter().map(|p| p.len() as u64).sum();
         Self(Inner::Frames(Frames::Parts(Box::new(PartsState {
             parts: parts.into_iter(),

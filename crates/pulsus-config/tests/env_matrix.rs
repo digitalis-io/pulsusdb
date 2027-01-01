@@ -588,6 +588,11 @@ const ROWS: &[Row] = &[
         check: |c| c.reader.tail_catchup_slice.0 == Duration::from_secs(120),
     },
     Row {
+        var: "PULSUS_MEMORY_LIMIT_BYTES",
+        value: "3GiB",
+        check: |c| c.memory_limit_bytes == Some(ByteSize(3 * 1024 * 1024 * 1024)),
+    },
+    Row {
         var: "PULSUS_READ_CACHE_BYTES",
         value: "64MiB",
         check: |c| c.reader.read_cache_bytes.0 == 67_108_864,
@@ -814,6 +819,7 @@ const NO_LITERAL_DEFAULT: &[(&str, &str)] = &[
     ("PULSUS_AUTH_USER", "unset"),
     ("PULSUS_AVAILABILITY_ZONE", "unset"),
     ("PULSUS_CLUSTER", "unset"),
+    ("PULSUS_MEMORY_LIMIT_BYTES", "unset"),
     ("PULSUS_PEERS", "unset"),
     ("PULSUS_PEER_LISTEN", "this server's `PULSUS_PEERS` entry"),
     ("PULSUS_PEER_SELF", "unset"),
@@ -1103,6 +1109,25 @@ fn the_profile_body_cap_defaults_to_256_mib_and_zero_turns_it_off() {
     support::set("PULSUS_PROFILE_MAX_BODY_BYTES", "0");
     let cfg = pulsus_config::parse(None, None).expect("0 parses");
     assert_eq!(cfg.writer.profile_max_body_bytes, ByteSize(0));
+    support::clear_all();
+}
+
+/// `PULSUS_MEMORY_LIMIT_BYTES` (issue #990): unset by default; from the
+/// file; the environment over the file; and 0 is refused.
+#[test]
+fn the_memory_limit_comes_from_the_file_or_the_environment() {
+    let _guard = support::lock_env();
+    support::clear_all();
+    let limit = |path: Option<&std::path::Path>| {
+        pulsus_config::parse(path, None).map(|cfg| cfg.memory_limit_bytes)
+    };
+    assert_eq!(limit(None).expect("defaults parse"), None);
+    let path = support::write_temp_yaml("memory_limit.yaml", "memory_limit_bytes: 2GiB\n");
+    assert_eq!(limit(Some(&path)).expect("parses"), Some(ByteSize(2 << 30)));
+    support::set("PULSUS_MEMORY_LIMIT_BYTES", "1GiB");
+    assert_eq!(limit(Some(&path)).expect("parses"), Some(ByteSize(1 << 30)));
+    support::set("PULSUS_MEMORY_LIMIT_BYTES", "0");
+    assert!(pulsus_config::load(None, None).is_err(), "0 is refused");
     support::clear_all();
 }
 
