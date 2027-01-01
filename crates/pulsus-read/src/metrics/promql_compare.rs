@@ -4,11 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use pulsus_promql::plan::{RangeSource, for_each_child};
+use pulsus_promql::plan::{OverTimeParamFn, RangeSource, for_each_child};
 use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId};
 
 use super::compile::spelled;
-use super::grouped::{Grid, Leaf, MadeInto, OnHistogram};
+use super::grouped::{Grid, Leaf, MadeInto, OnHistogram, RangeCall, ValueStep};
 use super::pair_table::NumberedSide;
 use super::stage::{NodeDecline, Refused};
 use crate::compare::{META_TYPE, SIDES};
@@ -118,8 +118,16 @@ fn argument_of(expr: &PlanExpr, self_pos: usize, at: usize) -> Option<&PlanExpr>
 }
 
 fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
-    let node = super::stage::under_numbers(argument);
+    let node = super::stage::declined_in(argument, why);
     not_over(&match why {
+        NodeDecline::LastDigits => match super::stage::decided_in(argument) {
+            Some(ValueStep::Function(func)) => {
+                let func = func.told();
+                let (name, _) = func.split_once(' ').unwrap_or((&func, ""));
+                format!("{name}() of {}", spelled(node))
+            }
+            _ => format!("a comparison of {} with a number", spelled(node)),
+        },
         NodeDecline::Parameter => "a number that can change with the step".to_string(),
         NodeDecline::GridOverflow => "times this far apart".to_string(),
         NodeDecline::StatementTooLarge => return TOO_LONG.to_string(),
@@ -128,11 +136,10 @@ fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
             if inside {
                 return "compare() inside a subquery".to_string();
             }
-            unread_selector(node)
+            unread_selector(plan, node)
         }
+        NodeDecline::RangeFunction | NodeDecline::Function => unread_function(node),
         NodeDecline::Aggregation
-        | NodeDecline::RangeFunction
-        | NodeDecline::Function
         | NodeDecline::NameGrouping
         | NodeDecline::Operator
         | NodeDecline::Matching => spelled(node),
@@ -157,12 +164,37 @@ fn selector_of(node: &PlanExpr) -> Option<SelectorId> {
     }
 }
 
+/// A function that is not worked out; one that is, but for the numbers it is
+/// given, or for its fixed time.
+fn unread_function(node: &PlanExpr) -> String {
+    let name = spelled(node);
+    match node {
+        PlanExpr::MathFn { scalar_args, .. } if !scalar_args.is_empty() => {
+            format!("{name} with these numbers")
+        }
+        PlanExpr::OverTimeParam {
+            func: OverTimeParamFn::Quantile | OverTimeParamFn::PredictLinear,
+            ..
+        } => match RangeCall::of(node).and_then(|call| call.parts().0) {
+            None => format!("{name} with this number"),
+            Some(_) => format!("{name} at a fixed time"),
+        },
+        _ => name,
+    }
+}
+
 /// What of a selector is not read: what stands around it, or its name.
-fn unread_selector(node: &PlanExpr) -> String {
+fn unread_selector(plan: &QueryPlan, node: &PlanExpr) -> String {
     match (node, range_of(node)) {
         (PlanExpr::Selector(_), _) => "a metric name with a second matcher on the name".to_string(),
         (_, Some(RangeSource::Subquery(_))) => format!("{} of a subquery", spelled(node)),
-        (_, Some(RangeSource::Selector(_))) => format!("{} of an anchored range", spelled(node)),
+        (_, Some(RangeSource::Selector(id))) => {
+            let range = match plan.selectors[*id].smoothed {
+                true => "a smoothed range",
+                false => "an anchored range",
+            };
+            format!("{} of {range}", spelled(node))
+        }
         (_, None) => spelled(node),
     }
 }

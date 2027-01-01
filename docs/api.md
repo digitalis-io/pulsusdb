@@ -1573,7 +1573,8 @@ Pod `c` in zone `z2` gives 90% of the failing requests and 30% of the others. Ea
 | The input has a value below 0, an infinite one or `NaN` at a step | no answer for that step, and the notice `compare() needs finite values of 0 or more in its first argument: steps with others have no answer`. `compare(x >= 0, …)` leaves such series out |
 | A native histogram in a selector by itself | it is left out, with the notice `ignored histogram in compare aggregation` |
 | A native histogram under a function or with a number applied | `422`, `not yet supported: compare() over rate() of native histograms` |
-| Any other argument | `422`, which names it: `not yet supported: compare() over sum()`, `… over label_replace()`, `… over "or" between two vectors` |
+| `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delta`, `deriv` or `predict_linear` compared with a number, or under `floor`, `ceil`, `round`, `sgn` or `sqrt` | `422`, `not yet supported: compare() over a comparison of avg_over_time() with a number`. Their last digits can differ in the database (§3.6), and would decide which series are there |
+| Any other argument | `422`, which names it: `not yet supported: compare() over sum()`, `… over label_replace()`, `… over "or" between two vectors`, `… over "^" with a number` |
 | A `compare` inside a subquery | `422`, `not yet supported: compare() inside a subquery` |
 
 Around it stands whatever takes an instant vector, as in `topk(3, compare(…))`. The database works a comparison out in one statement, so it is never answered from the read cache (§3.2) or from the recent samples in memory (§3.1). Read at a rollup level (§3.6), it ends at the newest bucket that every server has built; where one of its arguments has no level, both are read raw.

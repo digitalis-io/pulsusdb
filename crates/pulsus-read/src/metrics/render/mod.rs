@@ -2784,6 +2784,7 @@ mod tests {
             ("promql_compare.rs", "stages"),
             ("promql_compare.rs", "not_over"),
             ("promql_compare.rs", "declined"),
+            ("promql_compare.rs", "unread_function"),
             ("promql_compare.rs", "unread_selector"),
             ("compile.rs", "stage_names"),
             ("compile.rs", "stage_name"),
