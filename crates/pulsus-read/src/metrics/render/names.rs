@@ -6,6 +6,9 @@ use std::fmt;
 
 use pulsus_model::FpLiteral;
 
+use crate::metrics::grouped::MOST_INPUTS;
+use crate::metrics::promql_compare::ARGUMENTS;
+
 /// The statement's array of its side's IDs (issue #983): it gives the numbers
 /// of the series, never their set.
 pub const SERIES_IDS: &str = "series_ids";
@@ -52,8 +55,7 @@ pub enum Set<'a> {
 }
 
 /// What keeps the series of each argument.
-const OF_ARGUMENT: [&str; crate::metrics::promql_compare::ARGUMENTS] =
-    [" WHERE bitTest(side, 0))", " WHERE bitTest(side, 1))"];
+const OF_ARGUMENT: [&str; ARGUMENTS] = [" WHERE bitTest(side, 0))", " WHERE bitTest(side, 1))"];
 
 /// P3b: the external tables a pushed node's listed sides are read from,
 /// in written side order; a range node's one side is `Lhs`.
@@ -63,10 +65,15 @@ pub enum TableName {
     Rhs,
     /// Those after them, by their place from 0.
     Nth(u8),
+    /// Of the aggregation that is an argument of a comparison (issue #873):
+    /// the argument, and the side.
+    OfArgument(u8, u8),
 }
 
-/// The names of the tables after the second.
-const LATER_TABLES: [&str; 6] = [
+/// The names of a node's tables, in the written order of its sides.
+const TABLES: [&str; MOST_INPUTS] = [
+    "ids_lhs",
+    "ids_rhs",
     "ids_third",
     "ids_fourth",
     "ids_fifth",
@@ -75,13 +82,56 @@ const LATER_TABLES: [&str; 6] = [
     "ids_eighth",
 ];
 
+/// Those of each argument's.
+const ARGUMENT_TABLES: [[&str; MOST_INPUTS]; ARGUMENTS] = [
+    [
+        "first_lhs",
+        "first_rhs",
+        "first_third",
+        "first_fourth",
+        "first_fifth",
+        "first_sixth",
+        "first_seventh",
+        "first_eighth",
+    ],
+    [
+        "second_lhs",
+        "second_rhs",
+        "second_third",
+        "second_fourth",
+        "second_fifth",
+        "second_sixth",
+        "second_seventh",
+        "second_eighth",
+    ],
+];
+
+/// How many tables a statement can be sent with.
+pub const MOST_TABLES: usize = MOST_INPUTS * (1 + ARGUMENTS);
+
 impl TableName {
     /// The table's name in the statement and in the request.
     pub fn as_str(self) -> &'static str {
+        match self.argument() {
+            None => TABLES[self.side()],
+            Some(argument) => ARGUMENT_TABLES[argument][self.side()],
+        }
+    }
+
+    /// The side it is of, in written order.
+    pub fn side(self) -> usize {
         match self {
-            TableName::Lhs => "ids_lhs",
-            TableName::Rhs => "ids_rhs",
-            TableName::Nth(at) => LATER_TABLES[usize::from(at) - 2],
+            TableName::Lhs => 0,
+            TableName::Rhs => 1,
+            TableName::Nth(side) | TableName::OfArgument(_, side) => usize::from(side),
+        }
+    }
+
+    /// The argument whose aggregation it is of; `None` for the node's own.
+    pub fn argument(self) -> Option<usize> {
+        match self {
+            TableName::Lhs | TableName::Rhs | TableName::Nth(_) => None,
+            TableName::OfArgument(argument, _) => Some(usize::from(argument)),
         }
     }
 
@@ -96,8 +146,45 @@ impl TableName {
 
     /// The table of side `side` of the aggregation that is argument `argument`
     /// of a comparison.
-    pub fn of_argument(_argument: usize, side: usize) -> Self {
-        Self::of_side(side)
+    pub fn of_argument(argument: usize, side: usize) -> Self {
+        TableName::OfArgument(argument as u8, side as u8)
+    }
+}
+
+/// The tables a statement is sent with: a bit for each name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableSet(u32);
+
+impl TableSet {
+    /// How many bits it takes.
+    pub const BITS: u32 = MOST_TABLES as u32;
+
+    pub fn of(names: impl IntoIterator<Item = TableName>) -> Self {
+        let bit = |name: TableName| {
+            let before = name.argument().map_or(0, |argument| argument + 1);
+            1 << (before * MOST_INPUTS + name.side())
+        };
+        TableSet(names.into_iter().map(bit).fold(0, std::ops::BitOr::bitor))
+    }
+
+    pub fn from_bits(bits: u32) -> Self {
+        TableSet(bits)
+    }
+
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Its names: the node's own, then each argument's, in written order.
+    pub fn names(self) -> impl Iterator<Item = TableName> {
+        let there = move |at: &usize| self.0 >> at & 1 == 1;
+        (0..MOST_TABLES).filter(there).map(|at| {
+            let side = at % MOST_INPUTS;
+            match (at / MOST_INPUTS).checked_sub(1) {
+                None => TableName::of_side(side),
+                Some(argument) => TableName::of_argument(argument, side),
+            }
+        })
     }
 }
 

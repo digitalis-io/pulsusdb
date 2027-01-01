@@ -30,7 +30,8 @@ pub enum Stage {
     /// metric. Boxed: each side has its own grid (step P7b), and a node of
     /// another kind does not hold it.
     Join(Box<JoinShape>),
-    /// `compare()` over two selectors (issue #873).
+    /// `compare()` over two arguments, each a selector or one of the two above
+    /// (issue #873).
     Compare(Box<CompareShape>),
 }
 
@@ -45,26 +46,22 @@ pub struct PushShape {
 impl PushShape {
     /// The first selector under this node: shape C's left side.
     pub fn selector(&self) -> SelectorId {
-        match &self.kind {
-            Stage::Fold(shape) => shape.leaf.selector,
-            Stage::Join(join) => join.inputs[0].selector,
-            Stage::Compare(compare) => compare.arguments[0].leaf.selector,
-        }
+        self.selector_ids().next().expect("a node reads a selector")
     }
 
     /// Every selector under this node, in written order, without
     /// allocating: a join's left side then its right, else the one
-    /// selector.
+    /// selector; of a comparison, those of its first argument, then of its
+    /// second.
     pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
-        let (alone, inputs, arguments): (_, &[Leaf], &[Argument]) = match &self.kind {
-            Stage::Fold(shape) => (Some(shape.leaf.selector), &[], &[]),
-            Stage::Join(join) => (None, &join.inputs, &[]),
-            Stage::Compare(compare) => (None, &[], &compare.arguments),
+        let arguments: &[Argument] = match &self.kind {
+            Stage::Fold(_) | Stage::Join(_) => &[],
+            Stage::Compare(compare) => &compare.arguments,
         };
-        let arguments = arguments.iter().map(|argument| &argument.leaf);
-        alone
-            .into_iter()
-            .chain(inputs.iter().chain(arguments).map(|leaf| leaf.selector))
+        let inputs = self.kind.inputs().iter();
+        inputs
+            .chain(arguments.iter().flat_map(Argument::inputs))
+            .map(|leaf| leaf.selector)
     }
 }
 
@@ -179,16 +176,92 @@ impl<'e> Operand<'e> {
     }
 }
 
-/// What of a comparison's `argument` was declined for `why`: an operator with
-/// a number, or the expression inside the numbers and the functions of one
-/// value.
-pub(super) fn declined_in(argument: &PlanExpr, why: NodeDecline) -> &PlanExpr {
-    let Operand { leaf, steps } = Operand::of(argument);
-    match steps {
-        // A leaf that is a pair was declined before what is around it.
-        Err((decline, operator)) if why == decline && !combines(leaf) => operator,
-        _ => leaf,
+/// Where a comparison's argument was declined.
+pub(super) struct DeclinedAt<'e> {
+    /// What of it that stands in is read in the database, from the outside in:
+    /// the argument's aggregation, and the operators inside it.
+    pub around: Vec<&'e PlanExpr>,
+    pub node: &'e PlanExpr,
+}
+
+/// What of a comparison's `argument`, one of `plan`, was declined for `why`: an
+/// operator with a number, or the expression inside the numbers and the
+/// functions of one value; of an aggregation, whatever inside it was.
+pub(super) fn declined_in<'e>(
+    plan: &QueryPlan,
+    argument: &'e PlanExpr,
+    why: NodeDecline,
+) -> DeclinedAt<'e> {
+    // No reason is one of the arms.
+    let arms = HashMap::new();
+    let asked = Asked {
+        plan,
+        params: &plan.params,
+        arms: &arms,
+    };
+    let (mut around, mut node) = (Vec::new(), argument);
+    loop {
+        let Operand { leaf, steps } = Operand::of(node);
+        // A pair was declined before what is around it, but inside an
+        // aggregation.
+        if let Err((decline, operator)) = steps
+            && why == decline
+            && (!around.is_empty() || !combines(leaf))
+        {
+            return DeclinedAt {
+                around,
+                node: operator,
+            };
+        }
+        let inside = match leaf {
+            PlanExpr::Aggregate {
+                op, param, expr, ..
+            } if around.is_empty()
+                && why != NodeDecline::NameGrouping
+                && OverGroup::of(*op, param.as_deref()).is_some() =>
+            {
+                Some(&**expr)
+            }
+            _ if !around.is_empty() => declined_side(leaf, &asked),
+            _ => None,
+        };
+        let Some(inside) = inside else {
+            return DeclinedAt { around, node: leaf };
+        };
+        around.push(leaf);
+        node = inside;
     }
+}
+
+/// The sides of a pair; `None` for any other expression.
+fn sides_of(expr: &PlanExpr) -> Option<[&PlanExpr; 2]> {
+    match expr {
+        PlanExpr::SetOp { lhs, rhs, .. }
+        | PlanExpr::Binary {
+            lhs,
+            rhs,
+            scalar_operand: false,
+            ..
+        } => Some([lhs, rhs]),
+        _ => None,
+    }
+}
+
+/// The side `expr`, a pair, is declined for, if not for its own operator: one
+/// that is not read, before one whose operator is not computed.
+fn declined_side<'e>(expr: &'e PlanExpr, asked: &Asked<'_>) -> Option<&'e PlanExpr> {
+    let sides = sides_of(expr)?;
+    let made = sides.map(|side| {
+        let operand = Operand::of(side);
+        if combines(operand.leaf) {
+            let (mut inputs, mut matched) = (Vec::new(), Matched::default());
+            return combined(operand, asked, &mut inputs, &mut matched).map(|made| made.is_ok());
+        }
+        input_of(operand, asked).map(|_| true)
+    });
+    let place = |test: &dyn Fn(&Result<bool, NodeDecline>) -> bool| made.iter().position(test);
+    let unread = place(&|side| side.is_err()).or_else(|| place(&|side| *side == Ok(false)));
+    unread.map(|at| sides[at])
 }
 
 /// What [`Stage::of`] reads beside the aggregate: the query's selectors and
@@ -315,26 +388,79 @@ fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, Node
     }))
 }
 
+/// The leaf `operand` is, a side of a pair.
+fn input_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, NodeDecline> {
+    let leaf = leaf_of(operand, asked)?;
+    // The match may be by the name, and one table holds its series.
+    if leaf.as_ref().is_some_and(|leaf| leaf.metric_name.is_none()) {
+        return Err(NodeDecline::Selector);
+    }
+    Ok(leaf)
+}
+
 impl Stage {
+    /// The selectors it reads, in written order; none for a comparison, whose
+    /// [arguments](Argument::inputs) have them.
+    pub fn inputs(&self) -> &[Leaf] {
+        match self {
+            Stage::Fold(shape) => std::slice::from_ref(&shape.leaf),
+            Stage::Join(join) => &join.inputs,
+            Stage::Compare(_) => &[],
+        }
+    }
+
+    /// Its aggregation's name; `compare` for a comparison.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Stage::Fold(shape) => shape.op.name(),
+            Stage::Join(join) => join.op.name(),
+            Stage::Compare(_) => "compare",
+        }
+    }
+
+    /// Whether its answer would turn on a last digit
+    /// ([`turns_on_last_digits`]).
+    fn turns_on_last_digits(&self) -> bool {
+        match self {
+            Stage::Fold(shape) => turns_on_last_digits(shape.op, self.inputs(), None),
+            Stage::Join(join) => turns_on_last_digits(join.op, self.inputs(), Some(&join.result)),
+            Stage::Compare(_) => false,
+        }
+    }
+
+    /// What the database works out for `node`, or why not; `None` where it is
+    /// no aggregation of groups.
+    fn aggregate(node: &PlanExpr, asked: &Asked<'_>) -> Option<Result<Self, NodeDecline>> {
+        let PlanExpr::Aggregate {
+            op,
+            expr,
+            param,
+            grouping,
+            self_pos,
+            expr_pos,
+            ..
+        } = node
+        else {
+            return None;
+        };
+        let noted_at = op.noted_at(*expr_pos, *self_pos);
+        let over = OverGroup::of(*op, param.as_deref()).ok_or(NodeDecline::Aggregation);
+        Some(over.and_then(|op| Self::over(op, expr, grouping.as_ref(), noted_at, asked)))
+    }
+
     /// Whether the database works out `node`, and as what, or why it is read
     /// in, with its place; `None` when `node` is no aggregate. The one place
     /// that decides it from the query.
     pub fn of(node: &PlanExpr, asked: &Asked<'_>) -> Option<Verdict> {
         match node {
-            PlanExpr::Aggregate {
-                op,
-                expr,
-                param,
-                grouping,
-                self_pos,
-                expr_pos,
-                ..
-            } => {
+            PlanExpr::Aggregate { self_pos, .. } => {
                 let self_pos = *self_pos;
-                let noted_at = op.noted_at(*expr_pos, self_pos);
-                let stage = OverGroup::of(*op, param.as_deref())
-                    .ok_or(NodeDecline::Aggregation)
-                    .and_then(|op| Self::over(op, expr, grouping.as_ref(), noted_at, asked));
+                let stage = Self::aggregate(node, asked)?;
+                // By itself it is better read in than decided by a last digit.
+                let stage = stage.and_then(|stage| match stage.turns_on_last_digits() {
+                    true => Err(NodeDecline::RangeFunction),
+                    false => Ok(stage),
+                });
                 Some(match stage {
                     Ok(kind) => Ok(PushShape { self_pos, kind }),
                     Err(why) => Err(Refused {
@@ -359,12 +485,11 @@ impl Stage {
             } => {
                 let self_pos = *self_pos;
                 let argument = |at: usize, expr: &PlanExpr, noted_at: usize| {
-                    let leaf = Self::argument(expr, asked).map_err(|why| Refused {
+                    Self::argument(expr, noted_at, asked).map_err(|why| Refused {
                         self_pos: Some(self_pos),
                         why,
                         argument: Some(at),
-                    })?;
-                    Ok(Argument { leaf, noted_at })
+                    })
                 };
                 let both = argument(0, first, *first_pos)
                     .and_then(|input| Ok([input, argument(1, second, *second_pos)?]));
@@ -381,18 +506,45 @@ impl Stage {
     }
 
     /// Whether `other` is the same aggregation as this one, worked out of other
-    /// selectors: of the same series, the two have the same results.
-    pub fn works_as(&self, _other: &Stage) -> bool {
-        true
+    /// selectors: of the same series, the two have the same results. Whatever
+    /// else they have has to be equal.
+    pub fn works_as(&self, other: &Stage) -> bool {
+        let mut other = other.clone();
+        if let (Stage::Fold(own), Stage::Fold(other)) = (self, &mut other) {
+            other.noted_at = own.noted_at;
+        }
+        let inputs = match &mut other {
+            Stage::Fold(shape) => std::slice::from_mut(&mut shape.leaf),
+            Stage::Join(join) => &mut join.inputs[..],
+            Stage::Compare(_) => &mut [],
+        };
+        for (own, other) in self.inputs().iter().zip(inputs) {
+            other.selector = own.selector;
+        }
+        *self == other
     }
 
-    /// The leaf a comparison's argument is. Its last digits are no reason to
+    /// What a comparison's argument is. Its last digits are no reason to
     /// decline it: nothing else can work a comparison out. `docs/api.md` §3.8
     /// says what they do.
-    fn argument(expr: &PlanExpr, asked: &Asked<'_>) -> Result<Leaf, NodeDecline> {
-        let leaf = leaf_of(Operand::of(expr), asked)?.ok_or(NodeDecline::GridOverflow)?;
-        match leaf_fits(&leaf.steps) {
-            true => Ok(leaf),
+    fn argument(
+        expr: &PlanExpr,
+        noted_at: usize,
+        asked: &Asked<'_>,
+    ) -> Result<Argument, NodeDecline> {
+        let operand = Operand::of(expr);
+        let argument = match Self::aggregate(operand.leaf, asked) {
+            Some(stage) => {
+                let steps = operand.steps.map_err(|(decline, _)| decline)?;
+                Argument::Results(stage?, steps)
+            }
+            None => {
+                let leaf = leaf_of(operand, asked)?.ok_or(NodeDecline::GridOverflow)?;
+                Argument::Leaf(leaf, noted_at)
+            }
+        };
+        match leaf_fits(argument.steps()) {
+            true => Ok(argument),
             false => Err(NodeDecline::StatementTooLarge),
         }
     }
@@ -419,9 +571,6 @@ impl Stage {
             let leaf = leaf.ok_or(NodeDecline::GridOverflow)?;
             if is_general(std::slice::from_ref(&leaf), None) && !leaf_fits(&leaf.steps) {
                 return Err(NodeDecline::StatementTooLarge);
-            }
-            if turns_on_last_digits(op, std::slice::from_ref(&leaf), None) {
-                return Err(NodeDecline::RangeFunction);
             }
             return Ok(Stage::Fold(LeafShape {
                 op,
@@ -463,23 +612,13 @@ impl Stage {
         if is_general(&shape.inputs, Some(&shape.result)) && !result_fits(&shape) {
             return Err(NodeDecline::StatementTooLarge);
         }
-        if turns_on_last_digits(op, &shape.inputs, Some(&shape.result)) {
-            return Err(NodeDecline::RangeFunction);
-        }
         Ok(Stage::Join(Box::new(shape)))
     }
 }
 
 /// Whether `expr` makes one result of two.
 fn combines(expr: &PlanExpr) -> bool {
-    matches!(
-        expr,
-        PlanExpr::SetOp { .. }
-            | PlanExpr::Binary {
-                scalar_operand: false,
-                ..
-            }
-    )
+    sides_of(expr).is_some()
 }
 
 /// How the results of an expression are matched.
@@ -534,12 +673,7 @@ fn combined(
             let result = combined(operand, asked, inputs, matched)?;
             return Ok(result.map(|result| Term::Result(Box::new(result))));
         }
-        let leaf = leaf_of(operand, asked)?;
-        // The match may be by the name, and one table holds its series.
-        if leaf.as_ref().is_some_and(|leaf| leaf.metric_name.is_none()) {
-            return Err(NodeDecline::Selector);
-        }
-        inputs.push(leaf);
+        inputs.push(input_of(operand, asked)?);
         Ok(Ok(Term::Input(inputs.len() - 1)))
     };
     let sides = (side(lhs)?, side(rhs)?);

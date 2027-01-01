@@ -50,13 +50,14 @@ use super::charge::ChargeRule;
 use super::charge::{LabelledClass, Meter, Metered};
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::explain::{Round, Trace};
-use super::grouped::{LeafValue, OnHistogram};
+use super::grouped::{BuiltLeaves, LeafValue, OnHistogram};
 use super::grouping::{Grouping, Kept, hists_win};
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
-use super::pair_table::NumberedSide;
+use super::promql_compare::Compared;
 use super::promql_recent::Recent;
 use super::render::names::LabelSource;
+use super::render::promql_compare::ArgumentSql;
 use super::render::sample::{self, MultiSql, listed_statements, multi_statements};
 use super::render::{self, Continuation, Statement, Then};
 use super::sample_rows::{HistSampleRow, LabelledPairedRow, PairedSampleRow, SampleRow};
@@ -65,9 +66,10 @@ use super::series::{
 };
 use super::series_table::{NodeSeries, Numbered, Wanted};
 use super::shape::{
-    Candidates, FoldNode, FoldShape, NodePlan, NodeStatement, Reading, Shape, StagedNode,
-    StagedNodes,
+    Candidates, FoldNode, FoldShape, LeafRead, NodePlan, NodeRead, NodeReads, NodeStatement,
+    Reading, Shape, StagedNode, StagedNodes,
 };
+use super::stage::Stage;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
     HistMatrixSeries, HistOrFloat, HistVectorSample, MatrixSeries, QueryResult, VectorSample,
@@ -1721,7 +1723,7 @@ impl MetricsEngine {
         // recorded, in node order. An accepted join's selectors each have a
         // plain metric name and one owner, so each side is recorded above
         // (T9b3-4).
-        for (node, shape) in candidates.joins() {
+        for node in candidates.joins() {
             let sides = node.selector_ids().map(|selector| {
                 let at = join_sides
                     .iter()
@@ -1729,7 +1731,7 @@ impl MetricsEngine {
                     .expect("each input of an accepted join");
                 join_sides.swap_remove(at)
             });
-            let join = NodePlan::pair(node, shape, sides.collect());
+            let join = NodePlan::several(node, sides.collect());
             self.stage_first(
                 cq,
                 join,
@@ -2296,6 +2298,9 @@ impl MetricsEngine {
             scope,
         };
         let stages = explain.as_ref().map(|_| node.node.shape.stages());
+        if let Some(refused) = node.node.shape.refused_over(&node.node.series) {
+            return Err(refused.into());
+        }
         let refused = node.node.shape.too_long();
         match self.stage_node(at, node) {
             Staging::Held(node) => {
@@ -2355,7 +2360,7 @@ impl MetricsEngine {
             .map(|(id, kept)| (id, NodeLeaf::kept(kept)))
             .collect();
         let series = numbers.expect("a node's series");
-        NodePlan::again(node, FoldShape::of(node), series, sides)
+        NodePlan::again(node, FoldShape::of(&node.kind), series, sides)
     }
 
     /// Issue #989 step P9: a kept level node staged again raw, prepared and
@@ -3131,13 +3136,18 @@ impl MetricsEngine {
         if let Some(refused) = push.refused(histograms) {
             return Err(refused.into());
         }
+        // One that counted a histogram is read again raw first.
+        let seen = rows.hist_n() > 0.0;
+        if let Some(wrong) = push.wrong_match(&rows, built).filter(|_| !seen) {
+            return Err(wrong.into());
+        }
         // No step after the built point is answered, nor refused.
         let at_ms = |step: u32| grid.point(step).start_ms;
         let bad = rows
             .first_bad()
             .filter(|step| built.is_none_or(|built| at_ms(*step) <= built));
         Ok(NodeReply {
-            seen: rows.hist_n() > 0.0,
+            seen,
             fired: Fired::of(then, histograms[0] > 0.0, bad, fallbacks, built),
             node: NodeRows {
                 self_pos,
@@ -4733,7 +4743,7 @@ pub(super) fn series_window(
 /// to be matched with the other side's, and its leaf.
 pub(super) struct PushSide {
     pub(super) selector: SelectorId,
-    pub(super) series: NumberedSide,
+    pub(super) series: Numbered,
     pub(super) leaf: NodeLeaf,
 }
 
@@ -5147,16 +5157,18 @@ enum Planned<'n> {
 }
 
 impl<'n> Planned<'n> {
-    /// A selector of `node`: all the node reads, or one side of a pair.
+    /// A selector of `node`: all the node reads, or one of several.
     fn leaf(
         node: &'n super::stage::PushShape,
         selector: SelectorId,
         series: Numbered,
         leaf: NodeLeaf,
     ) -> Self {
-        match series {
-            Numbered::Group(table) => Planned::Node(NodePlan::one(node, selector, table, leaf)),
-            Numbered::Side(series) => Planned::Side(PushSide {
+        match (&node.kind, series) {
+            (Stage::Fold(_), Numbered::Group(table)) => {
+                Planned::Node(NodePlan::one(node, selector, table, leaf))
+            }
+            (_, series) => Planned::Side(PushSide {
                 selector,
                 series,
                 leaf,
@@ -5328,85 +5340,153 @@ struct Fold<'e, 'q, 'n> {
     /// P3-cut: its leaves that tell the point their level is built to.
     built: Option<super::grouped::BuiltLeaves>,
     conditions: Conditions,
+    /// The same of each read that is an aggregation's results: a comparison's
+    /// arguments.
+    results: Vec<LevelsOf>,
+}
+
+/// What an aggregation reads at levels: the leaves that tell their built point,
+/// and the condition that counts its series' native histograms.
+struct LevelsOf {
+    built: Option<super::grouped::BuiltLeaves>,
+    hist_parts: Option<String>,
+}
+
+impl LevelsOf {
+    /// Those of `reads`, and the conditions as parts.
+    fn of(reads: &NodeReads<'_, '_>, specs: &[SideSpec]) -> (Option<BuiltLeaves>, Vec<String>) {
+        let grid = reads.shape.grid();
+        let (mut starts, mut own) = (Vec::new(), Vec::new());
+        for LeafRead { table, input, leaf } in reads.leaves() {
+            let Some(level) = &leaf.level else { continue };
+            let side = specs[input].grid;
+            if side.tells_built(true) {
+                starts.push(grid.told(side, level.window.0));
+            }
+            let series = super::render::names::Set::Table(table);
+            own.push(super::render::routed::hist_part(
+                series,
+                FoldNode::window(leaf),
+            ));
+        }
+        (BuiltLeaves::of(starts.into_iter()), own)
+    }
 }
 
 impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
     fn new(at: At<'e, 'q>, node: FoldNode<'n>) -> Self {
-        let grid = node.shape.grid();
-        let specs = node.shape.specs();
-        let levels = || {
-            let leaves = node.leaves();
-            leaves.filter_map(|(name, input, leaf)| {
-                Some((name, leaf, leaf.level.as_ref()?, &specs[input]))
-            })
-        };
-        let starts = levels()
-            .filter(|(.., spec)| spec.grid.tells_built(true))
-            .map(|(.., level, spec)| grid.told(spec.grid, level.window.0));
-        let built = super::grouped::BuiltLeaves::of(starts);
-        // Addendum r6: the histograms of its levels' own series.
-        let own: Vec<String> = levels()
-            .map(|(name, leaf, ..)| {
-                let series = super::render::names::Set::Table(name);
-                super::render::routed::hist_part(series, FoldNode::window(leaf))
-            })
-            .collect();
+        let (grid, specs) = (node.shape.grid(), node.shape.specs());
+        let (mut built, own) = LevelsOf::of(&node.reads(), &specs);
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
-        let conditions = if own.is_empty() {
+        // Addendum r6: the histograms of its levels' own series. A comparison
+        // counts those of its arguments.
+        let conditions = if own.is_empty() || node.shape.fold().is_none() {
             Conditions::NONE
         } else {
             let selectors: Vec<SelectorId> = node.sides.iter().map(|(id, _)| *id).collect();
             Conditions::of(&own, &at.scope.others(&selectors))
         };
+        let mut results = Vec::new();
+        for read in node.reads().each() {
+            let NodeRead::Results(_, reads) = read else {
+                continue;
+            };
+            let (told, own) = LevelsOf::of(&reads, &specs);
+            let own: Vec<&str> = own.iter().map(String::as_str).collect();
+            results.push(LevelsOf {
+                built: told,
+                hist_parts: super::render::routed::hist_alternatives(&own, &[]),
+            });
+            let told = told.map(|told| grid.told(reads.shape.grid(), told.least_start_ms));
+            built = BuiltLeaves::with(built, told);
+        }
         Fold {
             at,
             specs,
             built,
             conditions,
+            results,
             node,
+        }
+    }
+
+    /// What `read` reads of its selector.
+    fn side<'s>(&'s self, read: LeafRead<'s>) -> render::grouped::SideSql<'s> {
+        let LeafRead { table, input, leaf } = read;
+        let config = &self.at.engine.config;
+        let spec = &self.specs[input];
+        let level = leaf.level.as_ref();
+        let level = level.map(|level| level.read(spec, config.distributed));
+        render::leaf_sql(self.at.cq, table, spec, FoldNode::window(leaf), level)
+    }
+
+    /// The reads of a statement over `reads`, each written by `write`.
+    fn leaves_sql<'s, R>(
+        &'s self,
+        reads: &NodeReads<'s, 'n>,
+        built: Option<BuiltLeaves>,
+        write: impl FnMut(NodeRead<'s, 'n>) -> R,
+    ) -> render::stages::LeavesSql<'s, R> {
+        let mut leaves = reads.each().map(write);
+        render::stages::LeavesSql {
+            grid: reads.shape.grid(),
+            side: leaves.next().expect("a node reads a selector"),
+            others: leaves.collect(),
+            hist_samples_table: &self.at.engine.config.hist_samples_table,
+            built,
+        }
+    }
+
+    /// The aggregate of `reads`; `sent` where its rows are the statement's.
+    fn aggregate<'s>(
+        &'s self,
+        reads: &NodeReads<'s, 'n>,
+        built: Option<BuiltLeaves>,
+        hist_parts: Option<&'s str>,
+        sent: bool,
+    ) -> render::stages::FoldSql<'s> {
+        let (op, steps) = reads.shape.fold().expect("an aggregate");
+        render::stages::FoldSql {
+            leaves: self.leaves_sql(reads, built, |read| match read {
+                NodeRead::Leaf(read) => self.side(read),
+                NodeRead::Results(..) => unreachable!("only a comparison reads results"),
+            }),
+            pair: reads.shape.pair(reads.series),
+            op,
+            steps,
+            on_histogram: reads.shape.on_histogram(),
+            hist_parts,
+            sent,
         }
     }
 
     /// Its series are read from the tables sent beside it.
     fn render(&self, hist_parts: Option<&str>) -> Statement {
-        let (node, config) = (&self.node, &self.at.engine.config);
-        let mut leaves = node.leaves().map(|(name, input, leaf)| {
-            let spec = &self.specs[input];
-            let level = leaf.level.as_ref();
-            let level = level.map(|level| level.read(spec, config.distributed));
-            render::leaf_sql(self.at.cq, name, spec, FoldNode::window(leaf), level)
-        });
-        let side = leaves.next().expect("a node reads a selector");
-        let grid = node.shape.grid();
-        let leaves = render::stages::LeavesSql {
-            grid,
-            side,
-            others: leaves.collect(),
-            hist_samples_table: &config.hist_samples_table,
-            on_histogram: node.shape.on_histogram(),
-            built: self.built,
-        };
-        let statement = match node.shape {
-            FoldShape::Compare(compare) => render::compare(
-                self.at.cq,
-                &render::promql_compare::CompareSql {
-                    leaves,
-                    steps: compare.arguments.each_ref().map(|one| &one.leaf.steps),
-                    asked: self.at.asked.and_then(|asked| grid.asked(asked)),
-                },
-            ),
-            FoldShape::One(_) | FoldShape::Pair(_) => {
-                let (op, steps) = node.shape.fold().expect("an aggregate");
-                render::fold(
-                    self.at.cq,
-                    &render::stages::FoldSql {
+        let (reads, cq) = (self.node.reads(), self.at.cq);
+        let statement = match reads.shape {
+            FoldShape::Compare(compare) => {
+                let mut results = self.results.iter();
+                let leaves = self.leaves_sql(&reads, self.built, |read| match read {
+                    NodeRead::Leaf(read) => ArgumentSql::Leaf(self.side(read)),
+                    NodeRead::Results(table, reads) => {
+                        let levels = results.next().expect("an aggregation's levels");
+                        let parts = levels.hist_parts.as_deref();
+                        let fold = self.aggregate(&reads, levels.built, parts, false);
+                        ArgumentSql::Results(Box::new(fold), table)
+                    }
+                });
+                let asked = self.at.asked.and_then(|asked| leaves.grid.asked(asked));
+                render::compare(
+                    cq,
+                    &render::promql_compare::CompareSql {
                         leaves,
-                        pair: node.shape.pair(&node.series),
-                        op,
-                        steps,
-                        hist_parts,
+                        steps: compare.arguments.each_ref().map(|one| one.steps()),
+                        asked,
                     },
                 )
+            }
+            FoldShape::One(_) | FoldShape::Pair(_) => {
+                render::fold(cq, &self.aggregate(&reads, self.built, hist_parts, true))
             }
         };
         #[cfg(test)]
@@ -5430,7 +5510,12 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
                 grid: node.shape.grid(),
                 drop_name: node.shape.drops_name(),
                 met: node.shape.met(),
-                shares_at: node.shape.shares_at(),
+                compared: node.shape.compared().map(|compare| {
+                    let params = &self.at.plan.params;
+                    let asked = self.at.asked;
+                    let asked = asked.unwrap_or((params.start_ms, params.step_ms));
+                    Box::new(Compared::of(compare, asked))
+                }),
                 kept: node.shape.members(),
                 series: node.series,
             },
@@ -5673,7 +5758,7 @@ struct RollupSeries {
 /// The external tables of `stmt`'s leaves, in their order: `series`.
 fn node_tables(stmt: &Statement, series: &NodeSeries) -> Vec<clickhouse::query::ExternalTable> {
     let sent = stmt.table_sides();
-    sent.map(|(leaf, name)| series.external(leaf, name.as_str()))
+    sent.map(|(leaf, name)| series.of_table(name).external(leaf, name.as_str()))
         .collect()
 }
 
@@ -9206,7 +9291,7 @@ mod tests {
                         one_window: true,
                     },
                     met: Default::default(),
-                    shares_at: None,
+                    compared: None,
                     kept: None,
                     series: no_series().into(),
                     drop_name: false,
@@ -10901,7 +10986,7 @@ pub(super) mod verdict_tests {
             // A node of stages: one selector's and a pair's, at a level and
             // raw; and either of them again.
             (product, "NodePlan::one(", &["leaf"]),
-            (product, "NodePlan::pair(", &["read_selectors"]),
+            (product, "NodePlan::several(", &["read_selectors"]),
             (product, "NodePlan::again(", &["raw_again"]),
             // Its selector's read, its series known by index, by metric names
             // and by one name.
@@ -10945,7 +11030,7 @@ pub(super) mod verdict_tests {
             // written of each.
             (product, ".inputs", &[]),
             (product, ".selector_ids()", &["read_selectors"]),
-            (shape, ".inputs", &["wanted", "specs", "pair"]),
+            (shape, ".inputs.", &["specs", "pair"]),
             // A join's side, kept until its node is staged.
             (product, "join_sides.push(", &["read_selectors"]),
             (product, ".into_lookup()", &["of"]),
@@ -11709,7 +11794,7 @@ pub(crate) mod statement_tests {
                         numbering.meet("", id, [("job", "x")].into_iter());
                         numbering.finish()
                     };
-                    let series = match FoldShape::of(node) {
+                    let series = match FoldShape::of(&node.kind) {
                         FoldShape::One(_) => match numbered(ids[0]) {
                             Numbered::Group(table) => NodeSeries::One(table),
                             Numbered::Side(_) => panic!("{query}: a group"),

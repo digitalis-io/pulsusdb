@@ -1010,6 +1010,10 @@ pub(crate) mod tests {
         "metrics/rollup.rs: super::promql_recent::Kind::of(params.step_ms),",
         "metrics/route.rs: params.step_ms,",
         "metrics/route.rs: step_ms: accepted.width,",
+        // Issue #873: the step asked for that a comparison's error is told at.
+        "metrics/exec.rs: let asked = asked.unwrap_or((params.start_ms, params.step_ms));",
+        "metrics/promql_compare.rs: let (first_ms, step_ms) = self.asked_ms;",
+        "metrics/promql_compare.rs: let asked_ms = at_ms - after_ms.checked_rem_euclid(step_ms).unwrap_or(0);",
         "metrics/grouped.rs: step_ms: 1,",
         "metrics/render/stages.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,",
     ];

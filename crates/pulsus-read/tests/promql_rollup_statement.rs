@@ -614,7 +614,6 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
                     markers_hi: window.1,
                 }),
             },
-            on_histogram: OnHistogram::ReadIn,
             hist_samples_table: &format!("metric_hist_samples{suffix}"),
             built: BuiltLeaves::of([window.0].into_iter().filter(|_| case.points > 1)),
             others: vec![],
@@ -623,6 +622,8 @@ fn staged(fx: &Fixture, case: &Case) -> (String, SeriesTable) {
         op: OverGroup::Fold(case.op),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_parts: Some(&hist_parts),
+        on_histogram: OnHistogram::ReadIn,
+        sent: true,
     });
     assert!(
         text.contains("FROM ids_lhs"),
@@ -990,7 +991,6 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                     markers_hi: window.1,
                 }),
             },
-            on_histogram: OnHistogram::ReadIn,
             hist_samples_table: "metric_hist_samples",
             built: BuiltLeaves::of([window.0].into_iter()),
             others: vec![],
@@ -999,6 +999,8 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
         op: OverGroup::Fold(RangeAggOp::Sum),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_parts: Some(&hist_parts),
+        on_histogram: OnHistogram::ReadIn,
+        sent: true,
     });
     let sum = format!("{sum}0");
     assert_eq!(sql.matches(&sum).count(), 1, "the sum, once");

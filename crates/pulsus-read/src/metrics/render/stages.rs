@@ -48,6 +48,9 @@ pub const SCOPE_HISTOGRAMS: u32 = 2;
 /// can be taken of, and native histograms met by its second argument.
 pub const UNDIVIDED: u32 = 3;
 pub const SECOND_HISTOGRAMS: u32 = 4;
+/// A wrong match in its first argument, the step as the value; in the second,
+/// one further.
+pub const WRONG_MATCHES: u32 = 5;
 
 /// Issue #989 step P8a2: set in a point's step: the value before it holds up
 /// to there.
@@ -75,20 +78,55 @@ pub struct PairSql<'a> {
     pub leads_apart: Option<u64>,
 }
 
+/// A read of a statement, as the stages after it see it: a selector's, or the
+/// results of an aggregation that is an argument of a comparison.
+pub trait ReadSql {
+    /// The table that says what its numbers are.
+    fn table(&self) -> TableName;
+    /// How many built points it gives.
+    fn points_told(&self) -> u32;
+    /// Whether it gives them one a shard.
+    fn gives_shards(&self) -> bool;
+    /// Whether its rows of number 0 tell more than that.
+    fn tells_more(&self) -> bool;
+}
+
+impl ReadSql for SideSql<'_> {
+    fn table(&self) -> TableName {
+        self.table
+    }
+
+    /// A range function's gives its own.
+    fn points_told(&self) -> u32 {
+        match (Tells::of(self), self.value) {
+            (Some(Tells::BuiltTimes(cut)), _) => cut.shards,
+            (Some(Tells::Histograms), _) | (None, LeafValue::LastReading) => 0,
+            (None, LeafValue::Window(_)) => u32::from(self.tells_built()),
+        }
+    }
+
+    /// Its level's run rows, one a run.
+    fn gives_shards(&self) -> bool {
+        matches!(Tells::of(self), Some(Tells::BuiltTimes(_)))
+    }
+
+    fn tells_more(&self) -> bool {
+        tells_histograms(self)
+    }
+}
+
 /// The reads of a statement: an aggregate's, or the two arguments' of a
 /// comparison (issue #873).
-pub struct LeavesSql<'a> {
+pub struct LeavesSql<'a, R = SideSql<'a>> {
     /// The node's own grid, whose steps its rows count: a side may stand on
     /// another.
     pub grid: Grid,
     /// The first leaf's read, its series those of the table sent beside the
     /// statement ([`Self::lists`]).
-    pub side: SideSql<'a>,
+    pub side: R,
     /// The leaves after the first.
-    pub others: Vec<SideSql<'a>>,
+    pub others: Vec<R>,
     pub hist_samples_table: &'a str,
-    /// What a native histogram does to the node.
-    pub on_histogram: OnHistogram,
     /// The leaves that tell their built point.
     pub built: Option<BuiltLeaves>,
 }
@@ -99,8 +137,12 @@ pub struct FoldSql<'a> {
     pub pair: Option<PairSql<'a>>,
     pub op: OverGroup,
     pub steps: &'a ScalarSteps,
+    /// What a native histogram does to it.
+    pub on_histogram: OnHistogram,
     /// Read at a level: the histogram counts of its scope.
     pub hist_parts: Option<&'a str>,
+    /// Whether its rows are sent, and not read by a further stage.
+    pub sent: bool,
 }
 
 #[cfg(test)]
@@ -120,20 +162,21 @@ impl FoldSql<'_> {
     fn checked(&self) -> bool {
         self.pair.as_ref().is_some_and(|pair| pair.checked)
     }
+
+    /// How each of its leaves stands to the native histograms: a counted one
+    /// is a reading like any other, and is not told of.
+    pub(super) fn histograms(&self) -> Histograms<'_> {
+        Histograms {
+            table: self.leaves.hist_samples_table,
+            count: None,
+            unmet: self.leaves.unmet(),
+            told_at: (self.on_histogram != OnHistogram::Counted)
+                .then_some(ToldAt::Places(&[NODE_HISTOGRAMS])),
+        }
+    }
 }
 
 impl<'a> LeavesSql<'a> {
-    /// The reads the statement makes, in the order their series are numbered.
-    pub(super) fn each(&self) -> impl Iterator<Item = &SideSql<'a>> {
-        std::iter::once(&self.side).chain(&self.others)
-    }
-
-    /// The tables sent beside the statement, one for each leaf: its series,
-    /// each with what the statement knows it by.
-    pub fn lists(&self) -> impl Iterator<Item = TableName> {
-        self.each().map(|side| side.table)
-    }
-
     /// The leaves whose native histograms are counted before anything is read;
     /// a plain metric read raw tells of its own as it is read.
     fn counted(&self) -> impl Iterator<Item = &SideSql<'a>> {
@@ -158,15 +201,6 @@ impl<'a> LeavesSql<'a> {
         })
     }
 
-    /// How each leaf of an aggregate stands to the native histograms.
-    pub(super) fn histograms(&self) -> Histograms {
-        Histograms {
-            count: None,
-            unmet: self.unmet(),
-            told_at: ToldAt::Places(&[NODE_HISTOGRAMS]),
-        }
-    }
-
     /// The histograms of the node's own series, counted where its samples are
     /// read: written as its scope's are, so that a scope of no other selector
     /// is the same text and is counted once.
@@ -178,11 +212,24 @@ impl<'a> LeavesSql<'a> {
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         hist_alternatives(&parts, &[]).expect("a leaf whose histograms are counted")
     }
+}
+
+impl<R: ReadSql> LeavesSql<'_, R> {
+    /// The reads the statement makes, in the order their series are numbered.
+    pub(super) fn each(&self) -> impl Iterator<Item = &R> {
+        std::iter::once(&self.side).chain(&self.others)
+    }
+
+    /// The tables sent beside the statement, one for each leaf: its series,
+    /// each with what the statement knows it by.
+    pub fn lists(&self) -> impl Iterator<Item = TableName> {
+        self.each().map(ReadSql::table)
+    }
 
     /// Whether a leaf gives the times its level is built to as they are read,
     /// one a shard: a plain metric's.
     fn by_shard(&self) -> bool {
-        self.each().any(gives_shards)
+        self.each().any(ReadSql::gives_shards)
     }
 
     /// The text of the least built point, over the rows of number 0, of which
@@ -193,7 +240,7 @@ impl<'a> LeavesSql<'a> {
             least_start_ms,
         } = self.built?;
         if self.by_shard() {
-            let points = self.each().map(points_told).sum();
+            let points = self.each().map(ReadSql::points_told).sum();
             // Of number 0's rows alone: a value may be no whole number.
             let time = "toInt64(if(sn = 0, v, 0))";
             let least = built_point_sql("shard", time, "sn = 0", points, least_start_ms);
@@ -207,8 +254,8 @@ impl<'a> LeavesSql<'a> {
 
     /// What number 0 holds past the grid's steps, over its rows there.
     pub(super) fn facts(&self) -> Option<Facts> {
-        let histograms = self.each().any(tells_histograms);
-        match (self.least_built(), histograms) {
+        let more = self.each().any(ReadSql::tells_more);
+        match (self.least_built(), more) {
             (None, false) => None,
             (Some(value), false) => Some(Facts {
                 value,
@@ -247,7 +294,7 @@ impl Facts {
     pub(super) const BUILT: &'static str = concat!("gi = ", facts_from!());
     /// Whether a row is a fact, and whether it is a step's.
     pub(super) const PAST: &'static str = concat!("gi >= ", facts_from!());
-    const ON_A_STEP: &'static str = concat!("gi < ", facts_from!());
+    pub(super) const ON_A_STEP: &'static str = concat!("gi < ", facts_from!());
 }
 
 /// What a raw leaf is read under: that no native histogram was counted, nor,
@@ -272,14 +319,16 @@ impl std::fmt::Display for Unmet {
 }
 
 /// How a leaf stands to the native histograms.
-pub(super) struct Histograms {
+pub(super) struct Histograms<'a> {
+    /// The table of them.
+    pub table: &'a str,
     /// What the count its read asks for is, where the statement counts each
     /// argument's.
     pub count: Option<&'static str>,
     /// What it is read raw under; `None` where nothing is counted before it.
     pub unmet: Option<Unmet>,
     /// The steps at which the readings of a plain metric tell of one.
-    pub told_at: ToldAt,
+    pub told_at: Option<ToldAt>,
 }
 
 /// The steps at which a native histogram is told of, each so much past the
@@ -322,20 +371,6 @@ pub(super) fn tells_histograms(side: &SideSql<'_>) -> bool {
     matches!(Tells::of(side), Some(Tells::Histograms))
 }
 
-/// Whether a leaf's rows of number 0 are its level's run rows, one a run.
-fn gives_shards(side: &SideSql<'_>) -> bool {
-    matches!(Tells::of(side), Some(Tells::BuiltTimes(_)))
-}
-
-/// How many built points a leaf gives: a range function's gives its own.
-fn points_told(side: &SideSql<'_>) -> u32 {
-    match (Tells::of(side), side.value) {
-        (Some(Tells::BuiltTimes(cut)), _) => cut.shards,
-        (Some(Tells::Histograms), _) | (None, LeafValue::LastReading) => 0,
-        (None, LeafValue::Window(_)) => u32::from(side.tells_built()),
-    }
-}
-
 /// The statement: leaves, their pairs if they are two results, numbers applied
 /// to a value, fold, send. The native histograms of its window are counted
 /// first where a leaf does not tell of its own, and nothing is read where
@@ -347,8 +382,10 @@ pub fn fold_statement(fold: &FoldSql<'_>) -> String {
         }
         (pair, _, op) => {
             let facts = fold.leaves.facts();
-            let histograms = |_| fold.leaves.histograms();
-            let mut rows = leaves(&fold.leaves, fold.steps, &histograms);
+            let histograms = fold.histograms();
+            let mut rows = leaves(&fold.leaves, &|_, side, ids| {
+                leaf(side, fold.leaves.grid, fold.steps, &histograms, ids)
+            });
             if let Some(pair) = pair {
                 rows = paired(&rows, pair, facts.as_ref());
             }
@@ -382,7 +419,10 @@ fn head(fold: &FoldSql<'_>, beside: Option<&str>) -> String {
 
 /// The start of a statement's head: the grid, and the arrays of its series
 /// ([`numbers`]).
-pub(super) fn grid_and_series(reads: &LeavesSql<'_>, arrays: (&str, &[&str])) -> String {
+pub(super) fn grid_and_series<R: ReadSql>(
+    reads: &LeavesSql<'_, R>,
+    arrays: (&str, &[&str]),
+) -> String {
     let Grid {
         start_ms,
         step_ms,
@@ -456,7 +496,7 @@ WHERE hist_n > 0{or_own}",
 /// The arrays of what the statement knows its series by, each in number order:
 /// the IDs of each leaf's, and of all together the `columns` the later stages
 /// read, by their `names`. A second leaf's numbers go on after the first's.
-fn numbers(reads: &LeavesSql<'_>, (columns, names): (&str, &[&str])) -> String {
+fn numbers<R: ReadSql>(reads: &LeavesSql<'_, R>, (columns, names): (&str, &[&str])) -> String {
     let mut told: Vec<String> = Vec::new();
     for (list, (array, ids)) in reads.lists().zip(LEAVES) {
         told.push(format!(
@@ -477,33 +517,35 @@ fn numbers(reads: &LeavesSql<'_>, (columns, names): (&str, &[&str])) -> String {
     told.join(",\n  ")
 }
 
-/// The rows of the leaves, their steps the node's, `steps` applied to
-/// a plain metric's values; `histograms` says how each stands to the native
-/// histograms.
-pub(super) fn leaves(
-    reads: &LeavesSql<'_>,
+/// The rows of a selector's read, its steps those of `grid`, `steps` applied to
+/// a plain metric's values, its series numbered by the array `ids`.
+pub(super) fn leaf(
+    side: &SideSql<'_>,
+    grid: Grid,
     steps: &ScalarSteps,
-    histograms: &dyn Fn(usize) -> Histograms,
+    histograms: &Histograms<'_>,
+    ids: &str,
 ) -> String {
-    let leaf = |at: usize, side: &SideSql<'_>, ids: &str| {
-        let histograms = histograms(at);
-        let (number, ahead_ms) = (number(ids), reads.grid.ahead_of(side.grid));
-        let steps = match (side.value, &side.level) {
-            (LeafValue::LastReading, _) => {
-                last::steps(reads, steps, side, &histograms, &number, ahead_ms)
-            }
-            (LeafValue::Window(func), Some(level)) => {
-                level_steps(side, func, level, ahead_ms, &number)
-            }
-            (LeafValue::Window(func), None) => {
-                let unmet = histograms.unmet.expect("its histograms are counted");
-                raw_leaf(side, func, &number, unmet)
-            }
-        };
-        on_grid(steps, side, reads.grid, histograms.count)
+    let (number, ahead_ms) = (number(ids), grid.ahead_of(side.grid));
+    let steps = match (side.value, &side.level) {
+        (LeafValue::LastReading, _) => last::steps(steps, side, histograms, &number, ahead_ms),
+        (LeafValue::Window(func), Some(level)) => level_steps(side, func, level, ahead_ms, &number),
+        (LeafValue::Window(func), None) => {
+            let unmet = histograms.unmet.expect("its histograms are counted");
+            raw_leaf(side, func, &number, unmet)
+        }
     };
+    on_grid(steps, side, grid, histograms.count)
+}
+
+/// The rows of the leaves, each `read` from its place, itself, and the array
+/// of what its numbers stand for.
+pub(super) fn leaves<R: ReadSql>(
+    reads: &LeavesSql<'_, R>,
+    read: &dyn Fn(usize, &R, &str) -> String,
+) -> String {
     if reads.lists().count() == 1 {
-        return leaf(0, &reads.side, SERIES_IDS);
+        return read(0, &reads.side, SERIES_IDS);
     }
     // A leaf's numbers go on after those before it, and its shards are apart
     // by the points those give.
@@ -514,17 +556,17 @@ pub(super) fn leaves(
             true => "sn".to_string(),
             false => format!("if(sn = 0, 0, sn{before}) AS sn"),
         };
-        let shard = match (reads.by_shard(), gives_shards(side)) {
+        let shard = match (reads.by_shard(), side.gives_shards()) {
             (false, _) => String::new(),
             (true, true) => format!(", toUInt32(shard + {points}) AS shard"),
             (true, false) => format!(", toUInt32({}) AS shard", points + 1),
         };
         texts.push(format!(
             "SELECT {number}, gi, v{shard} FROM (\n{}\n)",
-            leaf(at, side, ids)
+            read(at, side, ids)
         ));
         before += &format!(" + length({ids})");
-        points += points_told(side);
+        points += side.points_told();
     }
     texts.join("\nUNION ALL\n")
 }

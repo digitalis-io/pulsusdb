@@ -265,6 +265,14 @@ impl OverGroup {
         })
     }
 
+    /// Its name in PromQL.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            OverGroup::Fold(op) => op.name(),
+            OverGroup::Pick(pick) => pick.by.name(),
+        }
+    }
+
     /// As an explain entry says it.
     fn told(self) -> String {
         match self {
@@ -824,21 +832,26 @@ impl Combine {
         matches!(self, Combine::Operator { named, .. } if named.changes_metric_schema())
     }
 
-    fn told(&self) -> String {
+    /// The operator as the query has it.
+    pub(super) fn written(&self) -> &'static str {
         use pulsus_promql::plan::SetOp;
         match self {
-            Combine::Operator {
-                named,
-                bool_modifier,
-                ..
-            } => {
-                let modifier = if *bool_modifier { " bool" } else { "" };
-                format!("{}{modifier}", named.item_type_str())
-            }
-            Combine::Set(SetOp::And) => "and".to_string(),
-            Combine::Set(SetOp::Or) => "or".to_string(),
-            Combine::Set(SetOp::Unless) => "unless".to_string(),
+            Combine::Operator { named, .. } => named.item_type_str(),
+            Combine::Set(SetOp::And) => "and",
+            Combine::Set(SetOp::Or) => "or",
+            Combine::Set(SetOp::Unless) => "unless",
         }
+    }
+
+    fn told(&self) -> String {
+        let modifier = match self {
+            Combine::Operator {
+                bool_modifier: true,
+                ..
+            } => " bool",
+            Combine::Operator { .. } | Combine::Set(_) => "",
+        };
+        format!("{}{modifier}", self.written())
     }
 }
 
@@ -1264,7 +1277,7 @@ impl ScalarSteps {
     /// What is applied, the last first and all before what it is applied to,
     /// as an explain entry says it: `sum(abs(m - 1) / 8 / 2)` has `numbers
     /// applied: 2; functions applied: abs; numbers applied: 1; `.
-    fn told(&self) -> String {
+    pub(super) fn told(&self) -> String {
         let steps: Vec<&ValueStep> = self.iter().collect();
         steps
             .chunk_by(|one, next| {
@@ -1314,9 +1327,8 @@ pub struct RangePush {
     pub drop_name: bool,
     /// What each count of native histograms its rows tell does.
     pub met: [OnMet; COUNTS],
-    /// Where a note about values no share can be taken of points (issue
-    /// #873); `None` for a node that takes none.
-    pub shares_at: Option<usize>,
+    /// What a comparison's rows are read by (issue #873).
+    pub compared: Option<Box<super::promql_compare::Compared>>,
     /// How many members of a group it keeps, where it does.
     pub kept: Option<f64>,
 }
@@ -1347,6 +1359,21 @@ impl RangePush {
             }),
             _ => None,
         })
+    }
+
+    /// The error of an argument of a comparison, its match wrong at a step the
+    /// levels are `built` to: the first step's, and there the first
+    /// argument's.
+    pub fn wrong_match(&self, rows: &RangeRows, built: Option<i64>) -> Option<PromqlError> {
+        let compared = self.compared.as_ref()?;
+        let steps = rows.wrong_matches.iter().enumerate();
+        let first = steps.filter_map(|(argument, step)| Some(((*step)?, argument)));
+        let (step, argument) = first.min()?;
+        let at_ms = self.grid.point(step).start_ms;
+        // One at a fixed time is the error of the first step.
+        let asked_ms = self.grid.step_time(at_ms).unwrap_or(compared.asked_ms.0);
+        let answered = built.is_none_or(|built| at_ms <= built);
+        answered.then(|| compared.wrong_match(argument, asked_ms))
     }
 }
 
@@ -1434,6 +1461,8 @@ pub struct RangeRows {
     /// Issue #989 step P8b: the first step, in grid order, at which a match
     /// is wrong.
     first_bad: Option<u32>,
+    /// The same of each argument of a comparison.
+    wrong_matches: [Option<u32>; COUNTS],
     /// P3-cut: the least point its levels are built to.
     built: Option<i64>,
     /// The runs, and each number's place among them.
@@ -1450,7 +1479,7 @@ impl RangeRows {
         points: u32,
     ) {
         use super::render::stages::{
-            NODE_HISTOGRAMS, SCOPE_HISTOGRAMS, SECOND_HISTOGRAMS, UNDIVIDED,
+            NODE_HISTOGRAMS, SCOPE_HISTOGRAMS, SECOND_HISTOGRAMS, UNDIVIDED, WRONG_MATCHES,
         };
         match class {
             RunsClass::Facts => {
@@ -1467,6 +1496,11 @@ impl RangeRows {
                         self.undivided = true;
                     } else if gi == points + SCOPE_HISTOGRAMS {
                         self.hist_n += value;
+                    } else if let Some(wrong) = gi
+                        .checked_sub(points + WRONG_MATCHES)
+                        .and_then(|argument| self.wrong_matches.get_mut(argument as usize))
+                    {
+                        *wrong = Some(value as u32);
                     }
                 }
             }
@@ -1531,6 +1565,19 @@ impl BuiltLeaves {
         })
     }
 
+    /// `leaves` and, if it tells its point, one more, its window's start
+    /// `told_ms`.
+    pub fn with(leaves: Option<Self>, told_ms: Option<i64>) -> Option<Self> {
+        let one = BuiltLeaves::of(told_ms.into_iter());
+        let (Some(met), Some(more)) = (leaves, one) else {
+            return leaves.or(one);
+        };
+        Some(BuiltLeaves {
+            count: met.count + more.count,
+            least_start_ms: met.least_start_ms.min(more.least_start_ms),
+        })
+    }
+
     /// The point the node is answered to, of what its statement `told`.
     pub fn observed(self, told: Option<i64>) -> i64 {
         observed(told, self.least_start_ms)
@@ -1561,7 +1608,8 @@ pub fn range_rows_node(
             annotations.info_at(*at, histogram_ignored_in_aggregation_info(aggregation));
         }
     }
-    if let Some(at) = push.shares_at.filter(|_| rows.undivided) {
+    let shares_at = push.compared.as_ref().map(|compared| compared.shares_at);
+    if let Some(at) = shares_at.filter(|_| rows.undivided) {
         use pulsus_promql::annotations::messages::compare_needs_finite_values_info;
         annotations.info_at(at, compare_needs_finite_values_info());
     }
@@ -2015,7 +2063,7 @@ mod tests {
             series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
             drop_name: shape.leaf.drops_name(),
             met: [shape.on_histogram().on_met(), OnMet::Nothing],
-            shares_at: None,
+            compared: None,
             kept: None,
         };
         let mut read = RangeRows::default();

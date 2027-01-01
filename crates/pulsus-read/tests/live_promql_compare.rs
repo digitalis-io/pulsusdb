@@ -2063,8 +2063,9 @@ async fn compare_of_two_different_aggregations() {
         ("pod", "p2", 0., 0.5),
         ("pod", "p3", 0., 0.5),
     ];
-    let two_ratios =
-        "compare(sum by (pod) (ratio_a / ratio_b), sum by (pod) (ratio_c / ratio_d) > 5)";
+    // The divisor is read otherwise, so each side has a table of its own.
+    let two_ratios = "compare(sum by (pod) (ratio_a / max_over_time(ratio_b[5m])), \
+                      sum by (pod) (ratio_c / max_over_time(ratio_d[5m])) > 5)";
     let mut failures = Failures::default();
     let range = fixture.minutes(50, 60, 5);
     for reads in BOTH {

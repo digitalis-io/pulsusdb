@@ -2,48 +2,116 @@
 //! arguments, the table of their series, and the words it is refused with.
 //! What the database makes of them is `render/promql_compare.rs`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use pulsus_promql::plan::{OverTimeParamFn, RangeSource, for_each_child};
-use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId};
+use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId, SelectorSpec};
 
-use super::compile::spelled;
-use super::grouped::{Grid, Leaf, MadeInto, OnHistogram, RangeCall};
+use super::compile::{operator_of, spelled};
+use super::grouped::{
+    Grid, JoinOp, Leaf, LeafValue, MOST_INPUTS, MadeInto, OnHistogram, RangeCall, ScalarSteps,
+};
 use super::pair_table::NumberedSide;
-use super::stage::{NodeDecline, Refused};
+use super::series_table::{GroupKey, NodeSeries};
+use super::shape::FoldShape;
+use super::stage::{DeclinedAt, NodeDecline, Refused, Stage};
 use crate::compare::{META_TYPE, SIDES};
 
 /// How many arguments a comparison has.
 pub const ARGUMENTS: usize = 2;
 
-/// One argument: what it reads, and where in the query a note about it
-/// points.
+/// One argument.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Argument {
-    pub leaf: Leaf,
-    pub noted_at: usize,
+pub enum Argument {
+    /// What it reads of a selector, and where in the query a note about it
+    /// points.
+    Leaf(Leaf, usize),
+    /// The results of an aggregation, and the numbers applied to each.
+    Results(Stage, ScalarSteps),
 }
 
 impl Argument {
+    /// The selectors it reads, in written order.
+    pub fn inputs(&self) -> &[Leaf] {
+        match self {
+            Argument::Leaf(leaf, _) => std::slice::from_ref(leaf),
+            Argument::Results(stage, _) => stage.inputs(),
+        }
+    }
+
+    /// The aggregation whose results it is, if it is one.
+    pub fn results(&self) -> Option<&Stage> {
+        match self {
+            Argument::Leaf(..) => None,
+            Argument::Results(stage, _) => Some(stage),
+        }
+    }
+
+    /// The numbers applied to a value it is compared by.
+    pub fn steps(&self) -> &ScalarSteps {
+        match self {
+            Argument::Leaf(leaf, _) => &leaf.steps,
+            Argument::Results(_, steps) => steps,
+        }
+    }
+
+    pub fn grid(&self) -> Grid {
+        match self {
+            Argument::Leaf(leaf, _) => leaf.grid,
+            Argument::Results(stage, _) => FoldShape::of(stage).grid(),
+        }
+    }
+
     /// What a native histogram among its values does.
     pub fn on_histogram(&self) -> OnHistogram {
-        let Leaf { value, steps, .. } = &self.leaf;
-        OnHistogram::of(*value, MadeInto::Comparison, steps, self.noted_at)
+        match self {
+            Argument::Leaf(leaf, noted_at) => {
+                OnHistogram::of(leaf.value, MadeInto::Comparison, &leaf.steps, *noted_at)
+            }
+            // Nothing else can read it in.
+            Argument::Results(stage, _) => match FoldShape::of(stage).on_histogram() {
+                OnHistogram::ReadIn => OnHistogram::Refused,
+                other => other,
+            },
+        }
     }
 
     /// What is refused where it meets a native histogram it has no answer
     /// for.
     pub fn of_histograms(&self) -> String {
-        let over = match self.leaf.value.windowed() {
-            Some(func) => {
+        let function = |value: LeafValue| {
+            value.windowed().map(|func| {
                 let name = func.name();
                 // Without the number it is given.
                 let (name, _) = name.split_once('(').unwrap_or((&name, ""));
-                format!("{name}()")
-            }
-            None => "a metric with a number applied,".to_string(),
+                format!("{name}() of ")
+            })
         };
-        not_over(&format!("{over} of native histograms"))
+        let over = match self {
+            Argument::Leaf(leaf, _) => function(leaf.value)
+                .unwrap_or_else(|| "a metric with a number applied, of ".to_string()),
+            Argument::Results(stage, _) => {
+                let inside = match stage {
+                    Stage::Fold(shape) => function(shape.leaf.value),
+                    Stage::Join(join) => Some(format!("\"{}\" of ", join.result.by.written())),
+                    Stage::Compare(_) => None,
+                };
+                format!("{}() of {}", stage.name(), inside.unwrap_or_default())
+            }
+        };
+        not_over(&format!("{over}native histograms"))
+    }
+
+    /// What it reads, as an explain entry says it: an aggregation in brackets,
+    /// after the numbers applied to it.
+    fn told(&self) -> String {
+        match self {
+            Argument::Leaf(leaf, _) => leaf.told(),
+            Argument::Results(stage, steps) => {
+                format!("{}({})", steps.told(), FoldShape::of(stage).stages())
+            }
+        }
     }
 }
 
@@ -60,14 +128,91 @@ impl CompareShape {
     /// The steps it is answered at: the first argument's that moves with
     /// them, as a pair's are.
     pub fn grid(&self) -> Grid {
-        let [first, second] = self.arguments.each_ref().map(|one| one.leaf.grid);
+        let [first, second] = self.arguments.each_ref().map(Argument::grid);
         if first.is_pinned() { second } else { first }
+    }
+
+    /// Whether the two give the same values but for the numbers applied, so
+    /// that one read is both: `alike` tells whether two selectors, by their
+    /// places among the inputs, are read alike and have the same series.
+    pub fn one_read(&self, alike: impl Fn(usize, usize) -> bool) -> bool {
+        let [first, second] = &self.arguments;
+        let Some(results) = first.results().zip(second.results()) else {
+            return first.results().or(second.results()).is_none() && alike(0, 1);
+        };
+        let inputs = first.inputs().len();
+        results.0.works_as(results.1) && (0..inputs).all(|at| alike(at, inputs + at))
+    }
+
+    /// What is refused of the series of `table`: groups it can not list, or a
+    /// match it can not make.
+    pub fn refused_over(&self, table: &CompareTable) -> Option<PromqlError> {
+        let refused = |(argument, series): (&Argument, &Option<NodeSeries>)| {
+            let NodeSeries::Pair(pair) = series.as_ref()? else {
+                return None;
+            };
+            let why = if pair.metadata() {
+                "a type or a unit among its labels"
+            } else if pair.adds() {
+                "a copied label that changes within the range"
+            } else {
+                return None;
+            };
+            let aggregation = argument.results()?.name();
+            let construct = not_over(&format!("{aggregation}() with {why}"));
+            Some(PromqlError::Unsupported { construct })
+        };
+        let arguments = self.arguments.iter().zip(&table.results);
+        arguments.filter(|_| !table.is_empty).find_map(refused)
     }
 
     /// The stages of its statement, as its explain entry begins with them.
     pub fn stages(&self) -> String {
-        let [first, second] = self.arguments.each_ref().map(|one| one.leaf.told());
+        let [first, second] = self.arguments.each_ref().map(Argument::told);
         format!("compare; {first}; {second}")
+    }
+}
+
+/// What a comparison's rows are read by, but for its series.
+#[derive(Debug, Clone)]
+pub struct Compared {
+    /// Where a note about values no share can be taken of points.
+    pub shares_at: usize,
+    /// The outermost operator of each argument that matches two vectors.
+    pub operators: [Option<&'static str>; ARGUMENTS],
+    /// The first step asked for, and the step.
+    pub asked_ms: (i64, i64),
+}
+
+impl Compared {
+    pub fn of(compare: &CompareShape, asked_ms: (i64, i64)) -> Self {
+        let operator = |argument: &Argument| match argument.results()? {
+            Stage::Join(join) => Some(join.result.by.written()),
+            Stage::Fold(_) | Stage::Compare(_) => None,
+        };
+        Compared {
+            shares_at: compare.self_pos,
+            operators: compare.arguments.each_ref().map(operator),
+            asked_ms,
+        }
+    }
+
+    /// The error of the match of argument `argument`, wrong at `at_ms`, a step
+    /// that was read: told at the step asked for that takes it.
+    pub fn wrong_match(&self, argument: usize, at_ms: i64) -> PromqlError {
+        let (first_ms, step_ms) = self.asked_ms;
+        let after_ms = at_ms.saturating_sub(first_ms);
+        let asked_ms = at_ms - after_ms.checked_rem_euclid(step_ms).unwrap_or(0);
+        let at = chrono::DateTime::from_timestamp_millis(asked_ms).unwrap_or_default();
+        PromqlError::BadMatching {
+            detail: format!(
+                "compare(): the {} argument has more than one series for the same match group of \
+                 \"{}\" at {}; ask it alone to see which",
+                ["first", "second"][argument],
+                self.operators[argument].unwrap_or_default(),
+                at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ),
+        }
     }
 }
 
@@ -92,7 +237,7 @@ pub fn too_long() -> PromqlError {
 /// What the comparison of `plan` that `refused` is about is refused with;
 /// `None` for an aggregate, which is read in. The one place that words it:
 /// from the outside in, down to the node that is declined, the numbers
-/// around it passed over.
+/// around each passed over.
 pub fn refusal(plan: &QueryPlan, refused: &Refused) -> Option<PromqlError> {
     let argument = argument_of(&plan.root, refused.self_pos?, refused.argument?)?;
     Some(unsupported(declined(plan, argument, refused.why)))
@@ -118,10 +263,10 @@ fn argument_of(expr: &PlanExpr, self_pos: usize, at: usize) -> Option<&PlanExpr>
 }
 
 fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
-    let node = super::stage::declined_in(argument, why);
-    not_over(&match why {
+    let DeclinedAt { around, node } = super::stage::declined_in(plan, argument, why);
+    let over = match why {
         NodeDecline::Parameter => "a number that can change with the step".to_string(),
-        NodeDecline::GridOverflow => "times this far apart".to_string(),
+        NodeDecline::GridOverflow => return not_over("times this far apart"),
         NodeDecline::StatementTooLarge => return TOO_LONG.to_string(),
         NodeDecline::Selector => {
             let inside = selector_of(node).is_some_and(|id| plan.selectors[id].in_subquery);
@@ -131,11 +276,61 @@ fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
             unread_selector(plan, node)
         }
         NodeDecline::RangeFunction | NodeDecline::Function => unread_function(node),
-        NodeDecline::Aggregation
-        | NodeDecline::NameGrouping
-        | NodeDecline::Operator
-        | NodeDecline::Matching => spelled(node),
-    })
+        NodeDecline::Aggregation => match (node, around.is_empty()) {
+            (PlanExpr::Aggregate { param: Some(_), .. }, true) => {
+                format!("{} with this number", spelled(node))
+            }
+            _ => spelled(node),
+        },
+        NodeDecline::NameGrouping => format!("{} by the metric's name", spelled(node)),
+        NodeDecline::Operator => uncombined(&around, node),
+        NodeDecline::Matching => unmatched(node),
+    };
+    let around = around.into_iter().map(|outer| match operator_of(outer) {
+        Some(operator) => format!("\"{operator}\" of "),
+        None => format!("{} of ", spelled(outer)),
+    });
+    not_over(&(around.collect::<String>() + &over))
+}
+
+/// An operator whose results are not worked out: no statement computes it, or
+/// not what is `around` it of so many vectors.
+fn uncombined(around: &[&PlanExpr], node: &PlanExpr) -> String {
+    let computed = match node {
+        PlanExpr::Binary { op, .. } => JoinOp::of(*op).is_ok(),
+        _ => true,
+    };
+    match around {
+        [PlanExpr::Aggregate { param, .. }, ..] if computed => match (param, operator_of(node)) {
+            (Some(_), Some(operator)) => format!("\"{operator}\""),
+            _ => format!("more than {MOST_INPUTS} vectors"),
+        },
+        _ => spelled(node),
+    }
+}
+
+/// What of a match, `node` the outermost operator of it, is not worked out.
+fn unmatched(node: &PlanExpr) -> String {
+    let quoted = |node| format!("\"{}\"", operator_of(node).unwrap_or_default());
+    match filled(node) {
+        Some(filled) => format!("{} with fill", quoted(filled)),
+        None => format!(
+            "{} of more than two vectors, matched by chosen labels",
+            quoted(node)
+        ),
+    }
+}
+
+/// The first operator in `node` with a `fill`.
+fn filled(node: &PlanExpr) -> Option<&PlanExpr> {
+    if let PlanExpr::Binary { fill, .. } = node
+        && *fill != pulsus_promql::FillValues::default()
+    {
+        return Some(node);
+    }
+    let mut found = None;
+    for_each_child(node, &mut |child| found = found.or_else(|| filled(child)));
+    found
 }
 
 /// What a range function reads, `None` for any other expression.
@@ -175,15 +370,26 @@ fn unread_function(node: &PlanExpr) -> String {
     }
 }
 
+/// What of a selector's name is not read.
+fn unread_name(selector: &SelectorSpec) -> &'static str {
+    match selector.metric_name {
+        Some(_) => "a metric name with a second matcher on the name",
+        // Only a side of a pair needs one.
+        None => "a selector without a metric name",
+    }
+}
+
 /// What of a selector is not read: what stands around it, or its name.
 fn unread_selector(plan: &QueryPlan, node: &PlanExpr) -> String {
     match (node, range_of(node)) {
-        (PlanExpr::Selector(_), _) => "a metric name with a second matcher on the name".to_string(),
+        (PlanExpr::Selector(id), _) => unread_name(&plan.selectors[*id]).to_string(),
         (_, Some(RangeSource::Subquery(_))) => format!("{} of a subquery", spelled(node)),
         (_, Some(RangeSource::Selector(id))) => {
-            let range = match plan.selectors[*id].smoothed {
-                true => "a smoothed range",
-                false => "an anchored range",
+            let selector = &plan.selectors[*id];
+            let range = match (selector.smoothed, selector.anchored) {
+                (true, _) => "a smoothed range",
+                (false, true) => "an anchored range",
+                (false, false) => unread_name(selector),
             };
             format!("{} of {range}", spelled(node))
         }
@@ -204,6 +410,56 @@ struct Row {
     pairs: Box<[u64]>,
 }
 
+/// What one argument's values are of, each by its number in the argument's
+/// read.
+pub enum ArgumentSeries {
+    /// A selector's series, by their IDs.
+    Selector(NumberedSide),
+    /// An aggregation's results, by the numbers its statement gives them.
+    Results(NodeSeries),
+}
+
+/// One of them: its number, the hash of the labels it is matched by, all but
+/// the metric's name, and its labels.
+type Numbered<'s> = (u128, u128, Cow<'s, GroupKey>);
+
+impl ArgumentSeries {
+    /// Each, in the order of the numbers.
+    fn compared(&self) -> Vec<Numbered<'_>> {
+        match self {
+            ArgumentSeries::Selector(side) => {
+                let id = pulsus_recent::wire::raw;
+                let series = side.series();
+                series
+                    .map(|(own, matched, labels)| (id(own), matched, Cow::Borrowed(labels)))
+                    .collect()
+            }
+            ArgumentSeries::Results(series) => {
+                let results = series.results().into_iter();
+                results
+                    .map(|(number, labels)| (number.into(), labels.matched(), labels))
+                    .collect()
+            }
+        }
+    }
+
+    /// Whether it gives nothing at all. A match that can be wrong has series,
+    /// though it may have no result.
+    fn is_empty(&self) -> bool {
+        match self {
+            ArgumentSeries::Selector(side) => side.is_empty(),
+            ArgumentSeries::Results(series) => series.is_empty(),
+        }
+    }
+
+    fn into_results(self) -> Option<NodeSeries> {
+        match self {
+            ArgumentSeries::Selector(_) => None,
+            ArgumentSeries::Results(series) => Some(series),
+        }
+    }
+}
+
 /// The series of a comparison, and the pairs of a label and a value its answer
 /// is about: those of the first argument's series, without the ones they all
 /// have. Two metrics' series match by every label, the name apart.
@@ -214,6 +470,8 @@ pub struct CompareTable {
     /// value: in order of the label, then the value.
     pairs: Vec<(u32, Box<str>)>,
     labels: Vec<Box<str>>,
+    /// What each leaf that is an aggregation reads.
+    results: [Option<NodeSeries>; ARGUMENTS],
     /// Whether an argument has no series, so that nothing is asked.
     pub is_empty: bool,
 }
@@ -226,10 +484,31 @@ const TOTALS: u64 = 0;
 
 impl CompareTable {
     /// Of the two arguments' series; `one_read` where one read gives both.
-    pub fn of(sides: [NumberedSide; ARGUMENTS], one_read: bool) -> Self {
-        let [first, second] = &sides;
+    pub fn of(sides: [ArgumentSeries; ARGUMENTS], one_read: bool) -> Self {
+        let is_empty = sides.iter().any(ArgumentSeries::is_empty);
+        let (leaves, pairs, labels) = Self::numbered(&sides, one_read);
+        let mut results = sides.map(ArgumentSeries::into_results);
+        if one_read {
+            results[1] = None;
+        }
+        CompareTable {
+            leaves,
+            pairs,
+            labels,
+            results,
+            is_empty,
+        }
+    }
+
+    /// The rows of each leaf, the pairs, and their labels.
+    #[allow(clippy::type_complexity)]
+    fn numbered(
+        sides: &[ArgumentSeries; ARGUMENTS],
+        one_read: bool,
+    ) -> (Vec<Vec<Row>>, Vec<(u32, Box<str>)>, Vec<Box<str>>) {
+        let [first, second] = sides.each_ref().map(ArgumentSeries::compared);
         let mut met: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-        for (_, _, labels) in first.series() {
+        for (.., labels) in &first {
             for pair in labels.label_pairs() {
                 *met.entry(pair).or_default() += 1;
             }
@@ -249,13 +528,12 @@ impl CompareTable {
         }
 
         let mut matches = std::collections::HashMap::new();
-        let mut row = |(id, matched, labels): (_, u128, &super::series_table::GroupKey),
-                       side: u8| {
+        let mut row = |(id, matched, labels): &Numbered<'_>, side: u8| {
             let next = matches.len() as u32 + 1;
             let of_labels = || labels.label_pairs().filter_map(|pair| numbers.get(&pair));
             Row {
-                id: pulsus_recent::wire::raw(id),
-                matched: *matches.entry(matched).or_insert(next),
+                id: *id,
+                matched: *matches.entry(*matched).or_insert(next),
                 side,
                 pairs: match side & 1 {
                     1 => std::iter::once(TOTALS)
@@ -265,14 +543,14 @@ impl CompareTable {
                 },
             }
         };
-        let mut firsts: Vec<Row> = first.series().map(|series| row(series, 1)).collect();
-        let seconds = second.series();
+        let mut firsts: Vec<Row> = first.iter().map(|series| row(series, 1)).collect();
+        let seconds = second.iter();
         let leaves = if one_read {
             // Both are in the order of their IDs.
             let mut more = Vec::new();
             let mut at = 0;
             for series in seconds {
-                let id = pulsus_recent::wire::raw(series.0);
+                let id = series.0;
                 while firsts.get(at).is_some_and(|row| row.id < id) {
                     at += 1;
                 }
@@ -286,12 +564,12 @@ impl CompareTable {
         } else {
             vec![firsts, seconds.map(|series| row(series, 2)).collect()]
         };
-        CompareTable {
-            leaves,
-            pairs,
-            labels,
-            is_empty: sides.iter().any(NumberedSide::is_empty),
-        }
+        (leaves, pairs, labels)
+    }
+
+    /// What leaf `leaf` reads, where it is an aggregation.
+    pub fn results(&self, leaf: usize) -> Option<&NodeSeries> {
+        self.results[leaf].as_ref()
     }
 
     /// How many reads the statement makes.
@@ -680,7 +958,8 @@ mod tests {
         };
         let first = side(&[(7, labels("x", 300)), (3, labels("w", 300))]);
         let second = side(&[(7, labels("x", 300)), (9, labels("other", 2))]);
-        let table = CompareTable::of([first, second], true);
+        let sides = [first, second].map(ArgumentSeries::Selector);
+        let table = CompareTable::of(sides, true);
         assert_eq!((table.leaves(), table.rows(0)), (1, 3));
         let pairs = |label: u64| {
             [

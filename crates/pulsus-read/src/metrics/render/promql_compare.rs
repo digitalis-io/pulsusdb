@@ -1,16 +1,19 @@
 //! Issue #873: the statement of `compare()` over metrics, written from the
-//! leaves of its two arguments. A row of number 0 is a fact, as in an
+//! reads of its two arguments: a selector's leaf, or the whole statement of an
+//! aggregation, its results renumbered as a leaf's series are. A row of number 0 is a fact, as in an
 //! aggregate's statement ([`super::stages`]); every other number is one side
 //! of a pair of a label and a value
 //! ([`CompareTable`](super::super::promql_compare::CompareTable)).
 
 use super::super::grouped::ScalarSteps;
 use super::super::promql_compare::ARGUMENTS;
-use super::names::Set;
+use super::grouped::SideSql;
+use super::names::{Set, TableName};
 use super::routed::{hist_alternatives, hist_counts, hist_part};
 use super::stages::{
-    Facts, Histograms, LeavesSql, NODE_HISTOGRAMS, SCOPE_HISTOGRAMS, SECOND_HISTOGRAMS, ToldAt,
-    UNDIVIDED, Unmet, Value, grid_and_series, histogram_window, leaves, of_input, tells_histograms,
+    Facts, FoldSql, Histograms, LeavesSql, NODE_HISTOGRAMS, ReadSql, SCOPE_HISTOGRAMS,
+    SECOND_HISTOGRAMS, ToldAt, UNDIVIDED, Unmet, Value, WRONG_MATCHES, fold_statement,
+    grid_and_series, histogram_window, leaf, leaves, of_input, tells_histograms,
 };
 use super::tenancy::{TenantLit, sql_text, table_read};
 use crate::compare::{gap, ranked};
@@ -18,12 +21,70 @@ use crate::compare::{gap, ranked};
 /// What the statement is written from.
 pub struct CompareSql<'a> {
     /// One read for each argument, or one that gives both.
-    pub leaves: LeavesSql<'a>,
+    pub leaves: LeavesSql<'a, ArgumentSql<'a>>,
     /// The numbers applied to a value of each argument.
     pub steps: [&'a ScalarSteps; ARGUMENTS],
     /// The first step asked for and the distance to the next, in the node's
     /// data time, where the steps read are a level's bucket ends.
     pub asked: Option<(i64, i64)>,
+}
+
+/// What gives an argument's values.
+pub enum ArgumentSql<'a> {
+    Leaf(SideSql<'a>),
+    /// An aggregation, its results told by the table named.
+    Results(Box<FoldSql<'a>>, TableName),
+}
+
+impl ArgumentSql<'_> {
+    /// The selectors it reads.
+    fn sides(&self) -> impl Iterator<Item = &SideSql<'_>> {
+        let (alone, fold) = match self {
+            ArgumentSql::Leaf(side) => (Some(side), None),
+            ArgumentSql::Results(fold, _) => (None, Some(fold)),
+        };
+        let inner = fold.into_iter().flat_map(|fold| fold.leaves.each());
+        alone.into_iter().chain(inner)
+    }
+
+    /// The selector whose native histograms are counted before it is read.
+    fn counted(&self) -> Option<&SideSql<'_>> {
+        match self {
+            ArgumentSql::Leaf(side) => Some(side).filter(|side| !tells_histograms(side)),
+            ArgumentSql::Results(..) => None,
+        }
+    }
+}
+
+impl ReadSql for ArgumentSql<'_> {
+    fn table(&self) -> TableName {
+        match self {
+            ArgumentSql::Leaf(side) => side.table,
+            ArgumentSql::Results(_, table) => *table,
+        }
+    }
+
+    /// An aggregation tells the least of its own once.
+    fn points_told(&self) -> u32 {
+        match self {
+            ArgumentSql::Leaf(side) => side.points_told(),
+            ArgumentSql::Results(fold, _) => u32::from(fold.leaves.built.is_some()),
+        }
+    }
+
+    fn gives_shards(&self) -> bool {
+        match self {
+            ArgumentSql::Leaf(side) => side.gives_shards(),
+            ArgumentSql::Results(..) => false,
+        }
+    }
+
+    fn tells_more(&self) -> bool {
+        match self {
+            ArgumentSql::Leaf(side) => side.tells_more(),
+            ArgumentSql::Results(..) => true,
+        }
+    }
 }
 
 /// The counts of each argument's native histograms, made before anything is
@@ -41,6 +102,20 @@ const TOLD_AT: [&[u32]; 1 << ARGUMENTS] = [
 ];
 
 impl CompareSql<'_> {
+    /// The tables sent beside the statement: its own, and each aggregation's.
+    pub fn tables(&self) -> impl Iterator<Item = TableName> {
+        let results = self.leaves.each().filter_map(|read| match read {
+            ArgumentSql::Leaf(_) => None,
+            ArgumentSql::Results(fold, _) => Some(fold.leaves.lists()),
+        });
+        self.leaves.lists().chain(results.flatten())
+    }
+
+    /// Every selector it reads.
+    pub fn sides(&self) -> impl Iterator<Item = &SideSql<'_>> {
+        self.leaves.each().flat_map(ArgumentSql::sides)
+    }
+
     /// The place of the leaf that gives argument `argument`.
     fn leaf_of(&self, argument: usize) -> usize {
         argument.min(self.leaves.others.len())
@@ -49,24 +124,80 @@ impl CompareSql<'_> {
     /// How a leaf stands to the native histograms: the count of its own
     /// argument, or of both, is the one its read asks for; the readings of a
     /// plain metric tell of theirs at their argument's place.
-    fn histograms(&self, leaf: usize) -> Histograms {
-        let side = self.leaves.each().nth(leaf).expect("a leaf");
+    fn histograms(&self, leaf: usize, side: &SideSql<'_>) -> Histograms<'_> {
         let one_read = self.leaves.others.is_empty();
-        let told_at = match one_read {
-            true => ToldAt::OfSides(&TOLD_AT),
-            false => ToldAt::Places(TOLD_AT[1 << leaf]),
-        };
-        if tells_histograms(side) {
-            return Histograms {
-                count: None,
-                unmet: None,
-                told_at,
-            };
-        }
+        let counted = !tells_histograms(side);
         Histograms {
-            count: Some(if one_read { MET_IN_ALL } else { MET[leaf] }),
-            unmet: Some(Unmet::NONE_OF_THE_NODE),
-            told_at,
+            table: self.leaves.hist_samples_table,
+            count: counted.then_some(if one_read { MET_IN_ALL } else { MET[leaf] }),
+            unmet: counted.then_some(Unmet::NONE_OF_THE_NODE),
+            told_at: Some(match one_read {
+                true => ToldAt::OfSides(&TOLD_AT),
+                false => ToldAt::Places(TOLD_AT[1 << leaf]),
+            }),
+        }
+    }
+
+    /// The rows of the aggregation `fold`, argument `argument`, as a leaf's:
+    /// each result by its place in the array `ids`, and the facts it tells at
+    /// its own places moved to the argument's. One at a fixed time has one
+    /// step, whose values every step gets.
+    fn results(&self, argument: usize, fold: &FoldSql<'_>, ids: &str) -> String {
+        let (grid, own) = (self.leaves.grid, fold.leaves.grid);
+        let from = Facts::FROM;
+        let wrong = format!("toUInt32({from} + {})", WRONG_MATCHES as usize + argument);
+        let met = format!("toUInt32({from} + {})", TOLD_AT[1 << argument][0]);
+        let (steps, value, kept) = if own.is_pinned() && !grid.is_pinned() {
+            (
+                format!(
+                    "arrayJoin(multiIf(number > 0, range({from}), point.1 < 1, [{wrong}], point.1 = 1 + {NODE_HISTOGRAMS}, [{met}], [toUInt32(point.1 - 1 + {from})]))"
+                ),
+                "if(number = 0 AND point.1 < 1, 0., point.2)".to_string(),
+                String::new(),
+            )
+        } else {
+            let built = match grid.ahead_of(own) {
+                0 => String::new(),
+                ahead_ms => format!("point.1 = {from}, point.2 + {ahead_ms}, "),
+            };
+            let asked = self.is_asked("point.1").map_or_else(String::new, |asked| {
+                format!("\nWHERE number > 0 OR point.1 >= {from} OR {asked}")
+            });
+            (
+                format!(
+                    "multiIf(number > 0, point.1, point.1 < {from}, {wrong}, point.1 = {from} + {NODE_HISTOGRAMS}, {met}, point.1)"
+                ),
+                format!(
+                    "multiIf(number > 0, point.2, point.1 < {from}, toFloat64(point.1), {built}point.2)"
+                ),
+                asked,
+            )
+        };
+        format!(
+            "\
+SELECT transform(toUInt128(number), {ids}, arrayEnumerate({ids}), toUInt32(0)) AS sn,
+  {steps} AS gi,
+  {value} AS v
+FROM (
+SELECT sn AS number, arrayJoin(points) AS point FROM (
+{rows}
+)
+){kept}",
+            rows = fold_statement(fold),
+        )
+    }
+
+    /// The value of a step's rows of number 0.
+    fn fact(&self) -> String {
+        let facts = self.leaves.facts();
+        let fact = facts.map_or_else(|| "0.".to_string(), |facts| facts.value);
+        let aggregates = |read: &ArgumentSql<'_>| matches!(read, ArgumentSql::Results(..));
+        match self.leaves.each().any(aggregates) {
+            true => format!(
+                "if(gi >= {} + {WRONG_MATCHES}, min(v), {fact})",
+                Facts::FROM
+            ),
+            false => fact,
         }
     }
 
@@ -74,19 +205,20 @@ impl CompareSql<'_> {
     /// are counted for one whose readings tell of them.
     fn met(&self) -> String {
         let of_argument: [Option<String>; ARGUMENTS] = std::array::from_fn(|argument| {
-            let side = self.leaves.each().nth(self.leaf_of(argument))?;
+            let side = self.leaves.each().nth(self.leaf_of(argument))?.counted()?;
             let set = Set::SideOf(side.table, argument);
-            (!tells_histograms(side)).then(|| hist_part(set, histogram_window(side)))
+            Some(hist_part(set, histogram_window(side)))
         });
         let parts: Vec<&str> = of_argument.iter().flatten().map(String::as_str).collect();
-        let Some(any) = hist_alternatives(&parts, &[]) else {
+        let counted = self.leaves.each().find_map(ArgumentSql::counted);
+        let (Some(any), Some(side)) = (hist_alternatives(&parts, &[]), counted) else {
             return "(0, 0) AS met".to_string();
         };
         let counts = of_argument.each_ref().map(|part| match part {
             Some(part) => format!("countIf({part})"),
             None => "0".to_string(),
         });
-        let lit = TenantLit::of(self.leaves.side.tenant);
+        let lit = TenantLit::of(side.tenant);
         let read = table_read(self.leaves.hist_samples_table, None, &lit);
         format!("{} AS met", hist_counts(read, &counts.join(", "), &any))
     }
@@ -107,13 +239,20 @@ impl CompareSql<'_> {
     /// anything of the order.
     pub fn statement(&self) -> String {
         let reads = &self.leaves;
-        let facts = reads.facts();
-        let fact = facts.as_ref().map_or("0.", |facts| &facts.value);
+        let fact = self.fact();
         let [input, selection]: [Value; ARGUMENTS] =
             std::array::from_fn(|argument| of_input(self.steps[argument], argument));
         // The selection is told by the values it has, whatever they are.
         let (value, kept, selected) = (input.value, input.is_there, selection.is_there);
-        let rows = leaves(reads, &ScalarSteps::NONE, &|leaf| self.histograms(leaf));
+        // The numbers of an argument are applied here, for one read can give
+        // both.
+        let rows = leaves(reads, &|at, read, ids| match read {
+            ArgumentSql::Leaf(side) => {
+                let histograms = self.histograms(at, side);
+                leaf(side, reads.grid, &ScalarSteps::NONE, &histograms, ids)
+            }
+            ArgumentSql::Results(fold, _) => self.results(at, fold, ids),
+        });
         let asked = self.is_asked("gi").map_or_else(String::new, |asked| {
             format!("\n        WHERE {} OR {asked}", Facts::PAST)
         });
@@ -140,7 +279,10 @@ FROM (
 WHERE pair = 0 OR told_here"
         );
         let in_order = ranked(&shares, "bitShiftRight(pair, 32)", "pair", Some("gi"));
-        let level_met = match reads.each().any(|side| side.level.is_some()) {
+        let level_met = match reads
+            .each()
+            .any(|read| read.counted().is_some_and(|side| side.level.is_some()))
+        {
             true => MET_IN_ALL,
             false => "0",
         };

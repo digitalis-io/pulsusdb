@@ -3,6 +3,7 @@
 //! series by its match, the side it stands on and the group its result is in,
 //! all numbers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use pulsus_model::Fingerprint;
@@ -668,16 +669,15 @@ impl PairTable {
         (self.picks() && self.adds()).then_some(series as u64 + 1)
     }
 
-    /// The labels and the name of the kept result numbered `number`.
-    fn result(&self, results: &Results, number: u32) -> (Labels, Option<String>) {
+    /// The labels of the kept result numbered `number`.
+    fn kept(&self, results: &Results, number: u32) -> GroupKey {
         let (many, one) = match self.apart().map(|apart| apart as u32) {
             Some(apart) => (number / apart, number % apart),
             None => (number, number),
         };
         let [own, _] = results.gives[many as usize - 1];
         let [_, given] = results.gives[one as usize - 1];
-        let labels = results.many[own as usize].with(&results.one[given as usize]);
-        (labels.labels(), results.name.clone())
+        results.many[own as usize].with(&results.one[given as usize])
     }
 
     /// How many reads its statement makes: one, or one for each side.
@@ -727,13 +727,30 @@ impl PairTable {
     /// labels and the name of the result kept.
     pub fn told(&self, number: u32) -> (Labels, Option<String>) {
         if let Some(results) = &self.results {
-            return self.result(results, number);
+            return (self.kept(results, number).labels(), results.name.clone());
         }
         let labels = match &self.groups {
             Groups::Listed(groups) => groups[number as usize - 1].labels(),
             Groups::Added(parts) => parts.group(number),
         };
         (labels, None)
+    }
+
+    /// Every number a listed group, or a pick's result, can have, in order,
+    /// with its labels.
+    pub(super) fn told_all(&self) -> Vec<(u32, Cow<'_, GroupKey>)> {
+        if let Some(results) = &self.results {
+            let rows = self.leaves.iter().flat_map(|leaf| &leaf.rows);
+            return rows
+                .zip(1..)
+                .filter(|(row, _)| row.grouped > 0)
+                .map(|(_, number)| (number, Cow::Owned(self.kept(results, number))))
+                .collect();
+        }
+        match &self.groups {
+            Groups::Listed(groups) => (1..).zip(groups.iter().map(Cow::Borrowed)).collect(),
+            Groups::Added(_) => Vec::new(),
+        }
     }
 
     /// The external table `name` its statement reads leaf `leaf`'s series

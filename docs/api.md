@@ -1565,7 +1565,7 @@ Pod `c` in zone `z2` gives 90% of the failing requests and 30% of the others. Ea
 
 **What is kept.** The values whose two shares are at least 0.01 apart: at most 10 of a label and 100 in all, the widest gap first. An instant query's answer is in that order. A range query decides for each step which values are kept, and its series are in the order of their labels, as those of `topk` are. A label value that every series of the input has is left out.
 
-**What an argument can be.** A selector, with a metric name or without, or a range function of one that the database works out, each with numbers and comparisons with numbers around it: `up == 0`, `{job="api"}`, `rate(a[5m]) * 60 > 5`.
+**What an argument can be.** A selector, with a metric name or without, or a range function of one that the database works out, each with numbers and comparisons with numbers around it: `up == 0`, `{job="api"}`, `rate(a[5m]) * 60 > 5`. Or an aggregation that the database works out, over one metric or over several: `sum by (route, zone) (rate(a[5m])) > 100`, `topk(3, rate(a[5m]))`, `sum by (pod) (errors / requests)`. Its results are then what is compared, with the labels they have: `topk` compares the series it keeps, `sum by (route)` its routes.
 
 The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delta`, `deriv` and `predict_linear` can differ in the database (§3.6). A series whose value is exactly the number it is compared with can then be on the other side than in the same expression asked alone: over three samples of 0.1, `avg_over_time(m[1m]) > 0.1` selects the series. `floor`, `ceil`, `round`, `sgn` and `sqrt` of such a value can be off by a whole step in the same way.
 
@@ -1575,7 +1575,10 @@ The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delt
 | The input has a value below 0, an infinite one or `NaN` at a step | no answer for that step, and the notice `compare() needs finite values of 0 or more in its first argument: steps with others have no answer`. `compare(x >= 0, …)` leaves such series out |
 | A native histogram in a selector by itself | it is left out, with the notice `ignored histogram in compare aggregation` |
 | A native histogram under a function or with a number applied | `422`, `not yet supported: compare() over rate() of native histograms` |
-| Any other argument | `422`, which names it: `not yet supported: compare() over sum()`, `… over label_replace()`, `… over "or" between two vectors`, `… over "^" with a number` |
+| A native histogram under an aggregation | as in that aggregation by itself where it leaves one out or counts it: `max` has its notice, `count` counts it. Under any other, `422`, `not yet supported: compare() over sum() of native histograms` |
+| An aggregation over a vector match with more than one series on a side that must have one | `422`, with the first such step: `compare(): the second argument has more than one series for the same match group of "/" at 2026-01-05T14:20:00Z; ask it alone to see which` |
+| An aggregation over a match that copies a label, as `group_left (node)`, where that label changes within the range and decides the group | `422`, `not yet supported: compare() over sum() with a copied label that changes within the range` |
+| Any other argument | `422`, which names it: `not yet supported: compare() over label_replace()`, `… over "or" between two vectors`, `… over "^" with a number`, `… over sum() of max()` |
 | A `compare` inside a subquery | `422`, `not yet supported: compare() inside a subquery` |
 
 Around it stands whatever takes an instant vector, as in `topk(3, compare(…))`. The database works a comparison out in one statement, so it is never answered from the read cache (§3.2) or from the recent samples in memory (§3.1). Read at a rollup level (§3.6), it ends at the newest bucket that every server has built; where one of its arguments has no level, both are read raw.

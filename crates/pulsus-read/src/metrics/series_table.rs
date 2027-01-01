@@ -11,6 +11,7 @@ use xxhash_rust::xxh3::xxh3_128;
 use super::grouped::{LeafShape, by_name};
 use super::pair_table::{NumberedSide, PairTable, SideNumbering, SideRule};
 use super::promql_compare::CompareTable;
+use super::render::names::TableName;
 
 /// A leaf's series numbered from 1 in the order the evaluator adds them
 /// (name, then ID), and the group each is in, numbered from 1 in the order
@@ -36,7 +37,7 @@ struct Results {
 
 /// One group's labels in a single allocation, in label order: a group that
 /// has no value is never told, and most need not be more than its bytes.
-#[derive(Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub(super) struct GroupKey(Box<[u8]>);
 
 impl std::borrow::Borrow<[u8]> for GroupKey {
@@ -114,6 +115,17 @@ impl GroupKey {
     /// The labels alone, each with its value.
     pub(super) fn label_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.pairs().take_while(|(label, _)| !label.is_empty())
+    }
+
+    /// The hash of the labels alone, as a series matched by all of its labels
+    /// has it.
+    pub(super) fn matched(&self) -> u128 {
+        let mut labels = Vec::with_capacity(self.0.len());
+        for (label, value) in self.label_pairs() {
+            Self::put(&mut labels, label);
+            Self::put(&mut labels, value);
+        }
+        xxh3_128(&labels)
     }
 
     /// The metric's name, where the group keeps it.
@@ -214,6 +226,14 @@ impl Numbered {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// The series of a selector that is matched, or compared by itself.
+    pub(super) fn into_side(self) -> NumberedSide {
+        match self {
+            Numbered::Side(side) => side,
+            Numbered::Group(_) => unreachable!("such a selector's series are in no group"),
+        }
+    }
 }
 
 /// The series a node's statement reads and the groups its rows are of: one
@@ -246,6 +266,29 @@ impl NodeSeries {
         }
     }
 
+    /// The numbers its statement can give a result, in order, each with the
+    /// result's labels and, where it has one, its name; none for a comparison.
+    /// Not to be asked of a pair whose groups are two parts
+    /// ([`PairTable::adds`]), for those are not listed.
+    pub(super) fn results(&self) -> Vec<(u32, Cow<'_, GroupKey>)> {
+        match self {
+            NodeSeries::One(table) => table.told_all().collect(),
+            NodeSeries::Pair(pair) => pair.told_all(),
+            NodeSeries::Compare(_) => Vec::new(),
+        }
+    }
+
+    /// The series `table` holds: this node's, or those of the aggregation that
+    /// is an argument of it.
+    pub fn of_table(&self, table: TableName) -> &NodeSeries {
+        match (self, table.argument()) {
+            (NodeSeries::Compare(compare), Some(argument)) => compare
+                .results(argument)
+                .expect("a table of an aggregation"),
+            _ => self,
+        }
+    }
+
     /// Whether a series can not be matched as the evaluator matches it.
     pub fn metadata(&self) -> bool {
         matches!(self, NodeSeries::Pair(pair) if pair.metadata())
@@ -264,8 +307,13 @@ impl NodeSeries {
         (0..self.leaves()).map(|leaf| self.rows(leaf)).sum()
     }
 
+    /// A comparison is empty where either argument is, not where its
+    /// aggregations have no result: one of a match that is wrong has none.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        match self {
+            NodeSeries::Compare(table) => table.is_empty,
+            NodeSeries::One(_) | NodeSeries::Pair(_) => self.len() == 0,
+        }
     }
 
     /// Leaf `leaf`'s table, under `name`.
@@ -456,6 +504,14 @@ impl SeriesTable {
                 })
         })
         .into_table(name.to_string())
+    }
+
+    /// Every group, or every series of a pick, by its number, with the labels
+    /// and the name its result has.
+    fn told_all(&self) -> impl Iterator<Item = (u32, Cow<'_, GroupKey>)> {
+        let picked = self.results.iter().flat_map(|results| &results.series);
+        let labels = self.groups.iter().chain(picked.map(|(labels, _)| labels));
+        (1..).zip(labels.map(Cow::Borrowed))
     }
 
     /// [`NodeSeries::told`].

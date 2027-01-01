@@ -5722,23 +5722,26 @@ mod split_lookup {
     /// Issue #873: A and AS allocate one more, 707 bytes in all, A's peak is
     /// 128 higher and both hold 224 more after the loop: what a comparison
     /// tells of each argument.
+    /// Issue #873: a node's staged record is 8 bytes smaller and its rows'
+    /// reader 16 larger, for a comparison's two arguments: A and AS bytes +240,
+    /// live after the loop −32, in both tenants.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             15_871,
-            25_856_700,
+            25_856_940,
             3_862_561,
             [320_550, 312_666, 3_862_561],
-            365_904,
+            365_872,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             15_871,
-            25_856_742,
+            25_856_982,
             3_862_561,
             [320_550, 312_666, 3_862_561],
-            365_908,
+            365_876,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -5746,19 +5749,19 @@ mod split_lookup {
         want(
             None,
             26_601,
-            12_373_500,
+            12_373_740,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            334_204,
+            334_172,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             26_601,
-            12_373_542,
+            12_373_782,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            334_208,
+            334_176,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -14508,7 +14511,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             3,
-                            [129_457, 140_687],
+                            [129_457, 140_695],
                         ),
                         (
                             "a pair declined",
@@ -14518,7 +14521,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             4,
-                            [279_544, 287_422],
+                            [279_552, 287_430],
                         ),
                         (
                             "fan-out",

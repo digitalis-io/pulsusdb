@@ -270,7 +270,6 @@ fn fold_statement(shape: &grouped::LeafShape, window: (i64, i64)) -> String {
                 window,
                 level: None,
             },
-            on_histogram: shape.on_histogram(),
             hist_samples_table: HIST,
             built: None,
             others: vec![],
@@ -279,6 +278,8 @@ fn fold_statement(shape: &grouped::LeafShape, window: (i64, i64)) -> String {
         op: shape.op,
         steps: &shape.leaf.steps,
         hist_parts: None,
+        on_histogram: shape.on_histogram(),
+        sent: true,
     })
 }
 
