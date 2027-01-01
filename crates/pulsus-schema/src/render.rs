@@ -316,6 +316,14 @@ pub(crate) fn substitute_tokens(tmpl: &str, ctx: &RenderCtx) -> String {
             &ctx.metrics_catalogue_retention_days().to_string(),
         )
         .replace("{{trace_attr_indexes}}", &trace_attr_indexes(ctx))
+        .replace(
+            "{{cost_retention_months}}",
+            &given(ctx.cost.map(|cost| cost.months)),
+        )
+        .replace(
+            "{{cost_revision_retention_days}}",
+            &given(ctx.cost.map(|cost| cost.revision_days)),
+        )
 }
 
 /// `{{trace_attr_indexes}}` (issue #595 part 2): for the `n`th configured

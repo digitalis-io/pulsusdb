@@ -13,22 +13,54 @@ pub enum Registered {
 }
 
 /// What the claim of a source's registration is answered.
-pub fn register_source(_: &SourceRow, _: &Standing<SourceRow>) -> Result<Registered, CostError> {
-    Err(CostError::NotBuilt)
+pub fn register_source(
+    sent: &SourceRow,
+    standing: &Standing<SourceRow>,
+) -> Result<Registered, CostError> {
+    registered(
+        standing,
+        |row| row.sha256 == sent.sha256,
+        || format!("source {}", sent.source_id),
+    )
 }
 
 /// Whether a manifest may be claimed: its source exists, and none newer
 /// stands.
-pub fn may_register_manifest(_: &ManifestRow, _: &NewestManifest) -> Result<(), CostError> {
-    Err(CostError::NotBuilt)
+pub fn may_register_manifest(sent: &ManifestRow, newest: &NewestManifest) -> Result<(), CostError> {
+    if !newest.source_exists {
+        return Err(CostError::NoSource(sent.source_id.clone()));
+    }
+    if newest.any_version && newest.newest > sent.mapping_version {
+        return Err(CostError::BelowNewest {
+            asked: sent.mapping_version,
+            newest: newest.newest,
+        });
+    }
+    Ok(())
 }
 
 /// What the claim of a manifest is answered.
 pub fn register_manifest(
-    _: &ManifestRow,
-    _: &Standing<ManifestRow>,
+    sent: &ManifestRow,
+    standing: &Standing<ManifestRow>,
 ) -> Result<Registered, CostError> {
-    Err(CostError::NotBuilt)
+    registered(
+        standing,
+        |row| row.sha256 == sent.sha256,
+        || format!("manifest {}", sent.mapping_version),
+    )
+}
+
+fn registered<Row>(
+    standing: &Standing<Row>,
+    same_content: impl Fn(&Row) -> bool,
+    what: impl Fn() -> String,
+) -> Result<Registered, CostError> {
+    match standing {
+        Standing::Ours(_) => Ok(Registered::New),
+        Standing::Theirs(row) if same_content(row) => Ok(Registered::Again),
+        Standing::Theirs(_) => Err(CostError::OtherContent(what())),
+    }
 }
 
 #[cfg(test)]

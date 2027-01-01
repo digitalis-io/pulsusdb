@@ -5,9 +5,10 @@
 //! list is refused too, so nothing that is sent is stored without effect.
 
 use serde::{Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::focus::Version;
+use crate::canonical::{NotCanonical, canonical_json, sha256_hex};
+use crate::focus::{self, Dataset, Kind, Version};
 
 /// The largest whole number every JSON reader holds exactly.
 pub const MAX_MAPPING_VERSION: u64 = 9_007_199_254_740_991;
@@ -29,6 +30,8 @@ impl Refusal {
     }
 }
 
+type Object = Map<String, Value>;
+
 /// The fields of a body that were sent, in the order the interface lists
 /// them; serialised, a JSON object in that order.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +41,172 @@ impl Serialize for SentFields {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_map(self.0.iter().map(|(name, value)| (name, value)))
     }
+}
+
+/// Where a value stands: its path in the body, and the whole body's fields.
+struct Place<'a> {
+    path: String,
+    body: &'a Object,
+}
+
+impl<'a> Place<'a> {
+    /// A field of this object, or an element of this list.
+    fn inner(&self, path: String) -> Place<'a> {
+        Place {
+            path,
+            body: self.body,
+        }
+    }
+
+    fn refuse<T>(&self, must: impl Into<String>) -> Result<T, Refusal> {
+        Err(Refusal::new(&self.path, must))
+    }
+}
+
+type Check = fn(&Value, &Place<'_>) -> Result<(), Refusal>;
+
+/// What is done with a field that is sent.
+enum Rule {
+    Required(Check),
+    Optional(Check),
+    Refused(&'static str),
+}
+
+struct Field {
+    name: &'static str,
+    rule: Rule,
+}
+
+const fn required(name: &'static str, check: Check) -> Field {
+    Field {
+        name,
+        rule: Rule::Required(check),
+    }
+}
+
+const fn optional(name: &'static str, check: Check) -> Field {
+    Field {
+        name,
+        rule: Rule::Optional(check),
+    }
+}
+
+const fn refused(name: &'static str, why: &'static str) -> Field {
+    Field {
+        name,
+        rule: Rule::Refused(why),
+    }
+}
+
+const NOT_YET: &str = "not accepted yet";
+
+const REGISTRATION: &[Field] = &[
+    required("source_id", source_id),
+    required("account_scope", some_texts),
+    required("expected_coverage", expected_coverage),
+    optional("currency_exponents", currency_exponents),
+    refused(
+        "retention_class",
+        "not accepted yet; the deployment's two cost retention settings apply to every source",
+    ),
+    refused("failure_notifications", NOT_YET),
+    refused("filter", NOT_YET),
+    refused(
+        "credentials",
+        "PulsusDB holds no cloud credential; give it to the cost agent",
+    ),
+];
+
+const EXPECTED_COVERAGE: &[Field] = &[
+    required("datasets", datasets),
+    required("within_hours", within_hours),
+];
+
+const MANIFEST: &[Field] = &[
+    required("mapping_version", mapping_version),
+    required("focus_version", focus_version),
+    required("datasets", datasets),
+    required("sequence_elements", texts),
+    optional("correction_style", correction_style),
+    optional("connector", text),
+    optional("connector_version", text),
+    optional("providers", texts),
+    optional("other_providers", true_or_false),
+    optional("scope_keys", texts),
+    optional("unsupplied", unsupplied),
+    optional("resource_id", resource_id),
+    refused("dataset_instance", NOT_YET),
+    refused("columns", NOT_YET),
+    refused("extensions", NOT_YET),
+    refused("delivery_mechanism", NOT_YET),
+    refused("time", NOT_YET),
+    refused("financial_evidence", NOT_YET),
+    refused("resources", NOT_YET),
+    refused("features", NOT_YET),
+    refused("conditions", NOT_YET),
+    refused("quantity_tiers", NOT_YET),
+];
+
+const UNSUPPLIED: &[Field] = &[
+    required("column", unsupplied_column),
+    required("rows", row_class),
+];
+
+/// Holds `object` against its list of fields; `at` is the object's own path,
+/// empty for a whole body.
+fn check_fields(fields: &[Field], object: &Object, at: &str, body: &Object) -> Result<(), Refusal> {
+    let path = |name: &str| match at {
+        "" => name.to_owned(),
+        _ => format!("{at}.{name}"),
+    };
+    for field in fields {
+        match (&field.rule, object.get(field.name)) {
+            (Rule::Required(check) | Rule::Optional(check), Some(value)) => check(
+                value,
+                &Place {
+                    path: path(field.name),
+                    body,
+                },
+            )?,
+            (Rule::Required(_), None) => {
+                return Err(Refusal::new(path(field.name), "is required"));
+            }
+            (Rule::Refused(why), Some(_)) => return Err(Refusal::new(path(field.name), *why)),
+            (Rule::Optional(_) | Rule::Refused(_), None) => {}
+        }
+    }
+    match object
+        .keys()
+        .find(|name| fields.iter().all(|field| field.name != *name))
+    {
+        Some(name) => Err(Refusal::new(path(name), "unknown field")),
+        None => Ok(()),
+    }
+}
+
+/// The fields that were sent, in the order of the object's list.
+fn in_order(fields: &[Field], object: &Object) -> SentFields {
+    let sent = fields
+        .iter()
+        .filter_map(|field| Some((field.name, object.get(field.name)?.clone())))
+        .collect();
+    SentFields(sent)
+}
+
+/// A body that passed its list of fields, and its content's SHA-256.
+fn checked_body(fields: &[Field], body: &[u8]) -> Result<(Object, String), Refusal> {
+    let canonical = canonical_json(body).map_err(|reason| {
+        let field = match &reason {
+            NotCanonical::NotJson(_) => "body",
+            NotCanonical::RepeatedName(name) => name,
+        };
+        Refusal::new(field, reason.to_string())
+    })?;
+    let Ok(Value::Object(object)) = serde_json::from_slice(&canonical) else {
+        return Err(Refusal::new("body", "must be a JSON object"));
+    };
+    check_fields(fields, &object, "", &object)?;
+    Ok((object, sha256_hex(&canonical)))
 }
 
 /// A source's registration.
@@ -50,8 +219,13 @@ pub struct Registration {
 }
 
 impl Registration {
-    pub fn parse(_: &[u8]) -> Result<Registration, Refusal> {
-        Err(Refusal::new("body", "not built"))
+    pub fn parse(body: &[u8]) -> Result<Registration, Refusal> {
+        let (object, sha256) = checked_body(REGISTRATION, body)?;
+        Ok(Registration {
+            source_id: text_of(&object, "source_id"),
+            sha256,
+            fields: in_order(REGISTRATION, &object),
+        })
     }
 }
 
@@ -67,8 +241,25 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn parse(_: &[u8]) -> Result<Manifest, Refusal> {
-        Err(Refusal::new("body", "not built"))
+    pub fn parse(body: &[u8]) -> Result<Manifest, Refusal> {
+        let (object, sha256) = checked_body(MANIFEST, body)?;
+        let focus_version = declared_version(&object)?;
+        Ok(Manifest {
+            mapping_version: object["mapping_version"].as_u64().unwrap_or_default(),
+            focus_version,
+            unsupplied: match object.get("unsupplied") {
+                Some(value) => read_unsupplied(
+                    value,
+                    &Place {
+                        path: "unsupplied".to_owned(),
+                        body: &object,
+                    },
+                )?,
+                None => Vec::new(),
+            },
+            sha256,
+            fields: in_order(MANIFEST, &object),
+        })
     }
 }
 
@@ -102,9 +293,361 @@ pub enum Operand {
     Column(String),
 }
 
-pub const SOURCE_ID_RULE: &str = "";
+// --- The checks ---
 
-pub const MAPPING_VERSION_RULE: &str = "";
+fn text_of(object: &Object, name: &str) -> String {
+    object
+        .get(name)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// What a source's ID has to be: the tenant's own rule, so that it stands in
+/// a path and in a claim's token as it is.
+pub fn is_source_id(text: &str) -> bool {
+    (1..=pulsus_model::MAX_TENANT_BYTES).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+pub const SOURCE_ID_RULE: &str = "must be 1 to 150 letters, digits, '_', '.' or '-'";
+
+pub const MAPPING_VERSION_RULE: &str = "must be a whole number from 0 to 9007199254740991";
+
+fn source_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str() {
+        Some(text) if is_source_id(text) => Ok(()),
+        _ => place.refuse(SOURCE_ID_RULE),
+    }
+}
+
+fn mapping_version(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_u64() {
+        Some(version) if version <= MAX_MAPPING_VERSION => Ok(()),
+        _ => place.refuse(MAPPING_VERSION_RULE),
+    }
+}
+
+fn text(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str() {
+        Some(text) if !text.is_empty() => Ok(()),
+        _ => place.refuse("must be a non-empty text"),
+    }
+}
+
+/// The items of a list of non-empty texts, none twice.
+fn distinct_texts(value: &Value) -> Option<Vec<&str>> {
+    let mut items: Vec<&str> = Vec::new();
+    for item in value.as_array()? {
+        let item = item.as_str().filter(|item| !item.is_empty())?;
+        if items.contains(&item) {
+            return None;
+        }
+        items.push(item);
+    }
+    Some(items)
+}
+
+fn texts(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match distinct_texts(value) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be a list of non-empty texts, none twice"),
+    }
+}
+
+fn some_texts(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match distinct_texts(value) {
+        Some(items) if !items.is_empty() => Ok(()),
+        _ => place.refuse("must be a list of one or more non-empty texts, none twice"),
+    }
+}
+
+fn true_or_false(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value {
+        Value::Bool(_) => Ok(()),
+        _ => place.refuse("must be true or false"),
+    }
+}
+
+/// The datasets a source delivers: Cost and Usage alone, so far.
+fn datasets(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let must = "must be CostAndUsage";
+    let Some(items) = distinct_texts(value).filter(|items| !items.is_empty()) else {
+        return place.refuse(must);
+    };
+    for item in items {
+        match Dataset::parse(item) {
+            Some(Dataset::CostAndUsage) => {}
+            Some(_) => return place.refuse(format!("{item} is not accepted yet")),
+            None => return place.refuse(must),
+        }
+    }
+    Ok(())
+}
+
+fn expected_coverage(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_object() {
+        Some(object) => check_fields(EXPECTED_COVERAGE, object, &place.path, place.body),
+        None => place.refuse("must be an object of datasets and within_hours"),
+    }
+}
+
+/// How long after an hour its charges are expected.
+fn within_hours(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_u64() {
+        Some(1..=8760) => Ok(()),
+        _ => place.refuse("must be a whole number from 1 to 8760"),
+    }
+}
+
+fn currency_exponents(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let whole = |exponent: &Value| matches!(exponent.as_u64(), Some(0..=12));
+    match value.as_object() {
+        Some(object) if !object.is_empty() && object.values().all(whole) => Ok(()),
+        _ => place.refuse(
+            "must be an object of one or more currencies, each with a whole number from 0 to 12",
+        ),
+    }
+}
+
+fn focus_version(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str().and_then(Version::parse) {
+        Some(_) => Ok(()),
+        None => place.refuse(format!(
+            "must be one of {}",
+            Version::ALL.map(|(_, text)| text).join(", ")
+        )),
+    }
+}
+
+/// The FOCUS version a manifest's body declares.
+fn declared_version(body: &Object) -> Result<Version, Refusal> {
+    Version::parse(&text_of(body, "focus_version"))
+        .ok_or_else(|| Refusal::new("focus_version", "is required"))
+}
+
+fn correction_style(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str() {
+        Some("replacement") => Ok(()),
+        Some(style @ ("delta" | "ledger")) => place.refuse(format!("{style} is not accepted yet")),
+        _ => place.refuse("must be replacement"),
+    }
+}
+
+/// The fields that can name a resource identifier's reach, widest first.
+const REACH: [&str; 4] = [
+    "BillingAccountId",
+    "SubAccountId",
+    "RegionId",
+    "AvailabilityZone",
+];
+
+fn resource_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let accepted = value.as_object().is_some_and(|object| {
+        let mut entries = object.iter();
+        match (entries.next(), entries.next()) {
+            (Some((name, Value::Bool(true))), None) => name == "unique",
+            (Some((name, reach)), None) if name == "within" => is_reach(reach),
+            _ => false,
+        }
+    });
+    if accepted {
+        return Ok(());
+    }
+    place.refuse(format!(
+        "must be {{\"unique\": true}}, or {{\"within\": […]}} with one or more of {}, in this order",
+        REACH.join(", ")
+    ))
+}
+
+/// One or more of [`REACH`], in its order, none twice.
+fn is_reach(value: &Value) -> bool {
+    let Some(items) = value.as_array().filter(|items| !items.is_empty()) else {
+        return false;
+    };
+    let positions: Option<Vec<usize>> = items
+        .iter()
+        .map(|item| REACH.iter().position(|name| item.as_str() == Some(name)))
+        .collect();
+    positions.is_some_and(|positions| positions.is_sorted_by(|left, right| left < right))
+}
+
+/// The columns a provider can leave without a value on a class of lines.
+const CAN_BE_UNSUPPLIED: [&str; 5] = [
+    "ListCost",
+    "ContractedCost",
+    "ServiceName",
+    "ServiceProviderName",
+    "InvoiceIssuerName",
+];
+
+fn unsupplied(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    read_unsupplied(value, place).map(|_| ())
+}
+
+fn read_unsupplied(value: &Value, place: &Place<'_>) -> Result<Vec<RowClass>, Refusal> {
+    let Some(items) = value.as_array() else {
+        return place.refuse("must be a list of objects of column and rows");
+    };
+    let mut classes: Vec<RowClass> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let path = format!("{}[{i}]", place.path);
+        let Some(object) = item.as_object() else {
+            return Err(Refusal::new(path, "must be an object of column and rows"));
+        };
+        check_fields(UNSUPPLIED, object, &path, place.body)?;
+        let column = text_of(object, "column");
+        if classes.iter().any(|class| class.column == column) {
+            return Err(Refusal::new(
+                format!("{path}.column"),
+                format!("{column} is listed twice"),
+            ));
+        }
+        classes.push(RowClass {
+            column,
+            rows: read_rows(&object["rows"], &place.inner(format!("{path}.rows")))?,
+        });
+    }
+    Ok(classes)
+}
+
+fn unsupplied_column(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str() {
+        Some(name) if CAN_BE_UNSUPPLIED.contains(&name) => Ok(()),
+        _ => place.refuse(format!("must be one of {}", CAN_BE_UNSUPPLIED.join(", "))),
+    }
+}
+
+fn row_class(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    read_rows(value, place).map(|_| ())
+}
+
+fn read_rows(value: &Value, place: &Place<'_>) -> Result<Vec<Vec<Condition>>, Refusal> {
+    let must = "must be one or more lists of one or more conditions";
+    let Some(sets) = value.as_array().filter(|sets| !sets.is_empty()) else {
+        return place.refuse(must);
+    };
+    let mut rows = Vec::with_capacity(sets.len());
+    for (i, set) in sets.iter().enumerate() {
+        let Some(conditions) = set.as_array().filter(|set| !set.is_empty()) else {
+            return place.refuse(must);
+        };
+        let conditions: Result<Vec<Condition>, Refusal> = conditions
+            .iter()
+            .enumerate()
+            .map(|(j, condition)| {
+                read_condition(condition, &place.inner(format!("{}[{i}][{j}]", place.path)))
+            })
+            .collect();
+        rows.push(conditions?);
+    }
+    Ok(rows)
+}
+
+/// What a condition compares a column with.
+enum Compares {
+    /// With a text or with another column.
+    One(fn(Operand) -> Test),
+    /// With a list of texts.
+    Any,
+    /// With nothing.
+    Nothing(Test),
+}
+
+/// The five tests a condition can name, and what each takes.
+const TESTS: [(&str, Compares); 5] = [
+    ("=", Compares::One(Test::Equal)),
+    ("!=", Compares::One(Test::NotEqual)),
+    ("in", Compares::Any),
+    ("null", Compares::Nothing(Test::Null)),
+    ("not null", Compares::Nothing(Test::NotNull)),
+];
+
+fn read_condition(value: &Value, place: &Place<'_>) -> Result<Condition, Refusal> {
+    let Some(object) = value.as_object() else {
+        return place.refuse("must be an object of column and is");
+    };
+    let column = read_column(
+        object.get("column"),
+        &place.inner(format!("{}.column", place.path)),
+    )?;
+    let named = object.get("is").and_then(Value::as_str);
+    let Some((name, compares)) = TESTS.iter().find(|(name, _)| Some(*name) == named) else {
+        return Err(Refusal::new(
+            format!("{}.is", place.path),
+            "must be one of =, !=, in, null, not null",
+        ));
+    };
+    let mut operands = object
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "column" | "is"));
+    let operand = (operands.next(), operands.next());
+    let test = match (compares, operand) {
+        (Compares::One(test), (Some((field, value)), None)) => match (field.as_str(), value) {
+            ("value", Value::String(text)) => test(Operand::Value(text.clone())),
+            ("other_column", value) => test(Operand::Column(read_column(
+                Some(value),
+                &place.inner(format!("{}.other_column", place.path)),
+            )?)),
+            ("value", _) => {
+                return Err(Refusal::new(
+                    format!("{}.value", place.path),
+                    "must be a text",
+                ));
+            }
+            _ => return place.refuse(one_operand(name)),
+        },
+        (Compares::One(_), _) => return place.refuse(one_operand(name)),
+        (Compares::Any, (Some((field, value)), None)) if field == "values" => {
+            match list_of_texts(value).filter(|values| !values.is_empty()) {
+                Some(values) => Test::In(values),
+                None => {
+                    return Err(Refusal::new(
+                        format!("{}.values", place.path),
+                        "must be a list of one or more texts",
+                    ));
+                }
+            }
+        }
+        (Compares::Any, _) => return place.refuse(format!("{name} takes exactly values")),
+        (Compares::Nothing(test), (None, _)) => test.clone(),
+        (Compares::Nothing(_), _) => return place.refuse(format!("{name} takes no other field")),
+    };
+    Ok(Condition { column, test })
+}
+
+fn one_operand(name: &str) -> String {
+    format!("{name} takes exactly one of value and other_column")
+}
+
+/// The items of a list of texts.
+fn list_of_texts(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A column a condition may read: a text column of Cost and Usage in the
+/// version the manifest declares, or one of the provider's own.
+fn read_column(value: Option<&Value>, place: &Place<'_>) -> Result<String, Refusal> {
+    let Some(name) = value.and_then(Value::as_str) else {
+        return place.refuse("must be the name of a column");
+    };
+    let version = declared_version(place.body)?;
+    let is_text = focus::column(version, Dataset::CostAndUsage, name)
+        .is_some_and(|column| column.kind == Kind::String);
+    if is_text || name.starts_with("x_") {
+        return Ok(name.to_owned());
+    }
+    place.refuse(format!(
+        "{name} is not a text column of Cost and Usage {}, nor a name that begins x_",
+        text_of(place.body, "focus_version")
+    ))
+}
 
 #[cfg(test)]
 mod tests {

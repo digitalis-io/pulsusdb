@@ -15,11 +15,19 @@
 //!    at least the configured write quorum of them do. Our `claim_id`: we
 //!    won. Another: that row stands.
 
-#![allow(dead_code, unused_variables)]
+use std::time::Duration;
 
 use clickhouse::Row;
-use pulsus_clickhouse::{ChClient, ChError, ChRow};
+use futures::StreamExt;
+use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings};
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+/// How long an insert is waited for, and then how long its row's copies.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// How long step 3 rests between two reads.
+const READ_EVERY: Duration = Duration::from_millis(50);
 
 /// Where the catalogue's tables are, and how a statement reaches all of
 /// their copies.
@@ -32,6 +40,38 @@ pub struct CatalogueTables {
     pub insert_quorum: u64,
     /// What each statement carries as its `log_comment`: the request's ID.
     pub log_comment: Option<String>,
+}
+
+impl CatalogueTables {
+    /// `table` as every server holds it.
+    fn on_all_servers(&self, table: &str) -> String {
+        let database = &self.database;
+        match &self.cluster {
+            Some(cluster) => format!("clusterAllReplicas('{cluster}', {database}.{table})"),
+            None => format!("{database}.{table}"),
+        }
+    }
+
+    /// The settings every statement is sent with.
+    fn settings(&self) -> QuerySettings {
+        match &self.log_comment {
+            Some(comment) => QuerySettings::new().set("log_comment", comment.as_str()),
+            None => QuerySettings::new(),
+        }
+    }
+
+    /// The number of servers that answer.
+    fn server_count(&self) -> String {
+        match &self.cluster {
+            Some(cluster) => {
+                // A subquery's value is nullable, a count never null.
+                format!(
+                    "assumeNotNull((SELECT count() FROM clusterAllReplicas('{cluster}', system.one)))"
+                )
+            }
+            None => "toUInt64(1)".to_owned(),
+        }
+    }
 }
 
 /// One column of a claimed row's key: its name, and the query parameter and
@@ -72,12 +112,16 @@ pub trait CatalogueRow: ChRow {
     /// What names the key in an insert's deduplication token. No value of a
     /// key can hold a `/`.
     fn token(&self) -> String {
-        String::new()
+        self.key_values().join("/")
     }
 
     /// The query parameters that name the key.
     fn key_parameters(&self) -> Vec<(&'static str, String)> {
-        Vec::new()
+        Self::KEY
+            .iter()
+            .map(|key| key.parameter)
+            .zip(self.key_values())
+            .collect()
     }
 }
 
@@ -210,7 +254,11 @@ pub async fn claim<Row: CatalogueRow>(
     tables: &CatalogueTables,
     row: Row,
 ) -> Result<Standing<Row>, ClaimError> {
-    Err(ClaimError::NotOnEveryServer)
+    let first = read_standing(client, tables, &row).await?;
+    if first.claims == 0 {
+        return store(client, tables, row).await;
+    }
+    settle(client, tables, row, Some(first)).await
 }
 
 /// Steps 2 and 3 of a claim: what a request does that read "no row".
@@ -219,7 +267,61 @@ pub async fn store<Row: CatalogueRow>(
     tables: &CatalogueTables,
     row: Row,
 ) -> Result<Standing<Row>, ClaimError> {
-    Err(ClaimError::NotOnEveryServer)
+    let settings = tables
+        .settings()
+        .set("deduplicate_insert", "enable")
+        .set("insert_deduplication_token", row.token());
+    let rows = [row];
+    let insert = client.insert_block_with(Row::TABLE, &rows, &settings);
+    match tokio::time::timeout(WAIT, insert).await {
+        // No answer, or one that leaves the row's fate open: step 3 finds out.
+        Err(_) | Ok(Ok(()) | Err(ChError::InsertUncertain(_))) => {}
+        // Nothing was sent.
+        Ok(Err(failure)) => return Err(failure.into()),
+    }
+    let [row] = rows;
+    settle(client, tables, row, None).await
+}
+
+/// Step 3 of a claim. `seen` is what step 1 read, when it found a row.
+async fn settle<Row: CatalogueRow>(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    row: Row,
+    mut seen: Option<StandingRead>,
+) -> Result<Standing<Row>, ClaimError> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let read = match seen.take() {
+            Some(read) => Ok(read),
+            None => tokio::time::timeout_at(deadline, read_standing(client, tables, &row))
+                .await
+                .unwrap_or(Err(ClaimError::NotOnEveryServer)),
+        };
+        let failure = match read {
+            Ok(read) if read.claims > 1 => {
+                return Err(ClaimError::TwoRows {
+                    table: Row::TABLE,
+                    key: row.token(),
+                });
+            }
+            Ok(read) if read.is_settled(tables.insert_quorum) => {
+                let ours = read.standing_claim == row.claim_id();
+                let standing = row.with_standing(read.standing, read.standing_claim);
+                return Ok(if ours {
+                    Standing::Ours(standing)
+                } else {
+                    Standing::Theirs(standing)
+                });
+            }
+            Ok(_) => ClaimError::NotOnEveryServer,
+            Err(failure) => failure,
+        };
+        if Instant::now() + READ_EVERY >= deadline {
+            return Err(failure);
+        }
+        tokio::time::sleep(READ_EVERY).await;
+    }
 }
 
 /// What all servers hold under one key.
@@ -236,13 +338,40 @@ impl StandingRead {
     /// One and the same row on every server that answers, and on as many as
     /// the write quorum asks for.
     fn is_settled(&self, insert_quorum: u64) -> bool {
-        false
+        self.claims == 1 && self.holders == self.servers && self.holders >= insert_quorum
     }
+}
+
+async fn read_standing<Row: CatalogueRow>(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    row: &Row,
+) -> Result<StandingRead, ClaimError> {
+    read_one(
+        client,
+        tables,
+        &standing_sql::<Row>(tables),
+        &row.key_parameters(),
+    )
+    .await
 }
 
 /// The claim's read: who holds what under one key.
 fn standing_sql<Row: CatalogueRow>(tables: &CatalogueTables) -> String {
-    String::new()
+    let key = Row::KEY
+        .iter()
+        .map(|key| format!("{} = {{{}:{}}}", key.column, key.parameter, key.kind))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!(
+        "SELECT uniqExact(claim_id) AS claims, min(claim_id) AS standing_claim, \
+         any((sha256, content, registered_at)) AS standing,\n       \
+         uniqExact(hostName()) AS holders, {servers} AS servers\n\
+         FROM {table}\n\
+         WHERE {key}",
+        servers = tables.server_count(),
+        table = tables.on_all_servers(Row::TABLE),
+    )
 }
 
 /// Whether a source is registered, and the newest of its manifests.
@@ -260,11 +389,23 @@ pub async fn newest_manifest(
     tenant: &str,
     source_id: &str,
 ) -> Result<NewestManifest, ClaimError> {
-    Err(ClaimError::NotOnEveryServer)
+    let parameters = [
+        (TENANT.parameter, tenant.to_owned()),
+        (SOURCE.parameter, source_id.to_owned()),
+    ];
+    read_one(client, tables, &newest_manifest_sql(tables), &parameters).await
 }
 
 fn newest_manifest_sql(tables: &CatalogueTables) -> String {
-    String::new()
+    format!(
+        "SELECT toBool(assumeNotNull((SELECT count() FROM {sources}\n        \
+         WHERE tenant_id = {{tenant:String}} AND source_id = {{source_id:String}})) > 0) AS source_exists,\n       \
+         toBool(count() > 0) AS any_version, max(mapping_version) AS newest\n\
+         FROM {manifests}\n\
+         WHERE tenant_id = {{tenant:String}} AND source_id = {{source_id:String}}",
+        sources = tables.on_all_servers(SourceRow::TABLE),
+        manifests = tables.on_all_servers(ManifestRow::TABLE),
+    )
 }
 
 /// One source of a tenant, with its manifests.
@@ -284,11 +425,62 @@ pub async fn list_sources(
     tables: &CatalogueTables,
     tenant: &str,
 ) -> Result<Vec<ListedSource>, ClaimError> {
-    Err(ClaimError::NotOnEveryServer)
+    let parameters = [(TENANT.parameter, tenant.to_owned())];
+    read(client, tables, &source_list_sql(tables), &parameters).await
 }
 
 fn source_list_sql(tables: &CatalogueTables) -> String {
-    String::new()
+    format!(
+        "SELECT source_id, any((content, registered_at)) AS standing, \
+         any(mapping_versions) AS mapping_versions, any(newest_manifest) AS newest_manifest\n\
+         FROM {sources} AS sources\n\
+         LEFT JOIN (SELECT source_id, arraySort(groupUniqArray(mapping_version)) AS mapping_versions, \
+         argMax(content, mapping_version) AS newest_manifest\n           \
+         FROM {manifests} WHERE tenant_id = {{tenant:String}} GROUP BY source_id) AS versions\n    \
+         USING (source_id)\n\
+         WHERE tenant_id = {{tenant:String}}\n\
+         GROUP BY source_id\n\
+         ORDER BY source_id",
+        sources = tables.on_all_servers(SourceRow::TABLE),
+        manifests = tables.on_all_servers(ManifestRow::TABLE),
+    )
+}
+
+/// Sends one read to all servers that answer.
+async fn read<Answer: ChRow>(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    sql: &str,
+    parameters: &[(&str, String)],
+) -> Result<Vec<Answer>, ClaimError> {
+    let settings = parameters.iter().fold(
+        tables
+            .settings()
+            .set("skip_unavailable_shards", 1)
+            .replica_connect_timeout(),
+        |settings, (name, value)| settings.parameter(name, value),
+    );
+    let mut rows = client.query_stream::<Answer>(sql, &settings).await?;
+    let mut answers = Vec::new();
+    while let Some(row) = rows.next().await {
+        answers.push(row?);
+    }
+    Ok(answers)
+}
+
+/// [`read`], of a statement that answers exactly one row.
+async fn read_one<Answer: ChRow>(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    sql: &str,
+    parameters: &[(&str, String)],
+) -> Result<Answer, ClaimError> {
+    read(client, tables, sql, parameters)
+        .await?
+        .pop()
+        .ok_or_else(|| {
+            ClaimError::Server(ChError::Decode("the statement answered no row".to_owned()))
+        })
 }
 
 #[cfg(test)]

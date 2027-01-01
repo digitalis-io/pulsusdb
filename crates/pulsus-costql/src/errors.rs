@@ -53,10 +53,20 @@ pub struct ErrorAnswer {
 
 impl CostError {
     pub fn answer(&self) -> ErrorAnswer {
+        let (code, status, error_type) = match self {
+            CostError::Tenant(_) | CostError::Refused(_) => (None, 400, "bad_data"),
+            CostError::BodyTooLarge => (None, 413, "bad_data"),
+            CostError::NoSource(_) => (None, 404, "not_found"),
+            CostError::OtherContent(_) => (Some("IDEMPOTENCY_CONFLICT"), 409, "conflict"),
+            CostError::BelowNewest { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
+            CostError::NotBuilt | CostError::NotReady | CostError::Unavailable(_) => {
+                (Some("SOURCE_UNAVAILABLE"), 503, "unavailable")
+            }
+        };
         ErrorAnswer {
-            code: None,
-            status: 501,
-            error_type: "not built",
+            code,
+            status,
+            error_type,
         }
     }
 

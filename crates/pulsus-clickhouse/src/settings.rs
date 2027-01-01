@@ -267,8 +267,12 @@ impl QuerySettings {
     /// `{name:Type}` (issue #1043): sent as `param_<name>` beside the
     /// settings, so a value never stands in the statement's text.
     pub fn parameter(self, name: &str, value: &str) -> Self {
-        let _ = (name, value);
-        self
+        // The server reads a parameter in its tab-separated text form.
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('\t', "\\t")
+            .replace('\n', "\\n");
+        self.set(&format!("param_{name}"), escaped)
     }
 
     /// `connect_timeout_with_failover_ms` and

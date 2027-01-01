@@ -31,15 +31,15 @@ const COLD_LOGS: &str = "--@cold-logs";
 const COLD_TRACES: &str = "--@cold-traces";
 const COLD_PROFILES: &str = "--@cold-profiles";
 
-/// A line of CostQL's tables (issue #1043).
-#[cfg(test)]
+/// A line of CostQL's tables (issue #1043), the one space after the marker
+/// included: kept when the context has the two cost settings.
 const COST: &str = "--@cost ";
 
 /// The file with its level block expanded for the context's rollup levels
 /// (issue #18), the other variant's lines dropped, this variant's markers
 /// stripped, comments removed and every `{{token}}` resolved.
 ///
-/// `schema.sh` does exactly this with an `awk` step, three `sed`
+/// `schema.sh` does exactly this with an `awk` step, a few `sed`
 /// expressions and the same token list, and the two outputs are the same
 /// bytes;
 /// `the_script_renders_exactly_what_this_crate_renders` holds the two
@@ -62,6 +62,11 @@ pub fn rendered(ctx: &RenderCtx) -> String {
     );
     let mut out = String::with_capacity(expanded.len());
     'lines: for line in expanded.lines() {
+        let line = match (line.strip_prefix(COST), ctx.cost) {
+            (Some(rest), Some(_)) => rest,
+            (Some(_), None) => continue,
+            (None, _) => line,
+        };
         // Issue #743 part A: a family's move clause, kept when it moves.
         for (marker, hot_days) in [
             (COLD_METRICS, ctx.metrics_hot_days),

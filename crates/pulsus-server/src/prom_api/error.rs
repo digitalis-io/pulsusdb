@@ -147,13 +147,22 @@ impl IntoResponse for ApiError {
                 producer.message(),
             ),
         };
-        let body = ErrorEnvelope {
-            status: "error",
-            error_type,
-            error: message,
-        };
-        (status, Json(body)).into_response()
+        envelope_response(status, error_type, message)
     }
+}
+
+/// The envelope as a response.
+pub(crate) fn envelope_response(
+    status: StatusCode,
+    error_type: &'static str,
+    error: String,
+) -> Response {
+    let body = ErrorEnvelope {
+        status: "error",
+        error_type,
+        error,
+    };
+    (status, Json(body)).into_response()
 }
 
 /// The five-type taxonomy (docs/api.md §3's "Errors" section, task-manager

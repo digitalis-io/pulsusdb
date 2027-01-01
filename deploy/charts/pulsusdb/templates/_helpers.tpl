@@ -514,6 +514,14 @@ defaults equal to the binary's. Retention has no default (issue #497):
 {{- end }}
 - name: PULSUS_RETENTION_DAYS
   value: {{ required "initJob.retentionDays is required: retention has no default (docs/configuration.md §7)" .Values.initJob.retentionDays | quote }}
+{{- range $key, $var := dict
+      "costRetentionMonths" "PULSUS_COST_RETENTION_MONTHS"
+      "costRevisionRetentionDays" "PULSUS_COST_REVISION_RETENTION_DAYS" }}
+{{- with (index $.Values.initJob $key) }}
+- name: {{ $var }}
+  value: {{ . | quote }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{- define "pulsusdb.container" -}}

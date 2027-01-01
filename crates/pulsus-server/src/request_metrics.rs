@@ -132,6 +132,8 @@ pub(crate) const ROUTE_TEMPLATES: &[&str] = &[
     "/api/traces/v1/trace/{traceId}/json",
     "/api/traces/{traceId}",
     "/api/traces/{traceId}/json",
+    "/api/v1/cost/sources",
+    "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
     "/api/v1/label/{name}/values",
     "/api/v1/labels",
     "/api/v1/metadata",

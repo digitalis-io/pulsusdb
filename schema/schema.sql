@@ -27,9 +27,9 @@
 --
 -- A REPLICATION PATH NAMES ITS OWN TABLE. The paths are written out rather
 -- than derived, so a wrong one is a per-table error. Twenty-four tables, and
--- one per rollup level, take `/clickhouse/tables/{shard}/` and nine take
--- `/clickhouse/tables/all/` (docs/architecture.md §3). `tests/schema_file.rs`
--- holds the relation.
+-- one per rollup level, take `/clickhouse/tables/{shard}/`, and nine, with
+-- CostQL's two, take `/clickhouse/tables/all/` (docs/architecture.md §3).
+-- `tests/schema_file.rs` holds the relation.
 --
 -- A STATEMENT ENDS AT A LINE ENDING IN A SEMICOLON, and no other character
 -- in this file is one: the HTTP interface refuses a multi-statement body,
@@ -1486,3 +1486,51 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level SETTINGS max_threads = 2, max_memory_usage = 4294967296, max_execution_time = 50,
 --@level --@cluster          skip_unavailable_shards = 0,
 --@level          max_insert_threads = 1, max_insert_block_size = 100000000, min_insert_block_size_rows = 100000000, min_insert_block_size_bytes = 10000000000;
+
+-- COSTQL (issue #1043). A line prefixed `--@cost ` belongs to CostQL's
+-- tables: kept, the marker and the one space after it removed, when
+-- PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are
+-- set, and dropped when neither is. What remains of the line may carry
+-- `--@single` or `--@cluster`, but the last line of a statement does not:
+-- its semicolon has to reach both forms.
+--
+-- The bill sources. In this table and the next a row is written once and
+-- stands for good, so neither has a partition or a TTL. Their deduplication
+-- window outlives every row: an insert under the token of a row that stands
+-- stores nothing.
+--@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_sources{{on_cluster}}
+--@cost (
+--@cost     tenant_id LowCardinality(String),
+--@cost     source_id String,
+--@cost     sha256 String,
+--@cost     content String CODEC(ZSTD(3)),
+--@cost     registered_at DateTime64(3, 'UTC'),
+--@cost     claim_id UInt128
+--@cost )
+--@cost --@single  ENGINE = MergeTree
+--@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_sources', '{replica}')
+--@cost ORDER BY (tenant_id, source_id)
+--@cost SETTINGS
+--@cost --@single      non_replicated_deduplication_window = 2000000000,
+--@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000,
+--@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}}
+--@cost COMMENT 'cost_retention_months={{cost_retention_months}} cost_revision_retention_days={{cost_revision_retention_days}}';
+--
+-- The manifests of each source, a row a version.
+--@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_manifests{{on_cluster}}
+--@cost (
+--@cost     tenant_id LowCardinality(String),
+--@cost     source_id String,
+--@cost     mapping_version UInt64,
+--@cost     sha256 String,
+--@cost     content String CODEC(ZSTD(3)),
+--@cost     registered_at DateTime64(3, 'UTC'),
+--@cost     claim_id UInt128
+--@cost )
+--@cost --@single  ENGINE = MergeTree
+--@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_manifests', '{replica}')
+--@cost ORDER BY (tenant_id, source_id, mapping_version)
+--@cost SETTINGS
+--@cost --@single      non_replicated_deduplication_window = 2000000000,
+--@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000,
+--@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};

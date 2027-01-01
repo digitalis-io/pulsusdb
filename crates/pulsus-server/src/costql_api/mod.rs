@@ -1,4 +1,30 @@
-//! The cost API (issue #1043): not built.
+//! The cost API (issue #1043, docs/api.md): a bill source and its manifests
+//! are registered and listed. Mounted where the writer is.
+//!
+//! Every handler takes a [`request::CostRequest`], which is where the login
+//! is asked for: these routes stand outside the login layer, so that a
+//! method a path does not have is answered `405` first.
+
+mod request;
+mod sources;
+
+use axum::Router;
+use axum::routing::{get, put};
+
+use crate::app::AppState;
+
+/// `.route`-only with literal paths.
+pub(crate) fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/cost/sources",
+            get(sources::list).post(sources::register),
+        )
+        .route(
+            "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
+            put(sources::register_manifest),
+        )
+}
 
 #[cfg(test)]
 mod tests {
