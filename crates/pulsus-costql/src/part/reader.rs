@@ -75,6 +75,10 @@ pub trait LineSink {
     /// A fault was found: the insert that is open is not to be stored, and
     /// no other comes.
     fn break_off(&mut self) -> Result<(), SinkError>;
+
+    /// Asked before each batch of lines is read, also when nothing more is
+    /// handed on.
+    fn is_wanted(&self) -> Result<(), SinkError>;
 }
 
 /// What a part turned out to be.
@@ -312,7 +316,7 @@ impl Insert {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{lines_with, plan, read, texts};
+    use super::super::testing::{Taken, Written, lines_with, plan, read, texts};
     use super::*;
 
     /// T9.
@@ -359,5 +363,17 @@ mod tests {
         assert!(inserts[0].2 + a_line > 32 << 20, "{inserts:?}");
         assert!(taken.largest_chunk <= (1 << 20) + a_line);
         assert!(!taken.is_broken_off);
+    }
+
+    /// After a fault nothing more is handed on, and still the file is read
+    /// no further than somebody waits for it.
+    #[test]
+    fn reading_ends_when_nobody_waits() {
+        let end = "int64 ChargePeriodEnd (TIMESTAMP(MICROS,true))";
+        let lines = 3000;
+        let file = lines_with(lines, &[(end, Written::Int64(vec![Some(-1); lines]))]);
+        let mut gone = Taken::default();
+        gone.ends_at_a_fault = true;
+        assert!(read_part(file, &plan(lines as u64), &mut gone).is_err());
     }
 }

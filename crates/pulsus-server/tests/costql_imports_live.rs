@@ -887,6 +887,7 @@ async fn a_part_is_refused() {
     for reply in [
         server.create("t1", &delivery("first", PUSH5, 5, 1_000_000)),
         server.import("t1", OF_T1),
+        server.import("t1", "40c8-1"),
         server.part("t1", OF_T1, 1, &file),
     ] {
         assert_eq!(reply.status, 503, "{}", reply.body);
@@ -1218,14 +1219,11 @@ async fn a_part_waits_or_runs_out_of_time() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(proxy.arrived(LINES), 4, "four parts are stored at a time");
     let fourth = answer(begin("t1", &of_t1, 4, 0));
-    assert_eq!(fourth.status, 503);
-    assert_eq!(
-        fourth.body,
-        envelope(
-            "unavailable",
-            "SOURCE_UNAVAILABLE: 3 parts of this tenant are under way; send it again"
-        )
+    let tenant_is_full = envelope(
+        "unavailable",
+        "SOURCE_UNAVAILABLE: 3 parts of this tenant are under way; send it again",
     );
+    assert_eq!((fourth.status, &fourth.body), (503, &tenant_is_full));
     waiting.push(begin("t2", &of_t2, 3, small.len()));
     proxy.let_go(LINES);
     for waits in waiting {
@@ -1236,6 +1234,27 @@ async fn a_part_waits_or_runs_out_of_time() {
         let lines = lines_held(&client, tenant, import).await;
         assert_eq!(lines, "(6,6)", "{tenant}");
     }
+
+    // A part is under way until its row stands.
+    let claims = delivery("claims", &hash, 8, 2);
+    let claims = import_of(&server_y.create("t1", &claims), 201);
+    let keys = [1, 2, 3].map(|part| format!("{claims}/part/{part}"));
+    for key in &keys {
+        proxy.lay(key, Fault::Delay);
+    }
+    let waiting = [1, 2, 3].map(|part| begin("t1", &claims, part, small.len()));
+    for key in &keys {
+        proxy.wait_arrived(key);
+    }
+    let fourth = answer(begin("t1", &claims, 4, small.len()));
+    for key in &keys {
+        proxy.let_go(key);
+    }
+    for waits in waiting {
+        let reply = answer(waits);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+    }
+    assert_eq!((fourth.status, fourth.body), (503, tenant_is_full));
 
     // Row 10: a body that is silent, and one that comes too slowly.
     let folder = TestFolder::new("waits");
@@ -1278,6 +1297,8 @@ async fn a_part_waits_or_runs_out_of_time() {
     let slow = import_of(&server_y.create("t1", &body), 201);
     let file = lines_file("slow", 40_000, None);
     proxy.lay_on_every(LINES, Fault::Delay);
+    let digests = "FROM cost_import_digests";
+    let digests_before = value(&client, "count()", digests).await;
     let sent = arriving(&to, "t1", &slow, 1, &file).await;
     let received = intake.receive(&to, sent, Body::from(file.clone())).await;
     assert_eq!(
@@ -1298,6 +1319,11 @@ async fn a_part_waits_or_runs_out_of_time() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(proxy.arrived(LINES), 1, "no second insert is begun");
+    assert_eq!(
+        value(&client, "count()", digests).await,
+        digests_before,
+        "nor that of its digests"
+    );
     assert_eq!(part_rows(&client, "t1", &slow).await, "0");
     assert_eq!(folder.files(), 0);
 }

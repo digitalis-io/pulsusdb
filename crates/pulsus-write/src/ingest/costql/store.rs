@@ -25,7 +25,7 @@ use pulsus_costql::part::encode::line_columns;
 use pulsus_costql::part::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
-use super::places::Place;
+use super::places::{Place, Room};
 use super::receive::{Destination, now};
 
 /// What the thread hands to the task.
@@ -47,7 +47,7 @@ struct Digests {
 pub(super) async fn store_lines(
     to: &Destination,
     plan: Plan,
-    (file, place): (File, Place),
+    (file, place, room): (File, Place, Room),
     turn: OwnedSemaphorePermit,
 ) -> Result<PartSummary, CostError> {
     let (answer, answered) = oneshot::channel();
@@ -56,23 +56,32 @@ pub(super) async fn store_lines(
         table: to.line_table.clone(),
         tenant: plan.tenant.clone(),
         batch_id: plan.batch_id,
-        // A batch is never inserted twice, and the answer comes when the
-        // shard has the lines.
-        settings: to
-            .tables
-            .settings()
-            .set("deduplicate_insert", "disable")
-            .set("distributed_foreground_insert", 1),
+        settings: insert_settings(to.tables.settings()),
     };
     tokio::spawn(async move {
         let _turn = turn;
-        inserts.run(plan, (file, place), answer).await;
+        inserts.run(plan, (file, place, room), answer).await;
     });
     match answered.await {
         Ok(read) => read,
         // The task has panicked.
         Err(_) => Err(CostError::NotNow("the part could not be read".to_owned())),
     }
+}
+
+/// A batch is never inserted twice, and the answer comes when the shard has
+/// the lines.
+fn insert_settings(every_statement: QuerySettings) -> QuerySettings {
+    every_statement
+        .set("deduplicate_insert", "disable")
+        .set("distributed_foreground_insert", 1)
+}
+
+/// The next piece; `None` when the thread has no more, or the request has
+/// ended.
+async fn next_piece(pieces: &mut mpsc::Receiver<Piece>, answer: &mut Answer) -> Option<Piece> {
+    let piece = pieces.recv().await;
+    piece.filter(|_| !answer.is_closed())
 }
 
 struct Inserts {
@@ -86,14 +95,15 @@ struct Inserts {
 type Answer = oneshot::Sender<Result<PartSummary, CostError>>;
 
 impl Inserts {
-    async fn run(self, plan: Plan, (file, place): (File, Place), answer: Answer) {
+    async fn run(self, plan: Plan, (file, place, room): (File, Place, Room), mut answer: Answer) {
         let (sink, mut pieces) = mpsc::channel(1);
-        let reader =
-            tokio::task::spawn_blocking(move || (read_part(file, &plan, &mut Pieces(sink)), place));
-        let stored = self.store(&mut pieces, &answer).await;
+        let reader = tokio::task::spawn_blocking(move || {
+            (read_part(file, &plan, &mut Pieces(sink)), place, room)
+        });
+        let stored = self.store(&mut pieces, &mut answer).await;
         // The thread ends at the next piece it hands on.
         drop(pieces);
-        let read = reader.await.map(|(read, _place)| read);
+        let read = reader.await.map(|(read, _place, _room)| read);
         let _ = answer.send(match (stored, read) {
             (Err(failure), _) => Err(ClaimError::from(failure).into()),
             (Ok(()), Ok(Ok(summary))) => Ok(summary),
@@ -105,12 +115,9 @@ impl Inserts {
     async fn store(
         &self,
         pieces: &mut mpsc::Receiver<Piece>,
-        answer: &Answer,
+        answer: &mut Answer,
     ) -> Result<(), ChError> {
-        while let Some(piece) = pieces.recv().await {
-            if answer.is_closed() {
-                return Ok(());
-            }
+        while let Some(piece) = next_piece(pieces, answer).await {
             let ended = match piece {
                 Piece::Lines(first) => self.insert_lines(first, pieces).await?,
                 Piece::InsertEnds(digests) => Some(digests),
@@ -196,5 +203,45 @@ impl LineSink for Pieces {
 
     fn break_off(&mut self) -> Result<(), SinkError> {
         self.hand_on(Piece::BreakOff)
+    }
+
+    fn is_wanted(&self) -> Result<(), SinkError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A profile may say otherwise; then lines would lie on another shard
+    /// than the one they are read from, or be lost without an error.
+    #[test]
+    fn a_profile_changes_no_insert() {
+        let profile = QuerySettings::new()
+            .set("insert_shard_id", 1)
+            .set("skip_unavailable_shards", 1)
+            .set("timeout_overflow_mode", "break");
+        let settings = insert_settings(profile);
+        let sent = [
+            "insert_shard_id",
+            "skip_unavailable_shards",
+            "timeout_overflow_mode",
+        ]
+        .map(|name| settings.get(name));
+        assert_eq!(sent, [Some("0"), Some("0"), Some("throw")]);
+    }
+
+    /// The thread may read for long without a piece, as after a fault.
+    #[tokio::test]
+    async fn a_request_that_ends_is_noticed_at_once() {
+        let (_sink, mut pieces) = mpsc::channel(1);
+        let (mut answer, answered) = oneshot::channel();
+        drop(answered);
+        let next = next_piece(&mut pieces, &mut answer);
+        let next = tokio::time::timeout(Duration::from_secs(1), next).await;
+        assert!(matches!(next, Ok(None)), "the task still waits");
     }
 }

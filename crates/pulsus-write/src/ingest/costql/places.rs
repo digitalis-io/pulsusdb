@@ -30,8 +30,9 @@ impl Places {
         })
     }
 
-    /// A place for a part of `bytes`, until the guard is dropped.
-    pub fn take(self: &Arc<Self>, tenant: &str, bytes: u64) -> Result<Place, CostError> {
+    /// A place for a part of `tenant`, and room for its `bytes`, each until
+    /// its guard is dropped.
+    pub fn take(self: &Arc<Self>, tenant: &str, bytes: u64) -> Result<(Place, Room), CostError> {
         let mut taken = self.taken();
         let parts = taken.parts.get(tenant).copied().unwrap_or(0);
         if parts >= self.tenant_parts {
@@ -46,11 +47,12 @@ impl Places {
         }
         taken.parts.insert(tenant.to_owned(), parts + 1);
         taken.bytes += bytes;
-        Ok(Place {
+        let place = Place {
             places: Arc::clone(self),
             tenant: tenant.to_owned(),
             bytes,
-        })
+        };
+        Ok((place, Room))
     }
 
     /// The parts of `tenant` under way.
@@ -70,6 +72,10 @@ pub struct Place {
     tenant: String,
     bytes: u64,
 }
+
+/// The disk space of one part's file. It is given back when this is dropped.
+#[derive(Debug)]
+pub struct Room;
 
 impl Drop for Place {
     fn drop(&mut self) {
@@ -96,31 +102,33 @@ mod tests {
             let refusal = places.take(tenant, bytes).expect_err("no place is left");
             refusal.text()
         };
-        let mut of_t1: Vec<Place> = (0..3)
+        let (mut of_t1, mut rooms): (Vec<Place>, Vec<Room>) = (0..3)
             .map(|_| places.take("t1", 2 * GIB).expect("a place for t1"))
-            .collect();
-        assert_eq!(
-            refused("t1", 1),
-            "SOURCE_UNAVAILABLE: 3 parts of this tenant are under way; send it again"
-        );
+            .unzip();
+        let tenant_is_full =
+            "SOURCE_UNAVAILABLE: 3 parts of this tenant are under way; send it again";
+        assert_eq!(refused("t1", 1), tenant_is_full);
         let of_t2 = places.take("t2", 2 * GIB).expect("a place for t2");
         assert_eq!(
             refused("t3", 1),
             "SOURCE_UNAVAILABLE: the disk space for arriving parts is taken; send it again"
         );
+        // A part whose file is closed is still under way.
+        drop(rooms.pop());
+        let of_t3 = places.take("t3", 2 * GIB).expect("a place for t3");
+        assert_eq!(refused("t1", 1), tenant_is_full);
         drop(of_t1.pop());
-        let of_t3 = places.take("t3", 1).expect("a place for t3");
         assert_eq!(
             ["t1", "t2", "t3"].map(|tenant| places.parts_of(tenant)),
             [2, 1, 1]
         );
 
-        // Dropped by an error on the way, a place is given back too.
-        let fails = |place: Place| -> Result<(), CostError> {
-            let _place = place;
+        // Dropped by an error on the way, both are given back too.
+        let fails = |taken: (Place, Room)| -> Result<(), CostError> {
+            let _taken = taken;
             Err(CostError::NotReady)
         };
-        drop((of_t1, of_t3));
+        drop((of_t1, of_t3, rooms));
         assert!(fails(of_t2).is_err());
         assert_eq!(
             ["t1", "t2", "t3"].map(|tenant| places.parts_of(tenant)),

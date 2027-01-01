@@ -20,7 +20,7 @@ use pulsus_costql::source::Manifest;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use super::places::Places;
+use super::places::{Place, Places};
 use super::spool::{Arrival, Spooled, spool};
 use super::store::store_lines;
 
@@ -137,27 +137,29 @@ impl Intake {
             })
     }
 
-    async fn arrive(&self, sent: &ArrivingPart, body: Body) -> Result<Spooled, CostError> {
+    async fn arrive(&self, sent: &ArrivingPart, body: Body) -> Result<(Place, Spooled), CostError> {
         let most_bytes = self.limits.bytes;
         let bytes = body.size_hint().exact().unwrap_or(most_bytes);
         if bytes > most_bytes {
             return Err(CostError::PartTooLarge(most_bytes));
         }
-        let place = self.places.take(&sent.tenant, bytes)?;
+        let (place, room) = self.places.take(&sent.tenant, bytes)?;
         let name = format!("{:032x}", claim::new_claim_id()?);
         let arrival = Arrival {
             most_bytes,
             silence: self.limits.silence,
             whole_by: sent.began + self.limits.arrival,
+            storing: self.limits.storing,
         };
-        spool(&self.directory, &name, body, place, &arrival).await
+        let spooled = spool(&self.directory, &name, body, room, &arrival).await?;
+        Ok((place, spooled))
     }
 
     async fn store(
         &self,
         to: &Destination,
         sent: ArrivingPart,
-        spooled: Spooled,
+        (place, spooled): (Place, Spooled),
     ) -> Result<(), CostError> {
         let stands =
             |held: Option<&str>| receive_part(sent.part, &sent.sha256, &spooled.sha256, held);
@@ -183,15 +185,16 @@ impl Intake {
         };
         let Spooled {
             file,
-            place,
+            room,
             sha256,
             bytes,
+            ..
         } = spooled;
         let Ok(turn) = Arc::clone(&self.readers).acquire_owned().await else {
             return Err(CostError::NotReady);
         };
         let began = Instant::now();
-        let read = store_lines(to, plan, (file, place), turn).await?;
+        let read = store_lines(to, plan, (file, place, room), turn).await?;
         let row = part_row(&sent, sha256, bytes, &read)?;
         tracing::info!(
             import = %sent.id,

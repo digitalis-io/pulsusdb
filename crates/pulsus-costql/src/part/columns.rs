@@ -242,6 +242,7 @@ mod tests {
             ("fixed_len_byte_array(16) NAME (DECIMAL(38,12))", &number),
             ("fixed_len_byte_array(32) NAME (DECIMAL(76,20))", &number),
             ("binary NAME (DECIMAL(38,0))", &number),
+            ("fixed_len_byte_array(33) NAME (DECIMAL(76,20))", &[]),
             ("int64 NAME (TIMESTAMP(MILLIS,true))", &time),
             ("int64 NAME (TIMESTAMP(MICROS,true))", &time),
             ("int64 NAME (TIMESTAMP(NANOS,true))", &time),

@@ -12,6 +12,9 @@ use parquet::basic::Compression;
 use parquet::data_type::{
     ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int64Type,
 };
+use parquet::file::metadata::{
+    FileMetaData, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
+};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
@@ -130,6 +133,33 @@ pub(super) fn bytes_file(bytes: &[u8]) -> File {
     file
 }
 
+/// The Parquet file `whole` of one row group, with a footer that says it
+/// has `lines` lines.
+pub(super) fn declaring(whole: &[u8], lines: u64) -> Vec<u8> {
+    let bytes = Bytes::copy_from_slice(whole);
+    let metadata = ParquetMetaDataReader::new().parse_and_finish(&bytes);
+    let metadata = metadata.expect("a footer");
+    let group = metadata.row_group(0).clone().into_builder();
+    let group = group.set_num_rows(lines as i64).build().expect("a group");
+    let file = metadata.file_metadata();
+    let said = FileMetaData::new(
+        file.version(),
+        lines as i64,
+        None,
+        None,
+        file.schema_descr_ptr(),
+        None,
+    );
+    let said = ParquetMetaData::new(said, vec![group]);
+    let (rest, _) = whole.split_last_chunk::<8>().expect("a footer");
+    let length = u32::from_le_bytes(whole[rest.len()..][..4].try_into().expect("four bytes"));
+    let mut file = rest[..rest.len() - length as usize].to_vec();
+    ParquetMetaDataWriter::new(&mut file, &said)
+        .finish()
+        .expect("the footer is written");
+    file
+}
+
 /// A file without a name.
 fn temporary() -> File {
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -204,6 +234,8 @@ pub(super) struct Taken {
     pub(super) largest_chunk: usize,
     pub(super) is_broken_off: bool,
     open: usize,
+    /// Nobody waits any more once the first fault is found.
+    pub(super) ends_at_a_fault: bool,
 }
 
 impl LineSink for Taken {
@@ -226,6 +258,13 @@ impl LineSink for Taken {
     fn break_off(&mut self) -> Result<(), SinkError> {
         self.is_broken_off = true;
         Ok(())
+    }
+
+    fn is_wanted(&self) -> Result<(), SinkError> {
+        match self.ends_at_a_fault && self.is_broken_off {
+            true => Err(SinkError),
+            false => Ok(()),
+        }
     }
 }
 

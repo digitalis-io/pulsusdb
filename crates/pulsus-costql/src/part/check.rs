@@ -25,6 +25,9 @@ pub enum Check {
     TimeRange,
     /// Another number of lines than the create says.
     RowCount,
+    /// More than is held in memory: of the file, which is then read no
+    /// further, of one line, or of a part's currencies.
+    TooLarge,
 }
 
 impl Check {
@@ -39,6 +42,7 @@ impl Check {
             Check::PrecisionLoss => "PRECISION_LOSS",
             Check::TimeRange => "time_range",
             Check::RowCount => "row_count",
+            Check::TooLarge => "too_large",
         }
     }
 }
@@ -103,11 +107,12 @@ impl Faults {
 
 #[cfg(test)]
 mod tests {
-    use parquet::basic::Compression;
+    use parquet::basic::{Compression, Encoding};
+    use parquet::file::properties::{WriterProperties, WriterVersion};
 
     use super::super::testing::{
-        CHARGED, Column, Written, bytes_file, compressed, file, lines_with, named, needed, plan,
-        read, texts,
+        CHARGED, Column, Written, bytes_file, compressed, declaring, file, file_with, lines_with,
+        named, needed, plan, read, texts,
     };
 
     /// A decimal of 38 digits, as a file holds it.
@@ -144,6 +149,15 @@ mod tests {
         };
         let cut = bytes_file(&whole[..whole.len() - 9]);
         assert_eq!(check("cut short", cut, 2, &not_a_file), 0);
+        // The footer says another number of lines than the pages hold.
+        for declared in [1, 3] {
+            check(
+                &format!("2 lines, and a footer that says {declared}"),
+                bytes_file(&declaring(&whole, declared)),
+                declared,
+                &not_a_file,
+            );
+        }
         let empty = compressed(&needed(0), Compression::UNCOMPRESSED);
         assert_eq!(check("no lines", empty, 0, &[]), 0);
         let snappy = compressed(&needed(2), Compression::SNAPPY);
@@ -161,6 +175,12 @@ mod tests {
         check(
             "an ENUM that is not UTF-8",
             not_utf8("binary ServiceName (ENUM)"),
+            2,
+            &not_a_file,
+        );
+        check(
+            "a JSON that is not UTF-8",
+            not_utf8("binary Tags (JSON)"),
             2,
             &not_a_file,
         );
@@ -281,6 +301,19 @@ mod tests {
             1,
             &["0  row_count"],
         );
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            let lengths_first = WriterProperties::builder()
+                .set_writer_version(version)
+                .set_dictionary_enabled(false)
+                .set_column_encoding("ServiceName".into(), Encoding::DELTA_LENGTH_BYTE_ARRAY);
+            let columns = [needed(1), vec![service()]].concat();
+            check(
+                "the lengths of all texts first",
+                file_with(&columns, lengths_first.build()),
+                1,
+                &[],
+            );
+        }
 
         check(
             "four at once",

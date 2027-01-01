@@ -12,16 +12,18 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
-use super::places::Place;
+use super::places::Room;
 
 /// A part that has arrived whole.
 pub(super) struct Spooled {
-    /// At its beginning. Closed before the place is given back.
+    /// At its beginning. Closed before its room is given back.
     pub(super) file: File,
-    pub(super) place: Place,
+    pub(super) room: Room,
     /// The body's SHA-256, in hex digits.
     pub(super) sha256: String,
     pub(super) bytes: u64,
+    /// When its sender has to have its answer.
+    pub(super) answer_by: Instant,
 }
 
 /// How long a body may take, and how long it may be.
@@ -30,6 +32,8 @@ pub(super) struct Arrival {
     /// The longest time without a byte.
     pub(super) silence: Duration,
     pub(super) whole_by: Instant,
+    /// From the body's last byte to the answer.
+    pub(super) storing: Duration,
 }
 
 /// Writes `body` to a file in `directory`, hashing it on the way.
@@ -37,7 +41,7 @@ pub(super) async fn spool(
     directory: &Path,
     name: &str,
     body: Body,
-    place: Place,
+    room: Room,
     arrival: &Arrival,
 ) -> Result<Spooled, CostError> {
     let opened = tokio::fs::create_dir_all(directory)
@@ -60,9 +64,10 @@ pub(super) async fn spool(
     file.rewind().map_err(not_written)?;
     Ok(Spooled {
         file,
-        place,
+        room,
         sha256: format!("{:x}", digest.finalize()),
         bytes,
+        answer_by: Instant::now() + arrival.storing,
     })
 }
 
@@ -99,4 +104,74 @@ async fn next_chunk(
 fn not_written(failure: io::Error) -> CostError {
     tracing::warn!(%failure, "a part of a bill could not be written to disk");
     CostError::NotNow("cannot write the part to disk".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::places::Places;
+    use super::*;
+
+    const BUSY: Duration = Duration::from_millis(1500);
+
+    /// Spools a body of three chunks. From the `slow`th on, no thread is free
+    /// to write for the time [`BUSY`], as if the disk took that long.
+    /// Answers also how long it took, and what was then left to answer.
+    fn spooled(slow: usize, whole: Duration, storing: Duration) -> (String, Duration, Duration) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let chunks = futures::stream::iter(0..3).map(move |i| {
+                if i == slow {
+                    tokio::task::spawn_blocking(|| std::thread::sleep(BUSY));
+                }
+                Ok::<_, io::Error>(Bytes::from_static(b"chunk"))
+            });
+            let began = Instant::now();
+            let arrival = Arrival {
+                most_bytes: 100,
+                silence: Duration::from_secs(60),
+                whole_by: began + whole,
+                storing,
+            };
+            let (_place, room) = Places::new(1, 100).take("t1", 15).expect("a place");
+            let name = format!("pulsus-spool-{}-{slow}-{storing:?}", std::process::id());
+            let body = Body::from_stream(chunks);
+            let spooled = spool(&std::env::temp_dir(), &name, body, room, &arrival).await;
+            let took = began.elapsed();
+            match spooled {
+                Ok(spooled) => {
+                    let left = spooled.answer_by - Instant::now();
+                    (format!("{} bytes", spooled.bytes), took, left)
+                }
+                Err(refused) => (refused.text(), took, Duration::ZERO),
+            }
+        })
+    }
+
+    /// Rows 10 and 13: a slow disk counts as a slow sender does.
+    #[test]
+    fn a_slow_disk_takes_of_the_time() {
+        const LONG: Duration = Duration::from_secs(60);
+        const SHORT: Duration = Duration::from_millis(300);
+        for (slow, whole, storing, late) in [
+            (0, SHORT, LONG, "the part did not arrive in time"),
+            (2, LONG, SHORT, "the part was not stored in time"),
+        ] {
+            let (refused, took, _) = spooled(slow, whole, storing);
+            assert_eq!(
+                refused,
+                format!("SOURCE_UNAVAILABLE: {late}; send it again")
+            );
+            assert!((SHORT..BUSY).contains(&took), "{took:?}");
+        }
+
+        // What the last write took is no longer there for the answer.
+        let (whole, took, left) = spooled(2, LONG, LONG);
+        assert_eq!(whole, "15 bytes");
+        assert!(took >= BUSY, "{took:?}");
+        assert!(left <= LONG - BUSY, "{left:?}");
+    }
 }

@@ -575,6 +575,10 @@ mod tests {
             ),
             (json!({"validate_only": true}), "manifest: is required"),
             (
+                json!({"validate_only": true, "manifest": null}),
+                "manifest: is required",
+            ),
+            (
                 json!({"validate_only": true, "manifest": []}),
                 "manifest: must be an object",
             ),
