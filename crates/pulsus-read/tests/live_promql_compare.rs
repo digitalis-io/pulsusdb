@@ -222,6 +222,9 @@ fn case_series() -> Vec<Made> {
         counter("h25", "pod=p1 zone=z1", 4.),
         histogram("h25", "pod=p2 zone=z2"),
         gauge("alone", "pod=p1 zone=z1", 4.),
+        // Its average has another last digit in the database.
+        gauge("tenth", "pod=p1 zone=z1", 0.1),
+        gauge("tenth", "pod=p2 zone=z2", 0.),
     ]);
     made
 }
@@ -1276,6 +1279,7 @@ async fn compare_is_refused_before_it_reads() {
             "a number that can change with the step",
         ),
         ("compare(up, up == 0)", "compare()"),
+        ("up ^ 2", "\"^\" with a number"),
     ] {
         for query in [
             format!("compare({argument}, up)"),
@@ -1701,4 +1705,59 @@ async fn compare_inside_other_queries() {
                 .all(|(one, other)| (one - other).abs() <= 1e-7);
         assert!(alike, "{query}: {got:?}, want {want:?}");
     }
+}
+
+/// What is compared is what the query has by itself: an average of readings
+/// of 0.1 is 0.1 there, and 0.10000000000000002 in the database. So no
+/// argument is decided by one, raw or at the level, and nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_is_not_decided_by_a_last_digit() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let mut failures = Failures::default();
+    let range = fixture.minutes(50, 60, 5);
+    let average = "avg_over_time(tenth[5m])";
+    let text = "not yet supported: compare() over a comparison of avg_over_time() with a number";
+    for reads in BOTH {
+        for (by, alone) in [("==", 1), ("!=", 1), (">", 0), ("<=", 2)] {
+            let filtered = format!("{average} {by} 0.1");
+            // Asked alone: both pods, or the one that is not the other.
+            let engine = fixture.engine(reads, |_| ()).await;
+            let expr = parse(&filtered).expect("a query");
+            let told = engine.query(&tenant(""), &expr, &range).await;
+            let (answer, _) = told.unwrap_or_else(|e| panic!("{filtered}: {e}"));
+            let QueryResult::Matrix(series) = answer else {
+                panic!("{filtered}: a range");
+            };
+            let wrong = (series.len() != alone).then(|| format!("  {} series", series.len()));
+            failures.note(format!("{filtered}, {reads:?}, alone"), wrong);
+            for query in [
+                format!("compare(tenth >= 0, {filtered})"),
+                format!("compare({filtered}, tenth)"),
+            ] {
+                let reply = fixture.ask(reads, &query, &range).await;
+                failures.refused(&format!("{query}, {reads:?}"), &reply, text);
+                let sent = fixture.sent(&reply, 0).await;
+                failures.sent(&query, &sent, [0; 4]);
+            }
+        }
+        // By other readings than the average it is: p2 is selected by them.
+        let query = format!("compare(1 + 0 * {average}, tenth < 0.05)");
+        let reply = fixture.ask(reads, &query, &range).await;
+        let p2_and_p1: &[Row4] = &[
+            ("pod", "p1", 0., 1.),
+            ("pod", "p2", 1., 0.),
+            ("zone", "z1", 0., 1.),
+            ("zone", "z2", 1., 0.),
+        ];
+        failures.answer(
+            &format!("{query}, {reads:?}"),
+            &reply,
+            &range,
+            |_| p2_and_p1,
+            &[],
+        );
+    }
+    fixture.finish().await;
+    failures.end();
 }

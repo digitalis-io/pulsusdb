@@ -472,6 +472,34 @@ mod tests {
             ),
             ("(m_total ^ n_total) > 5", Some("\"^\" between two vectors")),
             ("rate(m_total[1h:1m])", Some("rate() of a subquery")),
+            ("m_total ^ 2", Some("\"^\" with a number")),
+            ("2 ^ m_total > 5", Some("\"^\" with a number")),
+            ("rate(m_total[5m]) * 8 % 2 > 1", Some("\"%\" with a number")),
+            ("abs(m_total atan2 2)", Some("\"atan2\" with a number")),
+            ("(m_total / n_total) ^ 2", Some("\"/\" between two vectors")),
+            ("exp(m_total) * 2", Some("exp()")),
+            ("clamp(m_total, 5, 1)", Some("clamp() with these numbers")),
+            ("round(m_total, 1 / 0)", Some("round() with these numbers")),
+            (
+                "quantile_over_time(2, m_total[5m])",
+                Some("quantile_over_time() with this number"),
+            ),
+            (
+                "predict_linear(m_total[5m], scalar(n_total))",
+                Some("predict_linear() with this number"),
+            ),
+            (
+                "double_exponential_smoothing(m_total[5m], 0.5, 0.5)",
+                Some("double_exponential_smoothing()"),
+            ),
+            (
+                "rate(m_total[5m] anchored)",
+                Some("rate() of an anchored range"),
+            ),
+            (
+                "rate(m_total[5m] smoothed)",
+                Some("rate() of a smoothed range"),
+            ),
             (
                 "max_over_time(rate(m_total[5m])[1h:1m])",
                 Some("max_over_time() of a subquery"),
@@ -500,6 +528,69 @@ mod tests {
                     (Ok(sent), Some(_)) => panic!("{query}: {:?}", texts(&sent)),
                     (Err(refused), None) => panic!("{query}: {refused}"),
                 }
+            }
+        }
+    }
+
+    /// A value whose last digits may be others than those the query has by
+    /// itself does not decide which series an argument has: by no comparison
+    /// and no function that jumps, in either argument, raw and at a level.
+    /// Left as it is, or only scaled and bounded, it is read.
+    #[tokio::test]
+    async fn no_last_digit_decides() {
+        for function in [
+            "avg_over_time",
+            "stddev_over_time",
+            "stdvar_over_time",
+            "delta",
+            "deriv",
+        ] {
+            let of = format!("{function}(m_total[12m])");
+            let compared = format!("a comparison of {function}() with a number");
+            let mut cases: Vec<(String, Option<String>)> = Vec::new();
+            for by in ["==", "!=", ">", "<", ">=", "<=", "> bool", "== bool"] {
+                cases.push((format!("{of} {by} 0.1"), Some(compared.clone())));
+                cases.push((format!("0.1 {by} {of} * 2"), Some(compared.clone())));
+            }
+            cases.push((format!("{of} * 100 > 10 < 20"), Some(compared.clone())));
+            for jump in ["floor", "ceil", "round", "sgn", "sqrt"] {
+                let over = format!("{jump}() of {function}()");
+                cases.push((format!("{jump}({of} * 10) > 1"), Some(over)));
+            }
+            cases.push((of.clone(), None));
+            cases.push((format!("clamp_max(abs({of}) * 8 / 2, 1)"), None));
+            for (argument, over) in cases {
+                for query in [
+                    format!("compare({argument}, rate(m_total[12m]))"),
+                    format!("compare(rate(m_total[12m]), {argument})"),
+                ] {
+                    for back_ms in [0, 2 * DAY] {
+                        let step_ms = if back_ms == 0 { 0 } else { 12 * MINUTE };
+                        let told = explain_only_back(&query, back_ms, step_ms, None).await;
+                        let told = told.map(|sent| texts(&sent).len());
+                        let told = told.map_err(|refused| refused.to_string());
+                        let want = match &over {
+                            None => Ok(1),
+                            Some(over) => {
+                                Err(format!("promql: not yet supported: compare() over {over}"))
+                            }
+                        };
+                        assert_eq!(told, want, "{query}, {back_ms}");
+                    }
+                }
+            }
+        }
+        // The others have the last digits of the query by itself.
+        for function in [
+            "rate",
+            "increase",
+            "sum_over_time",
+            "max_over_time",
+            "last_over_time",
+        ] {
+            let query = format!("compare(m_total, floor({function}(m_total[12m])) > 5)");
+            for back_ms in [0, 2 * DAY] {
+                assert_eq!(texts(&sent(&query, back_ms).await).len(), 1, "{query}");
             }
         }
     }
