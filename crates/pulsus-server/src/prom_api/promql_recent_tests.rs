@@ -5952,6 +5952,8 @@ async fn l3_a_removed_server_sends_earlier_windows_to_clickhouse() {
         let answer = a_peers.leave(Some("c")).await;
         match (answer.status, answer.body["state"].as_str()) {
             (202, Some("left")) => break,
+            // B and A have not heard C for `fail_ms`: removed already.
+            (404, _) if !members.node("a").asks("c") => break,
             (202, Some("leaving")) => panic!("the stopped C answered the leave: {answer:?}"),
             (409, _) => {
                 assert!(Instant::now() < deadline, "C was never removed: {answer:?}");
@@ -6277,6 +6279,56 @@ async fn via_handler(
     (status, recent, cached, body)
 }
 
+/// **L6**: two servers are cut apart while a new one joins on each side.
+/// A sample that A takes then is in B's answer, from ClickHouse: B has not
+/// stopped counting on A's memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l6_a_push_to_a_server_cut_off_during_a_join_is_in_the_answer() {
+    skip_unless_live!();
+    let db = &promql_recent_dbs::L6;
+    let base = h2(db, 4, now_ms() - 3_600_000).await;
+    let all = m_list(&["a", "b", "c", "d"]);
+    let nodes = vec![
+        MNode::start(&base.db, "a", &m_sub(&all, &["a", "b", "d"])).await,
+        MNode::start(&base.db, "b", &m_sub(&all, &["a", "b", "c"])).await,
+    ];
+    let mut members = H2m { base, nodes, all };
+    members.wait_fresh().await;
+    members.node("a").peers.block_outbound("b");
+    members.node("b").peers.block_outbound("a");
+    members.node("a").peers.block_outbound("c");
+    members.node("b").peers.block_outbound("d");
+    for (name, near, far) in [("c", "b", ["a", "d"]), ("d", "a", ["b", "c"])] {
+        let own = m_sub(&members.all, &[name]);
+        members.node(near).peers.block_outbound(name);
+        let joined = MNode::start(&members.base.db, name, &own).await;
+        while !joined.fresh() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for other in far {
+            joined.peers.block_outbound(other);
+        }
+        members.node(near).peers.unblock_outbound(name);
+        members.nodes.push(joined);
+    }
+    // Twice the time after which a majority would remove A.
+    let fail_ms = pulsus_recent::members::Timings::for_tests().fail_ms;
+    tokio::time::sleep(Duration::from_millis(2 * fail_ms as u64)).await;
+    let at = now_ms();
+    members
+        .push_to("a", &one_sample("l6_a_only", at, 3.0))
+        .await;
+    members.base.settle().await;
+    members.on("b");
+    let (body, moved) = members
+        .base
+        .pair("l6_a_only", at, Some(1_000), None, Expect::Declined(1))
+        .await;
+    assert_eq!(moved, [(Outcome::Peers.label(), 1)]);
+    assert!(body.text().contains("l6_a_only"), "{}", body.text());
+    members.finish().await;
+}
+
 /// **L5**: one view per request. The handler takes the view once; a member
 /// marked `left` right after is still asked by that request, through its
 /// copy and its tail, and not by the next.
@@ -6306,6 +6358,8 @@ async fn l5_a_request_uses_the_view_its_handler_took() {
     let state_o = m_state(&members.base, None, Arc::clone(&cache_o)).await;
     // The hook: right after A's handler takes its view, C is marked left.
     {
+        // C does not learn of its removal, so it does not come back.
+        members.node("c").peers.freeze_map(true);
         let a_peers = Arc::clone(&members.node("a").peers);
         let hook_on = Arc::clone(&members.node("a").peers);
         hook_on.on_request_view(Arc::new(move || a_peers.force_left("c")));

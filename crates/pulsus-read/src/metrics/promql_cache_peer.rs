@@ -1600,6 +1600,7 @@ mod tests {
             version: 0,
             accepted: true,
             store_from_ms: 0,
+            unheard: Vec::new(),
             members,
         })
         .expect("a reply")

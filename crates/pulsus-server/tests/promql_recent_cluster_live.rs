@@ -902,6 +902,65 @@ async fn s8_a_restarted_server_vouches_only_after_its_start() {
     served(&r, S1_QUERY, t).await;
 }
 
+/// **S26** (issue #948): a server of three stops answering. Queries stay
+/// right; the others remove it and answer from memory again; it comes back
+/// by itself when it runs on, and is asked for the rows it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s26_a_server_that_hangs_is_removed_and_comes_back() {
+    skip_unless_live!();
+    let a_port: u16 = 31_360;
+    let b_port: u16 = 31_361;
+    let c_port: u16 = 31_362;
+    let a_peer_port: u16 = 31_363;
+    let b_peer_port: u16 = 31_364;
+    let c_peer_port: u16 = 31_365;
+    let z_port: u16 = 31_366;
+    let ports = Ports {
+        api: [a_port, b_port, c_port],
+        peer: [a_peer_port, b_peer_port, c_peer_port],
+        z: z_port,
+    };
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s26_it")).await;
+    let r = rig(db, ports, no_extra());
+    let signal = |name: &str| {
+        let sent = Command::new("kill")
+            .args([name, &r.server(2).child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "kill {name}");
+    };
+    let held = |state: &str| r.a().metric("pulsus_cluster_members", &[("state", state)]);
+    let first = now_ms();
+    load_thirds(&r, first);
+    served(&r, S1_QUERY, first).await;
+    signal("-STOP");
+    declined(&r, S1_QUERY, first, "peers", Some(1)).await;
+    wait_for("C's removal", || held("left") == 1);
+    let removed = now_ms();
+    declined(&r, S1_QUERY, first, "incomplete", Some(1)).await;
+    wait_until(removed + WAIT_MS);
+    let t = now_ms();
+    push(r.a().port, &remote_write(&f50(t - 40_000, 8)));
+    served(&r, S1_QUERY, t).await;
+    signal("-CONT");
+    wait_for("C's return", || {
+        held("active") == 3
+            && try_http(r.server(2).port, "GET", "/ready", &[], b"").map(|got| got.status)
+                == Some(200)
+    });
+    // The first query again: a third of its samples are only in C's memory
+    // and in ClickHouse.
+    let asked = |r: &Rig| {
+        r.a().metric(
+            "pulsus_peer_calls_total",
+            &[("peer", "c"), ("call", "samples"), ("result", "ok")],
+        )
+    };
+    let before = asked(&r);
+    served(&r, S1_QUERY, first).await;
+    assert_eq!(asked(&r), before + 1, "C was asked");
+}
+
 /// **S25** (issue #948, L4): a server whose peer list differs, naming a
 /// server that never started, is still asked: lists need not agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

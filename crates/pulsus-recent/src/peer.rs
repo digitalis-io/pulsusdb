@@ -734,6 +734,7 @@ impl Peers {
                 version: own.version(),
                 accepted: own.accepted(),
                 store_from_ms: self.store.as_ref().map_or(0, |s| s.store_from_ms()),
+                unheard: own.unheard(now),
                 members,
             }
         };
@@ -1193,6 +1194,12 @@ impl Peers {
             .lock()
             .expect("seam")
             .insert(name.to_string());
+    }
+
+    /// TEST SEAM: ends [`Peers::block_outbound`].
+    #[doc(hidden)]
+    pub fn unblock_outbound(&self, name: &str) {
+        self.seams.blocked.lock().expect("seam").remove(name);
     }
 
     /// TEST SEAM: `false` stops this server's own periodic calls.

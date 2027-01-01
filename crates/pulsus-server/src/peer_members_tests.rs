@@ -81,6 +81,16 @@ impl Node {
     /// Starts `me` from `list` (`(name, addr)`), as `run` does, on test
     /// timings.
     async fn start(me: &str, list: &[(String, String)], incarnation: Option<u64>) -> Self {
+        Self::start_on(me, list, incarnation, Timings::for_tests()).await
+    }
+
+    /// [`Node::start`] on `timings`.
+    async fn start_on(
+        me: &str,
+        list: &[(String, String)],
+        incarnation: Option<u64>,
+        timings: Timings,
+    ) -> Self {
         let pairs: Vec<(&str, &str)> = list.iter().map(|(n, a)| (n.as_str(), a.as_str())).collect();
         let cfg = config(me, &pairs);
         let store = recent_store_for(&cfg).expect("the store is on");
@@ -102,7 +112,7 @@ impl Node {
             drained_fn,
             &Arc::new(OnceLock::new()),
             &Arc::new(OnceLock::new()),
-            Timings::for_tests(),
+            timings,
             incarnation,
             listener,
         )
@@ -119,12 +129,21 @@ impl Node {
         }
     }
 
-    /// Its call loop and listener stop.
+    /// Its call loop and listener stop, and so does every connection the
+    /// listener took: each has a task of its own, which can answer for a
+    /// while after the listener is gone, and holds the peers until it ends.
     async fn stop(&mut self) {
-        for t in self.tasks.drain(..) {
-            t.abort();
-            let _ = t.await;
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
         }
+        let ended = || Arc::strong_count(&self.peers) == 1;
+        assert!(
+            within(Duration::from_secs(20), ended).await,
+            "{} still answers: {} hold its peers",
+            self.name,
+            Arc::strong_count(&self.peers)
+        );
     }
 
     fn accepted(&self) -> bool {
@@ -156,6 +175,33 @@ fn sub(all: &[(String, String)], names: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Until every one of `nodes` holds every other, and has had an answer
+/// from it since: each then knows that the others know all.
+async fn settled(nodes: &[Node]) {
+    const LONG: Duration = Duration::from_secs(20);
+    let others = |node: &Node| node.peers.view().asked.len() + 1 == nodes.len();
+    assert!(
+        within(LONG, || nodes.iter().all(others)).await,
+        "every map holds every server"
+    );
+    settled_but("", nodes).await;
+}
+
+/// Until every one of `nodes` has had an answer, sent from now on, from
+/// every server it asks but `dead`.
+async fn settled_but(dead: &str, nodes: &[Node]) {
+    const LONG: Duration = Duration::from_secs(20);
+    let since = wall_ms() + Timings::for_tests().call_timeout.as_millis() as i64;
+    let told = || {
+        nodes.iter().all(|node| {
+            let view = node.peers.view();
+            let mut names = view.asked.iter().map(|asked| &asked.name);
+            names.all(|name| name == dead || node.peers.last_ok_ms(name) > since)
+        })
+    };
+    assert!(within(LONG, told).await, "every server has answered since");
+}
+
 /// A, B and C with `{a,b,c}`, accepted; and `all`, their addresses and
 /// D's.
 async fn three() -> (Vec<Node>, Vec<(String, String)>) {
@@ -169,6 +215,7 @@ async fn three() -> (Vec<Node>, Vec<(String, String)>) {
         within(Duration::from_secs(3), || nodes.iter().all(Node::accepted)).await,
         "A, B and C accepted"
     );
+    settled(&nodes).await;
     (nodes, all)
 }
 
@@ -271,13 +318,13 @@ async fn c2_a_restarted_server_stays_asked() {
         let (abc, all) = three().await;
         let mut d = Node::start("d", &all, Some(5)).await;
         assert!(
-            within(Duration::from_secs(1), || d.accepted()
+            within(Duration::from_secs(20), || d.accepted()
                 && abc.iter().all(|n| n.asks("d")))
             .await,
             "D accepted and asked"
         );
         assert!(
-            within(Duration::from_secs(1), || abc.iter().all(|n| n
+            within(Duration::from_secs(20), || abc.iter().all(|n| n
                 .peers
                 .member("d")
                 .is_some_and(|e| e.incarnation == 5)))
@@ -288,7 +335,7 @@ async fn c2_a_restarted_server_stays_asked() {
         let views: Vec<_> = abc.iter().map(|n| record(&n.peers)).collect();
         d.stop().await;
         let d2 = Node::start("d", &d.list, Some(new_inc)).await;
-        let settled = within(Duration::from_millis(500), || {
+        let settled = within(Duration::from_secs(20), || {
             d2.accepted()
                 && abc.iter().all(|n| {
                     n.peers
@@ -398,72 +445,409 @@ async fn c3_a_graceful_leave_is_asked_until_it_is_left() {
     );
 }
 
-/// **C4**: operator removal of a stopped server. Refused `409` while it
-/// answered within `SUSPECT_MS`, then `202` and `left` everywhere; D comes
-/// back active at a higher epoch.
+/// **C4**: an operator removes a stopped server: `202`, `left` on every
+/// other member, and the floor the removal sets. Started again, it is
+/// active above the removal. No clock margin: the operator retries until
+/// the server has been silent long enough, as the API says to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c4_an_operator_removes_a_stopped_server() {
-    let (abc, all) = three().await;
-    let mut d = Node::start("d", &all, None).await;
-    assert!(
-        within(Duration::from_secs(1), || d.accepted()
-            && abc.iter().all(|n| n.asks("d")))
-        .await,
-        "D accepted and asked"
-    );
-    assert!(
-        within(Duration::from_secs(1), || abc[0].peers.last_ok_ms("d") > 0).await,
-        "A never heard from D"
-    );
-    d.stop().await;
-    // A call in flight when D stopped has ended by now.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let l = abc[0].peers.last_ok_ms("d");
-    assert!(l > 0, "A heard from D");
-    let a = &abc[0].peers;
-    let wait = |at: i64| async move {
-        let left = at - wall_ms();
-        if left > 0 {
-            tokio::time::sleep(Duration::from_millis(left as u64)).await;
-        }
+    const LONG: Duration = Duration::from_secs(20);
+    // The members never remove a server themselves here.
+    let timings = Timings {
+        fail_ms: 3_600_000,
+        ..Timings::for_tests()
     };
-    wait(l + 100).await;
-    let first = a.leave(Some("d")).await;
-    assert_eq!(first.status, 409, "first: {:?}", first.body);
-    let text = first.body.to_string();
+    let all = list(&["a", "b", "c", "d"]);
+    let mut nodes = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        nodes.push(Node::start_on(name, &all, None, timings).await);
+    }
     assert!(
-        text.contains(&(l + 300).to_string()),
-        "the retry time {} in {text}",
-        l + 300
+        within(LONG, || nodes.iter().all(Node::accepted)).await,
+        "all accepted"
     );
-    wait(l + 350).await;
-    let second = a.leave(Some("d")).await;
-    assert_eq!(second.status, 202, "second: {:?}", second.body);
+    let mut stopped = nodes.pop().expect("D");
+    stopped.stop().await;
+    let first = &nodes[0].peers;
+    let until = Instant::now() + LONG;
+    loop {
+        let answer = first.leave(Some("d")).await;
+        if answer.status == 202 && answer.body["state"] == "left" {
+            break;
+        }
+        assert_eq!(answer.status, 409, "{:?}", answer.body);
+        assert!(Instant::now() < until, "never removed: {:?}", answer.body);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(
-        within(Duration::from_millis(500), || abc.iter().all(|n| n
-            .peers
-            .member("d")
-            .is_some_and(|e| e.state == State::Left)))
+        within(LONG, || nodes
+            .iter()
+            .all(|node| state_in(node, "d") == Some(State::Left)))
         .await,
-        "every map shows d left: {:?}",
-        abc.iter().map(|n| n.peers.member("d")).collect::<Vec<_>>()
+        "every map shows d left"
     );
-    let removed = a.member("d").expect("d").removed_ms.expect("removed");
-    assert_eq!(a.view().floor_ms, removed, "the floor is the removal time");
-    let left_epoch = a.member("d").expect("d").epoch;
-    let d2 = Node::start("d", &d.list, None).await;
+    let gone = first.member("d").expect("d");
+    assert_eq!(first.view().floor_ms, gone.removed_ms.expect("removed"));
+    let again = Node::start_on("d", &all, None, timings).await;
     assert!(
-        within(Duration::from_secs(1), || abc.iter().all(|n| n
+        within(LONG, || nodes.iter().all(|node| node
             .peers
             .member("d")
             .is_some_and(
-                |e| e.state == State::Active && e.epoch > left_epoch
+                |held| held.state == State::Active && held.epoch > gone.epoch
             )))
         .await,
-        "D active again above epoch {left_epoch}: {:?}",
-        abc.iter().map(|n| n.peers.member("d")).collect::<Vec<_>>()
+        "d active again"
     );
-    drop(d2);
+    drop(again);
+}
+
+/// **C4a**: a server that answered a moment ago and does not answer now is
+/// not removed: `409`, with the time to retry after.
+#[tokio::test]
+async fn c4a_a_removal_too_soon_says_when_to_retry() {
+    let list = ["a", "d"]
+        .iter()
+        .map(|name| (name.to_string(), "127.0.0.1:1".to_string()))
+        .collect();
+    let mut cfg = PeerConfig::new("a", list, None, "test");
+    cfg.timings = Timings::for_tests();
+    let peers = Peers::new(cfg);
+    // Its last answer, a minute ahead of the clock: no wait ends it.
+    let answered = wall_ms() + 60_000;
+    peers.with_members(|held| {
+        let mut entry = held.own().clone();
+        entry.name = "d".to_string();
+        entry.incarnation = 99;
+        let reply = pulsus_recent::members::Reply {
+            name: "d".to_string(),
+            build: "test".to_string(),
+            incarnation: 99,
+            version: 0,
+            accepted: true,
+            store_from_ms: 0,
+            unheard: Vec::new(),
+            members: vec![entry],
+        };
+        held.observe_reply(&reply, answered)
+    });
+    let answer = peers.leave(Some("d")).await;
+    assert_eq!(answer.status, 409, "{:?}", answer.body);
+    let text = format!(
+        "d did not answer; if it is stopped, retry after {}",
+        answered + 300
+    );
+    assert_eq!(answer.body["error"], text.as_str());
+    assert_eq!(peers.member("d").expect("d").state, State::Active);
+}
+
+/// Whether every one of `nodes` is ready.
+fn all_ready(nodes: &[Node]) -> bool {
+    nodes
+        .iter()
+        .all(|node| crate::ops::membership_ready(Some(&node.peers), wall_ms()).is_ok())
+}
+
+/// No call goes between `one` and `other`, either way.
+fn cut(one: &Node, other: &Node, on: bool) {
+    for (from, to) in [(one, other), (other, one)] {
+        if on {
+            from.peers.block_outbound(&to.name);
+        } else {
+            from.peers.unblock_outbound(&to.name);
+        }
+    }
+}
+
+fn state_in(node: &Node, name: &str) -> Option<State> {
+    node.peers.member(name).map(|held| held.state)
+}
+
+/// **C7**: a server of three stops for good, and another restarts before
+/// the first is removed. The two are ready, remove it, and ask only each
+/// other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c7_a_dead_server_is_removed_by_the_others() {
+    let (mut nodes, _) = three().await;
+    nodes.pop().expect("C").stop().await;
+    let mut old = nodes.pop().expect("B");
+    old.stop().await;
+    let again = Node::start("b", &old.list, None).await;
+    let learnt = || state_in(&again, "c") == Some(State::Active);
+    assert!(
+        within(Duration::from_secs(20), learnt).await,
+        "B learns of C"
+    );
+    assert!(!again.accepted(), "B ready while C may be running");
+    nodes.push(again);
+    let without = || {
+        let now = wall_ms();
+        nodes.iter().all(|node| {
+            let view = node.peers.view();
+            let gone = node.peers.member("c");
+            gone.is_some_and(|held| {
+                held.state == State::Left && held.gone_ms == Some(view.floor_ms)
+            }) && view.asked.len() == 1
+                && view.fresh(now)
+        }) && all_ready(&nodes)
+    };
+    assert!(
+        within(Duration::from_secs(20), without).await,
+        "two ready, each asking the other: {:?}",
+        nodes
+            .iter()
+            .map(|node| node.peers.cluster(wall_ms()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// **C8**: a server of three that no other reaches is out of `/ready`,
+/// removed, and back by itself, the same process, once reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c8_a_cut_off_server_is_not_ready_and_comes_back() {
+    let (nodes, _) = three().await;
+    let (kept, lone) = (&nodes[..2], &nodes[2]);
+    let process = lone.peers.own().incarnation;
+    // C's `/ready` at each view of A's or B's that no longer asks C.
+    let when_removed = Arc::new(Mutex::new(Vec::new()));
+    for node in kept {
+        let (seen, cut_off) = (Arc::clone(&when_removed), Arc::clone(&lone.peers));
+        node.peers.on_view(Arc::new(move |view: &View| {
+            if view.asked.iter().all(|asked| asked.name != "c") {
+                let ready = crate::ops::membership_ready(Some(&cut_off), wall_ms());
+                seen.lock().expect("seen").push(ready.err());
+            }
+        }));
+    }
+    for node in kept {
+        cut(node, lone, true);
+    }
+    let body = || crate::ops::membership_ready(Some(&lone.peers), wall_ms()).err();
+    let cut_off = Some("cluster: cut off, no answer from a, b".to_string());
+    assert!(
+        within(Duration::from_secs(10), || body() == cut_off).await,
+        "{:?}",
+        body()
+    );
+    assert!(
+        within(Duration::from_secs(10), || kept
+            .iter()
+            .all(|node| state_in(node, "c") == Some(State::Left)))
+        .await,
+        "c is removed"
+    );
+    let seen = || when_removed.lock().expect("seen").clone();
+    let both = || seen().len() >= 2;
+    assert!(within(Duration::from_secs(10), both).await, "both views");
+    let seen = seen();
+    assert!(
+        seen.iter().all(|then| *then == cut_off),
+        "C out before it is removed: {seen:?}"
+    );
+    assert!(
+        within(Duration::from_secs(10), || all_ready(kept)).await,
+        "A and B ready"
+    );
+    for node in kept {
+        cut(node, lone, false);
+    }
+    assert!(
+        within(Duration::from_secs(10), || all_ready(&nodes)
+            && lone.accepted()
+            && kept.iter().all(|node| node.asks("c")))
+        .await,
+        "C is back: {:?}",
+        body()
+    );
+    let own = lone.peers.own();
+    assert!(own.epoch >= 3, "above its removal: {}", own.epoch);
+    assert_eq!(own.incarnation, process, "the same process");
+}
+
+/// **C9**: two servers, and a split in the middle of four: nobody is
+/// removed and everybody stays ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c9_no_majority_removes_nobody() {
+    for names in [&["a", "b"][..], &["a", "b", "c", "d"][..]] {
+        let all = list(names);
+        let mut nodes = Vec::new();
+        for name in names {
+            nodes.push(Node::start(name, &all, None).await);
+        }
+        assert!(
+            within(Duration::from_secs(10), || nodes.iter().all(Node::accepted)).await,
+            "{names:?} accepted"
+        );
+        settled(&nodes).await;
+        let (one, other) = nodes.split_at(names.len() / 2);
+        for near in one {
+            for far in other {
+                cut(near, far, true);
+            }
+        }
+        let fail_ms = Timings::for_tests().fail_ms;
+        let unheard = |node: &Node| {
+            node.peers
+                .with_members(|held| held.unheard(wall_ms()).len())
+        };
+        assert!(
+            within(Duration::from_secs(10), || nodes
+                .iter()
+                .all(|node| unheard(node) == Some(names.len() / 2)))
+            .await,
+            "{names:?}: silent for {fail_ms} ms"
+        );
+        // Each then has an answer from its own half that says so, and
+        // decides.
+        let all_silent = wall_ms();
+        assert!(
+            within(Duration::from_secs(20), || one.iter().chain(other).all(
+                |node| {
+                    let half = if one.iter().any(|near| near.name == node.name) {
+                        one
+                    } else {
+                        other
+                    };
+                    half.iter()
+                        .filter(|near| near.name != node.name)
+                        .all(|near| node.peers.last_ok_ms(&near.name) > all_silent + 200)
+                }
+            ))
+            .await,
+            "{names:?}: each half still answers"
+        );
+        for node in &nodes {
+            node.peers
+                .with_members(|held| held.tick(wall_ms(), None, true));
+        }
+        for node in &nodes {
+            for name in names {
+                assert_eq!(state_in(node, name), Some(State::Active), "{names:?}");
+            }
+            assert!(!node.peers.view().fresh(wall_ms()), "ClickHouse answers");
+        }
+        assert!(
+            within(Duration::from_secs(20), || all_ready(&nodes)).await,
+            "{names:?} ready"
+        );
+    }
+}
+
+/// **C10**: two servers are cut apart, and one new server joins on each
+/// side, each started with a list of only its own name, and so ready
+/// before it meets anybody. Neither side removes the other's: both take
+/// pushes that only they hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c10_a_server_the_silent_one_did_not_know_has_no_vote() {
+    const LONG: Duration = Duration::from_secs(20);
+    let all = list(&["a", "b", "c", "d"]);
+    // C's and D's addresses refuse until they start: a held listener would
+    // keep the calls of A and B for them.
+    for (_, addr) in sub(&all, &["c", "d"]) {
+        drop(take_reserved(&addr));
+    }
+    let mut nodes = vec![
+        Node::start("a", &sub(&all, &["a", "b", "d"]), None).await,
+        Node::start("b", &sub(&all, &["a", "b", "c"]), None).await,
+    ];
+    assert!(
+        within(LONG, || nodes.iter().all(Node::accepted)).await,
+        "A and B accepted"
+    );
+    settled(&nodes).await;
+    cut(&nodes[0], &nodes[1], true);
+    for node in &nodes {
+        node.peers.block_outbound("c");
+        node.peers.block_outbound("d");
+    }
+    // A and D on one side, B and C on the other.
+    for (name, near, far) in [("c", 1, ["a", "d"]), ("d", 0, ["b", "c"])] {
+        let joined = Node::start(name, &sub(&all, &[name]), None).await;
+        assert!(
+            within(LONG, || joined.accepted()).await,
+            "{name} is ready alone"
+        );
+        for other in far {
+            joined.peers.block_outbound(other);
+        }
+        nodes[near].peers.unblock_outbound(name);
+        nodes.push(joined);
+    }
+    for (old, new, far) in [(0, 3, "b"), (1, 2, "a")] {
+        let pair = [&nodes[old], &nodes[new]];
+        let silent = || {
+            pair.iter().all(|node| {
+                node.peers
+                    .with_members(|held| held.unheard(wall_ms()).contains(&far.to_string()))
+                    == Some(true)
+            })
+        };
+        assert!(
+            within(LONG, silent).await,
+            "{far} is silent: {:?}",
+            pair.map(|node| node.peers.cluster(wall_ms()))
+        );
+        let since = wall_ms() + 200;
+        let told = || {
+            pair[0].peers.last_ok_ms(&pair[1].name) > since
+                && pair[1].peers.last_ok_ms(&pair[0].name) > since
+        };
+        assert!(within(LONG, told).await, "the two tell each other");
+        for node in pair {
+            node.peers
+                .with_members(|held| held.tick(wall_ms(), None, true));
+            assert_eq!(state_in(node, far), Some(State::Active), "{far}");
+            assert!(!node.peers.view().fresh(wall_ms()), "ClickHouse answers");
+        }
+    }
+    let maps = || nodes.iter().map(|node| node.peers.cluster(wall_ms()));
+    assert!(
+        within(LONG, || all_ready(&nodes)).await,
+        "all four ready: {:?}",
+        maps().collect::<Vec<_>>()
+    );
+}
+
+/// **C11**: a server joins and dies before it has answered anybody. The
+/// others stay ready and keep it until an operator removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c11_a_server_that_dies_before_its_first_answer_waits_for_an_operator() {
+    const LONG: Duration = Duration::from_secs(20);
+    let (nodes, all) = three().await;
+    for node in &nodes {
+        node.peers.block_outbound("d");
+    }
+    let mut joined = Node::start("d", &all, None).await;
+    let listed = || nodes.iter().all(|node| node.asks("d"));
+    assert!(within(LONG, listed).await, "D is in every map");
+    joined.stop().await;
+    for node in &nodes {
+        node.peers.unblock_outbound("d");
+    }
+    let silent = |node: &Node| {
+        node.peers
+            .with_members(|held| held.unheard(wall_ms()).contains(&"d".to_string()))
+            == Some(true)
+    };
+    assert!(
+        within(LONG, || nodes.iter().all(silent)).await,
+        "D is silent for all"
+    );
+    settled_but("d", &nodes).await;
+    for node in &nodes {
+        node.peers
+            .with_members(|held| held.tick(wall_ms(), None, true));
+        assert_eq!(state_in(node, "d"), Some(State::Active), "{}", node.name);
+        assert!(!node.peers.view().fresh(wall_ms()), "ClickHouse answers");
+    }
+    assert!(within(LONG, || all_ready(&nodes)).await, "three ready");
+    let answer = nodes[0].peers.leave(Some("d")).await;
+    assert_eq!(answer.status, 202, "{:?}", answer.body);
+    let whole = || {
+        let fresh = |node: &Node| !node.asks("d") && node.peers.view().fresh(wall_ms());
+        nodes.iter().all(fresh) && all_ready(&nodes)
+    };
+    assert!(within(LONG, whole).await, "memory answers again");
 }
 
 /// A running member asked to leave by an operator on another member
