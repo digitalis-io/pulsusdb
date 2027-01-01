@@ -115,12 +115,16 @@ pub struct Refused {
     pub argument: Option<usize>,
 }
 
+/// Why an expression is not worked out in the database, and which one it is:
+/// said once, where it is decided.
+type Declined<'e> = (NodeDecline, &'e PlanExpr);
+
 /// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
 /// applied to its value, or the decline for an operator no statement
-/// computes, with the expression it is of.
+/// computes.
 struct Operand<'e> {
     leaf: &'e PlanExpr,
-    steps: Result<ScalarSteps, (NodeDecline, &'e PlanExpr)>,
+    steps: Result<ScalarSteps, Declined<'e>>,
 }
 
 impl<'e> Operand<'e> {
@@ -255,9 +259,11 @@ fn declined_side<'e>(expr: &'e PlanExpr, asked: &Asked<'_>) -> Option<&'e PlanEx
         let operand = Operand::of(side);
         if combines(operand.leaf) {
             let (mut inputs, mut matched) = (Vec::new(), Matched::default());
-            return combined(operand, asked, &mut inputs, &mut matched).map(|made| made.is_ok());
+            let made = combined(operand, asked, &mut inputs, &mut matched);
+            return made.map(|made| made.is_ok()).map_err(|(why, _)| why);
         }
-        input_of(operand, asked).map(|_| true)
+        let input = input_of(operand, asked);
+        input.map(|_| true).map_err(|(why, _)| why)
     });
     let place = |test: &dyn Fn(&Result<bool, NodeDecline>) -> bool| made.iter().position(test);
     let unread = place(&|side| side.is_err()).or_else(|| place(&|side| *side == Ok(false)));
@@ -358,20 +364,21 @@ fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, NodeDecli
 /// The leaf `operand` is, of an aggregate alone or of a side of a pair: the
 /// one place it is decided. Its grid is given apart: one that would overflow
 /// is the last reason of all.
-fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, NodeDecline> {
+fn leaf_of<'e>(operand: Operand<'e>, asked: &Asked<'_>) -> Result<Option<Leaf>, Declined<'e>> {
+    let node = operand.leaf;
     let Read {
         value,
         selector,
         range_ms,
-    } = read_of(operand.leaf, asked)?;
-    let metric_name = plain_metric_name(selector).ok_or(NodeDecline::Selector)?;
-    let steps = operand.steps.map_err(|(decline, _)| decline)?;
+    } = read_of(node, asked).map_err(|why| (why, node))?;
+    let metric_name = plain_metric_name(selector).ok_or((NodeDecline::Selector, node))?;
+    let steps = operand.steps?;
     let Some(grid) = grid_of(selector, asked.params, range_ms) else {
         return Ok(None);
     };
     let (value, scale) = match value {
         LeafValue::Window(func) => {
-            let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
+            let func = func.on(grid).ok_or((NodeDecline::RangeFunction, node))?;
             (LeafValue::Window(func), range_scale(func, selector))
         }
         LeafValue::LastReading => (LeafValue::LastReading, None),
@@ -389,11 +396,12 @@ fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, Node
 }
 
 /// The leaf `operand` is, a side of a pair.
-fn input_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, NodeDecline> {
+fn input_of<'e>(operand: Operand<'e>, asked: &Asked<'_>) -> Result<Option<Leaf>, Declined<'e>> {
+    let node = operand.leaf;
     let leaf = leaf_of(operand, asked)?;
     // The match may be by the name, and one table holds its series.
     if leaf.as_ref().is_some_and(|leaf| leaf.metric_name.is_none()) {
-        return Err(NodeDecline::Selector);
+        return Err((NodeDecline::Selector, node));
     }
     Ok(leaf)
 }
@@ -430,7 +438,7 @@ impl Stage {
 
     /// What the database works out for `node`, or why not; `None` where it is
     /// no aggregation of groups.
-    fn aggregate(node: &PlanExpr, asked: &Asked<'_>) -> Option<Result<Self, NodeDecline>> {
+    fn aggregate<'e>(node: &'e PlanExpr, asked: &Asked<'_>) -> Option<Result<Self, Declined<'e>>> {
         let PlanExpr::Aggregate {
             op,
             expr,
@@ -444,8 +452,13 @@ impl Stage {
             return None;
         };
         let noted_at = op.noted_at(*expr_pos, *self_pos);
-        let over = OverGroup::of(*op, param.as_deref()).ok_or(NodeDecline::Aggregation);
-        Some(over.and_then(|op| Self::over(op, expr, grouping.as_ref(), noted_at, asked)))
+        let over = OverGroup::of(*op, param.as_deref()).ok_or((NodeDecline::Aggregation, node));
+        let name_declined = by_name(grouping.as_ref()).then_some((NodeDecline::NameGrouping, node));
+        Some(
+            over.and_then(|op| {
+                Self::over(op, expr, grouping.as_ref(), name_declined, noted_at, asked)
+            }),
+        )
     }
 
     /// Whether the database works out `node`, and as what, or why it is read
@@ -457,6 +470,7 @@ impl Stage {
                 let self_pos = *self_pos;
                 let stage = Self::aggregate(node, asked)?;
                 // By itself it is better read in than decided by a last digit.
+                let stage = stage.map_err(|(why, _)| why);
                 let stage = stage.and_then(|stage| match stage.turns_on_last_digits() {
                     true => Err(NodeDecline::RangeFunction),
                     false => Ok(stage),
@@ -536,10 +550,11 @@ impl Stage {
         let argument = match Self::aggregate(operand.leaf, asked) {
             Some(stage) => {
                 let steps = operand.steps.map_err(|(decline, _)| decline)?;
-                Argument::Results(stage?, steps)
+                Argument::Results(stage.map_err(|(why, _)| why)?, steps)
             }
             None => {
-                let leaf = leaf_of(operand, asked)?.ok_or(NodeDecline::GridOverflow)?;
+                let leaf = leaf_of(operand, asked).map_err(|(why, _)| why)?;
+                let leaf = leaf.ok_or(NodeDecline::GridOverflow)?;
                 Argument::Leaf(leaf, noted_at)
             }
         };
@@ -549,15 +564,18 @@ impl Stage {
         }
     }
 
-    /// `op` over `expr`.
-    fn over(
+    /// `op` over `expr`. `name_declined` is the decline of a grouping by the
+    /// metric's name, for what gives no name to it.
+    fn over<'e>(
         op: OverGroup,
-        expr: &PlanExpr,
+        expr: &'e PlanExpr,
         grouping: Option<&Grouping>,
+        name_declined: Option<Declined<'e>>,
         noted_at: usize,
         asked: &Asked<'_>,
-    ) -> Result<Stage, NodeDecline> {
+    ) -> Result<Stage, Declined<'e>> {
         let operand = Operand::of(expr);
+        let node = operand.leaf;
         if !combines(operand.leaf) {
             let leaf = leaf_of(operand, asked)?;
             // The output's name channel is the group key's: a range function
@@ -565,12 +583,12 @@ impl Stage {
             let named = leaf
                 .as_ref()
                 .is_none_or(|leaf| leaf.value == LeafValue::LastReading);
-            if by_name(grouping) && !named {
-                return Err(NodeDecline::NameGrouping);
+            if let Some(declined) = name_declined.filter(|_| !named) {
+                return Err(declined);
             }
-            let leaf = leaf.ok_or(NodeDecline::GridOverflow)?;
+            let leaf = leaf.ok_or((NodeDecline::GridOverflow, node))?;
             if is_general(std::slice::from_ref(&leaf), None) && !leaf_fits(&leaf.steps) {
-                return Err(NodeDecline::StatementTooLarge);
+                return Err((NodeDecline::StatementTooLarge, node));
             }
             return Ok(Stage::Fold(LeafShape {
                 op,
@@ -582,12 +600,12 @@ impl Stage {
         let mut inputs = Vec::new();
         let mut matched = Matched::default();
         let result = combined(operand, asked, &mut inputs, &mut matched)?;
-        if by_name(grouping) {
-            return Err(NodeDecline::NameGrouping);
+        if let Some(declined) = name_declined {
+            return Err(declined);
         }
         let result = result?;
-        if let Some(why) = matched.declined {
-            return Err(why);
+        if let Some(declined) = matched.declined {
+            return Err(declined);
         }
         let shape = JoinShape {
             op,
@@ -597,20 +615,20 @@ impl Stage {
             inputs: inputs
                 .into_iter()
                 .collect::<Option<_>>()
-                .ok_or(NodeDecline::GridOverflow)?,
+                .ok_or((NodeDecline::GridOverflow, node))?,
             result,
         };
         if !shape.is_pair() {
             if shape.matching.is_some() {
-                return Err(NodeDecline::Matching);
+                return Err((NodeDecline::Matching, node));
             }
             // A kept member's name can be any input's.
             if shape.inputs.len() > MOST_INPUTS || op.pick().is_some() {
-                return Err(NodeDecline::Operator);
+                return Err((NodeDecline::Operator, node));
             }
         }
         if is_general(&shape.inputs, Some(&shape.result)) && !result_fits(&shape) {
-            return Err(NodeDecline::StatementTooLarge);
+            return Err((NodeDecline::StatementTooLarge, node));
         }
         Ok(Stage::Join(Box::new(shape)))
     }
@@ -623,21 +641,22 @@ fn combines(expr: &PlanExpr) -> bool {
 
 /// How the results of an expression are matched.
 #[derive(Default)]
-struct Matched {
+struct Matched<'e> {
     /// Any that is not the default.
     explicit: Option<MatchSpec>,
-    declined: Option<NodeDecline>,
+    declined: Option<Declined<'e>>,
 }
 
 /// The result `operand` is of two, its inputs added to `inputs` in written
 /// order. A reason an input is read in comes first, then that of an operator.
-fn combined(
-    operand: Operand<'_>,
+fn combined<'e>(
+    operand: Operand<'e>,
     asked: &Asked<'_>,
     inputs: &mut Vec<Option<Leaf>>,
-    matched: &mut Matched,
-) -> Result<Result<Combined, NodeDecline>, NodeDecline> {
-    let (by, lhs, rhs, matching, group, filled) = match operand.leaf {
+    matched: &mut Matched<'e>,
+) -> Result<Result<Combined, Declined<'e>>, Declined<'e>> {
+    let node = operand.leaf;
+    let (by, lhs, rhs, matching, group, filled) = match node {
         PlanExpr::Binary {
             op,
             lhs,
@@ -665,9 +684,9 @@ fn combined(
             let group = pulsus_promql::Group::OneToOne;
             (Ok(Combine::Set(*op)), lhs, rhs, matching, group, false)
         }
-        _ => return Err(NodeDecline::Operator),
+        _ => return Err((NodeDecline::Operator, node)),
     };
-    let mut side = |expr| {
+    let mut side = |expr: &'e PlanExpr| {
         let operand = Operand::of(expr);
         if combines(operand.leaf) {
             let result = combined(operand, asked, inputs, matched)?;
@@ -678,7 +697,7 @@ fn combined(
     };
     let sides = (side(lhs)?, side(rhs)?);
     if filled {
-        matched.declined = Some(NodeDecline::Matching);
+        matched.declined = Some((NodeDecline::Matching, node));
     }
     if matching.on || !matching.labels.is_empty() || group != pulsus_promql::Group::OneToOne {
         matched.explicit = Some(MatchSpec {
@@ -689,9 +708,9 @@ fn combined(
     }
     let made = || {
         Ok(Combined {
-            by: by?,
+            by: by.map_err(|why| (why, node))?,
             sides: [sides.0?, sides.1?],
-            steps: operand.steps.map_err(|(decline, _)| decline)?,
+            steps: operand.steps?,
         })
     };
     Ok(made())
