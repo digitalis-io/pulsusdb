@@ -35,6 +35,7 @@ mod tests {
 
     const SOURCES: &str = "/api/v1/cost/sources";
     const MANIFEST: &str = "/api/v1/cost/sources/gcp-main/manifests/1";
+    const NOT_UTF8: &str = "/api/v1/cost/sources/%FF/manifests/1";
     /// `alice:hunter2`.
     const LOGIN: (&str, &str) = ("authorization", "Basic YWxpY2U6aHVudGVyMg==");
 
@@ -169,6 +170,23 @@ mod tests {
                 padded((1 << 20) + 1),
                 413,
                 envelope("the body is over 1 MiB"),
+            ),
+            // The body's size before what the path names.
+            (
+                "PUT",
+                NOT_UTF8,
+                &[LOGIN],
+                padded((1 << 20) + 1),
+                413,
+                envelope("the body is over 1 MiB"),
+            ),
+            (
+                "PUT",
+                NOT_UTF8,
+                &[LOGIN],
+                "{}".to_owned(),
+                400,
+                envelope("path: must be UTF-8"),
             ),
             (
                 "POST",
