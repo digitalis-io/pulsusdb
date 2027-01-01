@@ -229,6 +229,12 @@ fn at_least_the_migrated_population_still_mentions_the_testkit() {
 /// been wired up, or has been deleted, fails.
 const DELIBERATELY_UNWIRED: &[(&str, &str)] = &[
     (
+        "costql_part_alloc",
+        "issue #1043, run by hand with the release build: it stores a bill of a million \
+         lines, for the memory that takes. No job with a ClickHouse builds a release, and a \
+         debug build takes many times as long.",
+    ),
+    (
         "promql_recent_gate",
         "issue #917's gate before merge, one ignored test run by hand: it loads 211,541 \
          series exported from the dev cluster for four phases of 20 minutes each and \

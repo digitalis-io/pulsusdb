@@ -822,6 +822,8 @@ fn resolve_path(path: &str) -> String {
         .replace("{kind}", "logs")
         .replace("{source_id}", "gcp-main")
         .replace("{mapping_version}", "1")
+        .replace("{import_id}", "40c89f1246805bcf90c313cc3fb2e958-1")
+        .replace("{part}", "1")
 }
 
 fn undocumented_method(spec: &RouteSpec) -> &'static str {
@@ -871,6 +873,11 @@ fn valid_request(spec: &RouteSpec, method: Method) -> manifest::Req {
         if method != Method::Get {
             req.content_type = Some("application/json");
             req.body = spec.base_query.as_bytes().to_vec();
+        }
+        // A part is its bytes, and its SHA-256 as a header.
+        if spec.path.ends_with("/parts/{part}") {
+            req.content_type = None;
+            req.headers.push(("x-pulsus-part-sha256", "0".repeat(64)));
         }
         return req;
     }

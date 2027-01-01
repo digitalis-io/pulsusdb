@@ -1815,6 +1815,14 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test costql_sources_cluster_live
 
+      # Issue #1043: the parts of a bill from a PulsusDB on each of three
+      # servers: lines on the shard they belong to, one row for each part,
+      # and nobody told of a row that a server lacks.
+      - name: The parts of a bill on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test costql_imports_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

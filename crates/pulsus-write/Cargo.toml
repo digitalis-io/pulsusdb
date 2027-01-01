@@ -15,8 +15,11 @@ futures.workspace = true
 http-body-util.workspace = true
 opentelemetry-proto.workspace = true
 prost.workspace = true
+# Issue #1043: a part of a bill is read, stored and claimed.
+pulsus-catalogue = { path = "../pulsus-catalogue" }
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
+pulsus-costql = { path = "../pulsus-costql" }
 pulsus-model = { path = "../pulsus-model" }
 # Issue #917: the recent store the metrics commit hook fills.
 pulsus-recent = { path = "../pulsus-recent" }
@@ -26,6 +29,7 @@ regex.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 snap.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros", "fs"] }
@@ -36,6 +40,10 @@ xxhash-rust.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+# Issue #1043, `costql_part_alloc.rs`: a part of a million lines is written.
+arrow-array = { version = "57", default-features = false }
+arrow-select = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "snap"] }
 pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
 # Issue #913 part 3a: `live_cluster_landing.rs` reads what a batched push
 # stored through the metrics reader. Dev-only: pulsus-read's normal
@@ -54,6 +62,3 @@ pulsus-schema = { path = "../pulsus-schema" }
 # #134 backfill tests (5s-cadence ticks without wall-clock waits).
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true, features = ["util"] }
-# Issue #544: the digest over the metadata ingest function's body, which is
-# what makes a constraint added inside it impossible to add silently.
-sha2.workspace = true

@@ -113,6 +113,9 @@ pub(crate) fn check_fields(
     for field in fields {
         let sent = object.get(field.name);
         match (&field.rule, sent) {
+            (Rule::Required(_), None | Some(Value::Null)) => {
+                return Err(Refusal::new(path(field.name), "is required"));
+            }
             (Rule::Required(check) | Rule::Optional(check), Some(value)) => check(
                 value,
                 &Place {
@@ -120,9 +123,6 @@ pub(crate) fn check_fields(
                     body,
                 },
             )?,
-            (Rule::Required(_), None) => {
-                return Err(Refusal::new(path(field.name), "is required"));
-            }
             (Rule::Refused(why), Some(_)) => return Err(Refusal::new(path(field.name), *why)),
             (Rule::Optional(_) | Rule::Refused(_), None) => {}
         }

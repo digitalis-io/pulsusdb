@@ -161,4 +161,6 @@ tokio = { workspace = true, features = ["test-util"] }
 # gRPC through its own shim (`grpc.rs`) and links neither; resolver 2 keeps
 # these features out of it.
 opentelemetry-proto = { workspace = true, features = ["gen-tonic"] }
+# Issue #1043: TEST-ONLY, the files the parts of bills are made of.
+parquet = { version = "57", default-features = false, features = ["snap"] }
 tonic = { version = "0.14", default-features = false, features = ["gzip", "tls-ring"] }

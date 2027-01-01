@@ -8,28 +8,22 @@
 
 #[path = "support/costql.rs"]
 mod costql;
+#[path = "support/costql_cluster.rs"]
+mod costql_cluster;
 #[path = "support/lossy_proxy.rs"]
 mod lossy_proxy;
 
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
-use pulsus_catalogue::claim::{
-    self as catalogue, CatalogueRow, CatalogueTables, ClaimError, Standing,
-};
-use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ConsistencyConfig};
+use pulsus_catalogue::claim::{self as catalogue, CatalogueRow, ClaimError, Standing};
 use pulsus_costql::catalogue::{ManifestRow, SourceRow, list_sources, newest_manifest};
 use pulsus_costql::source::{Manifest, Registration};
 use pulsus_costql::{answer, answer::Registered};
-use pulsus_schema::{CostRetention, RenderCtx};
 
-use costql::{
-    Reply, SOURCES, Server, call, manifest, manifest_path, run, send, source, stored, texts,
-};
+use costql::{Reply, SOURCES, Server, call, manifest, manifest_path, send, source, texts};
+use costql_cluster::{CLUSTER, Cluster, Reachable, TENANT};
 use lossy_proxy::{Fault, LossyProxy};
-
-const CLUSTER: &str = "pulsus_test_cluster";
-const TENANT: &str = "t1";
 
 macro_rules! skip_unless_live {
     () => {
@@ -40,257 +34,29 @@ macro_rules! skip_unless_live {
     };
 }
 
-/// One ClickHouse server: where it listens, and a client of it.
-struct Node {
-    config: ChConnConfig,
-    client: ChClient,
+/// The contents each server holds for version `version` of a manifest.
+async fn held_manifests(cluster: &Cluster, version: u64) -> [Vec<String>; 3] {
+    let sql = format!(
+        "SELECT content AS s FROM {}.cost_manifests WHERE mapping_version = {version}",
+        cluster.database
+    );
+    [
+        texts(&cluster.node_a.client, &sql).await,
+        texts(&cluster.node_b.client, &sql).await,
+        texts(&cluster.node_c.client, &sql).await,
+    ]
 }
 
-/// A database with the cost tables on all three servers, dropped on the way
-/// in and out.
-struct Cluster {
-    database: String,
-    node_a: Node,
-    node_b: Node,
-    node_c: Node,
-}
-
-impl Node {
-    fn address(&self) -> String {
-        format!("{}:{}", self.config.server, self.config.http_port)
-    }
-}
-
-async fn connect(config: ChConnConfig) -> ChClient {
-    ChClient::new(config).await.expect("connect to a server")
-}
-
-async fn node(host: &str, default_host: &str, http_from: &str) -> Node {
-    let http_at = std::env::var(http_from).unwrap_or_else(|_| "8123".to_owned());
-    let config = ChConnConfig {
-        server: std::env::var(host).unwrap_or_else(|_| default_host.to_owned()),
-        http_port: http_at.parse().expect("a port"),
-        database: "default".to_owned(),
-        proto: ChProto::Http,
-        pool_size: 4,
-        query_timeout: Duration::from_secs(120),
-        ..ChConnConfig::default()
-    };
-    Node {
-        client: connect(config.clone()).await,
-        config,
-    }
-}
-
-impl Cluster {
-    async fn fresh(database: String) -> Self {
-        let cluster = Cluster {
-            node_a: node(
-                "PULSUS_TEST_CH_SHARD1_HOST",
-                "172.28.0.11",
-                "PULSUS_TEST_CH_SHARD1_HTTP_PORT",
-            )
-            .await,
-            node_b: node(
-                "PULSUS_TEST_CH_SHARD2_HOST",
-                "172.28.0.12",
-                "PULSUS_TEST_CH_SHARD2_HTTP_PORT",
-            )
-            .await,
-            node_c: node(
-                "PULSUS_TEST_CH_SHARD1B_HOST",
-                "172.28.0.13",
-                "PULSUS_TEST_CH_SHARD1B_HTTP_PORT",
-            )
-            .await,
-            database,
-        };
-        run(&cluster.node_a.client, &cluster.drop_sql()).await;
-        let params = RenderCtx {
-            cluster: Some(CLUSTER.to_owned()),
-            dist_suffix: "_dist".to_owned(),
-            cost: Some(CostRetention {
-                months: 24,
-                revision_days: 90,
-            }),
-            ..RenderCtx::for_tests(&cluster.database, 7)
-        };
-        let clients = cluster.nodes().map(|node| &node.client);
-        pulsus_schema_testkit::run_init_on_nodes(&clients, &params)
-            .await
-            .expect("build the schema on every server");
-        cluster
-    }
-
-    fn drop_sql(&self) -> String {
-        let database = &self.database;
-        format!("DROP DATABASE IF EXISTS {database} ON CLUSTER '{CLUSTER}' SYNC")
-    }
-
-    fn nodes(&self) -> [&Node; 3] {
-        [&self.node_a, &self.node_b, &self.node_c]
-    }
-
-    /// A PulsusDB on `port` whose ClickHouse is at `address`, `host:port`.
-    fn spawn_at(&self, port: u16, address: &str, env: &[(&str, &str)]) -> Server {
-        let of_cluster = [
-            ("PULSUS_MODE", "writer"),
-            ("PULSUS_CLUSTER", CLUSTER),
-            ("CLICKHOUSE_SERVERS", address),
-            ("CLICKHOUSE_DB", self.database.as_str()),
-        ];
-        Server::spawn(port, &[of_cluster.as_slice(), env].concat())
-    }
-
-    fn spawn(&self, port: u16, node: &Node) -> Server {
-        self.spawn_at(port, &node.address(), &[])
-    }
-
-    /// The bodies each server holds for `source_id`.
-    async fn held(&self, source_id: &str) -> [Vec<String>; 3] {
-        [
-            stored(&self.node_a.client, &self.database, TENANT, source_id).await,
-            stored(&self.node_b.client, &self.database, TENANT, source_id).await,
-            stored(&self.node_c.client, &self.database, TENANT, source_id).await,
-        ]
-    }
-
-    /// One row under `source_id` on every server, and `body` its content.
-    async fn assert_stands(&self, source_id: &str, body: &str) {
-        let one = || vec![body.to_owned()];
-        assert_eq!(
-            self.held(source_id).await,
-            [one(), one(), one()],
-            "{source_id}"
-        );
-    }
-
-    /// The contents each server holds for version `version` of a manifest.
-    async fn held_manifests(&self, version: u64) -> [Vec<String>; 3] {
-        let sql = format!(
-            "SELECT content AS s FROM {}.cost_manifests WHERE mapping_version = {version}",
-            self.database
-        );
-        [
-            texts(&self.node_a.client, &sql).await,
-            texts(&self.node_b.client, &sql).await,
-            texts(&self.node_c.client, &sql).await,
-        ]
-    }
-
-    /// Waits until every server holds `body`, and only that, as `version`.
-    async fn wait_copied(&self, version: u64, body: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let held = self.held_manifests(version).await;
-            if held.iter().all(|rows| *rows == [body]) {
-                return;
-            }
-            assert!(Instant::now() < deadline, "manifest {version}: {held:?}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+/// Waits until every server holds `body`, and only that, as `version`.
+async fn wait_copied(cluster: &Cluster, version: u64, body: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let held = held_manifests(cluster, version).await;
+        if held.iter().all(|rows| *rows == [body]) {
+            return;
         }
-    }
-
-    /// Stops or starts `node` copying what the other servers store in `table`.
-    async fn copying(&self, table: &str, node: &Node, verb: &str) {
-        let sql = format!("SYSTEM {verb} FETCHES {}.{table}", self.database);
-        run(&node.client, &sql).await;
-    }
-
-    /// A client of the database on `node` that asks for `insert_quorum`, as
-    /// a PulsusDB set to it does.
-    async fn client_of(&self, node: &Node, insert_quorum: u64) -> ChClient {
-        connect(ChConnConfig {
-            database: self.database.clone(),
-            consistency: ConsistencyConfig {
-                insert_quorum,
-                ..ConsistencyConfig::default()
-            },
-            ..node.config.clone()
-        })
-        .await
-    }
-
-    /// The tables, their servers those of `cluster`.
-    fn tables(&self, cluster: &str, insert_quorum: u64) -> CatalogueTables {
-        CatalogueTables {
-            database: self.database.clone(),
-            cluster: Some(cluster.to_owned()),
-            insert_quorum,
-            log_comment: None,
-        }
-    }
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        let (sql, config) = (self.drop_sql(), self.node_a.config.clone());
-        on_own_runtime(async move { run(&connect(config).await, &sql).await });
-    }
-}
-
-/// Runs `work` to its end from a `Drop`, which cannot wait for it otherwise.
-fn on_own_runtime(work: impl Future<Output = ()> + Send + 'static) {
-    let ended = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime")
-            .block_on(work);
-    })
-    .join();
-    if ended.is_err() {
-        eprintln!("a database of this suite was not dropped");
-    }
-}
-
-/// Some of the three servers under a cluster name of their own: a replicated
-/// database's servers are a cluster of that database's name. It stands for
-/// the others being out of reach, which a test may not bring about.
-struct Reachable<'a> {
-    name: String,
-    nodes: Vec<&'a Node>,
-}
-
-impl<'a> Reachable<'a> {
-    async fn fresh(name: String, nodes: &[&'a Node]) -> Self {
-        for (i, node) in nodes.iter().enumerate() {
-            run(
-                &node.client,
-                &format!("DROP DATABASE IF EXISTS {name} SYNC"),
-            )
-            .await;
-            let create = format!(
-                "CREATE DATABASE {name} ENGINE = Replicated('/clickhouse/databases/{name}', '1', '{i}')"
-            );
-            run(&node.client, &create).await;
-        }
-        for node in nodes {
-            let sql = format!(
-                "SELECT toString(count()) AS s FROM system.clusters WHERE cluster = '{name}'"
-            );
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while texts(&node.client, &sql).await != [nodes.len().to_string()] {
-                assert!(Instant::now() < deadline, "{name} is not their cluster");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-        Reachable {
-            name,
-            nodes: nodes.to_vec(),
-        }
-    }
-}
-
-impl Drop for Reachable<'_> {
-    fn drop(&mut self) {
-        let sql = format!("DROP DATABASE IF EXISTS {} SYNC", self.name);
-        let configs: Vec<_> = self.nodes.iter().map(|node| node.config.clone()).collect();
-        on_own_runtime(async move {
-            for config in configs {
-                run(&connect(config).await, &sql).await;
-            }
-        });
+        assert!(Instant::now() < deadline, "manifest {version}: {held:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -489,7 +255,7 @@ async fn a_lost_answer() {
             // after each lost connection, so the next order starts after it.
             let lost: fn(&LossyProxy, &str) = match order.fault {
                 Fault::LoseAnswer => LossyProxy::wait_answered,
-                Fault::LoseInsert | Fault::HoldBack => LossyProxy::wait_arrived,
+                Fault::LoseInsert | Fault::HoldBack | Fault::Delay => LossyProxy::wait_arrived,
             };
             scope.spawn(move || {
                 let source_id = order.source_id;
@@ -707,7 +473,7 @@ async fn a_server_back_before_it_copied() {
     assert_eq!(registered.status, 201, "{}", registered.body);
     let put_first = put(1, &first);
     assert_eq!(put_first.status, 201, "{}", put_first.body);
-    cluster.wait_copied(1, &first).await;
+    wait_copied(&cluster, 1, &first).await;
     for node in [node_b, node_c] {
         cluster.copying(ManifestRow::TABLE, node, "STOP").await;
     }
@@ -743,7 +509,7 @@ async fn a_server_back_before_it_copied() {
     assert_eq!(listed[0].mapping_versions, [1]);
     assert_eq!(listed[0].newest_manifest, first);
     let again = manifest_row(source_id, 1, &first);
-    let newest = newest_manifest(&client_b, &tables_b, TENANT, source_id)
+    let newest = newest_manifest(&client_b, &tables_b, TENANT, source_id, 1)
         .await
         .expect("the newest from B");
     assert!(answer::may_register_manifest(&again, &newest).is_ok());
@@ -771,7 +537,7 @@ async fn a_server_back_before_it_copied() {
         "manifest 2 on B: {refused:?}"
     );
     assert_eq!(
-        cluster.held_manifests(2).await,
+        held_manifests(&cluster, 2).await,
         [vec![second.clone()], vec![], vec![]]
     );
 
@@ -788,8 +554,8 @@ async fn a_server_back_before_it_copied() {
     for node in [node_b, node_c] {
         cluster.copying(ManifestRow::TABLE, node, "START").await;
     }
-    cluster.wait_copied(2, &second).await;
-    cluster.wait_copied(3, &third).await;
+    wait_copied(&cluster, 2, &second).await;
+    wait_copied(&cluster, 3, &third).await;
     let list = call(port, "GET", SOURCES, &[("x-scope-orgid", TENANT)], "");
     assert!(
         list.body.contains(r#""mapping_versions":[1,2,3]"#),
@@ -805,5 +571,5 @@ async fn a_server_back_before_it_copied() {
             below.body
         );
     }
-    cluster.wait_copied(2, &second).await;
+    wait_copied(&cluster, 2, &second).await;
 }

@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 
+use crate::delivery::correction_style;
 use crate::fields::{
     Field, NOT_YET, Object, Place, Refusal, SentFields, check_fields, checked_body, in_order,
     list_of_texts, optional, refused, required, text_of, true_or_false, whole_number,
@@ -88,6 +89,12 @@ pub struct Manifest {
     pub mapping_version: u64,
     pub focus_version: Version,
     pub unsupplied: Vec<RowClass>,
+    /// How its resource identifiers are told apart, when it says so.
+    pub resource_id: Option<ResourceId>,
+    /// How many texts a delivery's scope has, when it says so.
+    pub scope_keys: Option<usize>,
+    /// How many numbers a delivery's sequence has.
+    pub sequence_elements: usize,
     /// The SHA-256 of the body's canonical form.
     pub sha256: String,
     pub fields: SentFields,
@@ -110,6 +117,12 @@ impl Manifest {
                 )?,
                 None => Vec::new(),
             },
+            resource_id: object.get("resource_id").and_then(read_resource_id),
+            scope_keys: object
+                .get("scope_keys")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            sequence_elements: object["sequence_elements"].as_array().map_or(0, Vec::len),
             sha256,
             fields: in_order(MANIFEST, &object),
         })
@@ -249,14 +262,6 @@ fn declared_version(body: &Object) -> Result<Version, Refusal> {
         .ok_or_else(|| Refusal::new("focus_version", "is required"))
 }
 
-fn correction_style(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    match value.as_str() {
-        Some("replacement") => Ok(()),
-        Some(style @ ("delta" | "ledger")) => place.refuse(format!("{style} is not accepted yet")),
-        _ => place.refuse("must be replacement"),
-    }
-}
-
 /// The fields that can name a resource identifier's reach, widest first.
 const REACH: [&str; 4] = [
     "BillingAccountId",
@@ -265,34 +270,46 @@ const REACH: [&str; 4] = [
     "AvailabilityZone",
 ];
 
+/// How far a resource identifier is unique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceId {
+    /// Everywhere.
+    Unique,
+    /// Within one provider and one value of each of these columns.
+    Within(Vec<String>),
+}
+
 fn resource_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let accepted = value.as_object().is_some_and(|object| {
-        let mut entries = object.iter();
-        match (entries.next(), entries.next()) {
-            (Some((name, Value::Bool(true))), None) => name == "unique",
-            (Some((name, reach)), None) if name == "within" => is_reach(reach),
-            _ => false,
-        }
-    });
-    if accepted {
-        return Ok(());
+    match read_resource_id(value) {
+        Some(_) => Ok(()),
+        None => place.refuse(format!(
+            "must be {{\"unique\": true}}, or {{\"within\": […]}} with one or more of {}, in this order",
+            REACH.join(", ")
+        )),
     }
-    place.refuse(format!(
-        "must be {{\"unique\": true}}, or {{\"within\": […]}} with one or more of {}, in this order",
-        REACH.join(", ")
-    ))
+}
+
+fn read_resource_id(value: &Value) -> Option<ResourceId> {
+    let mut entries = value.as_object()?.iter();
+    match (entries.next(), entries.next()) {
+        (Some((name, Value::Bool(true))), None) if name == "unique" => Some(ResourceId::Unique),
+        (Some((name, reach)), None) if name == "within" => {
+            read_reach(reach).map(ResourceId::Within)
+        }
+        _ => None,
+    }
 }
 
 /// One or more of [`REACH`], in its order, none twice.
-fn is_reach(value: &Value) -> bool {
-    let Some(items) = value.as_array().filter(|items| !items.is_empty()) else {
-        return false;
-    };
-    let positions: Option<Vec<usize>> = items
+fn read_reach(value: &Value) -> Option<Vec<String>> {
+    let names = list_of_texts(value).filter(|names| !names.is_empty())?;
+    let positions: Option<Vec<usize>> = names
         .iter()
-        .map(|item| REACH.iter().position(|name| item.as_str() == Some(name)))
+        .map(|name| REACH.iter().position(|reach| reach == name))
         .collect();
-    positions.is_some_and(|positions| positions.is_sorted_by(|left, right| left < right))
+    positions?
+        .is_sorted_by(|left, right| left < right)
+        .then_some(names)
 }
 
 /// The columns a provider can leave without a value on a class of lines.

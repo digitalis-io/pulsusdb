@@ -8,11 +8,17 @@
 //! | [`source`] | what a registration and a manifest may say |
 //! | [`catalogue`] | the claimed rows, and the statements over them |
 //! | [`answer`] | what a registration is answered |
+//! | [`delivery`] | what becomes of a delivery: its create, its parts, its state |
+//! | [`bill`] | what a create has to say for Cost and Usage |
+//! | [`part`] | what a part of a bill holds, and what is wrong with it |
 //! | [`errors`] | the code, the HTTP status and the `errorType` of a refusal |
 
 pub mod answer;
+pub mod bill;
 pub mod catalogue;
+pub mod delivery;
 pub mod errors;
 pub mod fields;
 pub mod focus;
+pub mod part;
 pub mod source;
