@@ -2,7 +2,9 @@ use super::*;
 
 impl LogQlEngine {
     /// `compare(…)` (issue #873): one statement, whose rows are folded into
-    /// the answer as they arrive. A window with no step sends none.
+    /// the answer as they arrive. A window with no step sends none. The first
+    /// row is what the statement is sent for, so a stop while the database
+    /// reads comes out of the rows, before the first or after some.
     pub(super) async fn run_compare(
         &self,
         plan: &ComparePlan,
@@ -22,12 +24,16 @@ impl LogQlEngine {
                 .query_stream::<CompareRow>(sql, &self.budget_settings())
                 .await?;
             while let Some(row) = rows.next().await {
-                fold.push(row.map_err(|error| {
-                    map_read_error(
+                fold.push(row.map_err(|error| match error {
+                    ChError::Server {
+                        code: CODE_THROW_IF,
+                        ..
+                    } => not_a_single_value(),
+                    error => map_read_error(
                         error,
                         self.config.scan_budget_bytes,
                         self.config.read_max_memory_bytes,
-                    )
+                    ),
                 })?);
             }
         }

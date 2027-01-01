@@ -296,7 +296,7 @@ CompiledPipeline {
 }
 === {a="b"} | logfmt | dur > 1s ===
 --- Debug {:?} ---
-CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [] }, LabelFilter(Compare { name: "dur", op: Gt, kind: Duration, threshold: 1.0 })], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
+CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [], destinations: [] }, LabelFilter(Compare { name: "dur", op: Gt, kind: Duration, threshold: 1.0 })], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
 --- Debug {:#?} ---
 CompiledPipeline {
     stages: [
@@ -304,6 +304,7 @@ CompiledPipeline {
             strict: false,
             keep_empty: false,
             extractions: [],
+            destinations: [],
         },
         LabelFilter(
             Compare {
@@ -335,7 +336,7 @@ CompiledPipeline {
 }
 === {a="b"} | logfmt | n >= 2 ===
 --- Debug {:?} ---
-CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [] }, LabelFilter(Compare { name: "n", op: Gte, kind: Number, threshold: 2.0 })], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
+CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [], destinations: [] }, LabelFilter(Compare { name: "n", op: Gte, kind: Number, threshold: 2.0 })], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
 --- Debug {:#?} ---
 CompiledPipeline {
     stages: [
@@ -343,6 +344,7 @@ CompiledPipeline {
             strict: false,
             keep_empty: false,
             extractions: [],
+            destinations: [],
         },
         LabelFilter(
             Compare {
@@ -374,7 +376,7 @@ CompiledPipeline {
 }
 === {a="b"} | logfmt | n < 3 or n > 9 ===
 --- Debug {:?} ---
-CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [] }, LabelFilter(Or(Compare { name: "n", op: Lt, kind: Number, threshold: 3.0 }, Compare { name: "n", op: Gt, kind: Number, threshold: 9.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
+CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [], destinations: [] }, LabelFilter(Or(Compare { name: "n", op: Lt, kind: Number, threshold: 3.0 }, Compare { name: "n", op: Gt, kind: Number, threshold: 9.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
 --- Debug {:#?} ---
 CompiledPipeline {
     stages: [
@@ -382,6 +384,7 @@ CompiledPipeline {
             strict: false,
             keep_empty: false,
             extractions: [],
+            destinations: [],
         },
         LabelFilter(
             Or(
@@ -421,7 +424,7 @@ CompiledPipeline {
 }
 === {a="b"} | logfmt | n = 1 and m = 2 ===
 --- Debug {:?} ---
-CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [] }, LabelFilter(And(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
+CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [], destinations: [] }, LabelFilter(And(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
 --- Debug {:#?} ---
 CompiledPipeline {
     stages: [
@@ -429,6 +432,7 @@ CompiledPipeline {
             strict: false,
             keep_empty: false,
             extractions: [],
+            destinations: [],
         },
         LabelFilter(
             And(
@@ -468,7 +472,7 @@ CompiledPipeline {
 }
 === {a="b"} | logfmt | n = 1, m = 2 ===
 --- Debug {:?} ---
-CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [] }, LabelFilter(And(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
+CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [], destinations: [] }, LabelFilter(And(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
 --- Debug {:#?} ---
 CompiledPipeline {
     stages: [
@@ -476,6 +480,7 @@ CompiledPipeline {
             strict: false,
             keep_empty: false,
             extractions: [],
+            destinations: [],
         },
         LabelFilter(
             And(
@@ -515,7 +520,7 @@ CompiledPipeline {
 }
 === {a="b"} | logfmt | (n = 1 or m = 2) and o = 3 ===
 --- Debug {:?} ---
-CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [] }, LabelFilter(And(Or(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }), Compare { name: "o", op: Eq, kind: Number, threshold: 3.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
+CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [], destinations: [] }, LabelFilter(And(Or(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }), Compare { name: "o", op: Eq, kind: Number, threshold: 3.0 }))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
 --- Debug {:#?} ---
 CompiledPipeline {
     stages: [
@@ -523,6 +528,7 @@ CompiledPipeline {
             strict: false,
             keep_empty: false,
             extractions: [],
+            destinations: [],
         },
         LabelFilter(
             And(
@@ -570,7 +576,7 @@ CompiledPipeline {
 }
 === {a="b"} | logfmt | n = 1 or (m = 2 and o = 3) ===
 --- Debug {:?} ---
-CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [] }, LabelFilter(Or(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, And(Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }, Compare { name: "o", op: Eq, kind: Number, threshold: 3.0 })))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
+CompiledPipeline { stages: [Logfmt { strict: false, keep_empty: false, extractions: [], destinations: [] }, LabelFilter(Or(Compare { name: "n", op: Eq, kind: Number, threshold: 1.0 }, And(Compare { name: "m", op: Eq, kind: Number, threshold: 2.0 }, Compare { name: "o", op: Eq, kind: Number, threshold: 3.0 })))], template_env: TemplateEnv { local: Some(UTC), local_name: Some("Local"), now_ns: Some(1700000000000000000) }, mutates_labels: true, rewrites_line: false, line_filter_only: false, has_unwrap: false, seen_line_format: false, all_line_filter_source: false, rx_patterns: [] }
 --- Debug {:#?} ---
 CompiledPipeline {
     stages: [
@@ -578,6 +584,7 @@ CompiledPipeline {
             strict: false,
             keep_empty: false,
             extractions: [],
+            destinations: [],
         },
         LabelFilter(
             Or(

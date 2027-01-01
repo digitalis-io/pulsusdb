@@ -48,7 +48,16 @@ pub enum Reply {
     /// A `200` result with this header and these rows, already encoded as
     /// RowBinary (issue #914).
     Rows(Vec<(&'static str, &'static str)>, Vec<u8>),
+    /// [`Reply::Rows`], then the exception of this code in the body, as a
+    /// server ends an answer that fails after some rows (issue #873).
+    RowsThenException(Vec<(&'static str, &'static str)>, Vec<u8>, i32),
 }
+
+#[path = "exception_frame.rs"]
+mod exception_frame;
+
+/// The tag of [`Reply::RowsThenException`]'s frame, which its answer states.
+const EXCEPTION_TAG: &str = "zgnglmkjouifsqby";
 
 /// How a stub answers every request other than `SELECT 1`.
 #[derive(Clone, Debug)]
@@ -493,6 +502,11 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
                 body.extend_from_slice(&rows);
                 write_result(&mut sock, shared, &body)
             }
+            Reply::RowsThenException(columns, rows, code) => {
+                let mut body = header(&columns);
+                body.extend_from_slice(&rows);
+                write_broken_result(&mut sock, shared, &body, code)
+            }
             Reply::Strings(column, values) => {
                 write_result(&mut sock, shared, &strings(column, &values))
             }
@@ -829,6 +843,31 @@ fn write_blocks<'a>(
         .collect();
     let head = format!(
         "HTTP/1.1 200 OK\r\nX-ClickHouse-Query-Id: {STUB_QUERY_ID}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    send(sock, shared, head.as_bytes(), &body)
+}
+
+/// The rows as one block and the exception's frame as the next.
+fn write_broken_result(
+    sock: &mut TcpStream,
+    shared: &Shared,
+    block: &[u8],
+    code: i32,
+) -> std::io::Result<()> {
+    let message = format!("Code: {code}. DB::Exception: stub");
+    let frame = exception_frame::frame_bytes(&message, EXCEPTION_TAG);
+    let body: Vec<u8> = [block, &frame]
+        .into_iter()
+        .flat_map(|part| {
+            clickhouse::_priv::lz4_compress(part)
+                .expect("lz4 compress a stub block")
+                .to_vec()
+        })
+        .collect();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nX-ClickHouse-Query-Id: {STUB_QUERY_ID}\r\n\
+         X-ClickHouse-Exception-Tag: {EXCEPTION_TAG}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     send(sock, shared, head.as_bytes(), &body)

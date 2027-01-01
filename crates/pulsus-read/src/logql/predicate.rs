@@ -1078,15 +1078,17 @@ fn name_is_renderable(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The keys and values of a `logfmt` line, as the database splits it.
+pub(in crate::logql) const LOGFMT_PAIRS: &str =
+    "extractKeyValuePairs(body, '=', ' \\t\\r\\n', '\"')";
+
 /// The expression a parser makes a name resolve to, for the two parsers
 /// that have one.
 fn parsed_name_expr(name: &str, parser: &ParserStage) -> Option<String> {
     let key = ch_string(name);
     match parser {
         ParserStage::Json { .. } => Some(format!("JSONExtractString(body, {key})")),
-        ParserStage::Logfmt { .. } => Some(format!(
-            "extractKeyValuePairs(body, '=', ' \\t\\r\\n', '\"')[{key}]"
-        )),
+        ParserStage::Logfmt { .. } => Some(format!("{LOGFMT_PAIRS}[{key}]")),
         // A capture's value is produced by running a regular expression
         // over the line. There is no key-precise expression to write.
         ParserStage::Regexp(_) | ParserStage::Pattern(_) => None,
@@ -1187,7 +1189,7 @@ pub fn parsed_string_filter(
                 ch_string(super::sql::LOGFMT_KEY_PUNCTUATION),
                 ch_string(&underscores)
             );
-            let pairs = "extractKeyValuePairs(body, '=', ' \\t\\r\\n', '\"')";
+            let pairs = LOGFMT_PAIRS;
             // A key with no `=` sets `''` for our parser, and the database
             // drops it: under `!=` a line holding one is kept.
             let bare = if matches!(op, MatchOp::Neq) {

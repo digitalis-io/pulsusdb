@@ -1,12 +1,15 @@
 //! The compiled label stages as SQL (issue #873): what
 //! [`CompiledPipeline`] does to one line's labels, written over rows that
 //! carry them. A row has the column `labels`, an array of (name, value)
-//! pairs, and the column `err`, the line's `__error__`.
+//! pairs, and the column `err`, the line's `__error__`. Before a parser it
+//! also has the line, `body`, and the labels it began with, `stream` and
+//! `meta`.
 
 use super::super::error::ReadError;
 use super::super::escape::ch_string;
 use super::super::predicate::{address_test, comparison_sql, label_test};
 use super::super::sql::{UnwrapConversion, reduced_conversion_columns};
+use super::parser_sql::{LineFields, Stays, fields_of, name_is_taken};
 use super::{
     CompiledDropKeep, CompiledLabelFilter, CompiledPipeline, CompiledStage, ERROR_DETAILS_LABEL,
     ERROR_LABEL, LABEL_FILTER_ERROR, LfOp, PipelineError, UnitKind,
@@ -23,6 +26,16 @@ pub(in crate::logql) enum RowStep {
     /// Adds a column.
     Add(String, String),
 }
+
+impl RowStep {
+    /// Whether the step reads a label's text as a number.
+    pub(in crate::logql) fn reads_a_number(&self) -> bool {
+        matches!(self, RowStep::Add(name, _) if name.starts_with(NUMBER))
+    }
+}
+
+/// How the columns of the numbers read from labels begin.
+const NUMBER: &str = "number_";
 
 /// The steps of an input's stages, in their order. Its line filters are not
 /// among them: they stand in the read of the lines.
@@ -61,8 +74,10 @@ pub(in crate::logql) fn steps_of(compiled: &CompiledPipeline) -> Result<Vec<RowS
             CompiledStage::Json { .. }
             | CompiledStage::Logfmt { .. }
             | CompiledStage::Regexp { .. }
-            | CompiledStage::Pattern { .. }
-            | CompiledStage::LineFormat { .. }
+            | CompiledStage::Pattern { .. } => {
+                steps.extend(steps_of_fields(fields_of(stage, compiled.rx_patterns())?));
+            }
+            CompiledStage::LineFormat { .. }
             | CompiledStage::LabelFormat { .. }
             | CompiledStage::Unwrap { .. }
             | CompiledStage::Unpack
@@ -72,6 +87,46 @@ pub(in crate::logql) fn steps_of(compiled: &CompiledPipeline) -> Result<Vec<RowS
         }
     }
     Ok(steps)
+}
+
+/// The fields of a line written over its labels. `parsed` holds each as
+/// (name, value, whether the first of those with its name stays): a name
+/// that is taken gets `_extracted`, and a field replaces the label whose name
+/// it then has.
+fn steps_of_fields(fields: LineFields) -> Vec<RowStep> {
+    let first_stays = match fields.stays {
+        Stays::First => "NOT has(stream.1, name)",
+        Stays::LastUnlessRenamed => "taken AND NOT has(stream.1, name)",
+        Stays::Each => "0",
+    };
+    let taken = name_is_taken("pair.1");
+    let pairs = fields.pairs;
+    let mut labels = String::from(
+        "\
+arrayConcat(arrayFilter(pair -> NOT has(parsed.1, pair.1), labels),
+  arrayMap(pair -> (pair.1, pair.2), arrayFilter((pair, from_first, from_last) -> if(pair.3, from_first, from_last) = 1, parsed,
+    arrayEnumerateUniq(parsed.1), arrayReverse(arrayEnumerateUniq(arrayReverse(parsed.1)))))",
+    );
+    if let Some(fill) = fields.fill {
+        labels.push_str(",\n  ");
+        labels.push_str(&fill);
+    }
+    labels.push(')');
+    let mut steps = vec![
+        RowStep::Add(
+            "parsed".to_string(),
+            format!(
+                "arrayMap(pair -> (if({taken} AS taken, pair.1 || '_extracted', pair.1) AS name, \
+                 pair.2, {first_stays}),\n{pairs})"
+            ),
+        ),
+        RowStep::Set("labels", labels),
+    ];
+    if let Some((error, when)) = fields.unreadable {
+        let error = ch_string(error);
+        steps.push(RowStep::Set("err", format!("if({when}, {error}, err)")));
+    }
+    steps
 }
 
 /// Whether a line is chosen by a selection, compiled as a pipeline of that
@@ -224,11 +279,8 @@ fn error_so_far(failed: Option<&str>) -> String {
 }
 
 fn next_number(steps: &[RowStep]) -> String {
-    let before = steps
-        .iter()
-        .filter(|step| matches!(step, RowStep::Add(..)))
-        .count();
-    format!("number_{}", before + 1)
+    let before = steps.iter().filter(|step| step.reads_a_number()).count();
+    format!("{NUMBER}{}", before + 1)
 }
 
 /// A label's text read as a number: `.2` is 0 where it is one, and `.3` is

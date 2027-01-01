@@ -83,25 +83,30 @@ Site	Literal	crates/pulsus-logql/src/parser.rs:826	-	-	b	accept	accept	-	-
 Site	Literal	crates/pulsus-logql/tests/snapshots.rs:951	-	-	request.headers.User-Agent	accept	reject	-	-	a PARSER-level snapshot (crates/pulsus-logql/tests/snapshots.rs). The reference accepts it in ParseExpr too -- a json expression is refused at Stage(), one layer later -- and that test never compiles a pipeline, so it is unaffected. The expression itself is now correctly refused: `-` is not an identifier character (jsonexpr/lexer.go:80)
 Site	Literal	crates/pulsus-logql/tests/snapshots.rs:951	-	-	servers[0]	accept	accept	-	-	
 Site	LogqlUnparseable	crates/pulsus-logql/tests/string_escapes.rs:368	-	-	\d	-	-	-	-	the sweep's text is not a valid LogQL string body, so no expression reaches the sub-grammar from this site (an invalid escape, or a `format!` placeholder). Outside the compile domain; no verdict is recorded rather than a made-up one
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:562	-	-	x	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:562	-	-	y	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:562	-	-	z	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:565	-	-	x	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/compare.rs:565	-	-	x	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/error.rs:390	-	-	b.c	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/logfmt_expr.rs:168	-	-	b c	accept	reject	-	-	PROSE and FIXTURE about this expression, never a query that must keep working: one of the two #394 glosses that said it was `accepted here` (which this change makes false and rewrites), and b26_json_expr.test's own eval_fail row, which pins the new verdict
 Site	Literal	crates/pulsus-read/src/logql/logfmt_expr.rs:169	-	-	b-c	accept	reject	-	-	the same: the second #394 gloss, this issue's two corpus-file headers, and b26_json_expr.test's eval_fail row pinning the new verdict
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:4414	-	-	p	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:4414	-	-	q	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5080	-	-	b.c	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5393	-	-	p	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5393	-	-	q	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5664	-	-	p	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5664	-	-	q	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5670	-	-	p	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5674	-	-	p	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5674	-	-	p	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5680	-	-	nosuch	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5680	-	-	p	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5681	-	-	nosuch	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:6237	-	-	a.a.a…	accept	reject	-	-	a doc-comment ELISION, not an expression
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:8150	-	-	a	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:8211	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:4450	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:4450	-	-	q	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5116	-	-	b.c	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5429	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5429	-	-	q	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5700	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5700	-	-	q	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5706	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5710	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5710	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5716	-	-	nosuch	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5716	-	-	p	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:5717	-	-	nosuch	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:6273	-	-	a.a.a…	accept	reject	-	-	a doc-comment ELISION, not an expression
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:8176	-	-	a	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/pipeline.rs:8237	-	-	p	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:10081	-	-	latency	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:10081	-	-	route	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:10211	-	-	a[0]	accept	accept	-	-	
@@ -121,8 +126,8 @@ Site	Literal	crates/pulsus-read/src/logql/plan.rs:9530	-	-	y	accept	accept	-	-
 Site	Literal	crates/pulsus-read/src/logql/plan.rs:9531	-	-	x	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/reduce.rs:795	-	-	route	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/src/logql/reduce.rs:795	-	-	x	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/sql.rs:5777	-	-	a.b	accept	accept	-	-	
-Site	Literal	crates/pulsus-read/src/logql/sql.rs:5777	-	-	route	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/sql.rs:5782	-	-	a.b	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/src/logql/sql.rs:5782	-	-	route	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:10	-	-	level	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:106	-	-	latency	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/group_key/cases.tsv:107	-	-	latency	accept	accept	-	-	
@@ -257,6 +262,9 @@ Site	Literal	crates/pulsus-read/tests/fixtures/unwrap_parsers/queries.tsv:3	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/unwrap_parsers/queries.tsv:3	-	-	route	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/unwrap_parsers/queries.tsv:9	-	-	route	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/fixtures/unwrap_parsers/queries.tsv:9	-	-	x	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/tests/live_logql_compare.rs:1324	-	-	http.status	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/tests/live_logql_compare.rs:1324	-	-	items[0].sku	accept	accept	-	-	
+Site	Literal	crates/pulsus-read/tests/live_logql_compare.rs:1388	-	-	list[0]	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/logql_json_flatten_budget.rs:269	-	-	{key}.k00000	accept	reject	-	-	a `format!` PLACEHOLDER (logql_json_flatten_budget.rs). Its real domain is `a`*32761 `.k00000`, FIELD DOT FIELD, which the reference accepts; that the generator produces only that is read out of the generator, not run (reading R4)
 Site	Literal	crates/pulsus-read/tests/logql_json_flatten_budget.rs:30	-	-	b.c	accept	accept	-	-	
 Site	Literal	crates/pulsus-read/tests/logql_json_whitespace_alloc.rs:107	-	-	latency	accept	accept	-	-	
@@ -432,6 +440,10 @@ Site	Literal	crates/pulsus-server/tests/categorize_labels_differential.rs:203	-	
 Site	Literal	docs/api.md:605	-	-	path	accept	accept	-	-	
 Site	Literal	docs/api.md:614	-	-	latency	accept	accept	-	-	
 Site	Literal	docs/api.md:617	-	-	latency	accept	accept	-	-	
+Site	Literal	docs/api.md:929	-	-	http.status	accept	accept	-	-	
+Site	Literal	docs/api.md:929	-	-	items[0].sku	accept	accept	-	-	
+Site	Literal	docs/api.md:938	-	-	x	accept	accept	-	-	
+Site	Literal	docs/api.md:938	-	-	y	accept	accept	-	-	
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:2689	-	-	a	accept	accept	-	-	
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:2690	-	-	o	accept	accept	-	-	
 Site	Literal	docs/benchmarks/logs-differential-ledger.md:2692	-	-	a	accept	accept	-	-	
