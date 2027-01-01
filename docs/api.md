@@ -1567,7 +1567,7 @@ Pod `c` in zone `z2` gives 90% of the failing requests and 30% of the others. Ea
 
 **What an argument can be.** A selector, with a metric name or without, or a range function of one that the database works out, each with numbers and comparisons with numbers around it: `up == 0`, `{job="api"}`, `rate(a[5m]) * 60 > 5`.
 
-The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delta`, `deriv` and `predict_linear` can differ in the database (§3.6). A series whose value is exactly the number it is compared with can then be on the other side than in the same expression asked alone: over three samples of 0.1, `avg_over_time(m[1m]) > 0.1` selects the series. `floor`, `ceil`, `round`, `sgn` and `sqrt` of such a value can be off by a whole step in the same way.
+The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delta`, `deriv` and `predict_linear` can differ in the database (§3.6). A series whose value is exactly the number it is compared with can then be on the other side than in the same expression asked alone: over three samples of 0.1, `avg_over_time(m[1m]) > 0.1` selects the series. `floor`, `ceil`, `round`, `sgn` and `sqrt` of such a value can be off by a whole step in the same way, and `sqrt` of a value near 0 can be a number in one and `NaN` in the other.
 
 | Where | What happens |
 |---|---|

@@ -113,9 +113,55 @@ pub type Verdict = Result<PushShape, Refused>;
 pub struct Refused {
     pub self_pos: Option<usize>,
     pub why: NodeDecline,
-    /// Of a comparison, the argument it is declined for: nothing else can
-    /// work that one out, so the query is refused.
-    pub argument: Option<usize>,
+    /// Of a comparison, the place of what in it is declined: nothing else can
+    /// work that one out, so the query is refused, and says this.
+    pub declined: Option<Place>,
+}
+
+/// Where an expression stands in a query: how many [`for_each_child`] meets
+/// before it, from the whole of it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place(usize);
+
+impl Place {
+    /// The place of `node`, an expression of `plan` itself.
+    fn of(plan: &QueryPlan, node: &PlanExpr) -> Option<Place> {
+        let mut met = 0;
+        first_met(&plan.root, &mut |expr| {
+            met += 1;
+            std::ptr::eq(expr, node)
+        })?;
+        Some(Place(met - 1))
+    }
+
+    /// The expression of `plan` that stands here.
+    pub fn in_query(self, plan: &QueryPlan) -> Option<&PlanExpr> {
+        let mut before = self.0;
+        first_met(&plan.root, &mut |_| match before.checked_sub(1) {
+            Some(left) => {
+                before = left;
+                false
+            }
+            None => true,
+        })
+    }
+}
+
+/// The first expression of `expr`, itself included, that is `wanted`.
+fn first_met<'e>(
+    expr: &'e PlanExpr,
+    wanted: &mut dyn FnMut(&PlanExpr) -> bool,
+) -> Option<&'e PlanExpr> {
+    if wanted(expr) {
+        return Some(expr);
+    }
+    let mut found = None;
+    for_each_child(expr, &mut |child| {
+        if found.is_none() {
+            found = first_met(child, wanted);
+        }
+    });
+    found
 }
 
 /// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
@@ -176,18 +222,6 @@ impl<'e> Operand<'e> {
                 None => Ok(ScalarSteps::of(steps)),
             },
         }
-    }
-}
-
-/// What of a comparison's `argument` was declined for `why`: an operator with
-/// a number, or the expression inside the numbers and the functions of one
-/// value.
-pub(super) fn declined_in(argument: &PlanExpr, why: NodeDecline) -> &PlanExpr {
-    let Operand { leaf, steps } = Operand::of(argument);
-    match steps {
-        // A leaf that is a pair was declined before what is around it.
-        Err((decline, operator)) if why == decline && !combines(leaf) => operator,
-        _ => leaf,
     }
 }
 
@@ -340,7 +374,7 @@ impl Stage {
                     Err(why) => Err(Refused {
                         self_pos: Some(self_pos),
                         why,
-                        argument: None,
+                        declined: None,
                     }),
                 })
             }
@@ -348,7 +382,7 @@ impl Stage {
             PlanExpr::CountValues { .. } => Some(Err(Refused {
                 self_pos: None,
                 why: NodeDecline::Aggregation,
-                argument: None,
+                declined: None,
             })),
             PlanExpr::Compare {
                 first,
@@ -358,16 +392,16 @@ impl Stage {
                 second_pos,
             } => {
                 let self_pos = *self_pos;
-                let argument = |at: usize, expr: &PlanExpr, noted_at: usize| {
-                    let leaf = Self::argument(expr, asked).map_err(|why| Refused {
+                let argument = |expr: &PlanExpr, noted_at: usize| {
+                    let leaf = Self::argument(expr, asked).map_err(|(why, node)| Refused {
                         self_pos: Some(self_pos),
                         why,
-                        argument: Some(at),
+                        declined: Place::of(asked.plan, node),
                     })?;
                     Ok(Argument { leaf, noted_at })
                 };
-                let both = argument(0, first, *first_pos)
-                    .and_then(|input| Ok([input, argument(1, second, *second_pos)?]));
+                let both = argument(first, *first_pos)
+                    .and_then(|input| Ok([input, argument(second, *second_pos)?]));
                 Some(both.map(|arguments| PushShape {
                     self_pos,
                     kind: Stage::Compare(Box::new(CompareShape {
@@ -380,14 +414,27 @@ impl Stage {
         }
     }
 
-    /// The leaf a comparison's argument is. Its last digits are no reason to
+    /// The leaf a comparison's argument is, or what of it is declined, and
+    /// why: the expression inside the numbers and the functions of one value
+    /// first, then an operator with a number. The one place that orders them;
+    /// the refusal names what is given here. Its last digits are no reason to
     /// decline it: nothing else can work a comparison out. `docs/api.md` §3.8
     /// says what they do.
-    fn argument(expr: &PlanExpr, asked: &Asked<'_>) -> Result<Leaf, NodeDecline> {
-        let leaf = leaf_of(Operand::of(expr), asked)?.ok_or(NodeDecline::GridOverflow)?;
-        match leaf_fits(&leaf.steps) {
-            true => Ok(leaf),
-            false => Err(NodeDecline::StatementTooLarge),
+    fn argument<'e>(
+        expr: &'e PlanExpr,
+        asked: &Asked<'_>,
+    ) -> Result<Leaf, (NodeDecline, &'e PlanExpr)> {
+        let Operand { leaf: node, steps } = Operand::of(expr);
+        let by_itself = Operand {
+            leaf: node,
+            steps: Ok(ScalarSteps::NONE),
+        };
+        let leaf = leaf_of(by_itself, asked).map_err(|why| (why, node))?;
+        let steps = steps?;
+        let leaf = leaf.ok_or((NodeDecline::GridOverflow, node))?;
+        match leaf_fits(&steps) {
+            true => Ok(Leaf { steps, ..leaf }),
+            false => Err((NodeDecline::StatementTooLarge, node)),
         }
     }
 

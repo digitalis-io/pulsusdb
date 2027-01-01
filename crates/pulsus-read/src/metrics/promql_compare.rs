@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use pulsus_promql::plan::{OverTimeParamFn, RangeSource, for_each_child};
+use pulsus_promql::plan::{OverTimeParamFn, RangeSource};
 use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId};
 
 use super::compile::spelled;
@@ -90,35 +90,14 @@ pub fn too_long() -> PromqlError {
 }
 
 /// What the comparison of `plan` that `refused` is about is refused with;
-/// `None` for an aggregate, which is read in. The one place that words it:
-/// from the outside in, down to the node that is declined, the numbers
-/// around it passed over.
+/// `None` for an aggregate, which is read in. The one place that words it.
 pub fn refusal(plan: &QueryPlan, refused: &Refused) -> Option<PromqlError> {
-    let argument = argument_of(&plan.root, refused.self_pos?, refused.argument?)?;
-    Some(unsupported(declined(plan, argument, refused.why)))
+    let node = refused.declined?.in_query(plan)?;
+    Some(unsupported(declined(plan, node, refused.why)))
 }
 
-/// The argument `at` of the comparison at `self_pos` under `expr`.
-fn argument_of(expr: &PlanExpr, self_pos: usize, at: usize) -> Option<&PlanExpr> {
-    if let PlanExpr::Compare {
-        first,
-        second,
-        self_pos: own,
-        ..
-    } = expr
-        && *own == self_pos
-    {
-        return [first, second].get(at).map(|argument| &***argument);
-    }
-    let mut found = None;
-    for_each_child(expr, &mut |child| {
-        found = found.or_else(|| argument_of(child, self_pos, at));
-    });
-    found
-}
-
-fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
-    let node = super::stage::declined_in(argument, why);
+/// What is said where `node` is declined for `why`.
+fn declined(plan: &QueryPlan, node: &PlanExpr, why: NodeDecline) -> String {
     not_over(&match why {
         NodeDecline::Parameter => "a number that can change with the step".to_string(),
         NodeDecline::GridOverflow => "times this far apart".to_string(),
@@ -175,15 +154,20 @@ fn unread_function(node: &PlanExpr) -> String {
     }
 }
 
+/// A selector whose name another matcher is on too.
+const TWO_ON_THE_NAME: &str = "a metric name with a second matcher on the name";
+
 /// What of a selector is not read: what stands around it, or its name.
 fn unread_selector(plan: &QueryPlan, node: &PlanExpr) -> String {
     match (node, range_of(node)) {
-        (PlanExpr::Selector(_), _) => "a metric name with a second matcher on the name".to_string(),
+        (PlanExpr::Selector(_), _) => TWO_ON_THE_NAME.to_string(),
         (_, Some(RangeSource::Subquery(_))) => format!("{} of a subquery", spelled(node)),
         (_, Some(RangeSource::Selector(id))) => {
-            let range = match plan.selectors[*id].smoothed {
-                true => "a smoothed range",
-                false => "an anchored range",
+            let selector = &plan.selectors[*id];
+            let range = match (selector.smoothed, selector.anchored) {
+                (true, _) => "a smoothed range",
+                (_, true) => "an anchored range",
+                _ => TWO_ON_THE_NAME,
             };
             format!("{} of {range}", spelled(node))
         }
