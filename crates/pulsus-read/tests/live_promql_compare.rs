@@ -708,7 +708,9 @@ fn landing(made: &[Made], from: i64, end: i64) -> Vec<String> {
 // ------------------------------------------------------------- the answers
 
 /// One series of an answer: label, value, side, and its points.
-type Told = (String, String, String, Vec<(i64, f64)>);
+type Told = (String, String, String, Points);
+type Labels = Vec<(String, String)>;
+type Points = Vec<(i64, f64)>;
 
 struct Reply {
     answer: Result<(Vec<Told>, Vec<String>), String>,
@@ -716,7 +718,7 @@ struct Reply {
 }
 
 fn values_of(result: QueryResult) -> Vec<Told> {
-    let series: Vec<(Vec<(String, String)>, Vec<(i64, f64)>)> = match result {
+    let series: Vec<(Labels, Points)> = match result {
         QueryResult::Vector(samples) => samples
             .into_iter()
             .map(|one| (one.labels, vec![(0, one.value)]))
