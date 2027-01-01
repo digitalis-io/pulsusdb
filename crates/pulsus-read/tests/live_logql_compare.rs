@@ -1734,10 +1734,10 @@ fn before_counting(statement: &str) -> String {
         .split_once("\nSELECT place,")
         .expect("the streams first");
     let (_, rest) = rest
-        .split_once("AS every\n          FROM (\n")
+        .split_once("AS every\n              FROM (\n")
         .expect("the rows' beginning");
     let (rows, _) = rest
-        .split_once("\n          )\n        ) ARRAY JOIN every")
+        .split_once("\n              )\n            ) ARRAY JOIN every")
         .expect("the rows' end");
     let rows = rows
         .replacen("SELECT lo, hi, ", "SELECT at, lo, hi, ", 1)
