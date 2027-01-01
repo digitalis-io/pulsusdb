@@ -318,6 +318,7 @@ fn manifest(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value {
         _ if !is_validation(place.body) => place.refuse("only with validate_only"),
         Value::Object(_) => Ok(()),
+        Value::Null => place.refuse("is required"),
         _ => place.refuse("must be an object"),
     }
 }

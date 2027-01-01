@@ -5,7 +5,7 @@ use arrow_array::types::{
     Decimal128Type, Decimal256Type, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType,
 };
-use arrow_array::{Array, ArrayRef, BinaryArray, StringArray};
+use arrow_array::{Array, ArrayRef, BinaryViewArray};
 use arrow_buffer::i256;
 use arrow_schema::{DataType, TimeUnit};
 
@@ -50,9 +50,9 @@ pub(super) struct Cells<'a> {
 }
 
 enum Values<'a> {
-    Text(&'a StringArray),
-    /// Text the reader has not looked at.
-    Bytes(&'a BinaryArray),
+    /// Views into the pages. Not every kind of text was looked at as the
+    /// pages were read.
+    Text(BinaryViewArray),
     Number {
         values: &'a [i128],
         scale: u32,
@@ -72,8 +72,8 @@ impl<'a> Cells<'a> {
     pub(super) fn of(array: &'a ArrayRef) -> Option<Cells<'a>> {
         let scale = |scale: &i8| u32::try_from(*scale).ok();
         let values = match array.data_type() {
-            DataType::Utf8 => Values::Text(array.as_string()),
-            DataType::Binary => Values::Bytes(array.as_binary()),
+            DataType::Utf8View => Values::Text(array.as_string_view().clone().to_binary_view()),
+            DataType::BinaryView => Values::Text(array.as_binary_view().clone()),
             DataType::Decimal128(_, places) => Values::Number {
                 values: array.as_primitive::<Decimal128Type>().values(),
                 scale: scale(places)?,
@@ -109,13 +109,12 @@ impl<'a> Cells<'a> {
     }
 
     /// The cell of line `line` of the batch; `None` for a null.
-    pub(super) fn value(&self, line: usize) -> Result<Option<Value<'a>>, Check> {
+    pub(super) fn value(&self, line: usize) -> Result<Option<Value<'_>>, Check> {
         if self.array.is_null(line) {
             return Ok(None);
         }
         let value = match &self.values {
-            Values::Text(texts) => Value::Text(texts.value(line)),
-            Values::Bytes(texts) => {
+            Values::Text(texts) => {
                 let text = std::str::from_utf8(texts.value(line));
                 Value::Text(text.map_err(|_| Check::Format)?)
             }

@@ -234,7 +234,7 @@ impl Maker {
             unsupplied: Unsupplied::all(unsupplied, &targets),
             commitment_status: place("CommitmentDiscountStatus"),
             resource,
-            currency: place("BillingCurrency"),
+            currency: place(CURRENCY),
             billed: place("BilledCost"),
             effective: place("EffectiveCost"),
             targets,
@@ -294,13 +294,24 @@ impl Maker {
         Some(key)
     }
 
-    /// Adds `line`'s costs to the sums.
-    pub fn add(&self, line: &Delivered<'_>, totals: &mut Totals) {
+    /// Adds `line`'s costs to the sums, if there is room for its currency.
+    pub fn add(&self, line: &Delivered<'_>, totals: &mut Totals) -> Result<(), TooMany> {
         let cost = |column: Option<usize>| column.and_then(|at| line[at]?.number()).unwrap_or(0);
         let currency = text_at(line, self.currency).unwrap_or_default();
-        totals.add(currency, cost(self.billed), cost(self.effective));
+        totals.add(currency, cost(self.billed), cost(self.effective))
     }
 }
+
+pub(super) const CURRENCY: &str = "BillingCurrency";
+
+/// The most currencies of one part, and the most bytes of one's text. They
+/// are in memory until the part ends, and then in its one row.
+const CURRENCIES: usize = 1000;
+const CURRENCY_BYTES: usize = 1000;
+
+/// A currency that is one too many, or too long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooMany;
 
 /// A part's sums by currency: billed and effective, in units of the 12th
 /// place. A currency that is not given is `''`.
@@ -317,16 +328,21 @@ impl Totals {
         rows.collect()
     }
 
-    fn add(&mut self, currency: &str, billed: i128, effective: i128) {
+    fn add(&mut self, currency: &str, billed: i128, effective: i128) -> Result<(), TooMany> {
         let add = |sum: &mut (i256, i256)| {
             // A part has too few lines to fill 256 bits.
             sum.0 = sum.0.wrapping_add(i256::from_i128(billed));
             sum.1 = sum.1.wrapping_add(i256::from_i128(effective));
         };
+        let is_full = self.0.len() == CURRENCIES;
         match self.0.get_mut(currency) {
             Some(sum) => add(sum),
+            None if is_full || currency.len() > CURRENCY_BYTES => {
+                return Err(TooMany);
+            }
             None => add(self.0.entry(currency.to_owned()).or_default()),
         }
+        Ok(())
     }
 }
 

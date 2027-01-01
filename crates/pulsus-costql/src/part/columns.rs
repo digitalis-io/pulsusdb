@@ -12,6 +12,9 @@ pub const STORED_VERSION: Version = Version::V1_5;
 /// The columns without which no line can be stored.
 pub const NEEDED: [&str; 2] = ["BillingPeriodStart", "ChargePeriodStart"];
 
+/// The most bytes a number of a file may have: those of 76 digits.
+pub(super) const NUMBER_BYTES: usize = 32;
+
 const SERVICE_PROVIDER: &str = "ServiceProviderName";
 /// What a version without [`SERVICE_PROVIDER`] calls it.
 const PROVIDER: &str = "ProviderName";
@@ -126,10 +129,13 @@ fn takes(kind: Kind, column: &Type) -> bool {
                     ),
                 }
         }
-        Kind::Decimal => match logical {
-            Some(logical) => matches!(logical, LogicalType::Decimal { .. }),
-            None => converted == ConvertedType::DECIMAL,
-        },
+        Kind::Decimal => {
+            let is_decimal = match logical {
+                Some(logical) => matches!(logical, LogicalType::Decimal { .. }),
+                None => converted == ConvertedType::DECIMAL,
+            };
+            is_decimal && !is_longer_than_a_number(column)
+        }
         Kind::DateTime => match logical {
             Some(logical) => matches!(
                 logical,
@@ -144,6 +150,14 @@ fn takes(kind: Kind, column: &Type) -> bool {
             ),
         },
     }
+}
+
+fn is_longer_than_a_number(column: &Type) -> bool {
+    matches!(
+        column,
+        Type::PrimitiveType { physical_type: PhysicalType::FIXED_LEN_BYTE_ARRAY, type_length, .. }
+            if usize::try_from(*type_length).is_ok_and(|length| length > NUMBER_BYTES)
+    )
 }
 
 fn is_repeated(column: &Type) -> bool {

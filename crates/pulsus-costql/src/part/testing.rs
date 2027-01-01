@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::basic::Compression;
 use parquet::data_type::{
     ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int64Type,
@@ -23,6 +22,7 @@ use super::cell::Cells;
 use super::check::Faults;
 use super::columns::{Target, targets};
 use super::line::Delivered;
+use super::pages::Opened;
 use super::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
 use crate::focus::Version;
 
@@ -191,12 +191,11 @@ pub(super) fn each_line(
     version: Version,
     mut see: impl FnMut(&[Target], &Delivered<'_>),
 ) {
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    let opened = ParquetRecordBatchReaderBuilder::try_new_with_options(file, options)
-        .expect("a Parquet file");
-    let found = targets(opened.parquet_schema(), version, &mut Faults::default());
-    for batch in opened.build().expect("a reader") {
-        let batch = batch.expect("a batch of lines");
+    let opened = Opened::of(file).expect("a Parquet file");
+    let found = targets(opened.schema(), version, &mut Faults::default());
+    let all = (0..opened.schema().num_columns()).collect();
+    let mut batches = opened.batches(all).expect("a reader");
+    while let Some(batch) = batches.next().expect("a batch of lines") {
         let cells: Vec<Cells<'_>> = found
             .iter()
             .map(|target| Cells::of(batch.column(target.in_file)).expect("a type that is read"))

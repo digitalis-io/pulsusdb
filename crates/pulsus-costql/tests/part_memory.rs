@@ -193,6 +193,36 @@ fn with_last_chunk(file: &[u8], pages: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `file`, and a footer that names its one row group `count` times.
+fn with_row_groups(file: &[u8], count: usize) -> Vec<u8> {
+    let metadata: ParquetMetaData = ParquetMetaDataReader::new()
+        .parse_and_finish(&Bytes::copy_from_slice(file))
+        .expect("a footer");
+    let group = metadata.row_group(0).clone();
+    let columns = group.columns().iter().map(|column| {
+        ColumnChunkMetaData::builder(column.column_descr_ptr())
+            .set_data_page_offset(4)
+            .set_compression(column.compression())
+            .build()
+            .expect("a column chunk")
+    });
+    let columns = columns.collect();
+    let group = group
+        .into_builder()
+        .set_num_rows(0)
+        .set_column_metadata(columns);
+    let group = group.build().expect("a row group");
+    let metadata = metadata
+        .into_builder()
+        .set_row_groups(vec![group; count])
+        .build();
+    let mut out = file.to_vec();
+    ParquetMetaDataWriter::new(&mut out, &metadata)
+        .finish()
+        .expect("the footer");
+    out
+}
+
 /// A page's header, in Thrift's compact form: its kind, its size unfolded
 /// and as it is, and the fields of its kind.
 fn header(kind: i64, unfolded: i64, sent: i64, field: u8, fields: &[i64]) -> Vec<u8> {
@@ -256,6 +286,29 @@ fn memory_of_a_file() {
         1024,
         &too_large,
         16,
+    );
+
+    let size = 260 * MIB;
+    let page = header(0, 4, size as i64, 5, &[1024, 0, 3, 3]);
+    check(
+        "a page of 260 MiB",
+        with_last_chunk(&plain, &[page, vec![0; size]].concat()),
+        1024,
+        &too_large,
+        16,
+    );
+
+    let names: Vec<String> = (0..8).map(|i| format!("x_{i}")).collect();
+    let columns: Vec<(&str, &dyn Fn(usize) -> ByteArray)> = names
+        .iter()
+        .map(|name| (name.as_str(), &small as _))
+        .collect();
+    check(
+        "a footer of 32,000 row groups",
+        with_row_groups(&file(1, false, &columns, snappy()), 32_000),
+        0,
+        &[],
+        256,
     );
 
     // 1,024 levels of 1; then one block of 2^28 lengths, each as the one

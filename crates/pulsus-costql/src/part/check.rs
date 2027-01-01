@@ -6,8 +6,9 @@ const NAMED: usize = 1000;
 /// What a fault is, by the name the sender reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
-    /// Not a Parquet file, cut short, compressed in another way than Snappy,
-    /// or text that is not UTF-8. The file is read no further.
+    /// Not a Parquet file, cut short, with other lines than its footer says,
+    /// compressed in another way than Snappy, encoded in a way that is not
+    /// read, or text that is not UTF-8. The file is read no further.
     Format,
     /// A column the import's FOCUS version does not have.
     UnknownColumn,

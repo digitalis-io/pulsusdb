@@ -4,25 +4,19 @@
 use std::fs::File;
 
 use bytes::Bytes;
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
-use parquet::basic::Compression;
-use parquet::file::metadata::ParquetMetaData;
 
 use super::cell::{Cells, Value};
 use super::check::{Check, Faults};
 use super::columns::{NEEDED, targets};
 use super::encode::Encoder;
-use super::line::{Maker, Stored, Totals, digest, write_line};
+use super::line::{CURRENCY, Delivered, Maker, Stored, Totals, digest, write_line};
+use super::pages::Opened;
 use crate::focus::Version;
 use crate::source::{Manifest, ResourceId, RowClass};
 
-/// Lines in memory at a time.
-const LINES_AT_ONCE: usize = 1024;
-
 /// The most lines of one insert.
 const INSERT_LINES: u64 = 16_384;
-/// The most bytes of one insert.
+/// The most bytes of one insert, and of the texts of one line.
 const INSERT_BYTES: usize = 32 << 20;
 /// Lines whose ordinals divided by this are equal go to one shard.
 const SHARD_LINES: u64 = 65_536;
@@ -100,12 +94,11 @@ pub fn read_part(
     let mut faults = Faults::default();
     let mut row_count = 0;
     let mut totals = Totals::default();
-    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-    match ParquetRecordBatchReaderBuilder::try_new_with_options(file, options) {
-        Ok(opened) if is_readable(opened.metadata()) => {
+    match Opened::of(file) {
+        Ok(opened) => {
             let mut part = Part {
                 maker: Maker::new(
-                    targets(opened.parquet_schema(), plan.focus_version, &mut faults),
+                    targets(opened.schema(), plan.focus_version, &mut faults),
                     &plan.unsupplied,
                     plan.resource_id.as_ref(),
                 ),
@@ -116,19 +109,13 @@ pub fn read_part(
                 totals,
                 insert: Insert::default(),
             };
-            let lines: i64 = opened
-                .metadata()
-                .row_groups()
-                .iter()
-                .map(|group| group.num_rows())
-                .sum();
-            if u64::try_from(lines) != Ok(plan.row_count) {
+            if opened.line_count != plan.row_count {
                 part.faults.of_file("", Check::RowCount);
             }
             part.read(opened, sink)?;
             (faults, row_count, totals) = (part.faults, part.row_count, part.totals);
         }
-        _ => faults.of_file("", Check::Format),
+        Err(check) => faults.of_file("", check),
     }
     if !faults.is_empty() {
         totals = Totals::default();
@@ -137,18 +124,6 @@ pub fn read_part(
         row_count,
         totals,
         faults,
-    })
-}
-
-/// Whether each column is compressed in a way that is read.
-fn is_readable(metadata: &ParquetMetaData) -> bool {
-    metadata.row_groups().iter().all(|group| {
-        group.columns().iter().all(|column| {
-            matches!(
-                column.compression(),
-                Compression::UNCOMPRESSED | Compression::SNAPPY
-            )
-        })
     })
 }
 
@@ -176,11 +151,7 @@ struct Insert {
 }
 
 impl Part<'_> {
-    fn read(
-        &mut self,
-        opened: ParquetRecordBatchReaderBuilder<File>,
-        sink: &mut impl LineSink,
-    ) -> Result<(), SinkError> {
+    fn read(&mut self, opened: Opened, sink: &mut impl LineSink) -> Result<(), SinkError> {
         let mut in_file: Vec<usize> = self
             .maker
             .targets()
@@ -195,26 +166,25 @@ impl Part<'_> {
             .iter()
             .map(|target| in_file.partition_point(|other| *other < target.in_file))
             .collect();
-        let columns = ProjectionMask::roots(opened.parquet_schema(), in_file);
-        let batches = opened
-            .with_projection(columns)
-            .with_batch_size(LINES_AT_ONCE)
-            .build();
-        let Ok(batches) = batches else {
-            self.faults.of_file("", Check::Format);
-            return Ok(());
+        let line_count = opened.line_count;
+        let mut batches = match opened.batches(in_file) {
+            Ok(batches) => batches,
+            Err(check) => return self.unreadable(check, sink),
         };
         let (mut text, mut encoded) = (String::new(), Vec::new());
-        for batch in batches {
-            let Ok(batch) = batch else {
-                return self.unreadable(sink);
+        loop {
+            sink.is_wanted()?;
+            let batch = match batches.next() {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(check) => return self.unreadable(check, sink),
             };
             let cells: Option<Vec<Cells<'_>>> = in_batch
                 .iter()
                 .map(|at| Cells::of(batch.column(*at)))
                 .collect();
             let Some(cells) = cells else {
-                return self.unreadable(sink);
+                return self.unreadable(Check::Format, sink);
             };
             let mut line: Vec<Option<Value<'_>>> = Vec::with_capacity(cells.len());
             let mut stored = Stored::default();
@@ -229,7 +199,7 @@ impl Part<'_> {
                     };
                     match value {
                         Ok(value) => line.push(value),
-                        Err(Check::Format) => return self.unreadable(sink),
+                        Err(Check::Format) => return self.unreadable(Check::Format, sink),
                         Err(check) => {
                             line.push(None);
                             self.faults.of_line(row_ordinal, &target.name, check);
@@ -237,9 +207,13 @@ impl Part<'_> {
                     }
                 }
                 self.row_count += 1;
+                if self.faults.is_empty()
+                    && let Err(column) = add(&self.maker, &line, &mut self.totals)
+                {
+                    self.faults.of_line(row_ordinal, column, Check::TooLarge);
+                }
                 if self.faults.is_empty() {
                     write_line(&mut text, &line);
-                    self.maker.add(&line, &mut self.totals);
                     encoded.clear();
                     if self.plan.stores_lines {
                         self.maker.store(&line, &mut stored);
@@ -252,6 +226,9 @@ impl Part<'_> {
                 }
             }
         }
+        if self.row_count != line_count {
+            return self.unreadable(Check::Format, sink);
+        }
         if self.faults.is_empty() {
             self.insert.end(sink)?;
         }
@@ -259,13 +236,23 @@ impl Part<'_> {
     }
 
     /// The rest of the file cannot be read.
-    fn unreadable(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
+    fn unreadable(&mut self, check: Check, sink: &mut impl LineSink) -> Result<(), SinkError> {
         if self.faults.is_empty() {
             sink.break_off()?;
         }
-        self.faults.of_file("", Check::Format);
+        self.faults.of_file("", check);
         Ok(())
     }
+}
+
+/// Adds the line to the sums, unless it or they grow too large: then the
+/// column that did.
+fn add(maker: &Maker, line: &Delivered<'_>, totals: &mut Totals) -> Result<(), &'static str> {
+    let texts = line.iter().flatten().filter_map(|value| value.text());
+    if texts.map(str::len).sum::<usize>() > INSERT_BYTES {
+        return Err("");
+    }
+    maker.add(line, totals).map_err(|_| CURRENCY)
 }
 
 impl Insert {
