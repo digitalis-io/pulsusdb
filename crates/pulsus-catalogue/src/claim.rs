@@ -502,16 +502,18 @@ async fn read_confirmed<Answer: Counted>(
     }
 }
 
-/// Sends `statement` once, for an answer that is not of claimed rows, and
-/// waits for it at most 10 s.
+/// Sends `statement` once, for an answer that is not of claimed rows. `None`
+/// when `deadline` comes first.
 pub async fn read_once<Answer: ChRow>(
     client: &ChClient,
     tables: &CatalogueTables,
     statement: &Statement,
-) -> Result<Vec<Answer>, ClaimError> {
-    tokio::time::timeout(WAIT, read(client, tables, statement))
+    deadline: std::time::Instant,
+) -> Result<Option<Vec<Answer>>, ClaimError> {
+    tokio::time::timeout_at(deadline.into(), read(client, tables, statement))
         .await
-        .unwrap_or(Err(ClaimError::NotOnEveryServer))
+        .ok()
+        .transpose()
 }
 
 /// Sends one read to all servers that answer.

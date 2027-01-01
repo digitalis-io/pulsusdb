@@ -317,11 +317,16 @@ impl Attempt {
         self.steps.iter().any(|step| step.number == CHECK_STEP)
     }
 
-    /// Whether only the publications of its scope tell how it stands.
+    /// Whether only the publications of its scope tell its state.
     pub fn depends_on_scope(&self, delivery: &Delivery) -> bool {
         let is_good = |step: &Step| step.number == CHECK_STEP && step.outcome == VALIDATED;
-        delivery.validates.is_none()
-            && (!self.import.quarantine_reason.is_empty() || self.steps.iter().any(is_good))
+        delivery.validates.is_none() && self.steps.iter().any(is_good)
+    }
+
+    /// Whether it is shown with the publications of its scope: also where
+    /// its state is known without them.
+    pub fn is_shown_with_scope(&self, delivery: &Delivery) -> bool {
+        !self.import.quarantine_reason.is_empty() || self.depends_on_scope(delivery)
     }
 
     /// Whether its lines have been waited for too long at `now`, in Unix

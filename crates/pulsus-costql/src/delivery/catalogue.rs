@@ -716,6 +716,12 @@ pub async fn part_digests(
     Ok(())
 }
 
+/// Which import is a source's newest, for a `WITH`: `place` is that of
+/// [`NewestImport`]. A validation is none.
+pub(super) const NEWEST: &str = "\
+newest AS (SELECT source_id, max((created_at, identity, attempt)) AS place
+                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)";
+
 /// The newest production import of one source.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct NewestImport {
@@ -774,18 +780,17 @@ impl Counted for NewestImport {
 }
 
 const NEWEST_IMPORTS: &str = "\
-WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
-                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
+WITH {newest}
 SELECT source_id, place, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
 FROM (SELECT source_id, identity, attempt, (any(created_at), identity, attempt) AS place, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
-      WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+      WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)
       GROUP BY source_id, identity, attempt) AS imports
 LEFT JOIN (SELECT identity, attempt, arraySort(groupArray((step_number, outcome))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
            FROM (SELECT identity, attempt, step_number, any(outcome) AS outcome, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                  FROM {all_servers:cost_import_steps}
-                 WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+                 WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)
                  GROUP BY identity, attempt, step_number)
            GROUP BY identity, attempt) AS step_rows
     USING (identity, attempt)
@@ -794,7 +799,7 @@ ORDER BY source_id";
 pub(crate) fn newest_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
     Statement {
         tables: "cost_imports, cost_import_steps",
-        sql: tables.render(NEWEST_IMPORTS),
+        sql: tables.render(&NEWEST_IMPORTS.replace("{newest}", NEWEST)),
         parameters: vec![(TENANT.parameter, tenant.to_owned())],
     }
 }

@@ -9,7 +9,7 @@ use pulsus_catalogue::claim::{
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
-use super::catalogue::Uuid;
+use super::catalogue::{NEWEST, Uuid};
 use super::publish::Dates;
 
 /// One publication, as `cost_publications` holds it: the whole bill of a
@@ -286,32 +286,33 @@ impl Counted for SourcePublication {
     }
 
     fn covers(&self, earlier: &Self) -> bool {
-        let names_an_import = |read: &Self| !read.published_import.0.is_empty();
         self.source_id == earlier.source_id
-            && self.last_publication_at >= earlier.last_publication_at
-            && names_an_import(self) >= names_an_import(earlier)
+            && self.last_epoch >= earlier.last_epoch
+            && (&self.place, self.published_epoch) >= (&earlier.place, earlier.published_epoch)
     }
 }
 
 const SOURCE_PUBLICATIONS: &str = "\
-WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
-                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id),
+WITH {newest},
      last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
-SELECT source_id, max(published) AS last_publication_at, anyIf(import, is_newest) AS published_import,
-       max(claims) AS publication_claims, min(holders) AS publication_holders, {servers} AS servers
-FROM (SELECT source_id, epoch, any(published_at) AS published, any((identity, attempt)) AS import, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
-             max((identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)) AS is_newest
-      FROM {all_servers:cost_publications}
-      WHERE tenant_id = {tenant:String}
-        AND (epoch GLOBAL IN (SELECT last_epoch FROM last) OR (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest))
-      GROUP BY source_id, epoch)
-GROUP BY source_id
+SELECT source_id, last_epoch, last_publication_at, place, published_epoch, published_import, publication_claims, publication_holders, {servers} AS servers
+FROM (SELECT source_id, max(epoch) AS last_epoch, max(published) AS last_publication_at,
+             maxIf(epoch, is_newest) AS published_epoch, anyIf(import, is_newest) AS published_import,
+             max(claims) AS publication_claims, min(holders) AS publication_holders
+      FROM (SELECT source_id, epoch, any(published_at) AS published, any((identity, attempt)) AS import, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
+                   max((identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)) AS is_newest
+            FROM {all_servers:cost_publications}
+            WHERE tenant_id = {tenant:String}
+              AND (epoch GLOBAL IN (SELECT last_epoch FROM last) OR (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest))
+            GROUP BY source_id, epoch)
+      GROUP BY source_id) AS publications
+LEFT JOIN newest USING (source_id)
 ORDER BY source_id";
 
 pub(crate) fn source_publications_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
     Statement {
         tables: "cost_imports, cost_publications",
-        sql: tables.render(SOURCE_PUBLICATIONS),
+        sql: tables.render(&SOURCE_PUBLICATIONS.replace("{newest}", NEWEST)),
         parameters: vec![(TENANT.parameter, tenant.to_owned())],
     }
 }

@@ -197,11 +197,19 @@ async fn dates_when_ready(
     let source_id = &import.attempt.import.source_id;
     let deadline = Instant::now() + WAIT;
     loop {
-        let counted = lines_held(client, tables, &import.tenant, source_id, &batches);
-        let Ok(shards) = tokio::time::timeout_at(deadline, counted).await else {
+        let tenant = &import.tenant;
+        let counted = lines_held(
+            client,
+            tables,
+            tenant,
+            source_id,
+            &batches,
+            deadline.into_std(),
+        );
+        let Some(shards) = counted.await? else {
             return Ok(None);
         };
-        let dates = ready(&shards?, import.lines());
+        let dates = ready(&shards, import.lines());
         if dates.is_some() || Instant::now() + COUNT_EVERY >= deadline {
             return Ok(dates);
         }

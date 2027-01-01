@@ -1,6 +1,8 @@
 //! The cost tables whose every row is claimed, and the statements over them.
 //! How a row is claimed and read is `pulsus_catalogue::claim`'s.
 
+use std::time::Instant;
+
 use clickhouse::Row;
 use pulsus_catalogue::claim::{
     CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
@@ -323,16 +325,18 @@ fn lines_held_statement(
     }
 }
 
-/// By shard, how many lines of these batches its servers have.
+/// By shard, how many lines of these batches its servers have. `None` when
+/// that is not known by `deadline`.
 pub async fn lines_held(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
     source_id: &str,
     batches: &[Uuid],
-) -> Result<Vec<LinesHeld>, ClaimError> {
+    deadline: Instant,
+) -> Result<Option<Vec<LinesHeld>>, ClaimError> {
     let statement = lines_held_statement(tables, tenant, source_id, batches);
-    read_once(client, tables, &statement).await
+    read_once(client, tables, &statement, deadline).await
 }
 
 /// The dates by which a report picks the bills it reads.

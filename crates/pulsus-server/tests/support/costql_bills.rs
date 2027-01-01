@@ -487,8 +487,10 @@ impl Books<'_> {
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let held = lines_held(self.first, &self.tables, tenant, "gcp-main", batches).await;
-            if let Some(dates) = ready(&held.expect("the lines held"), lines) {
+            let (client, tables) = (self.first, &self.tables);
+            let held = lines_held(client, tables, tenant, "gcp-main", batches, deadline);
+            let held = held.await.expect("the lines held").expect("an answer");
+            if let Some(dates) = ready(&held, lines) {
                 return dates;
             }
             assert!(Instant::now() < deadline, "{batches:?}: lines are missing");
