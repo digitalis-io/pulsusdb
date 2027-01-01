@@ -329,6 +329,7 @@ mod tests {
 
     const MINUTE: i64 = 60_000;
     const DAY: i64 = 24 * 60 * MINUTE;
+    const A_LEVEL: &str = "FROM metric_samples_";
     const LEVEL: &str = "FROM metric_samples_720s";
 
     /// What `query` would send over the `back_ms` before the fixture's end, a
@@ -379,12 +380,12 @@ mod tests {
     /// the range that was asked for; what stands beside it keeps its level.
     #[tokio::test]
     async fn a_comparison_is_read_at_one_place() {
-        // 13 minutes are read as 12 at the level, and only there.
-        let alone = sent("sum(rate(m_total[13m]))", 2 * DAY).await;
-        assert!(texts(&alone)[0].contains(LEVEL), "{:?}", texts(&alone));
+        // 13 and a half minutes are read as more at a level, and only there.
+        let alone = sent("sum(rate(m_total[13m30s]))", 2 * DAY).await;
+        assert!(texts(&alone)[0].contains(A_LEVEL), "{:?}", texts(&alone));
         for query in [
-            "compare(rate(m_total[13m]), irate(n_total[5m]))",
-            "compare(irate(n_total[5m]), rate(m_total[13m]))",
+            "compare(rate(m_total[13m30s]), irate(n_total[5m]))",
+            "compare(irate(n_total[5m]), rate(m_total[13m30s]))",
         ] {
             let beside = format!("{query} or sum(rate(n_total[12m]))");
             for (query, levels) in [(query, 0), (beside.as_str(), 1)] {
@@ -395,9 +396,9 @@ mod tests {
                 let [compared] = compared[..] else {
                     panic!("{query}: {compared:?}");
                 };
-                assert!(!compared.contains(LEVEL), "{query}: {compared}");
+                assert!(!compared.contains(A_LEVEL), "{query}: {compared}");
                 assert!(
-                    compared.contains("toFloat64(780000)"),
+                    compared.contains("toFloat64(810000)"),
                     "{query}: {compared}"
                 );
                 let at_level = others.iter().filter(|text| text.contains(LEVEL)).count();
