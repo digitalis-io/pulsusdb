@@ -211,6 +211,7 @@ impl Statement {
             shape: self.shape(),
             lag_guard: self.facts.0 & Facts::LAG_GUARD != 0,
             grid_functions: self.facts.0 & Facts::GRID_FUNCTIONS != 0,
+            groups: self.charge() == Some(ChargeRule::Runs),
         }
     }
 
@@ -2025,7 +2026,8 @@ mod tests {
 
     /// **U9c-2** (issue #989 step 9c): a statement holds what it is sent
     /// with once it is checked: its shape, and the lag guard when its text
-    /// reads one table per access, a table sent with it none; beside its
+    /// reads one table per access, a table sent with it none, and the settings
+    /// of an aggregate's own statement when it is one; beside its
     /// other facts, whichever they are, and kept by a copy.
     #[test]
     fn u9c_2_a_checked_statement_holds_its_settings() {
@@ -2061,6 +2063,7 @@ mod tests {
                             shape,
                             lag_guard,
                             grid_functions: false,
+                            groups: charge == Some(ChargeRule::Runs),
                         };
                         assert_eq!(stmt.settings(), want, "{case}");
                         assert_eq!(
@@ -2195,7 +2198,6 @@ mod tests {
             &[
                 "STALE_NAN_DECIMAL",
                 "series_windows",
-                "value_text",
                 "value_parts",
                 "range_window",
                 "kahan_inc",
@@ -2825,7 +2827,6 @@ mod tests {
             "split_lookup_query",
             "shard_expr",
             "series_windows",
-            "value_text",
             "value_parts",
             "kahan_inc",
             "range_agg_expression",

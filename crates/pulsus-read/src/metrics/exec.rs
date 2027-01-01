@@ -4188,6 +4188,8 @@ pub(super) struct ReadSettings {
     /// Issue #989 step P7a: whether the one that lets it call ClickHouse's
     /// `timeSeries…ToGrid` functions is.
     pub(super) grid_functions: bool,
+    /// Whether it works out an aggregate, one grouping over another.
+    pub(super) groups: bool,
 }
 
 impl ReadSettings {
@@ -4199,6 +4201,7 @@ impl ReadSettings {
             shape,
             lag_guard: super::dispatch::one_table_per_access(sql, supplied),
             grid_functions: false,
+            groups: false,
         }
     }
 }
@@ -4298,6 +4301,16 @@ impl MetricsEngine {
         };
         let settings = if of.grid_functions {
             settings.set("allow_experimental_ts_to_grid_aggregate_function", 1)
+        } else {
+            settings
+        };
+        // Two rewrites no such statement has a use for, each of which goes
+        // through all the text under a grouping, once for each of its keys:
+        // a sixth of the time ClickHouse takes over a small one.
+        let settings = if of.groups {
+            settings
+                .set("optimize_aggregators_of_group_by_keys", 0u64)
+                .set("optimize_group_by_function_keys", 0u64)
         } else {
             settings
         };
@@ -10127,6 +10140,7 @@ pub(in crate::metrics) mod read_settings_tests {
                     shape,
                     lag_guard: true,
                     grid_functions: false,
+                    groups: false,
                 })
             };
             let mut check = |name: String,
@@ -10221,6 +10235,7 @@ pub(in crate::metrics) mod read_settings_tests {
                     shape,
                     lag_guard: false,
                     grid_functions: false,
+                    groups: false,
                 });
                 if got.entries().collect::<Vec<_>>() != want {
                     failures.push(format!("{shape:?} with no guard: {}", shown(&got)));

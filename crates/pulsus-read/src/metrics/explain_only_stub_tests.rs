@@ -3154,6 +3154,11 @@ mod split_lookup {
     /// such future for each selector, 2 more for a listed read's statement,
     /// and 2 for each pushed node. Past 30 futures `join_all` allocates one
     /// more of their size.
+    ///
+    /// Issue #1125: a pushed aggregate's statement is sent with two more
+    /// settings, 12 or 13 allocations, and a raw rate's text is 543 bytes
+    /// shorter: where such a statement is the peak it is up to 2,044 bytes more,
+    /// and some 957 where it holds a raw rate.
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Phased {
         count: u64,
@@ -3372,9 +3377,9 @@ mod split_lookup {
     // a node says which members it keeps and may hold them; two allocations,
     // 72 bytes at the peak, 176 for a pair, 168 where its series are looked up.
     const S3_7_PUSHED: Phased = Phased {
-        count: 1_386,
-        peak: 64_616,
-        phases: [33_970, 33_286, 64_616],
+        count: 1_399,
+        peak: 66_660,
+        phases: [33_970, 33_286, 66_660],
         after_loop: 40_148,
     };
 
@@ -3594,8 +3599,8 @@ mod split_lookup {
         },
         Phased {
             count: 760,
-            peak: 25_777,
-            phases: [2_792, 21_806, 25_777],
+            peak: 27_747,
+            phases: [2_792, 21_806, 27_747],
             after_loop: 6_483,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
@@ -3609,8 +3614,8 @@ mod split_lookup {
         // match: 64 bytes in the first two phases, 48 held.
         Phased {
             count: 1_623,
-            peak: 96_377,
-            phases: [3_034, 3_150, 96_377],
+            peak: 97_335,
+            phases: [3_034, 3_150, 97_335],
             after_loop: 63_596,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
@@ -4587,26 +4592,26 @@ mod split_lookup {
     const T4_3: [Phased; 8] = [
         Phased {
             count: 1_409,
-            peak: 70_628,
-            phases: [33_769, 33_085, 70_628],
+            peak: 71_585,
+            phases: [33_769, 33_085, 71_585],
             after_loop: 43_047,
         },
         Phased {
             count: 2_470,
-            peak: 127_889,
-            phases: [65_605, 64_921, 127_889],
+            peak: 128_847,
+            phases: [65_605, 64_921, 128_847],
             after_loop: 91_449,
         },
         Phased {
             count: 1_712,
-            peak: 81_116,
-            phases: [33_882, 41_796, 81_116],
+            peak: 83_160,
+            phases: [33_882, 41_796, 83_160],
             after_loop: 52_976,
         },
         Phased {
             count: 2_381,
-            peak: 110_953,
-            phases: [3_034, 3_150, 110_953],
+            peak: 112_997,
+            phases: [3_034, 3_150, 112_997],
             after_loop: 81_284,
         },
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
@@ -4633,14 +4638,14 @@ mod split_lookup {
         // 13,309 (each side's list held until the node is staged).
         Phased {
             count: 530,
-            peak: 37_572,
-            phases: [5_941, 6_033, 37_572],
+            peak: 38_530,
+            phases: [5_941, 6_033, 38_530],
             after_loop: 7_729,
         },
         Phased {
             count: 630,
-            peak: 42_212,
-            phases: [9_001, 9_053, 42_212],
+            peak: 43_170,
+            phases: [9_001, 9_053, 43_170],
             after_loop: 12_029,
         },
     ];
@@ -5707,40 +5712,40 @@ mod split_lookup {
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            15_856,
-            25_853_670,
+            15_864,
+            25_856_172,
             3_862_433,
             [320_550, 312_666, 3_862_433],
-            366_223,
+            365_680,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            15_856,
-            25_853_706,
+            15_864,
+            25_856_214,
             3_862_433,
             [320_550, 312_666, 3_862_433],
-            366_227,
+            365_684,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            26_586,
-            12_370_470,
+            26_594,
+            12_372_972,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            334_523,
+            333_980,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            26_586,
-            12_370_506,
+            26_594,
+            12_373_014,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            334_527,
+            333_984,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -10420,39 +10425,39 @@ mod split_lookup {
                 const HELD: i64 = 64;
                 let mut failures = Vec::new();
                 for (name, count, peak, raw, want_held) in [
-                    ("range kept", 1_506, 73_635, 0, 0),
-                    ("range F6", 1_886, 89_403, 0, 0),
-                    ("kept, the query raw", 2_320, 101_721, 75_617, 41_703),
+                    ("range kept", 1_519, 75_815, 0, 0),
+                    ("range F6", 1_899, 89_477, 0, 0),
+                    ("kept, the query raw", 2_340, 103_765, 76_574, 41_703),
                     (
                         "level instant kept, the query raw",
-                        2_309,
-                        98_605,
-                        71_780,
+                        2_334,
+                        100_649,
+                        73_824,
                         41_796,
                     ),
                     ("names by regex F6", 3_191, 124_632, 0, 0),
-                    ("no name F6", 1_172, 32_455, 0, 0),
-                    ("range, a small text limit", 1_874, 47_024, 0, 0),
-                    ("looked up, range F6", 1_178, 38_707, 0, 0),
+                    ("no name F6", 1_167, 33_173, 0, 0),
+                    ("range, a small text limit", 1_886, 47_024, 0, 0),
+                    ("looked up, range F6", 1_190, 38_781, 0, 0),
                     (
                         "looked up and kept, the query raw",
-                        1_633,
-                        58_660,
-                        34_840,
+                        1_653,
+                        60_704,
+                        35_798,
                         6_075,
                     ),
                     (
                         "level instant looked up, the query raw",
-                        1_623,
-                        55_533,
-                        30_992,
+                        1_648,
+                        57_577,
+                        33_036,
                         6_156,
                     ),
                     (
                         "level instant kept, its lookup recorded, the query raw",
-                        2_324,
-                        68_781,
-                        41_956,
+                        2_349,
+                        70_825,
+                        44_000,
                         11_972,
                     ),
                 ] {
@@ -11071,16 +11076,16 @@ mod split_lookup {
                 fn t9b3_6_no_form_holds_more() {
                     let mut failures = Vec::new();
                     for (name, statements, peak) in [
-                        ("listed instant", 1, 66782),
-                        ("listed instant, a small text limit", 1, 66782),
-                        ("groups instant", 1, 113332),
-                        ("groups instant, a small text limit", 1, 113332),
-                        ("no-name instant", 2, 28196),
-                        ("looked-up instant", 2, 28084),
-                        ("raw range", 1, 70646),
-                        ("raw range, a small text limit", 1, 70646),
-                        ("raw join", 1, 127907),
-                        ("level join kept", 1, 133561),
+                        ("listed instant", 1, 68826),
+                        ("listed instant, a small text limit", 1, 68826),
+                        ("groups instant", 1, 115376),
+                        ("groups instant, a small text limit", 1, 115376),
+                        ("no-name instant", 2, 30166),
+                        ("looked-up instant", 2, 30054),
+                        ("raw range", 1, 71603),
+                        ("raw range, a small text limit", 1, 71603),
+                        ("raw join", 1, 128865),
+                        ("level join kept", 1, 135605),
                         ("a join before an instant", 2, 170436),
                         ("a join before an instant, a small text limit", 2, 170436),
                         ("two joins and a range", 3, 275294),
@@ -12081,7 +12086,7 @@ mod split_lookup {
                             true,
                             answered(),
                             1,
-                            [34138, 38975],
+                            [35735, 40266],
                         ),
                         (
                             "twelve level instants",
@@ -13920,7 +13925,7 @@ mod split_lookup {
                             Some(12_000),
                             counted(),
                             4,
-                            [278_854, 287_275],
+                            [278_928, 287_275],
                         ),
                         (
                             "fan-out",
@@ -16286,8 +16291,8 @@ mod shapes {
             "rollup false fetch_started true plans #023d12d450232d45",
         ];
         let want = one_form(
-            &[(1885, "28dae253341ae0d7")],
-            &[(1889, "86c8d4f5c036f5d5")],
+            &[(1885, "60526d683943a692")],
+            &[(1889, "544695420494a01f")],
             stages,
         );
         check(r#"max by (i) (g{job="x"})"#, g_series, &at(NOW_MS), &want).await;
@@ -16327,8 +16332,8 @@ mod shapes {
             "rollup false fetch_started true plans #811848fb8e7f3043",
         ];
         let want = one_form(
-            &[(1746, "c42ace87780a0659")],
-            &[(1750, "01bcd2a8430c54d1")],
+            &[(1746, "7688fe066e690e3d")],
+            &[(1750, "9cdff966715e9759")],
             stages,
         );
         check(r#"count({__name__=~"m|n"})"#, fixture_d, &at(NOW_MS), &want).await;
@@ -16634,7 +16639,7 @@ mod shapes {
     }
 
     /// **T9b1-4**: a raw range over a listed side (T4-1 case 2's query) has
-    /// one form, whose text names no series: 4,858 bytes (4,862 in `t2`),
+    /// one form, whose text names no series: 4,315 bytes (4,319 in `t2`),
     /// accepted at any text length, being sent beside its table (step P8a);
     /// no decline recorded; the node's undetermined entry in every row.
     #[tokio::test(flavor = "multi_thread")]
@@ -16647,8 +16652,8 @@ mod shapes {
             "rollup false fetch_started true plans #a567a3c5f03c2f8e",
             "undetermined\tnode 0: its selectors are read again if this statement's rows decline it",
         ];
-        let sent: Listed = &[(4858, "ba710b994411424a")];
-        let sent_t2: Listed = &[(4862, "55748b55b05d1b19")];
+        let sent: Listed = &[(4315, "e583a185139c699d")];
+        let sent_t2: Listed = &[(4319, "fedb764126c698c8")];
         let want: &Want = &[
             (None, None, sent, stages),
             (None, Some(4_858), sent, stages),

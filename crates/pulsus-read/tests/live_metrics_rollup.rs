@@ -12226,3 +12226,111 @@ async fn t_p6b_1_the_members_kept_are_the_evaluators() {
         "{answers} answers, {errors} errors"
     );
 }
+
+// ------------------------------------------------- issue #1125, step P8c
+
+#[path = "promql_expressions/mod.rs"]
+mod promql_expressions;
+
+static DB_P8C_10: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p8c_10");
+
+/// The end of the last whole hour, which is over by a minute and more.
+fn last_hour() -> i64 {
+    (now_ms() - MIN).div_euclid(HOUR) * HOUR
+}
+
+/// One metric by hand: its name, its series' ID and labels, and the samples,
+/// each so many ms before the corpus' end.
+type ByHand = (&'static str, u32, &'static str, &'static [(i64, f64)]);
+
+/// The statements that land `series`, registered in each of the hours before
+/// `end`.
+fn by_hand(db: &str, end: i64, series: &[ByHand]) -> Vec<String> {
+    let received = "toInt64(toUnixTimestamp64Milli(now64(3)))";
+    let mut land = Vec::new();
+    for (metric, id, labels, samples) in series {
+        let id = format!(
+            "bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64('{metric}'), 32)), 96), toUInt128({id}))"
+        );
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', {received}, 2, '{metric}', {id}, toInt64({end}) - toInt64(h.number + 1) * {HOUR} + 1000, '{labels}', 0 \
+             FROM numbers(2) AS h"
+        ));
+        for (before, value) in *samples {
+            land.push(format!(
+                "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+                 SELECT '', {received}, 0, '{metric}', {id}, {}, {value:?}",
+                end - before
+            ));
+        }
+    }
+    land
+}
+
+/// The values of an answer, each series' from its first step to its last.
+fn values_of(answer: &QueryResult) -> Vec<f64> {
+    match answer {
+        QueryResult::Vector(samples) => samples.iter().map(|sample| sample.value).collect(),
+        QueryResult::Matrix(series) => series
+            .iter()
+            .flat_map(|series| series.points.iter().map(|(_, value)| *value))
+            .collect(),
+        other => panic!("unexpected result shape: {other:?}"),
+    }
+}
+
+/// **T-P8c-10 (issue #1125): a sample stored twice is counted once**, and of
+/// two at one time both are kept, as the evaluator has them: the rates
+/// ClickHouse works out, over metrics of which one sample in seven is stored a
+/// second time and one in thirteen again with another value. And by hand: of 2
+/// at 0 s and 8 at 15 s, stored twice, the rate of the last two samples is 6
+/// over 15 s; were the copy kept, they would have one time and no rate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sample_stored_twice_is_counted_once() {
+    skip_unless_live!();
+    let end = last_hour();
+    let db = DB_P8C_10.name();
+    let mut land = promql_expressions::land(db, end);
+    land.extend(by_hand(
+        db,
+        end,
+        &[(
+            "ii",
+            1,
+            r#"{"pod":"p"}"#,
+            &[(MIN + SCRAPE, 2.), (MIN, 8.), (MIN, 8.)],
+        )],
+    ));
+    let start = end - promql_expressions::SPAN;
+    let team = tenant(promql_expressions::TENANTS[1]);
+    let built = build(db, DEFAULTS, &land, start, end, std::slice::from_ref(&team)).await;
+    let on = built.pushed_engine(None).await;
+    let off = built.engine(true, None).await;
+    let mut failures = Vec::new();
+    for org in [no_tenant(), team] {
+        for query in promql_expressions::STORED_TWICE {
+            let params = range(end - HOUR, end - 1000, SCRAPE);
+            let (pushed, evaluated) = futures::join!(
+                ask(&on, &org, query, &params),
+                ask(&off, &org, query, &params)
+            );
+            let (pushed_points, points) =
+                (as_returned(&pushed.result), as_returned(&evaluated.result));
+            if pushed.pushed().len() != 1 || points.is_empty() || pushed_points != points {
+                failures.push(format!(
+                    "{query}: {} pushed; {pushed_points:?}, in process {points:?}",
+                    pushed.pushed().len()
+                ));
+            }
+        }
+    }
+    let at = range(end - MIN, end - MIN, 0);
+    let by_hand = ask(&on, &no_tenant(), "sum(irate(ii[5m]))", &at).await;
+    if by_hand.pushed().len() != 1 || values_of(&by_hand.result) != [0.4] {
+        failures.push(format!("by hand: {:?}", by_hand.result));
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T-P8c-10:\n{}", failures.join("\n"));
+}
