@@ -2628,3 +2628,104 @@ One further reference behaviour that "serves" must not paper over: with a **matc
 ### 10.4 What is still stricter here
 
 Keyword resolution. The reference resolves keywords at **lex** time, so a keyword spelling can never be an identifier payload there: `| drop json`, `| drop by`, `| drop ignoring`, `| drop KEEP` and `sum by (ignoring)` are all `400`, as is `| drop İgnoring` (U+0130 folds to `ignoring`). PulsusDB resolves keywords only at grammar positions that expect one, so it accepts all of them. This is an over-acceptance — a query that works here would fail against the reference, never the reverse — and it is recorded on issue #392, which stays open for it.
+
+---
+
+## 11. Cost API (CostQL)
+
+Issue #1043. A bill source is registered with the files it will deliver, and listed. Importing and querying a bill are not built yet.
+
+```
+POST /api/v1/cost/sources                                          register a source
+GET  /api/v1/cost/sources                                          list the tenant's sources
+PUT  /api/v1/cost/sources/{source_id}/manifests/{mapping_version}  register a manifest
+```
+
+The routes are mounted in the modes `all` and `writer`. They need CostQL's tables: set `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). Bodies are JSON of at most 1 MiB, whatever `Content-Type` says. `X-Scope-OrgID` names the tenant, as on every route.
+
+**A field is accepted or refused, never stored without effect.** A refused body is not stored.
+
+**A repeat is safe without a key of its own.** The same ID with the same content changes nothing and is answered as the first time; other content is `409`. Two bodies have the same content when their RFC 8785 forms are equal: the order of keys, spacing and `1.0` for `1` do not matter. A field left out and the same field given are different content. An `Idempotency-Key` header is ignored.
+
+After the loss of a ClickHouse server these routes can for a time answer from an older state; [configuration.md, Consistency](configuration.md#consistency) says when, and how to rule it out.
+
+### 11.1 `POST /api/v1/cost/sources`
+
+```json
+{"source_id": "gcp-main",
+ "account_scope": ["01AB-23CD"],
+ "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 24},
+ "currency_exponents": {"CREDITS": 2}}
+```
+
+| Field | | Rule |
+|---|---|---|
+| `source_id` | required | 1 to 150 letters, digits, `_`, `.` or `-` |
+| `account_scope` | required | a list of one or more non-empty texts, none twice |
+| `expected_coverage` | required | exactly `datasets`, by §11.3's rule, and `within_hours`, a whole number from 1 to 8760: how long after an hour its charges are expected |
+| `currency_exponents` | optional | the decimals of a consumption currency: an object of one or more currencies, each with a whole number from 0 to 12 |
+| `retention_class`, `failure_notifications`, `filter` | refused | not accepted yet |
+| `credentials` | refused | PulsusDB holds no cloud credential |
+| any other | refused | `<name>: unknown field` |
+
+`201` for a new source and `200` for the same again, both with the fields that were sent, in the order above, and `registered_at`; `409` for the same `source_id` with other content. A registration cannot be changed.
+
+### 11.2 `GET /api/v1/cost/sources`
+
+```json
+{"sources": [{"source_id": "gcp-main", "account_scope": ["01AB-23CD"],
+              "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 24},
+              "currency_exponents": {"CREDITS": 2}, "registered_at": "2026-11-16T09:00:00.000Z",
+              "mapping_versions": [1, 2],
+              "manifest": {"mapping_version": 2, "focus_version": "1.5", "datasets": ["CostAndUsage"], "sequence_elements": ["export_time_us"]},
+              "health": {"import_state": "none", "last_publication_at": null}}]}
+```
+
+The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health` is the same for every source until imports are built.
+
+### 11.3 `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`
+
+A manifest says what the source's files hold.
+
+| Field | | Rule |
+|---|---|---|
+| `mapping_version` | required | a whole number from 0 to 9007199254740991, equal to the path's |
+| `focus_version` | required | `1.0`, `1.1`, `1.2`, `1.3`, `1.4` or `1.5`, as a text |
+| `datasets` | required | `["CostAndUsage"]`. The other datasets of FOCUS are not accepted yet |
+| `sequence_elements` | required | a list of non-empty texts, none twice; empty when the source has no sequence |
+| `correction_style` | optional | `replacement`, also when it is left out. `delta` and `ledger` are not accepted yet |
+| `connector`, `connector_version` | optional | a non-empty text each |
+| `providers` | optional | a list of non-empty texts, none twice: the `ServiceProviderName` values its lines can carry |
+| `other_providers` | optional | `true` or `false`: whether lines can carry others besides |
+| `scope_keys` | optional | a list of non-empty texts, none twice: a name for each element of a delivery's scope, in order |
+| `unsupplied` | optional | the lines on which the provider leaves a column without a value, below |
+| `resource_id` | optional | how far a resource's identifier reaches: `{"unique": true}`, or `{"within": […]}` with one or more of `BillingAccountId`, `SubAccountId`, `RegionId`, `AvailabilityZone`, in this order |
+| `dataset_instance`, `columns`, `extensions`, `delivery_mechanism`, `time`, `financial_evidence`, `resources`, `features`, `conditions`, `quantity_tiers` | refused | not accepted yet |
+| any other | refused | `<name>: unknown field` |
+
+`unsupplied` is a list of `{"column": …, "rows": [[condition, …], …]}`. `column` is `ListCost`, `ContractedCost`, `ServiceName`, `ServiceProviderName` or `InvoiceIssuerName`, each at most once. A line is meant when every condition of one list in `rows` holds. A condition's `column` is a text column of Cost and Usage in the manifest's FOCUS version, or a name that begins `x_`, and its `is` takes:
+
+| `is` | Exactly |
+|---|---|
+| `=`, `!=` | one more field: `value`, a text, or `other_column`, a column by the same rule |
+| `in` | one more field: `values`, one or more texts |
+| `null`, `not null` | no other field |
+
+`201` with `{"mapping_version":1}` for the source's first manifest or a version above its newest; `200` with the same body for the newest again; `409` for the newest with other content and for a version below it. Two higher versions sent at the same moment may both be registered.
+
+### 11.4 Errors
+
+`{"status":"error","errorType":"...","error":"..."}`, §3's envelope, except in the first two rows and for `X-Pulsus-Explain: only`, which answer as on every other route. The first that applies is the answer.
+
+| Cause | HTTP | `errorType` | `error` |
+|---|---|---|---|
+| A method the path does not have, without a login too | `405` and `Allow` | | |
+| `PULSUS_AUTH_USER` is set and the login is absent or wrong | `401` | | |
+| `X-Scope-OrgID` against its rule | `400` | `bad_data` | `invalid X-Scope-OrgID` |
+| A body over 1 MiB | `413` | `bad_data` | `the body is over 1 MiB` |
+| Not JSON, a name twice in one object, a field against its rule, a version that differs from the path's | `400` | `bad_data` | `<field>: <what it must be>` |
+| The database was built without CostQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CostQL` |
+| ClickHouse is away, or the registration is not on every server that answers, and on `CLICKHOUSE_INSERT_QUORUM` of them, within 10 s | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
+| A source the tenant does not have | `404` | `not_found` | `no source gcp-main` |
+| A version below the newest | `409` | `conflict` | `VERSION_CONFLICT: manifest 1 is below the newest, 2` |
+| The same ID with other content | `409` | `conflict` | `IDEMPOTENCY_CONFLICT: source gcp-main is registered with other content` |

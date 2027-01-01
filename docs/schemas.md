@@ -63,7 +63,7 @@ Fixes proposed elsewhere that this design deliberately **rejects**, and why:
 - **`minmax` skip indexes on unclustered string columns** — near-zero granule skipping unless data is physically clustered by that column; where we need that clustering we buy it explicitly (ordering key or projection).
 - **`ReplacingMergeTree` for sample data** — merge-time dedup forces `FINAL` or wrong results. Sample tables are plain `MergeTree`; only metadata tables use `ReplacingMergeTree`, and their read shapes (`LIMIT 1 BY`, `GROUP BY`) are duplicate-tolerant by construction.
 
-Conventions used below: `<db>` defaults to `pulsus`; in clustered mode every table but the rollup stages (`metric_samples_60s_stage`, `metric_samples_720s_stage`) becomes `Replicated*`, and every per-shard table but `metric_label_values`, `service_edges` and the rollup stages also gets a `_dist` Distributed wrapper — those and the cluster-wide tables get none (§7 lists all twelve at the default levels); a `TTL` clause shows the token of the setting it renders: `{{retention_days}}` is `PULSUS_RETENTION_DAYS`, which has no default; `{{metrics_catalogue_retention_days}}`, on the five metric catalogue tables, the largest of that and every rollup level's retention; `{{level_retention_days}}`, a rollup level's `PULSUS_ROLLUP_RETENTION_DAYS` item, or `PULSUS_RETENTION_DAYS` when that is unset; and `{{metrics_landing_retention_hours}}`, `{{log_landing_retention_hours}}`, `{{trace_landing_retention_hours}}` and `{{profile_landing_retention_hours}}`, the four landing tables' hours ([configuration.md §7](configuration.md)). Label keys follow the canonical label model ([architecture.md §2.3](architecture.md)): log label keys are normalized at ingest (`service.name` → `service_name`, before fingerprinting); trace attribute keys are stored verbatim; **OTLP metric names and label keys follow Prometheus v3.13.0's OTLP receiver instead** (issue #461) — the metric name gains its unit and type suffixes, attribute keys are sanitized with the reference's `key`/`key_` prefix rule and collisions merge with `;`, resource attributes become `job`/`instance` plus a `target_info` series rather than per-series labels, and the strategy is selectable with `PULSUS_OTLP_TRANSLATION_STRATEGY` ([configuration.md §5](configuration.md)); remote-write names and labels arrive already translated and are stored verbatim; the promoted physical column is named `service` on the logs, traces, and profiles tables (metrics deliberately have none — reads there are `metric_name` + `fingerprint` driven). **Every DDL block in this document mirrors `schema/schema.sql`, which is applied to a fresh ClickHouse in CI** (`crates/pulsus-schema/tests/live_schema.rs`) — an unapplyable table definition is a build failure, not a docs bug. **The generated-SQL examples below are a different matter and no suite executes one**: several carry `{placeholders}` and could not run as written. Each is instead bound to the code that renders it where one exists — §2.3's grouped instant read is asserted byte for byte against its builder by `the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders`, and §4.2's shapes by the TraceQL SQL suites' doc-consistency tests. Latency figures in §9 are targets to validate, not guarantees.
+Conventions used below: `<db>` defaults to `pulsus`; in clustered mode every table but the rollup stages (`metric_samples_60s_stage`, `metric_samples_720s_stage`) becomes `Replicated*`, and every per-shard table but `metric_label_values`, `service_edges` and the rollup stages also gets a `_dist` Distributed wrapper — those and the cluster-wide tables get none (§7 lists all fifteen at the default levels, CostQL's two included); a `TTL` clause shows the token of the setting it renders: `{{retention_days}}` is `PULSUS_RETENTION_DAYS`, which has no default; `{{metrics_catalogue_retention_days}}`, on the five metric catalogue tables, the largest of that and every rollup level's retention; `{{level_retention_days}}`, a rollup level's `PULSUS_ROLLUP_RETENTION_DAYS` item, or `PULSUS_RETENTION_DAYS` when that is unset; and `{{metrics_landing_retention_hours}}`, `{{log_landing_retention_hours}}`, `{{trace_landing_retention_hours}}` and `{{profile_landing_retention_hours}}`, the four landing tables' hours ([configuration.md §7](configuration.md)). Label keys follow the canonical label model ([architecture.md §2.3](architecture.md)): log label keys are normalized at ingest (`service.name` → `service_name`, before fingerprinting); trace attribute keys are stored verbatim; **OTLP metric names and label keys follow Prometheus v3.13.0's OTLP receiver instead** (issue #461) — the metric name gains its unit and type suffixes, attribute keys are sanitized with the reference's `key`/`key_` prefix rule and collisions merge with `;`, resource attributes become `job`/`instance` plus a `target_info` series rather than per-series labels, and the strategy is selectable with `PULSUS_OTLP_TRANSLATION_STRATEGY` ([configuration.md §5](configuration.md)); remote-write names and labels arrive already translated and are stored verbatim; the promoted physical column is named `service` on the logs, traces, and profiles tables (metrics deliberately have none — reads there are `metric_name` + `fingerprint` driven). **Every DDL block in this document mirrors `schema/schema.sql`, which is applied to a fresh ClickHouse in CI** (`crates/pulsus-schema/tests/live_schema.rs`) — an unapplyable table definition is a build failure, not a docs bug. **The generated-SQL examples below are a different matter and no suite executes one**: several carry `{placeholders}` and could not run as written. Each is instead bound to the code that renders it where one exists — §2.3's grouped instant read is asserted byte for byte against its builder by `the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders`, and §4.2's shapes by the TraceQL SQL suites' doc-consistency tests. Latency figures in §9 are targets to validate, not guarantees.
 
 ---
 
@@ -1163,7 +1163,7 @@ PULSUS_CLUSTER=prod schema/schema.sh  # clustered
 schema/schema.sh --print              # render the statements, send nothing
 ```
 
-The script reads the same environment variables the binary does ([configuration.md §3](configuration.md)), gates on the server version, **drops the configured database**, creates it, and sends one statement per request — the HTTP interface refuses a multi-statement body. 74 statements single-node, 100 clustered, at the default levels, after the drop.
+The script reads the same environment variables the binary does ([configuration.md §3](configuration.md)), gates on the server version, **drops the configured database**, creates it, and sends one statement per request — the HTTP interface refuses a multi-statement body. 74 statements single-node, 100 clustered, at the default levels, after the drop; two more with CostQL's settings (§10).
 
 **There are no migrations.** No numbered list, no bookkeeping table, no checksum drift guard. A schema change is an edit to `schema.sql` and another run of the script; the cost is the data in the database, and the development workflow is to drop and recreate. Nothing is upgraded in place, including retention: `PULSUS_RETENTION_DAYS`, `PULSUS_ROLLUP_RETENTION_DAYS` and the four landing hours are each declared in the `CREATE` of the tables whose TTL they set ([configuration.md §7](configuration.md)), so changing one is a rebuild.
 
@@ -1177,7 +1177,7 @@ The script reads the same environment variables the binary does ([configuration.
 
 ## 7. Distributed layout
 
-Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `ReplicatedMergeTree`-family, and every **per-shard** table but `metric_label_values`, `service_edges` and the rollup stages gets a Distributed wrapper. Thirteen tables get none at the default levels. The four landing tables have a wrapper each, and on a cluster are written through it (issue #494). `metric_label_values` is per-shard and gets none because every statement names it locally, inside a read dispatched with `distributed_product_mode = 'local'`, beside the same shard's label index rows (issue #635). `service_edges` is per-shard and has none because the service graph reads it only through `cluster(…, view(…))`, one per-shard statement that also pairs that shard's spans (issue #599). The rollup stages, `metric_samples_60s_stage` and `metric_samples_720s_stage` at the default levels, have none because only their shard's builder reads them. The other nine are the cluster-wide ones, one replica set each spanning every shard (`/clickhouse/tables/all/<db>.<table>`), read from the local replica without fan-out, so a wrapper would put a row on one shard and leave every other shard's read missing it permanently: `metric_metadata`, `resources`, `tag_names`, `tag_values`, `tag_bucket_values`, `service_bucket_resources`, `profile_stacks`, `profile_locations` and `profile_settings` — the last row of the table below is theirs. **Sharding keys are chosen so that reads join and aggregate shard-locally** (finding #2):
+Enabled by `PULSUS_CLUSTER`. Every table but the rollup stages becomes `ReplicatedMergeTree`-family, and every **per-shard** table but `metric_label_values`, `service_edges` and the rollup stages gets a Distributed wrapper. Thirteen tables get none at the default levels, and with CostQL's two fifteen. The four landing tables have a wrapper each, and on a cluster are written through it (issue #494). `metric_label_values` is per-shard and gets none because every statement names it locally, inside a read dispatched with `distributed_product_mode = 'local'`, beside the same shard's label index rows (issue #635). `service_edges` is per-shard and has none because the service graph reads it only through `cluster(…, view(…))`, one per-shard statement that also pairs that shard's spans (issue #599). The rollup stages, `metric_samples_60s_stage` and `metric_samples_720s_stage` at the default levels, have none because only their shard's builder reads them. The others are the cluster-wide ones, one replica set each spanning every shard (`/clickhouse/tables/all/<db>.<table>`), read from the local replica without fan-out, so a wrapper would put a row on one shard and leave every other shard's read missing it permanently: `metric_metadata`, `resources`, `tag_names`, `tag_values`, `tag_bucket_values`, `service_bucket_resources`, `profile_stacks`, `profile_locations`, `profile_settings`, and CostQL's `cost_sources` and `cost_manifests`, which are read from every server at once (§10) — the last row of the table below is theirs. **Sharding keys are chosen so that reads join and aggregate shard-locally** (finding #2):
 
 | Table | Sharding key | Why |
 |-------|--------------|-----|
@@ -1271,3 +1271,48 @@ The schemas are accepted only with benchmark evidence, produced by the M-milesto
 **Rollup accuracy (M3).** Issue #18 part B compares each rollup-served function with the raw route over aligned windows and asserts that each stays within the distance from raw measured for it on issue #18.
 
 **Storage amplification (M5).** A profile's frames are stored once per stack and location per tenant per UTC day, in `profile_stacks` and `profile_locations`, not on each sample row; the M5 run measures bytes per profile at high frequency.
+
+---
+
+## 10. Bill sources (CostQL)
+
+Built only when `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` are both set ([configuration.md §7](configuration.md)); in `schema/schema.sql` their lines carry the marker `--@cost `. The single-node form:
+
+```sql
+CREATE TABLE IF NOT EXISTS <db>.cost_sources
+(
+    tenant_id LowCardinality(String),
+    source_id String,
+    sha256 String,
+    content String CODEC(ZSTD(3)),
+    registered_at DateTime64(3, 'UTC'),
+    claim_id UInt128
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, source_id)
+SETTINGS
+    non_replicated_deduplication_window = 2000000000,
+    old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}}
+COMMENT 'cost_retention_months={{cost_retention_months}} cost_revision_retention_days={{cost_revision_retention_days}}';
+
+CREATE TABLE IF NOT EXISTS <db>.cost_manifests
+(
+    tenant_id LowCardinality(String),
+    source_id String,
+    mapping_version UInt64,
+    sha256 String,
+    content String CODEC(ZSTD(3)),
+    registered_at DateTime64(3, 'UTC'),
+    claim_id UInt128
+)
+ENGINE = MergeTree
+ORDER BY (tenant_id, source_id, mapping_version)
+SETTINGS
+    non_replicated_deduplication_window = 2000000000,
+    old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+```
+
+- `content` is the body as it was sent. `sha256` is the SHA-256 of its canonical form (RFC 8785), so two bodies that differ only in the order of their keys, their spacing or the writing of a number have the same one.
+- A row is written once and stands, so neither table has a partition or a TTL. `claim_id`, 128 random bits, tells a request whether the row that stands is its own.
+- The insert carries the deduplication token `<tenant>/<source_id>`, and for a manifest `/<mapping_version>` after it. The window of 2,000,000,000 tokens, on a cluster for 100 years, outlives every row, so a second row under one key is never stored.
+- On a cluster each table is one replica set over every server of every shard, and every read asks all of them (`clusterAllReplicas`), so a server that has just come back and lacks a row cannot hide it.

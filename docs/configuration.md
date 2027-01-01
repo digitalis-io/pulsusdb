@@ -70,6 +70,7 @@ Two further constraints are enforced fail-fast at startup so a config never prom
 
 - **`CLICKHOUSE_INSERT_QUORUM = 1` is rejected.** ClickHouse disables quorum writes below 2, so `1` is a silent no-op. Use `0` to disable quorum, or `>= 2` for an active quorum.
 - **`CLICKHOUSE_SELECT_SEQUENTIAL_CONSISTENCY = true` requires non-parallel quorum inserts.** Read-your-writes only holds when quorum inserts are enabled *and* non-parallel, so seq-consistency is rejected unless `CLICKHOUSE_INSERT_QUORUM >= 2` **and** `CLICKHOUSE_INSERT_QUORUM_PARALLEL = false`. (The startup error names the exact keys and required values rather than silently forcing parallel off.)
+- **CostQL and a lost server.** With `CLICKHOUSE_INSERT_QUORUM = 0`, a registration can be acknowledged while one server alone holds it. If that server then goes away, and another comes back that has not copied the registration, the cost routes answer from the older state: the list shows the earlier manifest as the newest, registering that one again is `200`, and registering the missing one again is `503`. Nothing acknowledged is replaced, and it mends by itself once the first server is back. Set `CLICKHOUSE_INSERT_QUORUM = 2` to rule this out for the loss of any one server: nothing is then acknowledged before two servers hold it. It applies to every insert PulsusDB makes, logs and metrics too, and needs two servers in every shard; while a shard has only one left, inserts to it are refused.
 
 The hard requirements are columnar bulk-insert/fetch performance and reliable DDL + `INSERT ... SELECT` maintenance statements; which transport serves which statement class is an implementation detail settled by the M0 client benchmark (docs/decisions/0001). `CLICKHOUSE_PORT`/`CLICKHOUSE_HTTP_PORT` both remain configurable so either split works.
 
@@ -241,6 +242,8 @@ These variables are read by `schema/schema.sh` alone. They are not configuration
 | `PULSUS_PROFILES_HOT_DAYS` | as above | the same for profile samples and entries |
 | `PULSUS_ROLLUP_RETENTION_DAYS` | unset: every level keeps `PULSUS_RETENTION_DAYS` | each level's retention in days, comma-separated, one per level of `PULSUS_ROLLUP_LEVELS` in its order. Each a whole number from `PULSUS_RETENTION_DAYS` to `4294967295` with no leading zero (set and empty is refused as an empty item), and each but the last at least ⌈the next level's switch point (`PULSUS_ROLLUP_RANGES`) ÷ 86400⌉ + 1, so a range that selects a level finds every day it touches: with the default switch points the first three levels need at least `2`, `8`, `91`. The metric catalogue keeps the largest of `PULSUS_RETENTION_DAYS` and these (`C` below) |
 | `PULSUS_ROLLUP_HOT_DAYS` | unset: no level moves | each level's move age in days, one per level; refused when `PULSUS_COLD_VOLUME` is unset. Each a whole number from `1` to that level's retention (set and empty is refused as an empty item); the retention itself renders no move rule |
+| `PULSUS_COST_RETENTION_MONTHS` | unset: no cost table | the months the lines of a bill are kept (CostQL), a whole number from `1` to `1200`. Set together with the next one: with both the script builds CostQL's tables, `cost_sources` and `cost_manifests`, and states the two values in `cost_sources`' comment; with neither it builds none, and the cost routes answer `503` ([api.md §11](api.md)); one alone is refused ([errors](#schemaschemash-errors)) |
+| `PULSUS_COST_REVISION_RETENTION_DAYS` | unset: no cost table | the days a bill's replaced versions are kept, a whole number from `1` to `36500` |
 
 **The binary reads the retention from the database.** At startup it reads the database comment and is not ready until the comment is exactly `retention_days=<N>`; its retry warning names the script. The trace read floor (a read that selects spans by a window reads no span that started `N` days or more before the request, [api.md](api.md) §4), the live-tail lower bound (`N` days and one more before the request) and `/api/v1/status/runtimeinfo`'s `storageRetention` all use that `N`. Changing retention is a rebuild with the script, which drops the database.
 
@@ -285,6 +288,8 @@ These variables are read by `schema/schema.sh` alone. They are not configuration
 | `traces` | the end of the UTC day of `last_start_ns` + `R` days | whole part | `day`, the UTC day of the earliest of the trace's spans in one push |
 
 With `PULSUS_COLD_VOLUME` set, a table of a Tiering family (below) also moves to the cold volume at its time column plus its family's `…_HOT_DAYS`; it is still removed at the time above. `profile_stacks` and `profile_locations` keep a row one day longer than a day table's rule, because a sample that names a stack can carry a timestamp after the stack's receive day ends.
+
+CostQL's two tables, `cost_sources` and `cost_manifests`, have no TTL: a registration is written once and stands.
 
 An hour is in the server's time zone. `month` is the UTC month of the log lines a stream registration covers; `last_seen` is the latest sample instant a series registration carried; `last_start_ns` is, in `tag_names` and `tag_values`, the latest start of a span carrying the tag and, in `traces`, the latest start of the trace's spans. A row due at the end of a UTC day plus `R` outlives every part of a table partitioned by UTC day that holds the samples or spans it describes, so a registration or index row that was stored is never dropped while its data is stored. It does not make one exist: data can be stored without its registration — a push answered `500`, or `503` on [api.md §1.1](api.md)'s routes, after part of it was stored ([api.md §1.0](api.md)), or a stream whose registration its writer held while the tables lost it ([api.md §2.3](api.md)) — until a later push stores one. The landing tables' rows are read by nothing once their views have run, so their expiry deletes nothing a query reads. The metric catalogue keeps `C` days, so the same holds for a rollup level kept longer than raw.
 
@@ -338,7 +343,7 @@ Every server carries the policy, the same on every replica of every shard. For e
 
 ### `schema/schema.sh` errors
 
-Each is printed as `schema.sh: <message>` on standard error, and the script exits with the code shown. Rows 3 to 41 are the settings, checked in this order before the server is contacted, the first that fails reported. `<what>` is `database`, `cluster`, `dist_suffix` or `storage_policy` in row 3 and the variable's name in rows 6, 7 and 24 to 26; `<1>` is the argument in row 2, the first level in row 15, and `PULSUS_ROLLUP_RETENTION_DAYS` or `PULSUS_ROLLUP_HOT_DAYS` in rows 27 and 28; other `<…>` are values. Rows 43 to 45 print the statement or the server's answer after them.
+Each is printed as `schema.sh: <message>` on standard error, and the script exits with the code shown. Rows 3 to 44 are the settings, checked in this order before the server is contacted, the first that fails reported. `<what>` is `database`, `cluster`, `dist_suffix` or `storage_policy` in row 3 and the variable's name in rows 6, 7 and 24 to 26; `<1>` is the argument in row 2, the first level in row 15, and `PULSUS_ROLLUP_RETENTION_DAYS` or `PULSUS_ROLLUP_HOT_DAYS` in rows 27 and 28; other `<…>` are values. Rows 46 to 48 print the statement or the server's answer after them.
 
 | # | Message | Exit |
 |---|---|---|
@@ -383,18 +388,21 @@ Each is printed as `schema.sh: <message>` on standard error, and the script exit
 | 39 | `PULSUS_TRACEQL_INDEXED_ATTRIBUTES: <item>: the key is longer than 128 bytes` | 2 |
 | 40 | `PULSUS_TRACEQL_INDEXED_ATTRIBUTES: <item> is listed twice` | 2 |
 | 41 | `PULSUS_TRACEQL_INDEXED_ATTRIBUTES: names more than 16 attributes` | 2 |
-| 42 | `the lines above carry a token this script does not render` | 2 |
-| 43 | `CLICKHOUSE_PROTO must be http or https: <proto>` | 2 |
-| 44 | `the server refused a request; it said:` | curl |
-| 45 | `the server refused this statement:` | 1 |
-| 46 | `the server said:` | 1 |
-| 47 | `clickhouse at <server>:<port> did not answer within <wait_seconds>s` | 1 |
-| 48 | `could not read a version from '<version>'` | 1 |
-| 49 | `clickhouse <version> is below the minimum supported version 26.11` | 1 |
-| 50 | `cluster '<cluster>' is not defined on <server>:<port>` | 1 |
-| 51 | `only <live> of <want_hosts> hosts in cluster '<cluster>' answered within <wait_seconds>s; ON CLUSTER DDL would fail on the rest` | 1 |
-| 52 | `<policy_what> is defined on <policy_have> of <policy_want> hosts; every server's configuration must carry it (docs/configuration.md §3)` | 1 |
-| 53 | `the file ends in an unterminated statement` | 1 |
+| 42 | `PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are set together or not at all` | 2 |
+| 43 | `PULSUS_COST_RETENTION_MONTHS must be a whole number of months from 1 to 1200: <cost_months>` | 2 |
+| 44 | `PULSUS_COST_REVISION_RETENTION_DAYS must be a whole number of days from 1 to 36500: <cost_revision_days>` | 2 |
+| 45 | `the lines above carry a token this script does not render` | 2 |
+| 46 | `CLICKHOUSE_PROTO must be http or https: <proto>` | 2 |
+| 47 | `the server refused a request; it said:` | curl |
+| 48 | `the server refused this statement:` | 1 |
+| 49 | `the server said:` | 1 |
+| 50 | `clickhouse at <server>:<port> did not answer within <wait_seconds>s` | 1 |
+| 51 | `could not read a version from '<version>'` | 1 |
+| 52 | `clickhouse <version> is below the minimum supported version 26.11` | 1 |
+| 53 | `cluster '<cluster>' is not defined on <server>:<port>` | 1 |
+| 54 | `only <live> of <want_hosts> hosts in cluster '<cluster>' answered within <wait_seconds>s; ON CLUSTER DDL would fail on the rest` | 1 |
+| 55 | `<policy_what> is defined on <policy_have> of <policy_want> hosts; every server's configuration must carry it (docs/configuration.md §3)` | 1 |
+| 56 | `the file ends in an unterminated statement` | 1 |
 
 ### Grammar boundaries
 

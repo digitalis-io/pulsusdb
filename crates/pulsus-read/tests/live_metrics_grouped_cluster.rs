@@ -146,6 +146,7 @@ fn cluster_ctx(db: &str) -> RenderCtx {
         profiles_hot_days: None,
         rollup_retention_days: Vec::new(),
         rollup_hot_days: Vec::new(),
+        cost: None,
     }
 }
 
@@ -247,14 +248,15 @@ const POINTS: i64 = 59;
 /// A result series' labels and its points, values as raw bit patterns.
 type Answer = Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>;
 
-fn answer_of(r: QueryResult) -> Answer {
-    let mut out: Answer = match r {
+fn answer_of(result: QueryResult) -> Answer {
+    let mut out: Answer = match result {
         QueryResult::Matrix(m) => m
             .into_iter()
-            .map(|s| {
+            .map(|series| {
                 (
-                    s.labels,
-                    s.points
+                    series.labels,
+                    series
+                        .points
                         .into_iter()
                         .map(|(t, v)| (t, v.to_bits()))
                         .collect(),
@@ -272,7 +274,8 @@ fn answer_of(r: QueryResult) -> Answer {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
-    n: u64,
+    #[serde(rename = "n")]
+    count: u64,
 }
 
 /// The pushed and unpushed routes answer the same thing over two shards.
@@ -283,8 +286,8 @@ async fn the_grouped_read_over_the_dist_tables_answers_what_the_shipped_route_do
     let client = init_clustered_db(&db).await;
 
     let now = now_ms();
-    let t = (now / 60_000) * 60_000;
-    let start = t - POINTS * 60_000;
+    let end = (now / 60_000) * 60_000;
+    let start = end - POINTS * 60_000;
     let bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
 
     let mut series = Vec::new();
@@ -303,12 +306,12 @@ async fn the_grouped_read_over_the_dist_tables_answers_what_the_shipped_route_do
             unix_milli: bucket,
             labels: serde_json::to_string(&labels).expect("labels json"),
         });
-        for k in 0..=POINTS {
+        for point in 0..=POINTS {
             samples.push(SeedSampleRow {
                 org_id: String::new(),
                 fingerprint: u128::from(fp),
-                unix_milli: start + k * 60_000,
-                value: fp as f64 + k as f64 * 0.5,
+                unix_milli: start + point * 60_000,
+                value: fp as f64 + point as f64 * 0.5,
             });
         }
     }
@@ -433,25 +436,25 @@ async fn the_grouped_read_over_the_dist_tables_answers_what_the_shipped_route_do
 
     let params = MetricQueryParams {
         start_ms: start,
-        end_ms: t,
+        end_ms: end,
         step_ms: 60_000,
         peer_view: None,
     };
     for op in ["max", "min", "count", "group"] {
         let query = format!("{op} by (status) ({METRIC})");
         let expr = parse(&query).expect("parse");
-        let (a, _) = pushed
+        let (on_server, _) = pushed
             .query(&no_tenant(), &expr, &params)
             .await
             .unwrap_or_else(|e| panic!("{query} (pushed, clustered): {e:?}"));
-        let (b, _) = unpushed
+        let (on_reader, _) = unpushed
             .query(&no_tenant(), &expr, &params)
             .await
             .unwrap_or_else(|e| panic!("{query} (unpushed, clustered): {e:?}"));
-        let (a, b) = (answer_of(a), answer_of(b));
-        assert_eq!(a.len(), 4, "{query}: four groups");
+        let (on_server, on_reader) = (answer_of(on_server), answer_of(on_reader));
+        assert_eq!(on_server.len(), 4, "{query}: four groups");
         assert_eq!(
-            a, b,
+            on_server, on_reader,
             "{query}: the pushed answer over the _dist tables differs from the shipped route's"
         );
     }
@@ -468,7 +471,7 @@ async fn count(client: &ChClient, sql: &str) -> u64 {
         .query_stream::<CountRow>(sql, &QuerySettings::new())
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    stream.next().await.expect("a row").expect("decode").n
+    stream.next().await.expect("a row").expect("decode").count
 }
 
 /// Issue #579, T7: shape A over the distributed tables, where every
@@ -495,8 +498,8 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
     const METRIC_579: &str = "pushed_rate_cluster";
     const SERIES_579: u64 = 8;
     let now = now_ms();
-    let t = (now / 60_000) * 60_000;
-    let start = t - POINTS * 60_000;
+    let end = (now / 60_000) * 60_000;
+    let start = end - POINTS * 60_000;
     let bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
 
     let mut series = Vec::new();
@@ -514,18 +517,18 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
         });
         // A counter with one reset, its samples alternating between the
         // two shards.
-        for k in 0..=(POINTS * 4) {
+        for point in 0..=(POINTS * 4) {
             let row = SeedSampleRow {
                 org_id: String::new(),
                 fingerprint: u128::from(fp),
-                unix_milli: start - 300_000 + k * 15_000 + (fp as i64) * 37,
-                value: if k < 120 {
-                    k as f64 * fp as f64
+                unix_milli: start - 300_000 + point * 15_000 + (fp as i64) * 37,
+                value: if point < 120 {
+                    point as f64 * fp as f64
                 } else {
-                    (k - 120) as f64
+                    (point - 120) as f64
                 },
             };
-            if k % 2 == 0 {
+            if point % 2 == 0 {
                 on_shard1.push(row);
             } else {
                 on_shard2.push(row);
@@ -589,7 +592,7 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
     .without_push();
     let params = MetricQueryParams {
         start_ms: start,
-        end_ms: t,
+        end_ms: end,
         step_ms: 60_000,
         peer_view: None,
     };
@@ -599,7 +602,7 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
         format!("max(irate({METRIC_579}[5m]))"),
     ] {
         let expr = parse(&query).expect("parse");
-        let (a, _, explain) = pushed
+        let (on_server, _, explain) = pushed
             .query_explained(&no_tenant(), &expr, &params)
             .await
             .unwrap_or_else(|e| panic!("{query} (pushed, clustered): {e:?}"));
@@ -611,14 +614,14 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
             "{query}: the push was not taken: {:?}",
             explain.stages
         );
-        let (b, _) = unpushed
+        let (on_reader, _) = unpushed
             .query(&no_tenant(), &expr, &params)
             .await
             .unwrap_or_else(|e| panic!("{query} (unpushed, clustered): {e:?}"));
-        let (a, b) = (answer_of(a), answer_of(b));
-        assert!(!a.is_empty(), "{query}: an answer");
+        let (on_server, on_reader) = (answer_of(on_server), answer_of(on_reader));
+        assert!(!on_server.is_empty(), "{query}: an answer");
         assert_eq!(
-            a, b,
+            on_server, on_reader,
             "{query}: the pushed answer over the _dist tables differs from the unpushed one"
         );
     }

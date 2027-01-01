@@ -1807,6 +1807,14 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-clickhouse --test live_external_tables
 
+      # Issue #1043: a bill source is registered once however two claimants,
+      # a lost answer and a server that does not copy meet, and every
+      # claimant is told which registration stands.
+      - name: CostQL sources claimed on three servers (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test costql_sources_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

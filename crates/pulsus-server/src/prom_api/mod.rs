@@ -35,6 +35,8 @@ mod error;
 mod handlers;
 pub(crate) mod params;
 
+pub(crate) use error::envelope_response;
+
 use axum::Router;
 use axum::routing::get;
 

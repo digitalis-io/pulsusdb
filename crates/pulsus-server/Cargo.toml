@@ -39,6 +39,7 @@ metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
+pulsus-costql = { path = "../pulsus-costql" }
 pulsus-logql = { path = "../pulsus-logql" }
 # M7-A5b-i: `prom_api/encode.rs`'s native-histogram wire encoder walks
 # `FloatHistogram::all_buckets` directly (the `MarshalHistogram` port) — a
