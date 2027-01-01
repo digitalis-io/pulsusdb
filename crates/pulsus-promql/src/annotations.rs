@@ -943,6 +943,14 @@ pub mod messages {
         format!("PromQL info: ignored histogram in {aggregation} aggregation")
     }
 
+    /// **Info** (issue #873): steps `compare` has no answer at, since its
+    /// first argument has a value no share can be taken of.
+    pub fn compare_needs_finite_values_info() -> String {
+        "PromQL info: compare() needs finite values of 0 or more in its first argument: steps \
+         with others have no answer"
+            .to_string()
+    }
+
     /// **Info** (M7-A5b-iii). Upstream `NewIncompatibleTypesInBinOpInfo`
     /// (`annotations.go:394-401`): a binary operator's operand TYPES don't
     /// support the requested op — a float/histogram or histogram/histogram

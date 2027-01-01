@@ -1773,6 +1773,8 @@ fn prepare_subqueries<N: Nodes>(
                 nodes,
             )
         }
+        // The database has worked out its arguments (issue #873).
+        PlanExpr::Compare { .. } => Ok(()),
         PlanExpr::Aggregate { expr, param, .. } => {
             if let Some(parameter) = param {
                 prepare_subqueries(
@@ -2461,6 +2463,8 @@ fn expr_may_annotate(expr: &PlanExpr) -> bool {
                 || expr_may_annotate(expr)
                 || param.as_deref().is_some_and(expr_may_annotate)
         }
+        // Its node's notes: histograms left out, steps without an answer.
+        PlanExpr::Compare { .. } => true,
         // FREE own shape (`aggregation.rs:741-810`, no `annos` param),
         // recurse into `expr`.
         PlanExpr::CountValues { expr, .. } => expr_may_annotate(expr),
@@ -2483,6 +2487,29 @@ fn expr_may_annotate(expr: &PlanExpr) -> bool {
         // `base`.
         PlanExpr::Info { base, .. } => expr_may_annotate(base),
     }
+}
+
+/// The vector at `t_ms` of a node the database answered, its notes taken.
+fn pushed_vector(
+    node: &PushedNode,
+    t_ms: i64,
+    caches: &EvalCaches,
+) -> Result<Vec<InstantSample>, PromqlError> {
+    let vector = node.vector_at(t_ms, &mut caches.node_cursors.borrow_mut());
+    let Some(vector) = vector else {
+        return Err(PromqlError::Unsupported {
+            construct: format!(
+                "a pushed aggregate read at {t_ms}, which is not a point of its grid"
+            ),
+        });
+    };
+    if !node.annotations.is_empty() {
+        caches
+            .annotations
+            .borrow_mut()
+            .merge(node.annotations.clone());
+    }
+    Ok(vector)
 }
 
 /// [`expr_may_annotate`]'s [`RangeSource`] half: a bare selector is
@@ -2775,6 +2802,7 @@ fn prepare_step_invariant<N: Nodes>(
                 nodes,
             )
         }
+        PlanExpr::Compare { .. } => Ok(()),
         // The param (when present) is deliberately NOT walked — see the
         // doc comment.
         PlanExpr::Aggregate { expr, .. } | PlanExpr::CountValues { expr, .. } => {
@@ -4645,6 +4673,15 @@ fn eval_step<N: Nodes>(
             Ok(StepValue::Vector(out))
         }
 
+        // Issue #873: only the database compares, and a request it cannot
+        // compare for is refused before it is read.
+        PlanExpr::Compare { self_pos, .. } => match data.pushed(*self_pos, t_ms) {
+            Some(node) => pushed_vector(node, t_ms, caches).map(StepValue::Vector),
+            None => Err(PromqlError::Unsupported {
+                construct: "compare() that the database has not worked out".to_string(),
+            }),
+        },
+
         PlanExpr::Aggregate {
             op,
             // `input`, not `expr`: the arm needs the AGGREGATE node's own
@@ -4661,20 +4698,7 @@ fn eval_step<N: Nodes>(
             // vector at this step is the answer, and nothing below it is
             // evaluated — the fetch layer read no sample for its selector.
             if let Some(node) = data.pushed(*self_pos, t_ms) {
-                let vector = node.vector_at(t_ms, &mut caches.node_cursors.borrow_mut());
-                let Some(vector) = vector else {
-                    return Err(PromqlError::Unsupported {
-                        construct: format!(
-                            "a pushed aggregate read at {t_ms}, which is not a point of its grid"
-                        ),
-                    });
-                };
-                if !node.annotations.is_empty() {
-                    caches
-                        .annotations
-                        .borrow_mut()
-                        .merge(node.annotations.clone());
-                }
+                let vector = pushed_vector(node, t_ms, caches)?;
                 // Issue #989 step P6b: the kept results of a pick, put in
                 // the order the evaluator gives them.
                 if let Some(kept) = node.kept() {

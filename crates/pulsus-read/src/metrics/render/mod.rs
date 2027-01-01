@@ -7,6 +7,7 @@
 pub mod grouped;
 pub mod last;
 pub mod names;
+pub mod promql_compare;
 pub mod routed;
 pub mod sample;
 pub mod series;
@@ -588,8 +589,22 @@ pub(in crate::metrics) fn continuation_entry(position: usize, then: Then) -> Opt
 /// An aggregate's statement, written from its stages (issue #989 step P8a).
 /// Each leaf's side names the table its text reads and the table sent with it.
 pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>) -> Statement {
+    over_leaves(cq, &sql.leaves, stages::fold_statement(sql))
+}
+
+/// A comparison's statement (issue #873), its series sent beside it as an
+/// aggregate's are.
+pub(in crate::metrics) fn compare(
+    cq: &CompiledQuery<'_>,
+    sql: &promql_compare::CompareSql<'_>,
+) -> Statement {
+    over_leaves(cq, &sql.leaves, sql.statement())
+}
+
+/// A statement written from the stages over `leaves`: a table sent for each.
+fn over_leaves(cq: &CompiledQuery<'_>, leaves: &stages::LeavesSql<'_>, text: String) -> Statement {
     let table = |name| Form::Table { name };
-    let mut lists = sql.lists().map(table);
+    let mut lists = leaves.lists().map(table);
     let first = lists.next().expect("a leaf");
     let forms = match lists.count() {
         0 => Forms::One(first),
@@ -598,9 +613,9 @@ pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>
     built(
         cq,
         Statement::new(
-            stages::fold_statement(sql),
+            text,
             Facts::given(Some(ChargeRule::Runs), forms, LabelSource::List)
-                .computing(sql.leaves().filter_map(|side| side.value.windowed())),
+                .computing(leaves.each().filter_map(|side| side.value.windowed())),
         ),
     )
 }
@@ -904,25 +919,28 @@ mod tests {
         // Issue #989 step P8a: an aggregate's statement, its series read from
         // the table sent beside it.
         let folded = stages::FoldSql {
-            grid: grid(),
-            side: grouped::SideSql {
-                tenant: &case_tenant,
-                samples_table: "s",
-                table: names::TableName::Lhs,
-                value: LeafValue::Window(PushedRangeFn::Rate),
-                range_ms: 300_000,
-                scale: None,
+            leaves: stages::LeavesSql {
                 grid: grid(),
-                window: (1_000, 2_000),
-                level: None,
+                side: grouped::SideSql {
+                    tenant: &case_tenant,
+                    samples_table: "s",
+                    table: names::TableName::Lhs,
+                    value: LeafValue::Window(PushedRangeFn::Rate),
+                    range_ms: 300_000,
+                    scale: None,
+                    grid: grid(),
+                    window: (1_000, 2_000),
+                    level: None,
+                },
+                on_histogram: OnHistogram::ReadIn,
+                hist_samples_table: "h",
+                built: None,
+                others: vec![],
             },
             pair: None,
             op: OverGroup::Fold(RangeAggOp::Sum),
             steps: &ScalarSteps::NONE,
-            on_histogram: OnHistogram::ReadIn,
-            hist_samples_table: "h",
             hist_parts: None,
-            built: None,
         };
         row(
             "fold",
@@ -943,9 +961,13 @@ mod tests {
             let stmt = fold(
                 &cq,
                 &stages::FoldSql {
-                    side: grouped::SideSql {
-                        table: name,
-                        ..folded.side
+                    leaves: stages::LeavesSql {
+                        side: grouped::SideSql {
+                            table: name,
+                            ..folded.leaves.side
+                        },
+                        others: vec![],
+                        ..folded.leaves
                     },
                     pair: None,
                     ..folded
@@ -979,15 +1001,18 @@ mod tests {
         let own_leaf = grouped::SideSql {
             table: second,
             level: Some(level),
-            ..folded.side
+            ..folded.leaves.side
         };
         for (name, leaf, forms) in [
             ("pair of one read", None, one(sent(first))),
             ("pair of two reads", Some(own_leaf), Forms::Tables(2)),
         ] {
             let paired = stages::FoldSql {
-                pair: Some(stages::PairSql {
+                leaves: stages::LeavesSql {
                     others: leaf.into_iter().collect(),
+                    ..folded.leaves
+                },
+                pair: Some(stages::PairSql {
                     inputs: vec![&ScalarSteps::NONE; 2],
                     result: Combined::for_test(
                         JoinOp::of(pulsus_promql::BinOp::Add).expect("a pushed operator"),
@@ -1515,15 +1540,18 @@ mod tests {
                         level,
                     };
                     stages::FoldSql {
-                        grid,
-                        side,
+                        leaves: stages::LeavesSql {
+                            grid,
+                            side,
+                            on_histogram: OnHistogram::ReadIn,
+                            hist_samples_table: hists,
+                            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+                            others: vec![],
+                        },
                         pair: None,
                         op: OverGroup::Fold(op),
                         steps: &ScalarSteps::NONE,
-                        on_histogram: OnHistogram::ReadIn,
-                        hist_samples_table: hists,
                         hist_parts: None,
-                        built: BuiltLeaves::of_sides(grid, &[Some(side)]),
                     }
                 };
                 let nameless_ids =
@@ -1622,6 +1650,10 @@ mod tests {
                                 fold(
                                     &cq,
                                     &stages::FoldSql {
+                                        leaves: stages::LeavesSql {
+                                            others: vec![],
+                                            ..fold_sql(op, value, None).leaves
+                                        },
                                         hist_parts: parts,
                                         ..fold_sql(op, value, None)
                                     },
@@ -1668,15 +1700,19 @@ mod tests {
                                 let one = fold_sql(RangeAggOp::Sum, value, Some(level()));
                                 let side = grouped::SideSql {
                                     grid: Grid { one_window, ..grid },
-                                    ..one.side
+                                    ..one.leaves.side
                                 };
                                 put(
                                     format!("fold level {bn} {fname} {value:?} {cn}"),
                                     fold(
                                         &cq,
                                         &stages::FoldSql {
-                                            side,
-                                            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+                                            leaves: stages::LeavesSql {
+                                                side,
+                                                built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+                                                others: vec![],
+                                                ..one.leaves
+                                            },
                                             hist_parts: parts.as_deref(),
                                             ..one
                                         },
@@ -1705,10 +1741,11 @@ mod tests {
                             let second = second.map(|level| grouped::SideSql {
                                 table: names::TableName::Rhs,
                                 level,
-                                ..one.side
+                                ..one.leaves.side
                             });
-                            let built = BuiltLeaves::of_sides(grid, &[Some(one.side), second]);
-                            let own: Vec<String> = [Some(one.side), second]
+                            let built =
+                                BuiltLeaves::of_sides(grid, &[Some(one.leaves.side), second]);
+                            let own: Vec<String> = [Some(one.leaves.side), second]
                                 .into_iter()
                                 .flatten()
                                 .filter(|side| side.level.is_some())
@@ -1736,8 +1773,12 @@ mod tests {
                                                 fold(
                                                     &cq,
                                                     &stages::FoldSql {
-                                                        pair: Some(stages::PairSql {
+                                                        leaves: stages::LeavesSql {
+                                                            built,
                                                             others: second.into_iter().collect(),
+                                                            ..one.leaves
+                                                        },
+                                                        pair: Some(stages::PairSql {
                                                             inputs: vec![&ScalarSteps::NONE; 2],
                                                             result: Combined::for_test(
                                                                 JoinOp::of(bin)
@@ -1752,7 +1793,6 @@ mod tests {
                                                             leads_apart: None,
                                                         }),
                                                         hist_parts: parts.as_deref(),
-                                                        built,
                                                         ..one
                                                     },
                                                 ),
@@ -2738,6 +2778,13 @@ mod tests {
     fn t63b_4_text_functions_outside_render_are_not_writers() {
         const NO: &[(&str, &str)] = &[
             ("charge.rs", "sendable"),
+            // Issue #873: PromQL's names, for a refusal and for explain.
+            ("compile.rs", "spelled"),
+            ("promql_compare.rs", "of_histograms"),
+            ("promql_compare.rs", "stages"),
+            ("promql_compare.rs", "not_over"),
+            ("promql_compare.rs", "declined"),
+            ("promql_compare.rs", "unread_selector"),
             ("compile.rs", "stage_names"),
             ("compile.rs", "stage_name"),
             ("compile.rs", "range_fn_name"),

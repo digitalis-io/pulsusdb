@@ -482,7 +482,7 @@ mod walker {
     }
 
     /// Every child expression, including the one reachable only through a
-    /// sub-query source. **No default arm**: a 30th `PlanExpr` variant
+    /// sub-query source. **No default arm**: a 31st `PlanExpr` variant
     /// fails to compile here.
     fn kids(e: &PlanExpr) -> Vec<&PlanExpr> {
         fn sub(source: &RangeSource) -> Vec<&PlanExpr> {
@@ -533,6 +533,7 @@ mod walker {
                 v
             }
             PlanExpr::CountValues { expr, .. } => vec![expr.as_ref()],
+            PlanExpr::Compare { first, second, .. } => vec![first.as_ref(), second.as_ref()],
             PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => {
                 vec![lhs.as_ref(), rhs.as_ref()]
             }
@@ -561,6 +562,7 @@ mod walker {
             }
             PlanExpr::AbsentOverTime { .. } => "AbsentOverTime".to_string(),
             PlanExpr::Absent { .. } => "Absent".to_string(),
+            PlanExpr::Compare { .. } => "Compare".to_string(),
             PlanExpr::Sort { .. } => "Sort".to_string(),
             PlanExpr::SortByLabel { .. } => "SortByLabel".to_string(),
             PlanExpr::LabelReplace { .. } => "LabelReplace".to_string(),

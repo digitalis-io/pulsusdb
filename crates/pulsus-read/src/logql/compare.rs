@@ -26,7 +26,7 @@ use super::predicate::{CheckedFragment, line_filter, sliding_cover};
 use super::rows::CompareRow;
 use super::sql::{LOGFMT_PAIRS_SETTING, UNWRAP_PARSER_SETTING};
 use super::window::ensure_grid_resolution;
-use crate::compare::{VALUE_ORDER, gap, kept_values};
+use crate::compare::{META_TYPE, SIDES, gap, ranked};
 use crate::metrics::TenantSql;
 use crate::querytext::ensure_len_fits;
 
@@ -163,8 +163,11 @@ pub(in crate::logql) fn plan_compare(
     })
 }
 
-/// How far to the right the rows stand in the statement.
-const ROWS_MARGIN: usize = 12;
+/// How far to the right the shares stand in what ranks them, that in the
+/// statement, and the rows in all.
+const SHARES_MARGIN: usize = 6;
+const RANKED_MARGIN: usize = 2;
+const ROWS_MARGIN: usize = RANKED_MARGIN + SHARES_MARGIN + 8;
 
 /// The line before the rows that a step is made around.
 fn opening(step: &RowStep) -> String {
@@ -260,11 +263,36 @@ impl ComparePlan {
         let (lo, hi) = self.cover.as_ref()?;
         let org = tenant.sql_literal();
         let streams = &self.scan.streams_table;
-        let rows = indented(&self.steps_over(&self.lines(&org, lo, hi)), ROWS_MARGIN);
+        let rows = indented(
+            &self.steps_over(&self.lines(&org, lo, hi)),
+            ROWS_MARGIN - RANKED_MARGIN - SHARES_MARGIN,
+        );
         let gap = gap(
             "all_ns / sumIf(all_ns, label = '') OVER ()",
             "all_no / sumIf(all_no, label = '') OVER ()",
         );
+        let shares = format!(
+            "\
+SELECT label, value, cells, if(label = '', 2, {gap}) AS gap
+FROM (
+  SELECT label, value, groupArray((lo, hi, ns, no)) AS cells, sum(ns * (hi + 1 - lo)) AS all_ns, sum(no * (hi + 1 - lo)) AS all_no
+  FROM (
+    SELECT lo, hi, told.1 AS label, told.2 AS value, countIf(sel) AS ns, countIf(NOT sel) AS no
+    FROM (
+      SELECT lo, hi, {chosen} AS sel, arrayPushFront(arrayFilter(pair -> pair.1 != '' AND pair.2 != '', labels), ('', '')) AS every
+      FROM (
+{rows}
+      )
+    ) ARRAY JOIN every AS told
+    WHERE hi >= lo
+    GROUP BY lo, hi, label, value
+  )
+  GROUP BY label, value
+)",
+            chosen = self.chosen,
+        );
+        let shares = indented(&shares, SHARES_MARGIN);
+        let kept = ranked(&shares, "label", "label, value", None);
         let sql = format!(
             "\
 WITH streams AS (
@@ -275,33 +303,13 @@ WITH streams AS (
   GROUP BY fingerprint)
 SELECT place, label, value, gi, sum(cell.3) AS selected, sum(cell.4) AS others
 FROM (
-  SELECT row_number() OVER (ORDER BY {VALUE_ORDER}) - 1 AS place, label, value, cells
-  FROM (
-    SELECT label, value, cells, if(label = '', 2, {gap}) AS gap
-    FROM (
-      SELECT label, value, groupArray((lo, hi, ns, no)) AS cells, sum(ns * (hi + 1 - lo)) AS all_ns, sum(no * (hi + 1 - lo)) AS all_no
-      FROM (
-        SELECT lo, hi, told.1 AS label, told.2 AS value, countIf(sel) AS ns, countIf(NOT sel) AS no
-        FROM (
-          SELECT lo, hi, {chosen} AS sel, arrayPushFront(arrayFilter(pair -> pair.1 != '' AND pair.2 != '', labels), ('', '')) AS every
-          FROM (
-{rows}
-          )
-        ) ARRAY JOIN every AS told
-        WHERE hi >= lo
-        GROUP BY lo, hi, label, value
-      )
-      GROUP BY label, value
-    )
-  )
 {kept}
 ) ARRAY JOIN cells AS cell
 ARRAY JOIN range(cell.1, cell.2 + 1) AS gi
 GROUP BY place, label, value, gi
 ORDER BY place, gi",
             matching = indented(&self.scan.stage1_sql, 4),
-            chosen = self.chosen,
-            kept = indented(&kept_values(), 2),
+            kept = indented(&kept, RANKED_MARGIN),
         );
         Some(if self.settings.is_empty() {
             sql
@@ -396,10 +404,6 @@ struct Total {
     others: u64,
 }
 
-/// The two sides in the order of their series, by the value of
-/// `__meta_type`.
-const SIDES: [&str; 2] = ["selection", "baseline"];
-
 impl CompareFold {
     pub(in crate::logql) fn new(plan: &ComparePlan) -> CompareFold {
         CompareFold {
@@ -446,7 +450,7 @@ impl CompareFold {
     /// A series of the row's value, with the share 0 at every step.
     fn absent_everywhere(&self, side: &str, row: &CompareRow) -> MatrixSeries {
         let mut labels = vec![
-            ("__meta_type".to_string(), side.to_string()),
+            (META_TYPE.to_string(), side.to_string()),
             (row.label.clone(), row.value.clone()),
         ];
         labels.sort();
@@ -681,10 +685,10 @@ mod tests {
         assert!((cap * 97 / 100..cap).contains(&written), "{written} bytes");
         // For the stage at depth `d`, counted from the outermost: a line of
         // 83 bytes and one of 1, each with its line break and a margin of
-        // 12 + 2d. Over 2,100 stages 2,100 * (86 + 24) + 4 * 2,203,950.
+        // 16 + 2d. Over 2,100 stages 2,100 * (86 + 32) + 4 * 2,203,950.
         let refused = statement_of(&many(2_100)).expect_err("2,100 stages do not fit");
         assert!(
-            refused.contains("rendered query text is 9046800 bytes"),
+            refused.contains("rendered query text is 9063600 bytes"),
             "{refused}"
         );
     }
@@ -710,43 +714,47 @@ mod tests {
                   GROUP BY fingerprint)
                 SELECT place, label, value, gi, sum(cell.3) AS selected, sum(cell.4) AS others
                 FROM (
-                  SELECT row_number() OVER (ORDER BY gap DESC, label, value) - 1 AS place, label, value, cells
-                  FROM (
-                    SELECT label, value, cells, if(label = '', 2, round(abs(all_ns / sumIf(all_ns, label = '') OVER () - all_no / sumIf(all_no, label = '') OVER ()), 9)) AS gap
+                  SELECT * FROM (
+                    SELECT *, row_number() OVER (ORDER BY gap DESC, label, value) - 1 AS place
                     FROM (
-                      SELECT label, value, groupArray((lo, hi, ns, no)) AS cells, sum(ns * (hi + 1 - lo)) AS all_ns, sum(no * (hi + 1 - lo)) AS all_no
-                      FROM (
-                        SELECT lo, hi, told.1 AS label, told.2 AS value, countIf(sel) AS ns, countIf(NOT sel) AS no
+                      SELECT * FROM (
+                        SELECT label, value, cells, if(label = '', 2, round(abs(all_ns / sumIf(all_ns, label = '') OVER () - all_no / sumIf(all_no, label = '') OVER ()), 9)) AS gap
                         FROM (
-                          SELECT lo, hi, (labels.2[indexOf(labels.1, 'level')] = 'error') AS sel, arrayPushFront(arrayFilter(pair -> pair.1 != '' AND pair.2 != '', labels), ('', '')) AS every
+                          SELECT label, value, groupArray((lo, hi, ns, no)) AS cells, sum(ns * (hi + 1 - lo)) AS all_ns, sum(no * (hi + 1 - lo)) AS all_no
                           FROM (
-                            SELECT lo, hi, arrayMap(pair -> (if(has(stream.1, pair.1), pair.1 || '_extracted', pair.1), pair.2), metadata) AS meta,
-                              arrayConcat(arrayFilter(pair -> NOT has(meta.1, pair.1), stream), arrayFilter((pair, nth) -> nth = 1, meta, arrayReverse(arrayEnumerateUniq(arrayReverse(meta.1))))) AS labels, '' AS err
+                            SELECT lo, hi, told.1 AS label, told.2 AS value, countIf(sel) AS ns, countIf(NOT sel) AS no
                             FROM (
-                              SELECT fingerprint, toUInt32(0) AS lo, toUInt32(0) AS hi, JSONExtractKeysAndValues(structured_metadata, 'String') AS metadata
-                              FROM log_samples
-                              WHERE org_id = '' AND (service, fingerprint) GLOBAL IN (
-                                  SELECT service, fingerprint FROM log_streams WHERE org_id = '' AND fingerprint GLOBAL IN (
-                                    SELECT fingerprint
-                                    FROM log_streams_idx
-                                    WHERE org_id = '' AND month = '2025-12-01'
-                                      AND ((key = 'service' AND val = 'checkout'))
-                                    GROUP BY fingerprint
-                                    HAVING uniqExact(key, val) = 1))
-                                AND timestamp_ns > 1767190800000000000 AND timestamp_ns <= 1767191400000000000
-                            ) AS line GLOBAL INNER JOIN streams USING (fingerprint)
+                              SELECT lo, hi, (labels.2[indexOf(labels.1, 'level')] = 'error') AS sel, arrayPushFront(arrayFilter(pair -> pair.1 != '' AND pair.2 != '', labels), ('', '')) AS every
+                              FROM (
+                                SELECT lo, hi, arrayMap(pair -> (if(has(stream.1, pair.1), pair.1 || '_extracted', pair.1), pair.2), metadata) AS meta,
+                                  arrayConcat(arrayFilter(pair -> NOT has(meta.1, pair.1), stream), arrayFilter((pair, nth) -> nth = 1, meta, arrayReverse(arrayEnumerateUniq(arrayReverse(meta.1))))) AS labels, '' AS err
+                                FROM (
+                                  SELECT fingerprint, toUInt32(0) AS lo, toUInt32(0) AS hi, JSONExtractKeysAndValues(structured_metadata, 'String') AS metadata
+                                  FROM log_samples
+                                  WHERE org_id = '' AND (service, fingerprint) GLOBAL IN (
+                                      SELECT service, fingerprint FROM log_streams WHERE org_id = '' AND fingerprint GLOBAL IN (
+                                        SELECT fingerprint
+                                        FROM log_streams_idx
+                                        WHERE org_id = '' AND month = '2025-12-01'
+                                          AND ((key = 'service' AND val = 'checkout'))
+                                        GROUP BY fingerprint
+                                        HAVING uniqExact(key, val) = 1))
+                                    AND timestamp_ns > 1767190800000000000 AND timestamp_ns <= 1767191400000000000
+                                ) AS line GLOBAL INNER JOIN streams USING (fingerprint)
+                              )
+                            ) ARRAY JOIN every AS told
+                            WHERE hi >= lo
+                            GROUP BY lo, hi, label, value
                           )
-                        ) ARRAY JOIN every AS told
-                        WHERE hi >= lo
-                        GROUP BY lo, hi, label, value
+                          GROUP BY label, value
+                        )
                       )
-                      GROUP BY label, value
+                      WHERE gap >= 0.01
+                      ORDER BY gap DESC, label, value
+                      LIMIT 10 BY label
                     )
                   )
-                  WHERE gap >= 0.01
-                  ORDER BY gap DESC, label, value
-                  LIMIT 10 BY label
-                  LIMIT 101
+                  WHERE place <= 100
                 ) ARRAY JOIN cells AS cell
                 ARRAY JOIN range(cell.1, cell.2 + 1) AS gi
                 GROUP BY place, label, value, gi

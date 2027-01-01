@@ -98,6 +98,7 @@ pub mod labels;
 pub mod matcher;
 mod pair_table;
 pub mod promql_cache_peer;
+mod promql_compare;
 mod promql_label_index;
 pub mod promql_label_peer;
 pub mod promql_recent;
@@ -438,7 +439,8 @@ mod tests {
                 let both = body.contains(&format!("{read_name}.from()"))
                     && body.contains(&format!("{read_name}.org()"));
                 let whole = body.contains(&format!("hist_n({read_name},"))
-                    || body.contains(&format!("hist_n({read_name})"));
+                    || body.contains(&format!("hist_n({read_name})"))
+                    || body.contains(&format!("hist_counts({read_name},"));
                 if !both && !whole {
                     failures.push(format!(
                         "(d) {name}: `{read_name}` does not write both its `from()` and `org()`"

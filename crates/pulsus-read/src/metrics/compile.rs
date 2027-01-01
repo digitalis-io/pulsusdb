@@ -213,7 +213,7 @@ pub enum PqlLink {
     Node(NodeKind),
 }
 
-/// One link per plan-tree variant that can sit on a chain — 24 of the
+/// One link per plan-tree variant that can sit on a chain — 25 of the
 /// planner's 29.
 ///
 /// The five that are not here: `Selector` is the chain ROOT and becomes
@@ -230,6 +230,7 @@ pub enum NodeKind {
     OverTimeParam(OverTimeParamFn),
     AbsentOverTime,
     Absent,
+    Compare,
     Sort,
     SortByLabel,
     LabelReplace,
@@ -271,7 +272,7 @@ impl Lang for Pql {
     type Err = ReadError;
 
     /// The ONE exhaustive match over the chain-link type. **No `_` arm**:
-    /// a 25th [`NodeKind`] fails to compile here.
+    /// a 26th [`NodeKind`] fails to compile here.
     fn lower_of(stage: &PqlLink) -> &'static dyn Lower<Pql> {
         match stage {
             PqlLink::Select(_) => &SELECT,
@@ -282,6 +283,7 @@ impl Lang for Pql {
                 | NodeKind::OverTimeParam(_)
                 | NodeKind::AbsentOverTime
                 | NodeKind::Absent
+                | NodeKind::Compare
                 | NodeKind::Sort
                 | NodeKind::SortByLabel
                 | NodeKind::LabelReplace
@@ -407,7 +409,7 @@ impl Lower<Pql> for NodeLower {
         Ok(rel)
     }
 
-    /// **The identity, for every one of the 24.** No link rewrites a
+    /// **The identity, for every one of the 25.** No link rewrites a
     /// column's provenance, because no label name is in the column set:
     /// `cols` holds `fingerprint`, `unix_milli` and `value`, and a PromQL
     /// group key is a label. Asserted row by row rather than assumed —
@@ -876,6 +878,7 @@ fn direct_owner(expr: &PlanExpr) -> Owner {
         },
         PlanExpr::Info { info_selector, .. } => Owner::One(*info_selector),
         PlanExpr::Absent { .. }
+        | PlanExpr::Compare { .. }
         | PlanExpr::Sort { .. }
         | PlanExpr::SortByLabel { .. }
         | PlanExpr::LabelReplace { .. }
@@ -900,6 +903,14 @@ fn direct_owner(expr: &PlanExpr) -> Owner {
     }
 }
 
+/// The selector `expr` itself reads, not one further in.
+pub(super) fn own_selector(expr: &PlanExpr) -> Option<SelectorId> {
+    match direct_owner(expr) {
+        Owner::One(id) => Some(id),
+        Owner::None | Owner::Many => None,
+    }
+}
+
 /// The link a plan-tree node becomes, or `None` for the five variants
 /// that are on no chain. **No `_` arm.**
 fn node_kind(expr: &PlanExpr) -> Option<NodeKind> {
@@ -910,6 +921,7 @@ fn node_kind(expr: &PlanExpr) -> Option<NodeKind> {
         PlanExpr::OverTimeParam { func, .. } => NodeKind::OverTimeParam(*func),
         PlanExpr::AbsentOverTime { .. } => NodeKind::AbsentOverTime,
         PlanExpr::Absent { .. } => NodeKind::Absent,
+        PlanExpr::Compare { .. } => NodeKind::Compare,
         PlanExpr::Sort { .. } => NodeKind::Sort,
         PlanExpr::SortByLabel { .. } => NodeKind::SortByLabel,
         PlanExpr::LabelReplace { .. } => NodeKind::LabelReplace,
@@ -968,6 +980,7 @@ fn stage_name(link: &PqlLink) -> String {
             NodeKind::OverTimeParam(f) => format!("OverTimeParam({})", over_time_param_name(*f)),
             NodeKind::AbsentOverTime => "AbsentOverTime".to_string(),
             NodeKind::Absent => "Absent".to_string(),
+            NodeKind::Compare => "Compare".to_string(),
             NodeKind::Sort => "Sort".to_string(),
             NodeKind::SortByLabel => "SortByLabel".to_string(),
             NodeKind::LabelReplace => "LabelReplace".to_string(),
@@ -1121,6 +1134,69 @@ fn math_fn_name(func: MathFn) -> &'static str {
     }
 }
 
+/// What `node` is called in a refusal: a function or an aggregation by its
+/// name, an operator as the query has it. **No `_` arm.**
+pub(super) fn spelled(node: &PlanExpr) -> String {
+    let operator = |written: &str| format!("\"{written}\" between two vectors");
+    let call = |name: &str| format!("{name}()");
+    let descending = |name: &str, descending: bool| match descending {
+        true => format!("{name}_desc()"),
+        false => format!("{name}()"),
+    };
+    match node {
+        PlanExpr::Binary {
+            op,
+            scalar_operand: true,
+            ..
+        } => format!("\"{}\" with a number", op.item_type_str()),
+        PlanExpr::Binary { op, .. } => operator(op.item_type_str()),
+        PlanExpr::SetOp { op, .. } => operator(set_op_name(*op)),
+        PlanExpr::Aggregate { op, .. } => call(agg_op_name(*op)),
+        PlanExpr::CountValues { .. } => call("count_values"),
+        PlanExpr::Compare { .. } => call("compare"),
+        PlanExpr::RangeFn { func, .. } => call(range_fn_name(*func)),
+        PlanExpr::OverTime { func, .. } => match func {
+            OverTimeFn::Idelta | OverTimeFn::Resets | OverTimeFn::Changes | OverTimeFn::Deriv => {
+                call(over_time_name(*func))
+            }
+            _ => format!("{}_over_time()", over_time_name(*func)),
+        },
+        PlanExpr::OverTimeParam { func, .. } => match func {
+            OverTimeParamFn::Quantile => call("quantile_over_time"),
+            OverTimeParamFn::PredictLinear | OverTimeParamFn::DoubleExpSmoothing => {
+                call(over_time_param_name(*func))
+            }
+        },
+        PlanExpr::AbsentOverTime { .. } => call("absent_over_time"),
+        PlanExpr::Absent { .. } => call("absent"),
+        PlanExpr::Sort {
+            descending: down, ..
+        } => descending("sort", *down),
+        PlanExpr::SortByLabel {
+            descending: down, ..
+        } => descending("sort_by_label", *down),
+        PlanExpr::LabelReplace { .. } => call("label_replace"),
+        PlanExpr::LabelJoin { .. } => call("label_join"),
+        PlanExpr::HistogramQuantile { .. } => call("histogram_quantile"),
+        PlanExpr::HistogramQuantiles { .. } => call("histogram_quantiles"),
+        PlanExpr::HistogramAccessor { func, .. } => {
+            format!("histogram_{}()", histogram_accessor_name(*func))
+        }
+        PlanExpr::HistogramFraction { .. } => call("histogram_fraction"),
+        PlanExpr::MathFn { func, .. } => call(math_fn_name(*func)),
+        PlanExpr::ScalarFn { func, .. } => call(scalar_fn_name(*func)),
+        PlanExpr::DateFn { func, .. } => call(date_fn_name(*func)),
+        PlanExpr::Timestamp { .. } => call("timestamp"),
+        PlanExpr::Info { .. } => call("info"),
+        PlanExpr::ScalarOf { .. } => call("scalar"),
+        PlanExpr::VectorOf { .. } => call("vector"),
+        PlanExpr::Time => call("time"),
+        PlanExpr::Selector(_) | PlanExpr::RangeVector { .. } => "a metric".to_string(),
+        PlanExpr::Scalar(_) => "a number".to_string(),
+        PlanExpr::StringLiteral(_) => "a string".to_string(),
+    }
+}
+
 fn scalar_fn_name(func: ScalarFn) -> &'static str {
     match func {
         ScalarFn::Pi => "pi",
@@ -1265,7 +1341,7 @@ mod tests {
         pulsus_promql::plan(&parse(query).expect("parse"), plan_params()).expect("plan")
     }
 
-    /// Every one of the 24 `NodeKind`s, each carrying a payload where it
+    /// Every one of the 25 `NodeKind`s, each carrying a payload where it
     /// has one — the rows of the residual-state-effect gate.
     fn every_node_kind() -> Vec<NodeKind> {
         vec![
@@ -1275,6 +1351,7 @@ mod tests {
             NodeKind::OverTimeParam(OverTimeParamFn::Quantile),
             NodeKind::AbsentOverTime,
             NodeKind::Absent,
+            NodeKind::Compare,
             NodeKind::Sort,
             NodeKind::SortByLabel,
             NodeKind::LabelReplace,
@@ -1458,7 +1535,7 @@ mod tests {
     /// Criterion 4: **every link's residual state effect is asserted, not
     /// assumed.**
     ///
-    /// 25 rows — one per `NodeKind` plus one for `Select` — every one
+    /// 26 rows — one per `NodeKind` plus one for `Select` — every one
     /// `has_effect: false`, with two differing seeds each, so a row
     /// cannot be satisfied by an implementation that assigns a field
     /// where the row says it preserves one.
@@ -1494,8 +1571,8 @@ mod tests {
             effect_is_constant: false,
             has_effect: false,
         }));
-        assert_eq!(rows.len(), 25, "one row per link kind, plus Select");
-        assert_every_residual_state_effect::<Pql>(&rows, 25);
+        assert_eq!(rows.len(), 26, "one row per link kind, plus Select");
+        assert_every_residual_state_effect::<Pql>(&rows, 26);
     }
 
     /// Criterion 6: the request bounds **saturate rather than overflow**.

@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 
-use super::super::grouped::{LeafValue, OnHistogram, RangeAggOp};
+use super::super::grouped::{LeafValue, OnHistogram, RangeAggOp, ScalarSteps};
 use super::grouped::{
     BuiltCut, Members, STALE_NAN_DECIMAL, SideSql, Stepped, built_point_sql, number_before_nan,
     number_of_members, range_agg_expression, range_window, stepped, values_in_order,
@@ -23,7 +23,9 @@ use super::grouped::{
 use super::names::{Col, Set, member};
 use super::routed::last_events;
 use super::sample;
-use super::stages::{Facts, FoldSql, NODE_HISTOGRAMS, Points, by_step, on_grid, sent};
+use super::stages::{
+    Facts, FoldSql, Histograms, LeavesSql, Points, ToldAt, by_step, on_grid, sent,
+};
 use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
 
 /// The step of what is gathered of a group's only series: past every grid's.
@@ -69,7 +71,7 @@ struct Readings {
     built: Option<String>,
 }
 
-fn readings(fold: &FoldSql<'_>, side: &SideSql<'_>) -> Readings {
+fn readings(reads: &LeavesSql<'_>, side: &SideSql<'_>, histograms: &Histograms) -> Readings {
     let told = Tells::of(side);
     let lit = TenantLit::of(side.tenant);
     if let Some(level) = &side.level {
@@ -116,11 +118,11 @@ ARRAY JOIN {points} AS p{until}",
     let (lo, hi) = range_window(side.grid, side.range_ms);
     let window = sample::window_predicate(lo, hi);
     let samples = table_read(side.samples_table, None, &lit);
-    let hist = table_read(fold.hist_samples_table, None, &lit);
+    let hist = table_read(reads.hist_samples_table, None, &lit);
     // Where another leaf's histograms were counted first and there are some,
     // the node is read again.
-    let unmet = fold
-        .unmet()
+    let unmet = histograms
+        .unmet
         .map_or_else(String::new, |unmet| format!(" AND {unmet}"));
     Readings {
         rows: sql_text(format_args!(
@@ -280,7 +282,7 @@ struct Fact {
 impl Fact {
     /// A level's built point, by its run rows; read raw, that the reading at
     /// a step is a native histogram, but where one counts as a reading.
-    fn of(readings: &Readings, on_histogram: OnHistogram) -> Option<Self> {
+    fn of(readings: &Readings, on_histogram: OnHistogram, told_at: &ToldAt) -> Option<Self> {
         if readings.built.is_some() {
             Some(Fact {
                 row: "sn = 0",
@@ -290,7 +292,7 @@ impl Fact {
         } else if readings.histograms && on_histogram != OnHistogram::Counted {
             Some(Fact {
                 row: "is_hist",
-                steps: format!("[toUInt32({} + {NODE_HISTOGRAMS})]", Facts::FROM),
+                steps: told_at.to_string(),
                 value: "1.",
             })
         } else {
@@ -315,21 +317,23 @@ pub(super) struct Leaf {
     pub built: Option<String>,
 }
 
-/// The leaf of one selector, `side`, of `fold`, its series numbered by the
-/// text `number`: its values with the numbers applied, or `given` for each. A
+/// The leaf of one selector, `side`, of `reads`, its series numbered by the
+/// text `number`: its values with the numbers of `steps` applied, or `given` for each. A
 /// series that `alone` tells is given as a row a stretch: `step`
 /// is [`WHOLE`], and `ord`, elsewhere the series' number, its first step and
 /// the step after its last.
 pub(super) fn leaf(
-    fold: &FoldSql<'_>,
+    reads: &LeavesSql<'_>,
+    steps: &ScalarSteps,
     side: &SideSql<'_>,
+    histograms: &Histograms,
     number: &str,
     given: Option<&str>,
     alone: Option<Alone<'_>>,
 ) -> Leaf {
-    let readings = readings(fold, side);
-    let fact = Fact::of(&readings, fold.on_histogram);
-    let Stepped { value, kept } = stepped(fold.steps, "y");
+    let readings = readings(reads, side, histograms);
+    let fact = Fact::of(&readings, reads.on_histogram, &histograms.told_at);
+    let Stepped { value, kept } = stepped(steps, "y");
     let value = given.unwrap_or(&value);
     // A reading that no step has is left out, a run row kept.
     let mut kept = match (kept, &fact) {
@@ -401,12 +405,20 @@ pub(super) fn rows(
     number: &str,
 ) -> (String, Option<&'static str>) {
     let gather = Gather::of(op);
-    let alone = (!fold.side.grid.one_step()).then_some(Alone {
+    let alone = (!fold.leaves.side.grid.one_step()).then_some(Alone {
         test: "sizes[grouped[sn]] = 1",
     });
     let stretches = alone.is_some();
-    let Leaf { rows, fact, built } = leaf(fold, &fold.side, number, gather.given, alone);
-    let rows = on_grid(rows, &fold.side, fold.grid);
+    let Leaf { rows, fact, built } = leaf(
+        &fold.leaves,
+        fold.steps,
+        &fold.leaves.side,
+        &fold.leaves.histograms(),
+        number,
+        gather.given,
+        alone,
+    );
+    let rows = on_grid(rows, &fold.leaves.side, fold.leaves.grid, None);
     let (built, carried) = match &built {
         Some(built) => (format!("toFloat64({built}) AS built, "), " built,"),
         None => (String::new(), ""),
@@ -461,11 +473,18 @@ pub(super) fn rows(
     (sent(Points::Stretches, &agg, &groups, ""), Some(SIZES))
 }
 
-/// The leaf of `side`, one of a pair of `fold` or a pick's, as rows `sn, gi,
+/// The leaf of `side`, one of a pair, of a comparison or a pick's, as rows `sn, gi,
 /// v`. A run row of its level gives its time, `ahead_ms` later, and its
 /// `shard`.
-pub(super) fn steps(fold: &FoldSql<'_>, side: &SideSql<'_>, number: &str, ahead_ms: i64) -> String {
-    let Leaf { rows, built, .. } = leaf(fold, side, number, None, None);
+pub(super) fn steps(
+    reads: &LeavesSql<'_>,
+    steps: &ScalarSteps,
+    side: &SideSql<'_>,
+    histograms: &Histograms,
+    number: &str,
+    ahead_ms: i64,
+) -> String {
+    let Leaf { rows, built, .. } = leaf(reads, steps, side, histograms, number, None, None);
     let (value, shard) = match built {
         Some(_) => (
             format!("if(num = 0, toFloat64(ts + {ahead_ms}), v) AS v"),
@@ -485,7 +504,7 @@ mod tests {
     };
     use super::super::grouped::LevelRead;
     use super::super::names::TableName;
-    use super::super::stages::fold_statement;
+    use super::super::stages::{NODE_HISTOGRAMS, fold_statement};
     use super::*;
 
     const START: i64 = 1_765_000_000_000;
@@ -541,15 +560,23 @@ mod tests {
             }),
         };
         FoldSql {
-            grid,
-            side,
+            leaves: LeavesSql {
+                grid,
+                side,
+                hist_samples_table: "metric_hist_samples",
+                on_histogram: OnHistogram::of(
+                    LeafValue::LastReading,
+                    OverGroup::Fold(op),
+                    steps,
+                    0,
+                ),
+                built: BuiltLeaves::of_sides(grid, &[Some(side)]),
+                others: vec![],
+            },
             pair: None,
             op: OverGroup::Fold(op),
             steps,
-            hist_samples_table: "metric_hist_samples",
-            on_histogram: OnHistogram::of(LeafValue::LastReading, OverGroup::Fold(op), steps, 0),
             hist_parts: level.map(|_| "PARTS"),
-            built: BuiltLeaves::of_sides(grid, &[Some(side)]),
         }
     }
 
@@ -579,10 +606,19 @@ mod tests {
         let fold = fold(&tenant, at, TableName::Lhs, RangeAggOp::Sum, &steps);
         let side = SideSql {
             table: case.list,
-            ..fold.side
+            ..fold.leaves.side
         };
         let alone = case.alone.map(|test| Alone { test });
-        leaf(&fold, &side, case.number, None, alone).rows
+        leaf(
+            &fold.leaves,
+            &steps,
+            &side,
+            &fold.leaves.histograms(),
+            case.number,
+            None,
+            alone,
+        )
+        .rows
     }
 
     /// `(m > 0.01) * 8`.

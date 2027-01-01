@@ -2230,8 +2230,8 @@ fn every_lql_link_variant_has_a_row_in_the_lowering_document() {
 /// Every `pulsus_promql::PlanExpr` variant has a row in §13.1 (issue
 /// #548).
 ///
-/// The planner's tree has 29 variants and §13.1 decomposes them without
-/// remainder: one chain root, 24 links, and four that are on no chain —
+/// The planner's tree has 30 variants and §13.1 decomposes them without
+/// remainder: one chain root, 25 links, and four that are on no chain —
 /// three leaves that bear no entry and the metadata join, which always
 /// consumes two. A row is required for every one, so a variant added to
 /// the planner and not written down here fails rather than becoming an
@@ -2241,18 +2241,18 @@ fn every_promql_plan_node_has_a_row_in_the_lowering_document() {
     let md = repo_file(QUERY_LOWERING);
     let s131 = section(&md, S131_HEADING, S132_HEADING);
     let variants = enum_variants("crates/pulsus-promql/src/plan.rs", "PlanExpr");
-    assert_eq!(variants.len(), 29, "pulsus_promql::PlanExpr: {variants:?}");
+    assert_eq!(variants.len(), 30, "pulsus_promql::PlanExpr: {variants:?}");
     assert_every_variant_has_a_row("PlanExpr", &variants, &link_row_labels(s131), "§13.1");
 }
 
-/// Every `NodeKind` variant has a row in §13.1 (issue #548) — the 24 of
-/// the 29 that become chain links.
+/// Every `NodeKind` variant has a row in §13.1 (issue #548) — the 25 of
+/// the 30 that become chain links.
 #[test]
 fn every_promql_node_kind_has_a_row_in_the_lowering_document() {
     let md = repo_file(QUERY_LOWERING);
     let s131 = section(&md, S131_HEADING, S132_HEADING);
     let variants = enum_variants("crates/pulsus-read/src/metrics/compile.rs", "NodeKind");
-    assert_eq!(variants.len(), 24, "NodeKind: {variants:?}");
+    assert_eq!(variants.len(), 25, "NodeKind: {variants:?}");
     assert_every_variant_has_a_row("NodeKind", &variants, &link_row_labels(s131), "§13.1");
 }
 
@@ -2558,9 +2558,9 @@ fn every_chain_link_row_states_a_continuation() {
         }
     }
     assert!(
-        checked >= 69,
+        checked >= 70,
         "only {checked} link rows were checked; §3.1 carries 23, §7.1 carries 24 and §13.1 \
-         carries 29"
+         carries 30"
     );
 }
 

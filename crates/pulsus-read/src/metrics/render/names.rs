@@ -45,7 +45,15 @@ pub enum Set<'a> {
     /// P3b: an external table sent beside the statement:
     /// `{col} IN (SELECT fp FROM {table})`.
     Table(TableName),
+    /// Those of its series that one argument of a comparison has, told by a
+    /// bit of their `side`: `{col} IN (SELECT fp FROM {table} WHERE
+    /// bitTest(side, {argument}))`.
+    SideOf(TableName, usize),
 }
+
+/// What keeps the series of each argument.
+const OF_ARGUMENT: [&str; crate::metrics::promql_compare::ARGUMENTS] =
+    [" WHERE bitTest(side, 0))", " WHERE bitTest(side, 1))"];
 
 /// P3b: the external tables a pushed node's listed sides are read from,
 /// in written side order; a range node's one side is `Lhs`.
@@ -158,6 +166,11 @@ impl Member<'_> {
             Set::Literals(fps) => ("(", Body::Ids(fps), [")", "", ""]),
             Set::Lookup(q) => ("(\n", Body::Text(q), ["\n", self.close, ")"]),
             Set::Table(t) => ("(SELECT fp FROM ", Body::Text(t.as_str()), [")", "", ""]),
+            Set::SideOf(table, argument) => (
+                "(SELECT fp FROM ",
+                Body::Text(table.as_str()),
+                [OF_ARGUMENT[argument], "", ""],
+            ),
         };
         ([self.col.name(), op, open], body, after)
     }

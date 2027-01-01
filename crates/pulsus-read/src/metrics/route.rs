@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use pulsus_promql::{PlanParams, QueryPlan, RollupUse, SelectorId, SelectorSpec};
+use pulsus_promql::plan::for_each_child;
+use pulsus_promql::{PlanExpr, PlanParams, QueryPlan, RollupUse, SelectorId, SelectorSpec};
 
 use super::compiled::Planned;
 use super::exec::{MetricQueryParams, ReadMix};
@@ -36,6 +37,10 @@ pub(super) struct Route {
     pub routed: usize,
     /// Issue #836: the shard count a level's built point is taken over.
     pub shards: u32,
+    /// Issue #873: the first step asked for and the step, where the read is
+    /// made at a level's bucket ends: of those ends, only the ones a step asked
+    /// for falls in are answered. `None` where every step read was asked for.
+    pub asked: Option<(i64, i64)>,
 }
 
 /// The key of one route question: the selector, its range, the plan
@@ -189,6 +194,7 @@ pub(super) fn decide(
                 };
                 arms.insert(sel.id, arm);
             }
+            compare_at_one_place(plan, &planned.plan, &mut arms);
             (grid.clone(), None, None)
         }
     };
@@ -205,7 +211,52 @@ pub(super) fn decide(
         read_params,
         read_until,
         arms,
+        asked: read_until.map(|_| (grid.start_ms, grid.step_ms)),
     }
+}
+
+/// Issue #873: a comparison reads each of its selectors at a level or each of
+/// them raw: where one has no level, none is read at one, and a counter's range
+/// that was rounded for its level is again the one `asked` has.
+fn compare_at_one_place(
+    plan: &mut QueryPlan,
+    asked: &QueryPlan,
+    arms: &mut HashMap<SelectorId, Arm>,
+) {
+    let mut raw = Vec::new();
+    for_each_comparison(&plan.root, &mut |selectors| {
+        if selectors.iter().any(|id| arms.get(id) == Some(&Arm::Raw)) {
+            raw.extend(selectors);
+        }
+    });
+    for id in raw {
+        arms.insert(id, Arm::Raw);
+        plan.selectors[id].range_ms = asked.selectors[id].range_ms;
+    }
+}
+
+/// Whether `expr` has a `compare()` in it.
+pub(super) fn compares(expr: &PlanExpr) -> bool {
+    let mut found = false;
+    for_each_comparison(expr, &mut |_| found = true);
+    found
+}
+
+/// Calls `visit` with the selectors under each outermost `compare()` of `expr`.
+fn for_each_comparison(expr: &PlanExpr, visit: &mut dyn FnMut(Vec<SelectorId>)) {
+    if matches!(expr, PlanExpr::Compare { .. }) {
+        let mut selectors = Vec::new();
+        selectors_under(expr, &mut selectors);
+        visit(selectors);
+        return;
+    }
+    for_each_child(expr, &mut |child| for_each_comparison(child, visit));
+}
+
+/// Adds every selector under `expr` to `selectors`.
+fn selectors_under(expr: &PlanExpr, selectors: &mut Vec<SelectorId>) {
+    selectors.extend(super::compile::own_selector(expr));
+    for_each_child(expr, &mut |child| selectors_under(child, selectors));
 }
 
 impl Route {

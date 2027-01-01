@@ -118,6 +118,8 @@ and for the one performance cliff it introduces.
 
 **PromQL — M2 proof subset, evaluated with Prometheus-exact semantics** (counter resets, extrapolation, staleness markers, lookback delta, Kahan summation — validated by differential testing against Prometheus on exactly this subset): selectors with all matcher types; `offset`; `rate`, `irate`, `increase`, `delta`; `avg/min/max/sum/count_over_time`; aggregations `sum`, `avg`, `min`, `max`, `count`, `topk`, `bottomk` with `by`/`without`; vector–scalar and vector–vector arithmetic/comparison with `bool`, `on()`, `ignoring()`; `histogram_quantile`. Enough to power a typical dashboard and prove the hybrid engine.
 
+**PromQL `compare()` (#873):** `compare(rate(http_requests_total[5m]), rate(http_requests_total{status=~"5.."}[5m]))` says what the failing requests have in common that the others have not. For each label value it gives its share of the selection (`__meta_type="selection"`) and of the rest (`__meta_type="baseline"`), and keeps the values that differ most. The selection can be another metric. The database works it out in one statement, over raw samples or at a rollup level. A PulsusDB addition: the reference has no such function. The rules are in [api.md](api.md) §3.8.
+
 **PromQL — parity (M6):**
 
 - *Rate family:* `idelta`, `deriv`, `predict_linear`, `resets`, `changes`

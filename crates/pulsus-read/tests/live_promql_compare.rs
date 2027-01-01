@@ -30,6 +30,7 @@ use pulsus_promql::parser::parse;
 use pulsus_read::metrics::rollup::{LevelSlot, refresh_levels};
 use pulsus_read::{
     LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig, MetricsEngine, QueryResult,
+    ReadError,
 };
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init_on_nodes;
@@ -239,11 +240,11 @@ fn long_series() -> Vec<Made> {
         let labels = format!("pod={pod} side={side}");
         let parts = [(0, before), (125 + 43, after)];
         made.push(series(Kind::Gauge, "turns", &labels, &parts));
-        // Minute 2 of a window that begins at 60: what nobody asks for.
-        let parts = [(0, before), (61, after), (62, before)];
+        // The bucket that ends at minute 62: what nobody asks for.
+        let parts = [(0, before), (62, after), (63, before)];
         made.push(series(Kind::Gauge, "between", &labels, &parts));
         let value = if pod == "a" { 9. } else { before };
-        for (metric, from) in [("below_two", 61), ("below_three", 62)] {
+        for (metric, from) in [("below_two", 62), ("below_three", 63)] {
             let parts = match pod {
                 "c" => vec![(0, value), (from, -1.), (from + 1, value)],
                 _ => vec![(0, value)],
@@ -487,7 +488,7 @@ impl Fixture {
             Ok(expr) => engine
                 .query(&tenant(org), &expr, params)
                 .await
-                .map_err(|e| e.to_string()),
+                .map_err(told),
             Err(e) => Err(e.to_string()),
         };
         Reply {
@@ -816,6 +817,14 @@ fn differs(got: &[Told], want: &[Row4], at: i64) -> Option<String> {
                 && (told.3 - wanted.3).abs() <= NEAR
         });
     (!alike).then(|| format!("  got  {got:?}\n  want {want:?}"))
+}
+
+/// What a refused query says, as the metrics API tells it.
+fn told(refused: ReadError) -> String {
+    match refused {
+        ReadError::Promql(refused) => refused.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// The steps of `params`.
@@ -1296,7 +1305,7 @@ async fn compare_is_explained() {
         Ok(expr) => engine
             .query_explained(&tenant(""), &expr, &fixture.instant())
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(told),
         Err(e) => Err(e.to_string()),
     };
     let answer = Ok((Vec::new(), Vec::new()));
@@ -1400,8 +1409,8 @@ async fn compare_orders_by_the_steps_it_answers() {
         2 * MINUTE,
     );
     let edge = params(
-        fixture.from + 60 * MINUTE,
-        fixture.from + 63 * MINUTE,
+        fixture.from + 61 * MINUTE,
+        fixture.from + 64 * MINUTE,
         MINUTE + MINUTE / 2,
     );
     let acdb = ["pod=a", "pod=c", "pod=d", "pod=b"];
@@ -1412,8 +1421,8 @@ async fn compare_orders_by_the_steps_it_answers() {
         ("past the end", Reads::Level, "turns", &whole, acdb),
         ("raw to the end", Reads::Raw, "turns", &whole, abcd),
         ("a minute between", Reads::Level, "between", &between, acdb),
-        // Steps at 60:00, 61:30 and 63:00: the bucket that ends at 61 is
-        // nobody's, and a step stands on its edge.
+        // Steps at 61:00, 62:30 and 64:00: the bucket that ends at 62 is
+        // nobody's, and begins where a step stands.
         ("a step on an edge", Reads::Level, "between", &edge, acdb),
     ] {
         let order = pods(order_of(&fixture, reads, &ask(metric), params, 6).await);
@@ -1659,7 +1668,7 @@ async fn compare_inside_other_queries() {
                 .query(&tenant(""), &expr, &instant)
                 .await
                 .map(|(result, _)| result)
-                .map_err(|e| e.to_string()),
+                .map_err(told),
             Err(e) => Err(e.to_string()),
         };
         let values: Result<Vec<f64>, String> = result.map(|result| match result {

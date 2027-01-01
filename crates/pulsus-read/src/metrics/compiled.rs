@@ -388,6 +388,10 @@ impl MetricsEngine {
         if planned.grid_routing.is_some() {
             return MemoryGate::Declined(Outcome::Rollup);
         }
+        // Issue #873: a comparison is worked out in the database alone.
+        if super::route::compares(&planned.plan.root) {
+            return MemoryGate::Declined(Outcome::Shape);
+        }
         let access = if preview {
             Access::Preview
         } else {
@@ -964,7 +968,10 @@ pub(crate) mod tests {
         // and a leaf's own grid.
         "metrics/render/stages.rs: step_ms,",
         "metrics/render/stages.rs: step_ms,",
-        "metrics/render/stages.rs: format!(\"WITH {start} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\\n{steps}\");",
+        "metrics/render/stages.rs: \"WITH {start} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n{count}\\n{steps}\"",
+        "metrics/grouped.rs: Some((first_ms.saturating_sub(self.later_ms?), step_ms))",
+        "metrics/grouped.rs: pub fn asked(self, (first_ms, step_ms): (i64, i64)) -> Option<(i64, i64)> {",
+        "metrics/route.rs: asked: read_until.map(|_| (grid.start_ms, grid.step_ms)),",
         // P8d: whether one window serves the answer, asked of each selector.
         "metrics/grouped.rs: one_window: one_window(sel, params.step_ms),",
         "metrics/grouped.rs: pub(super) fn one_window(sel: &pulsus_promql::SelectorSpec, step_ms: i64) -> bool {",

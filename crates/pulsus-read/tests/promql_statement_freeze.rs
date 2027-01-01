@@ -257,25 +257,28 @@ const QUERIES: &[(&str, bool)] = &[
 /// The statement of the aggregate `shape`, read raw.
 fn fold_statement(shape: &grouped::LeafShape, window: (i64, i64)) -> String {
     render::stages::fold_statement(&render::stages::FoldSql {
-        grid: shape.leaf.grid,
-        pair: None,
-        side: render::grouped::SideSql {
-            tenant: &no_tenant(),
-            samples_table: SAMPLES,
-            table: render::names::TableName::Lhs,
-            value: shape.leaf.value,
-            range_ms: shape.leaf.range_ms,
-            scale: None,
+        leaves: render::stages::LeavesSql {
             grid: shape.leaf.grid,
-            window,
-            level: None,
+            side: render::grouped::SideSql {
+                tenant: &no_tenant(),
+                samples_table: SAMPLES,
+                table: render::names::TableName::Lhs,
+                value: shape.leaf.value,
+                range_ms: shape.leaf.range_ms,
+                scale: None,
+                grid: shape.leaf.grid,
+                window,
+                level: None,
+            },
+            on_histogram: shape.on_histogram(),
+            hist_samples_table: HIST,
+            built: None,
+            others: vec![],
         },
+        pair: None,
         op: shape.op,
         steps: &shape.leaf.steps,
-        on_histogram: shape.on_histogram(),
-        hist_samples_table: HIST,
         hist_parts: None,
-        built: None,
     })
 }
 
