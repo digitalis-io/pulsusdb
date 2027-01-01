@@ -41,14 +41,33 @@ pub(in crate::metrics) struct Statement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::metrics) enum Forms {
     One(Form),
-    /// Several tables sent beside it, this many, named by
-    /// [`names::TableName::of_side`].
-    Tables(u8),
+    /// Several tables sent beside it.
+    Tables(names::TableSet),
+}
+
+impl Forms {
+    /// Those of a statement sent with the tables `names`.
+    fn of(names: impl Iterator<Item = names::TableName>) -> Self {
+        let mut names = names.peekable();
+        let first = *names.peek().expect("a table");
+        let set = names::TableSet::of(names);
+        match set.bits().count_ones() {
+            1 => Forms::One(Form::Table { name: first }),
+            _ => Forms::Tables(set),
+        }
+    }
+
+    /// Tests only: the tables of a node's first `count` sides.
+    #[cfg(test)]
+    fn of_sides(count: usize) -> Self {
+        Forms::of((0..count).map(names::TableName::of_side))
+    }
 }
 
 /// The five facts in one word: the shape (bit 0), the charge rule's tag
-/// (bits 1–4, 0 for none), the forms (bit 40 for several tables, their number
-/// less one at 41–43, or the one form there), the label source (bits 47–48),
+/// (bits 1–4, 0 for none), the tables where there are several (bits 8–31), the
+/// forms (bit 40 for several tables, or the one form at 41–43), the label
+/// source (bits 47–48),
 /// and what its rows may decide (bits 50–57, [`Then`]'s own), none as built.
 /// Issue #989 step 9c: with the shape, bits 58 and 59 say what it is sent with
 /// ([`ReadSettings`]).
@@ -58,6 +77,8 @@ struct Facts(u64);
 impl Facts {
     /// Issue #989 step 6.4a: bit 49, set by `check::at_build` alone.
     const CHECKED: u64 = 1 << 49;
+    /// Where the set of several tables is.
+    const TABLES: u32 = 8;
     /// Issue #989 step 9b-6: where [`Then`]'s eight bits are.
     const THEN: u32 = 50;
     /// Issue #989 step 9c: its settings keep the lag guard; recorded with
@@ -93,8 +114,8 @@ impl Facts {
             Form::Table { name } => 4 | u64::from(name == names::TableName::Rhs),
         };
         let forms = match forms {
-            Forms::One(a) => form(a) << 1,
-            Forms::Tables(count) => 1 | (u64::from(count - 1) << 1),
+            Forms::One(one_form) => form(one_form) << 41,
+            Forms::Tables(set) => 1 << 40 | u64::from(set.bits()) << Self::TABLES,
         };
         let labels = match labels {
             LabelSource::List => 0,
@@ -102,7 +123,7 @@ impl Facts {
             LabelSource::Groups => 2,
             LabelSource::PerRead => 3,
         };
-        Facts(shape | (tag << 1) | (forms << 40) | (labels << 47))
+        Facts(shape | (tag << 1) | forms | (labels << 47))
     }
 
     /// Issue #989 step 9c: a built statement's facts, its shape told from the
@@ -160,7 +181,8 @@ impl Facts {
         };
         let bits = self.0 >> 40;
         if bits & 1 == 1 {
-            Forms::Tables((bits >> 1 & 7) as u8 + 1)
+            let set = self.0 >> Self::TABLES & ((1 << names::TableSet::BITS) - 1);
+            Forms::Tables(names::TableSet::from_bits(set as u32))
         } else {
             Forms::One(form(bits >> 1))
         }
@@ -244,30 +266,28 @@ impl Statement {
 
     /// P3b: the one ordered enumeration of the statement's table sides:
     /// `(side index, table)` for each `Form::Table` side, in written order,
-    /// the table its form's, which its text reads. The send, the rows and the
-    /// check all read it.
+    /// the table its form's, which its text reads; the side is one of the node
+    /// or of the argument the table is of. The send, the rows and the check all
+    /// read it.
     pub(in crate::metrics) fn table_sides(
         &self,
     ) -> impl Iterator<Item = (usize, names::TableName)> {
-        let (alone, count) = match self.form() {
-            Forms::One(Form::Table { name }) => (Some((0, name)), 0),
-            Forms::One(_) => (None, 0),
-            Forms::Tables(count) => (None, usize::from(count)),
+        let (alone, several) = match self.form() {
+            Forms::One(Form::Table { name }) => (Some((0, name)), None),
+            Forms::One(_) => (None, None),
+            Forms::Tables(set) => (None, Some(set)),
         };
-        let several = (0..count).map(|leaf| (leaf, names::TableName::of_side(leaf)));
-        alone.into_iter().chain(several)
+        let several = several.into_iter().flat_map(names::TableSet::names);
+        alone
+            .into_iter()
+            .chain(several.map(|name| (name.side(), name)))
     }
 
     /// Issue #989 step 9c: the names of the tables sent with the statement,
-    /// by side, for whatever reads its text: none is a stored table.
-    pub(in crate::metrics) fn external_names(
-        &self,
-    ) -> [Option<&'static str>; super::grouped::MOST_INPUTS] {
-        let mut names = [None; super::grouped::MOST_INPUTS];
-        for (i, name) in self.table_sides() {
-            names[i] = Some(name.as_str());
-        }
-        names
+    /// for whatever reads its text: none is a stored table.
+    pub(in crate::metrics) fn external_names(&self) -> [Option<&'static str>; names::MOST_TABLES] {
+        let mut sent = self.table_sides().map(|(_, name)| name.as_str());
+        std::array::from_fn(|_| sent.next())
     }
 
     /// Plan §2.1 declares it with the other facts; no product code reads
@@ -589,33 +609,33 @@ pub(in crate::metrics) fn continuation_entry(position: usize, then: Then) -> Opt
 /// An aggregate's statement, written from its stages (issue #989 step P8a).
 /// Each leaf's side names the table its text reads and the table sent with it.
 pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>) -> Statement {
-    over_leaves(cq, &sql.leaves, stages::fold_statement(sql))
+    let text = stages::fold_statement(sql);
+    over_tables(cq, sql.leaves.lists(), sql.leaves.each(), text)
 }
 
 /// A comparison's statement (issue #873), its series sent beside it as an
-/// aggregate's are.
+/// aggregate's are, and those of an aggregation in it too.
 pub(in crate::metrics) fn compare(
     cq: &CompiledQuery<'_>,
     sql: &promql_compare::CompareSql<'_>,
 ) -> Statement {
-    over_leaves(cq, &sql.leaves, sql.statement())
+    over_tables(cq, sql.tables(), sql.sides(), sql.statement())
 }
 
-/// A statement written from the stages over `leaves`: a table sent for each.
-fn over_leaves(cq: &CompiledQuery<'_>, leaves: &stages::LeavesSql<'_>, text: String) -> Statement {
-    let table = |name| Form::Table { name };
-    let mut lists = leaves.lists().map(table);
-    let first = lists.next().expect("a leaf");
-    let forms = match lists.count() {
-        0 => Forms::One(first),
-        later => Forms::Tables(later as u8 + 1),
-    };
+/// A statement written from the stages over `sides`, sent with `tables`.
+fn over_tables<'s>(
+    cq: &CompiledQuery<'_>,
+    tables: impl Iterator<Item = names::TableName>,
+    sides: impl Iterator<Item = &'s grouped::SideSql<'s>>,
+    text: String,
+) -> Statement {
+    let forms = Forms::of(tables);
     built(
         cq,
         Statement::new(
             text,
             Facts::given(Some(ChargeRule::Runs), forms, LabelSource::List)
-                .computing(leaves.each().filter_map(|side| side.value.windowed())),
+                .computing(sides.filter_map(|side| side.value.windowed())),
         ),
     )
 }
@@ -932,7 +952,6 @@ mod tests {
                     window: (1_000, 2_000),
                     level: None,
                 },
-                on_histogram: OnHistogram::ReadIn,
                 hist_samples_table: "h",
                 built: None,
                 others: vec![],
@@ -941,6 +960,8 @@ mod tests {
             op: OverGroup::Fold(RangeAggOp::Sum),
             steps: &ScalarSteps::NONE,
             hist_parts: None,
+            on_histogram: OnHistogram::ReadIn,
+            sent: true,
         };
         row(
             "fold",
@@ -1005,7 +1026,7 @@ mod tests {
         };
         for (name, leaf, forms) in [
             ("pair of one read", None, one(sent(first))),
-            ("pair of two reads", Some(own_leaf), Forms::Tables(2)),
+            ("pair of two reads", Some(own_leaf), Forms::of_sides(2)),
         ] {
             let paired = stages::FoldSql {
                 leaves: stages::LeavesSql {
@@ -1543,7 +1564,6 @@ mod tests {
                         leaves: stages::LeavesSql {
                             grid,
                             side,
-                            on_histogram: OnHistogram::ReadIn,
                             hist_samples_table: hists,
                             built: BuiltLeaves::of_sides(grid, &[Some(side)]),
                             others: vec![],
@@ -1552,6 +1572,8 @@ mod tests {
                         op: OverGroup::Fold(op),
                         steps: &ScalarSteps::NONE,
                         hist_parts: None,
+                        on_histogram: OnHistogram::ReadIn,
+                        sent: true,
                     }
                 };
                 let nameless_ids =
@@ -1886,7 +1908,7 @@ mod tests {
             (
                 "12j",
                 include_str!("../../../tests/golden/promql_compiler/p3b_12j_table.txt"),
-                Forms::Tables(2),
+                Forms::of_sides(2),
                 Forms::One(lhs),
             ),
             (
@@ -1966,7 +1988,7 @@ mod tests {
         for first in forms_of {
             forms.push(Forms::One(first));
         }
-        forms.extend((2..=8).map(Forms::Tables));
+        forms.extend((2..=8).map(Forms::of_sides));
         let mut failures = Vec::new();
         for shape in [ReadShape::Samples, ReadShape::Series] {
             for rule in rules {
@@ -2006,6 +2028,54 @@ mod tests {
         assert_eq!(size_of::<Statement>(), 24, "T-P3b-5: a statement's size");
     }
 
+    /// A comparison of two ratios goes with six tables (issue #873), and each
+    /// is a table of the request where its text is checked; one it does not go
+    /// with is not.
+    #[test]
+    fn every_table_of_a_comparison_is_sent() {
+        use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
+        use names::TableName;
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("a tenant");
+        let cq = compiled_for(&TEST_GRID, &tenant);
+        let own = [0, 1].map(TableName::of_side);
+        let of_arguments = [(0, 0), (0, 1), (1, 0), (1, 1)]
+            .map(|(argument, side)| TableName::of_argument(argument, side));
+        let six: Vec<TableName> = own.into_iter().chain(of_arguments).collect();
+        let texts: Vec<&str> = six.iter().map(|name| name.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "ids_lhs",
+                "ids_rhs",
+                "first_lhs",
+                "first_rhs",
+                "second_lhs",
+                "second_rhs"
+            ]
+        );
+        let text: Vec<String> = texts
+            .iter()
+            .map(|name| format!("SELECT fp FROM {name}"))
+            .collect();
+        let text = text.join("\nUNION ALL\n");
+        for (sent, passes) in [(&six[..], true), (&six[..5], false), (&six[1..], false)] {
+            let statement = built(
+                &cq,
+                Statement::new(
+                    text.clone(),
+                    Facts::given(
+                        Some(ChargeRule::Runs),
+                        Forms::of(sent.iter().copied()),
+                        LabelSource::List,
+                    ),
+                ),
+            );
+            let names: Vec<TableName> = statement.table_sides().map(|(_, name)| name).collect();
+            assert_eq!(names, sent);
+            assert_eq!(statement.checked(), passes, "{sent:?}");
+        }
+    }
+
     /// **U9b6-2** (issue #989 step 9b-6): a statement is built deciding
     /// nothing; the set recorded on it is the set it holds, over any other
     /// fact and either mark, and leaves its text, its facts and its mark as
@@ -2042,7 +2112,7 @@ mod tests {
             (
                 ReadShape::Series,
                 Some(ChargeRule::Runs),
-                Forms::Tables(2),
+                Forms::of_sides(2),
                 LabelSource::PerRead,
             ),
         ] {
@@ -2083,10 +2153,10 @@ mod tests {
             (NESTED, Forms::One(lookup), false),
             (LHS, Forms::One(lhs), true),
             (LHS, Forms::One(inline), false),
-            (RHS, Forms::Tables(2), true),
+            (RHS, Forms::of_sides(2), true),
             (RHS, Forms::One(lhs), false),
             (NO_NAME, Forms::One(lhs), false),
-            (NO_NAME, Forms::Tables(2), false),
+            (NO_NAME, Forms::of_sides(2), false),
         ] {
             for shape in [ReadShape::Samples, ReadShape::Series] {
                 for charge in [None, Some(ChargeRule::Every), Some(ChargeRule::Runs)] {
@@ -2780,12 +2850,16 @@ mod tests {
             ("charge.rs", "sendable"),
             // Issue #873: PromQL's names, for a refusal and for explain.
             ("compile.rs", "spelled"),
+            ("compile.rs", "operator_of"),
+            ("grouped.rs", "written"),
+            ("promql_compare.rs", "told"),
+            ("stage.rs", "name"),
+            // A selector's name, as the plan has it, or why it is not plain.
+            ("stage.rs", "plain_metric_name"),
             ("promql_compare.rs", "of_histograms"),
             ("promql_compare.rs", "stages"),
             ("promql_compare.rs", "not_over"),
             ("promql_compare.rs", "declined"),
-            ("promql_compare.rs", "unread_function"),
-            ("promql_compare.rs", "unread_selector"),
             ("compile.rs", "stage_names"),
             ("compile.rs", "stage_name"),
             ("compile.rs", "range_fn_name"),

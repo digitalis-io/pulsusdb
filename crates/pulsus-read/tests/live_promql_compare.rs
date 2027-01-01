@@ -75,6 +75,9 @@ struct Made {
     labels: Vec<(String, String)>,
     kind: Kind,
     parts: Vec<(i64, f64)>,
+    /// How long after minute 0 its last sample is, where that is before the
+    /// fixture's end, in milliseconds.
+    until_ms: Option<i64>,
 }
 
 /// A series of the metric `metric`; `labels` are written `a=b c=d`.
@@ -89,6 +92,7 @@ fn series(kind: Kind, metric: &str, labels: &str, parts: &[(i64, f64)]) -> Made 
         labels: pairs.collect(),
         kind,
         parts: parts.to_vec(),
+        until_ms: None,
     }
 }
 
@@ -117,7 +121,15 @@ fn requests(metric: &str, failing: [f64; 3]) -> Vec<Made> {
     ]
 }
 
-/// Every case's series, over the hour before the fixture's end.
+/// The 10,001 series of M10. They take three times as long to land and to
+/// build as all the others, so only the test that asks it has them.
+fn wide_series() -> Vec<Made> {
+    let ok = (0..10_000).map(|pod| counter("wide", &format!("pod=p{pod} status=200"), 1.));
+    ok.chain([counter("wide", "pod=p7 status=500", 1.)])
+        .collect()
+}
+
+/// Every case's series but M10's, over the hour before the fixture's end.
 fn case_series() -> Vec<Made> {
     let mut made = requests("requests", [0.5, 0.5, 9.]);
     // A second tenant, in which pod a fails as often as pod c does here.
@@ -168,10 +180,6 @@ fn case_series() -> Vec<Made> {
         .labels
         .push(("canary".to_string(), "true".to_string()));
     made.extend(canary);
-    for pod in 0..10_000 {
-        made.push(counter("wide", &format!("pod=p{pod} status=200"), 1.));
-    }
-    made.push(counter("wide", "pod=p7 status=500", 1.));
     let mut moving = requests("moving", [0.5, 0.5, 9.]);
     moving[5].parts = vec![(0, 1.), (40, 9.)];
     made.extend(moving);
@@ -226,6 +234,121 @@ fn case_series() -> Vec<Made> {
         gauge("tenth", "pod=p1 zone=z1", 0.1),
         gauge("tenth", "pod=p2 zone=z2", 0.),
     ]);
+    made.extend(added_up());
+    made
+}
+
+/// What the cases of aggregations read.
+fn added_up() -> Vec<Made> {
+    let mut made = Vec::new();
+    for (labels, rate) in [
+        ("route=/pay zone=z1 pod=a", 120.),
+        ("route=/pay zone=z1 pod=b", 80.),
+        ("route=/pay zone=z2 pod=c", 90.),
+        ("route=/cart zone=z1 pod=a", 60.),
+        ("route=/cart zone=z2 pod=c", 50.),
+    ] {
+        made.push(counter("routed", labels, rate));
+    }
+    // The same groups from other series, and one more before them all.
+    for (labels, rate) in [
+        ("zone=z2 route=/cart pod=x", 10.),
+        ("zone=z9 route=/about pod=x", 500.),
+        ("zone=z1 route=/pay pod=x", 200.),
+        ("zone=z2 route=/pay pod=y", 20.),
+        ("zone=z1 route=/cart pod=y", 10.),
+    ] {
+        made.push(counter("routed_other", labels, rate));
+    }
+    for (labels, used) in [
+        ("service=a zone=z1", 90.),
+        ("service=b zone=z1", 20.),
+        ("service=b zone=z2", 30.),
+    ] {
+        made.push(gauge("used", labels, used));
+        made.push(gauge("capacity", labels, 100.));
+    }
+    for (pod, service, zone) in [
+        (1, "a", "z1"),
+        (2, "a", "z1"),
+        (3, "a", "z1"),
+        (4, "b", "z1"),
+        (5, "b", "z2"),
+    ] {
+        let labels = format!("service={service} zone={zone} pod=p{pod}");
+        made.push(gauge("counted", &labels, 1.));
+    }
+    made.push(histogram("counted", "service=b zone=z2 pod=p6"));
+    for (pod, zone, work) in [("p1", "z1", 5.), ("p2", "z2", 1.), ("p3", "z2", 2.)] {
+        made.push(gauge("work", &format!("pod={pod}"), work));
+        made.push(gauge("place", &format!("pod={pod} zone={zone}"), 1.));
+    }
+    // From minute 45 pods a and b change places.
+    for (pod, before, after) in [("a", 1., 9.), ("b", 9., 1.)] {
+        let parts = [(0, before), (45, after)];
+        made.push(series(
+            Kind::Gauge,
+            "changing",
+            &format!("pod={pod}"),
+            &parts,
+        ));
+    }
+    for (pod, over, under) in [("p1", 6., 2.), ("p2", 2., 2.)] {
+        made.push(gauge("over", &format!("pod={pod}"), over));
+        made.push(gauge("under", &format!("pod={pod}"), under));
+    }
+    // Two ratios over four metrics, others for the second tenant.
+    for (org, first, second) in [
+        ("", [6., 2., 2.], [8., 8., 2.]),
+        ("other", [2., 6., 2.], [2., 8., 8.]),
+    ] {
+        for (at, pod) in ["p1", "p2", "p3"].into_iter().enumerate() {
+            for (metric, value) in [
+                ("ratio_a", first[at] * 2.),
+                ("ratio_b", 2.),
+                ("ratio_c", second[at] * 2.),
+                ("ratio_d", 2.),
+            ] {
+                let one = gauge(metric, &format!("pod={pod}"), value);
+                made.push(Made { org, ..one });
+            }
+        }
+    }
+    made.extend(matched_wrong(&[
+        ("wrong_at_57", &[(0, 0.), (57, 1.)]),
+        ("wrong_at_54", &[(0, 0.), (54, 1.)]),
+    ]));
+    made.extend([
+        gauge("one_pod", "pod=p3", 4.),
+        gauge("mixed", "pod=p1", 4.),
+        histogram("mixed", "pod=p2"),
+        gauge("copied", "pod=p1 node=n1", 1.),
+        gauge("copied", "pod=p1 node=n2", 0.),
+    ]);
+    // Labels that arithmetic takes off its result, as a sender can put them.
+    for (pod, first) in [("p1", 6.), ("p2", 2.)] {
+        let typed = format!("__type__=gauge pod={pod}");
+        made.push(gauge("typed_a", &typed, first));
+        made.push(gauge("typed_b", &typed, 2.));
+        let labels = format!("__unit__=bytes pod={pod}");
+        made.push(gauge("with_unit", &labels, 1.));
+    }
+    made
+}
+
+/// `matches`, which each pod has once, and for each of `metrics` two series
+/// of pod p1: the second is above 0, and so a second match, as its `parts`
+/// say.
+fn matched_wrong(metrics: &[(&str, &[(i64, f64)])]) -> Vec<Made> {
+    let mut made = vec![
+        gauge("matches", "pod=p1", 4.),
+        gauge("matches", "pod=p2", 6.),
+    ];
+    for (metric, parts) in metrics {
+        made.push(gauge(metric, "pod=p1 i=1", 1.));
+        made.push(series(Kind::Gauge, metric, "pod=p1 i=2", parts));
+        made.push(gauge(metric, "pod=p2 i=1", 1.));
+    }
     made
 }
 
@@ -273,8 +396,32 @@ fn long_series() -> Vec<Made> {
         counter("rising", "pod=a zone=z1", 3.),
         counter("rising", "pod=b zone=z2", 1.),
         counter("rising_other", "pod=a zone=z1", 3.),
+        series(
+            Kind::Counter,
+            "stopping",
+            "pod=a zone=z1",
+            &[(0, 3.), (61, 0.)],
+        ),
+        series(
+            Kind::Counter,
+            "stopping",
+            "pod=b zone=z2",
+            &[(0, 1.), (61, 0.)],
+        ),
         gauge("alone", "pod=a zone=z1", 4.),
+        Made {
+            until_ms: Some(164 * MINUTE + SCRAPE),
+            ..gauge("brief", "pod=a zone=z1", 1.)
+        },
     ]);
+    made.extend(matched_wrong(&[
+        ("wrong_late", &[(0, 0.), (168, 1.)]),
+        // Ten minutes back, an argument built to minute 175 is wrong at 168.
+        ("wrong_back", &[(0, 0.), (158, 1.)]),
+        // The buckets that end at minutes 62, nobody's, and 63.
+        ("wrong_between", &[(0, 0.), (62, 1.), (63, 0.)]),
+        ("wrong_asked", &[(0, 0.), (63, 1.), (64, 0.)]),
+    ]));
     made
 }
 
@@ -447,6 +594,12 @@ impl Fixture {
         Self::new("cases", &case_series(), 1, [None, None]).await
     }
 
+    /// Those of [`Self::cases`], and M10's.
+    async fn catalogue() -> Self {
+        let made = [case_series(), wide_series()].concat();
+        Self::new("catalogue", &made, 1, [None, None]).await
+    }
+
     async fn apart() -> Self {
         Self::new("apart", &long_series(), 3, [Some(165), Some(170)]).await
     }
@@ -489,6 +642,7 @@ impl Fixture {
         let number = self.asked.fetch_add(1, Ordering::Relaxed);
         let comment = format!("{}_{number}", self.db);
         let engine = engine.with_query_log_comment(comment.as_str());
+        let mut placed = Vec::new();
         let answer = match parse(query) {
             Ok(expr) => engine
                 .query(&tenant(org), &expr, params)
@@ -500,8 +654,10 @@ impl Fixture {
             answer: answer.map(|(result, annotations)| {
                 let (warnings, infos) = annotations.base_messages();
                 assert_eq!(warnings, Vec::<String>::new(), "{query}: warnings");
+                (_, placed) = annotations.as_strings(query, 0, 0);
                 (values_of(result), infos)
             }),
+            placed,
             comment,
         }
     }
@@ -538,6 +694,19 @@ impl Fixture {
             sent.texts.push(text);
         }
         sent
+    }
+
+    /// One native histogram at the time `at` for each series of `metric`.
+    async fn histograms_at(&self, metric: &str, at: i64) {
+        let sample = format!(
+            "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+               count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, \
+               neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SETTINGS insert_distributed_sync = 1 \
+             SELECT '', fingerprint, toInt64({at}), 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM (SELECT DISTINCT fingerprint FROM metric_series_dist WHERE metric_name = '{metric}' AND org_id = '')"
+        );
+        exec(&self.nodes[0], &sample).await;
     }
 
     async fn finish(self) {
@@ -668,16 +837,17 @@ fn landing(made: &[Made], from: i64, end: i64) -> Vec<String> {
                     })
                     .collect();
                 format!(
-                    "('{}', '{}', toUInt128('{id}'), '{labels}', {}, CAST([{}], 'Array(Tuple(Int64, Float64))'))",
+                    "('{}', '{}', toUInt128('{id}'), '{labels}', {}, CAST([{}], 'Array(Tuple(Int64, Float64))'), toInt64({}))",
                     one.org,
                     one.metric,
                     one.kind as u8,
-                    changes.join(", ")
+                    changes.join(", "),
+                    one.until_ms.map_or(end, |until_ms| from + until_ms)
                 )
             })
             .collect();
         let made = format!(
-            "(SELECT row.1 AS org, row.2 AS metric, row.3 AS id, row.4 AS labels, row.5 AS kind, row.6 AS changes \
+            "(SELECT row.1 AS org, row.2 AS metric, row.3 AS id, row.4 AS labels, row.5 AS kind, row.6 AS changes, row.7 AS until \
              FROM (SELECT arrayJoin([{}]) AS row))",
             rows.join(",\n")
         );
@@ -692,7 +862,8 @@ fn landing(made: &[Made], from: i64, end: i64) -> Vec<String> {
              {settings} SELECT org, toUnixTimestamp64Milli(now64(3)), 0, metric, id, at, \
                if(kind = {gauge}, arraySum(change -> if(at >= change.1, change.2, 0.), changes), \
                   1000. + arraySum(change -> change.2 * greatest(at - change.1, 0) / 1000., changes)) AS value \
-             FROM (SELECT *, toInt64({first}) + arrayJoin(range({samples})) * {SCRAPE} AS at FROM {made} WHERE kind != {histogram})",
+             FROM (SELECT *, toInt64({first}) + arrayJoin(range({samples})) * {SCRAPE} AS at FROM {made} WHERE kind != {histogram}) \
+             WHERE at <= until",
             gauge = Kind::Gauge as u8,
             histogram = Kind::Histogram as u8,
         ));
@@ -719,6 +890,8 @@ type Points = Vec<(i64, f64)>;
 
 struct Reply {
     answer: Result<(Vec<Told>, Vec<String>), String>,
+    /// The notices again, each with where in the query it points.
+    placed: Vec<String>,
     comment: String,
 }
 
@@ -794,6 +967,21 @@ const P1_AND_P2: &[Row4] = &[
     ("zone", "z1", 1., 0.),
     ("zone", "z2", 0., 1.),
 ];
+
+/// The three series `topk` leaves of M1's, those of zone z1 selected.
+const M23: &[Row4] = &[
+    ("pod", "c", 0., 1.),
+    ("zone", "z1", 1., 0.),
+    ("zone", "z2", 0., 1.),
+    ("pod", "a", 4. / 7., 0.),
+    ("pod", "b", 3. / 7., 0.),
+];
+
+/// Pod p1 against p2, which have no other label.
+const P1_ALONE: &[Row4] = &[("pod", "p1", 1., 0.), ("pod", "p2", 0., 1.)];
+
+/// Two zones, one of them selected.
+const ZONES: &[Row4] = &[("zone", "z1", 1., 0.), ("zone", "z2", 0., 1.)];
 
 const LEFT_OUT: &str = "PromQL info: ignored histogram in compare aggregation";
 const NOT_FINITE: &str = "PromQL info: compare() needs finite values of 0 or more in its first \
@@ -895,6 +1083,21 @@ impl Failures {
         }
     }
 
+    /// Whether the one notice of `reply` points at `place`, a part of `query`
+    /// that it has once.
+    fn points_at(&mut self, what: &str, reply: &Reply, query: &str, place: &str) {
+        let at: Vec<usize> = query.match_indices(place).map(|(at, _)| at).collect();
+        let [at] = at[..] else {
+            panic!("{query} has {place} at {at:?}");
+        };
+        let want = format!("(1:{})", at + 1);
+        let right = matches!(&reply.placed[..], [one] if one.ends_with(&want));
+        self.note(
+            what,
+            (!right).then(|| format!("  {:?}, not {want}", reply.placed)),
+        );
+    }
+
     fn refused(&mut self, what: &str, reply: &Reply, text: &str) {
         match &reply.answer {
             Err(refused) if refused == text => {}
@@ -932,7 +1135,7 @@ fn of(metric: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn compare_answers_the_catalogue() {
     skip_unless_live!();
-    let fixture = Fixture::cases().await;
+    let fixture = Fixture::catalogue().await;
     let m4: &[Row4] = &[
         ("rack", "r7", 0.75, 0.0625),
         ("rack", "r9", 0., 0.5),
@@ -1182,13 +1385,11 @@ async fn compare_and_histograms() {
         for (name, query, want) in &cases {
             let name = format!("{name}, {reads:?}");
             let reply = fixture.ask(reads, query, &range).await;
-            // At a level the histograms are met there; an answer without them
-            // is then read raw.
-            let again = reads == Reads::Level && !query.contains("count_over_time");
-            let sent = match (again, want.is_ok()) {
-                (false, _) => [0, 0, 1, 0],
-                (true, false) => [0, 1, 0, 0],
-                (true, true) => [0, 1, 1, 0],
+            // At a level the histograms are met there; the samples then say
+            // what comes of it.
+            let sent = match reads == Reads::Level && !query.contains("count_over_time") {
+                false => [0, 0, 1, 0],
+                true => [0, 1, 1, 0],
             };
             match want {
                 Ok((want, infos)) => failures.answer(&name, &reply, &range, |_| want, infos),
@@ -1272,12 +1473,18 @@ async fn compare_is_refused_before_it_reads() {
             "{__name__=\"up\", __name__!=\"b\"}",
             "a metric name with a second matcher on the name",
         ),
-        ("sum(up)", "sum()"),
+        ("sum(max by (rack) (up))", "sum() of max()"),
         ("count_values(\"v\", up)", "count_values()"),
         (
-            "up * scalar(memory_gib)",
-            "a number that can change with the step",
+            "sum by (__name__) (rate(requests[5m]))",
+            "sum() by the metric's name",
         ),
+        ("sum(up + fill(0) memory_gib)", "sum() of \"+\" with fill"),
+        (
+            "sum(label_replace(up, \"a\", \"$1\", \"rack\", \"(.*)\") / up) * 2",
+            "sum() of \"/\" of label_replace()",
+        ),
+        ("up * scalar(memory_gib)", "a number that a function gives"),
         ("compare(up, up == 0)", "compare()"),
         ("up ^ 2", "\"^\" with a number"),
     ] {
@@ -1317,7 +1524,12 @@ async fn compare_is_explained() {
         Err(e) => Err(e.to_string()),
     };
     let answer = Ok((Vec::new(), Vec::new()));
-    let sent = fixture.sent(&Reply { answer, comment }, 0).await;
+    let reply = Reply {
+        answer,
+        placed: Vec::new(),
+        comment,
+    };
+    let sent = fixture.sent(&reply, 0).await;
     fixture.finish().await;
     let (_, _, explain) = explained.expect("compare is answered");
     let stages: Vec<_> = explain
@@ -1564,9 +1776,10 @@ async fn compare_has_one_outcome() {
             let one = if raw { [0, 0, 1, 0] } else { [0, 1, 0, 0] };
             let sent = match &want {
                 Nothing => [0; 4],
-                Empty | Refused => one,
-                Told(_, infos) if infos.is_empty() || raw => one,
-                Told(..) => [0, 1, 1, 0],
+                Empty => one,
+                Told(_, []) => one,
+                Refused | Told(..) if raw => one,
+                Refused | Told(..) => [0, 1, 1, 0],
             };
             match &want {
                 Nothing | Empty => failures.answer(&name, &reply, &hour, |_| &[], &[]),
@@ -1705,6 +1918,834 @@ async fn compare_inside_other_queries() {
                 .all(|(one, other)| (one - other).abs() <= 1e-7);
         assert!(alike, "{query}: {got:?}, want {want:?}");
     }
+}
+
+// ------------------------------------------------- arguments added up first
+
+/// An aggregation is compared by its results, in either argument: M5, M19,
+/// M23 and M24, one over its least members, one over a copied label.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_of_aggregations() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let m5: &[Row4] = &[
+        ("zone", "z1", 1., 0.3),
+        ("zone", "z2", 0., 0.7),
+        ("route", "/cart", 0., 0.55),
+        ("route", "/pay", 1., 0.45),
+    ];
+    let m19: &[Row4] = &[
+        ("service", "a", 1., 0.),
+        ("service", "b", 0., 1.),
+        ("zone", "z1", 1., 0.4),
+        ("zone", "z2", 0., 0.6),
+    ];
+    let m24: &[Row4] = &[
+        ("service", "a", 1., 0.),
+        ("service", "b", 0., 1.),
+        ("zone", "z1", 1., 1. / 3.),
+        ("zone", "z2", 0., 2. / 3.),
+    ];
+    let least: &[Row4] = &[
+        ("zone", "z1", 0., 140. / 190.),
+        ("zone", "z2", 1., 50. / 190.),
+        ("route", "/cart", 0., 110. / 190.),
+        ("route", "/pay", 1., 80. / 190.),
+    ];
+    let over = |inner: &str, bound: &str| format!("compare({inner}, {inner} > {bound})");
+    let copied = "sum by (zone) (work * on (pod) group_left (zone) place)";
+    let cases: Vec<(&str, String, &'static [Row4])> = vec![
+        (
+            "M5",
+            over("sum by (route, zone) (rate(routed[5m]))", "100"),
+            m5,
+        ),
+        (
+            "M19",
+            over("sum by (service, zone) (used / capacity)", "0.8"),
+            m19,
+        ),
+        (
+            "M23",
+            "compare(topk(3, rate(requests[5m])), rate(requests{zone=\"z1\"}[5m]))".to_string(),
+            M23,
+        ),
+        ("M24", over("count by (service, zone) (counted)", "2"), m24),
+        (
+            "min",
+            over("min by (route, zone) (rate(routed[5m]))", "85"),
+            least,
+        ),
+        ("copied, in both", over(copied, "4"), ZONES),
+        (
+            "copied, in the first",
+            format!("compare({copied}, count by (zone) (place) < 2)"),
+            ZONES,
+        ),
+        (
+            "copied, in the second",
+            format!("compare(count by (zone) (place), {copied} > 4)"),
+            ZONES,
+        ),
+        // What decides is an average, whose last digit is the database's.
+        (
+            "an average",
+            "compare(1 + 0 * sum by (pod) (tenth), \
+             sum by (pod) (floor(avg_over_time(tenth[3m]) * 20)) > 1)"
+                .to_string(),
+            P1_ALONE,
+        ),
+        // Numbers applied to what is added up, and to each value before.
+        (
+            "M5, numbers applied",
+            "compare(2 * sum by (route, zone) (rate(routed[5m]) / 2), \
+             abs(sum by (route, zone) (rate(routed[5m]))) > bool 100 > 0)"
+                .to_string(),
+            m5,
+        ),
+    ];
+    let mut failures = Failures::default();
+    let range = fixture.minutes(50, 60, 5);
+    for reads in BOTH {
+        for (name, query, want) in &cases {
+            let name = format!("{name}, {reads:?}");
+            let instant = fixture.instant();
+            let reply = fixture.ask(reads, query, &instant).await;
+            failures.answer(&format!("{name}, instant"), &reply, &instant, |_| want, &[]);
+            let reply = fixture.ask(reads, query, &range).await;
+            failures.answer(&format!("{name}, range"), &reply, &range, |_| want, &[]);
+            let want = match (reads, name.starts_with("M24")) {
+                (Reads::Raw, _) => [0, 0, 1, 0],
+                (Reads::Level, false) => [0, 1, 0, 0],
+                // Its histogram is met at the level.
+                (Reads::Level, true) => [0, 1, 1, 0],
+            };
+            let sent = fixture.sent(&reply, 1).await;
+            failures.sent(&name, &sent, want);
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// An aggregation at another time, and at a fixed one: each step has the
+/// values of its own time, and the last step is the one both are built to.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_of_aggregations_at_other_times() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let a_alone: &[Row4] = &[("pod", "a", 1., 0.), ("pod", "b", 0., 1.)];
+    let b_alone: &[Row4] = &[("pod", "a", 0., 1.), ("pod", "b", 1., 0.)];
+    let mut failures = Failures::default();
+    let range = fixture.minutes(40, 60, 5);
+    let fixed = (fixture.from + 40 * MINUTE) / 1000;
+    let sum = "sum by (pod) (changing";
+    for reads in BOTH {
+        for (name, query, a_from) in [
+            (
+                "offset, second",
+                format!("compare({sum}), {sum} offset 10m) > 5)"),
+                3,
+            ),
+            (
+                "offset, first",
+                format!("compare({sum} offset 10m), {sum}) > 5)"),
+                1,
+            ),
+            (
+                "fixed, second",
+                format!("compare({sum}), {sum} @ {fixed}) > 5)"),
+                9,
+            ),
+            (
+                "fixed, first",
+                format!("compare({sum} @ {fixed}), {sum}) > 5)"),
+                1,
+            ),
+            (
+                "fixed, both",
+                format!("compare({sum} @ {fixed}), {sum} @ {fixed}) > 5)"),
+                9,
+            ),
+        ] {
+            let name = format!("{name}, {reads:?}");
+            let reply = fixture.ask(reads, &query, &range).await;
+            let want = |step| if step < a_from { b_alone } else { a_alone };
+            failures.answer(&name, &reply, &range, want, &[]);
+            let sent = fixture.sent(&reply, 1).await;
+            let one = match reads {
+                Reads::Raw => [0, 0, 1, 0],
+                Reads::Level => [0, 1, 0, 0],
+            };
+            failures.sent(&name, &sent, one);
+        }
+    }
+    fixture.finish().await;
+
+    // M20 over sums, the servers complete to minutes 165 and 170: an argument
+    // ten minutes back is built ten minutes longer.
+    let fixture = Fixture::apart().await;
+    let hours = fixture.minutes(0, 180, 1);
+    let sum = |offset: &str| format!("sum by (pod, zone) (rate(rising[5m]{offset}))");
+    let (now, back) = (sum(""), sum(" offset 10m"));
+    let b_and_a: &[Row4] = &[
+        ("pod", "a", 0., 1.),
+        ("pod", "b", 1., 0.),
+        ("zone", "z1", 0., 1.),
+        ("zone", "z2", 1., 0.),
+    ];
+    for (first, second, last) in [
+        (&now, &now, 165),
+        (&now, &back, 165),
+        (&back, &now, 165),
+        (&back, &back, 175),
+    ] {
+        // Pod a is on one server, pod b on the other.
+        for (bound, want) in [("> 2", A_AND_B), ("< 2", b_and_a)] {
+            let query = format!("compare({first}, {second} {bound})");
+            let reply = fixture.ask(Reads::Level, &query, &hours).await;
+            let want = |step| if step <= last { want } else { &[][..] };
+            failures.answer(&query, &reply, &hours, want, &[]);
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// Two arguments that are not the same aggregation are two: each has its own
+/// groups and its own series.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_of_two_different_aggregations() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let m5: &[Row4] = &[
+        ("zone", "z1", 1., 0.3),
+        ("zone", "z2", 0., 0.7),
+        ("route", "/cart", 0., 0.55),
+        ("route", "/pay", 1., 0.45),
+    ];
+    let default: &[Row4] = &[
+        ("pod", "p3", 0., 1.),
+        ("pod", "p1", 0.75, 0.),
+        ("pod", "p2", 0.25, 0.),
+    ];
+    let other: &[Row4] = &[
+        ("pod", "p1", 0., 1.),
+        ("pod", "p2", 0.75, 0.),
+        ("pod", "p3", 0.25, 0.),
+    ];
+    let of_three: &[Row4] = &[
+        ("pod", "p1", 1., 0.),
+        ("pod", "p2", 0., 0.5),
+        ("pod", "p3", 0., 0.5),
+    ];
+    // The divisor is read otherwise, so each side has a table of its own.
+    let two_ratios = "compare(sum by (pod) (ratio_a / max_over_time(ratio_b[5m])), \
+                      sum by (pod) (ratio_c / max_over_time(ratio_d[5m])) > 5)";
+    let mut failures = Failures::default();
+    let range = fixture.minutes(50, 60, 5);
+    for reads in BOTH {
+        for (name, org, query, want) in [
+            (
+                "other groups",
+                "",
+                "compare(sum by (route, zone) (rate(routed[5m])), \
+                 sum by (route, zone) (rate(routed_other[5m])) > 100)",
+                m5,
+            ),
+            (
+                "a count and a sum",
+                "",
+                "compare(count by (pod) (over), sum by (pod) (over) > 5)",
+                P1_ALONE,
+            ),
+            (
+                "a sum and a count",
+                "",
+                "compare(sum by (pod) (over > 5), count by (pod) (under))",
+                &[],
+            ),
+            (
+                "a ratio and a product",
+                "",
+                "compare(sum by (pod) (over / under), sum by (pod) (over * under) > 10)",
+                P1_ALONE,
+            ),
+            ("two ratios", "", two_ratios, default),
+            ("two ratios, the other tenant", "other", two_ratios, other),
+            (
+                "a type among the labels",
+                "",
+                "compare(sum by (pod) (typed_a / typed_b), \
+                 sum by (pod) (typed_a or typed_b) > 3)",
+                P1_ALONE,
+            ),
+            (
+                "more than two selectors",
+                "",
+                "compare(sum by (pod) (ratio_a or ratio_c), \
+                 sum by (pod) (ratio_a + ratio_b + ratio_c) > 25)",
+                of_three,
+            ),
+        ] {
+            for params in [fixture.instant(), range.clone()] {
+                let name = format!("{name}, {reads:?}, step {}", params.step_ms);
+                let engine = fixture.engine(reads, |_| ()).await;
+                let reply = fixture.ask_as(engine, org, query, &params).await;
+                failures.answer(&name, &reply, &params, |_| want, &[]);
+            }
+        }
+    }
+    let reply = fixture.ask(Reads::Raw, two_ratios, &range).await;
+    let sent = fixture.sent(&reply, 1).await;
+    failures.sent("two ratios", &sent, [0, 0, 1, 0]);
+    let tables = [
+        "ids_lhs",
+        "ids_rhs",
+        "first_lhs",
+        "first_rhs",
+        "second_lhs",
+        "second_rhs",
+    ];
+    for table in tables {
+        let named = sent.texts.iter().any(|text| text.contains(table));
+        failures.note(
+            table,
+            (!named).then(|| "  not in the statement".to_string()),
+        );
+    }
+    fixture.finish().await;
+
+    // At the level, the servers complete to minutes 40 and 45 of the hour.
+    let fixture = Fixture::apart().await;
+    let hour = fixture.minutes(125, 180, 1);
+    let largest: &[Row4] = &[
+        ("pod", "a", 1., 0.),
+        ("pod", "b", 0., 0.5),
+        ("pod", "c", 0., 0.5),
+        ("zone", "z1", 1., 0.5),
+        ("zone", "z2", 0., 0.5),
+    ];
+    for (query, want) in [
+        (
+            "compare(sum by (pod, zone) (plain), sum by (pod, zone) (rate(rising[5m])) > 2)",
+            A_AND_B,
+        ),
+        (
+            "compare(sum by (pod, zone) (rate(rising[5m])), sum by (pod, zone) (plain{zone=\"z1\"}))",
+            A_AND_B,
+        ),
+        ("compare(sum by (pod, zone) (plain), alone)", A_AND_B),
+        (
+            "compare(plain, sum by (pod, zone) (rate(rising[5m])) > 2)",
+            A_AND_B,
+        ),
+        (
+            "compare(topk(3, rate(requests[5m])), rate(requests{zone=\"z1\"}[5m]))",
+            M23,
+        ),
+        (
+            "compare(rate(requests{status=\"200\"}[5m]), topk(1, rate(requests[5m])))",
+            largest,
+        ),
+    ] {
+        let reply = fixture.ask(Reads::Level, query, &hour).await;
+        let want = |step| if step <= 40 { want } else { &[][..] };
+        failures.answer(query, &reply, &hour, want, &[]);
+        let sent = fixture.sent(&reply, 1).await;
+        failures.sent(query, &sent, [0, 1, 0, 0]);
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// A native histogram does to an argument what it does to its aggregation:
+/// refused where that needs the samples, else left out or counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_of_aggregations_and_histograms() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let left_out: &[&str] = &["PromQL info: ignored histogram in max aggregation"];
+    type Want = Result<&'static [Row4], &'static str>;
+    let largest = "max by (zone) (m)";
+    let cases: Vec<(String, Want)> = vec![
+        (
+            "compare(sum by (zone) (m), alone)".to_string(),
+            Err("sum()"),
+        ),
+        (
+            "compare(alone, sum by (zone) (m))".to_string(),
+            Err("sum()"),
+        ),
+        (
+            "compare(alone, sum by (zone) (rate(m[5m])))".to_string(),
+            Err("sum() of rate()"),
+        ),
+        (
+            "compare(sum by (pod) (mixed / over), over)".to_string(),
+            Err("sum() of \"/\""),
+        ),
+        (format!("compare({largest}, {largest} > 2)"), Ok(ZONES)),
+        (
+            format!("compare(count by (zone) (place), {largest} > 2)"),
+            Ok(ZONES),
+        ),
+        // The same, read for each argument by itself.
+        (
+            format!("compare({largest}, max by (zone) (m{{pod!=\"b\"}}) > 2)"),
+            Ok(ZONES),
+        ),
+    ];
+    let mut failures = Failures::default();
+    let range = fixture.minutes(50, 60, 5);
+    for reads in BOTH {
+        for (query, want) in &cases {
+            let name = format!("{query}, {reads:?}");
+            let reply = fixture.ask(reads, query, &range).await;
+            match want {
+                // Both arguments tell of it, and the notice is the second's,
+                // whether one read gives both or not.
+                Ok(want) => {
+                    failures.answer(&name, &reply, &range, |_| want, left_out);
+                    let second = &query[query.rfind("m").expect("a metric")..];
+                    let second = match query.contains("pod!=") {
+                        true => "m{",
+                        false => second,
+                    };
+                    failures.points_at(&name, &reply, query, second);
+                }
+                Err(over) => {
+                    let text =
+                        format!("not yet supported: compare() over {over} of native histograms");
+                    failures.refused(&name, &reply, &text);
+                }
+            }
+            let sent = fixture.sent(&reply, 1).await;
+            let want = match reads {
+                Reads::Raw => [0, 0, 1, 0],
+                Reads::Level => [0, 1, 1, 0],
+            };
+            failures.sent(&name, &sent, want);
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// A native histogram that no step asked for reads is nobody's: the answer is
+/// the one without it, as it is for the same aggregation by itself. One that a
+/// step reads is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_and_a_histogram_between_the_steps() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    // One sample for each series of them, at minute 30.
+    for metric in ["requests", "routed", "over", "under"] {
+        let at = fixture.from + 30 * MINUTE;
+        fixture.histograms_at(metric, at).await;
+    }
+    let m5: &[Row4] = &[
+        ("zone", "z1", 1., 0.3),
+        ("zone", "z2", 0., 0.7),
+        ("route", "/cart", 0., 0.55),
+        ("route", "/pay", 1., 0.45),
+    ];
+    let sum = |of: &str| format!("sum by (route, zone) (rate(routed[5m]{of}))");
+    let ratio = "sum by (pod) (rate(requests[5m]) / rate(requests[5m] offset 1m))";
+    // What a step that reads the histogram is refused for; of a plain metric
+    // the number after it is what a step reads.
+    let cases: Vec<(String, &[Row4], Option<&str>)> = vec![
+        (of("requests"), M1, Some("rate()")),
+        (
+            format!("compare({sum}, {sum} > 100)", sum = sum("")),
+            m5,
+            Some("sum() of rate()"),
+        ),
+        (
+            format!("compare({}, {} > 100)", sum(""), sum(" offset 1m")),
+            m5,
+            Some("sum() of rate()"),
+        ),
+        (
+            "compare(sum by (pod) (over / under), max by (pod) (over) > 5)".to_string(),
+            P1_ALONE,
+            None,
+        ),
+        ("compare(over, over > 5)".to_string(), P1_ALONE, None),
+    ];
+    let mut failures = Failures::default();
+    // Each step reads five or six minutes, ten apart from the next or more.
+    let half = MINUTE / 2;
+    let between = fixture.minutes(25, 60, 15);
+    let unaligned = params(
+        fixture.from + 25 * MINUTE + half,
+        fixture.from + 56 * MINUTE,
+        15 * MINUTE,
+    );
+    let read = fixture.minutes(18, 60, 15);
+    let read_unaligned = params(
+        fixture.from + 17 * MINUTE + half,
+        fixture.from + 56 * MINUTE,
+        15 * MINUTE,
+    );
+    for reads in BOTH {
+        let twice = match reads {
+            Reads::Raw => [0, 0, 1, 0],
+            Reads::Level => [0, 1, 1, 0],
+        };
+        for (query, want, over) in &cases {
+            for (name, asked) in [("between", &between), ("between, apart", &unaligned)] {
+                let name = format!("{query}, {name}, {reads:?}");
+                let reply = fixture.ask(reads, query, asked).await;
+                failures.answer(&name, &reply, asked, |_| want, &[]);
+                let sent = fixture.sent(&reply, 1).await;
+                let one = match reads {
+                    Reads::Raw => [0, 0, 1, 0],
+                    Reads::Level => [0, 1, 0, 0],
+                };
+                failures.sent(&name, &sent, one);
+            }
+            let Some(over) = over else { continue };
+            for (name, asked) in [("read", &read), ("read, apart", &read_unaligned)] {
+                let name = format!("{query}, {name}, {reads:?}");
+                let reply = fixture.ask(reads, query, asked).await;
+                let text = format!("not yet supported: compare() over {over} of native histograms");
+                failures.refused(&name, &reply, &text);
+                let sent = fixture.sent(&reply, 1).await;
+                failures.sent(&name, &sent, twice);
+            }
+        }
+        // A level tells of the histogram, but not that an ordinary sample came
+        // after it, nor that the query reads less than a level does.
+        for (query, want) in [
+            ("compare(over * 1, over * 1 > 5)", P1_ALONE),
+            (
+                "compare(rate(requests[1m]), rate(requests{status=~\"5..\"}[1m]))",
+                M1,
+            ),
+            (
+                "compare(sum by (pod) (over * 1), sum by (pod) (over) > 5)",
+                P1_ALONE,
+            ),
+        ] {
+            for (name, asked) in [("read", &read), ("read, apart", &read_unaligned)] {
+                let name = format!("{query}, {name}, {reads:?}");
+                let reply = fixture.ask(reads, query, asked).await;
+                failures.answer(&name, &reply, asked, |_| want, &[]);
+                let sent = fixture.sent(&reply, 1).await;
+                failures.sent(&name, &sent, twice);
+            }
+        }
+        // By itself the aggregation answers every step too.
+        for (alone, series) in [("sum by (route) (rate(routed[5m]))", 2), (ratio, 3)] {
+            let reply = fixture.ask(reads, alone, &between).await;
+            let whole = matches!(&reply.answer, Ok((told, notes)) if notes.is_empty()
+                && told.len() == series && told.iter().all(|one| one.3.len() == 3));
+            let wrong = (!whole).then(|| format!("  {:?}", reply.answer));
+            failures.note(format!("{alone}, {reads:?}"), wrong);
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// At a level the histograms that count are those of the windows it reads: from
+/// the start of the first, which can be before the request's own, to the last
+/// step, which can be before the request's end.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_and_a_histogram_at_the_ends() {
+    skip_unless_live!();
+    let fixture = Fixture::apart().await;
+    let half = MINUTE / 2;
+    let at = |minute: i64| fixture.from + minute * MINUTE;
+    fixture.histograms_at("stopping", at(60) + half).await;
+    fixture.histograms_at("rising", at(175)).await;
+    let mut failures = Failures::default();
+    // The counters stand still from minute 61. The step at 63:30 reads the
+    // minute before it, and at the level the five before 64, among them the
+    // histogram's, which sends it to the samples. A short lookback, for a range
+    // is fetched from a lookback before its start.
+    let from_within = params(at(63) + half, at(93) + half, 10 * MINUTE);
+    // Steps at 132, 144, 156 and 168. After them is a histogram that only one
+    // at 180 would read. The level is built to minute 165.
+    let past_the_last = fixture.minutes(132, 179, 12);
+    let past_the_last_apart = params(at(132) + half, at(179), 12 * MINUTE);
+    for (metric, range, asked, [raw_points, level_points], at_level) in [
+        ("stopping", "1m", &from_within, [0, 0], [0, 1, 1, 0]),
+        ("rising", "10m", &past_the_last, [4, 3], [0, 1, 0, 0]),
+        ("rising", "10m", &past_the_last_apart, [4, 3], [0, 1, 0, 0]),
+    ] {
+        for (before, after) in [("", ""), ("sum by (pod, zone) (", ")")] {
+            let rate = |of: &str| format!("{before}rate({metric}{of}[{range}]){after}");
+            let query = format!("compare({}, {})", rate(""), rate("{zone=\"z1\"}"));
+            for (reads, points, statements) in [
+                (Reads::Raw, raw_points, [0, 0, 1, 0]),
+                (Reads::Level, level_points, at_level),
+            ] {
+                let name = format!("{query}, from {}, {reads:?}", asked.start_ms - fixture.from);
+                let engine = fixture.engine(reads, |_| ()).await;
+                let engine = engine.with_lookback_ms(SCRAPE);
+                let reply = fixture.ask_as(engine, "", &query, asked).await;
+                let want = |step| if step < points { A_AND_B } else { &[][..] };
+                failures.answer(&name, &reply, asked, want, &[]);
+                let sent = fixture.sent(&reply, 1).await;
+                failures.sent(&name, &sent, statements);
+            }
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// At one fixed time a level is read up to the minute it is built to. All of
+/// the first bucket read counts, the part before the start of the read too: a
+/// float and then a histogram in it send the query to the samples.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_at_a_fixed_time_and_a_histogram_in_the_first_bucket() {
+    skip_unless_live!();
+    let fixture = Fixture::apart().await;
+    let mut failures = Failures::default();
+    // At minute 179 the 60 s level is read from 164:30 on, 14 and a half
+    // minutes before, and is built to 165. The last float of `brief` is at
+    // 164:15, so the samples of the five minutes before 179 have none.
+    let fixed = (fixture.from + 179 * MINUTE) / 1000;
+    let asked = fixture.minutes(170, 179, 3);
+    let queries = [
+        ("plain @ T", "brief @ T"),
+        (
+            "sum by (pod, zone) (plain @ T)",
+            "sum by (pod, zone) (brief @ T)",
+        ),
+    ]
+    .map(|(first, second)| format!("compare({first}, {second})").replace('T', &fixed.to_string()));
+    for query in &queries {
+        let reply = fixture.ask(Reads::Level, query, &asked).await;
+        failures.answer(query, &reply, &asked, |_| A_AND_B, &[]);
+        let sent = fixture.sent(&reply, 1).await;
+        failures.sent(query, &sent, [0, 1, 0, 0]);
+    }
+    let at = fixture.from + 164 * MINUTE + SCRAPE + 5_000;
+    fixture.histograms_at("brief", at).await;
+    for query in &queries {
+        for (reads, statements) in [(Reads::Raw, [0, 0, 1, 0]), (Reads::Level, [0, 1, 1, 0])] {
+            let name = format!("{query}, a histogram, {reads:?}");
+            let reply = fixture.ask(reads, query, &asked).await;
+            failures.answer(&name, &reply, &asked, |_| &[], &[]);
+            let sent = fixture.sent(&reply, 1).await;
+            failures.sent(&name, &sent, statements);
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// What a wrong match in an argument says, `at` being a time of the request.
+fn doubled(argument: &str, at: i64) -> String {
+    let time = chrono::DateTime::from_timestamp_millis(at).expect("a time");
+    format!(
+        "compare(): the {argument} argument has more than one series for the same match group of \
+         \"/\" at {}; ask it alone to see which",
+        time.format("%Y-%m-%dT%H:%M:%SZ")
+    )
+}
+
+/// A vector match with two series for one is told, with its argument and its
+/// first step, and never read again to be told.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_tells_a_wrong_match() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let mut failures = Failures::default();
+    let ratio = |by: &str| format!("sum by (pod) (matches / on (pod) ({by} > 0))");
+    let (seventh, fourth) = (ratio("wrong_at_57"), ratio("wrong_at_54"));
+    let none = "sum by (pod) (one_pod / on (pod) wrong_at_54)";
+    let fixed = (fixture.from + 56 * MINUTE) / 1000;
+    let at_fixed =
+        format!("sum by (pod) (matches @ {fixed} / on (pod) (wrong_at_54 @ {fixed} > 0))");
+    let instant = fixture.instant();
+    let range = fixture.minutes(50, 59, 1);
+    let minute = |minute: i64| fixture.from + minute * MINUTE;
+    let sum = "sum by (pod) (matches)";
+    let largest = "max by (pod) (m)";
+    for reads in BOTH {
+        for (name, query, argument, first) in [
+            (
+                "both",
+                format!("compare({seventh}, {fourth})"),
+                "second",
+                54,
+            ),
+            (
+                "the first",
+                format!("compare({seventh}, {sum})"),
+                "first",
+                57,
+            ),
+            (
+                "the second",
+                format!("compare({sum}, {fourth})"),
+                "second",
+                54,
+            ),
+            (
+                "both the same",
+                format!("compare({fourth}, {fourth} > 1)"),
+                "first",
+                54,
+            ),
+            (
+                "without a group",
+                format!("compare({none}, {sum})"),
+                "first",
+                50,
+            ),
+            (
+                "without a group, both",
+                format!("compare({none}, {none})"),
+                "first",
+                50,
+            ),
+            (
+                "at a fixed time",
+                format!("compare({sum}, {at_fixed})"),
+                "second",
+                50,
+            ),
+            (
+                "beside a histogram left out",
+                format!("compare({largest}, {fourth})"),
+                "second",
+                54,
+            ),
+        ] {
+            let name = format!("{name}, {reads:?}");
+            let reply = fixture.ask(reads, &query, &range).await;
+            failures.refused(&name, &reply, &doubled(argument, minute(first)));
+            let sent = fixture.sent(&reply, 1).await;
+            let want = match (reads, name.contains("histogram")) {
+                (Reads::Raw, _) => [0, 0, 1, 0],
+                (Reads::Level, false) => [0, 1, 0, 0],
+                (Reads::Level, true) => [0, 1, 1, 0],
+            };
+            failures.sent(&name, &sent, want);
+            let reply = fixture.ask(reads, &query, &instant).await;
+            // At one step, the first argument's is told.
+            let argument = if name.starts_with("both") {
+                "first"
+            } else {
+                argument
+            };
+            let text = doubled(argument, fixture.end);
+            failures.refused(&format!("{name}, instant"), &reply, &text);
+        }
+        let met = "sum by (pod) (mixed / on (pod) wrong_at_54)";
+        for query in [
+            format!("compare({met}, {sum})"),
+            format!("compare({sum}, {met})"),
+        ] {
+            let reply = fixture.ask(reads, &query, &range).await;
+            let text = "not yet supported: compare() over sum() of \"/\" of native histograms";
+            failures.refused(&format!("{query}, {reads:?}"), &reply, text);
+        }
+        for alone in [&seventh, &fourth, &none.to_string(), &at_fixed] {
+            let reply = fixture.ask(reads, alone, &range).await;
+            let wrong = reply.answer.is_ok().then(|| "  answered alone".to_string());
+            failures.note(format!("{alone}, {reads:?}"), wrong);
+        }
+    }
+    fixture.finish().await;
+
+    let fixture = Fixture::apart().await;
+    let minute = |minute: i64| fixture.from + minute * MINUTE;
+    let hours = fixture.minutes(0, 180, 1);
+    let both = |metric: &str| {
+        let ratio = ratio(metric);
+        [
+            (format!("compare({sum}, {ratio})"), "second"),
+            (format!("compare({ratio}, {sum} > 5)"), "first"),
+        ]
+    };
+    // After the end every server has built to, and between two steps, it is
+    // nobody's.
+    let between = params(minute(60) + MINUTE / 2, minute(64) + MINUTE / 2, 2 * MINUTE);
+    let late = [both("wrong_late"), both("wrong_back offset 10m")];
+    for (query, argument) in late.into_iter().flatten() {
+        let reply = fixture.ask(Reads::Level, &query, &hours).await;
+        let last = last_minute(&reply, &hours).or(reply.answer.is_ok().then_some(165));
+        let wrong = (last != Some(165)).then(|| format!("  {last:?}: {:?}", reply.answer));
+        failures.note(&query, wrong);
+        let reply = fixture.ask(Reads::Raw, &query, &hours).await;
+        failures.refused(&query, &reply, &doubled(argument, minute(168)));
+    }
+    for (query, _) in both("wrong_between") {
+        let reply = fixture.ask(Reads::Level, &query, &between).await;
+        let wrong = reply
+            .answer
+            .as_ref()
+            .err()
+            .map(|e| format!("  refused: {e}"));
+        failures.note(&query, wrong);
+    }
+    for (query, argument) in both("wrong_asked") {
+        let reply = fixture.ask(Reads::Level, &query, &between).await;
+        let text = doubled(argument, minute(62) + MINUTE / 2);
+        failures.refused(&query, &reply, &text);
+        // Four steps are of the bucket that ends at minute 63: the first of
+        // them is told.
+        let quarters = params(minute(60) + MINUTE / 4, minute(64), MINUTE / 4);
+        let reply = fixture.ask(Reads::Level, &query, &quarters).await;
+        let text = doubled(argument, minute(62) + MINUTE / 4);
+        failures.refused(&format!("{query}, quarters"), &reply, &text);
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+const TYPE_OR_UNIT: &str = "sum() of this match of series with the label __type__ or __unit__";
+
+/// What the database does not work out of an aggregation is refused before
+/// its data is asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_of_aggregations_is_refused() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let mut failures = Failures::default();
+    let range = fixture.minutes(50, 60, 5);
+    for (argument, text) in [
+        ("sum(max by (rack) (up))", "sum() of max()"),
+        ("count_values(\"v\", up)", "count_values()"),
+        (
+            "sum by (__name__) (rate(requests[5m]))",
+            "sum() by the metric's name",
+        ),
+        ("sum(up + fill(0) memory_gib)", "sum() of \"+\" with fill"),
+        (
+            "sum by (node) (over * on (pod) group_left (node) (copied > 0))",
+            "sum() with a copied label that changes within the range",
+        ),
+        (
+            "topk(2, over * on (pod) group_left (node) copied)",
+            "topk() with a copied label that changes within the range",
+        ),
+        ("sum by (pod) ((typed_a + typed_b) / matches)", TYPE_OR_UNIT),
+        ("sum by (pod) (with_unit + matches + one_pod)", TYPE_OR_UNIT),
+        ("sum by (__type__) (typed_a or typed_b)", TYPE_OR_UNIT),
+    ] {
+        for query in [
+            format!("compare({argument}, sum(up))"),
+            format!("compare(sum(up), {argument})"),
+        ] {
+            for reads in BOTH {
+                let reply = fixture.ask(reads, &query, &range).await;
+                let want = format!("not yet supported: compare() over {text}");
+                failures.refused(&query, &reply, &want);
+                let sent = fixture.sent(&reply, 0).await;
+                failures.sent(&query, &sent, [0; 4]);
+            }
+        }
+    }
+    fixture.finish().await;
+    failures.end();
 }
 
 /// An average is compared as the database works it out, raw and at the level,

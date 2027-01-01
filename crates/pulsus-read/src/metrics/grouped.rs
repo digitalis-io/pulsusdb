@@ -63,7 +63,7 @@ use pulsus_promql::{
     SelectorId, group_order,
 };
 
-use super::stage::NodeDecline;
+use super::stage::{Cause, NodeDecline};
 
 /// The evaluation grid the statement reduces onto.
 ///
@@ -245,10 +245,13 @@ impl OverGroup {
 
     /// The one owner of which aggregations, with which parameter, the
     /// database computes: over a plain selector, a range function and a pair.
-    pub(super) fn of(op: AggOp, param: Option<&PlanExpr>) -> Option<Self> {
+    pub(super) fn of(op: AggOp, param: Option<&PlanExpr>) -> Result<Self, Cause> {
         let number = || param.and_then(constant_of);
+        let phi = || number().and_then(Phi::of);
+        let phi = || phi().ok_or(Cause::AggregationNumber);
         let pick = |by| number().and_then(|number| Pick::of(by, number));
-        Some(match op {
+        let pick = |by| pick(by).ok_or(Cause::AggregationNumber);
+        Ok(match op {
             AggOp::Sum => OverGroup::Fold(RangeAggOp::Sum),
             AggOp::Avg => OverGroup::Fold(RangeAggOp::Avg),
             AggOp::Count => OverGroup::Fold(RangeAggOp::Count),
@@ -257,12 +260,20 @@ impl OverGroup {
             AggOp::Group => OverGroup::Fold(RangeAggOp::Group),
             AggOp::Stddev => OverGroup::Fold(RangeAggOp::Stddev),
             AggOp::Stdvar => OverGroup::Fold(RangeAggOp::Stdvar),
-            AggOp::Quantile => OverGroup::Fold(RangeAggOp::Quantile(number().and_then(Phi::of)?)),
+            AggOp::Quantile => OverGroup::Fold(RangeAggOp::Quantile(phi()?)),
             AggOp::Topk => OverGroup::Pick(pick(PickBy::Largest)?),
             AggOp::Bottomk => OverGroup::Pick(pick(PickBy::Smallest)?),
             AggOp::LimitK => OverGroup::Pick(pick(PickBy::First)?),
-            _ => return None,
+            _ => return Err(Cause::Aggregation),
         })
+    }
+
+    /// Its name in PromQL.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            OverGroup::Fold(op) => op.name(),
+            OverGroup::Pick(pick) => pick.by.name(),
+        }
     }
 
     /// As an explain entry says it.
@@ -824,21 +835,26 @@ impl Combine {
         matches!(self, Combine::Operator { named, .. } if named.changes_metric_schema())
     }
 
-    fn told(&self) -> String {
+    /// The operator as the query has it.
+    pub(super) fn written(&self) -> &'static str {
         use pulsus_promql::plan::SetOp;
         match self {
-            Combine::Operator {
-                named,
-                bool_modifier,
-                ..
-            } => {
-                let modifier = if *bool_modifier { " bool" } else { "" };
-                format!("{}{modifier}", named.item_type_str())
-            }
-            Combine::Set(SetOp::And) => "and".to_string(),
-            Combine::Set(SetOp::Or) => "or".to_string(),
-            Combine::Set(SetOp::Unless) => "unless".to_string(),
+            Combine::Operator { named, .. } => named.item_type_str(),
+            Combine::Set(SetOp::And) => "and",
+            Combine::Set(SetOp::Or) => "or",
+            Combine::Set(SetOp::Unless) => "unless",
         }
+    }
+
+    fn told(&self) -> String {
+        let modifier = match self {
+            Combine::Operator {
+                bool_modifier: true,
+                ..
+            } => " bool",
+            Combine::Operator { .. } | Combine::Set(_) => "",
+        };
+        format!("{}{modifier}", self.written())
     }
 }
 
@@ -1150,19 +1166,20 @@ impl ValueFn {
         }
     }
 
-    /// The steps `func` over a value is, in the order they are applied, or
-    /// `None` where the evaluator must answer: a function whose last digits
-    /// ClickHouse gives otherwise, a number not known beforehand or not
-    /// finite, or `clamp` with its bounds the wrong way round.
+    /// The steps `func` over a value is, in the order they are applied, or why
+    /// the evaluator must answer: a function whose last digits ClickHouse
+    /// gives otherwise, a number not known beforehand or not finite, or
+    /// `clamp` with its bounds the wrong way round.
     #[deny(clippy::wildcard_enum_match_arm)]
-    fn of(func: pulsus_promql::MathFn, args: &[Box<PlanExpr>]) -> Option<Vec<ValueFn>> {
+    fn of(func: pulsus_promql::MathFn, args: &[Box<PlanExpr>]) -> Result<Vec<ValueFn>, Cause> {
         use pulsus_promql::MathFn;
         let number = |at: usize| {
-            let number = constant_of(args.get(at)?)?;
-            let kept = number.is_finite() && !(number == 0. && number.is_sign_negative());
-            kept.then_some(number)
+            let number = args.get(at).and_then(|arg| constant_of(arg));
+            let kept =
+                |number: &f64| number.is_finite() && !(*number == 0. && number.is_sign_negative());
+            number.filter(kept).ok_or(Cause::FunctionNumbers)
         };
-        Some(vec![match func {
+        Ok(vec![match func {
             MathFn::Abs => ValueFn::Abs,
             MathFn::Ceil => ValueFn::Ceil,
             MathFn::Floor => ValueFn::Floor,
@@ -1176,7 +1193,8 @@ impl ValueFn {
             MathFn::Clamp => {
                 let (least, most) = (number(0)?, number(1)?);
                 return (least <= most)
-                    .then(|| vec![ValueFn::AtMost(most), ValueFn::AtLeast(least)]);
+                    .then(|| vec![ValueFn::AtMost(most), ValueFn::AtLeast(least)])
+                    .ok_or(Cause::FunctionNumbers);
             }
             MathFn::Exp
             | MathFn::Ln
@@ -1193,12 +1211,13 @@ impl ValueFn {
             | MathFn::Tanh
             | MathFn::Asinh
             | MathFn::Acosh
-            | MathFn::Atanh => return None,
+            | MathFn::Atanh => return Err(Cause::Function),
         }])
     }
 
-    /// The steps `expr` is over its argument, and the argument.
-    pub(super) fn over(expr: &PlanExpr) -> Option<(Vec<ValueFn>, &PlanExpr)> {
+    /// The steps `expr` is over its argument, and the argument, or why it is
+    /// none; `None` for what is no such function.
+    pub(super) fn over(expr: &PlanExpr) -> Option<Result<(Vec<ValueFn>, &PlanExpr), Cause>> {
         let PlanExpr::MathFn {
             func,
             arg,
@@ -1207,7 +1226,8 @@ impl ValueFn {
         else {
             return None;
         };
-        Some((ValueFn::of(*func, scalar_args)?, arg))
+        let steps = ValueFn::of(*func, scalar_args);
+        Some(steps.map(|steps| (steps, &**arg)))
     }
 
     fn told(self) -> String {
@@ -1264,7 +1284,7 @@ impl ScalarSteps {
     /// What is applied, the last first and all before what it is applied to,
     /// as an explain entry says it: `sum(abs(m - 1) / 8 / 2)` has `numbers
     /// applied: 2; functions applied: abs; numbers applied: 1; `.
-    fn told(&self) -> String {
+    pub(super) fn told(&self) -> String {
         let steps: Vec<&ValueStep> = self.iter().collect();
         steps
             .chunk_by(|one, next| {
@@ -1314,9 +1334,8 @@ pub struct RangePush {
     pub drop_name: bool,
     /// What each count of native histograms its rows tell does.
     pub met: [OnMet; COUNTS],
-    /// Where a note about values no share can be taken of points (issue
-    /// #873); `None` for a node that takes none.
-    pub shares_at: Option<usize>,
+    /// What a comparison's rows are read by (issue #873).
+    pub compared: Option<Box<super::promql_compare::Compared>>,
     /// How many members of a group it keeps, where it does.
     pub kept: Option<f64>,
 }
@@ -1348,6 +1367,21 @@ impl RangePush {
             _ => None,
         })
     }
+
+    /// The error of an argument of a comparison, its match wrong at a step the
+    /// levels are `built` to: the first step's, and there the first
+    /// argument's.
+    pub fn wrong_match(&self, rows: &RangeRows, built: Option<i64>) -> Option<PromqlError> {
+        let compared = self.compared.as_ref()?;
+        let steps = rows.wrong_matches.iter().enumerate();
+        let first = steps.filter_map(|(argument, step)| Some(((*step)?, argument)));
+        let (step, argument) = first.min()?;
+        let at_ms = self.grid.point(step).start_ms;
+        // One at a fixed time is the error of the first step.
+        let asked_ms = self.grid.step_time(at_ms).unwrap_or(compared.asked_ms.0);
+        let answered = built.is_none_or(|built| at_ms <= built);
+        answered.then(|| compared.wrong_match(argument, asked_ms, self.grid.step_ms))
+    }
 }
 
 /// D4: `by (__name__)`: the one test of whether a group has its series'
@@ -1378,9 +1412,14 @@ impl<'e> RangeCall<'e> {
         Some(RangeCall { of, args, source })
     }
 
-    /// The function as the database computes it, `None` when it does not,
-    /// and what it is over.
-    pub(super) fn parts(self) -> (Option<PushedRangeFn>, &'e pulsus_promql::plan::RangeSource) {
+    /// The function as the database computes it, or why it does not, and what
+    /// it is over.
+    pub(super) fn parts(
+        self,
+    ) -> (
+        Result<PushedRangeFn, Cause>,
+        &'e pulsus_promql::plan::RangeSource,
+    ) {
         let counter = [
             PushedRangeFn::Rate,
             PushedRangeFn::Irate,
@@ -1389,11 +1428,13 @@ impl<'e> RangeCall<'e> {
         .into_iter()
         .find(|func| func.windowed() == self.of);
         let grid = || {
-            let func = GRID_FNS.iter().find(|func| func.of == self.of)?;
-            let parameter = func.parameter.read(self.args)?;
-            Some(PushedRangeFn::Grid(GridCall { func, parameter }))
+            let func = GRID_FNS.iter().find(|func| func.of == self.of);
+            let func = func.ok_or(Cause::RangeFunction)?;
+            let parameter = func.parameter.read(self.args);
+            let parameter = parameter.ok_or(Cause::RangeFunctionNumber)?;
+            Ok(PushedRangeFn::Grid(GridCall { func, parameter }))
         };
-        (counter.or_else(grid), self.source)
+        (counter.map_or_else(grid, Ok), self.source)
     }
 }
 /// A rounded range's factor, `asked / read`: the evaluator's own
@@ -1434,6 +1475,8 @@ pub struct RangeRows {
     /// Issue #989 step P8b: the first step, in grid order, at which a match
     /// is wrong.
     first_bad: Option<u32>,
+    /// The same of each argument of a comparison.
+    wrong_matches: [Option<u32>; COUNTS],
     /// P3-cut: the least point its levels are built to.
     built: Option<i64>,
     /// The runs, and each number's place among them.
@@ -1450,7 +1493,7 @@ impl RangeRows {
         points: u32,
     ) {
         use super::render::stages::{
-            NODE_HISTOGRAMS, SCOPE_HISTOGRAMS, SECOND_HISTOGRAMS, UNDIVIDED,
+            NODE_HISTOGRAMS, SCOPE_HISTOGRAMS, SECOND_HISTOGRAMS, UNDIVIDED, WRONG_MATCHES,
         };
         match class {
             RunsClass::Facts => {
@@ -1467,6 +1510,11 @@ impl RangeRows {
                         self.undivided = true;
                     } else if gi == points + SCOPE_HISTOGRAMS {
                         self.hist_n += value;
+                    } else if let Some(wrong) = gi
+                        .checked_sub(points + WRONG_MATCHES)
+                        .and_then(|argument| self.wrong_matches.get_mut(argument as usize))
+                    {
+                        *wrong = Some(value as u32);
                     }
                 }
             }
@@ -1531,6 +1579,19 @@ impl BuiltLeaves {
         })
     }
 
+    /// `leaves` and, if it tells its point, one more, its window's start
+    /// `told_ms`.
+    pub fn with(leaves: Option<Self>, told_ms: Option<i64>) -> Option<Self> {
+        let one = BuiltLeaves::of(told_ms.into_iter());
+        let (Some(met), Some(more)) = (leaves, one) else {
+            return leaves.or(one);
+        };
+        Some(BuiltLeaves {
+            count: met.count + more.count,
+            least_start_ms: met.least_start_ms.min(more.least_start_ms),
+        })
+    }
+
     /// The point the node is answered to, of what its statement `told`.
     pub fn observed(self, told: Option<i64>) -> i64 {
         observed(told, self.least_start_ms)
@@ -1561,7 +1622,8 @@ pub fn range_rows_node(
             annotations.info_at(*at, histogram_ignored_in_aggregation_info(aggregation));
         }
     }
-    if let Some(at) = push.shares_at.filter(|_| rows.undivided) {
+    let shares_at = push.compared.as_ref().map(|compared| compared.shares_at);
+    if let Some(at) = shares_at.filter(|_| rows.undivided) {
         use pulsus_promql::annotations::messages::compare_needs_finite_values_info;
         annotations.info_at(at, compare_needs_finite_values_info());
     }
@@ -2015,7 +2077,7 @@ mod tests {
             series: super::super::series_table::NodeSeries::One(numbering.finish()).into(),
             drop_name: shape.leaf.drops_name(),
             met: [shape.on_histogram().on_met(), OnMet::Nothing],
-            shares_at: None,
+            compared: None,
             kept: None,
         };
         let mut read = RangeRows::default();

@@ -83,6 +83,7 @@ pub static L1: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_rece
 pub static L2: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_m_l2");
 pub static L3: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_m_l3");
 pub static L5: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_m_l5");
+pub static L6: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_m_l6");
 pub static C5B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_m_c5b");
 pub static C4: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_compiler_c4");
 pub static V27E: pulsus_testkit::TestDb =

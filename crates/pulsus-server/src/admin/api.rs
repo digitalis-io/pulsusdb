@@ -44,11 +44,11 @@ pub(crate) async fn config(State(state): State<AppState>) -> Response {
 /// not such an object is `400`; refused inputs are `422`. Accepted inputs
 /// answer with `warnings`, `[]` when there are none.
 fn setup_validated(body: &[u8]) -> Result<Validated, Box<Response>> {
-    let pairs: BTreeMap<String, String> = serde_json::from_slice(body).map_err(|e| {
+    let pairs: BTreeMap<String, String> = serde_json::from_slice(body).map_err(|failure| {
         Box::new(
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"errors": [{"field": null, "message": e.to_string()}]})),
+                Json(json!({"errors": [{"field": null, "message": failure.to_string()}]})),
             )
                 .into_response(),
         )
@@ -73,15 +73,15 @@ pub(crate) async fn setup_validate(body: Bytes) -> Response {
 
 pub(crate) async fn setup_bundle(body: Bytes) -> Response {
     match setup_validated(&body) {
-        Ok(v) => {
-            let files: Vec<serde_json::Value> = pulsus_setup::bundle(&v)
+        Ok(validated) => {
+            let files: Vec<serde_json::Value> = pulsus_setup::bundle(&validated)
                 .into_iter()
-                .map(|f| {
-                    let destination = pulsus_setup::destination_label(&v, &f.path);
-                    json!({ "path": f.path, "destination": destination, "content": f.content })
+                .map(|file| {
+                    let destination = pulsus_setup::destination_label(&validated, &file.path);
+                    json!({ "path": file.path, "destination": destination, "content": file.content })
                 })
                 .collect();
-            Json(json!({ "totals": v.totals(), "warnings": v.warnings, "files": files }))
+            Json(json!({ "totals": validated.totals(), "warnings": validated.warnings, "files": files }))
                 .into_response()
         }
         Err(res) => *res,
@@ -102,10 +102,7 @@ pub(crate) async fn cluster(State(state): State<AppState>) -> Response {
     let Some(peers) = state.recent.as_ref().and_then(|r| r.peers()) else {
         return membership_off();
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64);
-    Json(peers.cluster(now)).into_response()
+    Json(peers.cluster(peers.now_ms())).into_response()
 }
 
 /// `POST /admin/api/v1/cluster/leave` with `{"name"?: string}`: this server
@@ -126,10 +123,10 @@ pub(crate) async fn cluster_leave(State(state): State<AppState>, body: Bytes) ->
     } else {
         match serde_json::from_slice(&body) {
             Ok(l) => l,
-            Err(e) => {
+            Err(failure) => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({"errors": [{"field": null, "message": e.to_string()}]})),
+                    Json(json!({"errors": [{"field": null, "message": failure.to_string()}]})),
                 )
                     .into_response();
             }
@@ -188,12 +185,12 @@ mod tests {
     /// With membership on, `GET /admin/api/v1/cluster` answers the map.
     #[tokio::test]
     async fn the_cluster_view_answers_with_membership_on() {
-        let p = peers();
+        let membership = peers();
         let req = Request::get("/admin/api/v1/cluster")
             .header(header::AUTHORIZATION, PAIR)
             .body(Body::empty())
             .expect("a request");
-        let (status, json) = call(admin(&p), req).await;
+        let (status, json) = call(admin(&membership), req).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["self"], "a", "{json}");
         assert_eq!(json["state"], "active", "{json}");
@@ -204,13 +201,17 @@ mod tests {
     /// leave; `{}` makes it leave.
     #[tokio::test]
     async fn a_leave_with_an_unknown_field_changes_nothing() {
-        let p = peers();
-        let (status, json) = call(admin(&p), leave(r#"{"member":"c"}"#)).await;
+        let membership = peers();
+        let (status, json) = call(admin(&membership), leave(r#"{"member":"c"}"#)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
-        assert_eq!(p.own().state, State::Active, "left on a misspelt field");
-        let (status, json) = call(admin(&p), leave("{}")).await;
+        assert_eq!(
+            membership.own().state,
+            State::Active,
+            "left on a misspelt field"
+        );
+        let (status, json) = call(admin(&membership), leave("{}")).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{json}");
         assert_eq!(json["state"], "leaving", "{json}");
-        assert_eq!(p.own().state, State::Leaving, "this server leaves");
+        assert_eq!(membership.own().state, State::Leaving, "this server leaves");
     }
 }
