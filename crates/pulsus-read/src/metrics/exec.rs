@@ -59,6 +59,7 @@ use super::promql_recent::Recent;
 use super::render::names::LabelSource;
 use super::render::promql_compare::ArgumentSql;
 use super::render::sample::{self, MultiSql, listed_statements, multi_statements};
+use super::render::stages::HistogramsOf;
 use super::render::{self, Continuation, Statement, Then};
 use super::sample_rows::{HistSampleRow, LabelledPairedRow, PairedSampleRow, SampleRow};
 use super::series::{
@@ -5353,21 +5354,26 @@ struct LevelsOf {
 }
 
 impl LevelsOf {
-    /// Those of `reads`, and the conditions as parts.
-    fn of(reads: &NodeReads<'_, '_>, specs: &[SideSpec]) -> (Option<BuiltLeaves>, Vec<String>) {
+    /// Those of `reads`, and the conditions as parts, which count `counted`.
+    fn of(
+        reads: &NodeReads<'_, '_>,
+        specs: &[SideSpec],
+        counted: HistogramsOf,
+    ) -> (Option<BuiltLeaves>, Vec<String>) {
         let grid = reads.shape.grid();
         let (mut starts, mut own) = (Vec::new(), Vec::new());
         for LeafRead { table, input, leaf } in reads.leaves() {
             let Some(level) = &leaf.level else { continue };
-            let side = specs[input].grid;
+            let SideSpec {
+                grid: side,
+                range_ms,
+                ..
+            } = specs[input];
             if side.tells_built(true) {
                 starts.push(grid.told(side, level.window.0));
             }
             let series = super::render::names::Set::Table(table);
-            own.push(super::render::routed::hist_part(
-                series,
-                FoldNode::window(leaf),
-            ));
+            own.push(counted.part(series, FoldNode::window(leaf), side, range_ms));
         }
         (BuiltLeaves::of(starts.into_iter()), own)
     }
@@ -5376,7 +5382,7 @@ impl LevelsOf {
 impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
     fn new(at: At<'e, 'q>, node: FoldNode<'n>) -> Self {
         let (grid, specs) = (node.shape.grid(), node.shape.specs());
-        let (mut built, own) = LevelsOf::of(&node.reads(), &specs);
+        let (mut built, own) = LevelsOf::of(&node.reads(), &specs, HistogramsOf::Window);
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
         // Addendum r6: the histograms of its levels' own series. A comparison
         // counts those of its arguments.
@@ -5391,7 +5397,8 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
             let NodeRead::Results(_, reads) = read else {
                 continue;
             };
-            let (told, own) = LevelsOf::of(&reads, &specs);
+            let counted = HistogramsOf::Steps(at.asked);
+            let (told, own) = LevelsOf::of(&reads, &specs, counted);
             let own: Vec<&str> = own.iter().map(String::as_str).collect();
             results.push(LevelsOf {
                 built: told,
@@ -5475,13 +5482,12 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
                         ArgumentSql::Results(Box::new(fold), table)
                     }
                 });
-                let asked = self.at.asked.and_then(|asked| leaves.grid.asked(asked));
                 render::compare(
                     cq,
                     &render::promql_compare::CompareSql {
                         leaves,
                         steps: compare.arguments.each_ref().map(|one| one.steps()),
-                        asked,
+                        asked: self.at.asked,
                     },
                 )
             }

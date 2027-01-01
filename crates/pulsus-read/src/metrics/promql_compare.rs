@@ -5,17 +5,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use pulsus_promql::plan::{OverTimeParamFn, RangeSource};
-use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId, SelectorSpec};
+use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan};
 
 use super::compile::{operator_of, spelled};
-use super::grouped::{
-    Grid, JoinOp, Leaf, LeafValue, MOST_INPUTS, MadeInto, OnHistogram, RangeCall, ScalarSteps,
-};
+use super::grouped::{Grid, Leaf, LeafValue, MOST_INPUTS, MadeInto, OnHistogram, ScalarSteps};
 use super::pair_table::NumberedSide;
 use super::series_table::{GroupKey, NodeSeries};
 use super::shape::FoldShape;
-use super::stage::{NodeDecline, Refused, Stage, combines};
+use super::stage::{Cause, Refused, Stage, combines};
 use crate::compare::{META_TYPE, SIDES};
 
 /// How many arguments a comparison has.
@@ -198,12 +195,14 @@ impl Compared {
         }
     }
 
-    /// The error of the match of argument `argument`, wrong at `at_ms`, a step
-    /// that was read: told at the step asked for that takes it.
-    pub fn wrong_match(&self, argument: usize, at_ms: i64) -> PromqlError {
+    /// The error of the match of argument `argument`, wrong in the `width_ms`
+    /// up to `at_ms`, a step that was read: told at the first step asked for
+    /// that is there.
+    pub fn wrong_match(&self, argument: usize, at_ms: i64, width_ms: i64) -> PromqlError {
         let (first_ms, step_ms) = self.asked_ms;
-        let after_ms = at_ms.saturating_sub(first_ms);
-        let asked_ms = at_ms - after_ms.checked_rem_euclid(step_ms).unwrap_or(0);
+        let from_ms = at_ms.saturating_sub(width_ms).saturating_add(1);
+        let after_ms = first_ms.saturating_sub(from_ms).rem_euclid(step_ms.max(1));
+        let asked_ms = from_ms.saturating_add(after_ms).max(first_ms);
         let at = chrono::DateTime::from_timestamp_millis(asked_ms).unwrap_or_default();
         PromqlError::BadMatching {
             detail: format!(
@@ -238,41 +237,55 @@ pub fn too_long() -> PromqlError {
 /// What the comparison of `plan` that `refused` is about is refused with;
 /// `None` for an aggregate, which is read in. The one place that words it.
 pub fn refusal(plan: &QueryPlan, refused: &Refused) -> Option<PromqlError> {
-    let path = refused.declined?.in_query(plan);
-    declined(plan, &path, refused.why).map(unsupported)
+    let (place, cause) = refused.declined?;
+    declined(&place.in_query(plan), cause).map(unsupported)
 }
 
-/// What is said where the last expression of `path` is declined for `why`: it,
-/// and what of the comparison's argument stands around it, from the outside
+/// What is said where the last expression of `path` is declined for `cause`:
+/// it, and what of the comparison's argument stands around it, from the outside
 /// in, but for the numbers and the functions of one value.
-fn declined(plan: &QueryPlan, path: &[&PlanExpr], why: NodeDecline) -> Option<String> {
+fn declined(path: &[&PlanExpr], cause: Cause) -> Option<String> {
     let (&node, outer) = path.split_last()?;
     let argument = outer.rsplit(|expr| matches!(expr, PlanExpr::Compare { .. }));
     let around = argument.take(1).flatten().copied();
-    let around: Vec<&PlanExpr> = around.filter(|expr| groups(expr)).collect();
-    let over = match why {
-        NodeDecline::Parameter => "a number that can change with the step".to_string(),
-        NodeDecline::GridOverflow => return Some(not_over("times this far apart")),
-        NodeDecline::StatementTooLarge => return Some(TOO_LONG.to_string()),
-        NodeDecline::Selector => {
-            let inside = selector_of(node).is_some_and(|id| plan.selectors[id].in_subquery);
-            if inside {
-                return Some("compare() inside a subquery".to_string());
-            }
-            unread_selector(plan, node)
-        }
-        NodeDecline::RangeFunction | NodeDecline::Function => unread_function(node),
-        NodeDecline::Aggregation => match (node, around.is_empty()) {
-            (PlanExpr::Aggregate { param: Some(_), .. }, true) => {
-                format!("{} with this number", spelled(node))
-            }
-            _ => spelled(node),
-        },
-        NodeDecline::NameGrouping => format!("{} by the metric's name", spelled(node)),
-        NodeDecline::Operator => uncombined(&around, node),
-        NodeDecline::Matching => unmatched(node),
+    let around = around.filter(|expr| groups(expr));
+    let name = || spelled(node);
+    let operator = || format!("\"{}\"", operator_of(node).unwrap_or_default());
+    // What a selector is, by itself or under its range function.
+    let selector = |what: &str| match node {
+        PlanExpr::Selector(_) => what.to_string(),
+        _ => format!("{} of {what}", name()),
     };
-    let around = around.into_iter().map(|outer| match operator_of(outer) {
+    let over = match cause {
+        Cause::GridOverflow => return Some(not_over("times this far apart")),
+        Cause::StatementTooLarge => return Some(TOO_LONG.to_string()),
+        Cause::InSubquery => return Some("compare() inside a subquery".to_string()),
+        Cause::Aggregation
+        | Cause::RangeFunction
+        | Cause::Function
+        | Cause::Selector
+        | Cause::Operator => name(),
+        Cause::AggregationNumber | Cause::RangeFunctionNumber => {
+            format!("{} with this number", name())
+        }
+        Cause::FunctionNumbers => format!("{} with these numbers", name()),
+        Cause::RangeFunctionFixed => format!("{} at a fixed time", name()),
+        Cause::OfSubquery => selector("a subquery"),
+        Cause::Smoothed => selector("a smoothed range"),
+        Cause::Anchored => selector("an anchored range"),
+        Cause::SecondName => selector("a metric name with a second matcher on the name"),
+        Cause::NoName => selector("a selector without a metric name"),
+        Cause::NameGrouping => format!("{} by the metric's name", name()),
+        Cause::TooManyVectors => format!("more than {MOST_INPUTS} vectors"),
+        Cause::MembersOfSeveral => operator(),
+        Cause::Fill => format!("{} with fill", operator()),
+        Cause::ChosenLabels => format!(
+            "{} of more than two vectors, matched by chosen labels",
+            operator()
+        ),
+        Cause::Parameter => "a number that can change with the step".to_string(),
+    };
+    let around = around.map(|outer| match operator_of(outer) {
         Some(operator) => format!("\"{operator}\" of "),
         None => format!("{} of ", spelled(outer)),
     });
@@ -283,97 +296,6 @@ fn declined(plan: &QueryPlan, path: &[&PlanExpr], why: NodeDecline) -> Option<St
 /// between two vectors.
 fn groups(expr: &PlanExpr) -> bool {
     matches!(expr, PlanExpr::Aggregate { .. }) || combines(expr)
-}
-
-/// An operator whose results are not worked out: no statement computes it, or
-/// not what is `around` it of so many vectors.
-fn uncombined(around: &[&PlanExpr], node: &PlanExpr) -> String {
-    let computed = match node {
-        PlanExpr::Binary { op, .. } => JoinOp::of(*op).is_ok(),
-        _ => true,
-    };
-    match around {
-        [PlanExpr::Aggregate { param, .. }, ..] if computed => match (param, operator_of(node)) {
-            (Some(_), Some(operator)) => format!("\"{operator}\""),
-            _ => format!("more than {MOST_INPUTS} vectors"),
-        },
-        _ => spelled(node),
-    }
-}
-
-/// What of the match of `node` is not worked out.
-fn unmatched(node: &PlanExpr) -> String {
-    let operator = operator_of(node).unwrap_or_default();
-    match node {
-        PlanExpr::Binary { fill, .. } if *fill != pulsus_promql::FillValues::default() => {
-            format!("\"{operator}\" with fill")
-        }
-        _ => format!("\"{operator}\" of more than two vectors, matched by chosen labels"),
-    }
-}
-
-/// What a range function reads, `None` for any other expression.
-fn range_of(node: &PlanExpr) -> Option<&RangeSource> {
-    match node {
-        PlanExpr::RangeFn { source, .. }
-        | PlanExpr::OverTime { source, .. }
-        | PlanExpr::OverTimeParam { source, .. } => Some(source),
-        _ => None,
-    }
-}
-
-/// The selector `node` reads by itself, no subquery between.
-fn selector_of(node: &PlanExpr) -> Option<SelectorId> {
-    match (node, range_of(node)) {
-        (PlanExpr::Selector(id), _) | (_, Some(RangeSource::Selector(id))) => Some(*id),
-        _ => None,
-    }
-}
-
-/// A function that is not worked out; one that is, but for the numbers it is
-/// given, or for its fixed time.
-fn unread_function(node: &PlanExpr) -> String {
-    let name = spelled(node);
-    match node {
-        PlanExpr::MathFn { scalar_args, .. } if !scalar_args.is_empty() => {
-            format!("{name} with these numbers")
-        }
-        PlanExpr::OverTimeParam {
-            func: OverTimeParamFn::Quantile | OverTimeParamFn::PredictLinear,
-            ..
-        } => match RangeCall::of(node).and_then(|call| call.parts().0) {
-            None => format!("{name} with this number"),
-            Some(_) => format!("{name} at a fixed time"),
-        },
-        _ => name,
-    }
-}
-
-/// What of a selector's name is not read.
-fn unread_name(selector: &SelectorSpec) -> &'static str {
-    match selector.metric_name {
-        Some(_) => "a metric name with a second matcher on the name",
-        // Only a side of a pair needs one.
-        None => "a selector without a metric name",
-    }
-}
-
-/// What of a selector is not read: what stands around it, or its name.
-fn unread_selector(plan: &QueryPlan, node: &PlanExpr) -> String {
-    match (node, range_of(node)) {
-        (PlanExpr::Selector(id), _) => unread_name(&plan.selectors[*id]).to_string(),
-        (_, Some(RangeSource::Subquery(_))) => format!("{} of a subquery", spelled(node)),
-        (_, Some(RangeSource::Selector(id))) => {
-            let selector = &plan.selectors[*id];
-            let range = match (selector.smoothed, selector.anchored) {
-                (true, _) => "a smoothed range",
-                (false, true) => "an anchored range",
-                (false, false) => unread_name(selector),
-            };
-            format!("{} of {range}", spelled(node))
-        }
-        (_, None) => spelled(node),
-    }
 }
 
 /// One series of a comparison's read, its number its place in it.

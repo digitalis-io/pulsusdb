@@ -15,7 +15,7 @@ use super::grouped::{
 };
 use super::last::Tells;
 use super::names::{Col, SERIES_IDS, Set, TableName, member};
-use super::routed::{NONE_COUNTED, hist_alternatives, hist_n, hist_part};
+use super::routed::{NONE_COUNTED, hist_alternatives, hist_n, hist_part_read};
 use super::tenancy::{TenantLit, sql_text, table_read};
 use super::{last, sample};
 
@@ -201,13 +201,20 @@ impl<'a> LeavesSql<'a> {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn own_histograms(&self) -> String {
+        self.histograms_of(HistogramsOf::Window)
+    }
+
     /// The histograms of the node's own series, counted where its samples are
     /// read: written as its scope's are, so that a scope of no other selector
     /// is the same text and is counted once.
-    pub(super) fn own_histograms(&self) -> String {
-        let parts = self
-            .counted()
-            .map(|side| hist_part(Set::Table(side.table), histogram_window(side)));
+    fn histograms_of(&self, of: HistogramsOf) -> String {
+        let part = |side: &SideSql<'_>| {
+            let window = histogram_window(side);
+            of.part(Set::Table(side.table), window, side.grid, side.range_ms)
+        };
+        let parts = self.counted().map(part);
         let parts: Vec<String> = parts.collect();
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         hist_alternatives(&parts, &[]).expect("a leaf whose histograms are counted")
@@ -358,6 +365,60 @@ impl std::fmt::Display for ToldAt {
     }
 }
 
+/// Which native histograms of a leaf's series a statement counts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HistogramsOf {
+    /// Every one of the window it reads: where there are any the samples are
+    /// read another way, which gives the answer.
+    Window,
+    /// Those that a step asked for reads, for a statement that nothing stands
+    /// in for. Given are the first of these steps and the distance to the
+    /// next, in the request's time, where the steps read are a level's bucket
+    /// ends; each then reads what the bucket that holds it does.
+    Steps(Option<(i64, i64)>),
+}
+
+impl HistogramsOf {
+    /// The condition that counts them, of the series `set`, where each step of
+    /// `grid` reads `range_ms`, and all of them `window`.
+    pub fn part(self, set: Set<'_>, window: (i64, i64), grid: Grid, range_ms: i64) -> String {
+        hist_part_read(set, window, self.read(grid, range_ms).as_deref())
+    }
+
+    /// Whether a step asked for reads the time `unix_milli`; `None` where
+    /// every time of the window is read, for no step is further from the next
+    /// than it reads.
+    fn read(self, grid: Grid, range_ms: i64) -> Option<String> {
+        let HistogramsOf::Steps(asked) = self else {
+            return None;
+        };
+        let own = (grid.start_ms, grid.step_ms);
+        let (first, step) = asked.map_or(Some(own), |asked| grid.asked(asked))?;
+        if grid.one_step() || step <= range_ms {
+            return None;
+        }
+        if asked.is_none() {
+            let from = first - range_ms + 1;
+            return Some(format!(
+                "positiveModulo(unix_milli - {from}, {step}) < {range_ms}"
+            ));
+        }
+        // The bucket ends that read it are those from `low`, which is not one,
+        // to `high`. A step is between the two, or none of them is asked for.
+        let bucket_end = |time: String| {
+            format!(
+                "({time} - positiveModulo({time} - {}, {}))",
+                grid.start_ms, grid.step_ms
+            )
+        };
+        let low = bucket_end("(unix_milli - 1)".to_string());
+        let high = bucket_end(format!("(unix_milli + {})", range_ms - 1));
+        Some(format!(
+            "positiveModulo({high} - {first}, {step}) < {high} - {low}"
+        ))
+    }
+}
+
 /// The window a leaf's native histograms are counted over.
 pub(super) fn histogram_window(side: &SideSql<'_>) -> (i64, i64) {
     match side.level {
@@ -376,6 +437,11 @@ pub(super) fn tells_histograms(side: &SideSql<'_>) -> bool {
 /// first where a leaf does not tell of its own, and nothing is read where
 /// there are any.
 pub fn fold_statement(fold: &FoldSql<'_>) -> String {
+    fold_statement_over(fold, HistogramsOf::Window)
+}
+
+/// The same, the native histograms counted those of `of`.
+pub(super) fn fold_statement_over(fold: &FoldSql<'_>, of: HistogramsOf) -> String {
     let (rows, beside) = match (&fold.pair, fold.leaves.side.value, fold.op) {
         (None, LeafValue::LastReading, OverGroup::Fold(op)) => {
             last::rows(fold, op, &number(SERIES_IDS))
@@ -397,7 +463,7 @@ pub fn fold_statement(fold: &FoldSql<'_>) -> String {
         }
     };
     match fold.leaves.counted().next() {
-        Some(_) => counted(fold, &rows, beside),
+        Some(_) => counted(fold, &rows, beside, of),
         None => format!("{}\n{rows}", head(fold, beside)),
     }
 }
@@ -438,8 +504,8 @@ pub(super) fn grid_and_series<R: ReadSql>(
 
 /// A statement that counts the native histograms of its window first: nothing
 /// is read where there are any, and its facts tell how many.
-fn counted(fold: &FoldSql<'_>, rows: &str, beside: Option<&str>) -> String {
-    let own = fold.leaves.own_histograms();
+fn counted(fold: &FoldSql<'_>, rows: &str, beside: Option<&str>, of: HistogramsOf) -> String {
+    let own = fold.leaves.histograms_of(of);
     let parts = fold.hist_parts.unwrap_or(&own);
     let lit = TenantLit::of(fold.leaves.side.tenant);
     let hist_read = table_read(fold.leaves.hist_samples_table, None, &lit);

@@ -267,9 +267,8 @@ impl NodeSeries {
     }
 
     /// The numbers its statement can give a result, in order, each with the
-    /// result's labels and, where it has one, its name; none for a comparison.
-    /// Not to be asked of a pair whose groups are two parts
-    /// ([`PairTable::adds`]), for those are not listed.
+    /// result's labels; none for a comparison, and none for a pair whose
+    /// numbers are of two parts ([`PairTable::adds`]).
     pub(super) fn results(&self) -> Vec<(u32, Cow<'_, GroupKey>)> {
         match self {
             NodeSeries::One(table) => table.told_all().collect(),

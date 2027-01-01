@@ -9,11 +9,12 @@ use super::super::grouped::ScalarSteps;
 use super::super::promql_compare::ARGUMENTS;
 use super::grouped::SideSql;
 use super::names::{Set, TableName};
-use super::routed::{hist_alternatives, hist_counts, hist_part};
+use super::routed::{hist_alternatives, hist_counts};
 use super::stages::{
-    Facts, FoldSql, Histograms, LeavesSql, NODE_HISTOGRAMS, ReadSql, SCOPE_HISTOGRAMS,
-    SECOND_HISTOGRAMS, ToldAt, UNDIVIDED, Unmet, Value, WRONG_MATCHES, fold_statement,
-    grid_and_series, histogram_window, leaf, leaves, of_input, tells_histograms,
+    Facts, FoldSql, Histograms, HistogramsOf, LeavesSql, NODE_HISTOGRAMS, ReadSql,
+    SCOPE_HISTOGRAMS, SECOND_HISTOGRAMS, ToldAt, UNDIVIDED, Unmet, Value, WRONG_MATCHES,
+    fold_statement_over, grid_and_series, histogram_window, leaf, leaves, of_input,
+    tells_histograms,
 };
 use super::tenancy::{TenantLit, sql_text, table_read};
 use crate::compare::{gap, ranked};
@@ -24,8 +25,8 @@ pub struct CompareSql<'a> {
     pub leaves: LeavesSql<'a, ArgumentSql<'a>>,
     /// The numbers applied to a value of each argument.
     pub steps: [&'a ScalarSteps; ARGUMENTS],
-    /// The first step asked for and the distance to the next, in the node's
-    /// data time, where the steps read are a level's bucket ends.
+    /// The first step asked for and the distance to the next, where the steps
+    /// read are a level's bucket ends.
     pub asked: Option<(i64, i64)>,
 }
 
@@ -139,19 +140,30 @@ impl CompareSql<'_> {
         }
     }
 
+    /// Which native histograms count: nothing else can work a comparison out,
+    /// so those alone that it reads.
+    fn histograms_counted(&self) -> HistogramsOf {
+        HistogramsOf::Steps(self.asked)
+    }
+
     /// The rows of the aggregation `fold`, argument `argument`, as a leaf's:
     /// each result by its place in the array `ids`, and the facts it tells at
-    /// its own places moved to the argument's. One at a fixed time has one
-    /// step, whose values every step gets.
+    /// its own places moved to the argument's, a native histogram to that of
+    /// each argument it gives. One at a fixed time has one step, whose values
+    /// every step gets.
     fn results(&self, argument: usize, fold: &FoldSql<'_>, ids: &str) -> String {
         let (grid, own) = (self.leaves.grid, fold.leaves.grid);
         let from = Facts::FROM;
         let wrong = format!("toUInt32({from} + {})", WRONG_MATCHES as usize + argument);
-        let met = format!("toUInt32({from} + {})", TOLD_AT[1 << argument][0]);
+        let arguments = match self.leaves.others.is_empty() {
+            true => TOLD_AT.len() - 1,
+            false => 1 << argument,
+        };
+        let met = ToldAt::Places(TOLD_AT[arguments]).to_string();
         let (steps, value, kept) = if own.is_pinned() && !grid.is_pinned() {
             (
                 format!(
-                    "arrayJoin(multiIf(number > 0, range({from}), point.1 < 1, [{wrong}], point.1 = 1 + {NODE_HISTOGRAMS}, [{met}], [toUInt32(point.1 - 1 + {from})]))"
+                    "arrayJoin(multiIf(number > 0, range({from}), point.1 < 1, [{wrong}], point.1 = 1 + {NODE_HISTOGRAMS}, {met}, [toUInt32(point.1 - 1 + {from})]))"
                 ),
                 "if(number = 0 AND point.1 < 1, 0., point.2)".to_string(),
                 String::new(),
@@ -166,7 +178,7 @@ impl CompareSql<'_> {
             });
             (
                 format!(
-                    "multiIf(number > 0, point.1, point.1 < {from}, {wrong}, point.1 = {from} + {NODE_HISTOGRAMS}, {met}, point.1)"
+                    "arrayJoin(multiIf(number > 0, [point.1], point.1 < {from}, [{wrong}], point.1 = {from} + {NODE_HISTOGRAMS}, {met}, [point.1]))"
                 ),
                 format!(
                     "multiIf(number > 0, point.2, point.1 < {from}, toFloat64(point.1), {built}point.2)"
@@ -184,7 +196,7 @@ SELECT sn AS number, arrayJoin(points) AS point FROM (
 {rows}
 )
 ){kept}",
-            rows = fold_statement(fold),
+            rows = fold_statement_over(fold, self.histograms_counted()),
         )
     }
 
@@ -208,7 +220,9 @@ SELECT sn AS number, arrayJoin(points) AS point FROM (
         let of_argument: [Option<String>; ARGUMENTS] = std::array::from_fn(|argument| {
             let side = self.leaves.each().nth(self.leaf_of(argument))?.counted()?;
             let set = Set::SideOf(side.table, argument);
-            Some(hist_part(set, histogram_window(side)))
+            let window = histogram_window(side);
+            let counted = self.histograms_counted();
+            Some(counted.part(set, window, side.grid, side.range_ms))
         });
         let parts: Vec<&str> = of_argument.iter().flatten().map(String::as_str).collect();
         let counted = self.leaves.each().find_map(ArgumentSql::counted);
@@ -227,7 +241,7 @@ SELECT sn AS number, arrayJoin(points) AS point FROM (
     /// Whether the step `gi` was asked for: one is in the bucket that ends
     /// there. The one place that says so; `None` where every step was.
     fn is_asked(&self, gi: &str) -> Option<String> {
-        let (first, step) = self.asked?;
+        let (first, step) = self.leaves.grid.asked(self.asked?)?;
         Some(format!(
             "(grid_start + {gi} * grid_step - {first}) % {step} < grid_step"
         ))

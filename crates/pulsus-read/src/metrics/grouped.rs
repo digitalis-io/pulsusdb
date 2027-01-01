@@ -63,7 +63,7 @@ use pulsus_promql::{
     SelectorId, group_order,
 };
 
-use super::stage::NodeDecline;
+use super::stage::{Cause, NodeDecline};
 
 /// The evaluation grid the statement reduces onto.
 ///
@@ -245,10 +245,13 @@ impl OverGroup {
 
     /// The one owner of which aggregations, with which parameter, the
     /// database computes: over a plain selector, a range function and a pair.
-    pub(super) fn of(op: AggOp, param: Option<&PlanExpr>) -> Option<Self> {
+    pub(super) fn of(op: AggOp, param: Option<&PlanExpr>) -> Result<Self, Cause> {
         let number = || param.and_then(constant_of);
+        let phi = || number().and_then(Phi::of);
+        let phi = || phi().ok_or(Cause::AggregationNumber);
         let pick = |by| number().and_then(|number| Pick::of(by, number));
-        Some(match op {
+        let pick = |by| pick(by).ok_or(Cause::AggregationNumber);
+        Ok(match op {
             AggOp::Sum => OverGroup::Fold(RangeAggOp::Sum),
             AggOp::Avg => OverGroup::Fold(RangeAggOp::Avg),
             AggOp::Count => OverGroup::Fold(RangeAggOp::Count),
@@ -257,11 +260,11 @@ impl OverGroup {
             AggOp::Group => OverGroup::Fold(RangeAggOp::Group),
             AggOp::Stddev => OverGroup::Fold(RangeAggOp::Stddev),
             AggOp::Stdvar => OverGroup::Fold(RangeAggOp::Stdvar),
-            AggOp::Quantile => OverGroup::Fold(RangeAggOp::Quantile(number().and_then(Phi::of)?)),
+            AggOp::Quantile => OverGroup::Fold(RangeAggOp::Quantile(phi()?)),
             AggOp::Topk => OverGroup::Pick(pick(PickBy::Largest)?),
             AggOp::Bottomk => OverGroup::Pick(pick(PickBy::Smallest)?),
             AggOp::LimitK => OverGroup::Pick(pick(PickBy::First)?),
-            _ => return None,
+            _ => return Err(Cause::Aggregation),
         })
     }
 
@@ -1163,19 +1166,20 @@ impl ValueFn {
         }
     }
 
-    /// The steps `func` over a value is, in the order they are applied, or
-    /// `None` where the evaluator must answer: a function whose last digits
-    /// ClickHouse gives otherwise, a number not known beforehand or not
-    /// finite, or `clamp` with its bounds the wrong way round.
+    /// The steps `func` over a value is, in the order they are applied, or why
+    /// the evaluator must answer: a function whose last digits ClickHouse
+    /// gives otherwise, a number not known beforehand or not finite, or
+    /// `clamp` with its bounds the wrong way round.
     #[deny(clippy::wildcard_enum_match_arm)]
-    fn of(func: pulsus_promql::MathFn, args: &[Box<PlanExpr>]) -> Option<Vec<ValueFn>> {
+    fn of(func: pulsus_promql::MathFn, args: &[Box<PlanExpr>]) -> Result<Vec<ValueFn>, Cause> {
         use pulsus_promql::MathFn;
         let number = |at: usize| {
-            let number = constant_of(args.get(at)?)?;
-            let kept = number.is_finite() && !(number == 0. && number.is_sign_negative());
-            kept.then_some(number)
+            let number = args.get(at).and_then(|arg| constant_of(arg));
+            let kept =
+                |number: &f64| number.is_finite() && !(*number == 0. && number.is_sign_negative());
+            number.filter(kept).ok_or(Cause::FunctionNumbers)
         };
-        Some(vec![match func {
+        Ok(vec![match func {
             MathFn::Abs => ValueFn::Abs,
             MathFn::Ceil => ValueFn::Ceil,
             MathFn::Floor => ValueFn::Floor,
@@ -1189,7 +1193,8 @@ impl ValueFn {
             MathFn::Clamp => {
                 let (least, most) = (number(0)?, number(1)?);
                 return (least <= most)
-                    .then(|| vec![ValueFn::AtMost(most), ValueFn::AtLeast(least)]);
+                    .then(|| vec![ValueFn::AtMost(most), ValueFn::AtLeast(least)])
+                    .ok_or(Cause::FunctionNumbers);
             }
             MathFn::Exp
             | MathFn::Ln
@@ -1206,12 +1211,13 @@ impl ValueFn {
             | MathFn::Tanh
             | MathFn::Asinh
             | MathFn::Acosh
-            | MathFn::Atanh => return None,
+            | MathFn::Atanh => return Err(Cause::Function),
         }])
     }
 
-    /// The steps `expr` is over its argument, and the argument.
-    pub(super) fn over(expr: &PlanExpr) -> Option<(Vec<ValueFn>, &PlanExpr)> {
+    /// The steps `expr` is over its argument, and the argument, or why it is
+    /// none; `None` for what is no such function.
+    pub(super) fn over(expr: &PlanExpr) -> Option<Result<(Vec<ValueFn>, &PlanExpr), Cause>> {
         let PlanExpr::MathFn {
             func,
             arg,
@@ -1220,7 +1226,8 @@ impl ValueFn {
         else {
             return None;
         };
-        Some((ValueFn::of(*func, scalar_args)?, arg))
+        let steps = ValueFn::of(*func, scalar_args);
+        Some(steps.map(|steps| (steps, &**arg)))
     }
 
     fn told(self) -> String {
@@ -1373,7 +1380,7 @@ impl RangePush {
         // One at a fixed time is the error of the first step.
         let asked_ms = self.grid.step_time(at_ms).unwrap_or(compared.asked_ms.0);
         let answered = built.is_none_or(|built| at_ms <= built);
-        answered.then(|| compared.wrong_match(argument, asked_ms))
+        answered.then(|| compared.wrong_match(argument, asked_ms, self.grid.step_ms))
     }
 }
 
@@ -1405,9 +1412,14 @@ impl<'e> RangeCall<'e> {
         Some(RangeCall { of, args, source })
     }
 
-    /// The function as the database computes it, `None` when it does not,
-    /// and what it is over.
-    pub(super) fn parts(self) -> (Option<PushedRangeFn>, &'e pulsus_promql::plan::RangeSource) {
+    /// The function as the database computes it, or why it does not, and what
+    /// it is over.
+    pub(super) fn parts(
+        self,
+    ) -> (
+        Result<PushedRangeFn, Cause>,
+        &'e pulsus_promql::plan::RangeSource,
+    ) {
         let counter = [
             PushedRangeFn::Rate,
             PushedRangeFn::Irate,
@@ -1416,11 +1428,13 @@ impl<'e> RangeCall<'e> {
         .into_iter()
         .find(|func| func.windowed() == self.of);
         let grid = || {
-            let func = GRID_FNS.iter().find(|func| func.of == self.of)?;
-            let parameter = func.parameter.read(self.args)?;
-            Some(PushedRangeFn::Grid(GridCall { func, parameter }))
+            let func = GRID_FNS.iter().find(|func| func.of == self.of);
+            let func = func.ok_or(Cause::RangeFunction)?;
+            let parameter = func.parameter.read(self.args);
+            let parameter = parameter.ok_or(Cause::RangeFunctionNumber)?;
+            Ok(PushedRangeFn::Grid(GridCall { func, parameter }))
         };
-        (counter.or_else(grid), self.source)
+        (counter.map_or_else(grid, Ok), self.source)
     }
 }
 /// A rounded range's factor, `asked / read`: the evaluator's own

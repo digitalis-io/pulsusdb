@@ -737,8 +737,12 @@ impl PairTable {
     }
 
     /// Every number a listed group, or a pick's result, can have, in order,
-    /// with its labels.
+    /// with its labels; none where a number is of two parts
+    /// ([`Self::adds`]), for which of them meet is known at each step alone.
     pub(super) fn told_all(&self) -> Vec<(u32, Cow<'_, GroupKey>)> {
+        let Groups::Listed(groups) = &self.groups else {
+            return Vec::new();
+        };
         if let Some(results) = &self.results {
             let rows = self.leaves.iter().flat_map(|leaf| &leaf.rows);
             return rows
@@ -747,10 +751,7 @@ impl PairTable {
                 .map(|(_, number)| (number, Cow::Owned(self.kept(results, number))))
                 .collect();
         }
-        match &self.groups {
-            Groups::Listed(groups) => (1..).zip(groups.iter().map(Cow::Borrowed)).collect(),
-            Groups::Added(_) => Vec::new(),
-        }
+        (1..).zip(groups.iter().map(Cow::Borrowed)).collect()
     }
 
     /// The external table `name` its statement reads leaf `leaf`'s series
