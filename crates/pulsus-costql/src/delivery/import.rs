@@ -5,6 +5,9 @@ use serde::Serialize;
 use super::ImportId;
 use super::catalogue::{Attempt, HeldPart};
 
+/// How long an import may wait for its commit.
+const OPEN_FOR_MS: i64 = 60 * 24 * 60 * 60 * 1000;
+
 /// The reason of an import whose manifest was not the newest at its create.
 pub const STALE_SEQUENCE: &str = "stale_sequence";
 /// The reason of a create that is another delivery under a held ID.
@@ -24,7 +27,17 @@ impl ImportState {
     /// `quarantine_reason` is the import row's, `first_step` the outcome of
     /// its step 1; each is empty when there is none.
     pub fn of(quarantine_reason: &str, first_step: &str) -> ImportState {
-        ImportState::Receiving
+        if !quarantine_reason.is_empty() {
+            return ImportState::Quarantined {
+                reason: quarantine_reason.to_owned(),
+            };
+        }
+        match first_step {
+            EXPIRED => ImportState::Failed {
+                reason: first_step.to_owned(),
+            },
+            _ => ImportState::Receiving,
+        }
     }
 
     pub fn name(&self) -> &'static str {
@@ -56,7 +69,7 @@ impl ImportState {
 /// Whether an import created at `created_at` has waited too long at `now`,
 /// both in Unix milliseconds, and nobody has said so yet.
 pub fn due_to_expire(quarantine_reason: &str, first_step: &str, created_at: i64, now: i64) -> bool {
-    false
+    quarantine_reason.is_empty() && first_step.is_empty() && now - created_at >= OPEN_FOR_MS
 }
 
 /// One fault of a delivery's lines.
@@ -93,7 +106,22 @@ impl ImportView {
         state: &ImportState,
         parts: Vec<HeldPart>,
     ) -> ImportView {
-        ImportView::conflict(0)
+        let parts = match state.is_receiving() {
+            true => parts,
+            false => Vec::new(),
+        };
+        ImportView {
+            import_id: Some(id.to_string()),
+            state: state.name(),
+            rows_per_part,
+            parts_held: parts.iter().map(|held| held.part).collect(),
+            reason: state.reason().map(str::to_owned),
+            active_sequence: None,
+            failures_total: parts.iter().map(HeldPart::faults_total).sum(),
+            failures: parts.into_iter().flat_map(HeldPart::failures).collect(),
+            replay_eligible: false,
+            control_totals: None,
+        }
     }
 
     /// The answer to another delivery under a held ID: it is no import.

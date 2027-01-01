@@ -17,12 +17,24 @@ pub mod import;
 
 use std::fmt;
 
-use serde_json::Value;
+use pulsus_catalogue::canonical::{canonical_json, sha256_hex};
+use serde_json::{Value, json};
 
-use crate::fields::{Place, Refusal};
+use crate::fields::{
+    Check, Field, MAX_WHOLE_NUMBER, NOT_YET, Object, Place, Refusal, checked_body, list_of_texts,
+    optional, refused, required, text_of, true_or_false, whole_number,
+};
 
 /// The most lines a part may hold.
 pub const MAX_ROWS_PER_PART: u64 = 1_000_000;
+
+/// The columns of one kind of data decide these parts of a create.
+pub(crate) struct Accepts {
+    pub(crate) dataset: Check,
+    pub(crate) control_totals: Check,
+    /// Reads the manifest of a validation.
+    pub(crate) manifest: fn(&[u8]) -> Result<ManifestTerms, Refusal>,
+}
 
 /// What a manifest lays down for a delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,20 +72,116 @@ pub struct InlineManifest {
     pub content: String,
 }
 
+fn fields(accepts: &Accepts) -> [Field; 16] {
+    [
+        required("delivery_id", delivery_id),
+        required("dataset", accepts.dataset),
+        required("scope", scope),
+        required("correction_style", correction_style),
+        required("sequence", sequence),
+        required("mapping_version", whole_number),
+        required("focus_version", |_, _| Ok(())),
+        required("format", format_name),
+        required("rows_per_part", rows_per_part),
+        required("row_count", whole_number),
+        required("part_count", part_count),
+        required("content_hash", content_hash),
+        required("control_totals", accepts.control_totals),
+        optional("validate_only", true_or_false),
+        optional("manifest", manifest),
+        refused("source_failure", NOT_YET),
+    ]
+}
+
 impl Delivery {
+    pub(crate) fn parse(body: &[u8], accepts: &Accepts) -> Result<Delivery, Refusal> {
+        let (object, _) = checked_body(&fields(accepts), body)?;
+        let number = |name| whole(&object, name).unwrap_or_default();
+        let mapping_version = number("mapping_version");
+        let validates = match object.get("manifest") {
+            Some(sent) => Some(inline_manifest(sent, mapping_version, accepts)?),
+            None if is_validation(&object) => {
+                return Err(Refusal::new("manifest", "is required"));
+            }
+            None => None,
+        };
+        Ok(Delivery {
+            delivery_id: text_of(&object, "delivery_id"),
+            dataset: text_of(&object, "dataset"),
+            scope: list_of_texts(&object["scope"]).unwrap_or_default(),
+            sequence: list_of_numbers(&object["sequence"]).unwrap_or_default(),
+            mapping_version,
+            rows_per_part: number("rows_per_part"),
+            row_count: number("row_count"),
+            part_count: number("part_count"),
+            content_hash: text_of(&object, "content_hash"),
+            validates,
+            focus_version: object["focus_version"].as_str().map(str::to_owned),
+        })
+    }
+
     /// Whether it is as its manifest says.
     pub fn against(&self, terms: &ManifestTerms) -> Result<(), Refusal> {
-        Err(Refusal::new("body", "is not read yet"))
+        let counts = [
+            (
+                "sequence",
+                self.sequence.len(),
+                "sequence_elements",
+                Some(terms.sequence_elements),
+            ),
+            ("scope", self.scope.len(), "scope_keys", terms.scope_keys),
+        ];
+        for (field, sent, named_by, named) in counts {
+            if let Some(named) = named.filter(|named| *named != sent) {
+                let must = format!("must have {named} elements, the manifest's {named_by}");
+                return Err(Refusal::new(field, must));
+            }
+        }
+        if self.focus_version.as_ref() != Some(&terms.focus_version) {
+            let must = format!(
+                "must be {}, as manifest {} says",
+                terms.focus_version, terms.mapping_version
+            );
+            return Err(Refusal::new("focus_version", must));
+        }
+        Ok(())
     }
 
     /// The identity of its import: 32 hex digits.
     pub fn identity(&self, tenant: &str, source_id: &str) -> String {
-        String::new()
+        let names = match &self.validates {
+            None => json!(["production", tenant, source_id, self.delivery_id]),
+            Some(manifest) => {
+                let sequence: Vec<String> = self.sequence.iter().map(u64::to_string).collect();
+                json!([
+                    "validation",
+                    tenant,
+                    source_id,
+                    self.dataset,
+                    self.scope,
+                    sequence,
+                    manifest.terms.sha256,
+                    self.content_hash,
+                ])
+            }
+        };
+        // Texts alone: they always have a canonical form.
+        let canonical = canonical_json(names.to_string().as_bytes()).unwrap_or_default();
+        let mut identity = sha256_hex(&canonical);
+        identity.truncate(IDENTITY_DIGITS);
+        identity
     }
 
     /// The lines of part `part`; `None` when the delivery has no such part.
     pub fn rows_of(&self, part: u64) -> Option<PartRows> {
-        None
+        if !(1..=self.part_count).contains(&part) {
+            return None;
+        }
+        let before = (part - 1) * self.rows_per_part;
+        Some(PartRows {
+            first: before + 1,
+            count: self.rows_per_part.min(self.row_count - before),
+        })
     }
 }
 
@@ -84,6 +192,8 @@ pub struct PartRows {
     pub count: u64,
 }
 
+const IDENTITY_DIGITS: usize = 32;
+
 /// An import's ID: its identity, `-`, and the attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportId {
@@ -93,22 +203,45 @@ pub struct ImportId {
 
 impl ImportId {
     pub fn parse(text: &str) -> Option<ImportId> {
-        None
+        let (identity, attempt) = text.split_once('-')?;
+        let id = ImportId {
+            identity: identity.to_owned(),
+            attempt: attempt.parse().ok().filter(|attempt| *attempt > 0)?,
+        };
+        (is_hex(identity, IDENTITY_DIGITS) && id.to_string() == text).then_some(id)
     }
 }
 
 impl fmt::Display for ImportId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.identity)
+        write!(f, "{}-{}", self.identity, self.attempt)
     }
 }
 
 /// Whether `text` is `digits` lowercase hex digits.
 pub fn is_hex(text: &str, digits: usize) -> bool {
-    false
+    text.len() == digits
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 // --- The checks ---
+
+fn delivery_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let printable = |text: &str| text.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+    match value.as_str() {
+        Some(text) if (1..=256).contains(&text.len()) && printable(text) => Ok(()),
+        _ => place.refuse("must be 1 to 256 printable ASCII characters"),
+    }
+}
+
+fn scope(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match list_of_texts(value) {
+        Some(texts) if texts.iter().all(|text| !text.is_empty()) => Ok(()),
+        _ => place.refuse("must be a list of non-empty texts"),
+    }
+}
 
 /// The one correction style, so far.
 pub(crate) fn correction_style(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
@@ -117,6 +250,99 @@ pub(crate) fn correction_style(value: &Value, place: &Place<'_>) -> Result<(), R
         Some(style @ ("delta" | "ledger")) => place.refuse(format!("{style} is not accepted yet")),
         _ => place.refuse("must be replacement"),
     }
+}
+
+fn sequence(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match list_of_numbers(value) {
+        Some(_) => Ok(()),
+        None => place.refuse(format!(
+            "must be a list of whole numbers from 0 to {MAX_WHOLE_NUMBER}"
+        )),
+    }
+}
+
+fn list_of_numbers(value: &Value) -> Option<Vec<u64>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_u64().filter(|number| *number <= MAX_WHOLE_NUMBER))
+        .collect()
+}
+
+fn format_name(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str() {
+        Some("parquet") => Ok(()),
+        Some("csv") => place.refuse("csv is not accepted yet"),
+        _ => place.refuse("must be parquet"),
+    }
+}
+
+fn rows_per_part(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_u64() {
+        Some(1..=MAX_ROWS_PER_PART) => Ok(()),
+        _ => place.refuse(format!(
+            "must be a whole number from 1 to {MAX_ROWS_PER_PART}"
+        )),
+    }
+}
+
+/// As many parts as the lines fill, the last one perhaps in part. The two
+/// fields it is reckoned from stand before it in the list.
+fn part_count(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let Some(sent) = value.as_u64() else {
+        return place.refuse("must be a whole number");
+    };
+    let (Some(rows), Some(per_part)) = (
+        whole(place.body, "row_count"),
+        whole(place.body, "rows_per_part"),
+    ) else {
+        return Ok(());
+    };
+    let parts = rows.div_ceil(per_part);
+    if sent == parts {
+        return Ok(());
+    }
+    place.refuse(format!(
+        "must be {parts}, for row_count {rows} at rows_per_part {per_part}"
+    ))
+}
+
+pub(crate) fn content_hash(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str() {
+        Some(text) if is_hex(text, 64) => Ok(()),
+        _ => place.refuse("must be 64 lowercase hex digits"),
+    }
+}
+
+fn manifest(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value {
+        _ if !is_validation(place.body) => place.refuse("only with validate_only"),
+        Value::Object(_) => Ok(()),
+        _ => place.refuse("must be an object"),
+    }
+}
+
+fn is_validation(body: &Object) -> bool {
+    body.get("validate_only") == Some(&Value::Bool(true))
+}
+
+fn inline_manifest(
+    sent: &Value,
+    mapping_version: u64,
+    accepts: &Accepts,
+) -> Result<InlineManifest, Refusal> {
+    let content = sent.to_string();
+    let terms = (accepts.manifest)(content.as_bytes())
+        .map_err(|refusal| Refusal::new(format!("manifest.{}", refusal.field), refusal.must))?;
+    if terms.mapping_version != mapping_version {
+        let must = format!("must be the manifest's, {}", terms.mapping_version);
+        return Err(Refusal::new("mapping_version", must));
+    }
+    Ok(InlineManifest { terms, content })
+}
+
+fn whole(object: &Object, name: &str) -> Option<u64> {
+    object.get(name)?.as_u64()
 }
 
 #[cfg(test)]

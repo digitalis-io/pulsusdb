@@ -1,15 +1,18 @@
 //! The cost API (issue #1043, docs/api.md): a bill source and its manifests
-//! are registered and listed. Mounted where the writer is.
+//! are registered and listed, and a bill arrives in parts. Mounted where the
+//! writer is.
 //!
-//! Every handler takes a [`request::CostRequest`], which is where the login
-//! is asked for: these routes stand outside the login layer, so that a
+//! Every handler takes a [`request::CostCaller`] or the
+//! [`request::CostRequest`] it is part of, which is where the login is asked
+//! for: these routes stand outside the login layer, so that a
 //! method a path does not have is answered `405` first.
 
+mod imports;
 mod request;
 mod sources;
 
 use axum::Router;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 
 use crate::app::AppState;
 
@@ -24,6 +27,11 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
             put(sources::register_manifest),
         )
+        .route(
+            "/api/v1/cost/sources/{source_id}/imports",
+            post(imports::create),
+        )
+        .route("/api/v1/cost/imports/{import_id}", get(imports::show))
 }
 
 #[cfg(test)]

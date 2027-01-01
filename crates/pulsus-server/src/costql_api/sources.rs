@@ -1,6 +1,8 @@
 //! The three handlers: each checks what was sent, claims or reads, and
 //! answers.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -10,6 +12,7 @@ use serde::Serialize;
 use pulsus_catalogue::claim::{self, CatalogueTables, Standing};
 use pulsus_costql::answer::{self, Registered};
 use pulsus_costql::catalogue::{self, ListedSource, ManifestRow, SourceRow};
+use pulsus_costql::delivery::catalogue::newest_imports;
 use pulsus_costql::errors::CostError;
 use pulsus_costql::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBER_RULE};
 use pulsus_costql::source::{Manifest, Registration, SOURCE_ID_RULE};
@@ -48,9 +51,17 @@ pub(super) async fn list(
     let Storage { client, tables } = storage(&state).await?;
     let tenant = caller.tenant.as_str();
     let listed = catalogue::list_sources(&client, &tables, tenant).await?;
+    let newest: HashMap<String, &'static str> = newest_imports(&client, &tables, tenant)
+        .await?
+        .into_iter()
+        .map(|import| (import.source_id.clone(), import.state().name()))
+        .collect();
     let sources = listed
         .into_iter()
-        .map(|source| Source::read(source, None))
+        .map(|source| {
+            let import_state = newest.get(&source.source_id).copied();
+            Source::read(source, import_state)
+        })
         .collect::<Result<Vec<Source>, CostError>>()?;
     Ok(Json(Sources { sources }).into_response())
 }

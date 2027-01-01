@@ -1,8 +1,8 @@
 //! What a create and a part are answered, from what stands and what came.
 
 use super::catalogue::Attempt;
-use super::import::ImportState;
-use super::{Delivery, ImportId, ManifestTerms, PartRows};
+use super::import::{ImportState, STALE_SEQUENCE};
+use super::{Delivery, ImportId, ManifestTerms, PartRows, is_hex};
 use crate::errors::CostError;
 use crate::fields::Refusal;
 
@@ -40,17 +40,55 @@ pub fn create_import<'a>(
     newest: Option<&'a Attempt>,
     registered: Option<&Registered>,
 ) -> Result<CreateImport<'a>, CostError> {
-    Err(CostError::NotReady)
+    if let Some(held) = newest {
+        if held.import.content_hash != sent.content_hash {
+            return Ok(CreateImport::Conflict);
+        }
+        if !held.state().is_expired() {
+            return Ok(CreateImport::Again(held));
+        }
+    }
+    let Some(registered) = registered else {
+        return Ok(CreateImport::LookUp);
+    };
+    if !registered.source_exists {
+        return Err(CostError::NoSource(source_id.to_owned()));
+    }
+    // A validation brings its manifest and asks for none that is registered.
+    let (terms, newest_version) = match &sent.validates {
+        Some(manifest) => (Some(&manifest.terms), None),
+        None => (registered.named.as_ref(), registered.newest),
+    };
+    let Some(terms) = terms else {
+        let must = format!("version {} is not registered", sent.mapping_version);
+        return Err(Refusal::new("mapping_version", must).into());
+    };
+    sent.against(terms)?;
+    let is_stale = newest_version.is_some_and(|newest| sent.mapping_version < newest);
+    Ok(CreateImport::Claim {
+        attempt: newest.map_or(0, |held| held.attempt) + 1,
+        quarantine_reason: if is_stale { STALE_SEQUENCE } else { "" },
+    })
 }
 
 /// The status of a create that was not held.
 pub fn created_status(state: &ImportState) -> u16 {
-    0
+    match state.is_receiving() {
+        true => 201,
+        false => 409,
+    }
 }
 
 /// The SHA-256 a part's header gives.
 pub fn part_sha256(sent: &[&[u8]]) -> Result<String, Refusal> {
-    Err(Refusal::new("body", "is not read yet"))
+    let text = match sent {
+        [only] => std::str::from_utf8(only).unwrap_or_default(),
+        _ => "",
+    };
+    match is_hex(text, 64) {
+        true => Ok(text.to_owned()),
+        false => Err(Refusal::new(PART_SHA256, "must be 64 lowercase hex digits")),
+    }
 }
 
 /// The header that holds the SHA-256 of a part's body.
@@ -64,7 +102,25 @@ pub fn may_send_part(
     delivery: &Delivery,
     part: &str,
 ) -> Result<(u64, PartRows), CostError> {
-    Err(CostError::NotReady)
+    let named = part
+        .parse::<u64>()
+        .ok()
+        .filter(|number| number.to_string() == part);
+    let Some((part, rows)) = named.and_then(|part| Some((part, delivery.rows_of(part)?))) else {
+        let must = match delivery.part_count {
+            0 => "this import has no parts".to_owned(),
+            count => format!("must be 1 to {count}"),
+        };
+        return Err(Refusal::new("part", must).into());
+    };
+    if state.is_receiving() {
+        return Ok((part, rows));
+    }
+    let import = id.to_string();
+    Err(match state.is_expired() {
+        true => CostError::Expired { import },
+        false => CostError::Quarantined { import },
+    })
 }
 
 /// What to do with a part whose body has arrived.
@@ -84,7 +140,15 @@ pub fn receive_part(
     arrived: &str,
     held: Option<&str>,
 ) -> Result<ReceivePart, CostError> {
-    Err(CostError::NotReady)
+    if arrived != declared {
+        let is = format!("the body's SHA-256 is {arrived}");
+        return Err(Refusal::new(PART_SHA256, is).into());
+    }
+    match held {
+        None => Ok(ReceivePart::Store),
+        Some(held) if held == arrived => Ok(ReceivePart::Held),
+        Some(_) => Err(CostError::OtherPart(part)),
+    }
 }
 
 #[cfg(test)]
