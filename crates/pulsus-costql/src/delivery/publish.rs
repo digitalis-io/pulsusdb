@@ -1,6 +1,8 @@
 //! Which bill of a scope counts: whether one may follow another, when its
 //! lines are all there, and what its publication holds.
 
+use std::cmp::Ordering;
+
 use clickhouse::Row;
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +30,28 @@ pub fn may_publish(
     active: Option<&Publication>,
     import: &Candidate<'_>,
 ) -> Result<(), Quarantine> {
-    let _ = (newest_version, active, import);
-    Ok(())
+    if newest_version.is_some_and(|newest| import.mapping_version < newest) {
+        return Err(Quarantine::StaleSequence);
+    }
+    let Some(active) = active else {
+        return Ok(());
+    };
+    let order = match (import.sequence, active.sequence.as_slice()) {
+        // No sequence is declared: the order in which the creates came.
+        ([], []) => (import.created_at, import.identity, import.attempt).cmp(&(
+            active.arrived_at,
+            &active.identity,
+            active.attempt,
+        )),
+        (sent, active) if sent.len() == active.len() => sent.cmp(active),
+        // Only a newer manifest gives a sequence another length.
+        _ => Ordering::Greater,
+    };
+    match order {
+        Ordering::Less => Err(Quarantine::StaleSequence),
+        Ordering::Equal => Err(Quarantine::SequenceConflict),
+        Ordering::Greater => Ok(()),
+    }
 }
 
 /// The first and the last time of a bill's charges, and of its billing
@@ -54,8 +76,12 @@ impl Dates {
     /// The narrowest that cover both.
     #[must_use]
     pub fn widened(self, other: Dates) -> Dates {
-        let _ = other;
-        self
+        Dates {
+            charged_from: self.charged_from.min(other.charged_from),
+            charged_until: self.charged_until.max(other.charged_until),
+            billed_from: self.billed_from.min(other.billed_from),
+            billed_until: self.billed_until.max(other.billed_until),
+        }
     }
 }
 
@@ -72,11 +98,24 @@ pub struct LinesHeld {
     pub billed_until: u32,
 }
 
+impl LinesHeld {
+    fn dates(&self) -> Dates {
+        Dates {
+            charged_from: self.charged_from,
+            charged_until: self.charged_until,
+            billed_from: self.billed_from,
+            billed_until: self.billed_until,
+        }
+    }
+}
+
 /// The dates of a bill of `row_count` lines, once every server that answered
 /// has all of them that its shard should have.
 pub fn ready(shards: &[LinesHeld], row_count: u64) -> Option<Dates> {
-    let _ = (shards, row_count);
-    None
+    let are_even = shards.iter().all(|shard| shard.fewest == shard.most);
+    let held: u64 = shards.iter().map(|shard| shard.most).sum();
+    let dates = shards.iter().map(LinesHeld::dates);
+    (are_even && held == row_count).then(|| dates.fold(Dates::NONE, Dates::widened))
 }
 
 /// A checked bill whose lines are all there.
@@ -115,8 +154,45 @@ pub fn next(
     now: i64,
     claim_id: u128,
 ) -> Next {
-    let _ = (newest, scope, newest_version, bill, now, claim_id);
-    Next::Done
+    let ReadyBill { id, delivery, .. } = *bill;
+    let (identity, attempt) = (&id.identity, id.attempt);
+    if scope.iter().any(|one| one.is_of(identity, attempt)) {
+        return Next::Done;
+    }
+    let active = scope.first();
+    let candidate = Candidate {
+        mapping_version: delivery.mapping_version,
+        sequence: &delivery.sequence,
+        created_at: bill.created_at,
+        identity,
+        attempt,
+    };
+    if let Err(why) = may_publish(newest_version, active, &candidate) {
+        return Next::Refused(why);
+    }
+    let before = active.map_or(Dates::NONE, |active| active.dates);
+    let dates = bill.dates.widened(before);
+    Next::Claim(Box::new(PublicationRow {
+        tenant_id: bill.tenant.to_owned(),
+        epoch: newest.map_or(0, |newest| newest.epoch) + 1,
+        source_id: bill.source_id.to_owned(),
+        dataset: delivery.dataset.clone(),
+        scope: delivery.scope.clone(),
+        scope_key: delivery.scope_key(bill.source_id),
+        sequence: delivery.sequence.clone(),
+        mapping_version: delivery.mapping_version,
+        identity: identity.clone(),
+        attempt,
+        batches: bill.parts.iter().map(HeldPart::batch_id).collect(),
+        row_count: bill.parts.iter().map(HeldPart::row_count).sum(),
+        charged_from: dates.charged_from,
+        charged_until: dates.charged_until,
+        billed_from: dates.billed_from,
+        billed_until: dates.billed_until,
+        arrived_at: bill.created_at,
+        published_at: newest.map_or(now, |newest| now.max(newest.newest_published_at)),
+        claim_id,
+    }))
 }
 
 #[cfg(test)]

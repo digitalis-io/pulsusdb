@@ -183,17 +183,13 @@ impl Delivery {
                 ])
             }
         };
-        // Texts alone: they always have a canonical form.
-        let canonical = canonical_json(names.to_string().as_bytes()).unwrap_or_default();
-        let mut identity = sha256_hex(&canonical);
-        identity.truncate(IDENTITY_DIGITS);
-        identity
+        digits_of(&names)
     }
 
     /// Its scope among all of the tenant's, as the publications are found by.
     pub fn scope_key(&self, source_id: &str) -> u128 {
-        let _ = source_id;
-        0
+        let names = json!([source_id, self.dataset, self.scope]);
+        u128::from_str_radix(&digits_of(&names), 16).unwrap_or_default()
     }
 
     /// The lines of part `part`; `None` when the delivery has no such part.
@@ -222,6 +218,15 @@ pub struct PartRows {
 }
 
 const IDENTITY_DIGITS: usize = 32;
+
+/// The first 32 hex digits of the SHA-256 of these texts' canonical form.
+fn digits_of(names: &Value) -> String {
+    // Texts alone: they always have a canonical form.
+    let canonical = canonical_json(names.to_string().as_bytes()).unwrap_or_default();
+    let mut digits = sha256_hex(&canonical);
+    digits.truncate(IDENTITY_DIGITS);
+    digits
+}
 
 /// An import's ID: its identity, `-`, and the attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]

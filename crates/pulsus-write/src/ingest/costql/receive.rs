@@ -296,6 +296,7 @@ mod tests {
             tenant: tenant.to_owned(),
             id: ImportId::parse(&id).expect("an import's ID"),
             attempt: Attempt {
+                identity: delivery.identity(tenant, "gcp-main"),
                 attempt: 1,
                 import: Import {
                     source_id: "gcp-main".to_owned(),

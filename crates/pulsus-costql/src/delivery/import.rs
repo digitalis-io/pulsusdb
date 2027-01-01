@@ -4,13 +4,16 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::catalogue::{Attempt, HeldPart, StoredFault};
+use super::catalogue::{Attempt, HeldPart, Step, StoredFault};
 use super::publications::Publication;
 use super::verdict::sums_of;
 use super::{Delivery, ImportId};
 
 /// How long an import may wait for its commit.
 const OPEN_FOR_MS: i64 = 60 * 24 * 60 * 60 * 1000;
+
+/// How long the lines of a checked import may take to reach every server.
+const LOAD_FOR_MS: i64 = 10 * 60 * 1000;
 
 /// Why a bill does not become its scope's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,16 @@ impl Quarantine {
         match self {
             Quarantine::StaleSequence => "stale_sequence",
             Quarantine::SequenceConflict => "sequence_conflict",
+        }
+    }
+
+    /// What an import row's `quarantine_reason` says.
+    fn of_row(reason: &str) -> Option<Quarantine> {
+        const CONFLICT: &str = Quarantine::SequenceConflict.reason();
+        match reason {
+            "" => None,
+            CONFLICT => Some(Quarantine::SequenceConflict),
+            _ => Some(Quarantine::StaleSequence),
         }
     }
 }
@@ -71,14 +84,41 @@ pub enum Place {
     Replaced,
 }
 
-/// What a step makes of an import that was not quarantined: of these, the
-/// first that is there.
-const BY_STEP: [(u32, &str, ImportState); 4] = [
-    (COMMIT_STEP, EXPIRED, ImportState::Expired),
-    (CHECK_STEP, FAILED, ImportState::FailedChecks),
-    (CHECK_STEP, VALIDATED, ImportState::Validated),
-    (COMMIT_STEP, COMMITTED, ImportState::Committed),
-];
+/// What its rows can show of an import that was let through at its create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    /// This step, with this outcome.
+    Step(u32, &'static str),
+    /// The outcome of its last step.
+    Last(&'static str),
+    /// Its publication.
+    Publication(Place),
+}
+
+/// What each sign makes of an import: of these, the first that is there. A
+/// publication comes before the later steps, for one server may publish while
+/// another gives up.
+const BY_SIGN: [(Sign, ImportState); 10] = {
+    use Quarantine::{SequenceConflict, StaleSequence};
+    [
+        (Sign::Step(COMMIT_STEP, EXPIRED), ImportState::Expired),
+        (Sign::Step(CHECK_STEP, FAILED), ImportState::FailedChecks),
+        (Sign::Publication(Place::Newest), ImportState::Published),
+        (Sign::Publication(Place::Replaced), ImportState::Superseded),
+        (
+            Sign::Last(StaleSequence.reason()),
+            ImportState::Quarantined(StaleSequence),
+        ),
+        (
+            Sign::Last(SequenceConflict.reason()),
+            ImportState::Quarantined(SequenceConflict),
+        ),
+        (Sign::Last(LOAD_FAILED), ImportState::FailedLoad),
+        (Sign::Last(VALIDATED), ImportState::Validated),
+        (Sign::Last(REPLAYED), ImportState::Validated),
+        (Sign::Step(COMMIT_STEP, COMMITTED), ImportState::Committed),
+    ]
+};
 
 impl ImportState {
     /// `quarantine_reason` is the import row's, empty when it has none;
@@ -89,14 +129,18 @@ impl ImportState {
         steps: &[(u32, &str)],
         published: Option<Place>,
     ) -> ImportState {
-        let _ = published;
-        if !quarantine_reason.is_empty() {
-            return ImportState::QuarantinedAtCreate(Quarantine::StaleSequence);
+        if let Some(why) = Quarantine::of_row(quarantine_reason) {
+            return ImportState::QuarantinedAtCreate(why);
         }
-        BY_STEP
+        let is_there = |sign: Sign| match sign {
+            Sign::Step(number, outcome) => steps.contains(&(number, outcome)),
+            Sign::Last(outcome) => steps.last().is_some_and(|(_, last)| *last == outcome),
+            Sign::Publication(place) => published == Some(place),
+        };
+        BY_SIGN
             .into_iter()
-            .find(|(number, outcome, _)| steps.contains(&(*number, *outcome)))
-            .map_or(ImportState::Receiving, |(_, _, state)| state)
+            .find(|(sign, _)| is_there(*sign))
+            .map_or(ImportState::Receiving, |(_, state)| state)
     }
 
     /// Its name, and the reason that is shown with it.
@@ -129,9 +173,15 @@ impl ImportState {
         )
     }
 
-    /// Whether the delivery as a whole has been checked.
-    fn has_verdict(self) -> bool {
-        matches!(self, ImportState::Validated | ImportState::FailedChecks)
+    /// Whether the scope's newest publication has decided it, and is shown.
+    fn is_by_scope(self) -> bool {
+        matches!(
+            self,
+            ImportState::QuarantinedAtCreate(_)
+                | ImportState::Quarantined(_)
+                | ImportState::Published
+                | ImportState::Superseded
+        )
     }
 }
 
@@ -199,20 +249,21 @@ impl ImportView {
             faults.map(|fault| Failure::of(Some(held.part), fault))
         });
         let of_steps = || attempt.steps.iter().flat_map(|step| &step.faults);
-        let has_sums = state.has_verdict() && !parts.iter().any(HeldPart::is_faulty);
+        let has_sums = attempt.is_checked() && !parts.iter().any(HeldPart::is_faulty);
+        let publications = attempt.publications.as_deref().unwrap_or_default();
         ImportView {
             import_id: Some(id.to_string()),
             state: name,
             rows_per_part: delivery.rows_per_part,
             parts_held: parts.iter().map(|held| held.part).collect(),
             reason,
-            active_sequence: None,
+            active_sequence: active_sequence(publications).filter(|_| state.is_by_scope()),
             failures: of_parts
                 .chain(of_steps().map(|fault| Failure::of(None, fault)))
                 .collect(),
             failures_total: parts.iter().map(HeldPart::faults_total).sum::<u64>()
                 + of_steps().count() as u64,
-            replay_eligible: false,
+            replay_eligible: state == ImportState::FailedLoad,
             control_totals: has_sums.then(|| sums_of(parts).shown(&delivery.sums)),
         }
     }
@@ -220,14 +271,13 @@ impl ImportView {
     /// The answer to another delivery under a held ID: it is no import.
     /// `publications` are those of the scope that it names.
     pub fn conflict(rows_per_part: u64, publications: &[Publication]) -> ImportView {
-        let _ = publications;
         ImportView {
             import_id: None,
             state: "quarantined",
             rows_per_part,
             parts_held: Vec::new(),
             reason: Some(Quarantine::SequenceConflict.reason()),
-            active_sequence: None,
+            active_sequence: active_sequence(publications),
             failures: Vec::new(),
             failures_total: 0,
             replay_eligible: false,
@@ -236,13 +286,54 @@ impl ImportView {
     }
 }
 
+/// The sequence of a scope's newest publication, the first of these.
+fn active_sequence(publications: &[Publication]) -> Option<Vec<u64>> {
+    publications.first().map(|newest| newest.sequence.clone())
+}
+
 impl Attempt {
+    /// Its state. Where that depends on the scope's publications
+    /// ([`Self::depends_on_scope`]) they have to be there.
     pub fn state(&self) -> ImportState {
         let steps = self.steps.iter();
         let steps: Vec<(u32, &str)> = steps
             .map(|step| (step.number, step.outcome.as_str()))
             .collect();
-        ImportState::of(&self.import.quarantine_reason, &steps, None)
+        ImportState::of(&self.import.quarantine_reason, &steps, self.place())
+    }
+
+    /// Where its publication stands, if it has one.
+    fn place(&self) -> Option<Place> {
+        let mut publications = self.publications.iter().flatten();
+        let newer = publications.position(|one| one.is_of(&self.identity, self.attempt))?;
+        Some(match newer {
+            0 => Place::Newest,
+            _ => Place::Replaced,
+        })
+    }
+
+    /// Whether the delivery as a whole has been checked.
+    fn is_checked(&self) -> bool {
+        self.steps.iter().any(|step| step.number == CHECK_STEP)
+    }
+
+    /// Whether only the publications of its scope tell how it stands.
+    pub fn depends_on_scope(&self, delivery: &Delivery) -> bool {
+        let is_good = |step: &Step| step.number == CHECK_STEP && step.outcome == VALIDATED;
+        delivery.validates.is_none()
+            && (!self.import.quarantine_reason.is_empty() || self.steps.iter().any(is_good))
+    }
+
+    /// Whether its lines have been waited for too long at `now`, in Unix
+    /// milliseconds: since its verdict, or since it was last replayed.
+    pub fn is_load_overdue(&self, now: i64) -> bool {
+        let last = self.steps.last();
+        last.is_some_and(|step| now - step.taken_at > LOAD_FOR_MS)
+    }
+
+    /// The number of its next step.
+    pub fn next_step(&self) -> u32 {
+        self.steps.last().map_or(0, |step| step.number) + 1
     }
 
     pub fn is_due_to_expire(&self, now: i64) -> bool {
@@ -252,7 +343,7 @@ impl Attempt {
 
 #[cfg(test)]
 mod tests {
-    use super::super::catalogue::{Import, Step};
+    use super::super::catalogue::Import;
     use super::super::publish::Dates;
     use super::super::totals::{Totals, TotalsRow};
     use super::*;
@@ -262,6 +353,7 @@ mod tests {
     fn attempt(quarantine_reason: &str, steps: &[(u32, &str, &[StoredFault])]) -> Attempt {
         let steps = steps.iter();
         Attempt {
+            identity: "40c89f1246805bcf90c313cc3fb2e958".to_owned(),
             attempt: 1,
             import: Import {
                 source_id: "gcp-main".to_owned(),

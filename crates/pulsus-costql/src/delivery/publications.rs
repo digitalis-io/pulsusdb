@@ -9,7 +9,6 @@ use pulsus_catalogue::claim::{
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
-use super::ImportId;
 use super::catalogue::Uuid;
 use super::publish::Dates;
 
@@ -157,8 +156,9 @@ pub struct Publication {
 }
 
 impl Publication {
-    pub fn is_of(&self, id: &ImportId) -> bool {
-        self.identity == id.identity && self.attempt == id.attempt
+    /// Whether it is that of this import.
+    pub fn is_of(&self, identity: &str, attempt: u32) -> bool {
+        self.identity == identity && self.attempt == attempt
     }
 }
 

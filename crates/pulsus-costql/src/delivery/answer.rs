@@ -1,9 +1,10 @@
-//! What a create, a part and a commit are answered, from what stands and
-//! what came.
+//! What a create, a part, a commit and a replay are answered, from what
+//! stands and what came.
 
 use super::catalogue::{Attempt, HeldPart};
-use super::import::{ImportState, Quarantine};
+use super::import::{ImportState, LOAD_FAILED, Quarantine};
 use super::publications::Publication;
+use super::publish::{Candidate, may_publish};
 use super::{Delivery, ImportId, ManifestTerms, PartRows, are_all_parts, is_hex};
 use crate::errors::CostError;
 use crate::fields::Refusal;
@@ -60,14 +61,14 @@ pub fn create_import<'a>(
     registered: Option<&'a Registered>,
     scope: Option<&[Publication]>,
 ) -> Result<CreateImport<'a>, CostError> {
-    let _ = (scope, sent.identity, sent.created_at);
     let Sent {
-        delivery: sent,
+        delivery,
         source_id,
-        ..
+        identity,
+        created_at,
     } = *sent;
     if let Some(held) = newest {
-        if held.import.content_hash != sent.content_hash {
+        if held.import.content_hash != delivery.content_hash {
             return Ok(CreateImport::Conflict);
         }
         if held.state() != ImportState::Expired {
@@ -81,19 +82,32 @@ pub fn create_import<'a>(
         return Err(CostError::NoSource(source_id.to_owned()));
     };
     // A validation brings its manifest and asks for none that is registered.
-    let (terms, newest_version) = match &sent.validates {
-        Some(manifest) => (Some(&manifest.terms), None),
-        None => (registered.named.as_ref(), registered.newest),
+    let terms = match &delivery.validates {
+        Some(manifest) => Some(&manifest.terms),
+        None => registered.named.as_ref(),
     };
     let Some(terms) = terms else {
-        let must = format!("version {} is not registered", sent.mapping_version);
+        let must = format!("version {} is not registered", delivery.mapping_version);
         return Err(Refusal::new("mapping_version", must).into());
     };
-    sent.against(terms)?;
-    let is_stale = newest_version.is_some_and(|newest| sent.mapping_version < newest);
+    delivery.against(terms)?;
+    let attempt = newest.map_or(0, |held| held.attempt) + 1;
+    let candidate = Candidate {
+        mapping_version: delivery.mapping_version,
+        sequence: &delivery.sequence,
+        created_at,
+        identity,
+        attempt,
+    };
+    // Nor is it ever compared with what is published.
+    let quarantine = match (&delivery.validates, scope) {
+        (Some(_), _) => None,
+        (None, None) => return Ok(CreateImport::ReadScope),
+        (None, Some(scope)) => may_publish(registered.newest, scope.first(), &candidate).err(),
+    };
     Ok(CreateImport::Claim {
-        attempt: newest.map_or(0, |held| held.attempt) + 1,
-        quarantine: is_stale.then_some(Quarantine::StaleSequence),
+        attempt,
+        quarantine,
         account_scope,
     })
 }
@@ -203,8 +217,18 @@ pub enum ReplayImport {
 /// What a replay of `attempt` does, once the publications of its scope are
 /// read where its state depends on them.
 pub fn replay_import(id: &ImportId, attempt: &Attempt) -> Result<ReplayImport, CostError> {
-    let _ = (id, attempt);
-    Ok(ReplayImport::Stands)
+    let state = attempt.state();
+    if state == ImportState::FailedLoad {
+        let step = attempt.next_step();
+        return Ok(ReplayImport::Claim { step });
+    }
+    match attempt.steps.iter().any(|step| step.outcome == LOAD_FAILED) {
+        true => Ok(ReplayImport::Stands),
+        false => Err(CostError::NotReplayable {
+            import: id.to_string(),
+            state: state.name(),
+        }),
+    }
 }
 
 /// How many missing parts a commit is told the numbers of.
@@ -281,6 +305,7 @@ mod tests {
 
     fn held(attempt: u32, content_hash: &str, reason: &str, steps: &[(u32, &str)]) -> Attempt {
         Attempt {
+            identity: "40c89f1246805bcf90c313cc3fb2e958".to_owned(),
             attempt,
             import: Import {
                 source_id: "gcp-main".to_owned(),

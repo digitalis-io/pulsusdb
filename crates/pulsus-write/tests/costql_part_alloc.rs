@@ -100,6 +100,7 @@ async fn peak_of(to: &Destination, intake: &Intake, path: &Path, lines: usize) -
         tenant: TENANT.to_owned(),
         id: ImportId::parse(&id).expect("an import's ID"),
         attempt: Attempt {
+            identity: identity.clone(),
             attempt: 1,
             import: Import {
                 source_id: SOURCE.to_owned(),

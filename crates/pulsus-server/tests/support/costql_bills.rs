@@ -287,7 +287,8 @@ impl Reports<'_> {
     }
 
     async fn sums(&self, statement: Statement) -> String {
-        let shown = "concat(BillingCurrency, ' ', toString(billed), ' ', toString(line_count))";
+        let shown =
+            "arrayStringConcat([BillingCurrency, toString(billed), toString(line_count)], ' ')";
         self.rows(statement, shown).await.join(", ")
     }
 

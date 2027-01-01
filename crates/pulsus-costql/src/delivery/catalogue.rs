@@ -271,6 +271,7 @@ fn import_token(tenant: &str, identity: &str, attempt: u32) -> String {
 /// One attempt of an identity, and its steps by number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
+    pub identity: String,
     pub attempt: u32,
     pub import: Import,
     pub steps: Vec<Step>,
@@ -304,6 +305,7 @@ impl Attempt {
     /// The attempt that a claimed import row is.
     pub fn created(row: ImportRow) -> Attempt {
         Attempt {
+            identity: row.identity,
             attempt: row.attempt,
             import: Import {
                 source_id: row.source_id,
@@ -388,11 +390,12 @@ struct AttemptRead {
 }
 
 impl AttemptRead {
-    fn attempt(self) -> Attempt {
+    fn attempt_of(self, identity: &str) -> Attempt {
         let (source_id, content_hash, content, quarantine_reason, account_scope, created_at) =
             self.import;
         let steps = self.steps.into_iter();
         Attempt {
+            identity: identity.to_owned(),
             attempt: self.attempt,
             import: Import {
                 source_id,
@@ -475,7 +478,8 @@ pub async fn import_attempts(
         })
     };
     let attempts = confirmed_when(client, tables, &statement, are_complete).await?;
-    Ok(attempts.into_iter().map(AttemptRead::attempt).collect())
+    let attempts = attempts.into_iter();
+    Ok(attempts.map(|read| read.attempt_of(identity)).collect())
 }
 
 /// Claims the next step of an import. The one that stands, this one or
