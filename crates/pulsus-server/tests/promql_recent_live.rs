@@ -689,7 +689,8 @@ async fn s1_an_instant_query_is_served_from_memory() {
     let compared = "compare(count_over_time(m[30s]), count_over_time(m{job=\"j1\"}[30s]))";
     for query in [compared.to_string(), format!("{compared} * 1")] {
         let body = declined(&rig, &query, at, "shape", Some(1)).await;
-        assert_eq!(value_of(&body, "j1"), "1", "{query}: {body}");
+        let selected = r#""__meta_type":"selection","job":"j1""#;
+        assert_eq!(value_of(&body, selected), "1", "{query}: {body}");
     }
 }
 
