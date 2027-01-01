@@ -272,6 +272,170 @@ fn answer_of(result: QueryResult) -> Answer {
     out
 }
 
+/// The series of the comparisons: a metric, its labels, and its value at the
+/// start with what it rises by a minute.
+fn compared_series() -> Vec<(&'static str, String, f64, f64)> {
+    let mut made = Vec::new();
+    for (labels, rises) in [
+        ("route=/pay zone=z1 pod=a", 7_200.),
+        ("route=/pay zone=z1 pod=b", 4_800.),
+        ("route=/pay zone=z2 pod=c", 5_400.),
+        ("route=/cart zone=z1 pod=a", 3_600.),
+        ("route=/cart zone=z2 pod=c", 3_000.),
+    ] {
+        made.push(("routed", labels.to_string(), 1_000., rises));
+    }
+    for (pod, zone, failing) in [("a", "z1", 30.), ("b", "z1", 30.), ("c", "z2", 540.)] {
+        for (status, rises) in [("200", 18_000.), ("500", failing)] {
+            let labels = format!("status={status} pod={pod} zone={zone}");
+            made.push(("requests", labels, 1_000., rises));
+        }
+    }
+    for (at, pod) in ["p1", "p2", "p3", "p4"].into_iter().enumerate() {
+        for (metric, values) in [
+            ("ratio_a", [12., 4., 4., 8.]),
+            ("ratio_b", [2., 2., 2., 2.]),
+            ("ratio_c", [16., 16., 4., 4.]),
+            ("ratio_d", [2., 2., 2., 2.]),
+        ] {
+            made.push((metric, format!("pod={pod}"), values[at], 0.));
+        }
+    }
+    made
+}
+
+/// A comparison of two aggregations has the same answer on one server as on
+/// two, each holding a part of its series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_of_aggregations_is_the_same_on_one_server_and_on_two() {
+    skip_unless_live!();
+    let end = (now_ms() / 60_000) * 60_000;
+    let start = end - POINTS * 60_000;
+    let params = MetricQueryParams {
+        start_ms: start + 10 * 60_000,
+        end_ms: end,
+        step_ms: 60_000,
+        peer_view: None,
+    };
+    let sum = "sum by (route, zone) (rate(routed[5m]))";
+    // The divisor is read otherwise, so that each side has a table of its own.
+    let queries = [
+        format!("compare({sum}, {sum} > 100)"),
+        "compare(topk(3, rate(requests[5m])), rate(requests{zone=\"z1\"}[5m]))".to_string(),
+        "compare(sum by (pod) (ratio_a / max_over_time(ratio_b[5m])), \
+         sum by (pod) (ratio_c / max_over_time(ratio_d[5m])) > 5)"
+            .to_string(),
+    ];
+    let bootstrap = ChClient::new(shard1_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    let mut answers = Vec::new();
+    for (tag, cluster) in [("one", None), ("two", Some(CLUSTER_NAME.to_string()))] {
+        let db = pulsus_testkit::test_db(&format!("pulsus_read_it_compare_{tag}"));
+        let suffix = if cluster.is_some() { "_dist" } else { "" };
+        let ctx = RenderCtx {
+            dist_suffix: suffix.to_string(),
+            cluster: cluster.clone(),
+            ..cluster_ctx(&db)
+        };
+        drop_database(&bootstrap, &db).await;
+        run_init(&bootstrap, &ctx).await.expect("run_init");
+        let client = ChClient::new(shard1_config(&db)).await.expect("connect");
+        let at_once = QuerySettings::new().set("distributed_foreground_insert", 1);
+        for (number, (metric, labels, first, rises)) in compared_series().into_iter().enumerate() {
+            let id = 1_000 + number;
+            let labels: BTreeMap<&str, &str> = labels
+                .split_whitespace()
+                .filter_map(|pair| pair.split_once('='))
+                .collect();
+            let labels = serde_json::to_string(&labels).expect("labels json");
+            let hour = (start / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+            for statement in [
+                format!(
+                    "INSERT INTO metric_landing{suffix} \
+                     (received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+                     SELECT {end}, 2, '{metric}', {id}, {hour} + number * {ACTIVITY_BUCKET_MS}, '{labels}', 0 \
+                     FROM numbers(3)"
+                ),
+                format!(
+                    "INSERT INTO metric_samples{suffix} (org_id, fingerprint, unix_milli, value) \
+                     SELECT '', {id}, {start} + number * 60000, {first} + number * {rises} \
+                     FROM numbers({})",
+                    POINTS + 1
+                ),
+            ] {
+                client
+                    .execute(&statement, &at_once, Idempotency::NonIdempotent)
+                    .await
+                    .expect("seed a series");
+            }
+        }
+        let held = "SELECT toUInt64(count()) AS n FROM metric_samples";
+        let (held, all) = (
+            count(&client, held).await,
+            compared_series().len() as u64 * (POINTS as u64 + 1),
+        );
+        match cluster {
+            None => assert_eq!(held, all, "one server holds every sample"),
+            Some(_) => assert!(
+                held > 0 && held < all,
+                "{held} of {all} on the first server"
+            ),
+        }
+        let tables = LabelCacheConfig {
+            landing_table: format!("metric_landing{suffix}"),
+            series_table: format!("metric_series{suffix}"),
+            labels_table: format!("metric_labels{suffix}"),
+            ..cache_config(&db)
+        };
+        let connection = ChClient::new(shard1_config(&db)).await.expect("connect");
+        let cache = Arc::new(LabelCache::new(connection, tables));
+        cache.refresh().await.expect("refresh");
+        let config = engine_config(&db);
+        let of_server = |table: &str| table.replace("_dist", suffix);
+        let config = MetricsConfig {
+            samples_table: of_server(&config.samples_table),
+            hist_samples_table: of_server(&config.hist_samples_table),
+            series_table: of_server(&config.series_table),
+            labels_table: of_server(&config.labels_table),
+            label_index_table: of_server(&config.label_index_table),
+            exemplars_table: of_server(&config.exemplars_table),
+            distributed: !suffix.is_empty(),
+            ..config
+        };
+        let connection = ChClient::new(shard1_config(&db)).await.expect("connect");
+        let engine = MetricsEngine::new(connection, cache, config);
+        let mut of_servers = Vec::new();
+        for query in &queries {
+            let expr = parse(query).expect("parse");
+            let answer = engine.query(&no_tenant(), &expr, &params).await;
+            let (answer, _) = answer.unwrap_or_else(|e| panic!("{query}, {tag}: {e:?}"));
+            of_servers.push(answer_of(answer));
+        }
+        answers.push(of_servers);
+        drop_database(&bootstrap, &db).await;
+    }
+    let [one, two] = &answers[..] else {
+        unreachable!("two answers");
+    };
+    for (query, (one, two)) in queries.iter().zip(one.iter().zip(two)) {
+        assert!(!one.is_empty(), "{query}: no answer");
+        let labels = |answer: &Answer| -> Vec<_> {
+            answer.iter().map(|(labels, _)| labels.clone()).collect()
+        };
+        assert_eq!(labels(one), labels(two), "{query}");
+        for ((labels, one), (_, two)) in one.iter().zip(two) {
+            assert_eq!(one.len(), two.len(), "{query}: {labels:?}");
+            for ((at, one), (other_at, two)) in one.iter().zip(two) {
+                let (one, two) = (f64::from_bits(*one), f64::from_bits(*two));
+                // A share is a part of a sum, whose order is the servers'.
+                let near = at == other_at && (one - two).abs() <= 1e-12;
+                assert!(near, "{query}: {labels:?} at {at}: {one}, {two}");
+            }
+        }
+    }
+}
+
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct CountRow {
     #[serde(rename = "n")]

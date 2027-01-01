@@ -622,6 +622,7 @@ impl Fixture {
         let number = self.asked.fetch_add(1, Ordering::Relaxed);
         let comment = format!("{}_{number}", self.db);
         let engine = engine.with_query_log_comment(comment.as_str());
+        let mut placed = Vec::new();
         let answer = match parse(query) {
             Ok(expr) => engine
                 .query(&tenant(org), &expr, params)
@@ -633,8 +634,10 @@ impl Fixture {
             answer: answer.map(|(result, annotations)| {
                 let (warnings, infos) = annotations.base_messages();
                 assert_eq!(warnings, Vec::<String>::new(), "{query}: warnings");
+                (_, placed) = annotations.as_strings(query, 0, 0);
                 (values_of(result), infos)
             }),
+            placed,
             comment,
         }
     }
@@ -852,6 +855,8 @@ type Points = Vec<(i64, f64)>;
 
 struct Reply {
     answer: Result<(Vec<Told>, Vec<String>), String>,
+    /// The notices again, each with where in the query it points.
+    placed: Vec<String>,
     comment: String,
 }
 
@@ -1041,6 +1046,21 @@ impl Failures {
             };
             self.note(format!("{what}, step {step}"), differs(&told, &want, at));
         }
+    }
+
+    /// Whether the one notice of `reply` points at `place`, a part of `query`
+    /// that it has once.
+    fn points_at(&mut self, what: &str, reply: &Reply, query: &str, place: &str) {
+        let at: Vec<usize> = query.match_indices(place).map(|(at, _)| at).collect();
+        let [at] = at[..] else {
+            panic!("{query} has {place} at {at:?}");
+        };
+        let want = format!("(1:{})", at + 1);
+        let right = matches!(&reply.placed[..], [one] if one.ends_with(&want));
+        self.note(
+            what,
+            (!right).then(|| format!("  {:?}, not {want}", reply.placed)),
+        );
     }
 
     fn refused(&mut self, what: &str, reply: &Reply, text: &str) {
@@ -1474,7 +1494,12 @@ async fn compare_is_explained() {
         Err(e) => Err(e.to_string()),
     };
     let answer = Ok((Vec::new(), Vec::new()));
-    let sent = fixture.sent(&Reply { answer, comment }, 0).await;
+    let reply = Reply {
+        answer,
+        placed: Vec::new(),
+        comment,
+    };
+    let sent = fixture.sent(&reply, 0).await;
     fixture.finish().await;
     let (_, _, explain) = explained.expect("compare is answered");
     let stages: Vec<_> = explain
@@ -2234,6 +2259,11 @@ async fn compare_of_aggregations_and_histograms() {
             format!("compare(count by (zone) (place), {largest} > 2)"),
             Ok(ZONES),
         ),
+        // The same, read for each argument by itself.
+        (
+            format!("compare({largest}, max by (zone) (m{{pod!=\"b\"}}) > 2)"),
+            Ok(ZONES),
+        ),
     ];
     let mut failures = Failures::default();
     let range = fixture.minutes(50, 60, 5);
@@ -2242,7 +2272,17 @@ async fn compare_of_aggregations_and_histograms() {
             let name = format!("{query}, {reads:?}");
             let reply = fixture.ask(reads, query, &range).await;
             match want {
-                Ok(want) => failures.answer(&name, &reply, &range, |_| want, left_out),
+                // Both arguments tell of it, and the notice is the second's,
+                // whether one read gives both or not.
+                Ok(want) => {
+                    failures.answer(&name, &reply, &range, |_| want, left_out);
+                    let second = &query[query.rfind("m").expect("a metric")..];
+                    let second = match query.contains("pod!=") {
+                        true => "m{",
+                        false => second,
+                    };
+                    failures.points_at(&name, &reply, query, second);
+                }
                 Err(over) => {
                     let text =
                         format!("not yet supported: compare() over {over} of native histograms");
@@ -2256,6 +2296,104 @@ async fn compare_of_aggregations_and_histograms() {
                 (Reads::Level, true) => [0, 1, 1, 0],
             };
             failures.sent(&name, &sent, want);
+        }
+    }
+    fixture.finish().await;
+    failures.end();
+}
+
+/// A native histogram that no step asked for reads is nobody's: the answer is
+/// the one without it, as it is for the same aggregation by itself. One that a
+/// step reads is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_and_a_histogram_between_the_steps() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    // One sample for each series of them, at minute 30.
+    for metric in ["requests", "routed", "over", "under"] {
+        let sample = format!(
+            "INSERT INTO metric_hist_samples_dist (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+               count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, \
+               neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SETTINGS insert_distributed_sync = 1 \
+             SELECT '', fingerprint, toInt64({at}), 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM (SELECT DISTINCT fingerprint FROM metric_series_dist WHERE metric_name = '{metric}' AND org_id = '')",
+            at = fixture.from + 30 * MINUTE
+        );
+        exec(&fixture.nodes[0], &sample).await;
+    }
+    let m5: &[Row4] = &[
+        ("zone", "z1", 1., 0.3),
+        ("zone", "z2", 0., 0.7),
+        ("route", "/cart", 0., 0.55),
+        ("route", "/pay", 1., 0.45),
+    ];
+    let sum = |of: &str| format!("sum by (route, zone) (rate(routed[5m]{of}))");
+    let ratio = "sum by (pod) (rate(requests[5m]) / rate(requests[5m] offset 1m))";
+    // What a step that reads the histogram is refused for; of a plain metric
+    // the number after it is what a step reads.
+    let cases: Vec<(String, &[Row4], Option<&str>)> = vec![
+        (of("requests"), M1, Some("rate()")),
+        (
+            format!("compare({sum}, {sum} > 100)", sum = sum("")),
+            m5,
+            Some("sum() of rate()"),
+        ),
+        (
+            format!("compare({}, {} > 100)", sum(""), sum(" offset 1m")),
+            m5,
+            Some("sum() of rate()"),
+        ),
+        (
+            "compare(sum by (pod) (over / under), max by (pod) (over) > 5)".to_string(),
+            P1_ALONE,
+            None,
+        ),
+        ("compare(over, over > 5)".to_string(), P1_ALONE, None),
+    ];
+    let mut failures = Failures::default();
+    // Each step reads five or six minutes, ten apart from the next or more.
+    let half = MINUTE / 2;
+    let between = fixture.minutes(25, 60, 15);
+    let unaligned = params(
+        fixture.from + 25 * MINUTE + half,
+        fixture.from + 56 * MINUTE,
+        15 * MINUTE,
+    );
+    let read = fixture.minutes(18, 60, 15);
+    let read_unaligned = params(
+        fixture.from + 17 * MINUTE + half,
+        fixture.from + 56 * MINUTE,
+        15 * MINUTE,
+    );
+    for reads in BOTH {
+        for (query, want, over) in &cases {
+            for (name, asked) in [("between", &between), ("between, apart", &unaligned)] {
+                let name = format!("{query}, {name}, {reads:?}");
+                let reply = fixture.ask(reads, query, asked).await;
+                failures.answer(&name, &reply, asked, |_| want, &[]);
+                let sent = fixture.sent(&reply, 1).await;
+                let one = match reads {
+                    Reads::Raw => [0, 0, 1, 0],
+                    Reads::Level => [0, 1, 0, 0],
+                };
+                failures.sent(&name, &sent, one);
+            }
+            let Some(over) = over else { continue };
+            for (name, asked) in [("read", &read), ("read, apart", &read_unaligned)] {
+                let name = format!("{query}, {name}, {reads:?}");
+                let reply = fixture.ask(reads, query, asked).await;
+                let text = format!("not yet supported: compare() over {over} of native histograms");
+                failures.refused(&name, &reply, &text);
+            }
+        }
+        // By itself the aggregation answers every step too.
+        for (alone, series) in [("sum by (route) (rate(routed[5m]))", 2), (ratio, 3)] {
+            let reply = fixture.ask(reads, alone, &between).await;
+            let whole = matches!(&reply.answer, Ok((told, notes)) if notes.is_empty()
+                && told.len() == series && told.iter().all(|one| one.3.len() == 3));
+            let wrong = (!whole).then(|| format!("  {:?}", reply.answer));
+            failures.note(format!("{alone}, {reads:?}"), wrong);
         }
     }
     fixture.finish().await;
@@ -2413,6 +2551,12 @@ async fn compare_tells_a_wrong_match() {
         let reply = fixture.ask(Reads::Level, &query, &between).await;
         let text = doubled(argument, minute(62) + MINUTE / 2);
         failures.refused(&query, &reply, &text);
+        // Four steps are of the bucket that ends at minute 63: the first of
+        // them is told.
+        let quarters = params(minute(60) + MINUTE / 4, minute(64), MINUTE / 4);
+        let reply = fixture.ask(Reads::Level, &query, &quarters).await;
+        let text = doubled(argument, minute(62) + MINUTE / 4);
+        failures.refused(&format!("{query}, quarters"), &reply, &text);
     }
     fixture.finish().await;
     failures.end();
@@ -2439,6 +2583,10 @@ async fn compare_of_aggregations_is_refused() {
         (
             "sum by (node) (over * on (pod) group_left (node) (copied > 0))",
             "sum() with a copied label that changes within the range",
+        ),
+        (
+            "topk(2, over * on (pod) group_left (node) copied)",
+            "topk() with a copied label that changes within the range",
         ),
         ("sum by (pod) ((typed_a + typed_b) / matches)", TYPE_OR_UNIT),
         ("sum by (pod) (with_unit + matches + one_pod)", TYPE_OR_UNIT),

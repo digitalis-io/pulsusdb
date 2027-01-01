@@ -780,6 +780,23 @@ mod tests {
                 Some("sum() of \"/\" of more than two vectors, matched by chosen labels"),
             ),
             ("topk(3, m_total or n_total)", Some("topk() of \"or\"")),
+            (
+                "topk(9, m_total + n_total + m_total)",
+                Some("topk() of \"+\""),
+            ),
+            // Nine vectors are too many for every aggregation, whether it has
+            // a number or not.
+            (
+                "sum(m_total+n_total+m_total+n_total+m_total+n_total+m_total+n_total+m_total)",
+                Some("sum() of more than 8 vectors"),
+            ),
+            (
+                "quantile(0.9, m_total+n_total+m_total+n_total+m_total+n_total+m_total+n_total+m_total)",
+                Some("quantile() of more than 8 vectors"),
+            ),
+            ("quantile(2, m_total)", Some("quantile() with this number")),
+            ("sum(quantile(2, m_total))", Some("sum() of quantile()")),
+            ("limit_ratio(0.5, m_total)", Some("limit_ratio()")),
             // What stands inside is named before what is around it.
             ("sum(exp(m_total)) ^ 2", Some("sum() of exp()")),
             ("sum(exp(m_total) ^ 2)", Some("sum() of exp()")),
@@ -886,6 +903,133 @@ mod tests {
                     (Err(refused), None) => panic!("{query}: {refused}"),
                 }
             }
+        }
+    }
+
+    /// A label that a match copies and that changes within the range is refused
+    /// under every aggregation, in either argument: no result of it is asked
+    /// for before.
+    #[tokio::test]
+    async fn a_changing_copied_label_is_named() {
+        let copied = "m_total * on (job) group_left (i) n_total";
+        let other_way = "n_total * on (job) group_right (i) m_total";
+        for (aggregation, name) in [
+            ("sum by (i) (", "sum"),
+            ("quantile(0.5, ", "quantile"),
+            ("topk(2, ", "topk"),
+            ("bottomk by (i) (2, ", "bottomk"),
+            ("limitk(2, ", "limitk"),
+        ] {
+            for of in [copied, other_way] {
+                let argument = format!("{aggregation}{of})");
+                for query in [
+                    format!("compare({argument}, m_total)"),
+                    format!("compare(m_total, {argument} > 5)"),
+                    format!("compare({argument}, {argument} > 5)"),
+                ] {
+                    for back_ms in [0, 2 * DAY] {
+                        let sent = explain_only_back(&query, back_ms, 12 * MINUTE, None).await;
+                        let Err(refused) = sent else {
+                            panic!("{query} is answered");
+                        };
+                        assert_eq!(
+                            refused.to_string(),
+                            format!(
+                                "promql: not yet supported: compare() over {name}() with a copied \
+                                 label that changes within the range"
+                            ),
+                            "{query}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A wrong match is told at the first step asked for that it is wrong at:
+    /// read at a level, the first whose bucket it is, and none before the
+    /// request's.
+    #[test]
+    fn a_wrong_match_is_told_at_the_first_step_of_its_bucket() {
+        use crate::metrics::grouped::{RangePush, RangeRows, runs_class};
+        use crate::metrics::grouped_rows::RunsRow;
+        use crate::metrics::render::stages::WRONG_MATCHES;
+        const SECOND: i64 = 1_000;
+        let told = |grid: Grid, asked_ms, gi: u32| {
+            let side = || {
+                let rule = crate::metrics::pair_table::SideRule::whole();
+                let side = crate::metrics::pair_table::SideNumbering::new(rule, 0);
+                ArgumentSeries::Selector(side.finish())
+            };
+            let table = CompareTable::of([side(), side()], false);
+            let push = RangePush {
+                grid,
+                series: std::sync::Arc::new(NodeSeries::Compare(Box::new(table))),
+                drop_name: true,
+                met: Default::default(),
+                compared: Some(Box::new(Compared {
+                    shares_at: 0,
+                    operators: [Some("/"), None],
+                    asked_ms,
+                })),
+                kept: None,
+            };
+            let mut rows = RangeRows::default();
+            let fact = RunsRow {
+                sn: 0,
+                points: vec![(grid.points + WRONG_MATCHES, gi.into())],
+            };
+            let class = runs_class(&fact);
+            rows.push_runs_as(fact, class, grid.points);
+            push.wrong_match(&rows, None)
+                .expect("a wrong match")
+                .to_string()
+        };
+        let grid = |start_ms, step_ms, points| Grid {
+            start_ms,
+            step_ms,
+            points,
+            later_ms: Some(0),
+            one_window: false,
+        };
+        let of_minutes = grid(MINUTE, MINUTE, 60);
+        let pinned = Grid {
+            later_ms: None,
+            ..grid(30 * MINUTE, 1, 1)
+        };
+        for (grid, asked, gi, want) in [
+            // Steps at 15, 30, 45 and 60 seconds are of one bucket.
+            (of_minutes, (15 * SECOND, 15 * SECOND), 0, "00:00:15Z"),
+            (of_minutes, (15 * SECOND, 15 * SECOND), 2, "00:02:15Z"),
+            // The request begins within the bucket.
+            (of_minutes, (40 * SECOND, 15 * SECOND), 0, "00:00:40Z"),
+            (of_minutes, (40 * SECOND, 15 * SECOND), 1, "00:01:10Z"),
+            // A step is in some of the buckets alone.
+            (of_minutes, (30 * SECOND, 2 * MINUTE), 2, "00:02:30Z"),
+            // An offset moves both alike.
+            (
+                Grid {
+                    later_ms: Some(10 * MINUTE),
+                    ..of_minutes
+                },
+                (10 * MINUTE + 15 * SECOND, 15 * SECOND),
+                0,
+                "00:10:15Z",
+            ),
+            // Read raw, and at one step, a step is its own.
+            (
+                grid(15 * SECOND, 15 * SECOND, 9),
+                (15 * SECOND, 15 * SECOND),
+                3,
+                "00:01:00Z",
+            ),
+            (grid(MINUTE, 1, 1), (MINUTE, 0), 0, "00:01:00Z"),
+            // At a fixed time it is every step's.
+            (pinned, (20 * SECOND, 15 * SECOND), 0, "00:00:20Z"),
+        ] {
+            let told = told(grid, asked, gi);
+            let want = format!("of \"/\" at 1970-01-01T{want};");
+            assert!(told.contains(&want), "{asked:?}, {gi}: {told}, not {want}");
         }
     }
 
