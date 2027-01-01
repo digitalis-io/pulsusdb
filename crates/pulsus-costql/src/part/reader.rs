@@ -303,7 +303,11 @@ impl Insert {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{Taken, Written, lines_with, plan, read, texts};
+    use parquet::file::properties::{WriterProperties, WriterVersion};
+
+    use super::super::testing::{
+        Taken, Written, file_with, lines_with, named, needed, plan, read, texts,
+    };
     use super::*;
 
     /// T9.
@@ -350,6 +354,39 @@ mod tests {
         assert!(inserts[0].2 + a_line > 32 << 20, "{inserts:?}");
         assert!(taken.largest_chunk <= (1 << 20) + a_line);
         assert!(!taken.is_broken_off);
+    }
+
+    /// A writer ends a dictionary that has grown to its limit, and writes the
+    /// rest in another encoding: with pages of version 2, each value as what
+    /// it has more than the one before it.
+    #[test]
+    fn values_past_a_dictionary() {
+        let lines = 100_000;
+        let numbers = (0..lines).map(|line| Some((line as i128 * 1_000_003).to_be_bytes().into()));
+        let names: Vec<String> = (0..lines)
+            .map(|line| format!("projects/production/instances/a-long-common-name-{line:07}"))
+            .collect();
+        let names: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
+        let columns = [
+            needed(lines),
+            vec![
+                (
+                    "fixed_len_byte_array(16) BilledCost (DECIMAL(38,12))",
+                    Written::Fixed(numbers.collect()),
+                ),
+                ("binary ResourceId (STRING)", texts(&names)),
+            ],
+        ]
+        .concat();
+        let read_of = |version| {
+            let properties = WriterProperties::builder().set_writer_version(version);
+            let (summary, taken) =
+                read(file_with(&columns, properties.build()), &plan(lines as u64));
+            assert_eq!(named(&summary.faults), [""; 0], "{version:?}");
+            assert_eq!(summary.row_count, lines as u64);
+            (summary.totals, taken)
+        };
+        assert!(read_of(WriterVersion::PARQUET_1_0) == read_of(WriterVersion::PARQUET_2_0));
     }
 
     /// After a fault nothing more is handed on, and still the file is read

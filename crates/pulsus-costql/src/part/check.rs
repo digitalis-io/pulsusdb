@@ -159,6 +159,19 @@ mod tests {
                 &not_a_file,
             );
         }
+        // Its third field is the lines of the file, before the one row group.
+        let in_all = whole
+            .windows(4)
+            .rposition(|bytes| bytes == [0x16, 2 * 2, 0x19, 0x1c])
+            .expect("the lines of the file");
+        let mut of_its_own = whole.clone();
+        of_its_own[in_all + 1] = 2 * 3;
+        check(
+            "2 lines in the row group, and 3 in all",
+            bytes_file(&of_its_own),
+            2,
+            &not_a_file,
+        );
         let empty = compressed(&needed(0), Compression::UNCOMPRESSED);
         assert_eq!(check("no lines", empty, 0, &[]), 0);
         let snappy = compressed(&needed(2), Compression::SNAPPY);
@@ -315,6 +328,20 @@ mod tests {
                 &[],
             );
         }
+
+        let long = "E".repeat(1001);
+        check(
+            "two currencies that are too long",
+            lines_with(
+                3,
+                &[(
+                    "binary BillingCurrency (STRING)",
+                    texts(&[Some(long.as_str()), Some("EUR"), Some(long.as_str())]),
+                )],
+            ),
+            3,
+            &["1 BillingCurrency too_large", "3 BillingCurrency too_large"],
+        );
 
         check(
             "four at once",

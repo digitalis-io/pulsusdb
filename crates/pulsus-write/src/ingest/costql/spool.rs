@@ -140,7 +140,8 @@ mod tests {
 
     /// Spools a body of three chunks. From the `slow`th on, no thread is free
     /// to write for the time [`BUSY`], as if the disk took that long.
-    /// Answers also how long it took, and what was then left to answer.
+    /// Answers also how long it took, and what was then left to answer. The
+    /// disk space of a part that was refused is free when its file is closed.
     fn spooled(slow: usize, whole: Duration, storing: Duration) -> (String, Duration, Duration) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
@@ -161,7 +162,8 @@ mod tests {
                 whole_by: began + whole,
                 storing,
             };
-            let (_place, room) = Places::new(1, 100).take("t1", 15).expect("a place");
+            let places = Places::new(1, 100);
+            let (_place, room) = places.take("t1", 15).expect("a place");
             let name = format!("pulsus-spool-{}-{slow}-{storing:?}", std::process::id());
             let body = Body::from_stream(chunks);
             let spooled = spool(&std::env::temp_dir(), &name, body, room, &arrival).await;
@@ -171,7 +173,15 @@ mod tests {
                     let left = spooled.answer_by - Instant::now();
                     (format!("{} bytes", spooled.bytes), took, left)
                 }
-                Err(refused) => (refused.text(), took, Duration::ZERO),
+                Err(refused) => {
+                    let all_space = || places.take("t2", 100);
+                    assert!(all_space().is_err(), "the file is still open");
+                    while all_space().is_err() {
+                        assert!(began.elapsed() < 2 * BUSY, "the space is not given back");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    (refused.text(), took, Duration::ZERO)
+                }
             }
         })
     }

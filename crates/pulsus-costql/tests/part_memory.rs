@@ -75,7 +75,8 @@ impl LineSink for Nowhere {
     }
 }
 
-/// The faults of a part of `lines` lines, and the MiB its reading took.
+/// The first fault of a part of `lines` lines, how many faults there are if
+/// they are more, and the MiB its reading took.
 fn read(file: &[u8], lines: usize) -> (Vec<String>, usize) {
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("part-memory-{}", std::process::id()));
@@ -94,11 +95,11 @@ fn read(file: &[u8], lines: usize) -> (Vec<String>, usize) {
         stores_lines: true,
     };
     let (summary, peak) = peak_of(|| read_part(opened, &plan, &mut Nowhere));
-    let faults = summary.expect("the sink takes everything").faults.rows();
-    let named = faults
-        .into_iter()
-        .map(|(row, column, check)| format!("{row} {column} {check}"));
-    (named.collect(), peak)
+    let faults = summary.expect("the sink takes everything").faults;
+    let more = (faults.total > 1).then(|| format!("{} in all", faults.total));
+    let first = faults.rows().into_iter().next();
+    let first = first.map(|(row, column, check)| format!("{row} {column} {check}"));
+    (first.into_iter().chain(more).collect(), peak)
 }
 
 fn snappy() -> WriterPropertiesBuilder {
@@ -331,6 +332,33 @@ fn memory_of_a_file() {
         16,
     );
 
+    // The same where the levels stand without their length, as they may in
+    // pages of version 1: 1,024 bits. Read as a length, the first of them
+    // lead to a list of none.
+    let mut levels = vec![0; 128];
+    levels[..8].copy_from_slice(&[0, 0, 0, 0, 0x80, 1, 1, 0]);
+    let lengths = [&levels[..], &[0x80, 1, 1], &many, &[0, 0, 0]].concat();
+    let size = lengths.len() as i64;
+    let page = header(0, size, size, 5, &[1024, 6, 4, 3]);
+    check(
+        "a page that says 268,435,456 texts behind levels of 1,024 bits",
+        with_last_chunk(&plain, &[page, lengths].concat()),
+        1024,
+        &too_large,
+        16,
+    );
+
+    // A list of parts of the schema, and there is none.
+    let footer = [&[0x15, 2, 0x19, 0xfc][..], &[0x80, 0x80, 0x80, 8]].concat();
+    let length = (footer.len() as u32).to_le_bytes();
+    check(
+        "a footer that says 16,777,216 columns",
+        [b"PAR1", &footer[..], &length, b"PAR1"].concat(),
+        1,
+        &format,
+        1,
+    );
+
     let delta = ["x_a", "x_b"].into_iter().fold(
         snappy().set_dictionary_enabled(false),
         |properties, name| properties.set_column_encoding(name.into(), Encoding::DELTA_BYTE_ARRAY),
@@ -355,7 +383,7 @@ fn memory_of_a_file() {
         "text written as its difference",
         file(200, true, &two, delta),
         200,
-        &format,
+        &too_large,
         32,
     );
 
@@ -374,7 +402,7 @@ fn memory_of_a_file() {
         "200,000 currencies",
         file(200_000, false, &[("BillingCurrency", &currency)], snappy()),
         200_000,
-        &["1001 BillingCurrency too_large"],
+        &["1001 BillingCurrency too_large", "199000 in all"],
         64,
     );
 

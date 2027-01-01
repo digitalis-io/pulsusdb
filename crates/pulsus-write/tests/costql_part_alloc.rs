@@ -144,7 +144,8 @@ async fn peak_of(to: &Destination, intake: &Intake, path: &Path, lines: usize) -
         "control_totals": {},
     });
     let delivery = bill::delivery(delivery.to_string().as_bytes()).expect("a delivery");
-    let id = format!("{}-1", delivery.identity(TENANT, SOURCE));
+    let identity = delivery.identity(TENANT, SOURCE);
+    let id = format!("{identity}-1");
     let arriving = ArrivingPart {
         tenant: TENANT.to_owned(),
         id: ImportId::parse(&id).expect("an import's ID"),
@@ -176,6 +177,13 @@ async fn peak_of(to: &Destination, intake: &Intake, path: &Path, lines: usize) -
     let received = intake.receive(to, arriving, body).await;
     let peak = PEAK.load(Relaxed) - before;
     assert!(received.is_ok(), "{lines} lines: {received:?}");
+    // A part with a fault is answered the same, but names no batch.
+    let digests = lines * 32;
+    let all_passed = format!(
+        "SELECT throwIf(sum(length(digests)) != {digests}) FROM cost_import_digests \
+         WHERE batch_id IN (SELECT batch_id FROM cost_import_parts WHERE identity = '{identity}')"
+    );
+    run(&to.client, &all_passed).await;
     eprintln!("{lines} lines: {peak} bytes, {:?}", began.elapsed());
     peak
 }
