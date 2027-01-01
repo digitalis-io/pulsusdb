@@ -124,13 +124,13 @@ async fn try_to_publish(
     let scope_key = import.delivery.scope_key(source_id);
     let version = import.delivery.mapping_version;
     let bill = &bill;
-    let decide = |newest: Option<NewestEpoch>| async move {
-        let scope = scope_publications(client, tables, tenant, scope_key).await?;
+    let decide = |newest: NewestEpoch| async move {
+        let seen = &newest.scope_epochs;
+        let scope = scope_publications(client, tables, tenant, scope_key, seen).await?;
         let manifests = newest_manifest(client, tables, tenant, source_id, version).await?;
         let (newest_version, claim_id) = (manifests.newest_version(), claim::new_claim_id()?);
-        let newest = newest.as_ref();
         Ok(next(
-            newest,
+            &newest,
             &scope,
             newest_version,
             bill,
@@ -138,7 +138,7 @@ async fn try_to_publish(
             claim_id,
         ))
     };
-    match claim_next_epoch(client, tables, tenant, this_try, decide).await? {
+    match claim_next_epoch(client, tables, tenant, scope_key, this_try, decide).await? {
         Claimed::Ours => Ok("published".to_owned()),
         Claimed::Not(Next::Refused(why)) => record(client, tables, import, why.reason()).await,
         Claimed::Not(_) => Ok("published before".to_owned()),
@@ -152,13 +152,14 @@ async fn claim_next_epoch<Decided: Future<Output = Result<Next, ClaimError>>>(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
+    scope_key: u128,
     this_try: &mut Try,
-    decide: impl Fn(Option<NewestEpoch>) -> Decided,
+    decide: impl Fn(NewestEpoch) -> Decided,
 ) -> Result<Claimed, ClaimError> {
     // A later read has to show the epoch that was lost.
     let mut seen = 0;
     loop {
-        let newest = newest_epoch(client, tables, tenant, seen).await?;
+        let newest = newest_epoch(client, tables, tenant, scope_key, seen).await?;
         let row = match decide(newest).await? {
             Next::Claim(row) => *row,
             other => return Ok(Claimed::Not(other)),
@@ -237,20 +238,264 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::checking::tests::{committed, stalls_after, tables};
+    use tokio::task::JoinSet;
+
+    use super::super::checking::tests::committed;
+    use super::super::scripted::{Rows, Scripted, ScriptedServer, tables};
     use super::*;
 
-    /// A count of the lines that never begins is as good as lines that are
-    /// missing: whether the load has failed is asked then too.
+    const MINUTE: Duration = Duration::from_secs(60);
+    const COUNT: &str = " AS charge_start";
+    const EPOCH: &str = " AS newest_published_at";
+    const MANIFESTS: &str = "cost_manifests";
+
+    /// The two lines of [`committed`], on the one server there is.
+    fn both_lines() -> Scripted {
+        let mut rows = Rows::of(&[
+            ("shard", "String"),
+            ("fewest", "UInt64"),
+            ("most", "UInt64"),
+            ("charged_from", "UInt32"),
+            ("charged_until", "UInt32"),
+            ("billed_from", "UInt32"),
+            ("billed_until", "UInt32"),
+        ])
+        .text("1")
+        .number(2)
+        .number(2);
+        for date in [10_u32, 20, 30, 40] {
+            rows = rows.bytes(&date.to_le_bytes());
+        }
+        Scripted::Rows(rows.compressed())
+    }
+
+    fn of_both_lines() -> Dates {
+        Dates {
+            charged_from: 10,
+            charged_until: 20,
+            billed_from: 30,
+            billed_until: 40,
+        }
+    }
+
+    fn unanswered(_: u32) -> Scripted {
+        Scripted::Stalls(Vec::new())
+    }
+
+    fn too_slow(_: u32) -> Scripted {
+        Scripted::Fails(159)
+    }
+
+    fn unknown_table(_: u32) -> Scripted {
+        Scripted::Fails(60)
+    }
+
+    fn the_second_time(count: u32) -> Scripted {
+        match count {
+            1 => unanswered(count),
+            _ => both_lines(),
+        }
+    }
+
+    /// A ClickHouse that answers the first count, the second and so on as
+    /// `counts` says, and nothing else.
+    async fn counting(query_timeout: Duration, counts: fn(u32) -> Scripted) -> ScriptedServer {
+        let mut count = 0;
+        let script = move |statement: &str| {
+            if !statement.contains(COUNT) {
+                return Scripted::Fails(60);
+            }
+            count += 1;
+            counts(count)
+        };
+        ScriptedServer::start(query_timeout, script).await
+    }
+
+    /// Whether one try, of a bill that was checked long ago, claims a step.
+    async fn takes_a_step(server: &ScriptedServer) -> bool {
+        let (mut import, mut this_try) = (committed(), Try::default());
+        let turns = Turns::default();
+        let tables = tables();
+        let outcome = try_to_publish(&server.client, &tables, &turns, &mut import, &mut this_try);
+        assert!(outcome.await.is_err(), "nothing else is answered");
+        server.was_sent(&["cost_import_steps"])
+    }
+
+    /// A count without an answer is as good as lines that are missing,
+    /// whichever clock ended it, and is made again in its time.
     #[tokio::test]
     async fn a_count_that_stalls_finds_no_lines() {
-        let client = stalls_after("focus_rows_CostAndUsage", Vec::new()).await;
-        // The clock goes from one time limit to the next by itself, so that
-        // limits of the same length end at the same moment.
-        tokio::time::pause();
-        let began = Instant::now();
-        let dates = dates_when_ready(&client, &tables(), &committed()).await;
-        assert!(matches!(dates, Ok(None)), "{dates:?}");
-        assert_eq!(began.elapsed().as_secs(), WAIT.as_secs());
+        type Counts = fn(u32) -> Scripted;
+        let mut cases = JoinSet::new();
+        for (case, timeout, counts, found, steps) in [
+            (
+                "no answer",
+                2 * MINUTE,
+                unanswered as Counts,
+                Some(None),
+                true,
+            ),
+            (
+                "no answer, a short limit",
+                MINUTE / 12,
+                unanswered,
+                Some(None),
+                true,
+            ),
+            ("too slow", MINUTE, too_slow, Some(None), true),
+            (
+                "the second is answered",
+                MINUTE / 12,
+                the_second_time,
+                Some(Some(of_both_lines())),
+                false,
+            ),
+            ("another error", MINUTE, unknown_table, None, false),
+        ] {
+            cases.spawn(async move {
+                let server = counting(timeout, counts).await;
+                let began = Instant::now();
+                let dates = dates_when_ready(&server.client, &tables(), &committed()).await;
+                let seconds = began.elapsed().as_secs();
+                assert_eq!(dates.ok(), found, "{case}");
+                if found == Some(None) {
+                    assert!((9..=10).contains(&seconds), "{case}: {seconds} s");
+                }
+            });
+            cases.spawn(async move {
+                let server = counting(timeout, counts).await;
+                assert_eq!(takes_a_step(&server).await, steps, "{case}");
+            });
+        }
+        // Every connection is taken until the limit, by a read of another.
+        for timeout in [2 * MINUTE, MINUTE / 12] {
+            cases.spawn(async move {
+                let server = counting(timeout, unanswered).await;
+                let settings = pulsus_clickhouse::QuerySettings::new();
+                let other = server.client.query_stream::<u8>("SELECT 2", &settings);
+                let other = other.await.expect("its connection");
+                let until_the_limit = async {
+                    tokio::time::sleep(WAIT + Duration::from_millis(500)).await;
+                    drop(other);
+                };
+                let (is_taken, ()) = tokio::join!(takes_a_step(&server), until_the_limit);
+                assert!(is_taken, "every connection taken, {timeout:?}");
+                assert!(!server.was_sent(&[COUNT]), "{timeout:?}: none was free");
+            });
+        }
+        while let Some(case) = cases.join_next().await {
+            case.expect("as expected");
+        }
+    }
+
+    /// The tenant's newest epoch is 12, and its scope has 11 and 3.
+    fn twelve() -> Scripted {
+        let columns = [
+            ("epoch", "UInt64"),
+            ("newest_published_at", "Int64"),
+            ("scope_epochs", "Array(UInt64)"),
+            ("claims", "UInt64"),
+            ("holders", "UInt64"),
+            ("servers", "UInt64"),
+        ];
+        let rows = Rows::of(&columns).number(12).number(5);
+        let rows = rows.count(2).number(11).number(3);
+        Scripted::Rows(rows.number(1).number(1).number(1).compressed())
+    }
+
+    /// These publications of the scope, each of a bill without lines.
+    fn scope(epochs: &[u64]) -> Scripted {
+        let publication = "Tuple(String, UInt32, UInt64, Array(UInt64), Int64, \
+                           UInt32, UInt32, UInt32, UInt32)";
+        let mut rows = Rows::of(&[
+            ("epoch", "UInt64"),
+            ("publication", publication),
+            ("claims", "UInt64"),
+            ("holders", "UInt64"),
+            ("servers", "UInt64"),
+        ]);
+        for epoch in epochs {
+            rows = rows
+                .number(*epoch)
+                .text("another")
+                .bytes(&1_u32.to_le_bytes())
+                .number(1)
+                .count(1)
+                .number(0)
+                .number(1);
+            for date in [u32::MAX, 0, u32::MAX, 0] {
+                rows = rows.bytes(&date.to_le_bytes());
+            }
+            rows = rows.number(1).number(1).number(1);
+        }
+        Scripted::Rows(rows.compressed())
+    }
+
+    fn no_manifest() -> Scripted {
+        let columns = [
+            ("registration", "String"),
+            ("source_claims", "UInt64"),
+            ("source_holders", "UInt64"),
+            ("versions", "UInt64"),
+            ("newest", "UInt64"),
+            ("registered", "UInt8"),
+            ("manifest", "String"),
+            ("manifest_claims", "UInt64"),
+            ("manifest_holders", "UInt64"),
+            ("servers", "UInt64"),
+        ];
+        let rows = Rows::of(&columns).text("").number(0).number(0);
+        let rows = rows.number(0).number(0).bytes(&[0]).text("");
+        Scripted::Rows(rows.number(0).number(0).number(1).compressed())
+    }
+
+    fn epoch_is_free() -> Scripted {
+        let columns = [
+            ("claims", "UInt64"),
+            ("standing_claim", "UInt128"),
+            ("standing", "Tuple(String, UInt32, Array(UInt64), Int64)"),
+            ("holders", "UInt64"),
+            ("servers", "UInt64"),
+        ];
+        let rows = Rows::of(&columns).number(0).bytes(&[0; 16]);
+        let rows = rows.text("").bytes(&[0; 4]).count(0).number(0);
+        Scripted::Rows(rows.number(0).number(1).compressed())
+    }
+
+    /// The epoch is read from a server that has the scope's epoch 11, and
+    /// the scope from one that has not.
+    #[tokio::test]
+    async fn a_scope_read_that_lacks_an_epoch() {
+        let mut cases = JoinSet::new();
+        for (epochs, is_published) in [(&[3][..], false), (&[11, 3], true)] {
+            cases.spawn(async move {
+                let script = move |statement: &str| match statement {
+                    sent if sent.contains(COUNT) => both_lines(),
+                    sent if sent.contains(EPOCH) => twelve(),
+                    sent if sent.contains("scope_key = ") => scope(epochs),
+                    sent if sent.contains(MANIFESTS) => no_manifest(),
+                    sent if sent.contains("epoch = {epoch:UInt64}") => epoch_is_free(),
+                    _ => Scripted::Fails(60),
+                };
+                let server = ScriptedServer::start(MINUTE, script).await;
+                let (mut import, mut this_try) = (committed(), Try::default());
+                let (tables, turns) = (tables(), Turns::default());
+                let client = &server.client;
+                let began = Instant::now();
+                let outcome =
+                    try_to_publish(client, &tables, &turns, &mut import, &mut this_try).await;
+                // An insert begins with the question for the table's columns.
+                let inserts = server.was_sent(&["DESCRIBE TABLE", "cost_publications"]);
+                assert_eq!(inserts, is_published, "{epochs:?}: {outcome:?}");
+                let is_unconfirmed = matches!(outcome, Err(ClaimError::NotOnEveryServer));
+                assert_eq!(is_unconfirmed, !is_published, "{outcome:?}");
+                if !is_published {
+                    assert!(began.elapsed() >= WAIT - Duration::from_secs(1));
+                }
+            });
+        }
+        while let Some(case) = cases.join_next().await {
+            case.expect("as expected");
+        }
     }
 }

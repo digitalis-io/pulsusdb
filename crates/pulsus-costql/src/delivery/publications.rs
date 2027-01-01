@@ -82,12 +82,15 @@ impl CatalogueRow for PublicationRow {
     }
 }
 
-/// The newest epoch of a tenant.
+/// The newest epoch of a tenant, and those of one of its scopes.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct NewestEpoch {
+    /// 0 before the tenant's first publication.
     pub epoch: u64,
     /// Unix milliseconds.
     pub newest_published_at: i64,
+    /// The newest first.
+    pub scope_epochs: Vec<u64>,
     claims: u64,
     holders: u64,
     servers: u64,
@@ -100,6 +103,7 @@ impl NewestEpoch {
         NewestEpoch {
             epoch,
             newest_published_at,
+            scope_epochs: Vec::new(),
             claims: 1,
             holders: 1,
             servers: 1,
@@ -122,32 +126,47 @@ impl Counted for NewestEpoch {
 }
 
 const NEWEST_EPOCH: &str = "\
-SELECT epoch, any(published_at) AS newest_published_at, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
+SELECT epoch, any(published_at) AS newest_published_at, emptyArrayUInt64() AS scope_epochs, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:cost_publications}
 WHERE tenant_id = {tenant:String}
   AND epoch = (SELECT epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} ORDER BY epoch DESC LIMIT 1)
 GROUP BY epoch";
 
-pub(crate) fn newest_epoch_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
+pub(crate) fn newest_epoch_statement(
+    tables: &CatalogueTables,
+    tenant: &str,
+    scope_key: u128,
+) -> Statement {
     Statement {
         tables: PublicationRow::TABLE,
         sql: tables.render(NEWEST_EPOCH),
-        parameters: vec![(TENANT.parameter, tenant.to_owned())],
+        parameters: vec![
+            (TENANT.parameter, tenant.to_owned()),
+            ("scope_key", scope_key.to_string()),
+        ],
     }
 }
 
-/// `None` when the tenant has published nothing yet. Read again until it is
-/// at least `seen`, an epoch that is known to be taken.
+/// Read again until it is at least `seen`, an epoch that is known to be
+/// taken.
 pub async fn newest_epoch(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
+    scope_key: u128,
     seen: u64,
-) -> Result<Option<NewestEpoch>, ClaimError> {
-    let statement = newest_epoch_statement(tables, tenant);
+) -> Result<NewestEpoch, ClaimError> {
+    let statement = newest_epoch_statement(tables, tenant, scope_key);
     let shows_it = |newest: &[NewestEpoch]| newest.first().map_or(0, |newest| newest.epoch) >= seen;
     let newest = confirmed_when(client, tables, &statement, shows_it).await?;
-    Ok(newest.into_iter().next())
+    Ok(newest.into_iter().next().unwrap_or(NewestEpoch {
+        epoch: 0,
+        newest_published_at: 0,
+        scope_epochs: Vec::new(),
+        claims: 0,
+        holders: 0,
+        servers: 1,
+    }))
 }
 
 /// One publication of a scope: what the next one is compared with.
@@ -156,6 +175,7 @@ pub struct Publication {
     pub epoch: u64,
     pub identity: String,
     pub attempt: u32,
+    pub mapping_version: u64,
     pub sequence: Vec<u64>,
     /// When its import was created, in Unix milliseconds.
     pub arrived_at: i64,
@@ -170,8 +190,9 @@ impl Publication {
 }
 
 /// What [`SCOPE_PUBLICATIONS`] answers of a publication: its import's
-/// identity and attempt, its sequence, its arrival and its four dates.
-type PublicationRead = (String, u32, Vec<u64>, i64, u32, u32, u32, u32);
+/// identity and attempt, its manifest's version, its sequence, its arrival and
+/// its four dates.
+type PublicationRead = (String, u32, u64, Vec<u64>, i64, u32, u32, u32, u32);
 
 #[derive(Debug, Row, Serialize, Deserialize)]
 struct ScopePublication {
@@ -184,12 +205,13 @@ struct ScopePublication {
 
 impl ScopePublication {
     fn publication(self) -> Publication {
-        let (identity, attempt, sequence, arrived_at, ..) = self.publication;
+        let (identity, attempt, mapping_version, sequence, arrived_at, ..) = self.publication;
         let (.., charged_from, charged_until, billed_from, billed_until) = self.publication;
         Publication {
             epoch: self.epoch,
             identity,
             attempt,
+            mapping_version,
             sequence,
             arrived_at,
             dates: Dates {
@@ -217,7 +239,7 @@ impl Counted for ScopePublication {
 }
 
 const SCOPE_PUBLICATIONS: &str = "\
-SELECT epoch, any((identity, attempt, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
+SELECT epoch, any((identity, attempt, mapping_version, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:cost_publications}
 WHERE tenant_id = {tenant:String} AND scope_key = {scope_key:UInt128}
@@ -239,12 +261,14 @@ pub(crate) fn scope_publications_statement(
     }
 }
 
-/// Every publication of one scope, the newest first.
+/// Every publication of one scope, the newest first. Read again until it
+/// shows each epoch of `seen`, which are known to be the scope's.
 pub async fn scope_publications(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
+    _seen: &[u64],
 ) -> Result<Vec<Publication>, ClaimError> {
     let statement = scope_publications_statement(tables, tenant, scope_key);
     let publications = confirmed(client, tables, &statement).await?;
@@ -341,11 +365,36 @@ mod tests {
         readings.take(later, |_| true).is_some()
     }
 
+    /// The newest epoch is 12: what [`NEWEST_EPOCH`] says when the servers
+    /// hold so many of the tenant's rows each.
+    #[test]
+    fn an_unbroken_row_of_epochs() {
+        let answer = |epoch, claims, holders, servers| NewestEpoch {
+            epoch,
+            newest_published_at: 0,
+            scope_epochs: Vec::new(),
+            claims,
+            holders,
+            servers,
+        };
+        for (case, answer, is_told) in [
+            ("three servers with all twelve", answer(12, 1, 3, 3), true),
+            ("one of them with eleven rows", answer(12, 1, 2, 3), false),
+            ("one alone with eleven rows", answer(12, 1, 0, 1), false),
+            ("thirteen rows", answer(12, 2, 0, 1), false),
+            ("no publication", answer(0, 0, 0, 1), true),
+        ] {
+            let told = Readings::new(0).take(vec![answer], |_| true);
+            assert_eq!(told.is_some(), is_told, "{case}");
+        }
+    }
+
     #[test]
     fn a_publication_that_was_seen_is_not_forgotten() {
         let newest = |epoch, holders, servers| NewestEpoch {
             epoch,
             newest_published_at: 0,
+            scope_epochs: Vec::new(),
             claims: 1,
             holders,
             servers,

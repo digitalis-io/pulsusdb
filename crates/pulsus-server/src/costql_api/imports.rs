@@ -319,7 +319,7 @@ impl Imports {
     ) -> Result<Vec<Publication>, CostError> {
         let Storage { client, tables } = &self.storage;
         let scope_key = delivery.scope_key(source_id);
-        Ok(scope_publications(client, tables, &self.tenant, scope_key).await?)
+        Ok(scope_publications(client, tables, &self.tenant, scope_key, &[]).await?)
     }
 
     /// Reads the publications of its scope, unless `attempt` has them or is

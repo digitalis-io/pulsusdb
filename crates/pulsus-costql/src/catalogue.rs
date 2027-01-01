@@ -762,8 +762,8 @@ mod tests {
                 ),
                 (
                     "newest_epoch",
-                    newest_epoch_statement(&tables, "t1"),
-                    vec![tenant],
+                    newest_epoch_statement(&tables, "t1", 7),
+                    vec![tenant, ("scope_key", "7")],
                 ),
                 (
                     "scope_publications",

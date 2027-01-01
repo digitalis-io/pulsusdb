@@ -226,78 +226,23 @@ impl Committed {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    use pulsus_clickhouse::ChConnConfig;
     use pulsus_costql::bill;
     use pulsus_costql::delivery::catalogue::Import;
     use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED};
 
+    use super::super::scripted::{Rows, Scripted, ScriptedServer, tables};
     use super::*;
 
     /// The first of two digests, as ClickHouse begins to answer
     /// `part_digests`.
     fn first_digest() -> Vec<u8> {
-        let mut block = vec![2];
-        for text in ["first_row", "digests", "UInt64", "String"] {
-            block.push(text.len() as u8);
-            block.extend_from_slice(text.as_bytes());
-        }
-        block.extend_from_slice(&1_u64.to_le_bytes());
-        block.push(32);
-        block.extend_from_slice(&[7; 32]);
-        let compressed = clickhouse::_priv::lz4_compress(&block).expect("a block");
+        let block = Rows::of(&[("first_row", "UInt64"), ("digests", "String")])
+            .number(1)
+            .count(32)
+            .bytes(&[7; 32]);
         let mut answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
-        answer.extend_from_slice(&compressed);
+        answer.extend_from_slice(&block.compressed());
         answer
-    }
-
-    /// A ClickHouse that answers a read of `table` with `beginning`, and then
-    /// neither goes on nor ends.
-    pub async fn stalls_after(table: &'static str, beginning: Vec<u8>) -> ChClient {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
-        let address = listener.local_addr().expect("its address");
-        std::thread::spawn(move || {
-            let mut stalled = Vec::new();
-            for mut connection in listener.incoming().flatten() {
-                let (mut request, mut piece) = (Vec::new(), [0; 4096]);
-                let is_probe = loop {
-                    let read = connection.read(&mut piece).unwrap_or(0);
-                    request.extend_from_slice(&piece[..read]);
-                    let text = String::from_utf8_lossy(&request);
-                    if read == 0 || text.ends_with("SELECT 1") {
-                        break true;
-                    }
-                    if text.contains(table) {
-                        break false;
-                    }
-                };
-                let none = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let answer = if is_probe { &none[..] } else { &beginning };
-                let _ = connection.write_all(answer);
-                if !is_probe {
-                    stalled.push(connection);
-                }
-            }
-        });
-        let config = ChConnConfig {
-            server: address.ip().to_string(),
-            http_port: address.port(),
-            pool_size: 1,
-            query_timeout: Duration::from_secs(60),
-            ..ChConnConfig::default()
-        };
-        ChClient::new(config).await.expect("connected")
-    }
-
-    pub fn tables() -> CatalogueTables {
-        CatalogueTables {
-            database: "pulsus".to_owned(),
-            cluster: None,
-            insert_quorum: 0,
-            log_comment: None,
-        }
     }
 
     /// An import of one part with two lines, whose check is due.
@@ -357,9 +302,10 @@ pub(super) mod tests {
         let stalled = [("no answer", Vec::new()), ("one digest", first_digest())];
         let mut started = Vec::new();
         for (case, beginning) in stalled {
-            let client = stalls_after("cost_import_digests", beginning).await;
+            let script = move |_: &str| Scripted::Stalls(beginning.clone());
+            let server = ScriptedServer::start(Duration::from_secs(60), script).await;
             let checks = Arc::new(Checks::default());
-            checks.carry_on(client, tables.clone(), committed());
+            checks.carry_on(server.client, tables.clone(), committed());
             assert_eq!(checks.running().len(), 1, "{case}: a place is taken");
             started.push((case, checks));
         }

@@ -99,14 +99,16 @@ LEFT JOIN (SELECT identity, attempt, arraySort(groupArray((step_number, outcome)
 ORDER BY source_id
 
 -- stmt: newest_epoch
-SELECT epoch, any(published_at) AS newest_published_at, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
-FROM {all_servers:cost_publications}
-WHERE tenant_id = {tenant:String}
-  AND epoch = (SELECT epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} ORDER BY epoch DESC LIMIT 1)
-GROUP BY epoch
+SELECT max(newest) AS epoch, max(latest) AS newest_published_at, arrayReverseSort(groupUniqArrayArray(of_scope)) AS scope_epochs,
+       toUInt64(multiIf(epoch = 0, 0, max(held) > epoch, 2, 1)) AS claims, countEqual(groupArray(held), epoch) AS holders, {servers} AS servers
+FROM (SELECT hostName() AS host, max(epoch) AS newest, max(published_at) AS latest, count() AS held,
+             groupArrayIf(epoch, scope_key = {scope_key:UInt128}) AS of_scope
+      FROM {all_servers:cost_publications}
+      WHERE tenant_id = {tenant:String}
+      GROUP BY host)
 
 -- stmt: scope_publications
-SELECT epoch, any((identity, attempt, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
+SELECT epoch, any((identity, attempt, mapping_version, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:cost_publications}
 WHERE tenant_id = {tenant:String} AND scope_key = {scope_key:UInt128}
