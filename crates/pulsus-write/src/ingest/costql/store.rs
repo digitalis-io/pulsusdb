@@ -8,7 +8,8 @@
 //!
 //! The task outlives a request that ends: an insert that was begun is
 //! finished, no other is begun, and then the thread ends too. Until then the
-//! part's place and its reader are taken.
+//! part's place and its reader are taken. A request that goes on gets the
+//! place back, and has it until the part's row stands.
 
 use std::fs::File;
 use std::pin::Pin;
@@ -41,15 +42,16 @@ struct Digests {
     digests: Vec<u8>,
 }
 
-/// Reads the part and stores its lines and their digests. Its place and its
-/// turn are given back when the last insert has ended and the thread has
-/// closed the file.
+/// Reads the part and stores its lines and their digests. Its turn is given
+/// back when the last insert has ended and the thread has closed the file,
+/// and the room on the disk as soon as the file is closed.
 pub(super) async fn store_lines(
     to: &Destination,
     plan: Plan,
-    (file, place, room): (File, Place, Room),
+    place: Place,
+    spooled: (File, Room),
     turn: OwnedSemaphorePermit,
-) -> Result<PartSummary, CostError> {
+) -> Result<(PartSummary, Place), CostError> {
     let (answer, answered) = oneshot::channel();
     let inserts = Inserts {
         client: Arc::clone(&to.client),
@@ -60,7 +62,7 @@ pub(super) async fn store_lines(
     };
     tokio::spawn(async move {
         let _turn = turn;
-        inserts.run(plan, (file, place, room), answer).await;
+        inserts.run(plan, place, spooled, answer).await;
     });
     match answered.await {
         Ok(read) => read,
@@ -69,19 +71,25 @@ pub(super) async fn store_lines(
     }
 }
 
-/// A batch is never inserted twice, and the answer comes when the shard has
-/// the lines.
+/// A batch is never inserted twice. The answer comes when every line is on
+/// the shard its key names, and a server's profile changes nothing of that.
 fn insert_settings(every_statement: QuerySettings) -> QuerySettings {
     every_statement
         .set("deduplicate_insert", "disable")
         .set("distributed_foreground_insert", 1)
+        .set("insert_shard_id", 0)
+        .set("skip_unavailable_shards", 0)
+        .set("timeout_overflow_mode", "throw")
 }
 
 /// The next piece; `None` when the thread has no more, or the request has
 /// ended.
 async fn next_piece(pieces: &mut mpsc::Receiver<Piece>, answer: &mut Answer) -> Option<Piece> {
-    let piece = pieces.recv().await;
-    piece.filter(|_| !answer.is_closed())
+    tokio::select! {
+        biased;
+        () = answer.closed() => None,
+        piece = pieces.recv() => piece,
+    }
 }
 
 struct Inserts {
@@ -92,21 +100,23 @@ struct Inserts {
     settings: QuerySettings,
 }
 
-type Answer = oneshot::Sender<Result<PartSummary, CostError>>;
+type Answer = oneshot::Sender<Result<(PartSummary, Place), CostError>>;
 
 impl Inserts {
-    async fn run(self, plan: Plan, (file, place, room): (File, Place, Room), mut answer: Answer) {
+    async fn run(self, plan: Plan, place: Place, (file, room): (File, Room), mut answer: Answer) {
         let (sink, mut pieces) = mpsc::channel(1);
         let reader = tokio::task::spawn_blocking(move || {
-            (read_part(file, &plan, &mut Pieces(sink)), place, room)
+            let read = read_part(file, &plan, &mut Pieces(sink));
+            drop(room);
+            read
         });
         let stored = self.store(&mut pieces, &mut answer).await;
         // The thread ends at the next piece it hands on.
         drop(pieces);
-        let read = reader.await.map(|(read, _place, _room)| read);
+        let read = reader.await;
         let _ = answer.send(match (stored, read) {
             (Err(failure), _) => Err(ClaimError::from(failure).into()),
-            (Ok(()), Ok(Ok(summary))) => Ok(summary),
+            (Ok(()), Ok(Ok(summary))) => Ok((summary, place)),
             (Ok(()), _) => Err(CostError::NotNow("the part could not be read".to_owned())),
         });
     }
@@ -123,6 +133,9 @@ impl Inserts {
                 Piece::InsertEnds(digests) => Some(digests),
                 Piece::BreakOff => None,
             };
+            if answer.is_closed() {
+                return Ok(());
+            }
             if let Some(Digests { first_row, digests }) = ended {
                 let row = DigestRow {
                     tenant_id: self.tenant.clone(),
@@ -206,7 +219,10 @@ impl LineSink for Pieces {
     }
 
     fn is_wanted(&self) -> Result<(), SinkError> {
-        Ok(())
+        match self.0.is_closed() {
+            true => Err(SinkError),
+            false => Ok(()),
+        }
     }
 }
 

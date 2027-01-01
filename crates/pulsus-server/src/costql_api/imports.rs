@@ -191,8 +191,11 @@ impl Imports {
     /// The import that `text` names.
     async fn named(&self, text: &str) -> Result<(ImportId, Attempt), CostError> {
         let none = || CostError::NoImport(text.to_owned());
-        let id = ImportId::parse(text).ok_or_else(none)?;
-        let attempts = self.attempts(&id.identity).await?;
+        // Also for what names none: a database without these tables says so.
+        let id = ImportId::parse(text);
+        let identity = id.as_ref().map_or(text, |id| &id.identity);
+        let attempts = self.attempts(identity).await?;
+        let id = id.ok_or_else(none)?;
         let mut attempt = attempts
             .into_iter()
             .find(|attempt| attempt.attempt == id.attempt)

@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::places::{Place, Places};
-use super::spool::{Arrival, Spooled, spool};
+use super::spool::{Arrival, NOT_STORED, Spooled, in_time, spool};
 use super::store::store_lines;
 
 /// Where parts lie while they are read, below the working directory.
@@ -127,14 +127,9 @@ impl Intake {
         sent: ArrivingPart,
         body: Body,
     ) -> Result<(), CostError> {
-        let spooled = self.arrive(&sent, body).await?;
-        tokio::time::timeout(self.limits.storing, self.store(to, sent, spooled))
-            .await
-            .unwrap_or_else(|_| {
-                Err(CostError::NotNow(
-                    "the part was not stored in time".to_owned(),
-                ))
-            })
+        let (place, spooled) = self.arrive(&sent, body).await?;
+        let stored_by = (spooled.answer_by, NOT_STORED);
+        in_time(stored_by, self.store(to, sent, place, spooled)).await?
     }
 
     async fn arrive(&self, sent: &ArrivingPart, body: Body) -> Result<(Place, Spooled), CostError> {
@@ -159,7 +154,8 @@ impl Intake {
         &self,
         to: &Destination,
         sent: ArrivingPart,
-        (place, spooled): (Place, Spooled),
+        place: Place,
+        spooled: Spooled,
     ) -> Result<(), CostError> {
         let stands =
             |held: Option<&str>| receive_part(sent.part, &sent.sha256, &spooled.sha256, held);
@@ -194,7 +190,8 @@ impl Intake {
             return Err(CostError::NotReady);
         };
         let began = Instant::now();
-        let read = store_lines(to, plan, (file, place, room), turn).await?;
+        // The tenant has its place until the part's row stands.
+        let (read, _place) = store_lines(to, plan, place, (file, room), turn).await?;
         let row = part_row(&sent, sha256, bytes, &read)?;
         tracing::info!(
             import = %sent.id,

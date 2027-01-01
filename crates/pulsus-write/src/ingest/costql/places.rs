@@ -50,9 +50,12 @@ impl Places {
         let place = Place {
             places: Arc::clone(self),
             tenant: tenant.to_owned(),
+        };
+        let room = Room {
+            places: Arc::clone(self),
             bytes,
         };
-        Ok((place, Room))
+        Ok((place, room))
     }
 
     /// The parts of `tenant` under way.
@@ -70,21 +73,28 @@ impl Places {
 pub struct Place {
     places: Arc<Places>,
     tenant: String,
-    bytes: u64,
 }
-
-/// The disk space of one part's file. It is given back when this is dropped.
-#[derive(Debug)]
-pub struct Room;
 
 impl Drop for Place {
     fn drop(&mut self) {
         let mut taken = self.places.taken();
-        taken.bytes -= self.bytes;
         let parts = taken.parts.remove(&self.tenant).unwrap_or(0);
         if parts > 1 {
             taken.parts.insert(self.tenant.clone(), parts - 1);
         }
+    }
+}
+
+/// The disk space of one part's file. It is given back when this is dropped.
+#[derive(Debug)]
+pub struct Room {
+    places: Arc<Places>,
+    bytes: u64,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.places.taken().bytes -= self.bytes;
     }
 }
 

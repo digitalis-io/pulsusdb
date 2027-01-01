@@ -36,7 +36,15 @@ pub(super) struct Arrival {
     pub(super) storing: Duration,
 }
 
-/// Writes `body` to a file in `directory`, hashing it on the way.
+/// When a step has to be done, and what its sender is told if it is not.
+type Deadline = (Instant, &'static str);
+
+/// What a sender is told when its time to answer is over.
+pub(super) const NOT_STORED: &str = "the part was not stored in time";
+const NOT_ARRIVED: &str = "the part did not arrive in time";
+
+/// Writes `body` to a file in `directory`, hashing it on the way. What the
+/// disk takes counts as the sender's time does.
 pub(super) async fn spool(
     directory: &Path,
     name: &str,
@@ -44,22 +52,36 @@ pub(super) async fn spool(
     room: Room,
     arrival: &Arrival,
 ) -> Result<Spooled, CostError> {
-    let opened = tokio::fs::create_dir_all(directory)
-        .await
-        .and_then(|()| unnamed_file(&directory.join(name)));
+    let whole_by: Deadline = (arrival.whole_by, NOT_ARRIVED);
+    let directory = directory.to_owned();
+    let path = directory.join(name);
+    let opened = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(directory)?;
+        unnamed_file(&path)
+    });
+    let opened = in_time(whole_by, opened).await?;
+    let opened = opened.unwrap_or_else(|ended| Err(ended.into()));
     let mut file = tokio::fs::File::from_std(opened.map_err(not_written)?);
     let mut chunks = body.into_data_stream();
     let mut digest = Sha256::new();
     let mut bytes: u64 = 0;
+    let mut answer_by = Instant::now() + arrival.storing;
     while let Some(chunk) = next_chunk(&mut chunks, arrival).await? {
+        answer_by = Instant::now() + arrival.storing;
         bytes += chunk.len() as u64;
         if bytes > arrival.most_bytes {
             return Err(CostError::PartTooLarge(arrival.most_bytes));
         }
         digest.update(&chunk);
-        file.write_all(&chunk).await.map_err(not_written)?;
+        // This may be the last chunk: nobody knows yet.
+        let written = in_time(
+            whole_by.min((answer_by, NOT_STORED)),
+            file.write_all(&chunk),
+        );
+        written.await?.map_err(not_written)?;
     }
-    file.flush().await.map_err(not_written)?;
+    let written = in_time((answer_by, NOT_STORED), file.flush());
+    written.await?.map_err(not_written)?;
     let mut file = file.into_std().await;
     file.rewind().map_err(not_written)?;
     Ok(Spooled {
@@ -67,8 +89,17 @@ pub(super) async fn spool(
         room,
         sha256: format!("{:x}", digest.finalize()),
         bytes,
-        answer_by: Instant::now() + arrival.storing,
+        answer_by,
     })
+}
+
+/// What `step` answers, unless its deadline passes first.
+pub(super) async fn in_time<Step: Future>(
+    (until, late): Deadline,
+    step: Step,
+) -> Result<Step::Output, CostError> {
+    let done = tokio::time::timeout_at(until, step).await;
+    done.map_err(|_| CostError::NotNow(late.to_owned()))
 }
 
 /// A new file whose name is gone as soon as it is open: whatever ends this
@@ -88,17 +119,11 @@ async fn next_chunk(
     arrival: &Arrival,
 ) -> Result<Option<Bytes>, CostError> {
     let until = arrival.whole_by.min(Instant::now() + arrival.silence);
-    match tokio::time::timeout_at(until, chunks.next()).await {
-        Ok(None) => Ok(None),
-        Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
-        // The sender has gone; nobody hears this.
-        Ok(Some(Err(_))) => Err(CostError::NotNow(
-            "the part did not arrive whole".to_owned(),
-        )),
-        Err(_) => Err(CostError::NotNow(
-            "the part did not arrive in time".to_owned(),
-        )),
-    }
+    let chunk = in_time((until, NOT_ARRIVED), chunks.next()).await?;
+    // The sender has gone; nobody hears this.
+    chunk
+        .transpose()
+        .map_err(|_| CostError::NotNow("the part did not arrive whole".to_owned()))
 }
 
 fn not_written(failure: io::Error) -> CostError {

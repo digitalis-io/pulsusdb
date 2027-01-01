@@ -99,17 +99,13 @@ pub struct ImportView {
 }
 
 impl ImportView {
-    /// `parts` are those that are held, by number.
+    /// `parts` are those it shows, by number.
     pub fn of(
         id: &ImportId,
         rows_per_part: u64,
         state: &ImportState,
         parts: Vec<HeldPart>,
     ) -> ImportView {
-        let parts = match state.is_receiving() {
-            true => parts,
-            false => Vec::new(),
-        };
         ImportView {
             import_id: Some(id.to_string()),
             state: state.name(),
@@ -243,11 +239,11 @@ mod tests {
             r#"{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"receiving","rows_per_part":1000,"parts_held":[1,2,3],"reason":null,"active_sequence":null,"failures":[{"row_ordinal":0,"column":"x","check":"column_type"},{"row_ordinal":1001,"column":"BilledCost","check":"PRECISION_LOSS"},{"row_ordinal":2001,"column":"BilledCost","check":"PRECISION_LOSS"}],"failures_total":1202,"replay_eligible":false,"control_totals":null}"#
         );
         assert_eq!(
-            shown(&ImportState::of("", "expired"), parts()),
+            shown(&ImportState::of("", "expired"), Vec::new()),
             r#"{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"failed","rows_per_part":1000,"parts_held":[],"reason":"expired","active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}"#
         );
         assert_eq!(
-            shown(&ImportState::of("stale_sequence", ""), parts()),
+            shown(&ImportState::of("stale_sequence", ""), Vec::new()),
             r#"{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"quarantined","rows_per_part":1000,"parts_held":[],"reason":"stale_sequence","active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}"#
         );
         assert_eq!(
