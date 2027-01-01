@@ -802,6 +802,21 @@ mod tests {
                 Some("sum() of \"/\" of more than two vectors, matched by chosen labels"),
             ),
             ("topk(3, m_total or n_total)", Some("topk() of \"or\"")),
+            // What stands inside is named before what is around it.
+            ("sum(exp(m_total)) ^ 2", Some("sum() of exp()")),
+            ("sum(exp(m_total) ^ 2)", Some("sum() of exp()")),
+            (
+                "sum((m_total ^ n_total) ^ 2)",
+                Some("sum() of \"^\" between two vectors"),
+            ),
+            (
+                "sum((m_total + fill(0) n_total) / n_total)",
+                Some("sum() of \"/\" of \"+\" with fill"),
+            ),
+            (
+                "sum(m_total / (n_total - exp(m_total)))",
+                Some("sum() of \"/\" of \"-\" of exp()"),
+            ),
             (
                 "sum(label_join(m_total, \"a\", \"\", \"i\"))",
                 Some("sum() of label_join()"),
