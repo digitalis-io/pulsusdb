@@ -13,6 +13,7 @@ use crate::delivery::catalogue::{Uuid, uuid_text};
 use crate::delivery::publications::PublicationRow;
 use crate::delivery::publish::LinesHeld;
 use crate::part::encode::LINE_TABLE;
+use crate::part::line::date;
 
 const SOURCE: KeyColumn = KeyColumn {
     column: "source_id",
@@ -366,15 +367,20 @@ pub struct Span<'a> {
 
 impl Span<'_> {
     fn parameters(&self) -> Vec<(&'static str, String)> {
-        // A DateTime of ten digits is read as Unix seconds.
-        let seconds = |time: u32| format!("{time:010}");
         vec![
             (TENANT.parameter, self.tenant.to_owned()),
             ("dataset", self.dataset.to_owned()),
-            ("from", seconds(self.from)),
-            ("until", seconds(self.until)),
+            ("from", date_time(self.from)),
+            ("until", date_time(self.until)),
         ]
     }
+}
+
+/// Unix seconds as the text of a DateTime.
+fn date_time(seconds: u32) -> String {
+    let (year, month, day) = date(seconds / 86_400);
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
 }
 
 const PUBLISHED_BATCHES: &str = "\
@@ -697,8 +703,8 @@ mod tests {
             let of_span = [
                 tenant,
                 ("dataset", "CostAndUsage"),
-                ("from", "0000000000"),
-                ("until", "1796083200"),
+                ("from", "1970-01-01 00:00:00"),
+                ("until", "2026-12-01 00:00:00"),
             ];
             let built: Vec<(&str, Statement, Parameters)> = vec![
                 (

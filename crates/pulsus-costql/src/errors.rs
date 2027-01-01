@@ -79,7 +79,7 @@ pub enum CostError {
 }
 
 /// The name ClickHouse gives a table that does not exist (`UNKNOWN_TABLE`).
-const UNKNOWN_TABLE: i32 = 60;
+pub(crate) const UNKNOWN_TABLE: i32 = 60;
 
 impl From<ClaimError> for CostError {
     fn from(failure: ClaimError) -> Self {

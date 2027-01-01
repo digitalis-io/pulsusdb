@@ -1,7 +1,12 @@
 //! A question's statement: its text and its parameters.
 
+use pulsus_model::MatchOp;
+
 use super::Asking;
 use super::question::Question;
+use super::registry::{CostName, Label, Source};
+use crate::catalogue::{DateBasis, Span, published_batches};
+use crate::focus::Dataset;
 
 /// What is sent: no value that came with a request stands in `sql`.
 #[derive(Debug, PartialEq, Eq)]
@@ -10,10 +15,101 @@ pub struct Statement {
     pub parameters: Vec<(String, String)>,
 }
 
-pub fn statement(_question: &Question, _asking: &Asking<'_>) -> Statement {
+const COST_POINTS: &str = "\
+SELECT labels, groupArray((point, toString(assumeNotNull(amount)))) AS points
+FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount
+      FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms
+            SELECT [{labels}] AS labels,
+                   toUInt32(if(start_ms < {first_end:Int64}, 0, intDiv(start_ms - {first_end:Int64}, {step:Int64}) + 1)) AS first_point,
+                   toUInt32(least({last:Int64}, intDiv(start_ms + {range:Int64} - {first_end:Int64}, {step:Int64}))) AS last_point,
+                   sum(toDecimal256({amount}, 12)) AS part_amount
+            FROM {lines}
+            WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches})
+              AND ChargePeriodStart >= {from:DateTime('UTC')} AND ChargePeriodStart < {until:DateTime('UTC')}{matchers}
+            GROUP BY labels, first_point, last_point)
+      GROUP BY labels, point)
+GROUP BY labels
+LIMIT {series_limit:UInt64}";
+
+pub fn statement(question: &Question, asking: &Asking<'_>) -> Statement {
+    let Question {
+        amount,
+        labels,
+        filters,
+        grid,
+    } = question;
+    let bills = asking.tables;
+    let (from, until) = grid.span();
+    let span = Span {
+        tenant: asking.tenant,
+        dataset: Dataset::CostAndUsage.name(),
+        from,
+        until,
+    };
+    let batches = published_batches(&bills.catalogue(), DateBasis::Charges, &span);
+
+    let labels: Vec<String> = labels
+        .iter()
+        .map(|label| expression(label, amount))
+        .collect();
+    let matchers: String = filters
+        .iter()
+        .enumerate()
+        .map(|(i, (label, operator, _))| {
+            let condition = condition(*operator, &expression(label, amount), i);
+            format!("\n              AND {condition}")
+        })
+        .collect();
+    let sql = COST_POINTS
+        .replace("{labels}", &labels.join(", "))
+        .replace("{amount}", amount.column)
+        .replace("{lines}", &format!("{}.{}", bills.database, bills.lines))
+        .replace("{published_batches}", &batches.sql)
+        .replace("{matchers}", &matchers);
+
+    let numbers = [
+        ("first_end", grid.first_end.to_string()),
+        ("step", grid.step.to_string()),
+        ("last", grid.last.to_string()),
+        ("range", grid.range.to_string()),
+        // One more than may be, which says that there are too many.
+        ("series_limit", (bills.most_series + 1).to_string()),
+    ];
+    let values = filters.iter().enumerate().map(|(i, (_, operator, value))| {
+        let value = match operator {
+            MatchOp::Eq | MatchOp::Neq => value.clone(),
+            MatchOp::Re | MatchOp::Nre => format!("(?-s)^(?:{value})$"),
+        };
+        (format!("match_{i}"), value)
+    });
     Statement {
-        sql: String::new(),
-        parameters: Vec::new(),
+        sql,
+        parameters: batches
+            .parameters
+            .into_iter()
+            .chain(numbers)
+            .map(|(name, value)| (name.to_owned(), value))
+            .chain(values)
+            .collect(),
+    }
+}
+
+/// A label's value in the statement: the empty text where a line has none.
+fn expression(label: &Label, amount: &CostName) -> String {
+    match label.source {
+        Source::Column(column) => format!("ifNull({column}, '')"),
+        _ => format!("'{}'", label.fixed(amount).unwrap_or_default()),
+    }
+}
+
+/// That `value` passes the filter number `i`.
+fn condition(operator: MatchOp, value: &str, i: usize) -> String {
+    let sent = format!("{{match_{i}:String}}");
+    match operator {
+        MatchOp::Eq => format!("{value} = {sent}"),
+        MatchOp::Neq => format!("{value} != {sent}"),
+        MatchOp::Re => format!("match({value}, {sent})"),
+        MatchOp::Nre => format!("NOT match({value}, {sent})"),
     }
 }
 
@@ -22,9 +118,7 @@ mod tests {
     use super::*;
     use crate::query::BillTables;
     use crate::query::grid::{Grid, Stamps};
-    use crate::query::registry::{LABELS, Label, NAMES};
-    use pulsus_model::MatchOp;
-
+    use crate::query::registry::{LABELS, NAMES};
     use crate::query::testing::{DAY, DECEMBER, asking, single};
 
     fn labels(names: &[&str]) -> Vec<&'static Label> {

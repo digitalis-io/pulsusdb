@@ -17,12 +17,18 @@ pub mod render;
 #[cfg(test)]
 pub(crate) mod testing;
 
+use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_promql::QueryPlan;
 use pulsus_promql::parser::Expr;
 use question::Question;
 use render::Statement;
 
-use crate::errors::CostError;
+use crate::errors::{CostError, UNKNOWN_TABLE};
+
+/// ClickHouse's names of two errors: of `max_rows_to_read`, and of a shard
+/// whose servers all lag or do not answer.
+const TOO_MANY_ROWS: i32 = 158;
+const ALL_REPLICAS_ARE_STALE: i32 = 369;
 
 /// Where the bills are, and how much a query may take.
 #[derive(Debug, Clone)]
@@ -42,6 +48,18 @@ pub struct BillTables {
 pub struct Asking<'a> {
     pub tenant: &'a str,
     pub tables: &'a BillTables,
+}
+
+impl BillTables {
+    /// The catalogue's tables, for the text of a statement over them.
+    fn catalogue(&self) -> CatalogueTables {
+        CatalogueTables {
+            database: self.database.clone(),
+            cluster: self.cluster.clone(),
+            insert_quorum: 0,
+            log_comment: None,
+        }
+    }
 }
 
 /// A query that is accepted: its statement, and what becomes of the rows.
@@ -115,23 +133,76 @@ impl Compiled {
         labels: Vec<String>,
         points: Vec<(u64, String)>,
     ) -> Result<u64, CostError> {
-        let points = points.into_iter().map(|(number, _)| (number, 0)).collect();
+        if self.taken.len() as u64 >= self.most_series {
+            return Err(CostError::TooManySeries(self.most_series));
+        }
+        let points = points
+            .into_iter()
+            .map(|(number, amount)| Some((number, money::units(&amount)?)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(CostError::Overflow)?;
+        let shown = self.question.grid.stamps.of_each_window();
+        let count = (points.len() as u64).saturating_mul(shown);
         self.taken.push(TakenSeries { labels, points });
-        Ok(0)
+        Ok(count)
     }
 
     pub fn answer(self) -> Answer {
+        let question = &self.question;
         Answer {
-            series: Vec::new(),
-            facts: serde_json::Value::Null,
-            infos: Vec::new(),
+            series: self
+                .taken
+                .into_iter()
+                .map(|taken| series(question, taken))
+                .collect(),
+            facts: serde_json::json!({"attribution": "charge_start"}),
+            infos: vec![
+                "published bills only: a day a provider has not reported yet is missing here, \
+                 not zero",
+            ],
         }
     }
 
     /// What an error of ClickHouse means for this query; `None` for one that
     /// every query is answered alike.
-    pub fn refusal(&self, _code: i32) -> Option<CostError> {
-        None
+    pub fn refusal(&self, code: i32) -> Option<CostError> {
+        match code {
+            UNKNOWN_TABLE => Some(CostError::NotBuilt),
+            TOO_MANY_ROWS => Some(CostError::TooManyRows(self.most_rows_read)),
+            ALL_REPLICAS_ARE_STALE => Some(CostError::NotReadable),
+            _ => None,
+        }
+    }
+}
+
+/// A series as it is answered: an empty label is no label.
+fn series(question: &Question, mut taken: TakenSeries) -> Series {
+    let of_lines = || question.labels.iter().zip(&taken.labels);
+    let currency = of_lines()
+        .find(|(label, _)| label.is_currency())
+        .map_or("", |(_, value)| value);
+    taken.points.sort_unstable_by_key(|(number, _)| *number);
+    let stamps = &question.grid.stamps;
+    let points = taken
+        .points
+        .iter()
+        .flat_map(|(number, units)| {
+            let amount = money::print(*units, currency);
+            let times = stamps.of_window(*number);
+            times.map(move |time| (time, amount.clone()))
+        })
+        .collect();
+    let fixed = registry::LABELS
+        .iter()
+        .filter_map(|label| Some((label, label.fixed(question.amount)?)));
+    Series {
+        labels: of_lines()
+            .map(|(label, value)| (*label, value.as_str()))
+            .chain(fixed)
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(label, value)| (label.name.to_owned(), value.to_owned()))
+            .collect(),
+        points,
     }
 }
 

@@ -32,6 +32,11 @@ impl Dataset {
     pub fn parse(text: &str) -> Option<Dataset> {
         named(&Self::ALL, text)
     }
+
+    pub fn name(self) -> &'static str {
+        let (_, name) = Self::ALL[self as usize];
+        name
+    }
 }
 
 /// A version of the specification.
