@@ -1464,6 +1464,9 @@ impl MetricsEngine {
             self.push,
             arms,
         ));
+        if let Some(refused) = candidates.refused_query(plan) {
+            return Err(refused.into());
+        }
         // Stage S (design part 1 §4.1): each concrete-name selector's
         // series, over its read's own fetch window.
         let window_of = |sel: &SelectorSpec| series_window(cq, &candidates, sel);
@@ -1719,10 +1722,10 @@ impl MetricsEngine {
         // plain metric name and one owner, so each side is recorded above
         // (T9b3-4).
         for (node, shape) in candidates.joins() {
-            let sides = shape.inputs.iter().map(|side| {
+            let sides = node.selector_ids().map(|selector| {
                 let at = join_sides
                     .iter()
-                    .position(|recorded| recorded.selector == side.selector)
+                    .position(|recorded| recorded.selector == selector)
                     .expect("each input of an accepted join");
                 join_sides.swap_remove(at)
             });
@@ -1933,12 +1936,15 @@ impl MetricsEngine {
             let round = Round::Raw;
             // The routing-off verdicts, once when a node is kept; the pushes
             // borrow their shapes.
+            let raw_plan = round.plan(cq);
             let raw_nodes = Candidates::new(if kept_again.is_empty() {
                 Vec::new()
             } else {
-                let raw_plan = round.plan(cq);
                 super::stage::node_verdicts(raw_plan, &raw_plan.params, self.push, &HashMap::new())
             });
+            if let Some(refused) = raw_nodes.refused_query(raw_plan) {
+                return Err(refused.into());
+            }
             let mut staged: Vec<StagedNode> = Vec::new();
             let mut raw_back: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
             {
@@ -2275,20 +2281,22 @@ impl MetricsEngine {
         mut take: impl FnMut(SelectorId, SelectorFetchPlan),
     ) -> Result<(), ReadError> {
         let off;
-        let scope = match round {
-            Round::First(scope) => scope,
+        let (scope, asked) = match round {
+            Round::First(scope) => (scope, cq.route.asked),
             Round::Raw => {
                 off = HistScope::routing_off();
-                &off
+                (&off, None)
             }
         };
         let at = At {
+            asked,
             engine: self,
             cq,
             plan: round.plan(cq),
             scope,
         };
         let stages = explain.as_ref().map(|_| node.node.shape.stages());
+        let refused = node.node.shape.too_long();
         match self.stage_node(at, node) {
             Staging::Held(node) => {
                 if let Some(trace) = explain {
@@ -2298,6 +2306,9 @@ impl MetricsEngine {
                 Ok(())
             }
             Staging::Declined(why, sides) => {
+                if let Some(refused) = refused {
+                    return Err(refused.into());
+                }
                 if let Some(trace) = explain.as_mut() {
                     trace.declined(why);
                 }
@@ -2778,6 +2789,7 @@ impl MetricsEngine {
         // statement still observes the built point; not where there are no
         // series at all.
         match form.built {
+            _ if node.series.answers_nothing() => return Ok(None),
             Some(_) if node.found == 0 => return Err(&NODE_NO_SERIES),
             None if node.series.is_empty() => return Ok(None),
             _ => {}
@@ -3115,6 +3127,10 @@ impl MetricsEngine {
             }
             None => (super::grouped::RangeRows::default(), None),
         };
+        let histograms = rows.histograms();
+        if let Some(refused) = push.refused(histograms) {
+            return Err(refused.into());
+        }
         // No step after the built point is answered, nor refused.
         let at_ms = |step: u32| grid.point(step).start_ms;
         let bad = rows
@@ -3122,7 +3138,7 @@ impl MetricsEngine {
             .filter(|step| built.is_none_or(|built| at_ms(*step) <= built));
         Ok(NodeReply {
             seen: rows.hist_n() > 0.0,
-            fired: Fired::of(then, rows.histograms() > 0.0, bad, fallbacks, built),
+            fired: Fired::of(then, histograms[0] > 0.0, bad, fallbacks, built),
             node: NodeRows {
                 self_pos,
                 push,
@@ -5298,6 +5314,9 @@ struct At<'e, 'q> {
     cq: &'e CompiledQuery<'q>,
     plan: &'e pulsus_promql::QueryPlan,
     scope: &'e HistScope,
+    /// The steps asked for, where others are read
+    /// ([`Route::asked`](super::route::Route::asked)).
+    asked: Option<(i64, i64)>,
 }
 
 /// Issue #989 steps P8a and P8b: a node, written from its stages: a leaf for each read, raw or at a level, two results paired, and a
@@ -5358,20 +5377,38 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
             render::leaf_sql(self.at.cq, name, spec, FoldNode::window(leaf), level)
         });
         let side = leaves.next().expect("a node reads a selector");
-        let statement = render::fold(
-            self.at.cq,
-            &render::stages::FoldSql {
-                grid: node.shape.grid(),
-                side,
-                pair: node.shape.pair(&node.series, leaves.collect()),
-                op: node.shape.op(),
-                steps: node.shape.steps(),
-                hist_samples_table: &config.hist_samples_table,
-                on_histogram: node.shape.on_histogram(),
-                hist_parts,
-                built: self.built,
-            },
-        );
+        let grid = node.shape.grid();
+        let leaves = render::stages::LeavesSql {
+            grid,
+            side,
+            others: leaves.collect(),
+            hist_samples_table: &config.hist_samples_table,
+            on_histogram: node.shape.on_histogram(),
+            built: self.built,
+        };
+        let statement = match node.shape {
+            FoldShape::Compare(compare) => render::compare(
+                self.at.cq,
+                &render::promql_compare::CompareSql {
+                    leaves,
+                    steps: compare.arguments.each_ref().map(|one| &one.leaf.steps),
+                    asked: self.at.asked.and_then(|asked| grid.asked(asked)),
+                },
+            ),
+            FoldShape::One(_) | FoldShape::Pair(_) => {
+                let (op, steps) = node.shape.fold().expect("an aggregate");
+                render::fold(
+                    self.at.cq,
+                    &render::stages::FoldSql {
+                        leaves,
+                        pair: node.shape.pair(&node.series),
+                        op,
+                        steps,
+                        hist_parts,
+                    },
+                )
+            }
+        };
         #[cfg(test)]
         let statement = {
             NODE_RENDERS.with(|n| n.set(n.get() + 1));
@@ -5392,7 +5429,8 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
             push: super::grouped::RangePush {
                 grid: node.shape.grid(),
                 drop_name: node.shape.drops_name(),
-                left_out: node.shape.left_out(),
+                met: node.shape.met(),
+                shares_at: node.shape.shares_at(),
                 kept: node.shape.members(),
                 series: node.series,
             },
@@ -9167,7 +9205,8 @@ mod tests {
                         later_ms: Some(0),
                         one_window: true,
                     },
-                    left_out: None,
+                    met: Default::default(),
+                    shares_at: None,
                     kept: None,
                     series: no_series().into(),
                     drop_name: false,
@@ -10904,7 +10943,8 @@ pub(super) mod verdict_tests {
             (product, "ChosenSeries::of(", &["choose_routed"]),
             // A join's inputs, in order: its selectors, its reads and what is
             // written of each.
-            (product, ".inputs", &["read_selectors"]),
+            (product, ".inputs", &[]),
+            (product, ".selector_ids()", &["read_selectors"]),
             (shape, ".inputs", &["wanted", "specs", "pair"]),
             // A join's side, kept until its node is staged.
             (product, "join_sides.push(", &["read_selectors"]),
@@ -11689,6 +11729,7 @@ pub(crate) mod statement_tests {
                             );
                             NodeSeries::Pair(pair)
                         }
+                        FoldShape::Compare(_) => panic!("{query}: a comparison"),
                     };
                     Some(Arc::new(series))
                 };
@@ -12411,6 +12452,24 @@ pub(crate) mod statement_tests {
         instant: Option<bool>,
         cap: Option<u64>,
     ) -> ExplainOnly {
+        const MIN: i64 = 60_000;
+        let (back_ms, step_ms) = match instant {
+            Some(true) => (0, 0),
+            Some(false) => (12 * MIN, 12 * MIN),
+            None => (48 * 60 * MIN, 12 * MIN),
+        };
+        explain_only_back(query, back_ms, step_ms, cap)
+            .await
+            .unwrap_or_else(|err| panic!("{err:?}"))
+    }
+
+    /// The same over the `back_ms` before the fixture's end.
+    pub(crate) async fn explain_only_back(
+        query: &str,
+        back_ms: i64,
+        step_ms: i64,
+        cap: Option<u64>,
+    ) -> Result<ExplainOnly, ReadError> {
         use std::sync::Arc;
 
         use crate::metrics::labels::LabelCache;
@@ -12418,7 +12477,6 @@ pub(crate) mod statement_tests {
         use crate::metrics::promql_label_index::LabelIndex;
         use crate::metrics::read_cache_stub_tests::metrics_config;
         use crate::metrics::rollup::{Level, LevelSlot, Levels};
-        const MIN: i64 = 60_000;
         const HOUR: i64 = 3_600_000;
         const NOW_MS: i64 = 1_764_999_360_000;
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
@@ -12448,28 +12506,14 @@ pub(crate) mod statement_tests {
             }
         }
         index.sweep_time_ms = NOW_MS;
-        index.covered_from_ms = NOW_MS - 50 * HOUR;
+        index.covered_from_ms = NOW_MS - 31 * 24 * HOUR;
         index.generation = 1;
         *cache.tenant_cache(&tenant).write_index() = index;
-        let params = match instant {
-            Some(true) => MetricQueryParams {
-                start_ms: NOW_MS,
-                end_ms: NOW_MS,
-                step_ms: 0,
-                peer_view: None,
-            },
-            Some(false) => MetricQueryParams {
-                start_ms: NOW_MS - 12 * MIN,
-                end_ms: NOW_MS,
-                step_ms: 12 * MIN,
-                peer_view: None,
-            },
-            None => MetricQueryParams {
-                start_ms: NOW_MS - 48 * HOUR,
-                end_ms: NOW_MS,
-                step_ms: 12 * MIN,
-                peer_view: None,
-            },
+        let params = MetricQueryParams {
+            start_ms: NOW_MS - back_ms,
+            end_ms: NOW_MS,
+            step_ms,
+            peer_view: None,
         };
         let expr = pulsus_promql::parse(query).expect("parses");
         let server = StubServer::start(Mode::Code(60));
@@ -12496,7 +12540,6 @@ pub(crate) mod statement_tests {
         engine
             .query_explain_only(&tenant, &expr, &params, None, false)
             .await
-            .unwrap_or_else(|err| panic!("{err:?}"))
     }
 
     /// The escaped length of the node `got` pushed.
@@ -12544,7 +12587,7 @@ pub(crate) mod statement_tests {
         assert!(failures.is_empty(), "T-P3b-11:\n{}", failures.join("\n"));
     }
 
-    const TABLE_QUERY_MAX: usize = pulsus_clickhouse::TABLE_QUERY_TEXT_MAX;
+    pub(crate) const TABLE_QUERY_MAX: usize = pulsus_clickhouse::TABLE_QUERY_TEXT_MAX;
 
     /// **T-P4c-8** (issue #989 step P8b): a pair's text holds no list, so the
     /// planning cap, far under its length or at it, changes nothing: one

@@ -947,6 +947,7 @@ In a few rare lines the labels are not the ones other queries give:
 | JSON deeper than 127 levels | no field, and `__error__="JSONParserErr"` | the fields |
 | A JSON line whose field names, each with its whole path, come to more than 32 MiB | the query fails with `422` | counted, within the memory limit |
 | A JSON name with a blank other than a space at either end | the blank is cut off | `_` in its place |
+| A JSON name with a blank at either end inside an object, where a label has the name both make: a label `a_b` and `{"a":{"b ":1}}` | `a_b__extracted` | `a_b_extracted` |
 | A JSON field without a name inside an object that is named like a label, `{"x":{"":1}}` beside a label `x` | `x__extracted` | `x_extracted` |
 | Half a surrogate pair, U+FFFD, or a control character beside an escape, in a `logfmt` value | | another value |
 | A field itself named `x_extracted` beside one named `x` that is renamed to it | | the other of the two |
@@ -1539,6 +1540,45 @@ nothing is evaluated), `stages` and `plans`, and:
 
 The request is not served: nothing is counted, kept or evicted, and a tenant unknown to this server stays
 unknown. Errors are those of the same request without the header.
+
+### 3.8 `compare()`
+
+A PulsusDB addition to PromQL. `compare(<input>, <selection>)` says what the series in the selection have in common that the other series of the input have not. Requests fail. Where do they come from?
+
+```promql
+compare(rate(http_requests_total[5m]), rate(http_requests_total{status=~"5.."}[5m]))
+```
+
+| Label and value | `__meta_type="selection"` | `__meta_type="baseline"` |
+|---|---|---|
+| `status="200"` | 0 | 1 |
+| `status="500"` | 1 | 0 |
+| `pod="c"` | 0.9 | 0.3 |
+| `zone="z1"` | 0.1 | 0.7 |
+| `zone="z2"` | 0.9 | 0.3 |
+| `pod="a"` | 0.05 | 0.4 |
+| `pod="b"` | 0.05 | 0.3 |
+
+Pod `c` in zone `z2` gives 90% of the failing requests and 30% of the others. Each row is two series of the answer, with the one label and `__meta_type`.
+
+**What is compared.** Each series of the input counts with its value: here, its requests a second. It is in the selection where a series with the same labels is in the second argument at that step; the metric's name is not compared. So the second argument can be another metric: `compare(memory_working_set_bytes, rate(container_restarts_total[1h]) > 0)`. Only the input's values count, so an input with all its series, as `compare(up >= bool 0, up == 0)`, compares how many there are: each counts 1.
+
+**What is kept.** The values whose two shares are at least 0.01 apart: at most 10 of a label and 100 in all, the widest gap first. An instant query's answer is in that order. A range query decides for each step which values are kept, and its series are in the order of their labels, as those of `topk` are. A label value that every series of the input has is left out.
+
+**What an argument can be.** A selector, with a metric name or without, or a range function of one that the database works out, each with numbers and comparisons with numbers around it: `up == 0`, `{job="api"}`, `rate(a[5m]) * 60 > 5`.
+
+The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delta`, `deriv` and `predict_linear` can differ in the database (§3.6). A series whose value is exactly the number it is compared with can then be on the other side than in the same expression asked alone: over three samples of 0.1, `avg_over_time(m[1m]) > 0.1` selects the series. `floor`, `ceil`, `round`, `sgn` and `sqrt` of such a value can be off by a whole step in the same way, and `sqrt` of a value near 0 can be a number in one and `NaN` in the other.
+
+| Where | What happens |
+|---|---|
+| Nothing is selected, or everything is, or an argument has no series | no answer for that step |
+| The input has a value below 0, an infinite one or `NaN` at a step | no answer for that step, and the notice `compare() needs finite values of 0 or more in its first argument: steps with others have no answer`. `compare(x >= 0, …)` leaves such series out |
+| A native histogram in a selector by itself | it is left out, with the notice `ignored histogram in compare aggregation` |
+| A native histogram under a function or with a number applied | `422`, `not yet supported: compare() over rate() of native histograms` |
+| Any other argument | `422`, which names it: `not yet supported: compare() over sum()`, `… over label_replace()`, `… over "or" between two vectors`, `… over "^" with a number` |
+| A `compare` inside a subquery | `422`, `not yet supported: compare() inside a subquery` |
+
+Around it stands whatever takes an instant vector, as in `topk(3, compare(…))`. The database works a comparison out in one statement, so it is never answered from the read cache (§3.2) or from the recent samples in memory (§3.1). Read at a rollup level (§3.6), it ends at the newest bucket that every server has built; where one of its arguments has no level, both are read raw.
 
 ## 4. Traces query API
 

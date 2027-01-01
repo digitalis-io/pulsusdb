@@ -32,14 +32,27 @@ impl Sink for Count {
 fn put_row(sink: &mut impl Sink, fp: u128, rank: u64, labels: &str) {
     sink.put(&fp.to_le_bytes());
     sink.put(&rank.to_le_bytes());
+    let (len, used) = length(labels.len());
+    sink.put(&len[..used]);
+    sink.put(labels.as_bytes());
+}
+
+/// How many elements follow, as leb128: its bytes, and how many are used.
+fn length(elements: usize) -> ([u8; 10], usize) {
     let mut len = [0u8; 10];
     let unused = {
         let mut rest = &mut len[..];
-        clickhouse_types::put_leb128(&mut rest, labels.len() as u64);
+        clickhouse_types::put_leb128(&mut rest, elements as u64);
         rest.len()
     };
-    sink.put(&len[..len.len() - unused]);
-    sink.put(labels.as_bytes());
+    (len, len.len() - unused)
+}
+
+/// Appends the length of an array or a text of `elements` to `out`, as every
+/// `RowBinary` table has it.
+pub fn put_length(out: &mut Vec<u8>, elements: usize) {
+    let (len, used) = length(elements);
+    out.extend_from_slice(&len[..used]);
 }
 
 /// The encoded size of `rows`, written into a count: nothing is allocated.

@@ -4,11 +4,11 @@
 
 **Built.** Part A (#742), part B (#744) and the follow-up that chooses the resolution by the query's time range (issue #18) are on `main`; every statement about code below is true of `main` with that follow-up. Tiering (#743 part A) and a level's own retention and move age (#743 part B) are on main.
 
-The user's account of the same rule is `docs/api.md` §3.6 (`Rollup levels`, `docs/api.md:1398`).
+The user's account of the same rule is `docs/api.md` §3.6 (`Rollup levels`, `docs/api.md:1399`).
 
 ## 1. What a rollup answer is
 
-The read path hands the engine pseudo-samples built from the level's rows, in time order (§3). The engine evaluates the function unchanged. What a selector's consumer reads is recorded on it by a pass after planning (`assign_rollup_use`, `crates/pulsus-promql/src/plan.rs:1645`):
+The read path hands the engine pseudo-samples built from the level's rows, in time order (§3). The engine evaluates the function unchanged. What a selector's consumer reads is recorded on it by a pass after planning (`assign_rollup_use`, `crates/pulsus-promql/src/plan.rs:1662`):
 
 | `RollupUse` | consumer |
 |---|---|

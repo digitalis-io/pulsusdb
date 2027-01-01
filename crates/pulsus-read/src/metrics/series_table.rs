@@ -10,6 +10,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use super::grouped::{LeafShape, by_name};
 use super::pair_table::{NumberedSide, PairTable, SideNumbering, SideRule};
+use super::promql_compare::CompareTable;
 
 /// A leaf's series numbered from 1 in the order the evaluator adds them
 /// (name, then ID), and the group each is in, numbered from 1 in the order
@@ -111,7 +112,7 @@ impl GroupKey {
     }
 
     /// The labels alone, each with its value.
-    fn label_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(super) fn label_pairs(&self) -> impl Iterator<Item = (&str, &str)> {
         self.pairs().take_while(|(label, _)| !label.is_empty())
     }
 
@@ -216,11 +217,13 @@ impl Numbered {
 }
 
 /// The series a node's statement reads and the groups its rows are of: one
-/// selector's, or two selectors' matched (issue #989 step P8b).
+/// selector's, or two selectors' matched (issue #989 step P8b) or compared
+/// (issue #873).
 #[derive(Debug)]
 pub enum NodeSeries {
     One(SeriesTable),
     Pair(PairTable),
+    Compare(Box<CompareTable>),
 }
 
 impl NodeSeries {
@@ -229,6 +232,7 @@ impl NodeSeries {
         match self {
             NodeSeries::One(_) => 1,
             NodeSeries::Pair(pair) => pair.leaves(),
+            NodeSeries::Compare(table) => table.leaves(),
         }
     }
 
@@ -237,6 +241,8 @@ impl NodeSeries {
         match self {
             NodeSeries::One(_) => 0,
             NodeSeries::Pair(pair) => pair.read_by(leaf),
+            // One read is both arguments', two are one each.
+            NodeSeries::Compare(_) => leaf,
         }
     }
 
@@ -250,6 +256,7 @@ impl NodeSeries {
         match self {
             NodeSeries::One(table) => table.len(),
             NodeSeries::Pair(pair) => pair.rows(leaf),
+            NodeSeries::Compare(table) => table.rows(leaf),
         }
     }
 
@@ -266,6 +273,7 @@ impl NodeSeries {
         match self {
             NodeSeries::One(table) => table.external(name),
             NodeSeries::Pair(pair) => pair.external(leaf, name),
+            NodeSeries::Compare(table) => table.external(leaf, name),
         }
     }
 
@@ -276,12 +284,25 @@ impl NodeSeries {
         match self {
             NodeSeries::One(table) => table.told(number),
             NodeSeries::Pair(pair) => pair.told(number),
+            NodeSeries::Compare(table) => (table.told(number), None),
         }
     }
 
     /// Whether a group would need a number greater than a row can hold.
     pub fn too_many(&self) -> bool {
         matches!(self, NodeSeries::Pair(pair) if pair.too_many())
+    }
+
+    /// Whether its rows come in the order of the answer, whatever their
+    /// numbers.
+    pub fn as_sent(&self) -> bool {
+        matches!(self, NodeSeries::Compare(_))
+    }
+
+    /// Whether nothing can be answered at any step, so that nothing is sent,
+    /// not even for the point a level is built to.
+    pub fn answers_nothing(&self) -> bool {
+        matches!(self, NodeSeries::Compare(table) if table.is_empty)
     }
 
     /// Whether a lesser number is answered before: a group's by its labels, a

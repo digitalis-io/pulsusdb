@@ -47,8 +47,9 @@ pub use value::{
     QueryValue, RangeSeries, RawOverlay, Sample, SeriesData, Span, SpanSeries,
 };
 
-/// True iff the (paren-stripped) root of `expr` is a call to one of the
-/// four sort functions (`sort`/`sort_desc`/`sort_by_label`/
+/// True iff the (paren-stripped) root of `expr` is a call to `compare`
+/// (issue #873), whose answer comes greatest difference first, or to one of
+/// the four sort functions (`sort`/`sort_desc`/`sort_by_label`/
 /// `sort_by_label_desc`) — issue #68 (M6-05): the server encoder skips
 /// its deterministic label re-sort for a sort-rooted **instant** query so
 /// the evaluator's value/label order survives on the wire; every other
@@ -62,7 +63,7 @@ pub fn expr_is_sort_root(expr: &parser::Expr) -> bool {
         inner,
         parser::Expr::Call(call) if matches!(
             call.func.name,
-            "sort" | "sort_desc" | "sort_by_label" | "sort_by_label_desc"
+            "sort" | "sort_desc" | "sort_by_label" | "sort_by_label_desc" | "compare"
         )
     )
 }

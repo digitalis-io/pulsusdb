@@ -70,6 +70,21 @@ impl<'q> SideRule<'q> {
         }
     }
 
+    /// An argument of a comparison (issue #873): a series is matched by all its
+    /// labels, without its metric's name, and all of them are kept.
+    pub fn whole() -> Self {
+        SideRule {
+            matched: KeptLabels::AllBut(&[]),
+            name: None,
+            gives: Gives::Own { copied: &[] },
+            drops_metadata: false,
+            clause: KeptLabels::AllBut(&[]),
+            holds_metadata: false,
+            longer: false,
+            picks: false,
+        }
+    }
+
     /// The labels a lookup of the side's series has to return.
     pub fn looked_up(&self) -> Grouping {
         let copied = match self.gives {
@@ -131,6 +146,14 @@ impl NumberedSide {
 
     pub fn is_empty(&self) -> bool {
         self.met.is_empty()
+    }
+
+    /// Each series in the order of the IDs: its ID, its match, and the labels
+    /// it gives its result's group.
+    pub(super) fn series(&self) -> impl Iterator<Item = (Fingerprint, u128, &GroupKey)> {
+        self.met
+            .iter()
+            .map(|one| (one.id, one.matched, &self.parts[one.part as usize]))
     }
 }
 

@@ -48,6 +48,8 @@ enum RoutedFetch {
 pub(crate) struct HistN<'a> {
     read: super::tenancy::TableRead<'a>,
     parts: &'a str,
+    /// Counts of its own, as a tuple, in place of the one count.
+    counts: Option<&'a str>,
 }
 
 /// What a read whose native histograms are counted first is read under: that
@@ -56,18 +58,43 @@ pub(crate) const NONE_COUNTED: &str = "hist_n = 0";
 
 /// [`HistN`] over `read` and the count's alternatives `parts`.
 pub(crate) fn hist_n<'a>(read: super::tenancy::TableRead<'a>, parts: &'a str) -> HistN<'a> {
-    HistN { read, parts }
+    HistN {
+        read,
+        parts,
+        counts: None,
+    }
+}
+
+/// The `counts` over the same rows, as one tuple without a name (issue #873).
+pub(crate) fn hist_counts<'a>(
+    read: super::tenancy::TableRead<'a>,
+    counts: &'a str,
+    parts: &'a str,
+) -> HistN<'a> {
+    HistN {
+        read,
+        parts,
+        counts: Some(counts),
+    }
 }
 
 impl std::fmt::Display for HistN<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.counts {
+            None => f.write_str("ifNull((SELECT count()")?,
+            Some(counts) => write!(f, "(SELECT ({counts})")?,
+        }
         write!(
             f,
-            "ifNull((SELECT count() FROM {} WHERE {} AND ({})), 0) AS hist_n",
+            " FROM {} WHERE {} AND ({}))",
             self.read.from(),
             self.read.org(),
             self.parts
-        )
+        )?;
+        match self.counts {
+            None => f.write_str(", 0) AS hist_n"),
+            Some(_) => Ok(()),
+        }
     }
 }
 
