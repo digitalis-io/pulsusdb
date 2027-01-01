@@ -3279,6 +3279,10 @@ mod tests {
     fn census_sources() -> &'static [(&'static str, &'static str)] {
         const SOURCES: &[(&str, &str)] = &[
             (
+                "exec/compare_stop_tests.rs",
+                include_str!("exec/compare_stop_tests.rs"),
+            ),
+            (
                 "exec/detected_reads.rs",
                 include_str!("exec/detected_reads.rs"),
             ),
@@ -3325,6 +3329,10 @@ mod tests {
             // it out would make the search cover less than the module.
             ("compile.rs", include_str!("compile.rs")),
             ("compare.rs", include_str!("compare.rs")),
+            (
+                "pipeline/parser_sql.rs",
+                include_str!("pipeline/parser_sql.rs"),
+            ),
             (
                 "pipeline/stage_sql.rs",
                 include_str!("pipeline/stage_sql.rs"),

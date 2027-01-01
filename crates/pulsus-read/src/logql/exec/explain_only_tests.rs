@@ -36,7 +36,7 @@ fn config() -> EngineConfig {
     }
 }
 
-async fn engine(stub: &StubServer, withhold: bool) -> LogQlEngine {
+pub(super) async fn engine(stub: &StubServer, withhold: bool) -> LogQlEngine {
     let client = stub_client(&[stub]).await;
     let client = if withhold { client.withhold() } else { client };
     let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
@@ -55,7 +55,7 @@ fn range() -> QueryParams {
     }
 }
 
-fn instant(at_ns: i64) -> QueryParams {
+pub(super) fn instant(at_ns: i64) -> QueryParams {
     QueryParams {
         spec: QuerySpec::Instant { at_ns },
         limit: 100,

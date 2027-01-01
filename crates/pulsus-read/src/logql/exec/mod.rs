@@ -71,6 +71,8 @@ use super::{
 };
 use crate::canonical_labels::parse_canonical_labels;
 
+#[cfg(test)]
+mod compare_stop_tests;
 mod detected_reads;
 mod discovery;
 #[cfg(test)]

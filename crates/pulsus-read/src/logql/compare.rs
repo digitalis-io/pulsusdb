@@ -456,33 +456,93 @@ mod tests {
     }
 
     /// T2: every stage that is no part of `compare` is named, the first one
-    /// written before the others.
+    /// written before the others; a second parser is one of them.
     #[test]
     fn a_stage_compare_does_not_read_is_named() {
-        let rewrites = |name: &str| {
-            format!("compare() reads a line as it is stored: \"{name}\" cannot be used in it")
-        };
-        let parses = |name: &str| {
-            format!(
-                "compare() does not read the fields of a line yet: \"{name}\" cannot be used in it"
-            )
-        };
-        for (stages, want) in [
-            (r#"| line_format "x""#, rewrites("line_format")),
-            (r#"| label_format a=b"#, rewrites("label_format")),
-            ("| unpack", rewrites("unpack")),
-            ("| decolorize", rewrites("decolorize")),
-            ("| unwrap n", rewrites("unwrap")),
-            ("| json", parses("json")),
-            ("| logfmt", parses("logfmt")),
-            (r#"| regexp "(?P<a>.)""#, parses("regexp")),
-            (r#"| pattern "<a> b""#, parses("pattern")),
-            ("| json | unwrap n", parses("json")),
-            (r#"| level="error" | unwrap n | n > 1"#, rewrites("unwrap")),
-            (r#"| line_format "x" | json"#, rewrites("line_format")),
+        for (stages, name) in [
+            (r#"| line_format "x""#, "line_format"),
+            (r#"| label_format a=b"#, "label_format"),
+            ("| unpack", "unpack"),
+            ("| decolorize", "decolorize"),
+            ("| unwrap n", "unwrap"),
+            ("| json | unwrap n", "unwrap"),
+            (r#"| level="error" | unwrap n | n > 1"#, "unwrap"),
+            (r#"| line_format "x" | json"#, "line_format"),
+            ("| unpack | json", "unpack"),
+            ("| json | logfmt", "logfmt"),
+            ("| logfmt | json", "json"),
+            (r#"| json | n > 1 | regexp "(?P<a>.)""#, "regexp"),
+            (r#"| logfmt | pattern "<a> b""#, "pattern"),
+            (r#"| json | line_format "x" | logfmt"#, "line_format"),
         ] {
             let query = format!(r#"compare({{service="checkout"}} {stages} [10m], level="error")"#);
-            assert_eq!(refusal(&query, instant()), want, "{query}");
+            assert_eq!(
+                refusal(&query, instant()),
+                format!("compare() reads a line as it is stored: \"{name}\" cannot be used in it"),
+                "{query}"
+            );
+        }
+    }
+
+    /// T2: of two fields under one name the order inside the line would
+    /// choose. `logfmt` has a rule for it, the last one asked for.
+    #[test]
+    fn a_json_name_asked_for_twice_is_refused() {
+        let ask = |stages: &str| {
+            format!(r#"compare({{service="checkout"}} {stages} [10m], level="error")"#)
+        };
+        assert_eq!(
+            refusal(&ask(r#"| json a="x", b="y", a="z""#), instant()),
+            "compare() needs one field for each name: \"a\" is asked for twice"
+        );
+        for stages in [r#"| json a="x", b="x""#, r#"| logfmt a="x", a="y""#] {
+            assert!(planned(&ask(stages), instant()).is_ok(), "{stages}");
+        }
+    }
+
+    /// Line filters stand in the read wherever they are written, so a line
+    /// they take out never reaches the parser.
+    #[test]
+    fn a_line_filter_stands_in_the_read() {
+        let [before, after] = [r#"|= "x" | json tags"#, r#"| json tags |= "x""#].map(|stages| {
+            let query = format!(r#"compare({{service="checkout"}} {stages} [10m], level="error")"#);
+            statement_of(&query).unwrap_or_else(|message| panic!("{query}: {message}"))
+        });
+        assert_eq!(before, after);
+        let (head, read) = before.split_once("FROM log_samples").expect("the read");
+        let (read, rest) = read
+            .split_once(") AS line GLOBAL INNER JOIN")
+            .expect("the read's end");
+        let filter = "body LIKE '%x%'";
+        assert_eq!(
+            [head, read, rest].map(|text| text.matches(filter).count()),
+            [0, 1, 0],
+            "{before}"
+        );
+        assert!(
+            head.contains("'tags'"),
+            "the parser around the read: {head}"
+        );
+    }
+
+    /// The steps are measured as they are written, those of several lines
+    /// with a margin on each.
+    #[test]
+    fn the_steps_are_as_long_as_they_are_said_to_be() {
+        for stages in ["| drop a", "| json", "| logfmt --strict a, b | n > 1"] {
+            let query = format!(r#"compare({{service="checkout"}} {stages} [10m], level="error")"#);
+            let Ok(Plan::MetricBinary(MetricNode::Compare(ref plan))) = planned(&query, instant())
+            else {
+                panic!("{query}: another plan");
+            };
+            let margin = super::ROWS_MARGIN;
+            let written = super::indented(&plan.steps_over("x"), margin).len();
+            let row = margin + 2 * plan.steps.len() + "x".len();
+            assert_eq!(
+                super::bytes_of_the_steps(&plan.steps),
+                (written - row) as u64,
+                "{query}"
+            );
         }
     }
 
@@ -591,7 +651,7 @@ mod tests {
                       FROM (
                         SELECT lo, hi, told.1 AS label, told.2 AS value, countIf(sel) AS ns, countIf(NOT sel) AS no
                         FROM (
-                          SELECT lo, hi, (labels.2[indexOf(labels.1, 'level')] = 'error') AS sel, arrayPushFront(labels, ('', '')) AS every
+                          SELECT lo, hi, (labels.2[indexOf(labels.1, 'level')] = 'error') AS sel, arrayPushFront(arrayFilter(pair -> pair.1 != '' AND pair.2 != '', labels), ('', '')) AS every
                           FROM (
                             SELECT lo, hi, arrayMap(pair -> (if(has(stream.1, pair.1), pair.1 || '_extracted', pair.1), pair.2), metadata) AS meta,
                               arrayConcat(arrayFilter(pair -> NOT has(meta.1, pair.1), stream), arrayFilter((pair, nth) -> nth = 1, meta, arrayReverse(arrayEnumerateUniq(arrayReverse(meta.1))))) AS labels, '' AS err
@@ -610,7 +670,7 @@ mod tests {
                             ) AS line GLOBAL INNER JOIN streams USING (fingerprint)
                           )
                         ) ARRAY JOIN every AS told
-                        WHERE hi >= lo AND (told.2 != '' OR told.1 = '')
+                        WHERE hi >= lo
                         GROUP BY lo, hi, label, value
                       )
                       GROUP BY label, value

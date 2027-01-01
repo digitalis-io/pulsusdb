@@ -94,6 +94,7 @@ use super::logfmt_expr;
 use super::pattern_expr;
 use super::template::{self, Part as TmplPart, Template, TemplateEnv, TemplateKind};
 
+mod parser_sql;
 pub(in crate::logql) mod stage_sql;
 
 // Shared Go-stdlib string-quoting ports (issue #70): `go_quote` mirrors
@@ -729,6 +730,8 @@ enum CompiledStage {
         keep_empty: bool,
         /// Empty = all pairs; else `(label, source_key)`.
         extractions: Vec<(String, String)>,
+        /// Which name each key goes to. Not worked out yet.
+        destinations: Vec<(String, String)>,
     },
     /// `| regexp`. `re` is D7's compile (issue #624, part 3a): the pattern as
     /// the database reads it. `rx` is the stage's element of the row's `rx`
@@ -2146,6 +2149,7 @@ impl CompiledPipeline {
                     strict,
                     keep_empty,
                     extractions,
+                    ..
                 } => {
                     // Borrow captures from the body slice when the line
                     // is still the original body; a rewritten
@@ -3227,6 +3231,7 @@ fn compile_parser(parser: &ParserStage) -> Result<CompiledStage, PipelineError> 
                 strict: *strict,
                 keep_empty: *keep_empty,
                 extractions: compiled,
+                destinations: Vec::new(),
             })
         }
         ParserStage::Regexp(pattern) => {
@@ -11751,6 +11756,41 @@ mod tests {
                 None,
                 "convert_label_value(Duration, {text:?})"
             );
+        }
+    }
+
+    /// Issue #873, T12: where each key of a line goes under a targeted
+    /// `| logfmt`. The source keys stand first, in the order of the query,
+    /// then the names themselves; the compiled stage keeps this list, and
+    /// the SQL of a `compare(…)` is written from it.
+    #[test]
+    fn each_key_of_a_logfmt_line_goes_to_one_name() {
+        for (asked, want) in [
+            (
+                r#"a="status", b="status""#,
+                vec![("status", "a"), ("a", "a"), ("b", "b")],
+            ),
+            (r#"q="p""#, vec![("p", "q"), ("q", "q")]),
+            (r#"a="x", a="y""#, vec![("y", "a"), ("a", "a")]),
+        ] {
+            let stages = stages_624p3(&format!(r#"{{s="u"}} | logfmt {asked}"#));
+            let compiled = CompiledPipeline::compile(&stages).expect("compiles");
+            let [stage] = compiled.stages.as_slice() else {
+                panic!("{asked}: one stage");
+            };
+            let CompiledStage::Logfmt { destinations, .. } = stage else {
+                panic!("{asked}: a logfmt stage");
+            };
+            let got: Vec<(&str, &str)> = destinations
+                .iter()
+                .map(|(key, name)| (key.as_str(), name.as_str()))
+                .collect();
+            assert_eq!(got, want, "{asked}");
+            let list = |texts: Vec<&str>| format!("['{}']", texts.join("', '"));
+            let (keys, names) = want.into_iter().unzip();
+            let sql = parser_sql::fields_of(stage, &[]).expect("SQL").pairs;
+            let lists = format!("transform(pair.1, {}, {}, '')", list(keys), list(names));
+            assert!(sql.contains(&lists), "{asked}: {lists} in {sql}");
         }
     }
 }
