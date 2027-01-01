@@ -26,9 +26,13 @@ pub(crate) fn apply_aliases(router: Router<AppState>, cfg: &Config) -> Router<Ap
     }
     let mut router = router;
     if modes::mounted(cfg).contains(&Subsystem::Reader) {
-        router = router.merge(crate::logs_api::compat_router());
-        router = router.merge(crate::traces_api::compat_router());
-        router = router.merge(crate::profiles_api::compat_router());
+        let reads = crate::logs_api::compat_router()
+            .merge(crate::traces_api::compat_router())
+            .merge(crate::profiles_api::compat_router());
+        router = router
+            .merge(crate::memory_limit::guard(reads))
+            .merge(crate::traces_api::echo_router())
+            .merge(crate::profiles_api::compat_writes());
     }
     // The §8.2 WRITER-side compat receivers — the Loki push receiver
     // (issue #77), the Zipkin v2 JSON trace receiver (issue #75) and the
@@ -258,5 +262,75 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         assert_eq!(status(router, "/api/search").await, StatusCode::NOT_FOUND);
+    }
+
+    /// Every route a query runs on can be ended, and none that stores
+    /// something. The paths are written out, not read from a list.
+    #[tokio::test]
+    async fn every_query_route_is_guarded_and_no_route_that_stores() {
+        let app = crate::subsystems::reader_router();
+        let app = apply_aliases(
+            app,
+            &Config {
+                compat_endpoints: true,
+                ..Config::default()
+            },
+        );
+        let app = app.with_state(test_state());
+        let guarded = async |method: &str, path: &str| {
+            let request = Request::builder().method(method).uri(path);
+            let request = request.body(Body::empty()).unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            assert_ne!(answer.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_ne!(answer.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+            answer
+                .extensions()
+                .get::<crate::memory_limit::Guarded>()
+                .is_some()
+        };
+        for path in [
+            "/api/v1/query",
+            "/api/v1/query_range",
+            "/api/v1/series",
+            "/api/v1/labels",
+            "/api/v1/label/job/values",
+            "/api/logs/v1/query",
+            "/api/logs/v1/query_range",
+            "/loki/api/v1/query",
+            "/loki/api/v1/query_range",
+            "/api/logs/v1/tail",
+            "/loki/api/v1/tail",
+            "/api/traces/v1/search",
+            "/api/search",
+            "/api/traces/v1/metrics/query_range",
+            "/api/metrics/query_range",
+            "/api/traces/v1/trace/0af7651916cd43dd8448eb211c80319c",
+            "/api/traces/0af7651916cd43dd8448eb211c80319c",
+            "/api/profiles/v1/render",
+            "/api/profiles/v1/merge",
+            "/pyroscope/render",
+        ] {
+            assert!(guarded("GET", path).await, "{path}");
+        }
+        assert!(!guarded("GET", "/api/echo").await, "it reads nothing");
+        for prefix in ["/api/profiles/v1", ""] {
+            for path in [
+                "querier.v1.QuerierService/SelectSeries",
+                "querier.v1.QuerierService/SelectMergeStacktraces",
+                "settings.v1.SettingsService/Get",
+                "adhocprofiles.v1.AdHocProfileService/Get",
+            ] {
+                let path = format!("{prefix}/{path}");
+                assert!(guarded("POST", &path).await, "{path}");
+            }
+            for path in [
+                "settings.v1.SettingsService/Set",
+                "settings.v1.SettingsService/Delete",
+                "adhocprofiles.v1.AdHocProfileService/Upload",
+            ] {
+                let path = format!("{prefix}/{path}");
+                assert!(!guarded("POST", &path).await, "{path}");
+            }
+        }
     }
 }

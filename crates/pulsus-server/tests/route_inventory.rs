@@ -13,7 +13,8 @@
 //!    `support::manifest::route_manifest()`'s `Mounted` set, both
 //!    directions. A `.route(` construct this scanner cannot classify — a
 //!    non-literal path outside the one known `mount_log_query_routes`
-//!    prefix-interpolation shape, or a non-literal `mount_log_query_routes(`
+//!    prefix-interpolation shape and the one list `LIST_MOUNTING_HELPER` names,
+//!    or a non-literal `mount_log_query_routes(`
 //!    prefix argument at any non-definition call site (round-5 finding) —
 //!    hard-fails with the offending file:line rather than silently passing.
 //! 2. [`every_pinned_function_body_matches_the_snapshot_exactly`] —
@@ -518,6 +519,12 @@ fn extract_route_calls(stripped: &str, blanked: &str, file: &Path) -> Vec<RawRou
         let (ps, pe) = args[0];
         let path_arg_raw = stripped[ps..pe].trim();
         let enclosing_fn = enclosing_fn_name(&spans, call_start);
+        let (list_file, helper, _) = manifest::LIST_MOUNTING_HELPER;
+        if enclosing_fn == Some(helper) && file.ends_with(list_file) {
+            // Its body is pinned; `extract_mounted_routes` reads its list.
+            from = close + 1;
+            continue;
+        }
         let path_arg = classify_path_arg(
             path_arg_raw,
             file,
@@ -906,7 +913,11 @@ fn extract_mounted_routes(files: &[PathBuf]) -> BTreeSet<(Method, String)> {
         }
     }
 
-    let mut mounted = BTreeSet::new();
+    // Issue #990: the list the trace routes that answer by `Accept` are
+    // mounted from, each a `GET`.
+    let (list_file, _, list) = manifest::LIST_MOUNTING_HELPER;
+    let listed = source_scan::const_str_slice(list_file, list).into_iter();
+    let mut mounted: BTreeSet<_> = listed.map(|path| (Method::Get, path)).collect();
     for (file, blanked, raw) in &raw_routes {
         let methods = parse_method_chain(
             blanked,

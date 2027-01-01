@@ -118,6 +118,12 @@ pub(crate) fn deadline_response(budget: std::time::Duration) -> axum::response::
     error::ApiError::Deadline(error::DeadlineProducer::ServerRequest(budget)).into_response()
 }
 
+/// Issue #990.
+pub(crate) fn memory_response(message: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    error::ApiError::Memory(message).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,11 +167,11 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(got, expected);
-        for (m, p, w) in &want {
+        for (method, path, weight) in &want {
             assert_eq!(
-                crate::middleware::explain_only_route(p, m),
-                Some(*w),
-                "{m} {p}"
+                crate::middleware::explain_only_route(path, method),
+                Some(*weight),
+                "{method} {path}"
             );
         }
     }

@@ -276,6 +276,31 @@ const H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a membership call or reply body may hold.
 pub const MEMBERS_MAX_BYTES: u64 = 64 * 1024;
 
+/// The whole body of an answer, of at most `limit` bytes. The connection's
+/// task allocated its parts, for no request, so each is copied as it comes
+/// and freed for nobody: what has arrived counts for the request before the
+/// last part has (issue #990).
+async fn received(
+    answer: http::Response<hyper::body::Incoming>,
+    limit: usize,
+) -> Result<Vec<u8>, PeerFailure> {
+    let stated = http_body::Body::size_hint(answer.body())
+        .exact()
+        .unwrap_or(0);
+    let mut whole = Vec::with_capacity(limit.min(usize::try_from(stated).unwrap_or(limit)));
+    let mut parts = answer.into_body();
+    while let Some(part) = parts.frame().await {
+        let part = part.map_err(|_| PeerFailure::Transport)?;
+        if let Ok(data) = part.into_data().map(pulsus_meter::arrived) {
+            if data.len() > limit - whole.len() {
+                return Err(PeerFailure::OverLimit { would_hold: None });
+            }
+            whole.extend_from_slice(&data);
+        }
+    }
+    Ok(whole)
+}
+
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// Per [`Call`], per [`CallResult`], one member's calls.
@@ -446,9 +471,9 @@ impl Peers {
     /// Runs `f` on the member map and installs the view it leaves; the
     /// view hook, when set, sees each view that differs from the last.
     fn mutate<R>(&self, f: impl FnOnce(&mut Members) -> R) -> R {
-        let (r, view, changed) = {
+        let (result, view, changed) = {
             let mut m = self.members.lock().expect("member map");
-            let r = f(&mut m);
+            let result = f(&mut m);
             let view = Arc::new(m.view());
             let mut installed = self.view.write().expect("view");
             let names = |v: &View| -> Vec<(String, String, String)> {
@@ -464,7 +489,7 @@ impl Peers {
             if changed {
                 *installed = Arc::clone(&view);
             }
-            (r, view, changed)
+            (result, view, changed)
         };
         if changed {
             let hook = self.seams.on_view.lock().expect("hook").clone();
@@ -472,7 +497,7 @@ impl Peers {
                 hook(&view);
             }
         }
-        r
+        result
     }
 
     fn base(&self, addr: &str) -> String {
@@ -701,13 +726,13 @@ impl Peers {
             return Err(503);
         }
         let reply = {
-            let m = self.members.lock().expect("member map");
+            let own = self.members.lock().expect("member map");
             Reply {
                 name: self.me.clone(),
                 build: self.build.clone(),
                 incarnation: self.incarnation,
-                version: m.version(),
-                accepted: m.accepted(),
+                version: own.version(),
+                accepted: own.accepted(),
                 store_from_ms: self.store.as_ref().map_or(0, |s| s.store_from_ms()),
                 members,
             }
@@ -806,30 +831,30 @@ impl Peers {
 
     /// `GET /admin/api/v1/cluster`'s body.
     pub fn cluster(&self, now_ms: i64) -> serde_json::Value {
-        let m = self.members.lock().expect("member map");
-        let members: Vec<serde_json::Value> = m
+        let known = self.members.lock().expect("member map");
+        let members: Vec<serde_json::Value> = known
             .entries()
             .into_iter()
-            .map(|e| {
-                let last_ok = m.last_ok_ms(&e.name);
-                let reachable = e.name == self.me
+            .map(|entry| {
+                let last_ok = known.last_ok_ms(&entry.name);
+                let reachable = entry.name == self.me
                     || now_ms.saturating_sub(last_ok) <= self.timings.ready_age_ms;
-                let mut v = serde_json::to_value(&e).expect("an entry serialises");
-                v["reachable"] = serde_json::json!(reachable);
-                v["last_ok_ms"] = if last_ok == i64::MIN {
+                let mut value = serde_json::to_value(&entry).expect("an entry serialises");
+                value["reachable"] = serde_json::json!(reachable);
+                value["last_ok_ms"] = if last_ok == i64::MIN {
                     serde_json::Value::Null
                 } else {
                     serde_json::json!(last_ok)
                 };
-                v
+                value
             })
             .collect();
         serde_json::json!({
             "self": self.me,
-            "state": m.own().state.label(),
-            "accepted": m.accepted(),
-            "ready_reason": m.ready_reason(now_ms),
-            "version": m.version(),
+            "state": known.own().state.label(),
+            "accepted": known.accepted(),
+            "ready_reason": known.ready_reason(now_ms),
+            "version": known.version(),
             "store_from_ms": self.store.as_ref().map(|s| s.store_from_ms()),
             "members": members,
         })
@@ -838,11 +863,11 @@ impl Peers {
     /// The members by state, for `pulsus_cluster_members{state}`.
     pub fn member_counts(&self) -> [(State, u64); 3] {
         let m = self.members.lock().expect("member map");
-        let n = |s: State| m.entries().iter().filter(|e| e.state == s).count() as u64;
+        let count_in = |s: State| m.entries().iter().filter(|e| e.state == s).count() as u64;
         [
-            (State::Active, n(State::Active)),
-            (State::Leaving, n(State::Leaving)),
-            (State::Left, n(State::Left)),
+            (State::Active, count_in(State::Active)),
+            (State::Leaving, count_in(State::Leaving)),
+            (State::Left, count_in(State::Left)),
         ]
     }
 
@@ -890,7 +915,7 @@ impl Peers {
                             let req = http::Request::post(uri)
                                 .header(http::header::CONTENT_ENCODING, "gzip")
                                 .header(EXPIRY_HEADER, expiry_ms)
-                                .body(Full::new(body))
+                                .body(Full::new(pulsus_meter::lent(body)))
                                 .map_err(|_| PeerFailure::Transport)?;
                             let resp = client
                                 .request(req)
@@ -913,19 +938,7 @@ impl Peers {
                             }
                             // An answer past the limit is over it, zipped or
                             // not; only a failed read is a transport failure.
-                            let zipped = Limited::new(resp.into_body(), limit as usize)
-                                .collect()
-                                .await
-                                .map_err(|e| {
-                                    if e.downcast_ref::<http_body_util::LengthLimitError>()
-                                        .is_some()
-                                    {
-                                        PeerFailure::OverLimit { would_hold: None }
-                                    } else {
-                                        PeerFailure::Transport
-                                    }
-                                })?
-                                .to_bytes();
+                            let zipped = received(resp, limit as usize).await?;
                             counters
                                 .bytes_received
                                 .fetch_add(zipped.len() as u64, Ordering::Relaxed);
@@ -994,7 +1007,7 @@ impl Peers {
                         let sent = body.len() as u64;
                         let req = http::Request::post(uri)
                             .header(http::header::CONTENT_ENCODING, "gzip")
-                            .body(Full::new(body))
+                            .body(Full::new(pulsus_meter::lent(body)))
                             .map_err(|_| PeerFailure::Transport)?;
                         let resp = client
                             .request(req)
@@ -1022,17 +1035,7 @@ impl Peers {
                             .ok_or(PeerFailure::OverLimit { would_hold: None })?;
                         let cap = usize::try_from(len)
                             .map_err(|_| PeerFailure::OverLimit { would_hold: None })?;
-                        let mut zipped = Vec::with_capacity(cap);
-                        let mut stream = resp.into_body();
-                        while let Some(frame) = stream.frame().await {
-                            let frame = frame.map_err(|_| PeerFailure::Transport)?;
-                            if let Ok(data) = frame.into_data() {
-                                if zipped.len() + data.len() > cap {
-                                    return Err(PeerFailure::OverLimit { would_hold: None });
-                                }
-                                zipped.extend_from_slice(&data);
-                            }
-                        }
+                        let zipped = received(resp, cap).await?;
                         counters
                             .bytes_received
                             .fetch_add(zipped.len() as u64, Ordering::Relaxed);
@@ -1272,27 +1275,27 @@ impl Reserve {
 
     /// `n` bytes of the allowance and the pool, released when the
     /// returned [`Hold`] is dropped.
-    pub fn take(&self, n: u64) -> Option<Hold> {
+    pub fn take(&self, bytes: u64) -> Option<Hold> {
         let before = self
             .mine
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
-                m.checked_add(n).filter(|t| *t <= self.allowance)
+                m.checked_add(bytes).filter(|t| *t <= self.allowance)
             })
             .ok()?;
         let pooled = self
             .pool
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
-                p.checked_add(n).filter(|t| *t <= self.cap)
+                p.checked_add(bytes).filter(|t| *t <= self.cap)
             });
         if pooled.is_err() {
-            self.mine.fetch_sub(n, Ordering::SeqCst);
+            self.mine.fetch_sub(bytes, Ordering::SeqCst);
             return None;
         }
-        self.peak.fetch_max(before + n, Ordering::SeqCst);
+        self.peak.fetch_max(before + bytes, Ordering::SeqCst);
         Some(Hold {
             pool: Arc::clone(&self.pool),
             mine: Arc::clone(&self.mine),
-            n,
+            n: bytes,
         })
     }
 }
@@ -1374,12 +1377,13 @@ impl ManualClock {
 
     /// Moves the clock by `d` and wakes each sleeper whose time has come.
     pub fn advance(&self, d: Duration) {
-        let mut s = self.state.lock().expect("clock");
-        s.now += d;
-        let now = s.now;
-        let (due, waiting): (Vec<_>, Vec<_>) = s.sleepers.drain(..).partition(|(t, _)| *t <= now);
-        s.sleepers = waiting;
-        drop(s);
+        let mut state = self.state.lock().expect("clock");
+        state.now += d;
+        let now = state.now;
+        let (due, waiting): (Vec<_>, Vec<_>) =
+            state.sleepers.drain(..).partition(|(t, _)| *t <= now);
+        state.sleepers = waiting;
+        drop(state);
         for (_, tx) in due {
             let _ = tx.send(());
         }
@@ -1391,14 +1395,14 @@ impl PeerClock for ManualClock {
         self.state.lock().expect("clock").now
     }
 
-    fn sleep_until(&self, t: Instant) -> BoxFuture<'static, ()> {
-        let mut s = self.state.lock().expect("clock");
-        s.deadlines.push(t);
-        if t <= s.now {
+    fn sleep_until(&self, deadline: Instant) -> BoxFuture<'static, ()> {
+        let mut state = self.state.lock().expect("clock");
+        state.deadlines.push(deadline);
+        if deadline <= state.now {
             return Box::pin(std::future::ready(()));
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
-        s.sleepers.push((t, tx));
+        state.sleepers.push((deadline, tx));
         Box::pin(async move {
             let _ = rx.await;
         })
@@ -1413,6 +1417,18 @@ mod tests {
     /// `headers` and `body` over HTTP/2, as a peer listener does, and the
     /// peers of a server `a` with a view that asks it as `b`.
     async fn answering(status: &str, headers: &str, body: Vec<u8>) -> (Arc<Peers>, View) {
+        let stated = Some(body.len());
+        answering_part(status, headers, body, stated).await
+    }
+
+    /// [`answering`], which says that its answer has `stated` bytes. Unless
+    /// that is the length of `body`, the answer stays open after it.
+    async fn answering_part(
+        status: &str,
+        headers: &str,
+        body: Vec<u8>,
+        stated: Option<usize>,
+    ) -> (Arc<Peers>, View) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1433,14 +1449,23 @@ mod tests {
                 let service = hyper::service::service_fn(move |_req| {
                     let (body, extra) = (body.clone(), extra.clone());
                     async move {
-                        let mut resp = http::Response::builder()
-                            .status(code)
-                            .header(http::header::CONTENT_LENGTH, body.len());
+                        let mut resp = http::Response::builder().status(code);
+                        if let Some(stated) = stated {
+                            resp = resp.header(http::header::CONTENT_LENGTH, stated);
+                        }
                         for (k, v) in &extra {
                             resp = resp.header(k.as_str(), v.as_str());
                         }
-                        Ok::<_, std::convert::Infallible>(
-                            resp.body(Full::new(Bytes::from(body))).expect("a response"),
+                        use futures::StreamExt;
+                        let open = usize::from(stated != Some(body.len()));
+                        let sent = Ok::<_, std::convert::Infallible>(http_body::Frame::data(
+                            Bytes::from(body),
+                        ));
+                        let rest = futures::stream::pending().take(open);
+                        let parts = futures::stream::iter([sent]).chain(rest);
+                        let body = http_body_util::StreamBody::new(parts);
+                        Ok::<http::Response<_>, std::convert::Infallible>(
+                            resp.body(body).expect("a response"),
                         )
                     }
                 });
@@ -1481,13 +1506,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_past_the_limit_is_over_the_limit() {
         // Zipped, 64 KiB of noise against a 4 KiB limit.
-        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
         let noise: Vec<u8> = (0..65_536)
             .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
             })
             .collect();
         assert!(
@@ -1495,9 +1520,9 @@ mod tests {
             "the zipped answer is past it"
         );
         let peers = answering("200 OK", "", crate::wire::gzip(&noise)).await;
-        let r = call(&peers, 4_096).await;
+        let result = call(&peers, 4_096).await;
         assert_eq!(
-            r.err(),
+            result.err(),
             Some(PeerFailure::OverLimit { would_hold: None }),
             "zipped"
         );
@@ -1511,6 +1536,90 @@ mod tests {
             Some(PeerFailure::OverLimit { would_hold: None }),
             "unzipped"
         );
+    }
+
+    /// Issue #990: what another server is sent and answers is freed for whom
+    /// it was allocated: the question for the request, the answer for the
+    /// connection, by either way to ask.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_and_its_answer_leave_nothing_on_the_count() {
+        use futures::StreamExt;
+        const MANY: usize = 4 << 20;
+        let mut state = 1_u32;
+        let mut noise = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        let noise: Vec<u8> = (0..MANY).map(|_| noise()).collect();
+        for (asked, answered) in [(noise.clone(), b"few".to_vec()), (Vec::new(), noise)] {
+            for by_cache in [false, true] {
+                let whole = answered.len();
+                let (peers, view) = answering("200 OK", "", crate::wire::gzip(&answered)).await;
+                let meter = pulsus_meter::Meter::default();
+                let asks = pulsus_meter::within(&meter, || asked.clone());
+                let (asked_peers, asked_view) = (Arc::clone(&peers), view.clone());
+                let answer = pulsus_meter::Metered::new(Arc::clone(&meter), async move {
+                    let (peers, view, asks) = (asked_peers, asked_view, Bytes::from(asks));
+                    if by_cache {
+                        let pool = Arc::new(AtomicU64::new(0));
+                        let reserve = Arc::new(Reserve::new(pool, u64::MAX, u64::MAX));
+                        let mut calls = peers.cache(&view, asks, reserve, &[0]);
+                        let answer = calls.next().await.expect("one call").1;
+                        answer.expect("an answer").expect("an entry").0.len()
+                    } else {
+                        let mut calls = peers.samples(&view, asks, u64::MAX, wall_ms() + 5_000);
+                        let answer = calls.next().await.expect("one call").1;
+                        answer.expect("an answer").len()
+                    }
+                });
+                assert_eq!(answer.await, whole);
+                let left = async {
+                    while meter.signed().unsigned_abs() > 64 << 10 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let left = tokio::time::timeout(Duration::from_secs(2), left).await;
+                assert!(left.is_ok(), "{by_cache} {whole}: {}", meter.signed());
+            }
+        }
+    }
+
+    /// Issue #990: an answer is the request's as it arrives, before its last
+    /// part is in, so the check sees who holds it; and a request that ends
+    /// there leaves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_counts_before_its_last_part_is_in() {
+        use futures::StreamExt;
+        const SENT: usize = 4 << 20;
+        for by_cache in [false, true] {
+            // Samples may come without a length: then nothing but what has
+            // arrived can be counted. A cache entry always states it.
+            let stated = by_cache.then_some(SENT + 1);
+            let (peers, view) = answering_part("200 OK", "", vec![7; SENT], stated).await;
+            let received = Arc::clone(&peers);
+            let meter = pulsus_meter::Meter::default();
+            let asks = pulsus_meter::Metered::new(Arc::clone(&meter), async move {
+                if by_cache {
+                    let reserve = Reserve::new(Arc::default(), u64::MAX, u64::MAX);
+                    let mut calls = peers.cache(&view, Bytes::new(), Arc::new(reserve), &[0]);
+                    calls.next().await.is_some()
+                } else {
+                    let mut calls = peers.samples(&view, Bytes::new(), u64::MAX, wall_ms() + 5_000);
+                    calls.next().await.is_some()
+                }
+            });
+            let early = tokio::time::timeout(Duration::from_millis(500), asks);
+            let mut early = std::pin::pin!(early);
+            let mut most = 0;
+            let ended = std::future::poll_fn(|context| {
+                let ended = early.as_mut().poll(context);
+                most = most.max(meter.bytes());
+                ended
+            });
+            assert!(ended.await.is_err(), "the last part never comes");
+            assert!(most >= SENT as u64, "{by_cache}: {most}");
+            drop(received);
+        }
     }
 
     /// **Review round 2**: a `413` carrying what the asking server would

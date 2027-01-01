@@ -19,7 +19,7 @@ correctness of every one of those.
 
 The `clickhouse` crate does not give us the code as a typed value. It reads
 `X-ClickHouse-Exception-Code` off the response (`src/response.rs:85` @ 0.15.1)
-and then discards it whenever the body decodes as UTF-8 (`:158-163`), leaving
+and then discards it whenever the body decodes as UTF-8 (`:161-166`), leaving
 `Error::BadResponse(String)` — one of 20 variants, none carrying a number — as
 the only channel.
 

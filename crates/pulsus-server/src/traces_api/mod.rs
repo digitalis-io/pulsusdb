@@ -57,7 +57,7 @@ mod tags;
 mod tags_response;
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{MethodRouter, get};
 
 use crate::app::AppState;
 
@@ -66,8 +66,7 @@ use crate::app::AppState;
 /// representation. `.route`-only composition — like `writer_router`, this
 /// is not a pinned body in the #36 manifest.
 pub(crate) fn router() -> Router<AppState> {
-    Router::new()
-        .route("/api/traces/v1/trace/{traceId}", get(handlers::trace_by_id))
+    mount_by_accept(Router::new(), Surface::Native)
         .route(
             "/api/traces/v1/trace/{traceId}/json",
             get(handlers::trace_by_id_json),
@@ -89,6 +88,62 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/traces/v1/error_origins",
             get(error_origins::error_origins),
         )
+}
+
+/// Where a route is mounted: under its own path, or as an alias.
+#[derive(Clone, Copy, PartialEq)]
+enum Surface {
+    Native,
+    Compat,
+}
+
+/// A path, where it is mounted, and its method and handler.
+type ByAccept = (&'static str, Surface, fn() -> MethodRouter<AppState>);
+
+/// The routes that serve a trace as JSON or protobuf by `Accept`.
+/// They are mounted from here and [`vary_by_accept`] reads it: `route_inventory`
+/// allows no other route whose path is not written at its `.route(`.
+const BY_ACCEPT: &[ByAccept] = &[
+    ("/api/traces/v1/trace/{traceId}", Surface::Native, || {
+        get(handlers::trace_by_id)
+    }),
+    ("/api/traces/{traceId}", Surface::Compat, || {
+        get(handlers::trace_by_id)
+    }),
+    ("/tempo/api/traces/{traceId}", Surface::Compat, || {
+        get(handlers::trace_by_id)
+    }),
+    ("/api/v2/traces/{traceId}", Surface::Compat, || {
+        get(handlers::trace_by_id_v2)
+    }),
+];
+
+/// `router` with the routes of [`BY_ACCEPT`] that belong to `surface`.
+fn mount_by_accept(mut router: Router<AppState>, surface: Surface) -> Router<AppState> {
+    for (path, _, methods) in BY_ACCEPT.iter().filter(|(_, of, _)| *of == surface) {
+        router = router.route(path, methods());
+    }
+    router
+}
+
+/// `Vary: accept` on every answer, whichever layer makes it, of a route in
+/// [`BY_ACCEPT`]: outside the deadline and the authentication (issue #990).
+/// Not on a 405, which is the same whatever `Accept` says.
+pub(crate) async fn vary_by_accept(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let route = req.extensions().get::<axum::extract::MatchedPath>();
+    let negotiates =
+        route.is_some_and(|route| BY_ACCEPT.iter().any(|(path, ..)| *path == route.as_str()));
+    let mut answer = next.run(req).await;
+    if negotiates && answer.status() != axum::http::StatusCode::METHOD_NOT_ALLOWED {
+        let accept = axum::http::HeaderValue::from_static("accept");
+        answer
+            .headers_mut()
+            .insert(axum::http::header::VARY, accept);
+    }
+    answer
 }
 
 /// Issue #914: the routes of this surface that answer
@@ -178,14 +233,11 @@ pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
 /// coexists with native `/api/traces/v1/...`: the literal `v1` segment
 /// wins over the `{traceId}` param (docs/api.md §8.1's routing note).
 pub(crate) fn compat_router() -> Router<AppState> {
-    Router::new()
-        .route("/api/traces/{traceId}", get(handlers::trace_by_id))
+    mount_by_accept(Router::new(), Surface::Compat)
         .route(
             "/api/traces/{traceId}/json",
             get(handlers::trace_by_id_json),
         )
-        .route("/tempo/api/traces/{traceId}", get(handlers::trace_by_id))
-        .route("/api/v2/traces/{traceId}", get(handlers::trace_by_id_v2))
         .route("/api/search", get(search::search))
         .route("/api/search/tags", get(compat::tags_v1))
         .route("/api/search/tag/{tag}/values", get(compat::tag_values_v1))
@@ -194,7 +246,6 @@ pub(crate) fn compat_router() -> Router<AppState> {
             "/api/v2/search/tag/{tag}/values",
             get(compat::tag_values_v2),
         )
-        .route("/api/echo", get(compat::echo))
         .route(
             "/api/metrics/query_range",
             get(metrics::metrics_query_range),
@@ -207,9 +258,38 @@ pub(crate) fn compat_router() -> Router<AppState> {
         .route("/tempo/api/metrics/query", get(metrics::metrics_query))
 }
 
+/// The compatibility echo: it reads nothing, so it is not behind the memory
+/// guard as [`compat_router`] is.
+pub(crate) fn echo_router() -> Router<AppState> {
+    Router::new().route("/api/echo", get(compat::echo))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #990: the routes that answer by `Accept` are mounted from
+    /// [`BY_ACCEPT`], which the header is read from as well; no route is
+    /// mounted beside it with a handler that negotiates.
+    #[test]
+    fn a_route_that_negotiates_is_declared_once() {
+        let of = |surface| {
+            let rows = BY_ACCEPT.iter().filter(move |(_, of, _)| *of == surface);
+            rows.map(|(path, ..)| *path).collect::<Vec<_>>()
+        };
+        let source = include_str!("mod.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap();
+        let handlers = ["handlers::trace_by_id)", "handlers::trace_by_id_v2)"];
+        let named = handlers.map(|handler| code.matches(handler).count());
+        assert_eq!(named.iter().sum::<usize>(), BY_ACCEPT.len());
+        assert_eq!(of(Surface::Native), ["/api/traces/v1/trace/{traceId}"]);
+        let aliases = [
+            "/api/traces/{traceId}",
+            "/tempo/api/traces/{traceId}",
+            "/api/v2/traces/{traceId}",
+        ];
+        assert_eq!(of(Surface::Compat), aliases);
+    }
 
     #[test]
     fn router_constructs_without_panicking() {

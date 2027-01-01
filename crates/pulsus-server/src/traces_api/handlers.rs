@@ -71,8 +71,6 @@ pub(crate) async fn trace_by_id(
         Err(e) => e.into_response(),
     };
     attach_query_id(&mut res, &stmt_prefix);
-    res.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("accept"));
     res
 }
 
@@ -293,8 +291,6 @@ pub(crate) async fn trace_by_id_v2(
         Err(e) => e.into_response(),
     };
     attach_query_id(&mut res, &stmt_prefix);
-    res.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("accept"));
     res
 }
 
@@ -425,10 +421,6 @@ mod tests {
             HeaderMap::new(),
         )
         .await;
-        assert_eq!(
-            res.headers().get(header::VARY).map(|v| v.as_bytes()),
-            Some(b"accept".as_slice())
-        );
         // `error_body` asserts Tempo's container on the way through, so
         // the fetch route is not a hole in the #384 check.
         let (status, body) = error_body(res).await;
@@ -445,7 +437,6 @@ mod tests {
             HeaderMap::new(),
         )
         .await;
-        assert!(res.headers().get(header::VARY).is_none());
         let (status, body) = error_body(res).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, "clickhouse pool not yet established");
@@ -459,14 +450,14 @@ mod tests {
     /// string. Returns the route's label beside its response so a failure
     /// names which one.
     async fn each_route(id: &str, query: Option<&str>) -> Vec<(&'static str, Response)> {
-        let q = query.map(str::to_string);
+        let query_text = query.map(str::to_string);
         vec![
             (
                 "v1",
                 trace_by_id(
                     State(test_state()),
                     Path(id.to_string()),
-                    RawQuery(q.clone()),
+                    RawQuery(query_text.clone()),
                     HeaderMap::new(),
                 )
                 .await,
@@ -476,7 +467,7 @@ mod tests {
                 trace_by_id_json(
                     State(test_state()),
                     Path(id.to_string()),
-                    RawQuery(q.clone()),
+                    RawQuery(query_text.clone()),
                     HeaderMap::new(),
                 )
                 .await,
@@ -486,7 +477,7 @@ mod tests {
                 trace_by_id_v2(
                     State(test_state()),
                     Path(id.to_string()),
-                    RawQuery(q),
+                    RawQuery(query_text),
                     HeaderMap::new(),
                 )
                 .await,

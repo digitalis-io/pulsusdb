@@ -1061,7 +1061,7 @@ rather than suspected.
 
 Our other two languages rewrite a user pattern into the Rust `regex` crate's dialect before
 compiling it, so that the crate reads it the way RE2 does — `pulsus_re2::re2_pattern_to_rust`,
-applied at `crates/pulsus-read/src/metrics/labels.rs:343` and `:737`,
+applied at `crates/pulsus-read/src/metrics/labels.rs:343` and `:744`,
 `crates/pulsus-read/src/metrics/re2_authority.rs:89` and `crates/pulsus-read/src/logql/plan.rs:175`.
 **The TraceQL path applies it nowhere.** `git grep -n re2_pattern_to_rust -- crates/pulsus-read/src/traces/ crates/pulsus-traceql/src/`
 returns no line; `search_plan.rs:958` compiles the **raw** pattern with
@@ -1663,7 +1663,7 @@ captured from the planner), since an unwrapped value means nothing outside a ran
 The rule §3.1 states for TraceQL is not a TraceQL rule: **for every payload the LogQL planner
 rejects, the rejection governs and the disposition below is unreachable.** `ReadError::PipelineInvalid`
 maps to **`400`** with `Content-Type: text/plain; charset=utf-8` and `X-Content-Type-Options: nosniff`
-(`crates/pulsus-server/src/logs_api/error.rs:212`, `:147-157`); the body is the bare reason
+(`crates/pulsus-server/src/logs_api/error.rs:222`, `:157-167`); the body is the bare reason
 (`crates/pulsus-read/src/logql/error.rs:746-747`).
 
 **How this table is derived, because the previous one was transcribed and missed two rejections a
@@ -4279,7 +4279,7 @@ payload-rejection tables was produced by calling `plan_search` and `logql::plan:
 at `2f78c53` and printing the error — not transcribed from the `format!` strings, and not observed
 on the wire: the status code, the content type and the two headers are **read** from
 `crates/pulsus-server/src/traces_api/error.rs:274-308` and
-`crates/pulsus-server/src/logs_api/error.rs:147-212`. The same run established which arms are
+`crates/pulsus-server/src/logs_api/error.rs:157-222`. The same run established which arms are
 reachable at all: **three** of the twelve TraceQL arms and **four** of the fourteen LogQL arms are
 shadowed by the parser or by `pulsus_traceql::validate`, which no reading of the planner would have
 shown. The TraceQL count was four until this revision, when the input that defeats the fourth was

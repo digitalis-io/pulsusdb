@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+pulsus-meter = { path = "../pulsus-meter" }
 # `Fingerprint` and `HistogramColumns`: the series id and the stored
 # histogram columns, so a held sample is exactly what ClickHouse holds.
 pulsus-model = { path = "../pulsus-model" }
@@ -20,6 +21,8 @@ flate2.workspace = true
 futures.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+http-body = "1"
+hyper = "1"
 hyper-rustls.workspace = true
 hyper-util.workspace = true
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }

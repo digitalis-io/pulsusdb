@@ -1,5 +1,6 @@
 //! Issue #990: a read's rows as series, built while they arrive.
 
+use pulsus_clickhouse::request_memory;
 use pulsus_model::{Fingerprint, LabelSet};
 use pulsus_promql::value::{FetchedSeries, Labels, Sample};
 
@@ -128,6 +129,11 @@ fn both(floats: Vec<FetchedSeries>, hists: Vec<FetchedSeries>) -> Vec<FetchedSer
     let mut out = Vec::with_capacity(floats.len().max(hists.len()));
     let mut floats = floats.into_iter().peekable();
     for mut hist in hists {
+        // Issue #990: a request told to stop joins no more; it goes no
+        // further than its next wait, so the part is not used.
+        if request_memory::stopped() {
+            break;
+        }
         out.extend(std::iter::from_fn(|| {
             floats.next_if(|next| next.fingerprint < hist.fingerprint)
         }));
@@ -206,6 +212,29 @@ mod tests {
             custom_values: vec![],
             counter_reset_hint: 0,
         }
+    }
+
+    /// Issue #990: a read whose request was told to stop joins no series'
+    /// floats and histograms.
+    #[tokio::test]
+    async fn a_stopped_read_joins_no_more_series() {
+        let labels = LabelSet::default();
+        let read = || {
+            let mut grouping = Grouping::default();
+            for raw in [1, 2] {
+                grouping.float(id(raw), 10, 1.0);
+                grouping.hist(hist_row(raw, 20, 3));
+            }
+            let series = grouping.finish(|_| Some(("m", &labels))).expect("series");
+            series.iter().filter(|one| one.samples.len() == 2).count()
+        };
+        let request = request_memory::Requests::default().enter("/q", "id");
+        request_memory::scope(std::sync::Arc::clone(&request), async {
+            assert_eq!(read(), 2);
+            request.stop();
+            assert_eq!(read(), 0);
+        })
+        .await;
     }
 
     /// Each kept sample as `id time value-bits`, a histogram's count after `h`.

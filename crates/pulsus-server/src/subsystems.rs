@@ -74,10 +74,11 @@ pub(crate) fn writer_router() -> Router<AppState> {
 /// tags/metrics land with their own M4 issues); `/api/profiles/v1` serves
 /// the profiles query API's catalogue methods (issue #821).
 pub(crate) fn reader_router() -> Router<AppState> {
-    crate::logs_api::router()
+    let reads = crate::logs_api::router()
         .merge(crate::prom_api::router())
         .merge(crate::traces_api::router())
-        .merge(crate::profiles_api::router())
+        .merge(crate::profiles_api::router());
+    crate::memory_limit::guard(reads).merge(crate::profiles_api::writes())
 }
 
 /// Rules API (`/api/rules/v1`). Empty until pulsus-ruler lands its handlers.

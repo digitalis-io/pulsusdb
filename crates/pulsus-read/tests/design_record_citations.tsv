@@ -56,7 +56,7 @@ docs/query-lowering.md	crates/pulsus-read/src/logql/sql.rs:1144	crates/pulsus-re
 docs/query-lowering.md	crates/pulsus-read/src/logql/sql.rs:712	crates/pulsus-read/src/logql/sql.rs	712		line	stage1	pub fn stage1(
 docs/query-lowering.md	crates/pulsus-read/src/logql/sql.rs:751	crates/pulsus-read/src/logql/sql.rs	751		line	probe	pub fn probe(
 docs/query-lowering.md	crates/pulsus-read/src/metrics/labels.rs:343	crates/pulsus-read/src/metrics/labels.rs	343		line	compile_user_regex_anchored	pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(&matcher.value))
-docs/query-lowering.md	crates/pulsus-read/src/metrics/labels.rs:737	crates/pulsus-read/src/metrics/labels.rs	737		line	compile_user_regex_anchored	let re = pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(pattern))
+docs/query-lowering.md	crates/pulsus-read/src/metrics/labels.rs:744	crates/pulsus-read/src/metrics/labels.rs	744		line	compile_user_regex_anchored	let re = pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(pattern))
 docs/query-lowering.md	crates/pulsus-read/src/metrics/re2_authority.rs:89	crates/pulsus-read/src/metrics/re2_authority.rs	89		line	re2_pattern_to_rust	let rewritten = re2_pattern_to_rust(&matcher.value);
 docs/query-lowering.md	crates/pulsus-read/src/querytext.rs:54	crates/pulsus-read/src/querytext.rs	54		prose	MAX_QUERY_TEXT_BYTES	MAX_QUERY_TEXT_BYTES
 docs/query-lowering.md	crates/pulsus-read/src/traces/exec.rs:109	crates/pulsus-read/src/traces/exec.rs	109		line	TRACE_SEARCH_MAX_BLOCK_ROWS	pub const TRACE_SEARCH_MAX_BLOCK_ROWS: u64 = 4096;
@@ -66,9 +66,9 @@ docs/query-lowering.md	crates/pulsus-read/src/traces/exec.rs:2969	crates/pulsus-
 docs/query-lowering.md	crates/pulsus-read/src/traces/exec.rs:88	crates/pulsus-read/src/traces/exec.rs	88		line	HYDRATION_BYTE_BUDGET	pub const HYDRATION_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 docs/query-lowering.md	crates/pulsus-read/src/traces/exec.rs:883	crates/pulsus-read/src/traces/exec.rs	883		line	spans_graph_sql	super::spans::graph::spans_graph_sql(&self.tenant, window, target, cap)
 docs/query-lowering.md	crates/pulsus-read/src/traces/spans/graph.rs:226	crates/pulsus-read/src/traces/spans/graph.rs	226		prose	spans_graph_sql	spans_graph_sql
-docs/query-lowering.md	crates/pulsus-server/src/logs_api/error.rs:147-157	crates/pulsus-server/src/logs_api/error.rs	147	157	line	X_CONTENT_TYPE_OPTIONS	pub(crate) fn plain_text_error(status: StatusCode, message: String) -> Response { ( status, [ (header::CONTENT_TYPE, "te
-docs/query-lowering.md	crates/pulsus-server/src/logs_api/error.rs:147-212	crates/pulsus-server/src/logs_api/error.rs	147	212	line	ClientHTTPStatusAndError	pub(crate) fn plain_text_error(status: StatusCode, message: String) -> Response { ( status, [ (header::CONTENT_TYPE, "te
-docs/query-lowering.md	crates/pulsus-server/src/logs_api/error.rs:212	crates/pulsus-server/src/logs_api/error.rs	212		line	PipelineInvalid	| ReadError::PipelineInvalid { .. }
+docs/query-lowering.md	crates/pulsus-server/src/logs_api/error.rs:157-167	crates/pulsus-server/src/logs_api/error.rs	157	167	line	X_CONTENT_TYPE_OPTIONS	pub(crate) fn plain_text_error(status: StatusCode, message: String) -> Response { ( status, [ (header::CONTENT_TYPE, "te
+docs/query-lowering.md	crates/pulsus-server/src/logs_api/error.rs:157-222	crates/pulsus-server/src/logs_api/error.rs	157	222	line	ClientHTTPStatusAndError	pub(crate) fn plain_text_error(status: StatusCode, message: String) -> Response { ( status, [ (header::CONTENT_TYPE, "te
+docs/query-lowering.md	crates/pulsus-server/src/logs_api/error.rs:222	crates/pulsus-server/src/logs_api/error.rs	222		line	PipelineInvalid	| ReadError::PipelineInvalid { .. }
 docs/query-lowering.md	crates/pulsus-server/src/traces_api/error.rs:274-281	crates/pulsus-server/src/traces_api/error.rs	274	281	line	plain_text_error	fn plain_text_error(status: StatusCode, message: String) -> Response { ( status, [(header::CONTENT_TYPE, "text/plain; ch
 docs/query-lowering.md	crates/pulsus-server/src/traces_api/error.rs:274-308	crates/pulsus-server/src/traces_api/error.rs	274	308	line	the_error_table_holds_for_every_api_error_variant	fn plain_text_error(status: StatusCode, message: String) -> Response { ( status, [(header::CONTENT_TYPE, "text/plain; ch
 docs/query-lowering.md	crates/pulsus-server/src/traces_api/error.rs:308	crates/pulsus-server/src/traces_api/error.rs	308		line	StatusCode	ApiError::NotFound => (StatusCode::NOT_FOUND, "trace not found".to_string()),
@@ -185,12 +185,12 @@ docs/query-to-sql.md	logql/predicate.rs:613	crates/pulsus-read/src/logql/predica
 docs/query-to-sql.md	logql/predicate.rs:770	crates/pulsus-read/src/logql/predicate.rs	770		prose	pattern_captures	pattern_captures
 docs/query-to-sql.md	logql/sql.rs:424	crates/pulsus-read/src/logql/sql.rs	424		prose	json_count_columns	json_count_columns
 docs/query-to-sql.md	logql/window.rs:148	crates/pulsus-read/src/logql/window.rs	148		line	MAX_CLIENT_AGG_BUCKETS	pub const MAX_CLIENT_AGG_BUCKETS: u64 = 11_000;
-docs/query-to-sql.md	logs_api/error.rs:148-153	crates/pulsus-server/src/logs_api/error.rs	148	153	line	X_CONTENT_TYPE_OPTIONS	( status, [ (header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), ],
+docs/query-to-sql.md	logs_api/error.rs:158-163	crates/pulsus-server/src/logs_api/error.rs	158	163	line	X_CONTENT_TYPE_OPTIONS	( status, [ (header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"), ],
 docs/query-to-sql.md	metrics_plan.rs:297	crates/pulsus-read/src/traces/metrics_plan.rs	297		line	plan_trace_metrics	pub fn plan_trace_metrics(
 docs/query-to-sql.md	metrics_plan.rs:538	crates/pulsus-read/src/traces/metrics_plan.rs	538		prose	pipeline	reduce
-docs/query-to-sql.md	model.rs:566	crates/pulsus-config/src/model.rs	566		line	logql_pipeline_scan_factor	pub logql_pipeline_scan_factor: u32,
-docs/query-to-sql.md	model.rs:615	crates/pulsus-config/src/model.rs	615		line	logql_read_max_memory_bytes	pub logql_read_max_memory_bytes: u64,
-docs/query-to-sql.md	model.rs:751	crates/pulsus-config/src/model.rs	751		line	logql_read_max_memory_bytes	logql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+docs/query-to-sql.md	model.rs:572	crates/pulsus-config/src/model.rs	572		line	logql_pipeline_scan_factor	pub logql_pipeline_scan_factor: u32,
+docs/query-to-sql.md	model.rs:621	crates/pulsus-config/src/model.rs	621		line	logql_read_max_memory_bytes	pub logql_read_max_memory_bytes: u64,
+docs/query-to-sql.md	model.rs:757	crates/pulsus-config/src/model.rs	757		line	logql_read_max_memory_bytes	logql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
 docs/query-to-sql.md	pipeline.rs:3432	crates/pulsus-read/src/logql/pipeline.rs	3432		line	PipelineError	Err(PipelineError::BadParserExpr(format!(
 docs/query-to-sql.md	pipeline.rs:3446	crates/pulsus-read/src/logql/pipeline.rs	3446		prose	DURATION_UNITS	DURATION_UNITS
 docs/query-to-sql.md	pipeline.rs:3666	crates/pulsus-read/src/logql/pipeline.rs	3666		line	QUERY_BYTES_SUFFIXES	const QUERY_BYTES_SUFFIXES: &[&str] = &[
@@ -231,8 +231,8 @@ docs/query-to-sql.md	post_agg.rs:858	crates/pulsus-read/src/logql/post_agg.rs	85
 docs/query-to-sql.md	post_agg.rs:983	crates/pulsus-read/src/logql/post_agg.rs	983		prose	approx_topk_instant	approx_topk_instant
 docs/query-to-sql.md	predicate.rs:468-484	crates/pulsus-read/src/logql/predicate.rs	468	484	prose	lowered_prefilter	BAD_ARGUMENTS
 docs/query-to-sql.md	predicate.rs:495	crates/pulsus-read/src/logql/predicate.rs	495		prose	CheckedFragment	line_filter
-docs/query-to-sql.md	pulsus-config/src/model.rs:544	crates/pulsus-config/src/model.rs	544		line	logql_scan_budget_bytes	pub logql_scan_budget_bytes: ByteSize,
-docs/query-to-sql.md	pulsus-config/src/model.rs:739	crates/pulsus-config/src/model.rs	739		line	logql_scan_budget_bytes	logql_scan_budget_bytes: ByteSize(50u64 * 1024 * 1024 * 1024),
+docs/query-to-sql.md	pulsus-config/src/model.rs:550	crates/pulsus-config/src/model.rs	550		line	logql_scan_budget_bytes	pub logql_scan_budget_bytes: ByteSize,
+docs/query-to-sql.md	pulsus-config/src/model.rs:745	crates/pulsus-config/src/model.rs	745		line	logql_scan_budget_bytes	logql_scan_budget_bytes: ByteSize(50u64 * 1024 * 1024 * 1024),
 docs/query-to-sql.md	pulsus-logql/src/limits.rs:96	crates/pulsus-logql/src/limits.rs	96		line	157_680_000_000_000_000	pub const MAX_QUERY_SPAN_NS: i64 = 157_680_000_000_000_000;
 docs/query-to-sql.md	pulsus-read/src/logql/plan.rs:1075	crates/pulsus-read/src/logql/plan.rs	1075		line	QueryParams	pub fn plan(expr: &Expr, params: &QueryParams, ctx: &PlanCtx<'_>) -> Result<Plan, ReadError> {
 docs/query-to-sql.md	pulsus-read/src/querytext.rs:54	crates/pulsus-read/src/querytext.rs	54		line	MAX_QUERY_TEXT_BYTES	pub const MAX_QUERY_TEXT_BYTES: u64 = 8 * 1024 * 1024;

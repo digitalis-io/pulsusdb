@@ -409,6 +409,7 @@ dependencies = [
  "hyper-util",
  "lz4_flex",
  "polonius-the-crab",
+ "pulsus-meter",
  "rustls",
  "serde",
  "serde_json",
@@ -1750,7 +1751,9 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "libc",
  "pulsus-config",
+ "pulsus-meter",
  "pulsus-testkit",
  "rcgen",
  "rustls",
@@ -1802,6 +1805,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "pulsus-meter"
+version = "0.0.0"
+dependencies = [
+ "bytes",
 ]
 
 [[package]]
@@ -1882,6 +1892,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-logql",
+ "pulsus-meter",
  "pulsus-model",
  "pulsus-profiles-wire",
  "pulsus-promql",
@@ -1916,12 +1927,14 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
  "libc",
  "pulsus-clickhouse",
+ "pulsus-meter",
  "pulsus-model",
  "rustls",
  "serde",
@@ -1989,6 +2002,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-logql",
+ "pulsus-meter",
  "pulsus-model",
  "pulsus-profiles-wire",
  "pulsus-promql",

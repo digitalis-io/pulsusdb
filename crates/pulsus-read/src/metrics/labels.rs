@@ -685,12 +685,19 @@ impl RegexCache {
         if let Some(entry) = guard.get(pattern) {
             return entry.verdict();
         }
-        let keep = guard.len() < self.capacity;
-        let entry = admit(pattern)?;
-        if keep {
-            guard.insert(pattern.to_string(), entry.clone());
+        if guard.len() >= self.capacity {
+            // This caller's alone, and freed by it.
+            drop(guard);
+            return admit(pattern)?.verdict();
         }
-        entry.verdict()
+        // The table outlives this request: it and what it keeps are no
+        // request's (issue #990).
+        pulsus_meter::outside(|| {
+            let entry = admit(pattern)?;
+            let verdict = entry.verdict();
+            guard.insert(pattern.to_string(), entry);
+            verdict
+        })
     }
 
     fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedPattern>> {
@@ -2398,6 +2405,39 @@ mod tests {
         let cap = pulsus_config::PROMQL_MAX_CACHE_SCAN_CEILING;
         assert!(scan_budget_exhausted(cap + 1, cap));
         assert!(!scan_budget_exhausted(cap, cap));
+    }
+
+    /// Issue #990: a pattern that stays in a tenant's table, and the table,
+    /// are not the request's that brought it.
+    #[test]
+    fn the_table_of_patterns_is_no_requests() {
+        let table = RegexCache::new(REGEX_CACHE_CAPACITY);
+        let meter = pulsus_meter::Meter::default();
+        for at in 0..REGEX_CACHE_CAPACITY {
+            let pattern = format!("api-(a|b|c)-{at}.*");
+            pulsus_meter::within(&meter, || drop(table.compiled(&pattern).expect("compiles")));
+        }
+        assert_eq!(table.len(), REGEX_CACHE_CAPACITY);
+        assert_eq!(meter.signed(), 0, "kept");
+        // The table is full: a further pattern is its caller's, who asks for
+        // it once for every name.
+        let name_matcher = LabelMatcher {
+            key: "__name__".to_string(),
+            op: MatchOp::Re,
+            value: "nothing_(a|b|c)_.*".to_string(),
+        };
+        pulsus_meter::within(&meter, || {
+            for at in 0..2_000 {
+                let name = format!("metric_{at}_total");
+                let matches =
+                    cached_name_matches(&table, std::slice::from_ref(&name_matcher), &name);
+                assert_eq!(matches, Ok(false));
+            }
+        });
+        assert_eq!(table.len(), REGEX_CACHE_CAPACITY);
+        assert_eq!(meter.signed(), 0, "one caller's");
+        pulsus_meter::within(&meter, || drop(table));
+        assert!(meter.signed() < 0, "the allocator counts here");
     }
 
     /// The matched-series cardinality guard still trips at the maximum

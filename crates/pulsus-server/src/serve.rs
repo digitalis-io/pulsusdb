@@ -170,6 +170,9 @@ pub async fn run(config: Config) -> ExitCode {
     // Issue #497: the retention the database states, set by the reconnect
     // loop before `pool_slot` publishes.
     let retention_slot: Arc<OnceLock<u32>> = Arc::new(OnceLock::new());
+    // Issue #990: the check of the process's memory runs before the listener
+    // takes the first request.
+    crate::memory_limit::start(config.memory_limit_bytes.map(|limit| limit.0));
     // Issue #917: the recent store, on the `all` role with `PULSUS_PEERS`
     // set and a budget above 0, built before the writer so it holds every
     // sample the writer commits; its expiry loop starts with it.
@@ -865,13 +868,13 @@ fn spawn_reconnect_loop(
                             // Issue #946: with membership on, the label
                             // cache copies its source's
                             // (`members::label_source`).
-                            Ok(c) => Arc::new(match &peers {
-                                Some(peers) => c.with_peers(
+                            Ok(cache) => Arc::new(match &peers {
+                                Some(peers) => cache.with_peers(
                                     Arc::clone(peers),
                                     config.reader.recent_request_limit_bytes.0,
                                     config.query_timeout.0,
                                 ),
-                                None => c,
+                                None => cache,
                             }),
                             Err(e) => {
                                 tracing::error!(

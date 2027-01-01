@@ -20,3 +20,7 @@ promql_rollup_statement	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PO
 # Issue #989 step 1: the reader's own peak memory on a wide `without`
 # over 4,000 listed series, at or below v0.0.19's; its own process.
 promql_without_memory	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test promql_without_memory
+# Issue #990 part 3: every read route of every signal, over stored data,
+# leaves nothing on the count of its request; and a server short of memory
+# ends the query that holds the most. Reuses this job's container.
+request_memory_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run request_memory_live -p pulsus-server --test request_memory_live

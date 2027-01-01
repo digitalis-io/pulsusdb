@@ -132,6 +132,16 @@ impl From<LogQlError> for ApiError {
     }
 }
 
+/// The answer of a log query ended for memory (issue #990), in the shape of
+/// the log API's own errors; none for another API's path.
+pub(crate) fn memory_response(path: &str, message: &str) -> Option<Response> {
+    let is_logs = |prefix| path.starts_with(prefix);
+    ["/api/logs/v1/", "/loki/api/v1/"]
+        .into_iter()
+        .any(is_logs)
+        .then(|| plain_text_error(StatusCode::UNPROCESSABLE_ENTITY, message.to_string()))
+}
+
 impl From<ReadError> for ApiError {
     fn from(e: ReadError) -> Self {
         ApiError::Read(e)
@@ -188,9 +198,9 @@ impl IntoResponse for ApiError {
 /// | `QueryTooBroad`, except the series cap `MetricSeries`: 400, bare reason (#605) | 422 |
 /// | `Clickhouse(Timeout)` | 504 |
 /// | `Clickhouse(_)` | 500 |
-fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
-    match e {
-        ReadError::Parse(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+fn read_error_parts(error: &ReadError) -> (StatusCode, String) {
+    match error {
+        ReadError::Parse(_) => (StatusCode::BAD_REQUEST, error.to_string()),
         // Issue M6-09 plan v3 delta 6: pipeline-validation failures (bad
         // regex / invalid template (#230) / bad parser expression /
         // `unwrap` outside a range aggregation) and the M6-10
@@ -212,7 +222,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         | ReadError::PipelineInvalid { .. }
         | ReadError::MetricPipelineError { .. }
         | ReadError::PipelineUnsupportedInMetric { .. } => {
-            (StatusCode::BAD_REQUEST, e.to_string())
+            (StatusCode::BAD_REQUEST, error.to_string())
         }
         // Issue #85: `NamelessSelectorUnresolvable` is a PromQL-only
         // variant (the LogQL engine never produces it), matched here for
@@ -234,16 +244,16 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         | ReadError::NamelessSelectorUnresolvable { .. }
         | ReadError::HistogramResultUnsupported
         | ReadError::RecentMemoryLimit { .. } => {
-            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
+            (StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
         }
         // M7-A5a: a histogram-decode failure is a metrics-only data-
         // integrity defect (unreachable from LogQL), 500.
         ReadError::HistogramDecode(_) | ReadError::Contract(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            (StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
         }
         ReadError::Clickhouse(ch) => match ch {
-            ChError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, e.to_string()),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            ChError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, error.to_string()),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         },
         // Issue #31: every `pulsus_promql::PromqlError` variant (parse,
         // unsupported construct, bad vector matching, histogram_quantile
@@ -255,7 +265,7 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         // request today; #32 may split it into a finer-grained mapping
         // if the PromQL API surface needs one — this keeps `ReadError`
         // matches exhaustive and correct in the meantime.
-        ReadError::Promql(_) => (StatusCode::BAD_REQUEST, e.to_string()),
+        ReadError::Promql(_) => (StatusCode::BAD_REQUEST, error.to_string()),
     }
 }
 

@@ -74,7 +74,14 @@ COPY rust-toolchain.toml rust-toolchain.toml
 # not on every application-source-only commit (the same cache-correctness
 # property rust-toolchain.toml's copy already has).
 COPY vendor vendor
-RUN cargo chef cook --release --recipe-path recipe.json
+RUN cargo chef cook --no-build --release --recipe-path recipe.json
+# The vendored ClickHouse client uses `pulsus-meter`, a crate of this
+# workspace, and `cook` has put an empty library in its place: its own source
+# comes back before the dependencies are built. What was built of the
+# workspace's empty libraries is removed after, as `cook` itself does.
+COPY crates/pulsus-meter crates/pulsus-meter
+RUN cargo build --release -p pulsus-server --bin pulsusdb \
+    && cargo clean --release --workspace
 COPY . .
 # Release version/revision stamp (issue #23): deliberately placed *after*
 # `cook` so these build-args do not bust the dependency-cook cache layer

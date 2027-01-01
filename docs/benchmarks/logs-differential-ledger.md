@@ -3709,7 +3709,7 @@ a divergence at a public surface, found while implementing the cap.
     pins alias/native identity on a short query and pins the over-cap
     rejection of that same handler directly in `stats.rs`.
   - *Over a real socket* (`axum::serve` + default hyper h1 — the exact
-    configuration `crates/pulsus-server/src/serve.rs:293,322` runs in
+    configuration `crates/pulsus-server/src/serve.rs:296,325` runs in
     production): a 65,534-byte request-target reaches the handler
     (`200`); at 65,535 bytes hyper answers **`HTTP/1.1 414 URI Too
     Long`** with `content-length: 0` and `connection: close`, before
@@ -4508,7 +4508,7 @@ often than they agree about it.
   string-escape refusals #400 Stage 1 added, through
   `LogQlError::{InvalidCharEscape, NonUtf8StringLiteral}` →
   `ApiError::LogQl` → `StatusCode::BAD_REQUEST`
-  (`crates/pulsus-server/src/logs_api/error.rs:160`) — at all 810 probed
+  (`crates/pulsus-server/src/logs_api/error.rs:170`) — at all 810 probed
   points. That is the half this issue shipped as a pin.
 
 - **The three ways to measure this and learn nothing**, each hit during

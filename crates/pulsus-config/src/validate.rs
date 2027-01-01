@@ -1278,6 +1278,13 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
     }
     // Issue #917: the peer list and the recent store.
     validate_peers(cfg)?;
+    if cfg.memory_limit_bytes.is_some_and(|limit| limit.0 == 0) {
+        return Err(value_err(
+            "memory_limit_bytes",
+            "must be at least 1; leave it out to use the machine's limit",
+            ">= 1",
+        ));
+    }
     if cfg.reader.recent_request_warn_bytes.0 == 0 {
         return Err(value_err(
             "reader.recent_request_warn_bytes",

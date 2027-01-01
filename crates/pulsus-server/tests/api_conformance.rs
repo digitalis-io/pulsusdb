@@ -2861,6 +2861,26 @@ async fn all_mode_auth_off_compat_on_full_matrix() {
     );
     assert_gzip_identity(port, "/api/v1/query", "query=up", spawn);
     assert_gzip_identity_metrics(port, spawn);
+    assert_no_request_was_miscounted(port, spawn);
+}
+
+/// Issue #990: of all requests of this spawn, none ended with memory left on
+/// its count, or with more freed for it than it allocated.
+fn assert_no_request_was_miscounted(port: u16, spawn: &str) {
+    // A tail's work ends a moment after its client has left, and the check
+    // tells the count at least every 100 ms.
+    std::thread::sleep(Duration::from_secs(2));
+    let ctx = format!("[{spawn}] miscounted requests");
+    let answer = get(port, "/metrics", &ctx);
+    let text = String::from_utf8_lossy(&answer.body);
+    let told = |name: &str| text.lines().find_map(|line| line.strip_prefix(name));
+    let miscounted = told("pulsus_memory_miscounted_requests_total ");
+    let most = told("pulsus_memory_most_miscounted_bytes ");
+    assert_eq!(
+        miscounted,
+        Some("0"),
+        "{ctx}, the furthest by {most:?} bytes"
+    );
 }
 
 // ---------------------------------------------------------------------

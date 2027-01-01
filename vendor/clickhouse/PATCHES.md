@@ -7,7 +7,7 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Ten patches across ten files**: §1
+**Eleven patches across ten files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
@@ -21,13 +21,16 @@ on the summary, issue #956) in `src/response.rs`, `src/query_summary.rs` and
 `src/query.rs` and `src/request_body.rs`, with its query cap re-exported
 from `src/lib.rs`, and §9 (`BufInsertFormatted::poll_flush_inner`, issue
 #1107) in `src/insert_formatted.rs`, and §10 (when the row cursor decodes a
-row again, issue #1120) in `src/cursors/row.rs` and `src/cursors/mod.rs`.
+row again, issue #1120) in `src/cursors/row.rs` and `src/cursors/mod.rs`, and
+§11 (whose memory a request's bytes are, and the stop of a read, issue #990)
+in `src/request_body.rs` and `src/response.rs`, with one dependency more in
+`Cargo.toml`.
 Test-support exports join them in `src/lib.rs`'s `_priv` module and are
 named in §3, §8 and §10; they are not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
 drops upstream's `examples/`, `tests/`, `benches/`, CI and toolchain files and
 their `[[example]]`/`[[test]]`/`[[bench]]` target declarations; `src/`,
-`Cargo.toml`'s dependency and feature sets, `Cargo.lock`, `README.md`,
+`Cargo.toml`'s dependency (but for §11's) and feature sets, `Cargo.lock`, `README.md`,
 `CHANGELOG.md` and both licences are upstream's. Upstream's two `#[test]`s in
 `response.rs` are untouched and still pass.
 
@@ -845,3 +848,54 @@ header. No production path calls it.
 
 **Re-vendor rule (§10):** on any `clickhouse` version bump, drop this patch if
 upstream no longer decodes the same bytes twice, nor with every block.
+
+## 11. The bytes of a request are counted for whom they were allocated, and a stopped read gets no next block
+
+`src/request_body.rs`, in `RequestBody::full` and `RequestBody::parts`;
+`src/response.rs`, in `collect_response`, `Chunks::poll_next` and
+`IncomingStream::poll_next`; and `Cargo.toml`, which depends on this
+workspace's `pulsus-meter` (issue #990). The image build therefore puts that
+crate's source in place before it builds the dependencies (`Dockerfile`).
+
+### What upstream does
+
+A statement is allocated by the caller and freed by the connection's task once
+it is sent. An answer is allocated by the connection's task and freed by the
+caller. A read goes on until its cursor is dropped.
+
+### Why that is a defect for us
+
+PulsusDB counts what each read request holds where memory is allocated and
+freed, by the request its thread works for. A statement sent would stay on the
+request's count for ever, and an answer received would be taken off a count it
+was never added to. And a request that is told to stop, because the process is
+short of memory, must take in no more rows before it is dropped.
+
+### The change
+
+- `RequestBody::full` and `RequestBody::parts` mark each part `lent`: it is
+  freed for its request, by whichever task drops it last. No byte is copied.
+- `IncomingStream` marks each frame `arrived`: it is freed for no request.
+- `collect_response` turns the response into its body for no request: the head
+  is a part of the connection's read buffer, and may be the last to hold it.
+- `Chunks::poll_next` says "not ready", as often as it is asked, once the
+  request the thread works for was told to stop. The signal has already woken
+  whoever drops the request, so no waker is kept.
+
+Outside a read request all four do what upstream does.
+
+### Gates
+
+- **Hermetic** (`pulsus-clickhouse/tests/request_memory.rs`):
+  `the_text_of_a_statement_leaves_nothing_once_it_is_sent`,
+  `a_table_sent_with_a_statement_leaves_nothing_once_it_is_sent`,
+  `the_bytes_of_an_answer_are_the_connections_and_its_rows_the_requests`,
+  `an_answer_dropped_half_way_leaves_nothing` and
+  `a_stopped_request_gets_no_rows_of_a_next_block`. The head has no test: what
+  it leaves depends on timing.
+- **Live** (`pulsus-server/tests/request_memory_live.rs`):
+  `no_route_leaves_memory_on_its_request`.
+
+**Re-vendor rule (§11):** on any `clickhouse` version bump, put the marks on
+every place where the client hands bytes to a connection or takes them from
+one, and the question on the stream every cursor reads from.

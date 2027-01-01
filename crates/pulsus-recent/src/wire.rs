@@ -19,6 +19,7 @@
 
 use std::ops::ControlFlow;
 
+use pulsus_clickhouse::request_memory;
 use pulsus_model::{Fingerprint, HistogramColumns};
 
 use crate::promql::{GatherCounts, Read, Value};
@@ -50,11 +51,11 @@ impl Request {
     pub fn reads(&self) -> Vec<Read<'_>> {
         self.reads
             .iter()
-            .map(|r| Read {
-                ids: &r.ids,
-                name_prefix: r.name_prefix,
-                lo: r.lo,
-                hi: r.hi,
+            .map(|read| Read {
+                ids: &read.ids,
+                name_prefix: read.name_prefix,
+                lo: read.lo,
+                hi: read.hi,
             })
             .collect()
     }
@@ -114,12 +115,12 @@ pub fn raw(id: Fingerprint) -> u128 {
     c.0
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
     }
-    out.push(v as u8);
+    out.push(value as u8);
 }
 
 fn put_zigzag(out: &mut Vec<u8>, v: i64) {
@@ -130,37 +131,41 @@ fn put_id(out: &mut Vec<u8>, id: Fingerprint) {
     out.extend_from_slice(&(raw(id) & LOW_MASK).to_le_bytes()[..12]);
 }
 
-fn put_hist(out: &mut Vec<u8>, h: &HistogramColumns) {
-    out.push(h.schema as u8);
-    out.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
-    put_varint(out, h.zero_count);
-    put_varint(out, h.count);
-    out.extend_from_slice(&h.sum.to_bits().to_le_bytes());
-    put_varint(out, h.pos_span_offsets.len() as u64);
-    h.pos_span_offsets
+fn put_hist(out: &mut Vec<u8>, hist: &HistogramColumns) {
+    out.push(hist.schema as u8);
+    out.extend_from_slice(&hist.zero_threshold.to_bits().to_le_bytes());
+    put_varint(out, hist.zero_count);
+    put_varint(out, hist.count);
+    out.extend_from_slice(&hist.sum.to_bits().to_le_bytes());
+    put_varint(out, hist.pos_span_offsets.len() as u64);
+    hist.pos_span_offsets
         .iter()
         .for_each(|v| put_zigzag(out, i64::from(*v)));
-    put_varint(out, h.pos_span_lengths.len() as u64);
-    h.pos_span_lengths
+    put_varint(out, hist.pos_span_lengths.len() as u64);
+    hist.pos_span_lengths
         .iter()
         .for_each(|v| put_varint(out, u64::from(*v)));
-    put_varint(out, h.pos_bucket_deltas.len() as u64);
-    h.pos_bucket_deltas.iter().for_each(|v| put_zigzag(out, *v));
-    put_varint(out, h.neg_span_offsets.len() as u64);
-    h.neg_span_offsets
+    put_varint(out, hist.pos_bucket_deltas.len() as u64);
+    hist.pos_bucket_deltas
+        .iter()
+        .for_each(|v| put_zigzag(out, *v));
+    put_varint(out, hist.neg_span_offsets.len() as u64);
+    hist.neg_span_offsets
         .iter()
         .for_each(|v| put_zigzag(out, i64::from(*v)));
-    put_varint(out, h.neg_span_lengths.len() as u64);
-    h.neg_span_lengths
+    put_varint(out, hist.neg_span_lengths.len() as u64);
+    hist.neg_span_lengths
         .iter()
         .for_each(|v| put_varint(out, u64::from(*v)));
-    put_varint(out, h.neg_bucket_deltas.len() as u64);
-    h.neg_bucket_deltas.iter().for_each(|v| put_zigzag(out, *v));
-    put_varint(out, h.custom_values.len() as u64);
-    h.custom_values
+    put_varint(out, hist.neg_bucket_deltas.len() as u64);
+    hist.neg_bucket_deltas
+        .iter()
+        .for_each(|v| put_zigzag(out, *v));
+    put_varint(out, hist.custom_values.len() as u64);
+    hist.custom_values
         .iter()
         .for_each(|v| out.extend_from_slice(&v.to_bits().to_le_bytes()));
-    out.push(h.counter_reset_hint);
+    out.push(hist.counter_reset_hint);
 }
 
 /// A cursor over a body; every read past its end is an error.
@@ -190,12 +195,12 @@ impl<'a> Cursor<'a> {
     }
 
     fn varint(&mut self) -> Result<u64, WireError> {
-        let mut v = 0u64;
+        let mut value = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.u8()?;
-            v |= u64::from(b & 0x7F) << shift;
+            value |= u64::from(b & 0x7F) << shift;
             if b & 0x80 == 0 {
-                return Ok(v);
+                return Ok(value);
             }
         }
         Err(WireError("a varint is too long"))
@@ -209,11 +214,11 @@ impl<'a> Cursor<'a> {
     /// A count of items each at least `min` bytes, checked against what is
     /// left so a bad count cannot reserve beyond the body.
     fn count(&mut self, min: usize) -> Result<usize, WireError> {
-        let n = usize::try_from(self.varint()?).map_err(|_| CUT)?;
-        if n.saturating_mul(min) > self.raw.len() - self.at {
+        let count = usize::try_from(self.varint()?).map_err(|_| CUT)?;
+        if count.saturating_mul(min) > self.raw.len() - self.at {
             return Err(CUT);
         }
-        Ok(n)
+        Ok(count)
     }
 
     fn id(&mut self, prefix: u32) -> Result<Fingerprint, WireError> {
@@ -238,28 +243,32 @@ impl<'a> Cursor<'a> {
         let zero_count = self.varint()?;
         let count = self.varint()?;
         let sum = f64::from_bits(self.u64_le()?);
-        let n = self.count(1)?;
-        let pos_span_offsets = (0..n)
+        let items = self.count(1)?;
+        let pos_span_offsets = (0..items)
             .map(|_| self.i32_zigzag())
             .collect::<Result<_, _>>()?;
-        let n = self.count(1)?;
-        let pos_span_lengths = (0..n)
+        let items = self.count(1)?;
+        let pos_span_lengths = (0..items)
             .map(|_| self.u32_varint())
             .collect::<Result<_, _>>()?;
-        let n = self.count(1)?;
-        let pos_bucket_deltas = (0..n).map(|_| self.zigzag()).collect::<Result<_, _>>()?;
-        let n = self.count(1)?;
-        let neg_span_offsets = (0..n)
+        let items = self.count(1)?;
+        let pos_bucket_deltas = (0..items)
+            .map(|_| self.zigzag())
+            .collect::<Result<_, _>>()?;
+        let items = self.count(1)?;
+        let neg_span_offsets = (0..items)
             .map(|_| self.i32_zigzag())
             .collect::<Result<_, _>>()?;
-        let n = self.count(1)?;
-        let neg_span_lengths = (0..n)
+        let items = self.count(1)?;
+        let neg_span_lengths = (0..items)
             .map(|_| self.u32_varint())
             .collect::<Result<_, _>>()?;
-        let n = self.count(1)?;
-        let neg_bucket_deltas = (0..n).map(|_| self.zigzag()).collect::<Result<_, _>>()?;
-        let n = self.count(8)?;
-        let custom_values = (0..n)
+        let items = self.count(1)?;
+        let neg_bucket_deltas = (0..items)
+            .map(|_| self.zigzag())
+            .collect::<Result<_, _>>()?;
+        let items = self.count(8)?;
+        let custom_values = (0..items)
             .map(|_| self.u64_le().map(f64::from_bits))
             .collect::<Result<_, _>>()?;
         let counter_reset_hint = self.u8()?;
@@ -297,12 +306,12 @@ pub fn encode_request(tenant: &str, allowance: u64, reads: &[Read<'_>]) -> Vec<u
     out.extend_from_slice(tenant.as_bytes());
     out.extend_from_slice(&allowance.to_le_bytes());
     put_varint(&mut out, reads.len() as u64);
-    for r in reads {
-        out.extend_from_slice(&r.name_prefix.to_le_bytes());
-        put_zigzag(&mut out, r.lo);
-        put_zigzag(&mut out, r.hi);
-        put_varint(&mut out, r.ids.len() as u64);
-        for id in r.ids {
+    for read in reads {
+        out.extend_from_slice(&read.name_prefix.to_le_bytes());
+        put_zigzag(&mut out, read.lo);
+        put_zigzag(&mut out, read.hi);
+        put_varint(&mut out, read.ids.len() as u64);
+        for id in read.ids {
             put_id(&mut out, *id);
         }
     }
@@ -311,21 +320,21 @@ pub fn encode_request(tenant: &str, allowance: u64, reads: &[Read<'_>]) -> Vec<u
 
 /// [`encode_request`]'s inverse.
 pub fn decode_request(raw: &[u8]) -> Result<Request, WireError> {
-    let mut c = Cursor { raw, at: 0 };
-    let n = c.count(1)?;
-    let tenant = std::str::from_utf8(c.bytes(n)?)
+    let mut cursor = Cursor { raw, at: 0 };
+    let count = cursor.count(1)?;
+    let tenant = std::str::from_utf8(cursor.bytes(count)?)
         .map_err(|_| WireError("the tenant is not UTF-8"))?
         .to_string();
-    let allowance = c.u64_le()?;
-    let n = c.count(7)?;
+    let allowance = cursor.u64_le()?;
+    let n = cursor.count(7)?;
     let mut reads = Vec::with_capacity(n);
     for _ in 0..n {
-        let name_prefix = u32::from_le_bytes(c.bytes(4)?.try_into().expect("4 bytes"));
-        let lo = c.zigzag()?;
-        let hi = c.zigzag()?;
-        let k = c.count(12)?;
+        let name_prefix = u32::from_le_bytes(cursor.bytes(4)?.try_into().expect("4 bytes"));
+        let lo = cursor.zigzag()?;
+        let hi = cursor.zigzag()?;
+        let k = cursor.count(12)?;
         let ids = (0..k)
-            .map(|_| c.id(name_prefix))
+            .map(|_| cursor.id(name_prefix))
             .collect::<Result<_, _>>()?;
         reads.push(WireRead {
             name_prefix,
@@ -334,7 +343,7 @@ pub fn decode_request(raw: &[u8]) -> Result<Request, WireError> {
             ids,
         });
     }
-    c.end()?;
+    cursor.end()?;
     Ok(Request {
         tenant,
         allowance,
@@ -378,12 +387,12 @@ impl AnswerEncoder {
     }
 
     /// The first section, from the gather's counts.
-    pub fn counts(&mut self, c: &GatherCounts) {
-        for i in 0..c.floats.len() {
-            put_varint(&mut self.out, c.floats[i] as u64);
-            put_varint(&mut self.out, c.hists[i] as u64);
-            put_varint(&mut self.out, c.series[i] as u64);
-            put_varint(&mut self.out, c.unrequested[i] as u64);
+    pub fn counts(&mut self, counts: &GatherCounts) {
+        for i in 0..counts.floats.len() {
+            put_varint(&mut self.out, counts.floats[i] as u64);
+            put_varint(&mut self.out, counts.hists[i] as u64);
+            put_varint(&mut self.out, counts.series[i] as u64);
+            put_varint(&mut self.out, counts.unrequested[i] as u64);
         }
     }
 
@@ -399,27 +408,27 @@ impl AnswerEncoder {
         &mut self,
         read: usize,
         id: Fingerprint,
-        t: i64,
-        v: Value<'_>,
+        unix_milli: i64,
+        value: Value<'_>,
     ) -> ControlFlow<()> {
         if self.series != Some((read, id)) {
             self.flush();
             self.series = Some((read, id));
         }
-        match v {
+        match value {
             Value::Float(bits) => {
-                let (n, buf, prev) = &mut self.floats;
-                put_zigzag(buf, t.wrapping_sub(*prev));
+                let (count, buf, prev) = &mut self.floats;
+                put_zigzag(buf, unix_milli.wrapping_sub(*prev));
                 buf.extend_from_slice(&bits.to_le_bytes());
-                *prev = t;
-                *n += 1;
+                *prev = unix_milli;
+                *count += 1;
             }
             Value::Hist(h) => {
-                let (n, buf, prev) = &mut self.hists;
-                put_zigzag(buf, t.wrapping_sub(*prev));
+                let (count, buf, prev) = &mut self.hists;
+                put_zigzag(buf, unix_milli.wrapping_sub(*prev));
                 put_hist(buf, h);
-                *prev = t;
-                *n += 1;
+                *prev = unix_milli;
+                *count += 1;
             }
         }
         ControlFlow::Continue(())
@@ -453,10 +462,10 @@ pub fn decode_answer(
     prefixes: &[u32],
     sink: &mut dyn AnswerSink,
 ) -> Result<AnswerStatus, WireError> {
-    let mut c = Cursor { raw, at: 0 };
-    match c.u8()? {
+    let mut cursor = Cursor { raw, at: 0 };
+    match cursor.u8()? {
         INCOMPLETE => {
-            c.end()?;
+            cursor.end()?;
             return Ok(AnswerStatus::Incomplete);
         }
         COMPLETE => {}
@@ -466,20 +475,20 @@ pub fn decode_answer(
     for _ in prefixes {
         let as_usize = |v: u64| usize::try_from(v).map_err(|_| CUT);
         counts.push(ReadCounts {
-            floats: as_usize(c.varint()?)?,
-            hists: as_usize(c.varint()?)?,
-            series: as_usize(c.varint()?)?,
-            unrequested: as_usize(c.varint()?)?,
+            floats: as_usize(cursor.varint()?)?,
+            hists: as_usize(cursor.varint()?)?,
+            series: as_usize(cursor.varint()?)?,
+            unrequested: as_usize(cursor.varint()?)?,
         });
     }
     // Every float takes at least 9 bytes, every histogram 28, every id 12:
     // counts past what is left are refused before the caller reserves.
-    let left = raw.len() - c.at;
-    let least = counts.iter().fold(0usize, |acc, k| {
-        acc.saturating_add(k.floats.saturating_mul(9))
-            .saturating_add(k.hists.saturating_mul(28))
-            .saturating_add(k.series.saturating_mul(14))
-            .saturating_add(k.unrequested.saturating_mul(12))
+    let left = raw.len() - cursor.at;
+    let least = counts.iter().fold(0usize, |acc, count| {
+        acc.saturating_add(count.floats.saturating_mul(9))
+            .saturating_add(count.hists.saturating_mul(28))
+            .saturating_add(count.series.saturating_mul(14))
+            .saturating_add(count.unrequested.saturating_mul(12))
     });
     if least > left {
         return Err(CUT);
@@ -489,31 +498,34 @@ pub fn decode_answer(
     }
     for (i, (k, prefix)) in counts.iter().zip(prefixes).enumerate() {
         for _ in 0..k.unrequested {
-            sink.unrequested(i, c.id(*prefix)?);
+            sink.unrequested(i, cursor.id(*prefix)?);
         }
     }
-    for (i, (k, prefix)) in counts.iter().zip(prefixes).enumerate() {
+    for (i, (count, prefix)) in counts.iter().zip(prefixes).enumerate() {
         let (mut floats, mut hists) = (0usize, 0usize);
-        for _ in 0..k.series {
-            let id = c.id(*prefix)?;
-            let mut t = 0i64;
-            for _ in 0..c.count(9)? {
-                t = t.wrapping_add(c.zigzag()?);
-                sink.float(i, id, t, c.u64_le()?);
+        for _ in 0..count.series {
+            if request_memory::stopped() {
+                return Ok(AnswerStatus::Declined);
+            }
+            let id = cursor.id(*prefix)?;
+            let mut unix_milli = 0i64;
+            for _ in 0..cursor.count(9)? {
+                unix_milli = unix_milli.wrapping_add(cursor.zigzag()?);
+                sink.float(i, id, unix_milli, cursor.u64_le()?);
                 floats += 1;
             }
             let mut t = 0i64;
-            for _ in 0..c.count(28)? {
-                t = t.wrapping_add(c.zigzag()?);
-                sink.hist(i, id, t, c.hist()?);
+            for _ in 0..cursor.count(28)? {
+                t = t.wrapping_add(cursor.zigzag()?);
+                sink.hist(i, id, t, cursor.hist()?);
                 hists += 1;
             }
         }
-        if (floats, hists) != (k.floats, k.hists) {
+        if (floats, hists) != (count.floats, count.hists) {
             return Err(WireError("the rows differ from the counts"));
         }
     }
-    c.end()?;
+    cursor.end()?;
     Ok(AnswerStatus::Complete)
 }
 
@@ -554,12 +566,17 @@ pub fn gunzip_reserved(
         .ok_or(BAD)?;
     let size = u64::from(u32::from_le_bytes(trailer));
     let held = reserve.take(size).ok_or(PAST_LIMIT)?;
-    let n = usize::try_from(size).map_err(|_| PAST_LIMIT)?;
-    let mut out = vec![0u8; n];
+    let size_bytes = usize::try_from(size).map_err(|_| PAST_LIMIT)?;
+    let mut out = vec![0u8; size_bytes];
     let mut decoder = flate2::bufread::GzDecoder::new(body);
     let mut filled = 0;
-    while filled < n {
-        match decoder.read(&mut out[filled..]) {
+    while filled < size_bytes {
+        // Issue #990: a request told to stop does not unzip the rest.
+        if request_memory::stopped() {
+            return Err(PAST_LIMIT);
+        }
+        let end = size_bytes.min(filled + PIECE_BYTES as usize);
+        match decoder.read(&mut out[filled..end]) {
             Ok(0) => return Err(BAD),
             Ok(k) => filled += k,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -588,15 +605,26 @@ thread_local! {
     static UNZIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// What [`gunzip`] unzips between two looks at the stop signal.
+const PIECE_BYTES: u64 = 1 << 20;
+
 /// `body` gunzipped; more than `limit` bytes out is [`PAST_LIMIT`].
 pub fn gunzip(body: &[u8], limit: u64) -> Result<Vec<u8>, WireError> {
     use std::io::Read as _;
     let mut out = Vec::new();
-    let read = flate2::read::GzDecoder::new(body)
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut out);
-    #[cfg(test)]
-    UNZIPPED.with(|u| u.set(out.len() as u64));
+    let mut decoder = flate2::read::GzDecoder::new(body).take(limit.saturating_add(1));
+    // A piece at a time, so a request told to stop does not unzip the rest.
+    let read = loop {
+        let read = decoder.by_ref().take(PIECE_BYTES).read_to_end(&mut out);
+        #[cfg(test)]
+        UNZIPPED.with(|unzipped| unzipped.set(out.len() as u64));
+        match read {
+            Ok(0) => break Ok(()),
+            Ok(_) if request_memory::stopped() => return Err(PAST_LIMIT),
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+    };
     read.map_err(|_| WireError("not gzip"))?;
     if out.len() as u64 > limit {
         return Err(PAST_LIMIT);
@@ -621,24 +649,27 @@ mod tests {
         custom_values: Vec<u64>,
     }
 
-    fn hist_bits(h: &HistogramColumns) -> HistBits {
+    fn hist_bits(hist: &HistogramColumns) -> HistBits {
         HistBits {
             scalars: (
-                h.schema,
-                h.zero_threshold.to_bits(),
-                h.zero_count,
-                h.count,
-                h.sum.to_bits(),
-                h.counter_reset_hint,
+                hist.schema,
+                hist.zero_threshold.to_bits(),
+                hist.zero_count,
+                hist.count,
+                hist.sum.to_bits(),
+                hist.counter_reset_hint,
             ),
             spans: (
-                h.pos_span_offsets.clone(),
-                h.pos_span_lengths.clone(),
-                h.neg_span_offsets.clone(),
-                h.neg_span_lengths.clone(),
+                hist.pos_span_offsets.clone(),
+                hist.pos_span_lengths.clone(),
+                hist.neg_span_offsets.clone(),
+                hist.neg_span_lengths.clone(),
             ),
-            deltas: (h.pos_bucket_deltas.clone(), h.neg_bucket_deltas.clone()),
-            custom_values: h.custom_values.iter().map(|v| v.to_bits()).collect(),
+            deltas: (
+                hist.pos_bucket_deltas.clone(),
+                hist.neg_bucket_deltas.clone(),
+            ),
+            custom_values: hist.custom_values.iter().map(|v| v.to_bits()).collect(),
         }
     }
 
@@ -689,25 +720,25 @@ mod tests {
     /// float by its bits; a body cut by one byte does not decode.
     #[test]
     fn the_wire_round_trips_and_a_cut_body_does_not_decode() {
-        let (p, q, r) = (0xDEAD_BEEF_u32, 7u32, u32::MAX);
-        let one = [fp(q, 5)];
-        let three = [fp(r, 1), fp(r, 1 << 95), fp(r, (1 << 96) - 1)];
+        let (first, second, third) = (0xDEAD_BEEF_u32, 7u32, u32::MAX);
+        let one = [fp(second, 5)];
+        let three = [fp(third, 1), fp(third, 1 << 95), fp(third, (1 << 96) - 1)];
         let reads = [
             Read {
                 ids: &[],
-                name_prefix: p,
+                name_prefix: first,
                 lo: -5,
                 hi: i64::MAX,
             },
             Read {
                 ids: &one,
-                name_prefix: q,
+                name_prefix: second,
                 lo: i64::MIN,
                 hi: 0,
             },
             Read {
                 ids: &three,
-                name_prefix: r,
+                name_prefix: third,
                 lo: 1_700_000_000_000,
                 hi: 1_700_000_900_000,
             },
@@ -718,11 +749,11 @@ mod tests {
             allowance: 33_554_432,
             reads: reads
                 .iter()
-                .map(|r| WireRead {
-                    name_prefix: r.name_prefix,
-                    lo: r.lo,
-                    hi: r.hi,
-                    ids: r.ids.to_vec(),
+                .map(|read| WireRead {
+                    name_prefix: read.name_prefix,
+                    lo: read.lo,
+                    hi: read.hi,
+                    ids: read.ids.to_vec(),
                 })
                 .collect(),
         };
@@ -732,8 +763,8 @@ mod tests {
         // An answer over the three reads: read 1 holds one float series
         // and two unrequested ids; read 2 one series with floats and the
         // full histogram.
-        let h = full_hist();
-        let prefixes = [p, q, r];
+        let hist = full_hist();
+        let prefixes = [first, second, third];
         let mut enc = AnswerEncoder::new();
         enc.counts(&GatherCounts {
             floats: vec![0, 2, 1],
@@ -743,18 +774,18 @@ mod tests {
             unrequested: vec![0, 2, 0],
             unlisted: vec![0, 0, 0],
         });
-        let _ = enc.unrequested(1, fp(q, 9));
-        let _ = enc.unrequested(1, fp(q, (1 << 96) - 2));
+        let _ = enc.unrequested(1, fp(second, 9));
+        let _ = enc.unrequested(1, fp(second, (1 << 96) - 2));
         let nan = 0x7FF8_0000_0000_0001u64;
-        let _ = enc.sample(1, fp(q, 5), -10, Value::Float(nan));
-        let _ = enc.sample(1, fp(q, 5), 20, Value::Float((-0.0f64).to_bits()));
+        let _ = enc.sample(1, fp(second, 5), -10, Value::Float(nan));
+        let _ = enc.sample(1, fp(second, 5), 20, Value::Float((-0.0f64).to_bits()));
         let _ = enc.sample(
             2,
-            fp(r, 1 << 95),
+            fp(third, 1 << 95),
             1_700_000_000_001,
             Value::Float(3.5f64.to_bits()),
         );
-        let _ = enc.sample(2, fp(r, 1 << 95), 1_700_000_000_001, Value::Hist(&h));
+        let _ = enc.sample(2, fp(third, 1 << 95), 1_700_000_000_001, Value::Hist(&hist));
         let raw = enc.finish();
         let mut got = Got::default();
         assert_eq!(
@@ -771,13 +802,13 @@ mod tests {
             got,
             Got {
                 counts: vec![rc(0, 0, 0, 0), rc(2, 0, 1, 2), rc(1, 1, 1, 0)],
-                unrequested: vec![(1, fp(q, 9)), (1, fp(q, (1 << 96) - 2))],
+                unrequested: vec![(1, fp(second, 9)), (1, fp(second, (1 << 96) - 2))],
                 floats: vec![
-                    (1, fp(q, 5), -10, nan),
-                    (1, fp(q, 5), 20, (-0.0f64).to_bits()),
-                    (2, fp(r, 1 << 95), 1_700_000_000_001, 3.5f64.to_bits()),
+                    (1, fp(second, 5), -10, nan),
+                    (1, fp(second, 5), 20, (-0.0f64).to_bits()),
+                    (2, fp(third, 1 << 95), 1_700_000_000_001, 3.5f64.to_bits()),
                 ],
-                hists: vec![(2, fp(r, 1 << 95), 1_700_000_000_001, hist_bits(&h))],
+                hists: vec![(2, fp(third, 1 << 95), 1_700_000_000_001, hist_bits(&hist))],
             }
         );
         assert!(decode_answer(&raw[..raw.len() - 1], &prefixes, &mut Got::default()).is_err());
@@ -814,5 +845,35 @@ mod tests {
             unzipped <= 1_025,
             "{unzipped} bytes unzipped before the refusal, past the 1,024-byte limit"
         );
+    }
+
+    /// Issue #990: a request told to stop unzips one piece of an answer and
+    /// copies none of its series.
+    #[tokio::test]
+    async fn a_stopped_request_does_not_take_in_an_answer() {
+        use pulsus_clickhouse::request_memory::Requests;
+        let request = Requests::default().enter("/q", "id");
+        request.stop();
+        let zipped = gzip(&vec![0u8; 8 << 20]);
+        let mut raw = vec![COMPLETE];
+        for count in [1u8, 0, 1, 0] {
+            raw.push(count);
+        }
+        raw.extend([0; 40]);
+        let mut got = Got::default();
+        request_memory::scope(request, async {
+            assert!(gunzip(&zipped, 64 << 20).is_err());
+            let unzipped = UNZIPPED.with(std::cell::Cell::get);
+            assert!(unzipped <= PIECE_BYTES, "{unzipped} bytes unzipped");
+            let pool = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let reserve = crate::peer::Reserve::new(pool, u64::MAX, u64::MAX);
+            assert!(gunzip_reserved(&zipped, &reserve).is_err());
+            assert_eq!(
+                decode_answer(&raw, &[1], &mut got),
+                Ok(AnswerStatus::Declined)
+            );
+        })
+        .await;
+        assert_eq!(gunzip(&zipped, 64 << 20).map(|out| out.len()), Ok(8 << 20));
     }
 }

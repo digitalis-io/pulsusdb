@@ -27,7 +27,7 @@
 mod detected;
 mod encode;
 mod engine;
-mod error;
+pub(crate) mod error;
 mod handlers;
 pub(crate) mod params;
 mod patterns;
@@ -1870,12 +1870,12 @@ mod tests {
         ];
         for &(path, base) in routes {
             let build = |start: &str, end: &str| {
-                let q = if base.is_empty() {
+                let with_base = if base.is_empty() {
                     format!("start={start}&end={end}")
                 } else {
                     format!("{base}&start={start}&end={end}")
                 };
-                uri(path, &q)
+                uri(path, &with_base)
             };
             let (secs_status, secs_body) = routed(router(), get_req(&build(START_S, END_S))).await;
             let (nanos_status, nanos_body) =
@@ -2028,12 +2028,12 @@ mod tests {
             (DETECTED_FIELD_VALUES, SELECTOR_QUERY),
         ];
         for &(path, base) in bounded {
-            let q = if base.is_empty() {
+            let with_base = if base.is_empty() {
                 "since=bogus".to_string()
             } else {
                 format!("{base}&since=bogus")
             };
-            let (status, body) = routed(router(), get_req(&uri(path, &q))).await;
+            let (status, body) = routed(router(), get_req(&uri(path, &with_base))).await;
             let text = String::from_utf8_lossy(&body).into_owned();
             assert_eq!(
                 status,
