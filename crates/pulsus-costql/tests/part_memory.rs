@@ -335,7 +335,7 @@ fn memory_of_a_file() {
     // The same where the levels stand without their length, as they may in
     // pages of version 1: 1,024 bits. Read as a length, the first of them
     // lead to a list of none.
-    let mut levels = vec![0; 128];
+    let mut levels = [0; 128];
     levels[..8].copy_from_slice(&[0, 0, 0, 0, 0x80, 1, 1, 0]);
     let lengths = [&levels[..], &[0x80, 1, 1], &many, &[0, 0, 0]].concat();
     let size = lengths.len() as i64;
