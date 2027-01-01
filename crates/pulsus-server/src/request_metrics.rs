@@ -132,7 +132,10 @@ pub(crate) const ROUTE_TEMPLATES: &[&str] = &[
     "/api/traces/v1/trace/{traceId}/json",
     "/api/traces/{traceId}",
     "/api/traces/{traceId}/json",
+    "/api/v1/cost/imports/{import_id}",
+    "/api/v1/cost/imports/{import_id}/parts/{part}",
     "/api/v1/cost/sources",
+    "/api/v1/cost/sources/{source_id}/imports",
     "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
     "/api/v1/label/{name}/values",
     "/api/v1/labels",
@@ -343,7 +346,7 @@ impl RouteCells {
         // status never takes two cells.
         for cell in &self.statuses {
             match cell.code.load(Relaxed) {
-                c if c == status => {
+                held if held == status => {
                     cell.count.fetch_add(1, Relaxed);
                     return;
                 }
@@ -352,7 +355,7 @@ impl RouteCells {
                         cell.count.fetch_add(1, Relaxed);
                         return;
                     }
-                    Err(c) if c == status => {
+                    Err(held) if held == status => {
                         cell.count.fetch_add(1, Relaxed);
                         return;
                     }
@@ -670,7 +673,7 @@ mod tests {
             ROUTE_TEMPLATES.windows(2).all(|w| w[0] < w[1]),
             "{ROUTE_TEMPLATES:?}"
         );
-        assert_eq!(ROUTE_TEMPLATES.len(), 151);
+        assert_eq!(ROUTE_TEMPLATES.len(), 154);
         assert!(
             ROUTE_TEMPLATES
                 .iter()

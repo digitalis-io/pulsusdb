@@ -7,7 +7,7 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Eleven patches across ten files**: §1
+**Twelve patches across ten files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
@@ -24,7 +24,8 @@ from `src/lib.rs`, and §9 (`BufInsertFormatted::poll_flush_inner`, issue
 row again, issue #1120) in `src/cursors/row.rs` and `src/cursors/mod.rs`, and
 §11 (whose memory a request's bytes are, and the stop of a read, issue #990)
 in `src/request_body.rs` and `src/response.rs`, with one dependency more in
-`Cargo.toml`.
+`Cargo.toml`, and §12 (an `Int256` against a 256-bit `Decimal`, issue #1043)
+in `src/rowbinary/validation.rs`.
 Test-support exports join them in `src/lib.rs`'s `_priv` module and are
 named in §3, §8 and §10; they are not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
@@ -899,3 +900,32 @@ Outside a read request all four do what upstream does.
 **Re-vendor rule (§11):** on any `clickhouse` version bump, put the marks on
 every place where the client hands bytes to a connection or takes them from
 one, and the question on the stream every cursor reads from.
+
+## 12. `validate_impl` accepts an `Int256` against a 256-bit `Decimal` column
+
+`src/rowbinary/validation.rs`, in the `SerdeType::Bytes(int256::BYTE_LEN)` arm
+(issue #1043).
+
+### What upstream does
+
+A decimal column is written and read as the signed whole number of its width,
+and the check of the types accepts an `i32`, an `i64` and an `i128` against
+`Decimal32`, `Decimal64` and `Decimal128`. For `Decimal256` it has no arm, so
+an `Int256` is refused although its 32 bytes are the column's own.
+
+### Why that is a defect for us
+
+CostQL's sums are `Decimal(76, 12)`, and the row of a part holds one a
+currency.
+
+### The change
+
+The arm of `Int256` and `UInt256` takes `Decimal256` as well.
+
+### Gates
+
+- **Live** (`pulsus-server/tests/costql_imports_live.rs`):
+  `a_delivery_arrives`, which writes and reads such a column.
+
+**Re-vendor rule (§12):** on any `clickhouse` version bump, drop this patch if
+upstream accepts a 32-byte whole number against `Decimal256`.

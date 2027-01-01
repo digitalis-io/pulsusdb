@@ -635,7 +635,13 @@ fn validate_impl<'serde, 'caller, R: Row>(
         }
         // Serde's data model doesn't have `(u)int256` so instead we just try to deserialize `[u8; 32]`
         SerdeType::Bytes(int256::BYTE_LEN)
-            if data_type == &DataTypeNode::Int256 || data_type == &DataTypeNode::UInt256 =>
+            if data_type == &DataTypeNode::Int256
+                || data_type == &DataTypeNode::UInt256
+                // PATCHES.md §12.
+                || matches!(
+                    data_type,
+                    DataTypeNode::Decimal(_, _, DecimalType::Decimal256)
+                ) =>
         {
             Ok(None)
         }

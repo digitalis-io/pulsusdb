@@ -1,15 +1,22 @@
 //! The cost API (issue #1043, docs/api.md): a bill source and its manifests
-//! are registered and listed. Mounted where the writer is.
+//! are registered and listed, and a bill arrives in parts. Mounted where the
+//! writer is.
 //!
-//! Every handler takes a [`request::CostRequest`], which is where the login
-//! is asked for: these routes stand outside the login layer, so that a
+//! Every handler takes a [`request::CostCaller`] or the
+//! [`request::CostRequest`] it is part of, which is where the login is asked
+//! for: these routes stand outside the login layer, so that a
 //! method a path does not have is answered `405` first.
 
+mod imports;
 mod request;
 mod sources;
 
-use axum::Router;
-use axum::routing::{get, put};
+use std::sync::Arc;
+
+use axum::routing::{get, post, put};
+use axum::{Extension, Router};
+use pulsus_config::Config;
+use pulsus_write::ingest::costql::Intake;
 
 use crate::app::AppState;
 
@@ -24,6 +31,22 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
             put(sources::register_manifest),
         )
+        .route(
+            "/api/v1/cost/sources/{source_id}/imports",
+            post(imports::create),
+        )
+        .route("/api/v1/cost/imports/{import_id}", get(imports::show))
+}
+
+/// The one cost route without a request deadline: a part may take longer to
+/// arrive. Its own limits are the intake's.
+pub(crate) fn upload_router(config: &Config) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/v1/cost/imports/{import_id}/parts/{part}",
+            put(imports::send_part),
+        )
+        .layer(Extension(Arc::new(Intake::new(config))))
 }
 
 #[cfg(test)]
@@ -36,6 +59,11 @@ mod tests {
     const SOURCES: &str = "/api/v1/cost/sources";
     const MANIFEST: &str = "/api/v1/cost/sources/gcp-main/manifests/1";
     const NOT_UTF8: &str = "/api/v1/cost/sources/%FF/manifests/1";
+    const IMPORTS: &str = "/api/v1/cost/sources/gcp-main/imports";
+    const IMPORT: &str = "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1";
+    const PART: &str = "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1/parts/1";
+    const PART_SHA256: &str = "x-pulsus-part-sha256";
+    const SHA256: &str = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e";
     /// `alice:hunter2`.
     const LOGIN: (&str, &str) = ("authorization", "Basic YWxpY2U6aHVudGVyMg==");
 
@@ -101,6 +129,9 @@ mod tests {
         for (method, path, allow) in [
             ("DELETE", SOURCES, "GET,HEAD,POST"),
             ("GET", MANIFEST, "PUT"),
+            ("GET", IMPORTS, "POST"),
+            ("POST", PART, "PUT"),
+            ("POST", IMPORT, "GET,HEAD"),
         ] {
             let answer = ask(method, path, &[], String::new()).await;
             let ctx = format!("{method} {path}");
@@ -115,6 +146,10 @@ mod tests {
             ("GET", SOURCES, &[]),
             ("PUT", MANIFEST, &[]),
             ("POST", SOURCES, &[explain_only]),
+            ("POST", IMPORTS, &[]),
+            ("PUT", PART, &[]),
+            ("PUT", PART, &[explain_only]),
+            ("GET", IMPORT, &[]),
             ("GET", "/api/v1/cost/nothing", &[]),
         ] {
             let answer = ask(method, path, headers, String::new()).await;
@@ -128,6 +163,9 @@ mod tests {
         let source = r#"{"source_id":"gcp-main","account_scope":["a"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24}}"#;
         let padded = |size: usize| format!("{source}{}", " ".repeat(size - source.len()));
         let tenant_error = envelope("invalid X-Scope-OrgID");
+        let hash_error = envelope("X-Pulsus-Part-SHA256: must be 64 lowercase hex digits");
+        let upper_case = SHA256.to_uppercase();
+        let explained = |path: &str| format!("X-Pulsus-Explain: only is not supported on {path}");
         let twice = [LOGIN, ("x-scope-orgid", "t1"), ("x-scope-orgid", "t2")];
         for (method, path, headers, body, status, text) in [
             (
@@ -161,7 +199,7 @@ mod tests {
                 &twice,
                 padded((1 << 20) + 1),
                 400,
-                tenant_error,
+                tenant_error.clone(),
             ),
             (
                 "POST",
@@ -204,6 +242,96 @@ mod tests {
                 400,
                 envelope("body: must be a JSON object"),
             ),
+            // Of two refusals, the route's own mode before the tenant.
+            (
+                "POST",
+                IMPORTS,
+                &[LOGIN, explain_only, ("x-scope-orgid", "")],
+                String::new(),
+                400,
+                explained("/api/v1/cost/sources/{source_id}/imports"),
+            ),
+            (
+                "PUT",
+                PART,
+                &[LOGIN, explain_only, ("x-scope-orgid", "")],
+                String::new(),
+                400,
+                explained("/api/v1/cost/imports/{import_id}/parts/{part}"),
+            ),
+            (
+                "GET",
+                IMPORT,
+                &[LOGIN, explain_only, ("x-scope-orgid", "")],
+                String::new(),
+                400,
+                explained("/api/v1/cost/imports/{import_id}"),
+            ),
+            (
+                "GET",
+                IMPORT,
+                &twice,
+                String::new(),
+                400,
+                tenant_error.clone(),
+            ),
+            (
+                "POST",
+                IMPORTS,
+                &[LOGIN],
+                padded((1 << 20) + 1),
+                413,
+                envelope("the body is over 1 MiB"),
+            ),
+            (
+                "POST",
+                IMPORTS,
+                &[LOGIN],
+                "{}".to_owned(),
+                400,
+                envelope("delivery_id: is required"),
+            ),
+            // A part's header: after the tenant, before the database.
+            (
+                "PUT",
+                PART,
+                &[LOGIN, ("x-scope-orgid", "")],
+                String::new(),
+                400,
+                tenant_error.clone(),
+            ),
+            (
+                "PUT",
+                PART,
+                &[LOGIN],
+                String::new(),
+                400,
+                hash_error.clone(),
+            ),
+            (
+                "PUT",
+                PART,
+                &[LOGIN, (PART_SHA256, SHA256), (PART_SHA256, SHA256)],
+                String::new(),
+                400,
+                hash_error.clone(),
+            ),
+            (
+                "PUT",
+                PART,
+                &[LOGIN, (PART_SHA256, &upper_case)],
+                String::new(),
+                400,
+                hash_error.clone(),
+            ),
+            (
+                "PUT",
+                PART,
+                &[LOGIN, (PART_SHA256, &SHA256[1..])],
+                String::new(),
+                400,
+                hash_error,
+            ),
         ] {
             let answer = ask(method, path, headers, body).await;
             let ctx = format!("{method} {path} {headers:?}");
@@ -214,6 +342,13 @@ mod tests {
         // Of 1 MiB exactly, the body passes: only the database is missing.
         let answer = ask("POST", SOURCES, &[LOGIN], padded(1 << 20)).await;
         assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // And so it is for a `GET` and for a part whose header is good.
+        for (method, path) in [("GET", IMPORT), ("PUT", PART)] {
+            let headers = [LOGIN, (PART_SHA256, SHA256)];
+            let answer = ask(method, path, &headers, String::new()).await;
+            assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
 
         let answer = ask("GET", "/api/v1/cost/nothing", &[LOGIN], String::new()).await;
         assert_eq!(answer.status, StatusCode::NOT_FOUND);

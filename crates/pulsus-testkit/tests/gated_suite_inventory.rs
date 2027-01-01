@@ -108,8 +108,8 @@ fn test_binaries() -> Vec<PathBuf> {
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue; // a crate with no integration tests
         };
-        for f in files {
-            let path = f.expect("test dir entry").path();
+        for entry in files {
+            let path = entry.expect("test dir entry").path();
             if path.extension().is_some_and(|e| e == "rs") {
                 out.push(path);
             }
@@ -190,9 +190,9 @@ fn no_test_binary_contains_the_exact_gate_read_spelling() {
 fn at_least_the_migrated_population_still_mentions_the_testkit() {
     let migrated: Vec<String> = test_binaries()
         .into_iter()
-        .filter(|p| {
-            std::fs::read_to_string(p)
-                .unwrap_or_else(|e| panic!("read {p:?}: {e}"))
+        .filter(|path| {
+            std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("read {path:?}: {e}"))
                 .contains("pulsus_testkit::")
         })
         .map(|p| rel(&p))
@@ -228,6 +228,12 @@ fn at_least_the_migrated_population_still_mentions_the_testkit() {
 /// becoming a list that only ever grows — an entry whose suite has since
 /// been wired up, or has been deleted, fails.
 const DELIBERATELY_UNWIRED: &[(&str, &str)] = &[
+    (
+        "costql_part_alloc",
+        "issue #1043, run by hand with the release build: it stores a bill of a million \
+         lines, for the memory that takes. No job with a ClickHouse builds a release, and a \
+         debug build takes many times as long.",
+    ),
     (
         "promql_recent_gate",
         "issue #917's gate before merge, one ignored test run by hand: it loads 211,541 \
@@ -395,9 +401,11 @@ fn pulsus_testkit_ci_suite_lists() -> String {
     paths.sort();
     assert!(!paths.is_empty(), "no suite list in {dir:?}");
     let mut text = String::new();
-    for p in paths {
+    for path in paths {
         text.push('\n');
-        text.push_str(&std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {p:?}: {e}")));
+        text.push_str(
+            &std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}")),
+        );
     }
     text
 }
@@ -664,9 +672,9 @@ fn no_test_source_reads_an_endpoint_variable_directly() {
 
     for path in &sources {
         let src = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
-        let n = src.matches("pulsus_testkit::live_endpoint(").count();
-        call_sites += n;
-        if n > 0 {
+        let count = src.matches("pulsus_testkit::live_endpoint(").count();
+        call_sites += count;
+        if count > 0 {
             call_files += 1;
         }
         for (line, var) in direct_pulsusdb_reads(&src) {

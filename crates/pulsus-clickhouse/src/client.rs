@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use clickhouse::query::{ExternalTable, NoTables, Tables};
 use futures::{Stream, StreamExt};
 
@@ -81,6 +82,94 @@ impl InsertPhase {
                 InsertPhase::BeforeSend
             }
             _ => InsertPhase::MayHaveSent,
+        }
+    }
+}
+
+/// What is given in place of an insert's next chunk when the insert must not
+/// be finished ([`ChClient::insert_row_binary`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrokenOff;
+
+/// How [`ChClient::insert_row_binary`] ended without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowBinaryInsert {
+    Stored,
+    /// The caller broke it off; ClickHouse stored nothing of it.
+    BrokenOff,
+}
+
+/// One insert on its leased connection: sent once, in two phases under one
+/// deadline.
+struct InsertAttempt<'c> {
+    conn: PooledConn<'c>,
+    settings: QuerySettings,
+    /// ONE client-side deadline over the whole create/write/end sequence,
+    /// awaited in its two phases against the same instant: `timeout_at`
+    /// shares the deadline, so the two waits cannot add up to more than
+    /// `timeout`, and the phase the deadline fires in is the phase whose wait
+    /// returned it. A single wait over the whole sequence cannot say that,
+    /// and classifying a deadline that fired during the metadata read as
+    /// post-send costs a caller the pre-send retry it was entitled to.
+    deadline: tokio::time::Instant,
+    timeout: Duration,
+}
+
+impl InsertAttempt<'_> {
+    fn client(&self) -> &clickhouse::Client {
+        self.conn.client()
+    }
+
+    fn timed_out(&self) -> ChError {
+        ChError::Timeout(format!("insert_block exceeded {:?}", self.timeout))
+    }
+
+    /// Phase one, acquisition. None of the block has been sent while this
+    /// runs, so every ending here — the server's own exception and the
+    /// deadline alike — is `BeforeSend`.
+    async fn before_send<T>(
+        &self,
+        acquire: impl Future<Output = Result<T, clickhouse::error::Error>>,
+    ) -> Result<T, (InsertPhase, ChError)> {
+        match tokio::time::timeout_at(self.deadline, acquire).await {
+            Ok(acquired) => {
+                acquired.map_err(|failure| (InsertPhase::BeforeSend, ChError::from(failure)))
+            }
+            Err(_elapsed) => Err((InsertPhase::BeforeSend, self.timed_out())),
+        }
+    }
+
+    /// Phase two, write and end: from the first `write` the request is open
+    /// and the client flushes on its own buffer threshold, so anything from
+    /// here on may already be on the wire — every ending is `MayHaveSent`,
+    /// the deadline included, but for a connection that was never made
+    /// (`InsertPhase::of_send`).
+    async fn send<T>(
+        &self,
+        send: impl Future<Output = Result<T, clickhouse::error::Error>>,
+    ) -> Result<T, (InsertPhase, ChError)> {
+        match tokio::time::timeout_at(self.deadline, send).await {
+            Ok(sent) => {
+                sent.map_err(|failure| (InsertPhase::of_send(&failure), ChError::from(failure)))
+            }
+            Err(_elapsed) => Err((InsertPhase::MayHaveSent, self.timed_out())),
+        }
+    }
+
+    fn finish<T>(self, sent: Result<T, (InsertPhase, ChError)>) -> Result<T, ChError> {
+        let (phase, failure) = match sent {
+            Ok(stored) => return Ok(stored),
+            Err(pair) => pair,
+        };
+        // Transport-class failure demotes this endpoint so the next insert
+        // steers to a healthy one (no-op for logic errors — the guard lives in
+        // `report_transport_failure`).
+        self.conn.report_transport_failure(&failure);
+        match phase {
+            InsertPhase::MayHaveSent => Err(ChError::InsertUncertain(failure.to_string())),
+            // Provably before the block was sent, so its class is preserved:
+            // a retryable one is still retryable, and poison is still poison.
+            InsertPhase::BeforeSend => Err(failure),
         }
     }
 }
@@ -271,9 +360,9 @@ impl ChClient {
     /// timeout the insert deadline would preempt (or a dangerous zero). The
     /// `ChClient::new` path enforces the same invariant via
     /// [`ChConnConfig::validate`].
-    pub fn with_consistency(mut self, c: ConsistencyConfig) -> Result<Self, ChError> {
-        c.validate_for_deadline(self.default_timeout)?;
-        self.consistency = c;
+    pub fn with_consistency(mut self, consistency: ConsistencyConfig) -> Result<Self, ChError> {
+        consistency.validate_for_deadline(self.default_timeout)?;
+        self.consistency = consistency;
         Ok(self)
     }
 
@@ -311,8 +400,8 @@ impl ChClient {
     /// the rows that do NOT were test-fixture `execute()` seeding and the
     /// migration bookkeeping since removed, neither of which is this path.
     #[cfg(test)]
-    fn insert_settings_of(c: &ConsistencyConfig, timeout: Duration) -> QuerySettings {
-        Self::insert_settings_with(c, timeout, &QuerySettings::new())
+    fn insert_settings_of(consistency: &ConsistencyConfig, timeout: Duration) -> QuerySettings {
+        Self::insert_settings_with(consistency, timeout, &QuerySettings::new())
     }
 
     /// [`Self::insert_settings_of`] plus a caller's `extra` settings, placed
@@ -324,8 +413,8 @@ impl ChClient {
         extra: &QuerySettings,
     ) -> QuerySettings {
         let mut settings = consistency.insert_settings().set("async_insert", 0);
-        for (k, v) in extra.entries() {
-            settings = settings.set(k, v);
+        for (key, value) in extra.entries() {
+            settings = settings.set(key, value);
         }
         settings.with_max_execution_time(timeout)
     }
@@ -336,11 +425,13 @@ impl ChClient {
     /// and pure, so [`Self::query_stream`]'s exact injected set is
     /// unit-testable directly.
     fn read_settings_of(
-        c: &ConsistencyConfig,
+        consistency: &ConsistencyConfig,
         base: &QuerySettings,
         timeout: Duration,
     ) -> QuerySettings {
-        c.apply_read(base.clone()).with_max_execution_time(timeout)
+        consistency
+            .apply_read(base.clone())
+            .with_max_execution_time(timeout)
     }
 
     /// Columnar block insert into `table`.
@@ -422,8 +513,8 @@ impl ChClient {
                 ChError::Timeout(format!("insert_select exceeded {:?}", self.default_timeout))
             })
             .and_then(|inner| inner.map_err(ChError::from));
-        if let Err(ref e) = result {
-            conn.report_transport_failure(e);
+        if let Err(ref failure) = result {
+            conn.report_transport_failure(failure);
         }
         result
     }
@@ -437,49 +528,19 @@ impl ChClient {
         parts: &[&[R]],
         extra: &QuerySettings,
     ) -> Result<(), ChError> {
-        self.refuse_withheld()?;
-        let conn = self.pool.get(StatementClass::Write).await?;
-        // Issue #114: the whole attached set — the server deadline plus,
-        // when quorum is enabled, the quorum trio — is the single testable
-        // `insert_settings_of`, applied pair-by-pair (the `Insert` builder
-        // has no typed settings helper).
-        let settings = Self::insert_settings_with(&self.consistency, self.default_timeout, extra);
-        // ONE client-side deadline over the whole create/write/end sequence,
-        // awaited in its two phases against the same instant: `timeout_at`
-        // shares the deadline, so the two waits cannot add up to more than
-        // `default_timeout`, and the phase the deadline fires in is the phase
-        // whose wait returned it. A single wait over the whole sequence cannot
-        // say that, and classifying a deadline that fired during the metadata
-        // read as post-send costs a caller the pre-send retry it was entitled
-        // to.
-        let deadline = tokio::time::Instant::now() + self.default_timeout;
-        let timed_out =
-            || ChError::Timeout(format!("insert_block exceeded {:?}", self.default_timeout));
-
-        // Phase one, acquisition: `insert` reads the target's column metadata
-        // and returns a builder. None of the block has been sent while this
-        // runs, so every ending here — the server's own exception and the
-        // deadline alike — is `BeforeSend`.
-        let acquire = async {
-            let mut insert = conn.client().insert::<R>(table).await?;
-            for (k, v) in settings.iter() {
-                insert = insert.with_setting(k, v);
-            }
-            Ok::<_, clickhouse::error::Error>(insert)
-        };
-        let acquired = match tokio::time::timeout_at(deadline, acquire).await {
-            Ok(Ok(insert)) => Ok(insert),
-            Ok(Err(e)) => Err((InsertPhase::BeforeSend, ChError::from(e))),
-            Err(_elapsed) => Err((InsertPhase::BeforeSend, timed_out())),
-        };
-
-        // Phase two, write and end: from the first `write` the request is open
-        // and the client flushes on its own buffer threshold, so anything from
-        // here on may already be on the wire — every ending is `MayHaveSent`,
-        // the deadline included, but for a connection that was never made
-        // (`InsertPhase::of_send`).
-        let result = match acquired {
-            Err(pair) => Err(pair),
+        let attempt = self.start_insert(extra).await?;
+        // `insert` reads the target's column metadata and returns a builder.
+        let acquired = attempt
+            .before_send(async {
+                let mut insert = attempt.client().insert::<R>(table).await?;
+                for (name, value) in attempt.settings.iter() {
+                    insert = insert.with_setting(name, value);
+                }
+                Ok(insert)
+            })
+            .await;
+        let sent = match acquired {
+            Err(failure) => Err(failure),
             Ok(mut insert) => {
                 let send = async {
                     for row in parts.iter().flat_map(|part| part.iter()) {
@@ -487,31 +548,58 @@ impl ChClient {
                     }
                     insert.end().await
                 };
-                match tokio::time::timeout_at(deadline, send).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(failure)) => {
-                        Err((InsertPhase::of_send(&failure), ChError::from(failure)))
-                    }
-                    Err(_elapsed) => Err((InsertPhase::MayHaveSent, timed_out())),
-                }
+                attempt.send(send).await
             }
         };
+        attempt.finish(sent)
+    }
 
-        let (phase, err) = match result {
-            Ok(()) => return Ok(()),
-            Err(pair) => pair,
-        };
-
-        // Transport-class failure demotes this endpoint so the next insert
-        // steers to a healthy one (no-op for logic errors — the guard lives in
-        // `report_transport_failure`).
-        conn.report_transport_failure(&err);
-        match phase {
-            InsertPhase::MayHaveSent => Err(ChError::InsertUncertain(err.to_string())),
-            // Provably before the block was sent, so its class is preserved:
-            // a retryable one is still retryable, and poison is still poison.
-            InsertPhase::BeforeSend => Err(err),
+    /// One insert of rows the caller has written as RowBinary:
+    /// `columns` in the order of each row's values. Nothing holds the whole
+    /// insert: a chunk is sent when it comes. [`BrokenOff`] in place of a
+    /// chunk ends the request before its end, so that nothing is stored.
+    /// Sent once, with [`Self::insert_block_with`]'s settings and errors.
+    pub async fn insert_row_binary(
+        &self,
+        table: &str,
+        columns: &[&str],
+        mut chunks: impl Stream<Item = Result<Bytes, BrokenOff>> + Unpin,
+        extra: &QuerySettings,
+    ) -> Result<RowBinaryInsert, ChError> {
+        let attempt = self.start_insert(extra).await?;
+        let columns = columns.join(", ");
+        let sql = format!("INSERT INTO {table} ({columns}) FORMAT RowBinary");
+        let mut insert = attempt.client().insert_formatted_with(sql);
+        for (name, value) in attempt.settings.iter() {
+            insert = insert.with_setting(name, value);
         }
+        let send = async {
+            while let Some(chunk) = chunks.next().await {
+                match chunk {
+                    Ok(bytes) => insert.send(bytes).await?,
+                    Err(BrokenOff) => return Ok(RowBinaryInsert::BrokenOff),
+                }
+            }
+            insert.end().await?;
+            Ok(RowBinaryInsert::Stored)
+        };
+        let sent = attempt.send(send).await;
+        attempt.finish(sent)
+    }
+
+    /// The lease, the settings and the one client-side deadline of an
+    /// insert. The whole attached set — the server deadline
+    /// plus, when quorum is enabled, the quorum trio — is the single
+    /// testable `insert_settings_of`.
+    async fn start_insert(&self, extra: &QuerySettings) -> Result<InsertAttempt<'_>, ChError> {
+        self.refuse_withheld()?;
+        let conn = self.pool.get(StatementClass::Write).await?;
+        Ok(InsertAttempt {
+            conn,
+            settings: Self::insert_settings_with(&self.consistency, self.default_timeout, extra),
+            deadline: tokio::time::Instant::now() + self.default_timeout,
+            timeout: self.default_timeout,
+        })
     }
 
     /// Streaming SELECT. Settings are injected per-statement (never on the
@@ -532,9 +620,9 @@ impl ChClient {
     pub fn query_stream<'c, 'q, R: ChRow>(
         &'c self,
         sql: &'q str,
-        s: &'q QuerySettings,
+        settings: &'q QuerySettings,
     ) -> impl Future<Output = Result<ChRowStream<'c, R>, ChError>> + use<'c, 'q, R> {
-        self.read_stream(sql, s, NoTables)
+        self.read_stream(sql, settings, NoTables)
     }
 
     /// Issue #989 step P3a: [`Self::query_stream`] with `tables` sent beside
@@ -545,10 +633,10 @@ impl ChClient {
     pub async fn query_stream_with_tables<R: ChRow>(
         &self,
         sql: &str,
-        s: &QuerySettings,
+        settings: &QuerySettings,
         tables: Vec<ExternalTable>,
     ) -> Result<ChRowStream<'_, R>, ChError> {
-        self.read_stream(sql, s, tables).await
+        self.read_stream(sql, settings, tables).await
     }
 
     /// The one read body, generic over what rides beside the SQL.
@@ -773,10 +861,10 @@ impl<R> ChRowStream<'_, R> {
 
     /// Issue #956: a read that waited on the response has returned.
     fn read_returned(&mut self) {
-        if let Some(n) = &mut self.noted
-            && let Some(since) = n.pending_since.take()
+        if let Some(noted) = &mut self.noted
+            && let Some(since) = noted.pending_since.take()
         {
-            n.waited += since.elapsed();
+            noted.waited += since.elapsed();
         }
     }
 
@@ -950,8 +1038,8 @@ mod tests {
                 select_sequential_consistency: true,
             },
         ] {
-            let s = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
-            assert_eq!(s.get("async_insert"), Some("0"), "{consistency:?}");
+            let settings = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
+            assert_eq!(settings.get("async_insert"), Some("0"), "{consistency:?}");
         }
     }
 
@@ -980,11 +1068,11 @@ mod tests {
             insert_quorum_timeout: Duration::from_secs(5),
             select_sequential_consistency: false,
         };
-        let s = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
-        assert_eq!(s.get("insert_quorum"), Some("3"));
-        assert_eq!(s.get("insert_quorum_parallel"), Some("0"));
-        assert_eq!(s.get("insert_quorum_timeout"), Some("5000"));
-        assert_eq!(s.get("max_execution_time"), Some("120.000"));
+        let settings = ChClient::insert_settings_of(&consistency, Duration::from_secs(120));
+        assert_eq!(settings.get("insert_quorum"), Some("3"));
+        assert_eq!(settings.get("insert_quorum_parallel"), Some("0"));
+        assert_eq!(settings.get("insert_quorum_timeout"), Some("5000"));
+        assert_eq!(settings.get("max_execution_time"), Some("120.000"));
     }
 
     /// AC4b (issue #114): an enabled sequential-consistency read emits the
@@ -996,10 +1084,10 @@ mod tests {
             ..ConsistencyConfig::default()
         };
         let base = QuerySettings::new().set("max_bytes_to_read", 42u64);
-        let s = ChClient::read_settings_of(&consistency, &base, Duration::from_secs(120));
-        assert_eq!(s.get("select_sequential_consistency"), Some("1"));
-        assert_eq!(s.get("max_bytes_to_read"), Some("42"));
-        assert_eq!(s.get("max_execution_time"), Some("120.000"));
+        let settings = ChClient::read_settings_of(&consistency, &base, Duration::from_secs(120));
+        assert_eq!(settings.get("select_sequential_consistency"), Some("1"));
+        assert_eq!(settings.get("max_bytes_to_read"), Some("42"));
+        assert_eq!(settings.get("max_execution_time"), Some("120.000"));
     }
 
     // ---- issue #803: one read request, one server ----
@@ -1341,8 +1429,11 @@ mod tests {
             let bound = pool.bind_read();
             let _w =
                 ChClient::withholding_from_shared_pool(Arc::clone(&pool), Duration::from_secs(5));
-            let y = pool.bind_read();
-            assert_ne!(y, bound, "the next bind takes the endpoint after {bound}");
+            let next = pool.bind_read();
+            assert_ne!(
+                next, bound,
+                "the next bind takes the endpoint after {bound}"
+            );
             bound
         };
         // Control: an ordinary client between the two binds moves it.
@@ -1360,10 +1451,10 @@ mod tests {
         use crate::request_record::{RequestRecord, scope};
         let pool = pool3();
         async fn read(client: ChClient) -> Vec<WithheldStatement> {
-            let r = client
+            let result = client
                 .query_stream::<StringRow>("SELECT 'a' AS s", &QuerySettings::new())
                 .await;
-            assert!(matches!(r, Err(ChError::NotSent)), "withheld");
+            assert!(matches!(result, Err(ChError::NotSent)), "withheld");
             client.withheld()
         }
         let withholding =

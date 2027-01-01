@@ -98,6 +98,8 @@ clickhouse:
   #profile_landing_inserters: 4   # insert workers on the profiles landing queue
   #profile_landing_max_rows: 1048576   # per-push landing row ceiling
   #profile_max_body_bytes: 256MiB      # largest OTLP profiles request body; 0 is no cap
+  #cost_tenant_parts: 3     # parts of bills one tenant may have under way
+  #cost_spool_bytes: 8GiB   # disk space all parts of bills under way may take
   #landing_batch_ms: 1000        # log, trace, profiles and metrics batch window; 0 sends every push alone
 
 #reader:

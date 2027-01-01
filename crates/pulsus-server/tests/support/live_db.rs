@@ -361,13 +361,17 @@ impl ScopedDb {
             .unwrap_or_else(|failure| panic!("connect to build {self}: {failure}"));
         let params = pulsus_schema::RenderCtx {
             cost: Some(pulsus_schema::CostRetention {
-                months: 24,
+                // The fixtures are bills of fixed months.
+                months: 1200,
                 revision_days: 90,
             }),
             ..pulsus_schema::RenderCtx::for_tests(&self.name, SCHEMA_RETENTION_DAYS)
         };
         for statement in pulsus_schema::rendered_statements(&params) {
-            if !statement.contains(&format!(" {self}.cost_")) {
+            if !["cost_", "focus_rows_"]
+                .iter()
+                .any(|family| statement.contains(&format!(" {self}.{family}")))
+            {
                 continue;
             }
             client

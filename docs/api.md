@@ -2678,17 +2678,20 @@ Keyword resolution. The reference resolves keywords at **lex** time, so a keywor
 
 ## 11. Cost API (CostQL)
 
-Issue #1043. A bill source is registered with the files it will deliver, and listed. Importing and querying a bill are not built yet.
+Issue #1043. A bill source is registered with the files it will deliver, and listed; a bill is created as an import and sent in parts. Its lines are checked and stored where no query sees them: finishing an import, publishing it and querying it are not built yet.
 
 ```
 POST /api/v1/cost/sources                                          register a source
 GET  /api/v1/cost/sources                                          list the tenant's sources
 PUT  /api/v1/cost/sources/{source_id}/manifests/{mapping_version}  register a manifest
+POST /api/v1/cost/sources/{source_id}/imports                      create an import
+PUT  /api/v1/cost/imports/{import_id}/parts/{part}                 send a part of it
+GET  /api/v1/cost/imports/{import_id}                              see how it stands
 ```
 
-The routes are mounted in the modes `all` and `writer`. They need CostQL's tables: set `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). Bodies are JSON of at most 1 MiB, whatever `Content-Type` says. `X-Scope-OrgID` names the tenant, as on every route.
+The routes are mounted in the modes `all` and `writer`. They need CostQL's tables: set `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). Bodies, but for a part's, are JSON of at most 1 MiB, whatever `Content-Type` says. `X-Scope-OrgID` names the tenant, as on every route.
 
-**A field is accepted or refused, never stored without effect.** A refused body is not stored.
+**A field is accepted or refused, never stored without effect.** A body refused for what is in it, a `4xx`, is not stored. After a `503` it may have been, or may be a little later, when the servers could not all confirm it: send the same again.
 
 **A repeat is safe without a key of its own.** The same ID with the same content changes nothing and is answered as the first time; other content is `409`. Two bodies have the same content when their RFC 8785 forms are equal: the order of keys, spacing and `1.0` for `1` do not matter. A field left out and the same field given are different content. An `Idempotency-Key` header is ignored.
 
@@ -2726,7 +2729,7 @@ After the loss of a ClickHouse server these routes can for a time answer from an
               "health": {"import_state": "none", "last_publication_at": null}}]}
 ```
 
-The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health` is the same for every source until imports are built.
+The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.6), `none` without one; a validation and a refused create do not count. `last_publication_at` is `null` until bills can be published.
 
 ### 11.3 `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`
 
@@ -2758,7 +2761,94 @@ A manifest says what the source's files hold.
 
 `201` with `{"mapping_version":1}` for the source's first manifest or a version above its newest; `200` with the same body for the newest again; `409` for the newest with other content and for a version below it. Two higher versions sent at the same moment may both be registered.
 
-### 11.4 Errors
+### 11.4 `POST /api/v1/cost/sources/{source_id}/imports`
+
+```json
+{"delivery_id": "3eebbf68f4876d22ef9499b16d159ab54851af0b7d8ba0a70dffd5fa1dcc1687",
+ "dataset": "CostAndUsage", "scope": ["A", "202611", "2026-11-15"],
+ "correction_style": "replacement", "sequence": [1, 1794758400000000, 4200],
+ "mapping_version": 1, "focus_version": "1.5", "format": "parquet",
+ "rows_per_part": 1000000, "part_count": 1, "row_count": 5,
+ "content_hash": "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e",
+ "control_totals": {"USD": {"billed": "11.691500000000", "effective": "18.891500000000"}}}
+```
+
+| Field | | Rule |
+|---|---|---|
+| `delivery_id` | required | 1 to 256 printable ASCII characters. It names the delivery within its source |
+| `dataset` | required | `CostAndUsage` |
+| `scope` | required | a list of non-empty texts; as many as the manifest's `scope_keys`, when it has them |
+| `correction_style` | required | `replacement` |
+| `sequence` | required | a list of whole numbers from 0 to 9007199254740991, as many as the manifest's `sequence_elements` |
+| `mapping_version` | required | a registered version of the source's manifest |
+| `focus_version` | required | the manifest's |
+| `format` | required | `parquet` |
+| `rows_per_part` | required | a whole number from 1 to 1000000 |
+| `row_count` | required | a whole number from 0 to 9007199254740991: the lines of the whole delivery |
+| `part_count` | required | `row_count` / `rows_per_part`, rounded up |
+| `content_hash` | required | 64 lowercase hex digits: the SHA-256 of all line digests in order, below |
+| `control_totals` | required | for each currency the sums `billed` and `effective`, each a decimal text with at most 26 whole digits and 12 places; `{}` is allowed |
+| `validate_only` | optional | `true`: the lines are checked and never stored. The source has to exist, the manifest need not be registered |
+| `manifest` | with `validate_only` | a manifest, by §11.3's rules; its `mapping_version` is the create's |
+| `source_failure` | refused | not accepted yet |
+| any other | refused | `<name>: unknown field` |
+
+A line's digest is the SHA-256 of its text, which is the RFC 8785 array of its values over the delivered columns in byte order of their names, and a line feed. A decimal is a text with exactly 12 places, `"10.500000000000"`; a time `"2026-11-15T10:00:00.000000Z"`; a text as it is; a null `null`.
+
+| The create | Answer |
+|---|---|
+| A delivery ID new to the source | `201`, the import (§11.6), `receiving` |
+| The same, under a mapping version below the source's newest | `409`, the import, `quarantined`, `reason` `stale_sequence`. It takes no part |
+| A delivery ID the source holds, with the same `content_hash` | `200`, the import as it stands: its own `rows_per_part` and the parts it holds. This is how a sender goes on after a stop |
+| The same, with another `content_hash` | `409`, an import answer with `import_id` `null` and `reason` `sequence_conflict`. The import that is held stands |
+| The same content again, when the import has expired | as a new delivery, under the next attempt |
+
+A validation is the same import again when its source, dataset, scope, sequence, manifest and `content_hash` are; its `delivery_id` does not count.
+
+### 11.5 `PUT /api/v1/cost/imports/{import_id}/parts/{part}`
+
+The body is one Parquet file, uncompressed or compressed with Snappy, of at most 2 GiB. `X-Pulsus-Part-SHA256` is its SHA-256 as 64 lowercase hex digits. Part `n` holds the lines (`n` − 1) × `rows_per_part` + 1 to `n` × `rows_per_part`, the last part those that are left.
+
+`200` with `{"part":1}` when the part is held, now or already. **That says the bytes arrived, not that the lines are good**: a part with a fault is held too, and the import names the fault, since the same bytes sent again would have it again. `409` when the part is held with another SHA-256: a part with a fault cannot be replaced, and the corrected bill is sent as a new delivery.
+
+| A column of the file | |
+|---|---|
+| a column of Cost and Usage in the import's FOCUS version | text: `STRING`, `JSON` or `ENUM`; a decimal: `DECIMAL` of any precision and scale; a time: `TIMESTAMP`, adjusted to UTC, in milli-, micro- or nanoseconds |
+| a name that begins `x_` | text |
+| any other | a fault |
+
+Each fault has a `check`. `row_ordinal` is the line's number in the whole delivery, and 0 for the file; `column` is empty when it is no column's.
+
+| `check` | Fault |
+|---|---|
+| `format` | not a Parquet file, cut short, with other lines than its footer says, compressed in another way, or text that is not UTF-8. The file is read no further |
+| `unknown_column`, `repeated_column`, `column_type` | a column that is none of the above, a name twice, or another type |
+| `missing_column`, `not_null` | `BillingPeriodStart` or `ChargePeriodStart` is not in the file, or null on a line |
+| `PRECISION_LOSS` | a decimal with more than 26 whole digits or a digit past the 12th place, or a time with a part of a second |
+| `time_range` | a time before 1970-01-01T00:00:00Z or after 2106-02-07T06:28:15Z |
+| `row_count` | another number of lines than this part has |
+| `too_large` | more than PulsusDB holds in memory: over 256 MiB at a time of the unfolded pages, dictionaries and footer of the file, which is then read no further; over 32 MiB of text on one line; or over 1,000 different values of `BillingCurrency` in the part, or one of over 1,000 bytes |
+
+This route has no request deadline, since a body may take longer than that to arrive. It answers `503` instead when no byte came for 60 s, when the body is not whole an hour after the request began, and when the part is not stored 110 s after its last byte. What the disk takes counts in both. After any `503` the same part may be sent again. `PULSUS_COST_TENANT_PARTS` and `PULSUS_COST_SPOOL_BYTES` ([configuration.md §5](configuration.md)) say how many parts may be under way.
+
+### 11.6 `GET /api/v1/cost/imports/{import_id}`
+
+```json
+{"import_id": "40c89f1246805bcf90c313cc3fb2e958-1", "state": "receiving", "rows_per_part": 1000000,
+ "parts_held": [1], "reason": null, "active_sequence": null,
+ "failures": [{"row_ordinal": 2, "column": "BilledCost", "check": "PRECISION_LOSS"}],
+ "failures_total": 1, "replay_eligible": false, "control_totals": null}
+```
+
+Always these ten fields. `failures` names at most 1,000 faults of each part, `failures_total` counts all. `active_sequence`, `replay_eligible` and `control_totals` do not change yet.
+
+| `state` | `reason` | |
+|---|---|---|
+| `receiving` | `null` | it takes parts |
+| `quarantined` | `stale_sequence` | its manifest was not the source's newest at the create |
+| `failed` | `expired` | 60 days have passed since its create. Its parts are dropped, and the same delivery may be created again |
+
+### 11.7 Errors
 
 `{"status":"error","errorType":"...","error":"..."}`, §3's envelope, except in the first two rows and for `X-Pulsus-Explain: only`, which answer as on every other route. The first that applies is the answer.
 
@@ -2774,3 +2864,18 @@ A manifest says what the source's files hold.
 | A source the tenant does not have | `404` | `not_found` | `no source gcp-main` |
 | A version below the newest | `409` | `conflict` | `VERSION_CONFLICT: manifest 1 is below the newest, 2` |
 | The same ID with other content | `409` | `conflict` | `IDEMPOTENCY_CONFLICT: source gcp-main is registered with other content` |
+
+A part is refused in this order, after the first three rows above:
+
+| Cause | HTTP | `errorType` | `error` |
+|---|---|---|---|
+| `X-Pulsus-Part-SHA256` absent, given twice or against its rule | `400` | `bad_data` | `X-Pulsus-Part-SHA256: must be 64 lowercase hex digits` |
+| The database was built without CostQL's settings | `503` | `unavailable` | as above |
+| An import the tenant does not have; also for the `GET` | `404` | `not_found` | `no import 40c8…-1` |
+| A part the import does not have | `400` | `bad_data` | `part: must be 1 to 3`, or `part: this import has no parts` |
+| The import takes no parts | `409` | `conflict` | `VERSION_CONFLICT: import 40c8…-1 is quarantined`, or `… has expired; create it again` |
+| A body over 2 GiB | `413` | `bad_data` | `the part is over 2147483648 bytes; send fewer rows per part` |
+| Too many parts under way, no disk space for the part, or the part did not arrive in time | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
+| The body's SHA-256 is not the header's | `400` | `bad_data` | `X-Pulsus-Part-SHA256: the body's SHA-256 is <hex>` |
+| The part is held with other content | `409` | `conflict` | `IDEMPOTENCY_CONFLICT: part 1 is held with another SHA-256` |
+| ClickHouse did not store the part, or not in time | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |

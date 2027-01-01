@@ -12,15 +12,15 @@ mod costql;
 #[path = "support/live_db.rs"]
 mod live_db;
 
-use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
-
 use futures::StreamExt;
+use pulsus_catalogue::claim::{self as catalogue, CatalogueTables, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::{self, CatalogueTables, SourceRow, Standing};
+use pulsus_costql::catalogue::SourceRow;
 use pulsus_costql::source::Registration;
 
-use costql::{Reply, SOURCES, Server, call, manifest, manifest_path, run, source, stored, texts};
+use costql::{
+    Reply, SOURCES, Server, Statements, call, manifest, manifest_path, run, source, stored,
+};
 use live_db::ScopedDb;
 
 macro_rules! skip_unless_live {
@@ -52,32 +52,6 @@ async fn client(database: &ScopedDb) -> ChClient {
         .expect("connect to the test database")
 }
 
-/// The statements ClickHouse finished on the two cost tables for each
-/// request, read until it has `expected` of them.
-async fn statement_counts(
-    client: &ChClient,
-    database: &str,
-    expected: &BTreeMap<String, usize>,
-) -> BTreeMap<String, usize> {
-    let sql = format!(
-        "SELECT log_comment AS s FROM system.query_log WHERE type = 'QueryFinish' \
-         AND query_kind IN ('Select', 'Insert') \
-         AND hasAny(tables, ['{database}.cost_sources', '{database}.cost_manifests'])"
-    );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        run(client, "SYSTEM FLUSH LOGS query_log").await;
-        let mut counts = BTreeMap::new();
-        for request in texts(client, &sql).await {
-            *counts.entry(request).or_insert(0) += 1;
-        }
-        if counts == *expected || Instant::now() > deadline {
-            return counts;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-}
-
 /// T10.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_and_its_manifests() {
@@ -88,11 +62,9 @@ async fn a_source_and_its_manifests() {
         .with_cost_tables()
         .await;
     let _server = spawn(port, &database);
-    let mut expected_counts = BTreeMap::new();
+    let mut sent = Statements::default();
     let mut counted = |reply: Reply, status: u16, statements: usize, ctx: &str| -> Reply {
-        assert_eq!(reply.status, status, "{ctx}: {}", reply.body);
-        expected_counts.insert(reply.query_id.clone(), statements);
-        reply
+        sent.of(reply, status, statements, ctx)
     };
     let list = |headers: &[(&str, &str)]| call(port, "GET", SOURCES, headers, "");
     let (t1, t2, t3) = (
@@ -102,7 +74,7 @@ async fn a_source_and_its_manifests() {
     );
     let repeated_key = ("idempotency-key", "one-key");
 
-    let empty = counted(list(&[t3]), 200, 1, "a tenant without sources");
+    let empty = counted(list(&[t3]), 200, 2, "a tenant without sources");
     assert_eq!(empty.body, r#"{"sources":[]}"#);
 
     // Two sources of t1, one of t2 and one without a tenant.
@@ -230,12 +202,12 @@ async fn a_source_and_its_manifests() {
         (&[], format!("{{{},{without}}}", answer_of(&of_default))),
     ] {
         let ctx = format!("the list of {headers:?}");
-        let reply = counted(list(headers), 200, 1, &ctx);
+        let reply = counted(list(headers), 200, 2, &ctx);
         assert_eq!(reply.body, format!(r#"{{"sources":[{listed}]}}"#), "{ctx}");
     }
 
-    let counts = statement_counts(&client(&database).await, &database, &expected_counts).await;
-    assert_eq!(counts, expected_counts);
+    sent.assert_sent(&client(&database).await, database.name())
+        .await;
 }
 
 /// T11.
