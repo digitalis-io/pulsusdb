@@ -1742,7 +1742,7 @@ async fn compare_has_one_outcome() {
             let sent = match &want {
                 Nothing => [0; 4],
                 Empty => one,
-                Told(_, infos) if infos.is_empty() => one,
+                Told(_, []) => one,
                 Refused | Told(..) if raw => one,
                 Refused | Told(..) => [0, 1, 1, 0],
             };
