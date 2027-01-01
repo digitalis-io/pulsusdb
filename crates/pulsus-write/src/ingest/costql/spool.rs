@@ -149,8 +149,9 @@ mod tests {
 
     const BUSY: Duration = Duration::from_millis(1500);
 
-    /// Spools a body of three chunks. From the `slow`th on, no thread is free
-    /// to write for the time [`BUSY`], as if the disk took that long.
+    /// Spools a body of three chunks. From the `slow`th on, or from its end,
+    /// no thread is free for the disk for the time [`BUSY`], as if it took
+    /// that long.
     /// Answers also how long it took, and what was then left to answer. The
     /// disk space of a part that was refused is free when its file is closed.
     fn spooled(slow: usize, whole: Duration, storing: Duration) -> (String, Duration, Duration) {
@@ -160,11 +161,12 @@ mod tests {
             .build()
             .expect("a runtime");
         runtime.block_on(async {
-            let chunks = futures::stream::iter(0..3).map(move |i| {
+            let chunks = futures::stream::iter(0..=3).filter_map(move |i| {
                 if i == slow {
                     tokio::task::spawn_blocking(|| std::thread::sleep(BUSY));
                 }
-                Ok::<_, io::Error>(Bytes::from_static(b"chunk"))
+                let chunk = Ok::<_, io::Error>(Bytes::from_static(b"chunk"));
+                std::future::ready((i < 3).then_some(chunk))
             });
             let began = Instant::now();
             let arrival = Arrival {
@@ -205,6 +207,7 @@ mod tests {
         for (slow, whole, storing, late) in [
             (0, SHORT, LONG, "the part did not arrive in time"),
             (2, LONG, SHORT, "the part was not stored in time"),
+            (3, LONG, SHORT, "the part was not stored in time"),
         ] {
             let (refused, took, _) = spooled(slow, whole, storing);
             assert_eq!(

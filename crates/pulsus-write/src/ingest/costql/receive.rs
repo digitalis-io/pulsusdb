@@ -279,3 +279,100 @@ impl std::fmt::Display for Batch {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Bytes;
+
+    use super::*;
+
+    const BUSY: Duration = Duration::from_millis(1500);
+
+    fn part_of(tenant: &str) -> ArrivingPart {
+        let delivery = serde_json::json!({
+            "delivery_id": "slow",
+            "dataset": "CostAndUsage",
+            "scope": ["A"],
+            "correction_style": "replacement",
+            "sequence": [1],
+            "mapping_version": 1,
+            "focus_version": "1.5",
+            "format": "parquet",
+            "rows_per_part": 1,
+            "part_count": 1,
+            "row_count": 1,
+            "content_hash": "0".repeat(64),
+            "control_totals": {},
+        });
+        let delivery = bill::delivery(delivery.to_string().as_bytes()).expect("a delivery");
+        let id = format!("{}-1", delivery.identity(tenant, "gcp-main"));
+        ArrivingPart {
+            tenant: tenant.to_owned(),
+            id: ImportId::parse(&id).expect("an import's ID"),
+            source_id: "gcp-main".to_owned(),
+            rows: delivery.rows_of(1).expect("the part"),
+            delivery,
+            part: 1,
+            sha256: "0".repeat(64),
+            batch_id: (1, 2),
+            began: Instant::now(),
+        }
+    }
+
+    /// Three parts of one tenant whose writes outlast their deadline are
+    /// still under way, however often it sends them again: a fourth would
+    /// take the disk space that is left for another tenant.
+    #[test]
+    fn a_slow_write_keeps_its_tenants_place() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let limits = Limits {
+                bytes: 2,
+                arrival: Duration::from_millis(300),
+                ..Limits::default()
+            };
+            // Room for four parts.
+            let intake = Intake::within(Places::new(3, 8), std::env::temp_dir(), limits);
+            // When the chunks of all three have come, the one thread for the
+            // disk is taken before any of them is written.
+            let all_came = Arc::new(tokio::sync::Barrier::new(3));
+            let body = || {
+                let all_came = Arc::clone(&all_came);
+                Body::from_stream(futures::stream::once(async move {
+                    if all_came.wait().await.is_leader() {
+                        tokio::task::spawn_blocking(|| std::thread::sleep(BUSY));
+                    }
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"a"))
+                }))
+            };
+            let refusal = async || {
+                let arrived = intake.arrive(&part_of("t1"), body()).await;
+                arrived.err().map(|refused| refused.text())
+            };
+            let began = Instant::now();
+            let three = tokio::join!(refusal(), refusal(), refusal());
+            let late = "SOURCE_UNAVAILABLE: the part did not arrive in time; send it again";
+            let late = || Some(late.to_owned());
+            assert_eq!(three, (late(), late(), late()));
+            for _ in 0..3 {
+                assert_eq!(
+                    refusal().await.as_deref(),
+                    Some("SOURCE_UNAVAILABLE: 3 parts of this tenant are under way; send it again")
+                );
+            }
+            let of_t2 = intake.places.take("t2", 2).expect("room for t2");
+            assert!(began.elapsed() < BUSY, "the writes are still out");
+
+            while intake.places.parts_of("t1") > 0 {
+                assert!(began.elapsed() < 2 * BUSY, "a place is not given back");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            drop(of_t2);
+            assert!(intake.places.take("t1", 8).is_ok(), "all room is free");
+        });
+    }
+}

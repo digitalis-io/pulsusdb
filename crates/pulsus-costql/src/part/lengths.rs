@@ -123,6 +123,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_count_has_64_bits() {
+        let of_ten_bytes = |last: u8| {
+            let bytes = [[0xff; 9].as_slice(), &[last]].concat();
+            count_at(&bytes).map(|(count, _)| count)
+        };
+        assert_eq!(of_ten_bytes(1), Some(u64::MAX));
+        assert_eq!(of_ten_bytes(2), None);
+    }
+
+    #[test]
     fn what_a_batch_of_lengths_comes_to() {
         // 5, then 1 and 0 more than the 2 that each has more: 5, 8, 10. The
         // groups after the last length may have any width.
