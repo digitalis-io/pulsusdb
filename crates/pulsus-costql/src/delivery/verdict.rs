@@ -35,8 +35,11 @@ impl Verdict {
 
 /// The sums of a whole delivery.
 pub fn sums_of(parts: &[HeldPart]) -> Totals {
-    let _ = parts;
-    Totals::default()
+    let mut sums = Totals::default();
+    for part in parts {
+        sums.add_rows(part.totals());
+    }
+    sums
 }
 
 /// The digests of one part, to be read in the order of its lines.

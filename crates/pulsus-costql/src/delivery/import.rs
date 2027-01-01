@@ -41,7 +41,12 @@ pub enum ImportState {
 
 /// What a step makes of an import that was not quarantined: of these, the
 /// first that is there.
-const BY_STEP: [(u32, &str, ImportState); 1] = [(COMMIT_STEP, EXPIRED, ImportState::Expired)];
+const BY_STEP: [(u32, &str, ImportState); 4] = [
+    (COMMIT_STEP, EXPIRED, ImportState::Expired),
+    (CHECK_STEP, FAILED, ImportState::FailedChecks),
+    (CHECK_STEP, VALIDATED, ImportState::Validated),
+    (COMMIT_STEP, COMMITTED, ImportState::Committed),
+];
 
 impl ImportState {
     /// `quarantine_reason` is the import row's, empty when it has none;

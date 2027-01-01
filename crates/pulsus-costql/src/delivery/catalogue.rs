@@ -2,6 +2,7 @@
 //! they answered is complete.
 
 use clickhouse::Row;
+use futures::StreamExt;
 use pulsus_catalogue::claim::{
     self, CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Standing,
     Statement, TENANT, confirmed_when, standing_when,
@@ -9,9 +10,9 @@ use pulsus_catalogue::claim::{
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
-use super::ImportId;
 use super::import::{COMMIT_STEP, COMMITTED, EXPIRED, ImportState};
 use super::totals::TotalsRow;
+use super::{ImportId, are_all_parts};
 
 const IDENTITY: KeyColumn = KeyColumn {
     column: "identity",
@@ -330,8 +331,19 @@ enum Parts<'a> {
 /// and a row that is not there has no count of holders that would show it.
 /// Steps are taken in their order, and a committed import has all its parts.
 fn complete(mut steps: impl Iterator<Item = (u32, bool)> + Clone, parts: Parts<'_>) -> bool {
-    let _ = (steps.next(), parts);
-    true
+    let in_order = steps
+        .clone()
+        .zip(1..)
+        .all(|((step, _), number)| step == number);
+    let is_committed = steps.any(|step| step == (COMMIT_STEP, true));
+    let has_parts = match parts {
+        Parts::NotRead => true,
+        Parts::All { held, part_count } => {
+            are_all_parts(held.iter().map(|held| held.part), part_count)
+        }
+        Parts::Sent { is_held } => is_held,
+    };
+    in_order && (!is_committed || has_parts)
 }
 
 /// Each step's number, and whether it committed the import.
@@ -627,7 +639,12 @@ pub async fn part_standing(
     Ok(stands.map(|stands| stands.standing.0))
 }
 
-const PART_DIGESTS: &str = "";
+const PART_DIGESTS: &str = "\
+SELECT first_row, digests
+FROM {table:cost_import_digests}
+WHERE tenant_id = {tenant:String} AND batch_id = {batch:UUID}
+ORDER BY first_row
+SETTINGS max_threads = 1, max_block_size = 1";
 
 pub(crate) fn digests_statement(tables: &CatalogueTables, tenant: &str, batch: Uuid) -> Statement {
     Statement {
@@ -640,6 +657,14 @@ pub(crate) fn digests_statement(tables: &CatalogueTables, tenant: &str, batch: U
     }
 }
 
+/// The digests of the lines of one insert, as they are read back.
+#[derive(Debug, Row, Serialize, Deserialize)]
+struct DigestsRead {
+    first_row: u64,
+    #[serde(with = "serde_bytes")]
+    digests: Vec<u8>,
+}
+
 /// Hands each row of digests of one part that the server asked holds to
 /// `take`, in the order of its lines.
 pub async fn part_digests(
@@ -649,13 +674,15 @@ pub async fn part_digests(
     batch: Uuid,
     mut take: impl FnMut(u64, &[u8]),
 ) -> Result<(), ClaimError> {
-    let _ = (
-        client,
-        tables,
-        tenant,
-        batch,
-        &mut take as &mut dyn FnMut(u64, &[u8]),
-    );
+    let statement = digests_statement(tables, tenant, batch);
+    let settings = statement.settings(tables);
+    let mut rows = client
+        .query_stream::<DigestsRead>(&statement.sql, &settings)
+        .await?;
+    while let Some(row) = rows.next().await {
+        let row = row?;
+        take(row.first_row, &row.digests);
+    }
     Ok(())
 }
 
