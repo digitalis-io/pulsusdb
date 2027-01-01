@@ -1000,6 +1000,16 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
             "the per-query evaluation sample budget",
         ));
     }
+    positive_u64("reader.cost_max_series", cfg.reader.cost_max_series)?;
+    if cfg.reader.cost_max_series > COST_MAX_SERIES_CEILING {
+        return Err(ceiling_err(
+            "reader.cost_max_series",
+            COST_MAX_SERIES_CEILING,
+            1,
+            "the limit of a cost answer's series",
+        ));
+    }
+    positive_u64("reader.cost_max_rows_read", cfg.reader.cost_max_rows_read)?;
     positive_u64(
         "reader.promql_max_metric_fanout",
         cfg.reader.promql_max_metric_fanout,

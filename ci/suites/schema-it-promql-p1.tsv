@@ -175,5 +175,8 @@ costql_commit_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19
 # Issue #1043: a checked bill is published: what counts before and after, a
 # stop at each step, two bills at once, and a report beside them.
 costql_publish_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test costql_publish_live
+# What something costs by charge date: every amount exact, the limits and
+# the refusals, one statement a query.
+costql_query_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test costql_query_live
 # Every test of a suite divided into parts runs in exactly one job.
 suite_parts	pool	all		ci/checks/suite_parts.sh

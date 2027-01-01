@@ -134,7 +134,7 @@ pub(super) async fn storage(state: &AppState) -> Result<Storage, CostError> {
 }
 
 /// A status `pulsus_costql` decided on.
-pub(super) fn http_status(status: u16) -> StatusCode {
+pub(crate) fn http_status(status: u16) -> StatusCode {
     StatusCode::from_u16(status).expect("only HTTP statuses are decided on")
 }
 

@@ -43,22 +43,39 @@ impl std::fmt::Debug for Language {
 }
 
 /// The language of a name that begins with a prefix.
-pub fn of_name(_name: &str) -> Option<&'static Language> {
-    None
+pub fn of_name(name: &str) -> Option<&'static Language> {
+    LANGUAGES
+        .iter()
+        .find(|language| name.starts_with(language.prefix))
 }
 
 /// The language of a plan: of the first selector whose `metric_name` has one.
 /// `None` for every other query.
-pub fn of(_plan: &QueryPlan) -> Option<&'static Language> {
-    None
+pub fn of(plan: &QueryPlan) -> Option<&'static Language> {
+    plan.selectors
+        .iter()
+        .find_map(|selector| of_name(selector.metric_name.as_deref()?))
 }
 
 /// The parameters sent to a language: the request's pairs, then the comment
 /// lines `# <name>=<value>` before the first line of the query that is
 /// neither empty nor a comment, as far as the name begins with a
 /// `parameters`.
-pub fn parameters(_pairs: &[(String, String)], _query: &str) -> Vec<(String, String)> {
-    Vec::new()
+pub fn parameters(pairs: &[(String, String)], query: &str) -> Vec<(String, String)> {
+    let before = query.lines().map(str::trim).map_while(|line| match line {
+        "" => Some(line),
+        _ => line.strip_prefix('#'),
+    });
+    let of_lines = before
+        .filter_map(|comment| comment.split_once('='))
+        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()));
+    let of_a_language = |(name, _): &(String, String)| {
+        LANGUAGES
+            .iter()
+            .any(|language| name.starts_with(language.parameters))
+    };
+    let sent = pairs.iter().cloned().chain(of_lines);
+    sent.filter(of_a_language).collect()
 }
 
 #[cfg(test)]

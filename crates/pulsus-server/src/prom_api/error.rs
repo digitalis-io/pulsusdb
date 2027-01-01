@@ -27,6 +27,7 @@ use pulsus_promql::PromqlError;
 use pulsus_read::ReadError;
 
 use super::params::ParamError;
+use crate::costql_api::http_status;
 
 /// Every failure mode a `/api/v1` handler can return, converted to the
 /// documented error envelope by [`IntoResponse`].
@@ -322,8 +323,13 @@ fn read_error_parts(error: &ReadError) -> (StatusCode, &'static str, String) {
         }
         // Issue #989 step 6.3a: a compiler contract breach is the engine's
         // defect: 500 `internal` (design part 7 §1).
-        ReadError::Contract(_) | ReadError::Cost(_) => {
+        ReadError::Contract(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
+        }
+        // A cost query is refused as the cost routes refuse.
+        ReadError::Cost(refused) => {
+            let answer = refused.answer();
+            (http_status(answer.status), answer.error_type, refused.text())
         }
         // Issue #85 (M6-08c): the name-less-selector fan-out cap
         // (`TooBroadReason::MetricFanout`) rides the existing

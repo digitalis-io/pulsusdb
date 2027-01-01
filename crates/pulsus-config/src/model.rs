@@ -798,8 +798,8 @@ impl Default for ReaderConfig {
             profiles_query_memory_bytes: 4_294_967_296,
             profiles_max_nodes_default: 8_192,
             profiles_max_nodes_max: 1_048_576,
-            cost_max_series: 0,
-            cost_max_rows_read: 0,
+            cost_max_series: 10_000,
+            cost_max_rows_read: 1_000_000_000,
         }
     }
 }

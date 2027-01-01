@@ -18,6 +18,7 @@ use super::labels::Access;
 use super::promql_recent::{Decline, Kind, Outcome, Prechecked, RecentRoute};
 use super::rollup::Levels;
 use super::route::Route;
+use crate::languages::{self, Language};
 use crate::logql::QueryResult;
 use crate::logql::error::ReadError;
 
@@ -57,6 +58,8 @@ pub(super) struct Front<'q> {
     pub planned: Result<Planned, ReadError>,
     /// Issue #989 step 6.3c: the request's tenant, until `compile` takes it.
     pub tenant: &'q Tenant,
+    /// The query as it was written.
+    pub expr: &'q Expr,
 }
 
 /// The one plan of an evaluated grid and the routing inputs read with it.
@@ -76,6 +79,8 @@ pub(super) struct Planned {
     /// Issue #18: the request grid's routing: an instant query's by its
     /// smallest selector range (issue #810, D5), else `width`.
     pub grid_routing: Option<(Arc<Levels>, i64)>,
+    /// Whose query it is; `None` for PromQL's own.
+    pub language: Option<&'static Language>,
 }
 
 impl Planned {
@@ -305,7 +310,7 @@ impl MetricsEngine {
     pub(super) fn compile_front<'q>(
         &'q self,
         tenant: &'q Tenant,
-        expr: &Expr,
+        expr: &'q Expr,
         whole: &WholeRequest,
         grid: &'q MetricQueryParams,
         mode: MemoryMode<'q>,
@@ -329,6 +334,7 @@ impl MetricsEngine {
             serving,
             planned,
             tenant,
+            expr,
         }
     }
 
@@ -350,6 +356,7 @@ impl MetricsEngine {
             res.map(|res| (Arc::clone(lv), res))
         });
         Planned {
+            language: languages::of(&plan),
             plan,
             facts: facts.map_or_else(OnceLock::new, OnceLock::from),
             levels,
@@ -378,7 +385,8 @@ impl MetricsEngine {
             Err(_) => return MemoryGate::Declined(Outcome::Error),
             Ok(planned) => planned,
         };
-        if planned.plan.selectors.is_empty() {
+        // What a language reads is in no memory.
+        if planned.plan.selectors.is_empty() || planned.language.is_some() {
             return MemoryGate::NoSelector;
         }
         if stats {
@@ -544,6 +552,7 @@ pub(crate) mod tests {
             levels,
             kind: super::Kind::of(grid.step_ms),
             width: None,
+            language: None,
         };
         let mut plan = planned.plan.clone();
         let route = crate::metrics::route::decide(&planned, grid, &mut plan, false, 300_000);
@@ -923,6 +932,7 @@ pub(crate) mod tests {
     /// U2-10 (b): the lines naming a kind on 0fbee739; step 2.2 moved the
     /// width's line.
     const KIND_LINES: &[&str] = &[
+        "metrics/language.rs: range: planned.kind == Kind::Range,",
         "metrics/compiled.rs: let width = whole.width.filter(|_| kind == Kind::Range);",
         "metrics/compiled.rs: let res = if kind == Kind::Instant {",
         "metrics/promql_recent.rs: Kind::Instant",

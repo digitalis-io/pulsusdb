@@ -1585,6 +1585,62 @@ The last digit of `avg_over_time`, `stddev_over_time`, `stdvar_over_time`, `delt
 
 Around it stands whatever takes an instant vector, as in `topk(3, compare(…))`. The database works a comparison out in one statement, so it is never answered from the read cache (§3.2) or from the recent samples in memory (§3.1). A second statement is sent where the first read a rollup level (§3.6) and a step's window there has a native histogram, or for an instant or `@` the time shortly before it: a level holds none, so the second reads the raw samples, and its answer is the one returned. Read at a level, a comparison ends at the newest bucket that every server has built; where one of its arguments has no level, both are read raw.
 
+### 3.9 What something costs: `costql:`
+
+A dashboard asks for cost in PromQL, on `query` and `query_range`. The bills are those published through the [Cost API](#11-cost-api-costql). What did each provider cost in November? The panel sends an instant query for 1 December 00:00 UTC, and `$__range` is 30 days:
+
+```promql
+sum by (provider) (sum_over_time(costql:effective[$__range]))
+```
+
+| `provider` | `currency` | Value |
+|---|---|---|
+| `GCP` | `GBP` | `330.01` |
+| `AWS` | `JPY` | `1234` |
+| `AWS` | `USD` | `30.50` |
+
+```json
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"billing_currency":"GBP","cost_basis":"effective","cost_kind":"money","cost_origin":"provider","currency":"GBP","provider":"GCP"},"value":[1796083200,"330.01"]}]},"infos":["published bills only: a day a provider has not reported yet is missing here, not zero"],"cost":{"attribution":"charge_start"}}
+```
+
+The JSON shows one of the three series. The member `cost` says that a charge counts on the day it starts.
+
+**The amounts.** They are added up as decimal numbers and rounded once, half to even, to the decimals of the currency: two for most, none for `JPY`, three for `KWD`. Different currencies are never added together: `sum(…)` gives one series for each.
+
+| Name | FOCUS column |
+|---|---|
+| `costql:billed` | `BilledCost` |
+| `costql:effective` | `EffectiveCost` |
+
+**The time.** A point at time T with a range of one day has the charges that start from T less a day up to, and not including, T. So in a chart with a step of one day, `sum_over_time(costql:effective[$__interval])`, the cost of 20 November stands at 21 November 00:00. A window without charges has no point. `offset` and `@` work as for a metric.
+
+**The labels.** A filter (`=`, `!=`, `=~`, `!~`), `sum by` and `sum without` take these. A label without a value is absent from the series, and a filter sees it as the empty text.
+
+| In an answer | Labels |
+|---|---|
+| Without `sum by` | `provider`, `billing_account`, `sub_account`, `region`, `service_category`, `cloud_service`, `charge_category`, `resource_id` |
+| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type` |
+| Always | `currency`, `billing_currency`, `cost_basis`, `cost_origin`, `cost_kind` |
+
+**What is answered.** `sum_over_time` of a cost name over a range, by itself or in one `sum`, `sum by` or `sum without`. Everything else is refused, never answered in part:
+
+| Asked | HTTP | `errorType` | `error` |
+|---|---|---|---|
+| `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective` |
+| `sum by (service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: service is not a label of a cost name; these are: …` |
+| `costql:effective` without a range | `400` | `bad_data` | `INVALID_CONTEXT: costql:effective is read over a range: sum_over_time(costql:effective[$__range])` |
+| A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter` |
+| A request parameter that begins with `cost_` | `400` | `bad_data` | `INVALID_CONTEXT: cost_fill_policy is not a parameter of this server` |
+| Another function, operator or aggregation: `topk(1, …)`, `… * 2` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: topk is not available for cost names on this server yet; …` |
+| `sum without (currency) (…)` | `422` | `execution` | `CURRENCY_MISMATCH: sum without (currency) would add different currencies` |
+| `sum without (cost_basis) (…)` | `422` | `execution` | `UNIT_MISMATCH: sum without (cost_basis) would add amounts of different kinds` |
+| More series than `PULSUS_COST_MAX_SERIES` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the answer has more than 10000 series (PULSUS_COST_MAX_SERIES); group by fewer labels` |
+| More rows to read than `PULSUS_COST_MAX_ROWS_READ` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the query reads more than 1000000000 rows (PULSUS_COST_MAX_ROWS_READ); choose a shorter range or add a filter` |
+| The database was built without CostQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CostQL` |
+| No server of a shard answers, or all of them lag | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every bill line can be read now; send it again` |
+
+The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`. Each query is one statement to ClickHouse, and a range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
+
 ## 4. Traces query API
 
 **Retention.** A read that selects spans by a window — a search, a metrics query, a store-backed tag-values read, the service graph, the error origins — reads no span that started `N` days or more before the request, `N` being the retention the database states ([configuration.md §7](configuration.md)), whether or not storage has deleted it yet; a tag-catalog read lists only the names and values such a span carries; a metrics grid keeps its buckets and those before the cutoff hold no spans. A trace fetched by its id is not windowed and is served while storage holds it. No route refuses a window for its length, as the reference does past 168 h for a search or tag read and 24 h for a metrics read at its defaults: the read budgets bound every window.
@@ -2419,6 +2475,7 @@ Two engines evaluate regexes here: **ClickHouse's `match()`, which is RE2 itself
 | Logs | `\| drop` / `\| keep` matcher | `^(?:…)$` | in process, **as written** |
 | Logs | `label_replace(…)` | `^(?:…)$` | in process, **rewritten** |
 | Metrics | label matcher `=~` / `!~` | `^(?:…)$` | ClickHouse (RE2) when the selector reaches storage; in process, **rewritten**, when it is answered from the warm label cache |
+| Metrics | label of a cost name `=~` / `!~` (§3.9) | `^(?:…)$` | ClickHouse (RE2) |
 | Metrics | `label_replace`, `info()` ignore set | `^(?s:…)$` / `^(?:…)$` | in process, **rewritten** |
 | Traces | attribute/intrinsic comparison `=~` / `!~` | `^(?:…)$` | ClickHouse (RE2) |
 | Traces | search's `query=` parameter | — | **not compiled** — validated by a three-valued syntax check, never executed |
@@ -2680,7 +2737,7 @@ Keyword resolution. The reference resolves keywords at **lex** time, so a keywor
 
 ## 11. Cost API (CostQL)
 
-Issue #1043. A bill source is registered with the files it will deliver, and listed; a bill is created as an import, sent in parts, committed, checked and then published: from that moment it counts, in place of the bill that its scope had before. Querying bills is not built yet.
+Issue #1043. A bill source is registered with the files it will deliver, and listed; a bill is created as an import, sent in parts, committed, checked and then published: from that moment it counts, in place of the bill that its scope had before. PromQL queries ask what something costs by a cost name: §3.9.
 
 ```
 POST /api/v1/cost/sources                                          register a source

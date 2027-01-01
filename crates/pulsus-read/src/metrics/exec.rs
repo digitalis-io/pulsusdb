@@ -38,6 +38,7 @@ use std::future::Future;
 
 use futures::future::{join, join_all};
 use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings, request_memory};
+use pulsus_costql::query::BillTables;
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, NativeHistogram, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
@@ -583,8 +584,15 @@ impl SampleBudget {
     /// only the counter itself is synchronized — no other memory is
     /// published through it.
     pub(super) fn charge_one(&self) -> Result<(), TooBroadReason> {
-        let prior = self.used.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if prior >= self.cap {
+        self.charge(1)
+    }
+
+    /// [`Self::charge_one`] for `count` at once: all of them or none.
+    pub(super) fn charge(&self, count: u64) -> Result<(), TooBroadReason> {
+        let prior = self
+            .used
+            .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        if prior.saturating_add(count) > self.cap {
             return Err(TooBroadReason::MetricSamples { cap: self.cap });
         }
         Ok(())
@@ -610,7 +618,7 @@ pub struct MetricsEngine {
     /// that module — so no fetch path added here can reach `query_stream`
     /// without going through the `ChError` classification that turns an
     /// RE2-rejected user matcher into Prometheus's 400 rather than a 500.
-    dispatch: super::dispatch::MetricsDispatch,
+    pub(super) dispatch: super::dispatch::MetricsDispatch,
     pub(super) resolver: std::sync::Arc<super::labels::LabelCache>,
     pub(super) config: MetricsConfig,
     /// Issue #549, #579: whether aggregate nodes are offered to the
@@ -707,6 +715,10 @@ pub struct MetricsEngine {
     lead: std::sync::atomic::AtomicBool,
     /// Issue #914: `(sql, note)` of a withheld statement no stage carries.
     notes: std::sync::Mutex<Vec<(String, String)>>,
+    /// Where the bills are; `None` answers that there are none.
+    pub(super) bills: Option<std::sync::Arc<BillTables>>,
+    /// What the request sent to a language that is asked through PromQL.
+    pub(super) language_parameters: Vec<(String, String)>,
 }
 
 pub use super::explain::{MEMORY_ENTRY, STOPPED_ENTRY};
@@ -865,7 +877,20 @@ impl MetricsEngine {
             access: super::labels::Access::Serve,
             lead: std::sync::atomic::AtomicBool::new(false),
             notes: std::sync::Mutex::new(Vec::new()),
+            bills: None,
+            language_parameters: Vec::new(),
         }
+    }
+
+    pub fn with_bill_tables(mut self, bills: BillTables) -> Self {
+        self.bills = Some(std::sync::Arc::new(bills));
+        self
+    }
+
+    /// `parameters` are those that [`crate::languages::parameters`] finds.
+    pub fn with_language_parameters(mut self, parameters: Vec<(String, String)>) -> Self {
+        self.language_parameters = parameters;
+        self
     }
 
     /// Tests only (P4e): this engine with no aggregate node offered to the
@@ -1260,6 +1285,7 @@ impl MetricsEngine {
             serving,
             mut planned,
             tenant,
+            expr,
         } = front;
         // Issue #917: an instant query or a range evaluation is answered
         // from memory when it can be, with no statement; a declined one takes
@@ -1295,7 +1321,13 @@ impl MetricsEngine {
                 }
             }
         }
-        let mut compiled = self.compile(grid, tenant, planned?);
+        let planned = planned?;
+        if let Some(language) = planned.language {
+            // On the heap: every other query's future is as large as it was.
+            return Box::pin(self.answer_language(language, expr, tenant, planned, explain, facts))
+                .await;
+        }
+        let mut compiled = self.compile(grid, tenant, planned);
         let budget = SampleBudget::new(self.limits().max_samples());
         let route = &compiled.route;
         // Issue #914: the routing decision, from the planned reads.
@@ -3304,7 +3336,11 @@ impl MetricsEngine {
         stmt: &Statement,
     ) -> Result<Vec<R>, ReadError> {
         let mut rows = Vec::new();
-        self.fetch_lookup_each(stmt, |row| rows.push(row)).await?;
+        self.fetch_lookup_each(stmt, |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .await?;
         Ok(rows)
     }
 
@@ -3312,7 +3348,7 @@ impl MetricsEngine {
     pub(super) async fn fetch_lookup_each<R: ChRow>(
         &self,
         stmt: &Statement,
-        each: impl FnMut(R),
+        each: impl FnMut(R) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
         if !stmt.checked() {
             return Err(ReadError::Contract(super::render::check::UNCHECKED));
@@ -3925,6 +3961,11 @@ impl MetricsEngine {
             exemplar_count_query, exemplar_rows_query, exemplar_series_query,
             exemplar_thinned_query,
         };
+        let stored = without_languages(filters);
+        if stored.is_empty() && !filters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let filters = stored.as_slice();
         let tables = self.exemplar_tables();
         // Issue #914: C's count decides whether A, T and H are sent.
         self.lead();
@@ -4027,6 +4068,9 @@ impl MetricsEngine {
         limit: Option<usize>,
         limit_per_metric: Option<i64>,
     ) -> Result<Vec<MetricMeta>, ReadError> {
+        if metric.and_then(crate::languages::of_name).is_some() {
+            return Ok(Vec::new());
+        }
         let sql = super::sql::metadata_query(
             tenant,
             &self.config.metadata_table,
@@ -4243,6 +4287,10 @@ impl ReadSettings {
 /// with.
 pub(super) trait Sendable {
     fn settings(&self) -> ReadSettings;
+    /// The query parameters that the text reads, by name.
+    fn parameters(&self) -> &[(String, String)] {
+        &[]
+    }
     fn into_sql(self) -> String;
 }
 
@@ -4301,7 +4349,7 @@ impl MetricsEngine {
 
     /// Issue #989 step 9c: `read` as it is sent, with its own settings: the
     /// one place a read and its list are put together.
-    fn outgoing<T: Sendable>(&self, read: T) -> super::dispatch::Outgoing<T> {
+    pub(super) fn outgoing<T: Sendable>(&self, read: T) -> super::dispatch::Outgoing<T> {
         super::dispatch::Outgoing::of(read, |of| self.sent_settings(of))
     }
 
@@ -4313,11 +4361,17 @@ impl MetricsEngine {
         let config = &self.config;
         let lag_guard_secs = of.lag_guard.then_some(config.max_replica_delay_secs);
         let settings = match of.shape {
-            ReadShape::Samples | ReadShape::Lines { .. } => metrics_read_settings(
+            ReadShape::Samples => metrics_read_settings(
                 config.read_max_memory_bytes,
                 config.skip_unavailable_shards,
                 lag_guard_secs,
             ),
+            // A shard that is away, or whose servers all lag, is an error.
+            ReadShape::Lines { most_rows_read } => {
+                metrics_read_settings(config.read_max_memory_bytes, false, lag_guard_secs)
+                    .set("fallback_to_stale_replicas_for_distributed_queries", 0u64)
+                    .set("max_rows_to_read", most_rows_read)
+            }
             ReadShape::Series => series_read_settings(
                 config.read_max_memory_bytes,
                 config.distributed,
@@ -4475,12 +4529,25 @@ enum DiscoveryProjection {
 /// series in the window", never "no query at all"** — which is also why
 /// `discovery_metric_names` never hands `discovery_series` an empty
 /// leftover slice.
+///
+/// A filter on a name of a language that is asked through PromQL finds
+/// nothing, and is left out: what is left of such filters alone is no read.
 fn effective_filters(filters: &[DiscoveryFilter]) -> Vec<DiscoveryFilter> {
     if filters.is_empty() {
         vec![DiscoveryFilter::default()]
     } else {
-        filters.to_vec()
+        without_languages(filters)
     }
+}
+
+/// The filters that a stored series can pass.
+fn without_languages(filters: &[DiscoveryFilter]) -> Vec<DiscoveryFilter> {
+    let of_language = |filter: &&DiscoveryFilter| {
+        let name = filter.metric_name.as_deref();
+        name.and_then(crate::languages::of_name).is_some()
+    };
+    let stored = filters.iter().filter(|filter| !of_language(filter));
+    stored.cloned().collect()
 }
 
 /// What [`MetricsEngine::discovery_series`] reads by one statement.
@@ -6964,7 +7031,9 @@ pub(super) fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
         .unwrap_or(0)
         .max(0);
     PlanFacts {
-        shape_allowed: super::read_cache::shape_allowed(plan),
+        // What a language answers is kept nowhere.
+        shape_allowed: crate::languages::of(plan).is_none()
+            && super::read_cache::shape_allowed(plan),
         oldest_input_ms,
         reach_ms,
     }
@@ -10002,8 +10071,9 @@ mod limits_tests {
     use super::*;
 
     /// `MetricsEngine`'s size on the base (5395d7e3's product code, 96a4aea1)
-    /// and on step 5.1's head (a8c56fd9): 752 bytes on both.
-    const ENGINE_BYTES: usize = 752;
+    /// and on step 5.1's head (a8c56fd9): 752 bytes on both. Since then the
+    /// bill tables' pointer and the languages' parameters: 32 bytes.
+    const ENGINE_BYTES: usize = 784;
 
     /// **T5-9**: the view adds nothing to the engine, which is built per
     /// request.
@@ -11145,10 +11215,25 @@ pub(super) mod verdict_tests {
         let sql = cut(include_str!("sql.rs"));
         let series = cut(include_str!("render/series.rs"));
         let series_where = cut(include_str!("render/series_where.rs"));
+        let language = cut(include_str!("language.rs"));
         let mut failures = Vec::new();
         for (file, hay, needle, want) in [
+            // A language's statement, whose settings are its own.
+            (
+                "language",
+                language,
+                "shape: ReadShape::",
+                &["settings"][..],
+            ),
+            ("language", language, "self.outgoing(", &["answer_language"]),
+            ("language", language, "sent_settings(", &[]),
+            ("language", language, ".set(", &[]),
+            // The parameters are added to the list where it is made.
+            ("dispatch", dispatch, ".parameters()", &["of"]),
+            ("dispatch", dispatch, ".parameter(", &["of"]),
+            ("exec", exec, ".parameter(", &[]),
             // Whether the text keeps the lag guard.
-            ("exec", exec, "one_table_per_access(", &["of"][..]),
+            ("exec", exec, "one_table_per_access(", &["of"]),
             ("dispatch", dispatch, "one_table_per_access(", &[]),
             ("render", render, "one_table_per_access(", &[]),
             // Recorded with the mark, and judged at the send only for a text

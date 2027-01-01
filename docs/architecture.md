@@ -79,7 +79,7 @@ pulsusdb/
 │   ├── pulsus-promql/         # PromQL planner + hybrid evaluation engine
 │   ├── pulsus-traceql/        # TraceQL lexer, parser and validator
 │   ├── pulsus-catalogue/      # small tables whose every row is written once: the claim, and when two bodies are the same
-│   ├── pulsus-costql/         # CostQL's storage side: FOCUS columns, bill sources and manifests
+│   ├── pulsus-costql/         # CostQL: FOCUS columns, bill sources and manifests, and what a cost name asked through PromQL reads
 │   └── pulsus-ruler/          # rule storage, evaluation loop, write-back
 └── docs/
 ```

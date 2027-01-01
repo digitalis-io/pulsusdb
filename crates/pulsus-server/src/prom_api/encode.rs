@@ -39,6 +39,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Serialize;
 
+use pulsus_costql::query::Series as ExactSeries;
 use pulsus_read::{
     ExemplarSeries, ExplainStage, HistMatrixSeries, HistOrFloat, HistVectorSample, MatrixSeries,
     MetricMeta, PlanExplain, QueryResult, TsdbStatus, VectorSample,
@@ -501,6 +502,29 @@ fn explain_suffix(mut suffix: String, explain: Option<&PlanExplain>) -> String {
 // per the architect plan amendment).
 // ---------------------------------------------------------------------
 
+/// A series whose values are texts already: its points for a range, else its
+/// one point.
+fn push_exact_item(series: &ExactSeries, range: bool, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"{\"metric\":");
+    push_labels_object(out, &series.labels);
+    out.extend_from_slice(if range {
+        b",\"values\":["
+    } else {
+        b",\"value\":"
+    });
+    for (i, (time, amount)) in series.points.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.push(b'[');
+        push_prom_timestamp(out, *time);
+        out.push(b',');
+        push_json_string(out, amount);
+        out.push(b']');
+    }
+    out.extend_from_slice(if range { b"]}" } else { b"}" });
+}
+
 fn push_matrix_item(s: &MatrixSeries, out: &mut Vec<u8>) {
     out.reserve(64 + 32 * s.points.len());
     out.extend_from_slice(b"{\"metric\":");
@@ -786,6 +810,15 @@ pub(crate) fn query_response_annotated(
             items.sort_by(|a, b| a.labels.cmp(&b.labels));
             cut_to(items, n)
         }
+        (QueryResult::Exact(answer), limit) => {
+            for series in &mut answer.series {
+                series.labels.sort();
+            }
+            answer
+                .series
+                .sort_by(|one, other| one.labels.cmp(&other.labels));
+            limit.is_some_and(|n| cut_to(&mut answer.series, n))
+        }
         _ => false,
     };
     let mut annotations = annotations;
@@ -903,7 +936,27 @@ pub(crate) fn query_response_annotated(
             );
             json_response(Body::from(format!("{data_body}}}{annos}}}")))
         }
-        QueryResult::Exact(_) => json_response(Body::empty()),
+        QueryResult::Exact(answer) => {
+            let range = answer.range;
+            let kind = if range { "matrix" } else { "vector" };
+            let prefix = format!(
+                "{{\"status\":\"success\",\"data\":{{\"resultType\":\"{kind}\",\"result\":["
+            );
+            let suffix = explain_suffix("]".to_string(), explain.as_ref());
+            let (member, facts) = (json_string(answer.language.member), answer.facts);
+            let suffix = format!("{suffix}}}{annos},{member}:{facts}}}");
+            json_response(stream_array(
+                prefix.into_bytes(),
+                answer.series,
+                meter.render_into(
+                    |series: &ExactSeries| series.points.len(),
+                    move |series: &ExactSeries, out: &mut Vec<u8>| {
+                        push_exact_item(series, range, out)
+                    },
+                ),
+                suffix.into_bytes(),
+            ))
+        }
         // Unreachable: `MetricsEngine` never produces `QueryResult::Streams`
         // (a `LogQlEngine`-only variant of the shared `QueryResult` type,
         // mirrors `logs_api::encode`'s own historical handling of

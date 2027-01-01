@@ -186,7 +186,7 @@ pub(super) async fn query_impl(
         Some(v) => Some(params::parse_timeout(v)?),
         None => None,
     };
-    let (lookback_ms, opts) = query_options(&pairs, headers)?;
+    let (lookback_ms, opts) = query_options(&pairs, query, headers)?;
     let query_params = MetricQueryParams {
         start_ms: at_ms,
         end_ms: at_ms,
@@ -310,7 +310,7 @@ pub(super) async fn query_range_impl(
         Some(v) => Some(params::parse_timeout(v)?),
         None => None,
     };
-    let (lookback_ms, opts) = query_options(&pairs, headers)?;
+    let (lookback_ms, opts) = query_options(&pairs, query, headers)?;
     // Issue #948: one membership view for the whole request, its copy and
     // its tails included.
     let query_params = MetricQueryParams {
@@ -372,18 +372,22 @@ fn request_view(state: &AppState) -> Option<std::sync::Arc<pulsus_recent::member
 
 /// How a `query`/`query_range` answer is asked for beyond its expression
 /// and range (issue #499).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ResponseOptions {
     explain: ExplainMode,
     limit: Option<usize>,
     stats_requested: bool,
+    /// What is sent to a language that is asked through PromQL.
+    language_parameters: Vec<(String, String)>,
 }
 
 /// The parameters `query` and `query_range` share beyond their range
 /// (issue #499): `lookback_delta`, `limit` and `stats`, all parsed before
-/// any engine work, so an invalid value is a `400 bad_data`.
+/// any engine work, so an invalid value is a `400 bad_data`; and those of a
+/// language, which alone knows whether they are valid.
 fn query_options(
     pairs: &[(String, String)],
+    query: &str,
     headers: &HeaderMap,
 ) -> Result<(Option<i64>, ResponseOptions), ParamError> {
     let lookback_ms = params::parse_lookback_delta(params::nonempty(pairs, "lookback_delta"))?;
@@ -394,6 +398,7 @@ fn query_options(
             explain: crate::middleware::explain_mode(headers),
             limit,
             stats_requested: params::nonempty(pairs, "stats").is_some(),
+            language_parameters: pulsus_read::languages::parameters(pairs, query),
         },
     ))
 }
@@ -432,6 +437,7 @@ async fn run_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
+        language_parameters: opts.language_parameters,
     };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
@@ -618,6 +624,7 @@ async fn run_explain_only(
         recent: false,
         expiry_ms: Some(expiry_ms),
         explain_only: true,
+        language_parameters: opts.language_parameters,
     };
     let stats = opts.stats_requested;
     let cache = state.read_cache.get().cloned().filter(|_| range);
@@ -706,6 +713,7 @@ async fn run_range_query(
             if let Some(c) = other {
                 c.record_bypass(read_cache::BypassReason::Explain);
             }
+            let recent = opts.explain == ExplainMode::Off && !opts.stats_requested;
             let res = run_query(
                 state,
                 lookback_ms,
@@ -715,7 +723,7 @@ async fn run_range_query(
                 p,
                 opts,
                 at_ms,
-                opts.explain == ExplainMode::Off && !opts.stats_requested,
+                recent,
                 expiry_ms,
             )
             .await?;
@@ -735,6 +743,7 @@ async fn run_range_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
+        language_parameters: opts.language_parameters,
     };
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
