@@ -29,7 +29,8 @@ pub struct CompareSql<'a> {
     pub asked: Option<(i64, i64)>,
 }
 
-/// What gives an argument's values.
+/// What gives an argument's values; a statement has two at most.
+#[allow(clippy::large_enum_variant)]
 pub enum ArgumentSql<'a> {
     Leaf(SideSql<'a>),
     /// An aggregation, its results told by the table named.
