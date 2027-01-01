@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use pulsus_catalogue::claim::{CatalogueTables, ClaimError};
 use pulsus_clickhouse::ChClient;
 use pulsus_costql::errors::CostError;
-use pulsus_costql::source::Refusal;
+use pulsus_costql::fields::Refusal;
 use pulsus_model::Tenant;
 
 use crate::app::AppState;

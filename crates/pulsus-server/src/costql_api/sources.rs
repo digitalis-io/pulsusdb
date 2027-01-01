@@ -12,10 +12,8 @@ use pulsus_clickhouse::ChError;
 use pulsus_costql::answer::{self, Registered};
 use pulsus_costql::catalogue::{self, ListedSource, ManifestRow, SourceRow};
 use pulsus_costql::errors::CostError;
-use pulsus_costql::source::{
-    MAPPING_VERSION_RULE, MAX_MAPPING_VERSION, Manifest, Refusal, Registration, SOURCE_ID_RULE,
-    SentFields, is_source_id,
-};
+use pulsus_costql::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBER_RULE};
+use pulsus_costql::source::{Manifest, Registration, SOURCE_ID_RULE, is_source_id};
 
 use crate::app::AppState;
 
@@ -106,8 +104,8 @@ async fn claim_manifest(
 fn path_version(text: &str) -> Result<u64, Refusal> {
     text.parse::<u64>()
         .ok()
-        .filter(|version| *version <= MAX_MAPPING_VERSION && version.to_string() == text)
-        .ok_or_else(|| Refusal::new("mapping_version", MAPPING_VERSION_RULE))
+        .filter(|version| *version <= MAX_WHOLE_NUMBER && version.to_string() == text)
+        .ok_or_else(|| Refusal::new("mapping_version", WHOLE_NUMBER_RULE))
 }
 
 /// The body as it was sent: JSON, so UTF-8.

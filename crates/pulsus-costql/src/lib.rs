@@ -4,6 +4,7 @@
 //! | module | its one decision |
 //! |---|---|
 //! | [`focus`] | which columns a dataset has in a version |
+//! | [`fields`] | how a body is held against the list of its fields |
 //! | [`source`] | what a registration and a manifest may say |
 //! | [`catalogue`] | the claimed rows, and the statements over them |
 //! | [`answer`] | what a registration is answered |
@@ -12,5 +13,6 @@
 pub mod answer;
 pub mod catalogue;
 pub mod errors;
+pub mod fields;
 pub mod focus;
 pub mod source;

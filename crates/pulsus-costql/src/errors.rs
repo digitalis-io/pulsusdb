@@ -2,7 +2,7 @@
 
 use pulsus_catalogue::claim::ClaimError;
 
-use crate::source::Refusal;
+use crate::fields::Refusal;
 
 /// Every refusal of a cost route behind the login.
 #[derive(Debug, thiserror::Error)]
