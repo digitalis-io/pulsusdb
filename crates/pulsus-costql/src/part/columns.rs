@@ -1,6 +1,7 @@
 //! Where a column of the file goes.
 
-use parquet::schema::types::SchemaDescriptor;
+use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
+use parquet::schema::types::{SchemaDescriptor, Type};
 
 use super::check::{Check, Faults};
 use crate::focus::{self, Dataset, Kind, Version};
@@ -10,6 +11,10 @@ pub const STORED_VERSION: Version = Version::V1_5;
 
 /// The columns without which no line can be stored.
 pub const NEEDED: [&str; 2] = ["BillingPeriodStart", "ChargePeriodStart"];
+
+const SERVICE_PROVIDER: &str = "ServiceProviderName";
+/// What a version without [`SERVICE_PROVIDER`] calls it.
+const PROVIDER: &str = "ProviderName";
 
 /// What is done with a column's values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +40,115 @@ pub struct Target {
 /// The file's columns in byte order of name, and what is wrong with those
 /// that are not read.
 pub fn targets(schema: &SchemaDescriptor, version: Version, faults: &mut Faults) -> Vec<Target> {
-    Vec::new()
+    let mut sent: Vec<(usize, &Type)> = schema
+        .root_schema()
+        .get_fields()
+        .iter()
+        .map(|field| field.as_ref())
+        .enumerate()
+        .collect();
+    sent.sort_by(|(_, left), (_, right)| left.name().cmp(right.name()));
+    let mut targets = Vec::with_capacity(sent.len());
+    for same_name in sent.chunk_by(|(_, left), (_, right)| left.name() == right.name()) {
+        let (in_file, column) = same_name[0];
+        let name = column.name();
+        let found = match (same_name.len(), place(name, version)) {
+            (_, None) => Err(Check::UnknownColumn),
+            (1, Some((kind, goes))) if takes(kind, column) => Ok((kind, goes)),
+            (1, Some(_)) => Err(Check::ColumnType),
+            (_, Some(_)) => Err(Check::RepeatedColumn),
+        };
+        match found {
+            Ok((kind, goes)) => targets.push(Target {
+                name: name.to_owned(),
+                kind,
+                goes,
+                in_file,
+            }),
+            Err(check) => faults.of_file(name, check),
+        }
+    }
+    for needed in NEEDED {
+        if sent.iter().all(|(_, column)| column.name() != needed) {
+            faults.of_file(needed, Check::MissingColumn);
+        }
+    }
+    targets
+}
+
+/// What a column of this name holds and where it goes; `None` for a name the
+/// version does not have.
+fn place(name: &str, version: Version) -> Option<(Kind, Goes)> {
+    if name.starts_with("x_") {
+        return Some((Kind::String, Goes::Extension));
+    }
+    let column = focus::column(version, Dataset::CostAndUsage, name)?;
+    let goes = match stored_at(name) {
+        Some(at) => Goes::Column(at),
+        None if name == PROVIDER && !has(version, SERVICE_PROVIDER) => {
+            stored_at(SERVICE_PROVIDER).map_or(Goes::Extension, Goes::Both)
+        }
+        None => Goes::Extension,
+    };
+    Some((column.kind, goes))
+}
+
+fn has(version: Version, name: &str) -> bool {
+    focus::column(version, Dataset::CostAndUsage, name).is_some()
 }
 
 /// The place of a column among those of a stored line.
 pub fn stored_at(name: &str) -> Option<usize> {
-    Some(0)
+    focus::columns(STORED_VERSION, Dataset::CostAndUsage)
+        .iter()
+        .position(|column| column.name == name)
+}
+
+/// Whether a column of the file can hold values of `kind`. Only the file's
+/// own schema is asked, never what a writer noted beside it.
+fn takes(kind: Kind, column: &Type) -> bool {
+    if !column.is_primitive() || is_repeated(column) {
+        return false;
+    }
+    let info = column.get_basic_info();
+    let (logical, converted) = (info.logical_type_ref(), info.converted_type());
+    match kind {
+        Kind::String | Kind::Json => {
+            column.get_physical_type() == PhysicalType::BYTE_ARRAY
+                && match logical {
+                    Some(logical) => matches!(
+                        logical,
+                        LogicalType::String | LogicalType::Json | LogicalType::Enum
+                    ),
+                    None => matches!(
+                        converted,
+                        ConvertedType::UTF8 | ConvertedType::JSON | ConvertedType::ENUM
+                    ),
+                }
+        }
+        Kind::Decimal => match logical {
+            Some(logical) => matches!(logical, LogicalType::Decimal { .. }),
+            None => converted == ConvertedType::DECIMAL,
+        },
+        Kind::DateTime => match logical {
+            Some(logical) => matches!(
+                logical,
+                LogicalType::Timestamp {
+                    is_adjusted_to_u_t_c: true,
+                    ..
+                }
+            ),
+            None => matches!(
+                converted,
+                ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS
+            ),
+        },
+    }
+}
+
+fn is_repeated(column: &Type) -> bool {
+    let info = column.get_basic_info();
+    info.has_repetition() && info.repetition() == Repetition::REPEATED
 }
 
 #[cfg(test)]

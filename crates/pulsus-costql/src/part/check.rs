@@ -1,5 +1,8 @@
 //! The faults a part can have that a stored line cannot.
 
+/// How many faults of one part are named; the others are counted.
+const NAMED: usize = 1000;
+
 /// What a fault is, by the name the sender reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
@@ -73,10 +76,29 @@ impl Faults {
 
     /// A fault of the file. It stands before those of lines, whenever it is
     /// found.
-    pub fn of_file(&mut self, column: &str, check: Check) {}
+    pub fn of_file(&mut self, column: &str, check: Check) {
+        let after = self.named.partition_point(|fault| fault.row_ordinal == 0);
+        let fault = Fault {
+            row_ordinal: 0,
+            column: column.to_owned(),
+            check,
+        };
+        self.named.insert(after, fault);
+        self.named.truncate(NAMED);
+        self.total += 1;
+    }
 
     /// A fault of a line. Lines come in their order.
-    pub fn of_line(&mut self, row_ordinal: u64, column: &str, check: Check) {}
+    pub fn of_line(&mut self, row_ordinal: u64, column: &str, check: Check) {
+        if self.named.len() < NAMED {
+            self.named.push(Fault {
+                row_ordinal,
+                column: column.to_owned(),
+                check,
+            });
+        }
+        self.total += 1;
+    }
 }
 
 #[cfg(test)]

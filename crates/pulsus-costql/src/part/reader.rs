@@ -4,11 +4,30 @@
 use std::fs::File;
 
 use bytes::Bytes;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::basic::Compression;
+use parquet::file::metadata::ParquetMetaData;
 
-use super::check::Faults;
-use super::line::Totals;
+use super::cell::{Cells, Value};
+use super::check::{Check, Faults};
+use super::columns::{NEEDED, targets};
+use super::encode::Encoder;
+use super::line::{Maker, Stored, Totals, digest, write_line};
 use crate::focus::Version;
 use crate::source::{Manifest, ResourceId, RowClass};
+
+/// Lines in memory at a time.
+const LINES_AT_ONCE: usize = 1024;
+
+/// The most lines of one insert.
+const INSERT_LINES: u64 = 16_384;
+/// The most bytes of one insert.
+const INSERT_BYTES: usize = 32 << 20;
+/// Lines whose ordinals divided by this are equal go to one shard.
+const SHARD_LINES: u64 = 65_536;
+/// The bytes handed on at a time.
+const CHUNK_BYTES: usize = 1 << 20;
 
 /// What a part is read by.
 #[derive(Debug, Clone)]
@@ -74,11 +93,221 @@ pub fn read_part(
     plan: &Plan,
     sink: &mut impl LineSink,
 ) -> Result<PartSummary, SinkError> {
+    let mut faults = Faults::default();
+    let mut row_count = 0;
+    let mut totals = Totals::default();
+    let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+    match ParquetRecordBatchReaderBuilder::try_new_with_options(file, options) {
+        Ok(opened) if is_readable(opened.metadata()) => {
+            let mut part = Part {
+                maker: Maker::new(
+                    targets(opened.parquet_schema(), plan.focus_version, &mut faults),
+                    &plan.unsupplied,
+                    plan.resource_id.as_ref(),
+                ),
+                encoder: Encoder::new(&plan.tenant, &plan.source_id, plan.batch_id),
+                plan,
+                faults,
+                row_count,
+                totals,
+                insert: Insert::default(),
+            };
+            let lines: i64 = opened
+                .metadata()
+                .row_groups()
+                .iter()
+                .map(|group| group.num_rows())
+                .sum();
+            if u64::try_from(lines) != Ok(plan.row_count) {
+                part.faults.of_file("", Check::RowCount);
+            }
+            part.read(opened, sink)?;
+            (faults, row_count, totals) = (part.faults, part.row_count, part.totals);
+        }
+        _ => faults.of_file("", Check::Format),
+    }
+    if !faults.is_empty() {
+        totals = Totals::default();
+    }
     Ok(PartSummary {
-        row_count: 0,
-        totals: Totals::default(),
-        faults: Faults::default(),
+        row_count,
+        totals,
+        faults,
     })
+}
+
+/// Whether each column is compressed in a way that is read.
+fn is_readable(metadata: &ParquetMetaData) -> bool {
+    metadata.row_groups().iter().all(|group| {
+        group.columns().iter().all(|column| {
+            matches!(
+                column.compression(),
+                Compression::UNCOMPRESSED | Compression::SNAPPY
+            )
+        })
+    })
+}
+
+/// A part under way.
+struct Part<'a> {
+    plan: &'a Plan,
+    maker: Maker,
+    encoder: Encoder,
+    faults: Faults,
+    row_count: u64,
+    totals: Totals,
+    insert: Insert,
+}
+
+/// The insert that is being filled.
+#[derive(Default)]
+struct Insert {
+    lines: u64,
+    bytes: usize,
+    /// The ordinal of its first line.
+    first_row: u64,
+    digests: Vec<u8>,
+    /// Encoded, and not handed on yet.
+    chunk: Vec<u8>,
+}
+
+impl Part<'_> {
+    fn read(
+        &mut self,
+        opened: ParquetRecordBatchReaderBuilder<File>,
+        sink: &mut impl LineSink,
+    ) -> Result<(), SinkError> {
+        let mut in_file: Vec<usize> = self
+            .maker
+            .targets()
+            .iter()
+            .map(|target| target.in_file)
+            .collect();
+        in_file.sort_unstable();
+        // Of each target, the place of its column in a batch: as in the file.
+        let in_batch: Vec<usize> = self
+            .maker
+            .targets()
+            .iter()
+            .map(|target| in_file.partition_point(|other| *other < target.in_file))
+            .collect();
+        let columns = ProjectionMask::roots(opened.parquet_schema(), in_file);
+        let batches = opened
+            .with_projection(columns)
+            .with_batch_size(LINES_AT_ONCE)
+            .build();
+        let Ok(batches) = batches else {
+            self.faults.of_file("", Check::Format);
+            return Ok(());
+        };
+        let (mut text, mut encoded) = (String::new(), Vec::new());
+        for batch in batches {
+            let Ok(batch) = batch else {
+                return self.unreadable(sink);
+            };
+            let cells: Option<Vec<Cells<'_>>> = in_batch
+                .iter()
+                .map(|at| Cells::of(batch.column(*at)))
+                .collect();
+            let Some(cells) = cells else {
+                return self.unreadable(sink);
+            };
+            let mut line: Vec<Option<Value<'_>>> = Vec::with_capacity(cells.len());
+            let mut stored = Stored::default();
+            for i in 0..batch.num_rows() {
+                let row_ordinal = self.plan.first_row + self.row_count;
+                line.clear();
+                let had_faults = !self.faults.is_empty();
+                for (cells, target) in cells.iter().zip(self.maker.targets()) {
+                    let value = match cells.value(i) {
+                        Ok(None) if NEEDED.contains(&target.name.as_str()) => Err(Check::NotNull),
+                        value => value,
+                    };
+                    match value {
+                        Ok(value) => line.push(value),
+                        Err(Check::Format) => return self.unreadable(sink),
+                        Err(check) => {
+                            line.push(None);
+                            self.faults.of_line(row_ordinal, &target.name, check);
+                        }
+                    }
+                }
+                self.row_count += 1;
+                if self.faults.is_empty() {
+                    write_line(&mut text, &line);
+                    self.maker.add(&line, &mut self.totals);
+                    encoded.clear();
+                    if self.plan.stores_lines {
+                        self.maker.store(&line, &mut stored);
+                        self.encoder.line(&mut encoded, row_ordinal, &stored);
+                    }
+                    self.insert
+                        .take(row_ordinal, digest(&text), &encoded, sink)?;
+                } else if !had_faults {
+                    sink.break_off()?;
+                }
+            }
+        }
+        if self.faults.is_empty() {
+            self.insert.end(sink)?;
+        }
+        Ok(())
+    }
+
+    /// The rest of the file cannot be read.
+    fn unreadable(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
+        if self.faults.is_empty() {
+            sink.break_off()?;
+        }
+        self.faults.of_file("", Check::Format);
+        Ok(())
+    }
+}
+
+impl Insert {
+    /// Takes one line, after ending the insert when the line no longer
+    /// belongs to it.
+    fn take(
+        &mut self,
+        row_ordinal: u64,
+        digest: [u8; 32],
+        encoded: &[u8],
+        sink: &mut impl LineSink,
+    ) -> Result<(), SinkError> {
+        if self.lines == INSERT_LINES
+            || self.bytes + encoded.len() > INSERT_BYTES
+            || row_ordinal.is_multiple_of(SHARD_LINES)
+        {
+            self.end(sink)?;
+        }
+        if self.lines == 0 {
+            self.first_row = row_ordinal;
+        }
+        self.lines += 1;
+        self.bytes += encoded.len();
+        self.digests.extend_from_slice(&digest);
+        self.chunk.extend_from_slice(encoded);
+        if self.chunk.len() >= CHUNK_BYTES {
+            self.hand_on(sink)?;
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
+        if self.lines == 0 {
+            return Ok(());
+        }
+        self.hand_on(sink)?;
+        (self.lines, self.bytes) = (0, 0);
+        sink.insert_ends(self.first_row, std::mem::take(&mut self.digests))
+    }
+
+    fn hand_on(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        sink.chunk(Bytes::from(std::mem::take(&mut self.chunk)))
+    }
 }
 
 #[cfg(test)]

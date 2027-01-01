@@ -2,14 +2,17 @@
 //! out, the resource it is for, and the part's sums.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use arrow_buffer::i256;
 use clickhouse::types::Int256;
+use pulsus_catalogue::canonical::json_text;
 use sha2::{Digest, Sha256};
 
-use super::cell::Value;
-use super::columns::{Target, stored_at};
-use crate::source::{ResourceId, RowClass};
+use super::cell::{PLACES, Value};
+use super::columns::{Goes, Target, stored_at};
+use crate::focus::{self, Dataset};
+use crate::source::{Condition, Operand, ResourceId, RowClass, Test};
 
 /// The values of one line, one for each [`Target`].
 pub type Delivered<'a> = [Option<Value<'a>>];
@@ -17,15 +20,186 @@ pub type Delivered<'a> = [Option<Value<'a>>];
 /// Writes the line whose SHA-256 is its digest, its end of line included.
 pub fn write_line(out: &mut String, line: &Delivered<'_>) {
     out.clear();
+    out.push('[');
+    for (i, value) in line.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match value {
+            None => out.push_str("null"),
+            Some(Value::Text(text)) => json_text(out, text),
+            Some(Value::Number(number)) => write_number(out, *number),
+            Some(Value::Time(seconds)) => write_time(out, *seconds),
+        }
+    }
+    out.push_str("]\n");
+}
+
+fn write_number(out: &mut String, number: i128) {
+    let in_one = 10_u128.pow(PLACES);
+    let size = number.unsigned_abs();
+    let sign = if number < 0 { "-" } else { "" };
+    let (whole, places) = (size / in_one, size % in_one);
+    let places_wide = PLACES as usize;
+    // Writing to a String cannot fail.
+    let _ = write!(out, "\"{sign}{whole}.{places:0places_wide$}\"");
+}
+
+fn write_time(out: &mut String, seconds: u32) {
+    let (year, month, day) = date(seconds / 86_400);
+    let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
+    let _ = write!(
+        out,
+        "\"{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000000Z\""
+    );
+}
+
+/// The date `days` after 1 January 1970.
+fn date(days: u32) -> (u32, u32, u32) {
+    // Counted in years that begin on 1 March, so that a leap day is a year's
+    // last, from 1 March of the year 0.
+    let days = days + 719_468;
+    let in_four_centuries = days % 146_097;
+    let year = (in_four_centuries - in_four_centuries / 1460 + in_four_centuries / 36_524
+        - in_four_centuries / 146_096)
+        / 365;
+    let in_year = in_four_centuries - (365 * year + year / 4 - year / 100);
+    let month = (5 * in_year + 2) / 153;
+    let day = in_year - (153 * month + 2) / 5 + 1;
+    let (month, next) = if month < 10 {
+        (month + 3, 0)
+    } else {
+        (month - 9, 1)
+    };
+    (year + days / 146_097 * 400 + next, month, day)
 }
 
 pub fn digest(line: &str) -> [u8; 32] {
-    [0; 32]
+    Sha256::digest(line.as_bytes()).into()
+}
+
+/// The place of the column `name` among the delivered ones.
+fn place_of(targets: &[Target], name: &str) -> Option<usize> {
+    targets.iter().position(|target| target.name == name)
+}
+
+/// The costs a class of lines comes without.
+pub struct Unsupplied {
+    /// Of the cost among a stored line's columns.
+    stored_at: usize,
+    rows: Vec<Vec<PlacedCondition>>,
+}
+
+/// The columns whose delivered 0 is no cost on such a line.
+const UNSUPPLIED_COSTS: [&str; 2] = ["ListCost", "ContractedCost"];
+
+/// A condition whose columns have been looked up in the file; `None` for one
+/// the file lacks.
+struct PlacedCondition {
+    column: Option<usize>,
+    test: PlacedTest,
+}
+
+enum PlacedTest {
+    Equal(PlacedOperand),
+    NotEqual(PlacedOperand),
+    In(Vec<String>),
+    Null,
+    NotNull,
+}
+
+enum PlacedOperand {
+    Value(String),
+    Column(Option<usize>),
+}
+
+fn text_at<'a>(line: &Delivered<'a>, column: Option<usize>) -> Option<&'a str> {
+    line[column?]?.text()
+}
+
+impl PlacedCondition {
+    fn of(condition: &Condition, targets: &[Target]) -> PlacedCondition {
+        let operand = |operand: &Operand| match operand {
+            Operand::Value(text) => PlacedOperand::Value(text.clone()),
+            Operand::Column(name) => PlacedOperand::Column(place_of(targets, name)),
+        };
+        PlacedCondition {
+            column: place_of(targets, &condition.column),
+            test: match &condition.test {
+                Test::Equal(with) => PlacedTest::Equal(operand(with)),
+                Test::NotEqual(with) => PlacedTest::NotEqual(operand(with)),
+                Test::In(texts) => PlacedTest::In(texts.clone()),
+                Test::Null => PlacedTest::Null,
+                Test::NotNull => PlacedTest::NotNull,
+            },
+        }
+    }
+
+    /// A null meets `null` alone.
+    fn holds(&self, line: &Delivered<'_>) -> bool {
+        let Some(text) = text_at(line, self.column) else {
+            return matches!(self.test, PlacedTest::Null);
+        };
+        let other = |operand: &PlacedOperand| match operand {
+            PlacedOperand::Value(value) => Some(value == text),
+            PlacedOperand::Column(column) => text_at(line, *column).map(|other| other == text),
+        };
+        match &self.test {
+            PlacedTest::Equal(with) => other(with) == Some(true),
+            PlacedTest::NotEqual(with) => other(with) == Some(false),
+            PlacedTest::In(texts) => texts.iter().any(|one| one == text),
+            PlacedTest::Null => false,
+            PlacedTest::NotNull => true,
+        }
+    }
+}
+
+impl Unsupplied {
+    fn all(classes: &[RowClass], targets: &[Target]) -> Vec<Unsupplied> {
+        let costs = classes
+            .iter()
+            .filter(|class| UNSUPPLIED_COSTS.contains(&class.column.as_str()));
+        costs
+            .filter_map(|class| {
+                let placed = |set: &Vec<Condition>| {
+                    set.iter()
+                        .map(|condition| PlacedCondition::of(condition, targets))
+                        .collect()
+                };
+                Some(Unsupplied {
+                    stored_at: stored_at(&class.column)?,
+                    rows: class.rows.iter().map(placed).collect(),
+                })
+            })
+            .collect()
+    }
+
+    fn meets(&self, line: &Delivered<'_>) -> bool {
+        self.rows
+            .iter()
+            .any(|set| set.iter().all(|condition| condition.holds(line)))
+    }
 }
 
 /// What a part's lines are made into, beside their digests.
 pub struct Maker {
     targets: Vec<Target>,
+    unsupplied: Vec<Unsupplied>,
+    /// `CommitmentDiscountStatus` among the delivered columns.
+    commitment_status: Option<usize>,
+    resource: Option<PlacedResource>,
+    /// `BillingCurrency`, `BilledCost` and `EffectiveCost` among them.
+    currency: Option<usize>,
+    billed: Option<usize>,
+    effective: Option<usize>,
+}
+
+struct PlacedResource {
+    resource: Option<usize>,
+    /// The columns it is unique within; `None` when it is everywhere.
+    within: Option<Vec<Option<usize>>>,
+    /// `ServiceProviderName` among a stored line's columns.
+    provider: usize,
 }
 
 /// One line as it is stored.
@@ -43,7 +217,28 @@ impl Maker {
         unsupplied: &[RowClass],
         resource_id: Option<&ResourceId>,
     ) -> Maker {
-        Maker { targets }
+        let place = |name| place_of(&targets, name);
+        let resource = resource_id.and_then(|resource_id| {
+            Some(PlacedResource {
+                resource: place("ResourceId"),
+                within: match resource_id {
+                    ResourceId::Unique => None,
+                    ResourceId::Within(names) => {
+                        Some(names.iter().map(|name| place(name)).collect())
+                    }
+                },
+                provider: stored_at("ServiceProviderName")?,
+            })
+        });
+        Maker {
+            unsupplied: Unsupplied::all(unsupplied, &targets),
+            commitment_status: place("CommitmentDiscountStatus"),
+            resource,
+            currency: place("BillingCurrency"),
+            billed: place("BilledCost"),
+            effective: place("EffectiveCost"),
+            targets,
+        }
     }
 
     pub fn targets(&self) -> &[Target] {
@@ -52,11 +247,59 @@ impl Maker {
 
     /// Fills `stored` from `line`.
     pub fn store<'a>(&'a self, line: &Delivered<'a>, stored: &mut Stored<'a>) {
-        stored.columns.resize(100, None);
+        let columns = focus::columns(super::columns::STORED_VERSION, Dataset::CostAndUsage);
+        stored.columns.clear();
+        stored.columns.resize(columns.len(), None);
+        stored.extensions.clear();
+        for (target, value) in self.targets.iter().zip(line) {
+            let (column, extension) = match target.goes {
+                Goes::Column(at) => (Some(at), false),
+                Goes::Extension => (None, true),
+                Goes::Both(at) => (Some(at), true),
+            };
+            if let Some(at) = column {
+                stored.columns[at] = *value;
+            }
+            if let (true, Some(text)) = (extension, value.and_then(Value::text)) {
+                stored.extensions.push((&target.name, text));
+            }
+        }
+        let is_unused = text_at(line, self.commitment_status) == Some("Unused");
+        for cost in &self.unsupplied {
+            if !is_unused && cost.meets(line) {
+                stored.columns[cost.stored_at] = None;
+            }
+        }
+        stored.resource_key = self.resource_key(line, &stored.columns);
+    }
+
+    fn resource_key(&self, line: &Delivered<'_>, stored: &[Option<Value<'_>>]) -> Option<String> {
+        let placed = self.resource.as_ref()?;
+        let resource = text_at(line, placed.resource).filter(|text| !text.is_empty())?;
+        let Some(within) = &placed.within else {
+            return Some(resource.to_owned());
+        };
+        let provider = stored[placed.provider].and_then(Value::text);
+        let within = within.iter().map(|column| text_at(line, *column));
+        let mut key = String::from("[");
+        for part in std::iter::once(provider).chain(within) {
+            match part {
+                Some(text) => json_text(&mut key, text),
+                None => key.push_str("null"),
+            }
+            key.push(',');
+        }
+        json_text(&mut key, resource);
+        key.push(']');
+        Some(key)
     }
 
     /// Adds `line`'s costs to the sums.
-    pub fn add(&self, line: &Delivered<'_>, totals: &mut Totals) {}
+    pub fn add(&self, line: &Delivered<'_>, totals: &mut Totals) {
+        let cost = |column: Option<usize>| column.and_then(|at| line[at]?.number()).unwrap_or(0);
+        let currency = text_at(line, self.currency).unwrap_or_default();
+        totals.add(currency, cost(self.billed), cost(self.effective));
+    }
 }
 
 /// A part's sums by currency: billed and effective, in units of the 12th
@@ -72,6 +315,18 @@ impl Totals {
             (currency.clone(), (stored(*billed), stored(*effective)))
         });
         rows.collect()
+    }
+
+    fn add(&mut self, currency: &str, billed: i128, effective: i128) {
+        let add = |sum: &mut (i256, i256)| {
+            // A part has too few lines to fill 256 bits.
+            sum.0 = sum.0.wrapping_add(i256::from_i128(billed));
+            sum.1 = sum.1.wrapping_add(i256::from_i128(effective));
+        };
+        match self.0.get_mut(currency) {
+            Some(sum) => add(sum),
+            None => add(self.0.entry(currency.to_owned()).or_default()),
+        }
     }
 }
 
