@@ -533,6 +533,10 @@ mod tests {
                 Some("a metric name with a second matcher on the name"),
             ),
             (
+                r#"rate({__name__="m_total", __name__!="n"}[5m])"#,
+                Some("rate() of a metric name with a second matcher on the name"),
+            ),
+            (
                 "m_total * scalar(n_total)",
                 Some("a number that can change with the step"),
             ),
@@ -553,6 +557,27 @@ mod tests {
                     (Err(refused), None) => panic!("{query}: {refused}"),
                 }
             }
+        }
+    }
+
+    /// `predict_linear` at a fixed time, in a query over many steps, is refused
+    /// for the time, not for its number.
+    #[tokio::test]
+    async fn a_prediction_at_a_fixed_time_is_named() {
+        let fixed = "predict_linear(m_total[5m] @ end(), 60)";
+        for query in [
+            format!("compare({fixed}, n_total)"),
+            format!("compare(n_total, {fixed})"),
+            format!("compare({fixed} ^ 2, n_total)"),
+        ] {
+            let Err(refused) = explain_only_back(&query, 2 * DAY, 12 * MINUTE, None).await else {
+                panic!("{query} is answered");
+            };
+            assert_eq!(
+                refused.to_string(),
+                "promql: not yet supported: compare() over predict_linear() at a fixed time",
+                "{query}"
+            );
         }
     }
 
