@@ -117,7 +117,15 @@ fn requests(metric: &str, failing: [f64; 3]) -> Vec<Made> {
     ]
 }
 
-/// Every case's series, over the hour before the fixture's end.
+/// The 10,001 series of M10. They take three times as long to land and to
+/// build as all the others, so only the test that asks it has them.
+fn wide_series() -> Vec<Made> {
+    let ok = (0..10_000).map(|pod| counter("wide", &format!("pod=p{pod} status=200"), 1.));
+    ok.chain([counter("wide", "pod=p7 status=500", 1.)])
+        .collect()
+}
+
+/// Every case's series but M10's, over the hour before the fixture's end.
 fn case_series() -> Vec<Made> {
     let mut made = requests("requests", [0.5, 0.5, 9.]);
     // A second tenant, in which pod a fails as often as pod c does here.
@@ -168,10 +176,6 @@ fn case_series() -> Vec<Made> {
         .labels
         .push(("canary".to_string(), "true".to_string()));
     made.extend(canary);
-    for pod in 0..10_000 {
-        made.push(counter("wide", &format!("pod=p{pod} status=200"), 1.));
-    }
-    made.push(counter("wide", "pod=p7 status=500", 1.));
     let mut moving = requests("moving", [0.5, 0.5, 9.]);
     moving[5].parts = vec![(0, 1.), (40, 9.)];
     made.extend(moving);
@@ -566,6 +570,12 @@ impl Fixture {
 
     async fn cases() -> Self {
         Self::new("cases", &case_series(), 1, [None, None]).await
+    }
+
+    /// Those of [`Self::cases`], and M10's.
+    async fn catalogue() -> Self {
+        let made = [case_series(), wide_series()].concat();
+        Self::new("catalogue", &made, 1, [None, None]).await
     }
 
     async fn apart() -> Self {
@@ -1068,7 +1078,7 @@ fn of(metric: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn compare_answers_the_catalogue() {
     skip_unless_live!();
-    let fixture = Fixture::cases().await;
+    let fixture = Fixture::catalogue().await;
     let m4: &[Row4] = &[
         ("rack", "r7", 0.75, 0.0625),
         ("rack", "r9", 0., 0.5),
