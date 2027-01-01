@@ -1137,7 +1137,7 @@ async fn what_cannot_be_replayed() {
     bill.publish(&server, "t1", &bill.delivery("revision-2", &[2]));
     refused(&first, "superseded", 2);
     let stale = import_of(&server.create("t1", &bill.delivery("late", &[1])), 409);
-    refused(&stale, "quarantined", 2);
+    refused(&stale, "quarantined", 1);
 
     let unknown = format!("{}-1", "0".repeat(32));
     for (tenant, import) in [("t1", "40c8-1"), ("t1", unknown.as_str()), ("t2", &first)] {

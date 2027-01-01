@@ -226,3 +226,23 @@ async fn record(
 fn now_ms() -> i64 {
     now().as_millis() as i64
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::checking::tests::{committed, stalls_after, tables};
+    use super::*;
+
+    /// A count of the lines that never begins is as good as lines that are
+    /// missing: whether the load has failed is asked then too.
+    #[tokio::test]
+    async fn a_count_that_stalls_finds_no_lines() {
+        let client = stalls_after("focus_rows_CostAndUsage", Vec::new()).await;
+        // The clock goes from one time limit to the next by itself, so that
+        // limits of the same length end at the same moment.
+        tokio::time::pause();
+        let began = Instant::now();
+        let dates = dates_when_ready(&client, &tables(), &committed()).await;
+        assert!(matches!(dates, Ok(None)), "{dates:?}");
+        assert_eq!(began.elapsed().as_secs(), WAIT.as_secs());
+    }
+}

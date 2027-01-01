@@ -256,8 +256,14 @@ pub async fn scope_publications(
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct SourcePublication {
     pub source_id: String,
+    last_epoch: u64,
     /// Unix milliseconds.
     pub last_publication_at: i64,
+    /// The source's newest import, as [`super::catalogue::NewestImport`] has
+    /// it.
+    place: (i64, String, u32),
+    /// The epoch of that import's publication; 0 when it has none.
+    published_epoch: u64,
     /// The identity and the attempt of the source's newest import, when that
     /// has a publication; an empty text and 0 when it has none.
     pub published_import: (String, u32),
@@ -362,23 +368,39 @@ mod tests {
             assert_eq!(is_told(of_scope(12, 1, 3), later), expected, "{case}");
         }
 
-        let of_source = |last_publication_at, import: &str, holders, servers| SourcePublication {
-            source_id: "gcp-main".to_owned(),
-            last_publication_at,
-            published_import: (import.to_owned(), 1),
-            publication_claims: 1,
-            publication_holders: holders,
-            servers,
-        };
-        for (at, import, expected) in [
-            (5, "a", true),
-            (6, "b", true),
-            (4, "a", false),
-            (5, "", false),
+        // The source's last epoch, its newest import by the time of its
+        // create, and the epoch of that one.
+        let of_source =
+            |(last_epoch, created_at, published_epoch): (u64, i64, u64), holders, servers| {
+                let published_import = match published_epoch {
+                    0 => Default::default(),
+                    _ => (created_at.to_string(), 1),
+                };
+                SourcePublication {
+                    source_id: "gcp-main".to_owned(),
+                    last_epoch,
+                    last_publication_at: last_epoch as i64,
+                    place: (created_at, created_at.to_string(), 1),
+                    published_epoch,
+                    published_import,
+                    publication_claims: 1,
+                    publication_holders: holders,
+                    servers,
+                }
+            };
+        for (later, expected) in [
+            ((12, 5, 12), true),
+            ((13, 5, 12), true),
+            ((11, 5, 11), false),
+            ((12, 5, 0), false),
+            // An import created since is the newest, and not published yet.
+            ((12, 6, 0), true),
+            ((13, 6, 13), true),
+            ((11, 6, 0), false),
+            ((12, 4, 0), false),
         ] {
-            let later = vec![of_source(at, import, 2, 2)];
-            let told = is_told(of_source(5, "a", 1, 3), later);
-            assert_eq!(told, expected, "{import:?} at {at}");
+            let told = is_told(of_source((12, 5, 12), 1, 3), vec![of_source(later, 2, 2)]);
+            assert_eq!(told, expected, "{later:?}");
         }
     }
 }

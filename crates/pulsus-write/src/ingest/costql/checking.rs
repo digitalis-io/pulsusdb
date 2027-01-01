@@ -225,7 +225,7 @@ impl Committed {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -253,9 +253,9 @@ mod tests {
         answer
     }
 
-    /// A ClickHouse that answers the read of digests with `beginning`, and
-    /// then neither goes on nor ends.
-    async fn stalls_after(beginning: Vec<u8>) -> ChClient {
+    /// A ClickHouse that answers a read of `table` with `beginning`, and then
+    /// neither goes on nor ends.
+    pub async fn stalls_after(table: &'static str, beginning: Vec<u8>) -> ChClient {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
         let address = listener.local_addr().expect("its address");
         std::thread::spawn(move || {
@@ -269,7 +269,7 @@ mod tests {
                     if read == 0 || text.ends_with("SELECT 1") {
                         break true;
                     }
-                    if text.contains("cost_import_digests") {
+                    if text.contains(table) {
                         break false;
                     }
                 };
@@ -291,8 +291,17 @@ mod tests {
         ChClient::new(config).await.expect("connected")
     }
 
+    pub fn tables() -> CatalogueTables {
+        CatalogueTables {
+            database: "pulsus".to_owned(),
+            cluster: None,
+            insert_quorum: 0,
+            log_comment: None,
+        }
+    }
+
     /// An import of one part with two lines, whose check is due.
-    fn committed() -> Committed {
+    pub fn committed() -> Committed {
         let create = serde_json::json!({
             "delivery_id": "stalls",
             "dataset": "CostAndUsage",
@@ -344,16 +353,11 @@ mod tests {
     /// check's place back when the digests' time is over.
     #[tokio::test]
     async fn a_read_that_stalls_gives_its_place_back() {
-        let tables = CatalogueTables {
-            database: "pulsus".to_owned(),
-            cluster: None,
-            insert_quorum: 0,
-            log_comment: None,
-        };
+        let tables = tables();
         let stalled = [("no answer", Vec::new()), ("one digest", first_digest())];
         let mut started = Vec::new();
         for (case, beginning) in stalled {
-            let client = stalls_after(beginning).await;
+            let client = stalls_after("cost_import_digests", beginning).await;
             let checks = Arc::new(Checks::default());
             checks.carry_on(client, tables.clone(), committed());
             assert_eq!(checks.running().len(), 1, "{case}: a place is taken");
