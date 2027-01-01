@@ -158,9 +158,9 @@ impl View {
         View {
             asked: asked
                 .iter()
-                .map(|(n, a)| Asked {
-                    name: n.to_string(),
-                    addr: a.to_string(),
+                .map(|(name, addr)| Asked {
+                    name: name.to_string(),
+                    addr: addr.to_string(),
                     build: build.to_string(),
                     last_ok_ms: Arc::new(AtomicI64::new(i64::MAX)),
                 })
@@ -176,9 +176,10 @@ impl View {
     /// The asked member `i` answered within the last `ready_age_ms` and
     /// runs this build.
     pub fn fresh_one(&self, i: usize, now_ms: i64) -> bool {
-        self.asked.get(i).is_some_and(|a| {
-            a.build == self.build
-                && now_ms.saturating_sub(a.last_ok_ms.load(Ordering::Relaxed)) <= self.ready_age_ms
+        self.asked.get(i).is_some_and(|asked| {
+            asked.build == self.build
+                && now_ms.saturating_sub(asked.last_ok_ms.load(Ordering::Relaxed))
+                    <= self.ready_age_ms
         })
     }
 }
@@ -354,21 +355,22 @@ impl Members {
     /// changed.
     pub fn merge(&mut self, incoming: &[Entry], now_ms: i64) -> bool {
         let before = self.version();
-        for n in incoming {
-            self.merge_one(n, now_ms);
+        for entry in incoming {
+            self.merge_one(entry, now_ms);
         }
         self.version() != before
     }
 
     /// One incoming entry, by the merge rules.
-    fn merge_one(&mut self, n: &Entry, now_ms: i64) {
-        if n.name == self.me {
+    fn merge_one(&mut self, incoming: &Entry, now_ms: i64) {
+        if incoming.name == self.me {
             let own = self.entries[&self.me].clone();
-            let same =
-                n.incarnation == own.incarnation && n.addr == own.addr && n.build == own.build;
+            let same = incoming.incarnation == own.incarnation
+                && incoming.addr == own.addr
+                && incoming.build == own.build;
             if same {
                 // Set on this server's behalf: an operator removal.
-                let won = winner(&own, n);
+                let won = winner(&own, incoming);
                 if own.state == State::Active && won.state == State::Left {
                     // Removed by the others while it runs: back above it.
                     self.republish(won.epoch);
@@ -378,24 +380,25 @@ impl Members {
                     }
                     self.entries.insert(self.me.clone(), won);
                 }
-            } else if n.epoch >= own.epoch {
+            } else if incoming.epoch >= own.epoch {
                 // Another process's entry for this name: republished above it.
-                self.republish(n.epoch);
+                self.republish(incoming.epoch);
             }
             return;
         }
-        match self.entries.get(&n.name) {
+        match self.entries.get(&incoming.name) {
             None => {
-                let expired = n.state == State::Left
-                    && n.removed_ms
+                let expired = incoming.state == State::Left
+                    && incoming
+                        .removed_ms
                         .is_some_and(|r| r.saturating_add(self.timings.tombstone_ms) <= now_ms);
                 if !expired {
-                    self.hold(n.clone(), now_ms);
+                    self.hold(incoming.clone(), now_ms);
                 }
             }
-            Some(h) => {
-                let won = winner(h, n);
-                if &won != h {
+            Some(held) => {
+                let won = winner(held, incoming);
+                if &won != held {
                     self.hold(won, now_ms);
                 }
             }
@@ -444,9 +447,13 @@ impl Members {
         self.entries
             .values()
             .filter(|e| e.name != self.me && e.state.is_member())
-            .filter(|e| {
-                let held = self.held_since.get(&e.name).copied().unwrap_or(i64::MIN);
-                now_ms.saturating_sub(self.last_ok_ms(&e.name).max(held)) >= age_ms
+            .filter(|entry| {
+                let held = self
+                    .held_since
+                    .get(&entry.name)
+                    .copied()
+                    .unwrap_or(i64::MIN);
+                now_ms.saturating_sub(self.last_ok_ms(&entry.name).max(held)) >= age_ms
             })
             .map(|e| e.name.clone())
             .collect()
@@ -579,10 +586,11 @@ impl Members {
         let before = self.version();
         let me = self.me.clone();
         let tombstone = self.timings.tombstone_ms;
-        self.entries.retain(|name, e| {
+        self.entries.retain(|name, entry| {
             *name == me
-                || e.state != State::Left
-                || e.removed_ms
+                || entry.state != State::Left
+                || entry
+                    .removed_ms
                     .is_none_or(|r| r.saturating_add(tombstone) > now_ms)
         });
         let own = &self.entries[&self.me];
@@ -594,11 +602,11 @@ impl Members {
             && newest_ms.is_none_or(|n| n < now_ms.saturating_sub(self.timings.window_ms))
         {
             let gone = newest_ms.map_or(now_ms.saturating_sub(self.timings.window_ms), |n| n + 1);
-            let e = self.entries.get_mut(&self.me).expect("own entry");
-            e.state = State::Left;
-            e.epoch += 1;
-            e.removed_ms = Some(now_ms);
-            e.gone_ms = Some(gone);
+            let entry = self.entries.get_mut(&self.me).expect("own entry");
+            entry.state = State::Left;
+            entry.epoch += 1;
+            entry.removed_ms = Some(now_ms);
+            entry.gone_ms = Some(gone);
         }
         if self.own().state == State::Left {
             self.accepted = false;
@@ -612,15 +620,15 @@ impl Members {
 
     /// The first acceptance condition not met (§4.2), as `/ready`'s body.
     fn unmet(&self, now_ms: i64) -> Option<String> {
-        let c = self.config.len();
-        let k = self
+        let configured = self.config.len();
+        let joined = self
             .config
             .iter()
             .filter(|n| self.entries.get(*n).is_some_and(|e| e.state.is_member()))
             .count();
-        if !self.admitted && k < Self::majority(c) {
+        if !self.admitted && joined < Self::majority(configured) {
             return Some(format!(
-                "cluster: joining, {k} of {c} configured names are members"
+                "cluster: joining, {joined} of {configured} configured names are members"
             ));
         }
         let own = self.own();
@@ -628,15 +636,15 @@ impl Members {
             .entries
             .values()
             .filter(|e| e.name != self.me && e.state.is_member())
-            .filter(|e| {
-                !self.summaries.get(&e.name).is_some_and(|s| {
-                    now_ms.saturating_sub(s.at_ms) <= self.timings.ready_age_ms
-                        && s.members.iter().any(|m| {
-                            m.name == self.me
-                                && m.state.is_member()
-                                && m.addr == own.addr
-                                && m.build == own.build
-                                && m.incarnation == own.incarnation
+            .filter(|entry| {
+                !self.summaries.get(&entry.name).is_some_and(|said| {
+                    now_ms.saturating_sub(said.at_ms) <= self.timings.ready_age_ms
+                        && said.members.iter().any(|listed| {
+                            listed.name == self.me
+                                && listed.state.is_member()
+                                && listed.addr == own.addr
+                                && listed.build == own.build
+                                && listed.incarnation == own.incarnation
                         })
                 })
             })
@@ -657,13 +665,13 @@ impl Members {
     /// This server begins leaving: `Ok(true)` when it began now,
     /// `Ok(false)` when it was already leaving, `Err` once it has left.
     pub fn begin_leave(&mut self, now_ms: i64) -> Result<bool, AlreadyLeft> {
-        let e = self.entries.get_mut(&self.me).expect("own entry");
-        match e.state {
+        let own = self.entries.get_mut(&self.me).expect("own entry");
+        match own.state {
             State::Left => Err(AlreadyLeft),
             State::Leaving => Ok(false),
             State::Active => {
-                e.state = State::Leaving;
-                e.epoch += 1;
+                own.state = State::Leaving;
+                own.epoch += 1;
                 self.leaving_since = Some(now_ms);
                 Ok(true)
             }
@@ -689,11 +697,11 @@ impl Members {
     /// `future_ms`.
     fn mark_left(&mut self, name: &str, now_ms: i64) {
         let gone = now_ms.saturating_add(self.timings.future_ms);
-        if let Some(e) = self.entries.get_mut(name) {
-            e.state = State::Left;
-            e.epoch += 1;
-            e.removed_ms = Some(now_ms);
-            e.gone_ms = Some(gone);
+        if let Some(entry) = self.entries.get_mut(name) {
+            entry.state = State::Left;
+            entry.epoch += 1;
+            entry.removed_ms = Some(now_ms);
+            entry.gone_ms = Some(gone);
         }
     }
 
@@ -716,9 +724,9 @@ impl Members {
             .filter(|(n, _)| *n != self.me)
             .cloned()
             .collect();
-        for e in self.entries.values() {
-            if e.name != self.me && e.state.is_member() {
-                out.insert(e.name.clone(), e.addr.clone());
+        for entry in self.entries.values() {
+            if entry.name != self.me && entry.state.is_member() {
+                out.insert(entry.name.clone(), entry.addr.clone());
             }
         }
         out.into_iter().collect()
@@ -743,11 +751,11 @@ impl Members {
             .collect();
         let asked = others
             .into_iter()
-            .map(|e| Asked {
-                last_ok_ms: self.last_ok_cell(&e.name),
-                name: e.name,
-                addr: e.addr,
-                build: e.build,
+            .map(|entry| Asked {
+                last_ok_ms: self.last_ok_cell(&entry.name),
+                name: entry.name,
+                addr: entry.addr,
+                build: entry.build,
             })
             .collect();
         let floor_ms = self
@@ -801,34 +809,34 @@ impl Members {
     }
 }
 
-/// The entry that wins between `h` and `n` for one name: the higher epoch;
+/// The entry that wins between `held` and `incoming` for one name: the higher epoch;
 /// at one epoch the later state (`Left` > `Leaving` > `Active`); two `Left`
 /// entries combine, the larger `gone_ms` and the smaller `removed_ms`; at
 /// one state, the greater `(addr, build, incarnation)`.
-fn winner(h: &Entry, n: &Entry) -> Entry {
-    if h.epoch != n.epoch {
-        return if n.epoch > h.epoch {
-            n.clone()
+fn winner(held: &Entry, incoming: &Entry) -> Entry {
+    if held.epoch != incoming.epoch {
+        return if incoming.epoch > held.epoch {
+            incoming.clone()
         } else {
-            h.clone()
+            held.clone()
         };
     }
-    if h.state != n.state {
-        return if n.state > h.state {
-            n.clone()
+    if held.state != incoming.state {
+        return if incoming.state > held.state {
+            incoming.clone()
         } else {
-            h.clone()
+            held.clone()
         };
     }
-    let key = |e: &Entry| (e.addr.clone(), e.build.clone(), e.incarnation);
-    let mut won = if key(n) > key(h) {
-        n.clone()
+    let key = |entry: &Entry| (entry.addr.clone(), entry.build.clone(), entry.incarnation);
+    let mut won = if key(incoming) > key(held) {
+        incoming.clone()
     } else {
-        h.clone()
+        held.clone()
     };
-    if h.state == State::Left {
-        won.gone_ms = h.gone_ms.max(n.gone_ms);
-        won.removed_ms = match (h.removed_ms, n.removed_ms) {
+    if held.state == State::Left {
+        won.gone_ms = held.gone_ms.max(incoming.gone_ms);
+        won.removed_ms = match (held.removed_ms, incoming.removed_ms) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -840,7 +848,7 @@ fn winner(h: &Entry, n: &Entry) -> Entry {
 mod tests {
     use super::*;
 
-    const T: i64 = 1_000_000_000_000;
+    const START_MS: i64 = 1_000_000_000_000;
 
     fn entry(name: &str, state: State, epoch: u64, inc: u64) -> Entry {
         Entry {
@@ -874,8 +882,8 @@ mod tests {
         )
     }
 
-    fn reply_from(m: &Members, name: &str, version: u64, list: Vec<Entry>) -> Reply {
-        let _ = m;
+    fn reply_from(asking: &Members, name: &str, version: u64, list: Vec<Entry>) -> Reply {
+        let _ = asking;
         Reply {
             name: name.to_string(),
             build: "b1".to_string(),
@@ -893,8 +901,11 @@ mod tests {
     #[test]
     fn m1_every_merge_order_gives_one_map() {
         let maps = [
-            vec![left("c", 3, T, 100), entry("e", State::Active, 1, 4)],
-            vec![left("c", 3, T + 5, 200), entry("d", State::Leaving, 2, 5)],
+            vec![left("c", 3, START_MS, 100), entry("e", State::Active, 1, 4)],
+            vec![
+                left("c", 3, START_MS + 5, 200),
+                entry("d", State::Leaving, 2, 5),
+            ],
             vec![
                 entry("d", State::Active, 1, 5),
                 entry("e", State::Active, 1, 4),
@@ -910,20 +921,20 @@ mod tests {
         ];
         let mut seen: Vec<(Vec<Entry>, u64)> = Vec::new();
         for order in orders {
-            let mut m = members("a", 1, &["a"], Timings::production());
+            let mut held = members("a", 1, &["a"], Timings::production());
             for i in order {
-                m.merge(&maps[i], T);
+                held.merge(&maps[i], START_MS);
             }
-            seen.push((m.entries(), m.version()));
+            seen.push((held.entries(), held.version()));
         }
-        for s in &seen[1..] {
-            assert_eq!(s, &seen[0], "orders differ");
+        for other in &seen[1..] {
+            assert_eq!(other, &seen[0], "orders differ");
         }
-        let c = seen[0].0.iter().find(|e| e.name == "c").expect("c held");
-        assert_eq!(c.gone_ms, Some(200), "c's gone_ms");
-        assert_eq!(c.removed_ms, Some(T), "c's removed_ms");
-        let d = seen[0].0.iter().find(|e| e.name == "d").expect("d held");
-        assert_eq!((d.state, d.epoch), (State::Leaving, 2), "d");
+        let held_c = seen[0].0.iter().find(|e| e.name == "c").expect("c held");
+        assert_eq!(held_c.gone_ms, Some(200), "c's gone_ms");
+        assert_eq!(held_c.removed_ms, Some(START_MS), "c's removed_ms");
+        let held_d = seen[0].0.iter().find(|e| e.name == "d").expect("d held");
+        assert_eq!((held_d.state, held_d.epoch), (State::Leaving, 2), "d");
         assert_ne!(seen[0].1, 0, "a version");
     }
 
@@ -932,60 +943,82 @@ mod tests {
     /// the entry held before the merge for its sender.
     #[test]
     fn m2_the_own_entry() {
-        let own = |m: &Members| (m.own().state, m.own().epoch, m.own().incarnation);
-        let i = 10;
+        let own = |map: &Members| (map.own().state, map.own().epoch, map.own().incarnation);
+        let own_incarnation = 10;
         // (i)
-        let mut d = members("d", i, &["d"], Timings::production());
-        d.merge(&[entry("d", State::Active, 5, 20)], T);
-        assert_eq!(own(&d), (State::Active, 6, i), "(i)");
+        let mut map_d = members("d", own_incarnation, &["d"], Timings::production());
+        map_d.merge(&[entry("d", State::Active, 5, 20)], START_MS);
+        assert_eq!(own(&map_d), (State::Active, 6, own_incarnation), "(i)");
         // (ii)
-        let mut d = members("d", i, &["d"], Timings::production());
-        d.merge(&[entry("d", State::Left, 7, 20)], T);
-        assert_eq!(own(&d), (State::Active, 8, i), "(ii)");
+        let mut map_d = members("d", own_incarnation, &["d"], Timings::production());
+        map_d.merge(&[entry("d", State::Left, 7, 20)], START_MS);
+        assert_eq!(own(&map_d), (State::Active, 8, own_incarnation), "(ii)");
         // (iii)
-        let mut l = left("d", 9, T, T);
-        l.incarnation = i;
-        let mut d = members("d", i, &["d"], Timings::production());
-        d.merge(&[l], T);
-        assert_eq!(own(&d), (State::Active, 10, i), "(iii)");
-        // (iv), j above and below i.
-        for j in [i + 1, i - 1] {
-            let mut d = members("d", i, &["d"], Timings::production());
-            d.merge(&[entry("d", State::Active, 1, j)], T);
-            assert_eq!(own(&d), (State::Active, 2, i), "(iv) j={j}");
+        let mut removal = left("d", 9, START_MS, START_MS);
+        removal.incarnation = own_incarnation;
+        let mut map_d = members("d", own_incarnation, &["d"], Timings::production());
+        map_d.merge(&[removal], START_MS);
+        assert_eq!(own(&map_d), (State::Active, 10, own_incarnation), "(iii)");
+        // (iv), the other incarnation above and below its own.
+        for other_incarnation in [own_incarnation + 1, own_incarnation - 1] {
+            let mut map_d = members("d", own_incarnation, &["d"], Timings::production());
+            map_d.merge(&[entry("d", State::Active, 1, other_incarnation)], START_MS);
+            assert_eq!(
+                own(&map_d),
+                (State::Active, 2, own_incarnation),
+                "(iv) j={other_incarnation}"
+            );
         }
-        // The receiver: A holds d at j, epoch 1; a call from d holds d at i.
-        for (i, j) in [(10, 11), (11, 10)] {
-            let mut a = members("a", 1, &["a"], Timings::production());
-            a.merge(&[entry("d", State::Active, 1, j)], T);
-            let (reply, _) = a.on_call("d", &[entry("d", State::Active, 1, i)], T);
+        // The receiver: A holds d at the other incarnation, epoch 1; a call
+        // from d holds d at its own.
+        for (own_incarnation, other_incarnation) in [(10, 11), (11, 10)] {
+            let mut map_a = members("a", 1, &["a"], Timings::production());
+            map_a.merge(&[entry("d", State::Active, 1, other_incarnation)], START_MS);
+            let (reply, _) = map_a.on_call(
+                "d",
+                &[entry("d", State::Active, 1, own_incarnation)],
+                START_MS,
+            );
             let rd = reply
                 .iter()
                 .find(|e| e.name == "d")
                 .expect("d in the reply");
             assert_eq!(
                 (rd.incarnation, rd.epoch),
-                (j, 1),
-                "i={i} j={j}: the reply's d"
+                (other_incarnation, 1),
+                "i={own_incarnation} j={other_incarnation}: the reply's d"
             );
-            let installed = a.entry("d").expect("d held").incarnation;
-            assert_eq!(installed, i.max(j), "the tie's winner is installed");
+            let installed = map_a.entry("d").expect("d held").incarnation;
+            assert_eq!(
+                installed,
+                own_incarnation.max(other_incarnation),
+                "the tie's winner is installed"
+            );
             // The version describes the installed map, not the reply.
             let mut mirror = members("a", 1, &["a"], Timings::production());
-            mirror.merge(&[entry("d", State::Active, 1, installed)], T);
-            assert_eq!(a.version(), mirror.version(), "i={i} j={j}: version");
-            if i > j {
-                let mut other = members("a", 1, &["a"], Timings::production());
-                other.merge(&reply, T);
-                assert_ne!(a.version(), other.version(), "the reply's entries differ");
-            }
-            // D, holding i at epoch 1, sees j at epoch 1 and moves to 2.
-            let mut d = members("d", i, &["d"], Timings::production());
-            d.merge(&reply, T);
+            mirror.merge(&[entry("d", State::Active, 1, installed)], START_MS);
             assert_eq!(
-                own(&d),
-                (State::Active, 2, i),
-                "i={i} j={j}: D after the reply"
+                map_a.version(),
+                mirror.version(),
+                "i={own_incarnation} j={other_incarnation}: version"
+            );
+            if own_incarnation > other_incarnation {
+                let mut other = members("a", 1, &["a"], Timings::production());
+                other.merge(&reply, START_MS);
+                assert_ne!(
+                    map_a.version(),
+                    other.version(),
+                    "the reply's entries differ"
+                );
+            }
+            // D, holding its own at epoch 1, sees the other at epoch 1 and
+            // moves to 2.
+            let mut map_d = members("d", own_incarnation, &["d"], Timings::production());
+            map_d.merge(&reply, START_MS);
+            assert_eq!(
+                own(&map_d),
+                (State::Active, 2, own_incarnation),
+                "i={own_incarnation} j={other_incarnation}: D after the reply"
             );
         }
     }
@@ -998,51 +1031,54 @@ mod tests {
         let listing = |names: &[&str]| -> Vec<Entry> {
             names
                 .iter()
-                .map(|n| {
-                    if *n == "a" {
+                .map(|name| {
+                    if *name == "a" {
                         entry("a", State::Active, 1, 1)
                     } else {
-                        entry(n, State::Active, 1, 2)
+                        entry(name, State::Active, 1, 2)
                     }
                 })
                 .collect()
         };
         // (i) members {a,b}, b lists a.
-        let mut a = members("a", 1, &["a", "b", "c"], tm);
-        let r = reply_from(&a, "b", 1, listing(&["a", "b"]));
-        a.observe_reply(&r, T);
-        a.tick(T, None, true);
-        assert!(a.accepted(), "(i) accepted");
-        assert_eq!(a.ready_reason(T), None, "(i)");
+        let mut map_a = members("a", 1, &["a", "b", "c"], tm);
+        let reply = reply_from(&map_a, "b", 1, listing(&["a", "b"]));
+        map_a.observe_reply(&reply, START_MS);
+        map_a.tick(START_MS, None, true);
+        assert!(map_a.accepted(), "(i) accepted");
+        assert_eq!(map_a.ready_reason(START_MS), None, "(i)");
         // (ii) members {a}.
-        let mut a = members("a", 1, &["a", "b", "c"], tm);
-        a.tick(T, None, true);
-        assert!(!a.accepted(), "(ii) not accepted");
+        let mut map_a = members("a", 1, &["a", "b", "c"], tm);
+        map_a.tick(START_MS, None, true);
+        assert!(!map_a.accepted(), "(ii) not accepted");
         assert_eq!(
-            a.ready_reason(T).as_deref(),
+            map_a.ready_reason(START_MS).as_deref(),
             Some("cluster: joining, 1 of 3 configured names are members"),
             "(ii)"
         );
         // (iii) members {a,b,c}, c's summary lacks a.
-        let mut a = members("a", 1, &["a", "b", "c"], tm);
-        a.observe_reply(&reply_from(&a, "b", 1, listing(&["a", "b", "c"])), T);
-        a.observe_reply(&reply_from(&a, "c", 1, listing(&["b", "c"])), T);
-        a.tick(T, None, true);
-        assert!(!a.accepted(), "(iii) not accepted");
+        let mut map_a = members("a", 1, &["a", "b", "c"], tm);
+        map_a.observe_reply(
+            &reply_from(&map_a, "b", 1, listing(&["a", "b", "c"])),
+            START_MS,
+        );
+        map_a.observe_reply(&reply_from(&map_a, "c", 1, listing(&["b", "c"])), START_MS);
+        map_a.tick(START_MS, None, true);
+        assert!(!map_a.accepted(), "(iii) not accepted");
         assert_eq!(
-            a.ready_reason(T).as_deref(),
+            map_a.ready_reason(START_MS).as_deref(),
             Some("cluster: waiting for c to list this server"),
             "(iii)"
         );
         // (iv) (i), then b silent for 60 s.
-        let mut a = members("a", 1, &["a", "b", "c"], tm);
-        a.observe_reply(&reply_from(&a, "b", 1, listing(&["a", "b"])), T);
-        a.tick(T, None, true);
-        assert!(a.accepted(), "(iv) accepted");
-        a.tick(T + 60_000, None, true);
-        assert!(a.accepted(), "(iv) still accepted");
-        assert_eq!(a.ready_reason(T + 60_000), None, "(iv)");
-        assert!(a.view().accepted, "(iv) the view");
+        let mut map_a = members("a", 1, &["a", "b", "c"], tm);
+        map_a.observe_reply(&reply_from(&map_a, "b", 1, listing(&["a", "b"])), START_MS);
+        map_a.tick(START_MS, None, true);
+        assert!(map_a.accepted(), "(iv) accepted");
+        map_a.tick(START_MS + 60_000, None, true);
+        assert!(map_a.accepted(), "(iv) still accepted");
+        assert_eq!(map_a.ready_reason(START_MS + 60_000), None, "(iv)");
+        assert!(map_a.view().accepted, "(iv) the view");
     }
 
     /// **M4**: a leave ends only after the drain, with the writer drained,
@@ -1050,28 +1086,46 @@ mod tests {
     #[test]
     fn m4_leave() {
         let tm = Timings::production();
-        let w = tm.window_ms;
-        let t = T;
-        let newest = t - w - 1;
-        let mut d = members("d", 1, &["d"], tm);
-        d.tick(t - 1, None, true);
-        assert_eq!(d.begin_leave(t), Ok(true), "began");
-        assert_eq!(d.own().state, State::Leaving);
-        d.tick(t + 19_000, Some(newest), true);
-        assert_eq!(d.own().state, State::Leaving, "t + 19 s: drain not over");
-        d.tick(t + 21_000, Some(newest), false);
-        assert_eq!(d.own().state, State::Leaving, "t + 21 s: not drained");
-        d.tick(t + 22_000, Some(newest), true);
-        assert_eq!(d.own().state, State::Left, "t + 22 s: left");
-        assert_eq!(d.own().gone_ms, Some(newest + 1), "gone_ms");
-        assert_eq!(d.own().removed_ms, Some(t + 22_000), "removed_ms");
-        assert_eq!(d.ready_reason(t + 22_000).as_deref(), Some("cluster: left"));
+        let window_ms = tm.window_ms;
+        let start_ms = START_MS;
+        let newest = start_ms - window_ms - 1;
+        let mut map_d = members("d", 1, &["d"], tm);
+        map_d.tick(start_ms - 1, None, true);
+        assert_eq!(map_d.begin_leave(start_ms), Ok(true), "began");
+        assert_eq!(map_d.own().state, State::Leaving);
+        map_d.tick(start_ms + 19_000, Some(newest), true);
+        assert_eq!(
+            map_d.own().state,
+            State::Leaving,
+            "t + 19 s: drain not over"
+        );
+        map_d.tick(start_ms + 21_000, Some(newest), false);
+        assert_eq!(map_d.own().state, State::Leaving, "t + 21 s: not drained");
+        map_d.tick(start_ms + 22_000, Some(newest), true);
+        assert_eq!(map_d.own().state, State::Left, "t + 22 s: left");
+        assert_eq!(map_d.own().gone_ms, Some(newest + 1), "gone_ms");
+        assert_eq!(
+            map_d.own().removed_ms,
+            Some(start_ms + 22_000),
+            "removed_ms"
+        );
+        assert_eq!(
+            map_d.ready_reason(start_ms + 22_000).as_deref(),
+            Some("cluster: left")
+        );
         // A stamp inside the window holds it.
-        let mut d = members("d", 1, &["d"], tm);
-        d.begin_leave(t).expect("began");
-        assert_eq!(d.ready_reason(t).as_deref(), Some("cluster: leaving"));
-        d.tick(t + 22_000, Some(t + 22_000 - w + 1_000), true);
-        assert_eq!(d.own().state, State::Leaving, "a stamp in the window");
+        let mut map_d = members("d", 1, &["d"], tm);
+        map_d.begin_leave(start_ms).expect("began");
+        assert_eq!(
+            map_d.ready_reason(start_ms).as_deref(),
+            Some("cluster: leaving")
+        );
+        map_d.tick(
+            start_ms + 22_000,
+            Some(start_ms + 22_000 - window_ms + 1_000),
+            true,
+        );
+        assert_eq!(map_d.own().state, State::Leaving, "a stamp in the window");
     }
 
     /// **M5**: an operator removal needs `SUSPECT_MS` of silence, and sets
@@ -1079,44 +1133,50 @@ mod tests {
     #[test]
     fn m5_removal_floor() {
         let tm = Timings::production();
-        let t = T;
+        let now_ms = START_MS;
         let mut c_list = vec![
             entry("a", State::Active, 1, 1),
             entry("c", State::Active, 1, 3),
         ];
         c_list.sort_by(|x, y| x.name.cmp(&y.name));
-        // Last answer at t − 9.999 s: refused, retry at t + 1 ms.
-        let mut a = members("a", 1, &["a", "c"], tm);
-        a.observe_reply(&reply_from(&a, "c", 1, c_list.clone()), t - 9_999);
+        // Last answer at `now_ms` − 9.999 s: refused, retry 1 ms later.
+        let mut map_a = members("a", 1, &["a", "c"], tm);
+        map_a.observe_reply(&reply_from(&map_a, "c", 1, c_list.clone()), now_ms - 9_999);
         assert_eq!(
-            a.remove_stopped("c", t),
-            Err(Removal::Answering { retry_at_ms: t + 1 }),
+            map_a.remove_stopped("c", now_ms),
+            Err(Removal::Answering {
+                retry_at_ms: now_ms + 1
+            }),
             "9.999 s of silence"
         );
-        assert_eq!(a.entry("c").map(|e| e.state), Some(State::Active));
-        // Last answer at exactly t − 10 s: removed.
-        let mut a = members("a", 1, &["a", "c"], tm);
-        a.observe_reply(&reply_from(&a, "c", 1, c_list), t - 10_000);
-        assert_eq!(a.remove_stopped("c", t), Ok(()), "10 s of silence");
-        let c = a.entry("c").expect("c held").clone();
-        assert_eq!(c.state, State::Left);
-        assert_eq!(c.epoch, 2, "epoch + 1");
-        assert_eq!(c.gone_ms, Some(t + 60_000), "gone_ms");
-        assert_eq!(c.removed_ms, Some(t), "removed_ms");
-        let v = a.view();
-        assert_eq!(v.floor_ms, t + 60_000, "floor_ms");
-        assert!(v.asked.iter().all(|x| x.name != "c"), "c not asked");
-        assert_eq!(a.remove_stopped("x", t), Err(Removal::Unknown), "unknown");
-        // Dropped at t + 960 s, not before.
-        a.tick(t + 959_999, None, true);
-        assert!(a.entry("c").is_some(), "kept at t + 959.999 s");
-        a.tick(t + 960_000, None, true);
-        assert!(a.entry("c").is_none(), "dropped at t + 960 s");
-        assert_eq!(a.view().floor_ms, i64::MIN, "no floor once dropped");
+        assert_eq!(map_a.entry("c").map(|e| e.state), Some(State::Active));
+        // Last answer at exactly `now_ms` − 10 s: removed.
+        let mut map_a = members("a", 1, &["a", "c"], tm);
+        map_a.observe_reply(&reply_from(&map_a, "c", 1, c_list), now_ms - 10_000);
+        assert_eq!(map_a.remove_stopped("c", now_ms), Ok(()), "10 s of silence");
+        let removed = map_a.entry("c").expect("c held").clone();
+        assert_eq!(removed.state, State::Left);
+        assert_eq!(removed.epoch, 2, "epoch + 1");
+        assert_eq!(removed.gone_ms, Some(now_ms + 60_000), "gone_ms");
+        assert_eq!(removed.removed_ms, Some(now_ms), "removed_ms");
+        let view = map_a.view();
+        assert_eq!(view.floor_ms, now_ms + 60_000, "floor_ms");
+        assert!(view.asked.iter().all(|x| x.name != "c"), "c not asked");
+        assert_eq!(
+            map_a.remove_stopped("x", now_ms),
+            Err(Removal::Unknown),
+            "unknown"
+        );
+        // Dropped at `now_ms` + 960 s, not before.
+        map_a.tick(now_ms + 959_999, None, true);
+        assert!(map_a.entry("c").is_some(), "kept at t + 959.999 s");
+        map_a.tick(now_ms + 960_000, None, true);
+        assert!(map_a.entry("c").is_none(), "dropped at t + 960 s");
+        assert_eq!(map_a.view().floor_ms, i64::MIN, "no floor once dropped");
     }
 
     /// `me`'s map over `names`, each other one taken in and last heard at
-    /// `T`, accepted.
+    /// `START_MS`, accepted.
     fn heard_at_t(me: &str, names: &[&str]) -> Members {
         let mut held = members(me, 1, names, Timings::production());
         let list: Vec<Entry> = names
@@ -1125,9 +1185,9 @@ mod tests {
             .collect();
         for name in names.iter().filter(|name| **name != me) {
             let reply = reply_from(&held, name, 1, list.clone());
-            held.observe_reply(&reply, T);
+            held.observe_reply(&reply, START_MS);
         }
-        held.tick(T, None, true);
+        held.tick(START_MS, None, true);
         assert!(held.accepted(), "{me} of {names:?}");
         held
     }
@@ -1159,7 +1219,7 @@ mod tests {
         for (names, sayers, removed) in rows {
             let silent = *names.last().expect("a name");
             let mut held = heard_at_t("a", names);
-            for (at, expected) in [(T + 39_999, false), (T + 40_000, removed)] {
+            for (at, expected) in [(START_MS + 39_999, false), (START_MS + 40_000, removed)] {
                 for name in &names[1..names.len() - 1] {
                     let said: &[&str] = if sayers.contains(name) {
                         &[silent]
@@ -1171,26 +1231,34 @@ mod tests {
                 held.tick(at, None, true);
                 let state = state_of(&held, silent);
                 let left = state == State::Left;
-                assert_eq!(left, expected, "{names:?} {sayers:?} at {}", at - T);
+                assert_eq!(left, expected, "{names:?} {sayers:?} at {}", at - START_MS);
             }
             if removed {
                 let gone = held.entry(silent).expect("an entry");
-                assert_eq!((gone.epoch, gone.removed_ms), (2, Some(T + 40_000)));
+                assert_eq!((gone.epoch, gone.removed_ms), (2, Some(START_MS + 40_000)));
                 let view = held.view();
-                assert_eq!(view.floor_ms, T + 100_000, "{names:?}");
+                assert_eq!(view.floor_ms, START_MS + 100_000, "{names:?}");
                 assert!(view.asked.iter().all(|asked| asked.name != silent));
-                assert!(view.fresh(T + 40_000), "{names:?}: fresh without it");
-                assert_eq!(held.ready_reason(T + 40_000), None, "{names:?}");
+                assert!(view.fresh(START_MS + 40_000), "{names:?}: fresh without it");
+                assert_eq!(held.ready_reason(START_MS + 40_000), None, "{names:?}");
             }
         }
         // A member that calls is not removed, though it answers nobody.
         let mut held = heard_at_t("a", &["a", "b", "z"]);
         let own = held.entries();
-        held.on_call("z", &own, T + 39_000);
-        for (at, expected) in [(T + 78_999, State::Active), (T + 79_000, State::Left)] {
+        held.on_call("z", &own, START_MS + 39_000);
+        for (at, expected) in [
+            (START_MS + 78_999, State::Active),
+            (START_MS + 79_000, State::Left),
+        ] {
             says(&mut held, "b", &["z"], at);
             held.tick(at, None, true);
-            assert_eq!(state_of(&held, "z"), expected, "calls, at {}", at - T);
+            assert_eq!(
+                state_of(&held, "z"),
+                expected,
+                "calls, at {}",
+                at - START_MS
+            );
         }
         // D joined where Z did not see it: it has no vote, and is counted.
         for (names, sayers, state) in [
@@ -1200,61 +1268,64 @@ mod tests {
             (&["a", "b", "c", "z"][..], &["b", "c"][..], State::Left),
         ] {
             let mut held = heard_at_t("a", names);
-            held.merge(&[entry("d", State::Active, 1, 1)], T);
+            held.merge(&[entry("d", State::Active, 1, 1)], START_MS);
             for name in names[1..names.len() - 1].iter().chain(&["d"]) {
                 let said: &[&str] = if sayers.contains(name) { &["z"] } else { &[] };
-                says(&mut held, name, said, T + 40_000);
+                says(&mut held, name, said, START_MS + 40_000);
             }
-            held.tick(T + 40_000, None, true);
+            held.tick(START_MS + 40_000, None, true);
             assert_eq!(state_of(&held, "z"), state, "{names:?} and D, {sayers:?}");
         }
         // Once Z has listed D, D votes.
         let mut held = heard_at_t("a", &["a", "z"]);
-        held.merge(&[entry("d", State::Active, 1, 1)], T);
-        says(&mut held, "z", &[], T + 1_000);
-        says(&mut held, "d", &["z"], T + 41_000);
-        held.tick(T + 41_000, None, true);
+        held.merge(&[entry("d", State::Active, 1, 1)], START_MS);
+        says(&mut held, "z", &[], START_MS + 1_000);
+        says(&mut held, "d", &["z"], START_MS + 41_000);
+        held.tick(START_MS + 41_000, None, true);
         assert_eq!(state_of(&held, "z"), State::Left, "D votes");
         // An answer exactly 5 s old counts.
         let mut held = heard_at_t("a", &["a", "b", "z"]);
-        says(&mut held, "b", &["z"], T + 40_000);
-        held.tick(T + 45_000, None, true);
+        says(&mut held, "b", &["z"], START_MS + 40_000);
+        held.tick(START_MS + 45_000, None, true);
         assert_eq!(state_of(&held, "z"), State::Left, "b's answer, 5 s old");
         // An answer older than 5 s does not count.
         let mut held = heard_at_t("a", &["a", "b", "z"]);
-        says(&mut held, "b", &["z"], T + 40_000);
-        says(&mut held, "z", &[], T + 1_000);
-        held.tick(T + 45_001, None, true);
+        says(&mut held, "b", &["z"], START_MS + 40_000);
+        says(&mut held, "z", &[], START_MS + 1_000);
+        held.tick(START_MS + 45_001, None, true);
         assert_eq!(state_of(&held, "z"), State::Active, "b's old answer");
         // The vote of the one that removes is not needed: Z did not know A.
         let mut held = heard_at_t("a", &["a", "b", "c", "d", "z"]);
         let others: Vec<Entry> = held.entries().into_iter().skip(1).collect();
-        held.observe_reply(&reply_from(&held, "z", 1, others), T);
+        held.observe_reply(&reply_from(&held, "z", 1, others), START_MS);
         for name in ["b", "c", "d"] {
-            says(&mut held, name, &["z"], T + 40_000);
+            says(&mut held, name, &["z"], START_MS + 40_000);
         }
-        held.tick(T + 40_000, None, true);
+        held.tick(START_MS + 40_000, None, true);
         assert_eq!(state_of(&held, "z"), State::Left, "three of five, not A");
         // D joined and died before it answered anybody: nobody has its word
         // on whom it knew, so it stays until an operator removes it.
         let mut held = heard_at_t("a", &["a", "b", "c"]);
-        held.merge(&[entry("d", State::Active, 1, 1)], T);
-        for at in [T + 40_000, T + 600_000] {
+        held.merge(&[entry("d", State::Active, 1, 1)], START_MS);
+        for at in [START_MS + 40_000, START_MS + 600_000] {
             says(&mut held, "b", &["d"], at);
             says(&mut held, "c", &["d"], at);
             held.tick(at, None, true);
-            assert_eq!(state_of(&held, "d"), State::Active, "at {}", at - T);
+            assert_eq!(state_of(&held, "d"), State::Active, "at {}", at - START_MS);
             assert!(!held.view().fresh(at), "ClickHouse answers");
             assert_eq!(held.ready_reason(at), None, "A stays ready");
         }
-        assert_eq!(held.remove_stopped("d", T + 600_000), Ok(()));
-        assert!(held.view().fresh(T + 600_000), "memory answers again");
+        assert_eq!(held.remove_stopped("d", START_MS + 600_000), Ok(()));
+        assert!(
+            held.view().fresh(START_MS + 600_000),
+            "memory answers again"
+        );
         // A server that has left removes nobody.
         let mut held = heard_at_t("a", &["a", "b"]);
-        held.begin_leave(T).expect("begins");
-        held.tick(T + 20_000, None, true);
+        held.begin_leave(START_MS).expect("begins");
+        held.tick(START_MS + 20_000, None, true);
         assert_eq!(held.own().state, State::Left);
-        held.tick(T + 60_000, None, true);
+        held.tick(START_MS + 60_000, None, true);
         assert_eq!(
             state_of(&held, "b"),
             State::Active,
@@ -1290,20 +1361,28 @@ mod tests {
         for (names, silent, body) in rows {
             let mut held = heard_at_t("a", names);
             for name in &names[1 + silent..] {
-                says(&mut held, name, &[], T + 10_000);
+                says(&mut held, name, &[], START_MS + 10_000);
             }
-            assert_eq!(held.ready_reason(T + 9_999), None, "{names:?} {silent}");
-            let at_ten = held.ready_reason(T + 10_000);
+            assert_eq!(
+                held.ready_reason(START_MS + 9_999),
+                None,
+                "{names:?} {silent}"
+            );
+            let at_ten = held.ready_reason(START_MS + 10_000);
             assert_eq!(at_ten.as_deref(), body, "{names:?} {silent}");
             if names.len() == 3 && silent == 2 {
                 // An operator removes one of the two that died.
                 let mut helped = heard_at_t("a", names);
-                assert_eq!(helped.remove_stopped("c", T + 10_000), Ok(()));
-                assert_eq!(helped.ready_reason(T + 10_000), None, "one of two left");
+                assert_eq!(helped.remove_stopped("c", START_MS + 10_000), Ok(()));
+                assert_eq!(
+                    helped.ready_reason(START_MS + 10_000),
+                    None,
+                    "one of two left"
+                );
             }
             if silent > 0 {
-                says(&mut held, "b", &[], T + 11_000);
-                let healed = held.ready_reason(T + 11_000);
+                says(&mut held, "b", &[], START_MS + 11_000);
+                let healed = held.ready_reason(START_MS + 11_000);
                 assert_eq!(healed, None, "{names:?} {silent}: b is back");
             }
         }
@@ -1317,30 +1396,34 @@ mod tests {
         for (known, removed, body) in [(true, false, None), (false, false, cut), (true, true, cut)]
         {
             let mut held = heard_at_t("a", &["a", "b", "c"]);
-            held.merge(&[entry("d", State::Active, 1, 1)], T);
+            held.merge(&[entry("d", State::Active, 1, 1)], START_MS);
             if known {
-                says(&mut held, "b", &[], T);
-                says(&mut held, "c", &[], T);
+                says(&mut held, "b", &[], START_MS);
+                says(&mut held, "c", &[], START_MS);
             }
-            says(&mut held, "d", &[], T + 10_000);
+            says(&mut held, "d", &[], START_MS + 10_000);
             if removed {
-                held.merge(&[left("d", 2, T, T)], T + 10_000);
+                held.merge(&[left("d", 2, START_MS, START_MS)], START_MS + 10_000);
             }
-            let reason = held.ready_reason(T + 10_000);
+            let reason = held.ready_reason(START_MS + 10_000);
             assert_eq!(reason.as_deref(), body, "known {known}, removed {removed}");
         }
         // B knew D and C did not: C would not count it.
         let mut held = heard_at_t("a", &["a", "b", "c"]);
-        held.merge(&[entry("d", State::Active, 1, 1)], T);
-        says(&mut held, "b", &[], T);
-        says(&mut held, "d", &[], T + 10_000);
-        assert_eq!(held.ready_reason(T + 10_000).as_deref(), cut, "b alone");
+        held.merge(&[entry("d", State::Active, 1, 1)], START_MS);
+        says(&mut held, "b", &[], START_MS);
+        says(&mut held, "d", &[], START_MS + 10_000);
+        assert_eq!(
+            held.ready_reason(START_MS + 10_000).as_deref(),
+            cut,
+            "b alone"
+        );
         // One it has never had an answer from says nothing about the rest.
         let mut held = heard_at_t("a", &["a", "b", "c"]);
-        held.merge(&[entry("d", State::Active, 1, 1)], T);
-        says(&mut held, "b", &[], T + 10_000);
+        held.merge(&[entry("d", State::Active, 1, 1)], START_MS);
+        says(&mut held, "b", &[], START_MS + 10_000);
         assert_eq!(
-            held.ready_reason(T + 10_000),
+            held.ready_reason(START_MS + 10_000),
             None,
             "c and d silent, b heard"
         );
@@ -1350,23 +1433,23 @@ mod tests {
     fn m8_a_removed_server_that_runs_comes_back_by_itself() {
         let mut cut = heard_at_t("c", &["a", "b", "c"]);
         let mut held = heard_at_t("a", &["a", "b", "c"]);
-        says(&mut held, "b", &["c"], T + 40_000);
-        held.tick(T + 40_000, None, true);
+        says(&mut held, "b", &["c"], START_MS + 40_000);
+        held.tick(START_MS + 40_000, None, true);
         assert_eq!(state_of(&held, "c"), State::Left);
         // Its own old entry, sent on by a member that missed the removal,
         // changes nothing.
         let removed = held.version();
-        held.merge(&[entry("c", State::Active, 1, 1)], T + 41_000);
+        held.merge(&[entry("c", State::Active, 1, 1)], START_MS + 41_000);
         assert_eq!(held.version(), removed, "an old entry brought c back");
         // C reads the removal, and puts itself back above it. What the
         // others listed before the removal does not make it ready.
-        says(&mut cut, "a", &[], T + 41_000);
-        says(&mut cut, "b", &[], T + 41_000);
-        cut.merge(&held.entries(), T + 42_000);
-        cut.tick(T + 42_000, None, true);
+        says(&mut cut, "a", &[], START_MS + 41_000);
+        says(&mut cut, "b", &[], START_MS + 41_000);
+        cut.merge(&held.entries(), START_MS + 42_000);
+        cut.tick(START_MS + 42_000, None, true);
         assert_eq!((cut.own().state, cut.own().epoch), (State::Active, 3));
         assert!(!cut.accepted(), "accepted before the others list it");
-        held.merge(&cut.entries(), T + 42_000);
+        held.merge(&cut.entries(), START_MS + 42_000);
         let view = held.view();
         assert!(
             view.asked.iter().any(|asked| asked.name == "c"),
@@ -1374,10 +1457,13 @@ mod tests {
         );
         assert_eq!(view.floor_ms, i64::MIN, "c answers for its own rows");
         // It has 40 s from its return to answer.
-        for (at, expected) in [(T + 81_999, State::Active), (T + 82_000, State::Left)] {
+        for (at, expected) in [
+            (START_MS + 81_999, State::Active),
+            (START_MS + 82_000, State::Left),
+        ] {
             says(&mut held, "b", &["c"], at);
             held.tick(at, None, true);
-            assert_eq!(state_of(&held, "c"), expected, "at {}", at - T);
+            assert_eq!(state_of(&held, "c"), expected, "at {}", at - START_MS);
         }
         // Ready again once both list it, though it was configured with a
         // server that is gone; a process that was never accepted is not.
@@ -1389,21 +1475,25 @@ mod tests {
             ),
         ] {
             let mut back = members("c", 1, &["a", "c"], Timings::production());
-            back.merge(&heard_at_t("a", &["a", "b", "c"]).entries(), T);
+            back.merge(&heard_at_t("a", &["a", "b", "c"]).entries(), START_MS);
             if was_in {
-                says(&mut back, "a", &[], T);
-                says(&mut back, "b", &[], T);
-                back.tick(T, None, true);
+                says(&mut back, "a", &[], START_MS);
+                says(&mut back, "b", &[], START_MS);
+                back.tick(START_MS, None, true);
                 assert!(back.accepted(), "accepted first");
             }
-            let gone = [left("a", 2, T, T), left("c", 2, T, T)].map(|held| Entry {
+            let gone = [
+                left("a", 2, START_MS, START_MS),
+                left("c", 2, START_MS, START_MS),
+            ]
+            .map(|held| Entry {
                 incarnation: 1,
                 ..held
             });
-            back.merge(&gone, T + 50_000);
-            says(&mut back, "b", &[], T + 51_000);
-            back.tick(T + 51_000, None, true);
-            let now = back.ready_reason(T + 51_000);
+            back.merge(&gone, START_MS + 50_000);
+            says(&mut back, "b", &[], START_MS + 51_000);
+            back.tick(START_MS + 51_000, None, true);
+            let now = back.ready_reason(START_MS + 51_000);
             assert_eq!(now.as_deref(), reason, "accepted once: {was_in}");
         }
         // It returns when A has died: it waits for A until an operator has
@@ -1411,28 +1501,28 @@ mod tests {
         let mut back = heard_at_t("c", &["a", "b", "c"]);
         let gone = Entry {
             incarnation: 1,
-            ..left("c", 2, T, T)
+            ..left("c", 2, START_MS, START_MS)
         };
-        back.merge(&[gone], T + 50_000);
-        for at in [T + 51_000, T + 200_000] {
+        back.merge(&[gone], START_MS + 50_000);
+        for at in [START_MS + 51_000, START_MS + 200_000] {
             says(&mut back, "b", &["a"], at);
             back.tick(at, None, true);
             let waits = back.ready_reason(at);
             let body = "cluster: waiting for a to list this server";
             assert_eq!(waits.as_deref(), Some(body), "A is dead");
         }
-        back.merge(&[left("a", 2, T, T)], T + 201_000);
-        back.tick(T + 201_000, None, true);
-        assert_eq!(back.ready_reason(T + 201_000), None, "A is removed");
+        back.merge(&[left("a", 2, START_MS, START_MS)], START_MS + 201_000);
+        back.tick(START_MS + 201_000, None, true);
+        assert_eq!(back.ready_reason(START_MS + 201_000), None, "A is removed");
         // A server that asked to leave stays away.
         let mut leaver = heard_at_t("c", &["a", "b", "c"]);
-        leaver.begin_leave(T).expect("begins");
+        leaver.begin_leave(START_MS).expect("begins");
         leaver.merge(
-            &[left("c", 3, T, T)].map(|e| Entry {
+            &[left("c", 3, START_MS, START_MS)].map(|removal| Entry {
                 incarnation: 1,
-                ..e
+                ..removal
             }),
-            T,
+            START_MS,
         );
         assert_eq!(leaver.own().state, State::Left, "a leaver came back");
     }
@@ -1578,7 +1668,7 @@ mod tests {
                     }
                     let whole = !(CUT..MENDED).contains(&step);
                     let linked = |one: &str, other: &str| whole || is_far(one) == is_far(other);
-                    let at = T + 2_000 * step;
+                    let at = START_MS + 2_000 * step;
                     let missed = period(&mut sims, &linked, at);
                     assert_eq!(missed, [], "{shape}, step {step}");
                     if !(CUT..MENDED).contains(&step) {
@@ -1631,7 +1721,7 @@ mod tests {
                     list.len() > 2
                 );
                 for sim in &mut sims {
-                    let at = T + 2_000 * (MENDED + 9);
+                    let at = START_MS + 2_000 * (MENDED + 9);
                     assert_eq!(
                         sim.held.ready_reason(at),
                         None,
@@ -1651,11 +1741,11 @@ mod tests {
     fn view_of(members: &[(&str, &str)], fresh: &[&str]) -> View {
         let mut asked: Vec<Asked> = members
             .iter()
-            .map(|(n, b)| Asked {
-                name: n.to_string(),
-                addr: format!("{n}:1"),
-                build: b.to_string(),
-                last_ok_ms: Arc::new(AtomicI64::new(if fresh.contains(n) {
+            .map(|(name, build)| Asked {
+                name: name.to_string(),
+                addr: format!("{name}:1"),
+                build: build.to_string(),
+                last_ok_ms: Arc::new(AtomicI64::new(if fresh.contains(name) {
                     i64::MAX
                 } else {
                     i64::MIN
@@ -1663,9 +1753,9 @@ mod tests {
             })
             .collect();
         asked.sort_by(|x, y| x.name.cmp(&y.name));
-        let mut v = View::fixed("test", &[]);
-        v.asked = asked;
-        v
+        let mut view = View::fixed("test", &[]);
+        view.asked = asked;
+        view
     }
 
     /// One row of P1: this server, the others with their builds, the fresh
@@ -1683,15 +1773,40 @@ mod tests {
     #[test]
     fn label_source_is_the_first_fresh_name_before_this_one() {
         let now = 1_000_000;
-        let t = "test";
+        let same_build = "test";
         let rows: [SourceRow<'_>; 7] = [
-            ("a", &[("b", t), ("c", t)], &["b", "c"], None),
-            ("b", &[("a", t), ("c", t)], &["a"], Some("a")),
-            ("c", &[("a", t), ("b", t)], &["b"], Some("b")),
-            ("c", &[("a", t), ("b", t)], &[], None),
-            ("b", &[("a", t), ("c", t)], &["c"], None),
-            ("c", &[("a", t), ("b", t)], &["a", "b"], Some("a")),
-            ("c", &[("a", "another"), ("b", t)], &["a", "b"], Some("b")),
+            (
+                "a",
+                &[("b", same_build), ("c", same_build)],
+                &["b", "c"],
+                None,
+            ),
+            (
+                "b",
+                &[("a", same_build), ("c", same_build)],
+                &["a"],
+                Some("a"),
+            ),
+            (
+                "c",
+                &[("a", same_build), ("b", same_build)],
+                &["b"],
+                Some("b"),
+            ),
+            ("c", &[("a", same_build), ("b", same_build)], &[], None),
+            ("b", &[("a", same_build), ("c", same_build)], &["c"], None),
+            (
+                "c",
+                &[("a", same_build), ("b", same_build)],
+                &["a", "b"],
+                Some("a"),
+            ),
+            (
+                "c",
+                &[("a", "another"), ("b", same_build)],
+                &["a", "b"],
+                Some("b"),
+            ),
         ];
         for (me, members, fresh, want) in rows {
             let view = view_of(members, fresh);

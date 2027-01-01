@@ -218,8 +218,8 @@ impl CallResult {
     }
 
     /// A failed samples call's result.
-    pub fn of_failure(f: PeerFailure) -> Self {
-        match f {
+    pub fn of_failure(failure: PeerFailure) -> Self {
+        match failure {
             PeerFailure::Busy => CallResult::Busy,
             PeerFailure::OverLimit { .. } => CallResult::OverLimit,
             PeerFailure::Status(_) | PeerFailure::Transport | PeerFailure::Decode => {
@@ -468,16 +468,17 @@ impl Peers {
         })
     }
 
-    /// Runs `f` on the member map and installs the view it leaves; the
+    /// Runs `change` on the member map and installs the view it leaves; the
     /// view hook, when set, sees each view that differs from the last.
-    fn mutate<R>(&self, f: impl FnOnce(&mut Members) -> R) -> R {
+    fn mutate<R>(&self, change: impl FnOnce(&mut Members) -> R) -> R {
         let (result, view, changed) = {
-            let mut m = self.members.lock().expect("member map");
-            let result = f(&mut m);
-            let view = Arc::new(m.view());
+            let mut members = self.members.lock().expect("member map");
+            let result = change(&mut members);
+            let view = Arc::new(members.view());
             let mut installed = self.view.write().expect("view");
-            let names = |v: &View| -> Vec<(String, String, String)> {
-                v.asked
+            let names = |shown: &View| -> Vec<(String, String, String)> {
+                shown
+                    .asked
                     .iter()
                     .map(|a| (a.name.clone(), a.addr.clone(), a.build.clone()))
                     .collect()
@@ -542,10 +543,10 @@ impl Peers {
         let drained = (self.drained)();
         let newest = self.store.as_ref().and_then(|s| s.newest_ms());
         let now = wall_ms();
-        let became_left = self.mutate(|m| {
-            let was = m.own().state;
-            m.tick(now, newest, drained);
-            was != State::Left && m.own().state == State::Left
+        let became_left = self.mutate(|members| {
+            let was = members.own().state;
+            members.tick(now, newest, drained);
+            was != State::Left && members.own().state == State::Left
         });
         if became_left {
             self.send_to_members("").await;
@@ -569,10 +570,10 @@ impl Peers {
             return;
         }
         let body = {
-            let m = self.members.lock().expect("member map");
+            let members = self.members.lock().expect("member map");
             let call = CallBody {
                 from: self.me.clone(),
-                members: m.entries(),
+                members: members.entries(),
             };
             Bytes::from(crate::wire::gzip(
                 &serde_json::to_vec(&call).expect("a call serialises"),
@@ -611,7 +612,7 @@ impl Peers {
         };
         let result = match tokio::time::timeout(self.timings.call_timeout, exchange).await {
             Err(_) => CallResult::Timeout,
-            Ok(Err(MembersFailure::Result(r))) => r,
+            Ok(Err(MembersFailure::Result(result))) => result,
             Ok(Ok(reply)) => {
                 let now = wall_ms();
                 if self.seams.frozen.load(Ordering::SeqCst) {
@@ -693,8 +694,8 @@ impl Peers {
     /// other member when the map changed, and answered with the gzipped
     /// reply; `Err` is the status.
     pub async fn handle_call(&self, body: &[u8]) -> Result<Vec<u8>, u16> {
-        let raw = crate::wire::gunzip(body, MEMBERS_MAX_BYTES).map_err(|e| -> u16 {
-            if e == crate::wire::PAST_LIMIT {
+        let raw = crate::wire::gunzip(body, MEMBERS_MAX_BYTES).map_err(|failure| -> u16 {
+            if failure == crate::wire::PAST_LIMIT {
                 413
             } else {
                 400
@@ -863,8 +864,14 @@ impl Peers {
 
     /// The members by state, for `pulsus_cluster_members{state}`.
     pub fn member_counts(&self) -> [(State, u64); 3] {
-        let m = self.members.lock().expect("member map");
-        let count_in = |s: State| m.entries().iter().filter(|e| e.state == s).count() as u64;
+        let members = self.members.lock().expect("member map");
+        let count_in = |state: State| {
+            members
+                .entries()
+                .iter()
+                .filter(|e| e.state == state)
+                .count() as u64
+        };
         [
             (State::Active, count_in(State::Active)),
             (State::Leaving, count_in(State::Leaving)),
@@ -903,10 +910,10 @@ impl Peers {
         view.asked
             .iter()
             .enumerate()
-            .map(|(i, o)| {
+            .map(|(i, asked)| {
                 let client = self.client.clone();
                 let counters = Arc::clone(&self.counters);
-                let uri = format!("{}{SAMPLES_PATH}", self.base(&o.addr));
+                let uri = format!("{}{SAMPLES_PATH}", self.base(&asked.addr));
                 let body = body.clone();
                 let call: BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)> =
                     Box::pin(async move {
@@ -935,7 +942,7 @@ impl Peers {
                                         .and_then(|v| v.parse().ok());
                                     return Err(PeerFailure::OverLimit { would_hold });
                                 }
-                                s => return Err(PeerFailure::Status(s)),
+                                status => return Err(PeerFailure::Status(status)),
                             }
                             // An answer past the limit is over it, zipped or
                             // not; only a failed read is a transport failure.
@@ -943,8 +950,8 @@ impl Peers {
                             counters
                                 .bytes_received
                                 .fetch_add(zipped.len() as u64, Ordering::Relaxed);
-                            let raw = crate::wire::gunzip(&zipped, limit).map_err(|e| {
-                                if e == crate::wire::PAST_LIMIT {
+                            let raw = crate::wire::gunzip(&zipped, limit).map_err(|failure| {
+                                if failure == crate::wire::PAST_LIMIT {
                                     PeerFailure::OverLimit { would_hold: None }
                                 } else {
                                     PeerFailure::Decode
@@ -964,8 +971,8 @@ impl Peers {
 
     /// Counts one samples call to the member `view.asked[i]` with `result`.
     pub fn record(&self, view: &View, i: usize, result: CallResult) {
-        if let Some(a) = view.asked.get(i) {
-            self.count(&a.name, Call::Samples, result);
+        if let Some(asked) = view.asked.get(i) {
+            self.count(&asked.name, Call::Samples, result);
         }
     }
 
@@ -988,10 +995,10 @@ impl Peers {
         ready
             .iter()
             .filter_map(|&i| view.asked.get(i).map(|o| (i, o)))
-            .map(|(i, o)| {
+            .map(|(i, asked)| {
                 let client = self.client.clone();
                 let counters = Arc::clone(&self.counters);
-                let uri = format!("{}{CACHE_PATH}", self.base(&o.addr));
+                let uri = format!("{}{CACHE_PATH}", self.base(&asked.addr));
                 let body = body.clone();
                 let reserve = Arc::clone(&reserve);
                 let call: BoxFuture<
@@ -1024,7 +1031,7 @@ impl Peers {
                             }
                             503 => return Err(PeerFailure::Busy),
                             413 => return Err(PeerFailure::OverLimit { would_hold: None }),
-                            s => return Err(PeerFailure::Status(s)),
+                            status => return Err(PeerFailure::Status(status)),
                         }
                         let len = resp
                             .headers()
@@ -1041,8 +1048,8 @@ impl Peers {
                             .bytes_received
                             .fetch_add(zipped.len() as u64, Ordering::Relaxed);
                         let unzipped =
-                            crate::wire::gunzip_reserved(&zipped, &reserve).map_err(|e| {
-                                if e == crate::wire::PAST_LIMIT {
+                            crate::wire::gunzip_reserved(&zipped, &reserve).map_err(|failure| {
+                                if failure == crate::wire::PAST_LIMIT {
                                     PeerFailure::OverLimit { would_hold: None }
                                 } else {
                                     PeerFailure::Decode
@@ -1062,8 +1069,8 @@ impl Peers {
 
     /// Counts one cache call to the member `view.asked[i]` with `result`.
     pub fn record_cache(&self, view: &View, i: usize, result: CallResult) {
-        if let Some(a) = view.asked.get(i) {
-            self.count(&a.name, Call::Cache, result);
+        if let Some(asked) = view.asked.get(i) {
+            self.count(&asked.name, Call::Cache, result);
         }
     }
 
@@ -1104,8 +1111,9 @@ impl Peers {
             let zipped = Limited::new(resp.into_body(), limit as usize)
                 .collect()
                 .await
-                .map_err(|e| {
-                    if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .map_err(|failure| {
+                    if failure
+                        .downcast_ref::<http_body_util::LengthLimitError>()
                         .is_some()
                     {
                         CallResult::OverLimit
@@ -1131,8 +1139,8 @@ impl Peers {
     /// Counts one label cache call to the member `view.asked[i]` with
     /// `result`.
     pub fn record_labels(&self, view: &View, i: usize, result: CallResult) {
-        if let Some(a) = view.asked.get(i) {
-            self.count(&a.name, Call::Labels, result);
+        if let Some(asked) = view.asked.get(i) {
+            self.count(&asked.name, Call::Labels, result);
         }
     }
 
@@ -1180,10 +1188,10 @@ impl Peers {
 
     // -- test seams ---------------------------------------------------------
 
-    /// TEST SEAM: runs `f` on the member map, then installs the new view.
+    /// TEST SEAM: runs `change` on the member map, then installs the new view.
     #[doc(hidden)]
-    pub fn with_members<R>(&self, f: impl FnOnce(&mut Members) -> R) -> Option<R> {
-        Some(self.mutate(f))
+    pub fn with_members<R>(&self, change: impl FnOnce(&mut Members) -> R) -> Option<R> {
+        Some(self.mutate(change))
     }
 
     /// TEST SEAM: no membership call goes to `name`.
@@ -1225,16 +1233,16 @@ impl Peers {
         }
     }
 
-    /// TEST SEAM: `f` is called with every new view.
+    /// TEST SEAM: `hook` is called with every new view.
     #[doc(hidden)]
-    pub fn on_view(&self, f: Arc<dyn Fn(&View) + Send + Sync>) {
-        *self.seams.on_view.lock().expect("seam") = Some(f);
+    pub fn on_view(&self, hook: Arc<dyn Fn(&View) + Send + Sync>) {
+        *self.seams.on_view.lock().expect("seam") = Some(hook);
     }
 
-    /// TEST SEAM: `f` runs right after a request takes its view.
+    /// TEST SEAM: `hook` runs right after a request takes its view.
     #[doc(hidden)]
-    pub fn on_request_view(&self, f: Arc<dyn Fn() + Send + Sync>) {
-        *self.seams.on_request_view.lock().expect("seam") = Some(f);
+    pub fn on_request_view(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.seams.on_request_view.lock().expect("seam") = Some(hook);
     }
 
     /// TEST SEAM: per call received since the first read, its `from` and
@@ -1280,7 +1288,7 @@ impl Reserve {
         self.peak.load(Ordering::SeqCst)
     }
 
-    /// `n` bytes of the allowance and the pool, released when the
+    /// `bytes` of the allowance and the pool, released when the
     /// returned [`Hold`] is dropped.
     pub fn take(&self, bytes: u64) -> Option<Hold> {
         let before = self
@@ -1302,7 +1310,7 @@ impl Reserve {
         Some(Hold {
             pool: Arc::clone(&self.pool),
             mine: Arc::clone(&self.mine),
-            n: bytes,
+            bytes,
         })
     }
 }
@@ -1311,20 +1319,20 @@ impl Reserve {
 pub struct Hold {
     pool: Arc<AtomicU64>,
     mine: Arc<AtomicU64>,
-    n: u64,
+    bytes: u64,
 }
 
 impl Hold {
     /// The bytes held.
     pub fn bytes(&self) -> u64 {
-        self.n
+        self.bytes
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.pool.fetch_sub(self.n, Ordering::SeqCst);
-        self.mine.fetch_sub(self.n, Ordering::SeqCst);
+        self.pool.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.mine.fetch_sub(self.bytes, Ordering::SeqCst);
     }
 }
 
@@ -1337,7 +1345,7 @@ pub fn pool_held(pool: &AtomicU64) -> u64 {
 /// The clock the memory route measures its peer deadline on.
 pub trait PeerClock: Send + Sync {
     fn now(&self) -> Instant;
-    fn sleep_until(&self, t: Instant) -> BoxFuture<'static, ()>;
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()>;
 }
 
 /// Tokio's time, in production.
@@ -1348,8 +1356,10 @@ impl PeerClock for TokioClock {
         Instant::now()
     }
 
-    fn sleep_until(&self, t: Instant) -> BoxFuture<'static, ()> {
-        Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(t)))
+    fn sleep_until(&self, until: Instant) -> BoxFuture<'static, ()> {
+        Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+            until,
+        )))
     }
 }
 
@@ -1382,10 +1392,10 @@ impl ManualClock {
         self.state.lock().expect("clock").deadlines.clone()
     }
 
-    /// Moves the clock by `d` and wakes each sleeper whose time has come.
-    pub fn advance(&self, d: Duration) {
+    /// Moves the clock by `step` and wakes each sleeper whose time has come.
+    pub fn advance(&self, step: Duration) {
         let mut state = self.state.lock().expect("clock");
-        state.now += d;
+        state.now += step;
         let now = state.now;
         let (due, waiting): (Vec<_>, Vec<_>) =
             state.sleepers.drain(..).partition(|(t, _)| *t <= now);
@@ -1537,9 +1547,9 @@ mod tests {
         let zipped = crate::wire::gzip(&vec![0u8; 1 << 20]);
         assert!(zipped.len() < 4_096, "the zipped answer fits");
         let peers = answering("200 OK", "", zipped).await;
-        let r = call(&peers, 4_096).await;
+        let refused = call(&peers, 4_096).await;
         assert_eq!(
-            r.err(),
+            refused.err(),
             Some(PeerFailure::OverLimit { would_hold: None }),
             "unzipped"
         );
@@ -1635,9 +1645,9 @@ mod tests {
     async fn a_refusal_carries_what_the_asker_would_hold() {
         let header = format!("{WOULD_HOLD_HEADER}: 38400\r\n");
         let peers = answering("413 Payload Too Large", &header, Vec::new()).await;
-        let r = call(&peers, 1 << 20).await;
+        let refused = call(&peers, 1 << 20).await;
         assert_eq!(
-            r.err(),
+            refused.err(),
             Some(PeerFailure::OverLimit {
                 would_hold: Some(38_400)
             })

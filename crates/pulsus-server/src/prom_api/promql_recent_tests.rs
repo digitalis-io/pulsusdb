@@ -139,9 +139,9 @@ impl Push {
             samples: self
                 .floats
                 .iter()
-                .map(|(t, bits)| Sample {
+                .map(|(at_ms, bits)| Sample {
                     value: f64::from_bits(*bits),
-                    timestamp: *t,
+                    timestamp: *at_ms,
                 })
                 .collect(),
             histograms: self
@@ -296,10 +296,14 @@ fn c_s0(at_ms: i64) -> Vec<Push> {
                 metric: "http_requests_total".to_string(),
                 labels: lbl(&[("status", status), ("instance", &format!("i{inst}"))]),
                 floats: (0..=8)
-                    .map(|k| {
-                        let since_reset = if resets && k >= 5 { k - 5 } else { k };
+                    .map(|step_index| {
+                        let since_reset = if resets && step_index >= 5 {
+                            step_index - 5
+                        } else {
+                            step_index
+                        };
                         (
-                            stamp(k),
+                            stamp(step_index),
                             (f64::from(j) * since_reset as f64 * 0.7).to_bits(),
                         )
                     })
@@ -2150,8 +2154,8 @@ impl H2c {
                 lo,
                 hi,
             }],
-            |c| {
-                out = c.clone();
+            |counted| {
+                out = counted.clone();
                 false
             },
             |_, _| std::ops::ControlFlow::Continue(()),
@@ -3282,8 +3286,8 @@ async fn s30b_the_second_attempt_keeps_the_first_deadline() {
     let sends: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
     let hook: Arc<dyn Fn(PeerEvent) + Send + Sync> = {
         let (clock, sends) = (Arc::clone(&clock), Arc::clone(&sends));
-        Arc::new(move |e| {
-            if e == PeerEvent::Sent {
+        Arc::new(move |event| {
+            if event == PeerEvent::Sent {
                 sends.lock().expect("sends").push(clock.now());
             }
         })
@@ -4482,11 +4486,11 @@ fn one_warning(
         Some(outcome),
         "outcome"
     );
-    let num = |k: &str| -> u64 {
+    let num = |name: &str| -> u64 {
         fields
-            .get(k)
+            .get(name)
             .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| panic!("{k} in {fields:?}"))
+            .unwrap_or_else(|| panic!("{name} in {fields:?}"))
     };
     let (crossed, peak) = (num("held_at_crossing"), num("peak_bytes"));
     assert!(crossed > warn, "crossed at {crossed}, threshold {warn}");
@@ -4947,9 +4951,9 @@ async fn s16r_a_range_below_the_bound_declines() {
     let older: Vec<Push> = fx
         .iter()
         .cloned()
-        .map(|mut p| {
-            p.floats.retain(|(at, _)| *at <= at_ms - 60_000);
-            p
+        .map(|mut push| {
+            push.floats.retain(|(at, _)| *at <= at_ms - 60_000);
+            push
         })
         .collect();
     let newer: Vec<Push> = fx.into_iter().map(|p| p.after(at_ms - 60_000)).collect();
@@ -5197,9 +5201,9 @@ impl H2s {
             .await
             .expect("the query log");
         rows.iter()
-            .map(|r| {
-                r.parse()
-                    .unwrap_or_else(|_| panic!("{comment}: no grid_n in {r:?}"))
+            .map(|row| {
+                row.parse()
+                    .unwrap_or_else(|_| panic!("{comment}: no grid_n in {row:?}"))
             })
             .collect()
     }
@@ -5209,10 +5213,10 @@ impl H2s {
         let peers = &self.cached.cluster.peers;
         ["b", "c"]
             .iter()
-            .flat_map(|p| {
+            .flat_map(|peer| {
                 CallResult::ALL
                     .iter()
-                    .map(move |r| peers.calls_total(p, Call::Cache, *r))
+                    .map(move |r| peers.calls_total(peer, Call::Cache, *r))
             })
             .collect()
     }
@@ -6528,9 +6532,9 @@ fn c4_series(org: &str, at_ms: i64) -> Vec<Push> {
             metric: "m_total".to_string(),
             labels: lbl(&[("i", pod), ("job", "x")]),
             floats: (1..=40)
-                .map(|n| {
-                    let value = (n * (k0 + pod_index as i64)) as f64;
-                    (at_ms - 600_000 + n * 15_000, value.to_bits())
+                .map(|step_index| {
+                    let value = (step_index * (k0 + pod_index as i64)) as f64;
+                    (at_ms - 600_000 + step_index * 15_000, value.to_bits())
                 })
                 .collect(),
             ..Default::default()

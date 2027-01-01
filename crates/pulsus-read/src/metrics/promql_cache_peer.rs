@@ -213,7 +213,7 @@ fn reads_code(reads: ReadMix) -> u8 {
 /// A series' float points; `None` for one with native histogram points.
 fn floats(points: &Points) -> Option<&[(i64, f64)]> {
     match points {
-        Points::Float(v) => Some(v),
+        Points::Float(floats) => Some(floats),
         Points::Flat(all, r) => all.get(r.clone()),
         Points::Mixed(_) => None,
     }
@@ -327,7 +327,7 @@ fn encoded_len(entry: &Entry) -> usize {
             (Some(points), _) => 16 * points.len(),
             (None, Points::Mixed(points)) => points
                 .iter()
-                .map(|(_, v)| match v {
+                .map(|(_, value)| match value {
                     HistOrFloat::Float(_) => 17,
                     HistOrFloat::Hist(h) => 9 + hist_len(h),
                 })
@@ -761,12 +761,12 @@ impl PeerEntries {
                                 drop(raw);
                                 drop(raw_hold);
                                 match decoded {
-                                    Ok((e, hold)) if (ask.accept)(&e) => {
+                                    Ok((entry, hold)) if (ask.accept)(&entry) => {
                                         self.peers.record_cache(&view, peer, CallResult::Ok);
-                                        return Ok(Some((e, hold)));
+                                        return Ok(Some((entry, hold)));
                                     }
                                     Ok(_) => CallResult::Absent,
-                                    Err(e) if e == PAST_LIMIT => {
+                                    Err(refusal) if refusal == PAST_LIMIT => {
                                         self.peers.record_cache(&view, peer, CallResult::OverLimit);
                                         return Err(past);
                                     }
@@ -885,9 +885,9 @@ mod tests {
                         Points::Flat(all, r) => all[r.clone()].iter().map(float).collect(),
                         Points::Mixed(v) => v
                             .iter()
-                            .map(|(t, p)| match p {
-                                HistOrFloat::Float(x) => (*t, vec![0, x.to_bits()]),
-                                HistOrFloat::Hist(h) => (*t, hist_bits(h)),
+                            .map(|(at_ms, value)| match value {
+                                HistOrFloat::Float(x) => (*at_ms, vec![0, x.to_bits()]),
+                                HistOrFloat::Hist(h) => (*at_ms, hist_bits(h)),
                             })
                             .collect(),
                     };
@@ -912,9 +912,13 @@ mod tests {
                     ("name".to_string(), format!("caf\u{e9}-\u{2713}-{i}")),
                 ],
                 points: (0..=10)
-                    .map(|k| {
-                        let value = if k == 3 { odd[i] } else { (i * 100 + k) as f64 };
-                        (start + k as i64 * step, value)
+                    .map(|step_index| {
+                        let value = if step_index == 3 {
+                            odd[i]
+                        } else {
+                            (i * 100 + step_index) as f64
+                        };
+                        (start + step_index as i64 * step, value)
                     })
                     .collect(),
             })
@@ -1259,9 +1263,9 @@ mod tests {
             "every point by bits, every hint"
         );
         let hints: Vec<CounterResetHint> = match &decoded.series[1].1 {
-            Points::Mixed(v) => v
+            Points::Mixed(points) => points
                 .iter()
-                .filter_map(|(_, p)| match p {
+                .filter_map(|(_, value)| match value {
                     HistOrFloat::Hist(h) => Some(h.counter_reset_hint),
                     HistOrFloat::Float(_) => None,
                 })
@@ -1274,10 +1278,10 @@ mod tests {
             "the reset hints"
         );
         match (&decoded.series[0].1, &decoded.series[2].1) {
-            (Points::Flat(a, ra), Points::Flat(b, rb)) => {
+            (Points::Flat(first, ra), Points::Flat(second, rb)) => {
                 assert_eq!((ra.clone(), rb.clone()), (0..3, 3..5), "the ranges");
-                assert!(Arc::ptr_eq(a, b), "one allocation");
-                assert_eq!(a.len(), 5, "of five points");
+                assert!(Arc::ptr_eq(first, second), "one allocation");
+                assert_eq!(first.len(), 5, "of five points");
             }
             other => panic!("series 0 and 2 are {other:?}"),
         }
@@ -1696,10 +1700,10 @@ mod tests {
             let (pe, key) = (Arc::clone(&pe), key.clone());
             tokio::spawn(async move {
                 let ids = vec!["db".to_string()];
-                let accept = move |e: &Entry| {
-                    e.c0_ms <= start
-                        && start <= e.c1_ms
-                        && wall_ms() - e.first_fill_ms < ENTRY_MAX_AGE_MS
+                let accept = move |kept: &Entry| {
+                    kept.c0_ms <= start
+                        && start <= kept.c1_ms
+                        && wall_ms() - kept.first_fill_ms < ENTRY_MAX_AGE_MS
                 };
                 pe.ask(PeerAsk {
                     key: &key,
