@@ -2681,12 +2681,13 @@ mod split_lookup {
 
     /// **T-P8s-7**: once its reads are planned a request holds nothing of a
     /// refused aggregate, alone or beside one the database works out. Before
-    /// refusals had an entry it held 14,593 and 27,148 bytes.
+    /// refusals had an entry it held 14,593 and 27,148 bytes, without `on (i)`,
+    /// which is 50 more.
     #[tokio::test]
     async fn t_p8s_7_a_refusal_is_let_go_before_the_read() {
         for (query, most) in [
-            ("sum(m or n)", 14_593),
-            ("sum(rate(m[5m])) + sum(m or n)", 26_492),
+            ("sum(m or on (i) n)", 14_643),
+            ("sum(rate(m[5m])) + sum(m or on (i) n)", 26_492),
         ] {
             let held_series = (0..25).map(|k| ("m", k));
             let case = MeterCase {
@@ -3599,8 +3600,8 @@ mod split_lookup {
         },
         Phased {
             count: 760,
-            peak: 27_747,
-            phases: [2_792, 21_806, 27_747],
+            peak: 27_779,
+            phases: [2_792, 21_806, 27_779],
             after_loop: 6_483,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
@@ -4591,25 +4592,25 @@ mod split_lookup {
     // read, 10; (e)'s peak holds none.
     const T4_3: [Phased; 8] = [
         Phased {
-            count: 1_409,
+            count: 1_425,
             peak: 71_585,
             phases: [33_769, 33_085, 71_585],
-            after_loop: 43_047,
+            after_loop: 42_504,
         },
         Phased {
-            count: 2_470,
-            peak: 128_847,
-            phases: [65_605, 64_921, 128_847],
-            after_loop: 91_449,
+            count: 2_509,
+            peak: 129_311,
+            phases: [66_013, 65_329, 129_311],
+            after_loop: 91_873,
         },
         Phased {
-            count: 1_712,
+            count: 1_734,
             peak: 83_160,
             phases: [33_882, 41_796, 83_160],
             after_loop: 52_976,
         },
         Phased {
-            count: 2_381,
+            count: 2_401,
             peak: 112_997,
             phases: [3_034, 3_150, 112_997],
             after_loop: 81_284,
@@ -4617,10 +4618,10 @@ mod split_lookup {
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
         // 20 runs agreeing.
         Phased {
-            count: 2_631,
-            peak: 134_507,
-            phases: [65_675, 75_997, 134_507],
-            after_loop: 96_539,
+            count: 2_680,
+            peak: 135_539,
+            phases: [66_083, 76_405, 135_539],
+            after_loop: 96_963,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
@@ -4637,16 +4638,16 @@ mod split_lookup {
         // 9,824; (h) count 815 → 843, peak 65,445 → 60,771, live 12,797 →
         // 13,309 (each side's list held until the node is staged).
         Phased {
-            count: 530,
-            peak: 38_530,
-            phases: [5_941, 6_033, 38_530],
-            after_loop: 7_729,
+            count: 569,
+            peak: 38_994,
+            phases: [6_349, 6_441, 38_994],
+            after_loop: 8_153,
         },
         Phased {
-            count: 630,
-            peak: 43_170,
-            phases: [9_001, 9_053, 43_170],
-            after_loop: 12_029,
+            count: 669,
+            peak: 43_634,
+            phases: [9_409, 9_461, 43_634],
+            after_loop: 12_453,
         },
     ];
     /// T4-3 (c): the level node's statement.
@@ -5712,8 +5713,8 @@ mod split_lookup {
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            15_864,
-            25_856_172,
+            15_870,
+            25_855_993,
             3_862_433,
             [320_550, 312_666, 3_862_433],
             365_680,
@@ -5721,8 +5722,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            15_864,
-            25_856_214,
+            15_870,
+            25_856_035,
             3_862_433,
             [320_550, 312_666, 3_862_433],
             365_684,
@@ -5732,8 +5733,8 @@ mod split_lookup {
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            26_594,
-            12_372_972,
+            26_600,
+            12_372_793,
             2_290_006,
             [217_650, 209_766, 2_290_006],
             333_980,
@@ -5741,8 +5742,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            26_594,
-            12_373_014,
+            26_600,
+            12_372_835,
             2_290_006,
             [217_650, 209_766, 2_290_006],
             333_984,
@@ -6999,7 +7000,7 @@ mod split_lookup {
             let of = |why: &str| format!("pushed_aggregate declined: {why}");
             for (query, params, level, held, text_cap, want) in [
                 (
-                    "sum by (job) (abs(m))",
+                    "sum by (job) (exp(m))",
                     grid(),
                     true,
                     200,
@@ -7007,12 +7008,12 @@ mod split_lookup {
                     vec![of("Function")],
                 ),
                 (
-                    "topk(5, sum by (job) (m or n))",
+                    "topk(5, sum by (job) (m or on (i) n))",
                     grid(),
                     true,
                     200,
                     None,
-                    vec![of("Aggregation"), of("Operator")],
+                    vec![of("Aggregation"), of("Matching")],
                 ),
                 (
                     "max_over_time(sum(m)[1h:12m])",
@@ -7032,7 +7033,7 @@ mod split_lookup {
                 ),
                 // No series: the entry stands, though nothing is read.
                 (
-                    "sum(abs(none))",
+                    "sum(exp(none))",
                     grid(),
                     false,
                     200,
@@ -7048,7 +7049,7 @@ mod split_lookup {
                 ("sum(rate(m[12m]))", early(), true, 200, None, vec![]),
                 ("sum(none)", grid(), false, 200, None, vec![]),
                 // Explain only stops at a lookup, and shows it alone.
-                ("sum(abs(m))", early(), true, 100, None, vec![]),
+                ("sum(exp(m))", early(), true, 100, None, vec![]),
                 ("sum(delta(m[12m]))", early(), true, 100, None, vec![]),
             ] {
                 for org in [None, Some("t2")] {
@@ -7123,7 +7124,7 @@ mod split_lookup {
             };
             for (query, level, found, reads, want) in [
                 (
-                    "sum(abs(m))",
+                    "sum(exp(m))",
                     false,
                     2,
                     paired_header(),
@@ -10990,37 +10991,37 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 const HELD: i64 = 64;
                 let mut failures = Vec::new();
                 for (name, count, peak, raw, want_held) in [
-                    ("range kept", 1_519, 75_815, 0, 0),
-                    ("range F6", 1_899, 89_477, 0, 0),
-                    ("kept, the query raw", 2_340, 103_765, 76_574, 41_703),
+                    ("range kept", 1_525, 75_815, 0, 0),
+                    ("range F6", 1_905, 89_477, 0, 0),
+                    ("kept, the query raw", 2_352, 103_765, 76_574, 41_703),
                     (
                         "level instant kept, the query raw",
-                        2_334,
+                        2_344,
                         100_649,
                         73_824,
                         41_796,
                     ),
-                    ("names by regex F6", 3_191, 124_632, 0, 0),
-                    ("no name F6", 1_167, 33_173, 0, 0),
-                    ("range, a small text limit", 1_886, 47_024, 0, 0),
-                    ("looked up, range F6", 1_190, 38_781, 0, 0),
+                    ("names by regex F6", 3_198, 124_706, 0, 0),
+                    ("no name F6", 1_173, 33_205, 0, 0),
+                    ("range, a small text limit", 1_892, 47_024, 0, 0),
+                    ("looked up, range F6", 1_196, 38_813, 0, 0),
                     (
                         "looked up and kept, the query raw",
-                        1_653,
-                        60_704,
-                        35_798,
-                        6_075,
+                        1_665,
+                        60_736,
+                        35_830,
+                        6_107,
                     ),
                     (
                         "level instant looked up, the query raw",
-                        1_648,
-                        57_577,
-                        33_036,
-                        6_156,
+                        1_658,
+                        57_609,
+                        33_068,
+                        6_188,
                     ),
                     (
                         "level instant kept, its lookup recorded, the query raw",
-                        2_349,
+                        2_359,
                         70_825,
                         44_000,
                         11_972,
@@ -11645,14 +11646,14 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                         ("listed instant, a small text limit", 1, 68826),
                         ("groups instant", 1, 115376),
                         ("groups instant, a small text limit", 1, 115376),
-                        ("no-name instant", 2, 30166),
-                        ("looked-up instant", 2, 30054),
+                        ("no-name instant", 2, 30198),
+                        ("looked-up instant", 2, 30086),
                         ("raw range", 1, 71603),
                         ("raw range, a small text limit", 1, 71603),
-                        ("raw join", 1, 128865),
-                        ("level join kept", 1, 135605),
-                        ("a join before an instant", 2, 170436),
-                        ("a join before an instant, a small text limit", 2, 170436),
+                        ("raw join", 1, 129329),
+                        ("level join kept", 1, 136069),
+                        ("a join before an instant", 2, 171340),
+                        ("a join before an instant, a small text limit", 2, 171340),
                         ("two joins and a range", 3, 275294),
                         ("four joins", 4, 440056),
                         ("five joins", 5, 555529),
@@ -11981,7 +11982,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                     for (name, query, statements, peak) in [
                         ("twelve instants", of(12, &instant), 12, 228500),
                         ("forty instants", of(40, &instant), 40, 786200),
-                        ("twelve looked up", of(12, &looked), 24, 196358),
+                        ("twelve looked up", of(12, &looked), 24, 196412),
                         ("twelve ranges", of(12, &range), 12, 244208),
                         ("forty ranges", of(40, &range), 40, 838700),
                         ("twelve joins", of(12, &join), 12, 428944),
@@ -14480,7 +14481,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             3,
-                            [129_219, 140_660],
+                            [129_329, 140_660],
                         ),
                         (
                             "a pair declined",
@@ -14490,7 +14491,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             4,
-                            [278_928, 287_275],
+                            [279_392, 287_275],
                         ),
                         (
                             "fan-out",
@@ -16882,7 +16883,7 @@ mod shapes {
         "sample_fetch[=1]\tNone",
         "hist_sample_fetch[=0]\tNone",
         ROUTING,
-        "rollup false fetch_started true plans #2647359e146ef58c",
+        "rollup false fetch_started true plans #7c22f34458ccf78c",
     ];
 
     /// **T9b1-2**: a name-less grouped instant (T4-1 case 14's query): one
@@ -17004,12 +17005,12 @@ mod shapes {
     }
 
     /// **T9b1-5**: an aggregate read in, over the fan-out's two statements.
-    /// At this cap (7,531; 7,535 in `t2`) `sum(abs({__name__=~"m|n"}))`, whose
+    /// At this cap (7,531; 7,535 in `t2`) `sum(exp({__name__=~"m|n"}))`, whose
     /// node is declined by its function, sends them, each answered by the
     /// stub: the float one with one sample of `m` series 0 and one of `n`
     /// series 200, the histogram one with one sample of `n` series 201, each
     /// at `NOW_MS - 1 min`. Plain and explained, both tenants: the answer is
-    /// one sample of value 2 (bits), `abs` having no histogram, no labels; the
+    /// one sample of value 2 (bits), `exp` having no histogram, no labels; the
     /// charge is 3 (plain: its figure; both: a budget of 3 answers, 2
     /// refuses); the statements sent (sorted) equal, by text and settings
     /// without `query_id`, the ones the same request lists explain-only; the
@@ -17021,7 +17022,7 @@ mod shapes {
         for series_offset in [0u128, 200] {
             floats.extend_from_slice(&(FP + 60_000 + series_offset).to_le_bytes());
             floats.extend_from_slice(&(NOW_MS - 60_000).to_le_bytes());
-            floats.extend_from_slice(&1.0f64.to_le_bytes());
+            floats.extend_from_slice(&0.0f64.to_le_bytes());
         }
         let floats = Reply::Rows(
             vec![
@@ -17064,7 +17065,7 @@ mod shapes {
             ],
             hist,
         );
-        let query = r#"sum(abs({__name__=~"m|n"}))"#;
+        let query = r#"sum(exp({__name__=~"m|n"}))"#;
         let expr = pulsus_promql::parse(query).expect("parses");
         // A statement's text and its settings, sorted, all but `query_id`.
         let keyed = |sql: &str, params: &mut dyn Iterator<Item = (String, String)>| {

@@ -2978,7 +2978,7 @@ async fn prom_api_query_parameters_issue_499() {
     let window = format!("query LIKE '%unix_milli > {}%'", anchor - 900_000);
     for (query, grid) in [
         ("count(p499)", "query LIKE '%AS grid_start%'"),
-        ("count(abs(p499))", "query NOT LIKE '%AS grid_start%'"),
+        ("count(exp(p499))", "query NOT LIKE '%AS grid_start%'"),
     ] {
         let (status, json) = ask(&format!(
             "/api/v1/query?query={query}&{at}&lookback_delta=15m"

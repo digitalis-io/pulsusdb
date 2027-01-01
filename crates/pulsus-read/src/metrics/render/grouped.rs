@@ -24,7 +24,7 @@ use crate::logql::escape::ch_string;
 
 use super::super::grouped::{
     Grid, GridCall, JoinOp, LeafValue, Parameter, Pick, PickBy, PushedRangeFn, RangeAggOp,
-    ScalarSteps, WindowEnd,
+    ScalarSteps, ValueFn, ValueStep, WindowEnd,
 };
 use super::names::{Col, Set, TableName, member};
 use super::stages::Facts;
@@ -66,6 +66,17 @@ pub(super) fn grouped_value(steps: &ScalarSteps, carrier: bool) -> (Cow<'static,
     (value, kept)
 }
 
+/// The most text of what is applied to an aggregate's values. A clamp writes
+/// the value under it twice, `sgn` three times, and a comparison the value it
+/// passes on twice, so each doubles what is inside. `stage` asks before
+/// anything is sent, and reads an aggregate past it in.
+pub(in crate::metrics) const MOST_TEXT: usize = 8 * 1024;
+
+/// Whether `steps` over a leaf's value are held to [`MOST_TEXT`].
+pub(in crate::metrics) fn leaf_fits(steps: &ScalarSteps) -> bool {
+    stepped_to(steps, "v", MOST_TEXT).size() <= MOST_TEXT
+}
+
 /// Step P5c: a value after an aggregate's numbers, and the test a filter
 /// among them keeps it by.
 pub(super) struct Stepped<'v> {
@@ -73,14 +84,40 @@ pub(super) struct Stepped<'v> {
     pub kept: Option<String>,
 }
 
+impl Stepped<'_> {
+    pub(super) fn size(&self) -> usize {
+        self.value.len() + self.kept.as_ref().map_or(0, String::len)
+    }
+}
+
 /// Step P5c: the one writer of the numbers inside an aggregate, over the SQL
 /// text `value`. Each step is written over the last one's result, in the
 /// order they are applied: `x / 1024 / 1024` divides twice, for one division
 /// by the product can differ in the last bit.
 pub(super) fn stepped<'v>(steps: &ScalarSteps, value: impl Into<Cow<'v, str>>) -> Stepped<'v> {
+    stepped_to(steps, value, usize::MAX)
+}
+
+/// [`stepped`], given up once its text is past `most`: for asking whether it
+/// is, never for a statement.
+pub(super) fn stepped_to<'v>(
+    steps: &ScalarSteps,
+    value: impl Into<Cow<'v, str>>,
+    most: usize,
+) -> Stepped<'v> {
     let mut value = value.into();
     let mut kept: Option<String> = None;
     for step in steps.iter() {
+        if value.len() + kept.as_ref().map_or(0, String::len) > most {
+            break;
+        }
+        let step = match step {
+            ValueStep::Number(step) => step,
+            ValueStep::Function(func) => {
+                value = Cow::Owned(function_value(*func, &value));
+                continue;
+            }
+        };
         let number = number_text(step.number).to_string();
         let (left, right) = if step.number_on_left {
             (number.as_str(), &*value)
@@ -103,6 +140,34 @@ pub(super) fn stepped<'v>(steps: &ScalarSteps, value: impl Into<Cow<'v, str>>) -
         }
     }
     Stepped { value, kept }
+}
+
+/// A function of one value, as the evaluator works it out, to the bit.
+/// Not `greatest`, `least` and `sign`: they take NaN for the least value, and
+/// for a positive one. `<=` makes `-0.` the zero `clamp_min(v, 0)` gives.
+fn function_value(func: ValueFn, value: &str) -> String {
+    match func {
+        ValueFn::Abs => format!("abs({value})"),
+        ValueFn::Ceil => format!("ceil({value})"),
+        ValueFn::Floor => format!("floor({value})"),
+        ValueFn::Sqrt => format!("sqrt({value})"),
+        ValueFn::Sgn => format!("multiIf({value} < 0., -1., {value} > 0., 1., {value})"),
+        ValueFn::Deg => format!("({value} * 180. / {:?})", std::f64::consts::PI),
+        ValueFn::Rad => format!("({value} * {:?} / 180.)", std::f64::consts::PI),
+        ValueFn::Round(nearest) => {
+            let inverse = 1. / nearest;
+            let inverse = number_text(inverse);
+            format!("(floor({value} * {inverse} + 0.5) / {inverse})")
+        }
+        ValueFn::AtLeast(least) => {
+            let least = number_text(least);
+            format!("if({value} <= {least}, {least}, {value})")
+        }
+        ValueFn::AtMost(most) => {
+            let most = number_text(most);
+            format!("if({value} > {most}, {most}, {value})")
+        }
+    }
 }
 
 /// A number as the statement writes it: the shortest digits that read back
@@ -969,7 +1034,7 @@ pub(super) fn agg_with_fact(op: RangeAggOp, told: impl std::fmt::Display) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::grouped::{BuiltLeaves, OnHistogram, OverGroup, ScalarStep};
+    use super::super::super::grouped::{BuiltLeaves, Combined, OnHistogram, OverGroup, ScalarStep};
     use super::super::super::series::tests::metrics_product;
     use super::super::stages::{FoldSql, PairSql, fold_statement};
     use super::*;
@@ -1234,7 +1299,7 @@ mod tests {
             };
         }
         let numbered = |op, number, on_left| match has("numbers") {
-            true => ScalarSteps::of(vec![step(op, number, on_left, false)]),
+            true => ScalarSteps::of(vec![ValueStep::Number(step(op, number, on_left, false))]),
             false => ScalarSteps::NONE,
         };
         let left = numbered(JoinOp::Mul, 100., true);
@@ -1247,15 +1312,17 @@ mod tests {
         let alone = has("alone");
         let second = (has("two") && !alone).then_some(second);
         let pair = PairSql {
-            second,
-            sides: [&left, &right],
-            steps: &result,
-            op: if has("above") {
-                JoinOp::Gt
-            } else {
-                JoinOp::Div
-            },
-            bool_modifier: false,
+            others: second.into_iter().collect(),
+            inputs: vec![&left, &right],
+            result: Combined::for_test(
+                if has("above") {
+                    JoinOp::Gt
+                } else {
+                    JoinOp::Div
+                },
+                false,
+                result,
+            ),
             one_is_left: match (has("group_left"), has("group_right")) {
                 (true, _) => Some(false),
                 (_, true) => Some(true),
@@ -1264,6 +1331,7 @@ mod tests {
             checked: has("checked"),
             adds: has("added"),
             apart: op.pick().filter(|_| has("added")).map(|_| 65),
+            leads_apart: None,
         };
         fold_statement(&FoldSql {
             grid,
@@ -1429,9 +1497,70 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// The statement of `query`'s aggregate.
-    fn query_sql(_tenant: &Tenant, _query: &str, _at_a_level: bool) -> String {
-        String::new()
+    /// The statement of `query`'s aggregate over [`plan_grid`], `a` to `c` of 95
+    /// series in all, raw or `at_a_level`; what reads alike is read once.
+    fn query_sql(tenant: &Tenant, query: &str, at_a_level: bool) -> String {
+        use crate::metrics::{exec, shape, stage};
+        let grid = plan_grid();
+        let params = pulsus_promql::PlanParams {
+            start_ms: grid.start_ms,
+            end_ms: grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,
+            step_ms: grid.step_ms,
+            lookback_ms: 300_000,
+            experimental_functions: false,
+        };
+        let expr = pulsus_promql::parser::parse(query).expect("parse");
+        let plan = pulsus_promql::plan(&expr, params).expect("plan");
+        let verdicts = stage::node_verdicts(&plan, &params, true, &Default::default());
+        let shapes = shape::Candidates::new(verdicts);
+        let node = shapes.nodes().next().expect("a node");
+        let shape = shape::FoldShape::of(node);
+        let mut specs: Vec<exec::SideSpec> = Vec::new();
+        for spec in shape.specs() {
+            if !specs.contains(&spec) {
+                specs.push(spec);
+            }
+        }
+        let sides: Vec<SideSql<'_>> = specs
+            .iter()
+            .enumerate()
+            .map(|(at, spec)| SideSql {
+                tenant,
+                samples_table: "metric_samples",
+                table: TableName::of_side(at),
+                value: spec.value,
+                range_ms: spec.range_ms,
+                scale: spec.scale,
+                grid: spec.grid,
+                window: range_window(spec.grid, spec.range_ms),
+                level: at_a_level.then(|| fold_level(grid)),
+            })
+            .collect();
+        let pair = match &node.kind {
+            stage::Stage::Join(join) => Some(PairSql {
+                others: sides[1..].to_vec(),
+                inputs: join.inputs.iter().map(|input| &input.steps).collect(),
+                result: &join.result,
+                one_is_left: None,
+                checked: false,
+                adds: false,
+                apart: None,
+                leads_apart: (join.result.leads().count_ones() > 1).then_some(96),
+            }),
+            _ => None,
+        };
+        let leaves: Vec<Option<SideSql<'_>>> = sides.iter().copied().map(Some).collect();
+        fold_statement(&FoldSql {
+            grid,
+            side: sides[0],
+            built: BuiltLeaves::of_sides(grid, &leaves),
+            pair,
+            op: shape.op(),
+            steps: shape.steps(),
+            on_histogram: shape.on_histogram(),
+            hist_samples_table: "metric_hist_samples",
+            hist_parts: at_a_level.then_some("P"),
+        })
     }
 
     /// **T-P8c-3** (issue #1125): the whole statement of each function, of three
@@ -1657,9 +1786,9 @@ mod tests {
             "fingerprint IN (\nIDS\n            )",
         );
         // The histograms of one read's series, and of two reads'.
-        let tenant = no_tenant();
+        let tenant = &*Box::leak(Box::new(no_tenant()));
         let side = |table, range_ms| SideSql {
-            tenant: &tenant,
+            tenant,
             samples_table: "metric_samples",
             table,
             value: LeafValue::Window(PushedRangeFn::Rate),
@@ -1669,19 +1798,22 @@ mod tests {
             window: (1, 2),
             level: None,
         };
-        let fold = |second| FoldSql {
+        let fold = |second: Option<SideSql<'static>>| FoldSql {
             grid: grid(),
             side: side(TableName::Lhs, 300_000),
             pair: Some(PairSql {
-                second,
-                sides: [&ScalarSteps::NONE; 2],
-                steps: &ScalarSteps::NONE,
-                op: JoinOp::of(BinOp::Add).expect("a pushed operator"),
-                bool_modifier: false,
+                others: second.into_iter().collect(),
+                inputs: vec![&ScalarSteps::NONE; 2],
+                result: Combined::for_test(
+                    JoinOp::of(BinOp::Add).expect("a pushed operator"),
+                    false,
+                    ScalarSteps::NONE,
+                ),
                 one_is_left: None,
                 checked: false,
                 adds: false,
                 apart: None,
+                leads_apart: None,
             }),
             op: OverGroup::Fold(RangeAggOp::Sum),
             steps: &ScalarSteps::NONE,
@@ -1757,15 +1889,18 @@ mod tests {
                     fold(
                         None,
                         Some(PairSql {
-                            second: Some(side(TableName::Rhs, Some(t11_level()))),
-                            sides: [&ScalarSteps::NONE; 2],
-                            steps: &ScalarSteps::NONE,
-                            op: JoinOp::of(BinOp::Add).expect("a pushed operator"),
-                            bool_modifier: false,
+                            others: vec![side(TableName::Rhs, Some(t11_level()))],
+                            inputs: vec![&ScalarSteps::NONE; 2],
+                            result: Combined::for_test(
+                                JoinOp::of(BinOp::Add).expect("a pushed operator"),
+                                false,
+                                ScalarSteps::NONE,
+                            ),
                             one_is_left: None,
                             checked: false,
                             adds: false,
                             apart: None,
+                            leads_apart: None,
                         }),
                         Some("P"),
                     ),
@@ -1859,7 +1994,10 @@ mod tests {
                 Some("bitAnd((v != NaN), (1e16 - v) = (-inf))"),
             ),
         ] {
-            let got = stepped(&ScalarSteps::of(steps), "v");
+            let got = stepped(
+                &ScalarSteps::of(steps.into_iter().map(ValueStep::Number).collect()),
+                "v",
+            );
             assert_eq!((&*got.value, got.kept.as_deref()), (value, kept));
         }
     }
@@ -1874,8 +2012,8 @@ mod tests {
         };
         // A filter, then a multiplication: both columns change.
         let steps = ScalarSteps::of(vec![
-            step(JoinOp::Gt, 0.01, false, false),
-            step(JoinOp::Mul, 8., false, false),
+            ValueStep::Number(step(JoinOp::Gt, 0.01, false, false)),
+            ValueStep::Number(step(JoinOp::Mul, 8., false, false)),
         ]);
         let mut out = String::new();
         let mut block = |head: String, sql: String| out.push_str(&format!("-- {head}\n{sql}\n"));

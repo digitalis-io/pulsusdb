@@ -56,7 +56,7 @@ pub(crate) const UNCHECKED: Breach = Breach {
 pub(in crate::metrics) struct ContractTables<'a> {
     names: [&'a str; 6],
     /// P3b: the external tables the statement is sent with, by its facts.
-    external: [Option<&'static str>; 2],
+    external: [Option<&'static str>; crate::metrics::grouped::MOST_INPUTS],
 }
 
 impl<'a> ContractTables<'a> {
@@ -71,7 +71,7 @@ impl<'a> ContractTables<'a> {
                 &config.label_index_table,
                 &config.label_values_table,
             ],
-            external: [None, None],
+            external: [None; crate::metrics::grouped::MOST_INPUTS],
         }
     }
 
@@ -671,7 +671,7 @@ mod tests {
         let cq = compiled_for(&TEST_GRID, &tenant);
         // The table an aggregate over a range function is sent beside.
         let tables = ContractTables {
-            external: [Some("ids_lhs"), None],
+            external: std::array::from_fn(|at| (at == 0).then_some("ids_lhs")),
             ..ContractTables::of(&cq)
         };
         let (s1, s3, s12, s13, s16) = (
@@ -928,7 +928,7 @@ mod tests {
         let cq = compiled_for(&TEST_GRID, &tenant);
         // The table an aggregate over a range function is sent beside.
         let tables = ContractTables {
-            external: [Some("ids_lhs"), None],
+            external: std::array::from_fn(|at| (at == 0).then_some("ids_lhs")),
             ..ContractTables::of(&cq)
         };
         let (s1, s3, s11, s12, s13) = (

@@ -5396,16 +5396,16 @@ full\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
 full\tc12band\t't2'\tok\t28\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 full\tc12band\t't2'\tmax_samples 28\tok\n\
 full\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
-full\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12hdrop\t''\tmax_samples 1443\tok\n\
 full\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
 full\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12htry2\t''\tmax_samples 1443\tok\n\
 full\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-full\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+full\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 full\tc12htry2\t't2'\tmax_samples 1443\tok\n\
 full\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
 cut\tc12band\t''\tok\t24\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
@@ -5414,16 +5414,16 @@ cut\tc12band\t''\tmax_samples 23\tMetricSamples { cap: 23 }\n\
 cut\tc12band\t't2'\tok\t28\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
 cut\tc12band\t't2'\tmax_samples 28\tok\n\
 cut\tc12band\t't2'\tmax_samples 27\tMetricSamples { cap: 27 }\n\
-cut\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12hdrop\t''\tmax_samples 1443\tok\n\
 cut\tc12hdrop\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12hdrop\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12hdrop\t't2'\tmax_samples 1443\tok\n\
 cut\tc12hdrop\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t''\tok\t1443\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12htry2\t''\tmax_samples 1443\tok\n\
 cut\tc12htry2\t''\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
-cut\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Operator],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
+cut\tc12htry2\t't2'\tok\t1443\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: Function],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,pushed_aggregate\n\
 cut\tc12htry2\t't2'\tmax_samples 1443\tok\n\
 cut\tc12htry2\t't2'\tmax_samples 1442\tMetricSamples { cap: 1442 }\n\
 ";
@@ -11595,7 +11595,7 @@ fn p5c_cases(anchor: i64) -> Vec<P5cCase> {
         // Two reads beside the node, which are one without it.
         (
             "beside two reads",
-            "sum(gs * 8) + scalar(avg(abs(w_total))) + scalar(avg(abs(gs)))",
+            "sum(gs * 8) + scalar(avg(w_total % 1e9)) + scalar(avg(gs % 1e9))",
             raw(),
             false,
             3,
@@ -13187,7 +13187,11 @@ fn p9_alike_beside_ranges(base: &[&str], change: &[&str], rewritten: bool) -> bo
     let mut ranges = 0;
     for part in change {
         let asked_of_base = if rewritten {
-            part.replace("declined: Operator", "declined: RangeFunction")
+            ["declined: Operator", "declined: Function"]
+                .iter()
+                .fold(part.to_string(), |asked, reason| {
+                    asked.replace(reason, "declined: RangeFunction")
+                })
         } else {
             part.to_string()
         };

@@ -5,13 +5,13 @@
 //! told apart by their `gi`.
 
 use super::super::grouped::{
-    BuiltLeaves, Grid, JoinOp, LeafValue, OnHistogram, OverGroup, Pick, PushedRangeFn, RangeAggOp,
-    ScalarSteps,
+    BuiltLeaves, Combine, Combined, Grid, JoinShape, LeafValue, MOST_INPUTS, OnHistogram,
+    OverGroup, Pick, PushedRangeFn, RangeAggOp, ScalarSteps, Term,
 };
 use super::grouped::{
-    self, RangeWindows, SideSql, Stepped, agg_with_fact, binary_value, built_point_sql,
+    self, MOST_TEXT, RangeWindows, SideSql, Stepped, agg_with_fact, binary_value, built_point_sql,
     grouped_value, level_steps, pick, pick_expression, range_agg_expression, range_window,
-    range_windows, stepped, values_in_order,
+    range_windows, stepped, stepped_to, values_in_order,
 };
 use super::last::Tells;
 use super::names::{Col, SERIES_IDS, Set, TableName, member};
@@ -19,8 +19,20 @@ use super::routed::{NONE_COUNTED, hist_alternatives, hist_n, hist_part};
 use super::tenancy::{TenantLit, sql_text, table_read};
 use super::{last, sample};
 
-/// The IDs of a second leaf's series, as [`SERIES_IDS`] are the first's.
-const SECOND_IDS: &str = "second_ids";
+/// What each leaf's table is read into, and its series' IDs.
+const LEAVES: [(&str, &str); MOST_INPUTS] = [
+    ("series", SERIES_IDS),
+    ("second", "second_ids"),
+    ("third", "third_ids"),
+    ("fourth", "fourth_ids"),
+    ("fifth", "fifth_ids"),
+    ("sixth", "sixth_ids"),
+    ("seventh", "seventh_ids"),
+    ("eighth", "eighth_ids"),
+];
+
+/// What each input's value at a step is called.
+const VALUES: [&str; MOST_INPUTS] = ["mv", "ov", "v3", "v4", "v5", "v6", "v7", "v8"];
 
 /// The number of the series `fingerprint` is, its place in the array `ids`.
 fn number(ids: &str) -> String {
@@ -37,17 +49,15 @@ pub const SCOPE_HISTOGRAMS: u32 = 2;
 /// to there.
 pub const HOLDS: u32 = 1 << 31;
 
-/// Two results combined, each match's by its number (issue #989 step P8b).
-#[derive(Clone, Copy)]
+/// Results combined, each match's by its number (issue #989 step P8b).
+#[derive(Clone)]
 pub struct PairSql<'a> {
-    /// The right side's leaf where it is not the left's.
-    pub second: Option<SideSql<'a>>,
-    /// The numbers applied to a value of the left and of the right, and to a
-    /// result.
-    pub sides: [&'a ScalarSteps; 2],
-    pub steps: &'a ScalarSteps,
-    pub op: JoinOp,
-    pub bool_modifier: bool,
+    /// The leaves after the first.
+    pub others: Vec<SideSql<'a>>,
+    /// What is applied to a value of each input.
+    pub inputs: Vec<&'a ScalarSteps>,
+    /// What is made of them.
+    pub result: &'a Combined,
     /// `group_left` and `group_right`: whether the "one" side is the left.
     pub one_is_left: Option<bool>,
     /// Whether a step's match can be wrong, and so is judged.
@@ -57,6 +67,10 @@ pub struct PairSql<'a> {
     /// How far apart the numbers of a pick's results are, where each is two
     /// series' ([`PairTable::apart`](super::super::pair_table::PairTable::apart)).
     pub apart: Option<u64>,
+    /// How far apart the numbers of two inputs' results are, where a result
+    /// can be more than one's
+    /// ([`PairTable::leads_apart`](super::super::pair_table::PairTable::leads_apart)).
+    pub leads_apart: Option<u64>,
 }
 
 /// One aggregate over one leaf, or over two results combined.
@@ -99,8 +113,8 @@ impl<'a> FoldSql<'a> {
 
     /// The reads the statement makes, in the order their series are numbered.
     pub(super) fn leaves(&self) -> impl Iterator<Item = &SideSql<'a>> {
-        let second = self.pair.as_ref().and_then(|pair| pair.second.as_ref());
-        std::iter::once(&self.side).chain(second)
+        let others = self.pair.iter().flat_map(|pair| &pair.others);
+        std::iter::once(&self.side).chain(others)
     }
 
     /// The tables sent beside the statement, one for each leaf: its series,
@@ -358,18 +372,21 @@ fn numbers(fold: &FoldSql<'_>) -> String {
         Some(_) => ("matched, side, grouped", &["matched", "side", "grouped"]),
     };
     let mut told: Vec<String> = Vec::new();
-    let arrays = [("series", SERIES_IDS), ("second", SECOND_IDS)];
-    for (list, (array, ids)) in fold.lists().zip(arrays) {
+    for (list, (array, ids)) in fold.lists().zip(LEAVES) {
         told.push(format!(
             "(SELECT arraySort(groupArray((rank, fp, {columns}))) FROM {}) AS {array}",
             list.as_str()
         ));
         told.push(format!("{array}.2 AS {ids}"));
     }
-    let two = fold.lists().count() > 1;
-    told.extend(names.iter().zip(3..).map(|(name, at)| match two {
-        true => format!("arrayConcat(series.{at}, second.{at}) AS {name}"),
-        false => format!("series.{at} AS {name}"),
+    let count = fold.lists().count();
+    told.extend(names.iter().zip(3..).map(|(name, at)| {
+        let parts = LEAVES[..count].iter();
+        let parts: Vec<String> = parts.map(|(array, _)| format!("{array}.{at}")).collect();
+        match count {
+            1 => format!("{} AS {name}", parts[0]),
+            _ => format!("arrayConcat({}) AS {name}", parts.join(", ")),
+        }
     }));
     told.join(",\n  ")
 }
@@ -390,28 +407,31 @@ fn leaves(fold: &FoldSql<'_>) -> String {
         };
         on_grid(steps, side, fold.grid)
     };
-    let first = leaf(&fold.side, SERIES_IDS);
-    let Some(second_side) = fold.pair.and_then(|pair| pair.second) else {
-        return first;
-    };
-    let second = leaf(&second_side, SECOND_IDS);
-    // Two leaves' shards are apart by the points the first one gives.
-    let shard = |side: &SideSql<'_>, before: u32| match (fold.by_shard(), gives_shards(side)) {
-        (false, _) => String::new(),
-        (true, true) => format!(", toUInt32(shard + {before}) AS shard"),
-        (true, false) => format!(", toUInt32({}) AS shard", before + 1),
-    };
-    format!(
-        "SELECT sn, gi, v{} FROM (
-{first}
-)
-UNION ALL
-SELECT if(sn = 0, 0, sn + length({SERIES_IDS})) AS sn, gi, v{} FROM (
-{second}
-)",
-        shard(&fold.side, 0),
-        shard(&second_side, points_told(&fold.side)),
-    )
+    if fold.lists().count() == 1 {
+        return leaf(&fold.side, SERIES_IDS);
+    }
+    // A leaf's numbers go on after those before it, and its shards are apart
+    // by the points those give.
+    let (mut before, mut points) = (String::new(), 0);
+    let mut reads = Vec::new();
+    for (side, (_, ids)) in fold.leaves().zip(LEAVES) {
+        let number = match before.is_empty() {
+            true => "sn".to_string(),
+            false => format!("if(sn = 0, 0, sn{before}) AS sn"),
+        };
+        let shard = match (fold.by_shard(), gives_shards(side)) {
+            (false, _) => String::new(),
+            (true, true) => format!(", toUInt32(shard + {points}) AS shard"),
+            (true, false) => format!(", toUInt32({}) AS shard", points + 1),
+        };
+        reads.push(format!(
+            "SELECT {number}, gi, v{shard} FROM (\n{}\n)",
+            leaf(side, ids)
+        ));
+        before += &format!(" + length({ids})");
+        points += points_told(side);
+    }
+    reads.join("\nUNION ALL\n")
 }
 
 /// The `steps` of the leaf `side`, written on its own grid, as rows of the
@@ -483,6 +503,134 @@ GROUP BY fingerprint",
     format!("SELECT sn, {columns}\nFROM (\n{stage}\n){keep}")
 }
 
+/// A value of the statement: its text, what it is there by where it is not at
+/// every step it is read at, and the number its series has among the results'.
+#[derive(Clone)]
+struct Made {
+    value: String,
+    there: Option<String>,
+    lead: String,
+}
+
+impl Made {
+    fn always(value: String) -> Self {
+        Made {
+            value,
+            there: None,
+            lead: String::new(),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.value.len() + self.there.as_ref().map_or(0, String::len) + self.lead.len()
+    }
+}
+
+/// Whether what `shape` applies to its inputs' values is held to
+/// [`MOST_TEXT`], by [`made`]'s own text, before any series is known.
+pub(in crate::metrics) fn result_fits(shape: &JoinShape) -> bool {
+    let inputs = shape.inputs.iter().enumerate().map(|(at, _)| Made {
+        value: VALUES[at].to_string(),
+        there: shape
+            .result
+            .has_sets()
+            .then(|| format!("bitTest(sides, {at})")),
+        lead: format!("s{} + {}", at + 1, u32::MAX),
+    });
+    let applied = shape
+        .inputs
+        .iter()
+        .map(|leaf| stepped_to(&leaf.steps, "v", MOST_TEXT).size());
+    applied.sum::<usize>() <= MOST_TEXT
+        && made_to(&shape.result, &inputs.collect::<Vec<_>>(), MOST_TEXT).size() <= MOST_TEXT
+}
+
+/// What `result` is of the values its `inputs` have. The tests are functions,
+/// not `AND` and `OR`: see [`stepped`].
+fn made(result: &Combined, inputs: &[Made]) -> Made {
+    made_to(result, inputs, usize::MAX)
+}
+
+/// [`made`], given up once its text is past `most`, as [`stepped_to`].
+fn made_to(result: &Combined, inputs: &[Made], most: usize) -> Made {
+    let both = |first: Option<String>, second: Option<String>| match (first, second) {
+        (Some(first), Some(second)) => Some(format!("bitAnd({first}, {second})")),
+        (first, second) => first.or(second),
+    };
+    let [left, right] = result.sides.each_ref().map(|side| match side {
+        Term::Input(at) => inputs[*at].clone(),
+        Term::Result(inner) => {
+            let mut inner_made = made_to(inner, inputs, most);
+            if inner.steps.is_empty() && matches!(inner.by, Combine::Operator { .. }) {
+                inner_made.value = format!("({})", inner_made.value);
+            }
+            inner_made
+        }
+    });
+    if left.size() > most {
+        return left;
+    }
+    if right.size() > most {
+        return right;
+    }
+    let has = result.by.has();
+    let combined = match result.by {
+        Combine::Operator {
+            written,
+            bool_modifier,
+            ..
+        } => {
+            let (kept, other) = (&left.value, &right.value);
+            let (value, test) = binary_value(written, bool_modifier, kept, other, kept);
+            Made {
+                value,
+                there: both(both(left.there, right.there), test),
+                lead: left.lead,
+            }
+        }
+        Combine::Set(_) if has.right_alone => {
+            let first = left.there.expect("told where an input can be missing");
+            let second = right.there.expect("told where an input can be missing");
+            Made {
+                value: format!("if({first}, {}, {})", left.value, right.value),
+                lead: format!("if({first}, {}, {})", left.lead, right.lead),
+                there: Some(format!("bitOr({first}, {second})")),
+            }
+        }
+        Combine::Set(_) => Made {
+            there: both(
+                left.there,
+                match has.both {
+                    true => right.there,
+                    false => right.there.map(|there| format!("not({there})")),
+                },
+            ),
+            ..left
+        },
+    };
+    if result.steps.is_empty() {
+        return combined;
+    }
+    let Stepped { value, kept } = stepped_to(&result.steps, format!("({})", combined.value), most);
+    Made {
+        value: value.into_owned(),
+        there: both(combined.there, kept),
+        lead: combined.lead,
+    }
+}
+
+/// Whether a row is a value of the input `at`, that value, and whether a
+/// number leaves some out.
+fn of_input(pair: &PairSql<'_>, at: usize) -> (String, String, bool) {
+    let of_input = format!("bitTest(side[sn], {at})");
+    let Stepped { value, kept } = stepped(pair.inputs[at], "v");
+    let value = value.into_owned();
+    match kept {
+        None => (of_input, value, false),
+        Some(kept) => (format!("bitAnd({of_input}, {kept})"), value, true),
+    }
+}
+
 /// Each match's rows at each step made its results' rows: `matched[sn]` tells
 /// the match, `side[sn]` the side. A result has the number of its "many"
 /// series, the left one of a one-to-one match, whose place is the order its
@@ -503,15 +651,11 @@ fn paired(rows: &str, pair: &PairSql<'_>, facts: Option<&Facts>) -> String {
     // Whether a row is a value of the side, that value, and whether a number
     // leaves some out.
     let side = |right: bool| {
-        let of_side = format!("bitTest(side[sn], {})", u8::from(right));
-        let Stepped { value, kept } = stepped(pair.sides[usize::from(right)], "v");
-        match kept {
-            None => (of_side, value, false),
-            Some(kept) => (format!("bitAnd({of_side}, {kept})"), value, true),
-        }
+        let (test, value, _) = of_input(pair, usize::from(right));
+        (test, value)
     };
-    let (many, many_value, many_filtered) = side(one_is_left);
-    let (one, one_value, one_filtered) = side(!one_is_left);
+    let (many, many_value) = side(one_is_left);
+    let (one, one_value) = side(!one_is_left);
     // Each result's value and what a comparison keeps it by, of the operands
     // as they are written; a comparison passes its left one on.
     let result = |many: &str| {
@@ -520,16 +664,9 @@ fn paired(rows: &str, pair: &PairSql<'_>, facts: Option<&Facts>) -> String {
         } else {
             (many, "ov")
         };
-        let (value, test) = binary_value(pair.op, pair.bool_modifier, left, right, left);
-        if pair.steps.is_empty() {
-            return (value, test);
-        }
-        let Stepped { value, kept } = stepped(pair.steps, format!("({value})"));
-        let test = match (test, kept) {
-            (Some(test), Some(kept)) => Some(format!("bitAnd({test}, {kept})")),
-            (test, kept) => test.or(kept),
-        };
-        (value.into_owned(), test)
+        let inputs = [left, right].map(|value| Made::always(value.to_string()));
+        let Made { value, there, .. } = made(pair.result, &inputs);
+        (value, there)
     };
     let or_told = |test: String| match facts {
         Some(_) => format!("{test} OR k = 0"),
@@ -546,25 +683,68 @@ fn paired(rows: &str, pair: &PairSql<'_>, facts: Option<&Facts>) -> String {
     let (number, value, kept);
     match (pair.one_is_left, pair.checked) {
         (None, false) => {
-            columns = vec![
-                format!("anyIf({many_value}, {many}) AS mv"),
-                format!("anyIf({one_value}, {one}) AS ov"),
-            ];
-            having = Some(or_told(if many_filtered || one_filtered {
-                format!("countIf({many}) > 0 AND countIf({one}) > 0")
-            } else {
+            let inputs: Vec<_> = (0..pair.inputs.len())
+                .map(|at| of_input(pair, at))
+                .collect();
+            let filtered = inputs.iter().any(|(_, _, filtered)| *filtered);
+            // Where some can be missing, each tells whether it is there.
+            let told = pair.result.has_sets();
+            let mut of_inputs = Vec::with_capacity(inputs.len());
+            columns = Vec::new();
+            for (at, (test, value, _)) in inputs.iter().enumerate() {
+                columns.push(format!("anyIf({value}, {test}) AS {}", VALUES[at]));
+                let there = match (told, filtered) {
+                    (false, _) => None,
+                    (true, false) => Some(format!("bitTest(sides, {at})")),
+                    (true, true) => {
+                        columns.push(format!("countIf({test}) > 0 AS h{}", at + 1));
+                        Some(format!("h{}", at + 1))
+                    }
+                };
+                let lead = match pair.leads_apart {
+                    Some(apart) if pair.result.leads() >> at & 1 == 1 => {
+                        columns.push(format!("anyIf(sn, {test}) AS s{}", at + 1));
+                        format!("s{} + {}", at + 1, at as u64 * apart)
+                    }
+                    _ => String::new(),
+                };
+                of_inputs.push(Made {
+                    value: VALUES[at].to_string(),
+                    there,
+                    lead,
+                });
+            }
+            if !filtered {
                 columns.push("groupBitOr(side[sn]) AS sides".to_string());
-                "sides = 3".to_string()
-            }));
-            let (of_pair, test) = result("mv");
-            number = "k";
-            (value, kept) = match facts {
-                Some(_) => (
-                    format!("if(k = 0, least, {of_pair})"),
-                    test.map(|test| format!("k = 0 OR {test}")),
-                ),
-                None => (of_pair, test),
+            }
+            if !told {
+                having = Some(or_told(if filtered {
+                    let there = inputs
+                        .iter()
+                        .map(|(test, ..)| format!("countIf({test}) > 0"));
+                    there.collect::<Vec<_>>().join(" AND ")
+                } else {
+                    format!("sides = {}", (1u32 << inputs.len()) - 1)
+                }));
+            }
+            let Made {
+                value: made_value,
+                there,
+                lead,
+            } = made(pair.result, &of_inputs);
+            let zero = |rest: String, value: &str| match facts {
+                Some(_) => format!("if(k = 0, {value}, {rest})"),
+                None => rest,
             };
+            number = match pair.leads_apart {
+                Some(_) => format!("toUInt32({})", zero(lead, "0")),
+                None => "k".to_string(),
+            };
+            value = zero(made_value, "least");
+            kept = there.map(|there| match facts {
+                Some(_) => format!("k = 0 OR {there}"),
+                None => there,
+            });
         }
         (None, true) => {
             columns = vec![
@@ -580,7 +760,7 @@ fn paired(rows: &str, pair: &PairSql<'_>, facts: Option<&Facts>) -> String {
                 format!("if(mc = 1 AND oc = 1{test}, [(ms, {of_pair})], [])"),
                 "bitOr((mc > 0) * 1, bitOr((oc > 1) * 2, (mc > 1 AND oc > 0) * 3))".to_string(),
             ));
-            (number, value, kept) = ("p.1", "p.2".to_string(), None);
+            (number, value, kept) = ("p.1".to_string(), "p.2".to_string(), None);
         }
         (Some(_), checked) => {
             columns = vec![
@@ -607,7 +787,7 @@ fn paired(rows: &str, pair: &PairSql<'_>, facts: Option<&Facts>) -> String {
                 each = Some("(ms)".to_string());
             }
             let (of_pair, test) = result("p.2");
-            number = "p.1";
+            number = "p.1".to_string();
             // Number 0 passes on what it holds.
             (value, kept) = if checked || facts.is_some() {
                 (
@@ -661,7 +841,7 @@ fn folded(rows: &str, fold: &FoldSql<'_>, op: RangeAggOp, facts: Option<Facts>) 
     };
     let left_out = quiet_left_out(checked, "g", "agg");
     let values = format!("{} AS vs", values_in_order(&value, "sn"));
-    let groups = by_step(group_of(pair), "gi", &values, rows, &kept);
+    let groups = by_step(&group_of(pair), "gi", &values, rows, &kept);
     sent(Points::Each, &agg, &groups, &left_out)
 }
 
@@ -691,10 +871,14 @@ fn quiet_left_out(checked: bool, number: &str, told: &str) -> String {
 }
 
 /// The number of the group a row is in.
-fn group_of(pair: Option<&PairSql<'_>>) -> &'static str {
+fn group_of(pair: Option<&PairSql<'_>>) -> String {
     match pair {
-        Some(pair) if pair.adds => "if(sn = 0, 0, toUInt32(grouped[sn] + copied[os]))",
-        _ => "grouped[sn]",
+        Some(pair) if pair.adds => "if(sn = 0, 0, toUInt32(grouped[sn] + copied[os]))".to_string(),
+        Some(PairSql {
+            leads_apart: Some(apart),
+            ..
+        }) => format!("grouped[sn % {apart}]"),
+        _ => "grouped[sn]".to_string(),
     }
 }
 
@@ -726,7 +910,7 @@ fn picked(rows: &str, fold: &FoldSql<'_>, pick: Pick, facts: Option<Facts>) -> S
     };
     let left_out = quiet_left_out(checked, "p.1", "p.2");
     let gathered = format!("groupArray({number}) AS ns, groupArray({value}) AS vs{least}");
-    let groups = by_step(group_of(pair), "gi", &gathered, rows, &kept);
+    let groups = by_step(&group_of(pair), "gi", &gathered, rows, &kept);
     let members = pick_expression(pick);
     let worked = format!("gi,\n{members},\n  arrayJoin({kept_or_told}) AS p");
     reply("p.1", &in_step_order("p.2"), &worked, &groups, &left_out)

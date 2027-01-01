@@ -1719,14 +1719,14 @@ impl MetricsEngine {
         // plain metric name and one owner, so each side is recorded above
         // (T9b3-4).
         for (node, shape) in candidates.joins() {
-            let sides = shape.sides().map(|side| {
+            let sides = shape.inputs.iter().map(|side| {
                 let at = join_sides
                     .iter()
                     .position(|recorded| recorded.selector == side.selector)
-                    .expect("both sides of an accepted join");
+                    .expect("each input of an accepted join");
                 join_sides.swap_remove(at)
             });
-            let join = NodePlan::pair(node, shape, sides);
+            let join = NodePlan::pair(node, shape, sides.collect());
             self.stage_first(
                 cq,
                 join,
@@ -2770,6 +2770,9 @@ impl MetricsEngine {
         let node = &form.node;
         if node.series.too_many() {
             return Err(&TOO_MANY_GROUPS);
+        }
+        if node.series.metadata() {
+            return Err(&TYPE_OR_UNIT);
         }
         // A pair none of whose series match has no answer, but at a level a
         // statement still observes the built point; not where there are no
@@ -5261,6 +5264,15 @@ const TOO_MANY_GROUPS: Decline = Decline {
            selectors take today's route",
 };
 
+/// Issue #989 step P8c: more than two inputs, one operator over the result of
+/// another, and a series with a type or a unit the inner one takes away.
+const TYPE_OR_UNIT: Decline = Decline {
+    stage: NODE_STAGE,
+    reason: "declined: TypeOrUnit",
+    note: "step P8c: a series has __type__ or __unit__, which the aggregate keeps \
+           or an operator inside takes away; each selector is read in",
+};
+
 /// P3-cut: a level side's empty list on a grid that reads its built point.
 const NODE_NO_SERIES: Decline = Decline {
     stage: NODE_STAGE,
@@ -5304,8 +5316,10 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
         let grid = node.shape.grid();
         let specs = node.shape.specs();
         let levels = || {
-            let leaves = node.leaves().zip(&specs);
-            leaves.filter_map(|((name, leaf), spec)| Some((name, leaf, leaf.level.as_ref()?, spec)))
+            let leaves = node.leaves();
+            leaves.filter_map(|(name, input, leaf)| {
+                Some((name, leaf, leaf.level.as_ref()?, &specs[input]))
+            })
         };
         let starts = levels()
             .filter(|(.., spec)| spec.grid.tells_built(true))
@@ -5337,8 +5351,8 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
     /// Its series are read from the tables sent beside it.
     fn render(&self, hist_parts: Option<&str>) -> Statement {
         let (node, config) = (&self.node, &self.at.engine.config);
-        let leaves = node.leaves().zip(&self.specs);
-        let mut leaves = leaves.map(|((name, leaf), spec)| {
+        let mut leaves = node.leaves().map(|(name, input, leaf)| {
+            let spec = &self.specs[input];
             let level = leaf.level.as_ref();
             let level = level.map(|level| level.read(spec, config.distributed));
             render::leaf_sql(self.at.cq, name, spec, FoldNode::window(leaf), level)
@@ -5349,7 +5363,7 @@ impl<'e, 'q, 'n> Fold<'e, 'q, 'n> {
             &render::stages::FoldSql {
                 grid: node.shape.grid(),
                 side,
-                pair: node.shape.pair(&node.series, leaves.next()),
+                pair: node.shape.pair(&node.series, leaves.collect()),
                 op: node.shape.op(),
                 steps: node.shape.steps(),
                 hist_samples_table: &config.hist_samples_table,
@@ -10888,10 +10902,10 @@ pub(super) mod verdict_tests {
             // read's form names.
             (product, "Conditions::of(", &["new"]),
             (product, "ChosenSeries::of(", &["choose_routed"]),
-            // A pair's operands, in order: its selectors, its two reads and
-            // what is written of each.
-            (product, ".sides()", &["read_selectors"]),
-            (shape, ".sides()", &["specs", "pair", "pair"]),
+            // A join's inputs, in order: its selectors, its reads and what is
+            // written of each.
+            (product, ".inputs", &["read_selectors"]),
+            (shape, ".inputs", &["wanted", "specs", "pair"]),
             // A join's side, kept until its node is staged.
             (product, "join_sides.push(", &["read_selectors"]),
             (product, ".into_lookup()", &["of"]),
@@ -11661,11 +11675,18 @@ pub(crate) mod statement_tests {
                             Numbered::Side(_) => panic!("{query}: a group"),
                         },
                         FoldShape::Pair(join) => {
-                            let sides = join.sides().map(|side| match numbered(side.selector) {
-                                Numbered::Side(side) => side,
-                                Numbered::Group(_) => panic!("{query}: a side"),
-                            });
-                            let pair = super::super::pair_table::PairTable::of(join, sides, false);
+                            let sides =
+                                join.inputs
+                                    .iter()
+                                    .map(|side| match numbered(side.selector) {
+                                        Numbered::Side(side) => side,
+                                        Numbered::Group(_) => panic!("{query}: a side"),
+                                    });
+                            let pair = super::super::pair_table::PairTable::of(
+                                join,
+                                sides.collect(),
+                                &[0, 1],
+                            );
                             NodeSeries::Pair(pair)
                         }
                     };

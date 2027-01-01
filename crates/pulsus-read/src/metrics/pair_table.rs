@@ -9,7 +9,7 @@ use pulsus_model::Fingerprint;
 use pulsus_promql::{Grouping, KeptLabels, Labels, pair_keeps, result_has};
 use xxhash_rust::xxh3::xxh3_128;
 
-use super::grouped::JoinShape;
+use super::grouped::{Combine, JoinShape, MOST_INPUTS};
 use super::series_table::GroupKey;
 
 /// Which labels of a pair's result one of its sides gives.
@@ -36,6 +36,10 @@ pub struct SideRule<'q> {
     /// The operator takes the type and the unit away.
     drops_metadata: bool,
     clause: KeptLabels<'q>,
+    /// Of more than two inputs, or of a set operator, no operator takes the
+    /// type and the unit away.
+    holds_metadata: bool,
+    longer: bool,
     /// A result can be kept, so what it is given is.
     picks: bool,
 }
@@ -43,23 +47,27 @@ pub struct SideRule<'q> {
 impl<'q> SideRule<'q> {
     /// The rules of `join`'s sides, left first. The one place its matching is
     /// read for its labels.
-    pub fn of(join: &'q JoinShape) -> [Self; 2] {
+    pub fn of(join: &'q JoinShape) -> impl Fn(usize) -> Self {
         let (on, labels) = join.matched_by();
         let (matched, by_name) = KeptLabels::matched_by(on, labels);
-        let gives = match (join.copied(), join.many_at()) {
-            (None, _) => [Gives::Matched, Gives::Nothing],
-            (Some(copied), 0) => [Gives::Own { copied }, Gives::Copied(copied)],
-            (Some(copied), _) => [Gives::Copied(copied), Gives::Own { copied }],
+        let (leads, many_at) = (join.result.leads(), join.many_at());
+        let changes = join.result.any(&Combine::changes_metric_schema);
+        let gives = move |at: usize| match join.copied() {
+            None if leads >> at & 1 == 1 => Gives::Matched,
+            None => Gives::Nothing,
+            Some(copied) if at == many_at => Gives::Own { copied },
+            Some(copied) => Gives::Copied(copied),
         };
-        let rule = |at: usize| SideRule {
+        move |at: usize| SideRule {
             matched,
-            name: join.sides()[at].metric_name.as_deref().filter(|_| by_name),
-            gives: gives[at],
-            drops_metadata: join.operator.changes_metric_schema(),
+            name: join.inputs[at].metric_name.as_deref().filter(|_| by_name),
+            gives: gives(at),
+            drops_metadata: join.is_pair() && changes,
             clause: KeptLabels::of(join.grouping.as_ref()),
+            holds_metadata: !join.is_pair() && !changes,
+            longer: !join.is_pair(),
             picks: join.op.pick().is_some(),
-        };
-        [rule(0), rule(1)]
+        }
     }
 
     /// The labels a lookup of the side's series has to return.
@@ -112,6 +120,8 @@ pub struct NumberedSide {
     parts: Vec<GroupKey>,
     /// For a pick: the labels a [`Met::given`] is the hash of.
     given: HashMap<u128, GroupKey>,
+    /// Whether a series has a type or a unit its match would need gone.
+    metadata: bool,
 }
 
 impl NumberedSide {
@@ -131,6 +141,7 @@ pub struct SideNumbering<'q> {
     met: Vec<Met>,
     parts: HashMap<GroupKey, u32>,
     results: HashMap<u128, GroupKey>,
+    metadata: bool,
     /// The texts of the series being met.
     matched: Vec<u8>,
     given: Vec<u8>,
@@ -144,6 +155,7 @@ impl<'q> SideNumbering<'q> {
             met: Vec::with_capacity(series),
             parts: HashMap::new(),
             results: HashMap::new(),
+            metadata: false,
             matched: Vec::new(),
             given: Vec::new(),
             part: Vec::new(),
@@ -165,6 +177,9 @@ impl<'q> SideNumbering<'q> {
                 GroupKey::put(text, label);
                 GroupKey::put(text, value);
             };
+            self.metadata |= rule.longer
+                && !pair_keeps(&[], true, label)
+                && (!rule.holds_metadata || rule.clause.keeps(label));
             if rule.matched.keeps(label) {
                 put(&mut self.matched);
             }
@@ -193,6 +208,7 @@ impl<'q> SideNumbering<'q> {
             mut met,
             parts,
             results: given,
+            metadata,
             ..
         } = self;
         met.sort_unstable_by_key(|series| series.id);
@@ -202,6 +218,7 @@ impl<'q> SideNumbering<'q> {
             met,
             parts: parts.into_iter().map(|(key, _)| key).collect(),
             given,
+            metadata,
         }
     }
 }
@@ -213,7 +230,7 @@ pub struct PairRow {
     /// Its match: the least number of the "many" side's series in it (the
     /// left's, one to one), or of all where that side has none.
     pub matched: u32,
-    /// Bit 1 on the left, bit 2 on the right.
+    /// The inputs it is of, a bit each from the first.
     pub side: u8,
     /// On the "many" side, its result's group, or that side's part of it.
     pub grouped: u32,
@@ -275,6 +292,8 @@ impl AddedParts {
 /// What a match's series are, all steps together.
 #[derive(Debug, Default)]
 struct Match {
+    /// The inputs with a series in it, a bit each.
+    there: u8,
     many: u32,
     one: u32,
     /// The part of its first "one" series, and whether another has another or,
@@ -284,13 +303,6 @@ struct Match {
     /// [`PairRow::matched`], and whether a "many" series has given it.
     number: u32,
     of_many: bool,
-}
-
-impl Match {
-    /// Whether a result can be of it.
-    fn answers(&self) -> bool {
-        self.many > 0 && self.one > 0
-    }
 }
 
 /// For each series of the "many" side, the first with the same match that
@@ -308,32 +320,63 @@ fn first_alike(met: &[Met]) -> Vec<u32> {
     first
 }
 
-/// Where a row's series stands in its left side and in its right.
-type Place = [Option<usize>; 2];
+/// Where a row's series stands in each input.
+type Place = [Option<usize>; MOST_INPUTS];
+
+/// What tells the group of a result: the input whose series it is, where that
+/// can be more than one, that series' part, and the "one" side's.
+fn group_parts(many_leads: bool, at: usize, series: &Met, met: &Match) -> [u32; 3] {
+    match many_leads {
+        true => [at as u32, series.part, 0],
+        false => [0, series.part, met.part],
+    }
+}
 
 /// The rows of the leaves in the order of their numbers, each with its leaf:
-/// of one leaf by ID, a series of both sides once; of two, the left's, then
-/// the right's.
-fn rows_of(sides: &[NumberedSide; 2], one_leaf: bool) -> impl Iterator<Item = (usize, Place)> {
-    let mut next = [0, 0];
+/// leaf after leaf, `leaf_of` telling each input's, and in a leaf by ID, a
+/// series of more than one input once.
+fn rows_of(sides: &[NumberedSide], leaf_of: &[usize]) -> impl Iterator<Item = (usize, Place)> {
+    let (mut next, mut leaf) = ([0; MOST_INPUTS], 0);
+    let leaves = leaf_of.iter().max().map_or(0, |last| last + 1);
     std::iter::from_fn(move || {
-        let head = |at: usize| sides[at].met.get(next[at]).map(|series| series.id);
-        let taken = match (head(0), head(1)) {
-            (None, None) => return None,
-            (Some(left), Some(right)) if one_leaf => [left <= right, right <= left],
-            (left, _) => [left.is_some(), left.is_none()],
-        };
-        let place = [0, 1].map(|at| taken[at].then_some(next[at]));
-        next = [0, 1].map(|at| next[at] + usize::from(taken[at]));
-        Some((usize::from(!one_leaf && taken[1]), place))
+        while leaf < leaves {
+            let head = |at: usize| {
+                let series = sides[at].met.get(next[at])?;
+                (leaf_of[at] == leaf).then_some(series.id)
+            };
+            if let Some(least) = (0..sides.len()).filter_map(head).min() {
+                let mut place = [None; MOST_INPUTS];
+                let taken: [bool; MOST_INPUTS] =
+                    std::array::from_fn(|at| at < sides.len() && head(at) == Some(least));
+                for (at, taken) in taken.into_iter().enumerate() {
+                    if taken {
+                        place[at] = Some(next[at]);
+                        next[at] += 1;
+                    }
+                }
+                return Some((leaf, place));
+            }
+            leaf += 1;
+        }
+        None
     })
+}
+
+/// A leaf's rows, and the first input it gives.
+#[derive(Debug)]
+struct LeafRows {
+    input: u8,
+    rows: Vec<PairRow>,
 }
 
 /// A pair's series matched: a table for each leaf, and what the numbers of its
 /// answer stand for.
 #[derive(Debug)]
 pub struct PairTable {
-    leaves: Vec<Vec<PairRow>>,
+    leaves: Vec<LeafRows>,
+    /// Whether results can be the series of more than one input.
+    many_leads: bool,
+    metadata: bool,
     /// At some step a match may be one the evaluator gives an error for: every
     /// series is sent, and each step is judged. Otherwise only the series of a
     /// match with both sides are sent.
@@ -383,12 +426,16 @@ impl<'s> Given<'s> {
 }
 
 impl PairTable {
-    /// `one_leaf`: both sides come from one read.
-    pub fn of(join: &JoinShape, mut sides: [NumberedSide; 2], one_leaf: bool) -> Self {
+    /// `leaf_of`: the read each input comes from, numbered as they are met.
+    pub fn of(join: &JoinShape, mut sides: Vec<NumberedSide>, leaf_of: &[usize]) -> Self {
         let many_at = join.many_at();
         let one_at = 1 - many_at;
         let grouping = join.copied().is_some();
         let picks = join.op.pick().is_some();
+        let leads = join.result.leads();
+        let many_leads = leads.count_ones() > 1;
+        let metadata = sides.iter().any(|side| side.metadata);
+        let answers = |met: &Match| join.result.can(met.there);
 
         let mut matches: HashMap<u128, Match> = HashMap::with_capacity(sides[one_at].met.len());
         // For a pick, what each match's first "one" series gives.
@@ -399,6 +446,7 @@ impl PairTable {
                 ..Match::default()
             });
             met.one += 1;
+            met.there |= 1 << one_at;
             met.varies |= met.part != series.part;
             if picks {
                 let first = *ones.entry(series.matched).or_insert(series.given);
@@ -406,7 +454,14 @@ impl PairTable {
             }
         }
         for series in &sides[many_at].met {
-            matches.entry(series.matched).or_default().many += 1;
+            let met = matches.entry(series.matched).or_default();
+            met.many += 1;
+            met.there |= 1 << many_at;
+        }
+        for (at, side) in sides.iter().enumerate().skip(2) {
+            for series in &side.met {
+                matches.entry(series.matched).or_default().there |= 1 << at;
+            }
         }
         let first = if grouping {
             first_alike(&sides[many_at].met)
@@ -414,49 +469,76 @@ impl PairTable {
             Vec::new()
         };
         let alike = first.iter().enumerate().any(|(at, first)| {
-            at as u32 != *first && matches[&sides[many_at].met[at].matched].answers()
+            at as u32 != *first && answers(&matches[&sides[many_at].met[at].matched])
         });
-        let twice = |met: &Match| met.one > 1 || (!grouping && met.answers() && met.many > 1);
+        let twice = |met: &Match| met.one > 1 || (!grouping && answers(met) && met.many > 1);
         let checked = alike || (!sides[many_at].is_empty() && matches.values().any(twice));
-        let adds = alike || matches.values().any(|met| met.answers() && met.varies);
+        let adds = alike || matches.values().any(|met| answers(met) && met.varies);
         if !checked {
             for side in &mut sides {
-                side.met.retain(|series| matches[&series.matched].answers());
+                side.met.retain(|series| answers(&matches[&series.matched]));
             }
         }
 
-        // The groups listed, by their two parts; none where they are added.
-        let mut listed: HashMap<[u32; 2], u32> = HashMap::new();
+        // The groups listed, by the input whose series the result is and its
+        // two parts; none where they are added.
+        let mut listed: HashMap<[u32; 3], u32> = HashMap::new();
+        let led_by = |at: usize| {
+            if many_leads {
+                leads >> at & 1 == 1
+            } else {
+                at == many_at
+            }
+        };
         let groups = if adds {
             Groups::Added(AddedParts {
                 many: std::mem::take(&mut sides[many_at].parts),
                 one: std::mem::take(&mut sides[one_at].parts),
             })
         } else {
-            let mut keys: Vec<(GroupKey, [u32; 2])> = Vec::new();
-            for series in &sides[many_at].met {
+            let mut keys: Vec<(GroupKey, [u32; 3])> = Vec::new();
+            let mut parts_of: Vec<_> = sides
+                .iter_mut()
+                .map(|side| std::mem::take(&mut side.parts))
+                .collect();
+            let led = (0..sides.len()).filter(|at| led_by(*at));
+            for (at, series) in led.flat_map(|at| sides[at].met.iter().map(move |met| (at, met))) {
                 let met = &matches[&series.matched];
-                let parts = [series.part, met.part];
-                if met.answers() && listed.insert(parts, 0).is_none() {
-                    let [own, other] = [(many_at, 0), (one_at, 1)]
-                        .map(|(side, at)| &sides[side].parts[parts[at] as usize]);
+                let parts = group_parts(many_leads, at, series, met);
+                if answers(met) && listed.insert(parts, 0).is_none() {
                     // A pick's parts have no text, and its groups no order.
                     let key = if picks {
                         GroupKey::default()
+                    } else if many_leads {
+                        // Met once, so moved: the labels can be long.
+                        std::mem::take(&mut parts_of[at][parts[1] as usize])
                     } else {
-                        own.with(other)
+                        let own = &parts_of[at][parts[1] as usize];
+                        match parts_of[one_at].get(parts[2] as usize) {
+                            Some(one) => own.with(one),
+                            // Where the match has no such series.
+                            None => GroupKey::of(own.bytes()),
+                        }
                     };
                     keys.push((key, parts));
                 }
             }
             keys.sort_unstable_by(|(key, _), (other, _)| key.order(other));
-            let numbered = keys.iter().zip(1..);
-            listed.extend(numbered.map(|((_, parts), number)| (*parts, number)));
-            Groups::Listed(keys.into_iter().map(|(key, _)| key).collect())
+            // The same labels, given by the series of two inputs, are a group.
+            let mut number = 0;
+            for (at, (key, parts)) in keys.iter().enumerate() {
+                number += u32::from(at == 0 || !many_leads || keys[at - 1].0 != *key);
+                listed.insert(*parts, number);
+            }
+            let mut keys: Vec<GroupKey> = keys.into_iter().map(|(key, _)| key).collect();
+            if many_leads {
+                keys.dedup();
+            }
+            Groups::Listed(keys)
         };
 
-        let mut series = [0, 0];
-        for ((leaf, place), number) in rows_of(&sides, one_leaf).zip(1..) {
+        let mut series = vec![0; leaf_of.iter().max().map_or(0, |last| last + 1)];
+        for ((leaf, place), number) in rows_of(&sides, leaf_of).zip(1..) {
             series[leaf] += 1;
             for (side, at) in place.iter().enumerate() {
                 let Some(at) = at else { continue };
@@ -468,19 +550,29 @@ impl PairTable {
                 }
             }
         }
-        let leaves = if one_leaf { 1 } else { 2 };
-        let mut leaves: Vec<Vec<PairRow>> = series[..leaves]
+        let input = |leaf: usize| leaf_of.iter().position(|of| *of == leaf);
+        let mut leaves: Vec<LeafRows> = series
             .iter()
-            .map(|series| Vec::with_capacity(*series))
+            .enumerate()
+            .map(|(leaf, series)| LeafRows {
+                input: input(leaf).expect("a leaf's input") as u8,
+                rows: Vec::with_capacity(*series),
+            })
             .collect();
-        for (leaf, place) in rows_of(&sides, one_leaf) {
+        for (leaf, place) in rows_of(&sides, leaf_of) {
             let series = |side: usize| place[side].map(|at| &sides[side].met[at]);
-            let (own, other) = (series(many_at), series(one_at));
-            let Some(any) = own.or(other) else { continue };
+            let other = series(one_at);
+            let Some(any) = (0..sides.len()).find_map(series) else {
+                continue;
+            };
             let met = &matches[&any.matched];
-            let grouped = own.map(|series| match &groups {
+            let own = (0..sides.len()).filter(|at| led_by(*at));
+            let own = own.filter_map(|at| Some((at, series(at)?))).next();
+            let grouped = own.map(|(at, series)| match &groups {
                 Groups::Added(_) => AddedParts::of_many(series.part),
-                Groups::Listed(_) if met.answers() => listed[&[series.part, met.part]],
+                Groups::Listed(_) if answers(met) => {
+                    listed[&group_parts(many_leads, at, series, met)]
+                }
                 Groups::Listed(_) => 0,
             });
             let copied = other.map(|series| match &groups {
@@ -488,10 +580,12 @@ impl PairTable {
                 Groups::Listed(_) => 0,
             });
             let out = place[many_at].filter(|_| adds).map(|at| first[at] + 1);
-            leaves[leaf].push(PairRow {
+            leaves[leaf].rows.push(PairRow {
                 id: any.id,
                 matched: met.number,
-                side: u8::from(place[0].is_some()) | u8::from(place[1].is_some()) << 1,
+                side: (0..sides.len())
+                    .map(|at| u8::from(place[at].is_some()) << at)
+                    .sum(),
                 grouped: grouped.unwrap_or(0),
                 copied: copied.unwrap_or(0),
                 out: out.unwrap_or(0),
@@ -507,7 +601,7 @@ impl PairTable {
             };
             let (mut many, mut one) = (Given::new(many), Given::new(one));
             let mut gives = Vec::with_capacity(series.iter().sum());
-            for (_, place) in rows_of(&sides, one_leaf) {
+            for (_, place) in rows_of(&sides, leaf_of) {
                 let [own, other] =
                     [many_at, one_at].map(|side| place[side].map(|at| &sides[side].met[at]));
                 let own_one = match (adds, own) {
@@ -527,6 +621,8 @@ impl PairTable {
             })
         });
         PairTable {
+            many_leads,
+            metadata,
             leaves,
             checked,
             groups,
@@ -545,7 +641,7 @@ impl PairTable {
     /// owner of what the numbers are: the statement writes it, and
     /// [`Self::result`] reads them by it.
     pub fn apart(&self) -> Option<u64> {
-        let series: usize = self.leaves.iter().map(Vec::len).sum();
+        let series: usize = self.leaves.iter().map(|leaf| leaf.rows.len()).sum();
         (self.picks() && self.adds()).then_some(series as u64 + 1)
     }
 
@@ -566,15 +662,28 @@ impl PairTable {
         self.leaves.len()
     }
 
-    /// How far apart the numbers of two inputs' results are.
-    #[cfg(test)]
-    fn leads_apart(&self) -> Option<u64> {
-        None
+    /// The first input leaf `leaf` gives.
+    pub fn read_by(&self, leaf: usize) -> usize {
+        usize::from(self.leaves[leaf].input)
+    }
+
+    /// How far apart the numbers of the results are that are two inputs'
+    /// series, those of each in the order of its own; `None` where all are the
+    /// first's.
+    pub fn leads_apart(&self) -> Option<u64> {
+        let series: usize = self.leaves.iter().map(|leaf| leaf.rows.len()).sum();
+        self.many_leads.then_some(series as u64 + 1)
+    }
+
+    /// Whether a series has a type or a unit that a result it is matched with
+    /// lost.
+    pub fn metadata(&self) -> bool {
+        self.metadata
     }
 
     /// How many series leaf `leaf` reads.
     pub fn rows(&self, leaf: usize) -> usize {
-        self.leaves[leaf].len()
+        self.leaves[leaf].rows.len()
     }
 
     /// Whether a group is two parts, added at each step.
@@ -620,7 +729,7 @@ impl PairTable {
                 33,
             )
         };
-        let rows = &self.leaves[leaf];
+        let rows = &self.leaves[leaf].rows;
         let mut data = Vec::with_capacity(rows.len() * width);
         for (row, rank) in rows.iter().zip(1u64..) {
             data.extend_from_slice(&pulsus_recent::wire::raw(row.id).to_le_bytes());
@@ -670,17 +779,18 @@ mod tests {
             panic!("{query}: not two results: {shape:?}");
         };
         let rules = SideRule::of(join);
-        let met = [0, 1].map(|at| {
-            let mut side = SideNumbering::new(rules[at], 0);
-            for (id, labels) in sides[at] {
+        let met = sides.iter().enumerate().map(|(at, series)| {
+            let mut side = SideNumbering::new(rules(at), 0);
+            for (id, labels) in *series {
                 let labels = labels.split(' ').filter_map(|pair| pair.split_once('='));
                 side.meet(Fingerprint::from_raw(*id), labels);
             }
             side.finish()
         });
-        let table = PairTable::of(join, met, leaf_of == [0, 0]);
+        let met = met.collect();
+        let table = PairTable::of(join, met, leaf_of);
         let mut told = String::new();
-        for (leaf, rows) in table.leaves.iter().enumerate() {
+        for (leaf, LeafRows { rows, .. }) in table.leaves.iter().enumerate() {
             for row in rows {
                 let id = pulsus_recent::wire::raw(row.id);
                 told += &format!("{leaf}:{id} {} {} {}", row.matched, row.side, row.grouped);
@@ -903,6 +1013,8 @@ mod tests {
     #[test]
     fn t_p8b_4_groups_past_a_number_are_refused() {
         let table = |many: usize, one: usize| PairTable {
+            many_leads: false,
+            metadata: false,
             results: None,
             leaves: Vec::new(),
             checked: true,
@@ -923,7 +1035,12 @@ mod tests {
             out: 0,
         };
         let kept = |series: usize| PairTable {
-            leaves: vec![vec![row.clone(); series]],
+            many_leads: false,
+            metadata: false,
+            leaves: vec![LeafRows {
+                input: 0,
+                rows: vec![row.clone(); series],
+            }],
             results: Some(Box::default()),
             ..table(1, 1)
         };

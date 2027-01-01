@@ -49,6 +49,10 @@ impl GroupKey {
         GroupKey(key.into())
     }
 
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
     /// A name or a value: its length, then its bytes.
     pub(super) fn put(out: &mut Vec<u8>, text: &str) {
         out.extend_from_slice(&(text.len() as u32).to_le_bytes());
@@ -226,6 +230,19 @@ impl NodeSeries {
             NodeSeries::One(_) => 1,
             NodeSeries::Pair(pair) => pair.leaves(),
         }
+    }
+
+    /// The first input leaf `leaf` gives.
+    pub fn read_by(&self, leaf: usize) -> usize {
+        match self {
+            NodeSeries::One(_) => 0,
+            NodeSeries::Pair(pair) => pair.read_by(leaf),
+        }
+    }
+
+    /// Whether a series can not be matched as the evaluator matches it.
+    pub fn metadata(&self) -> bool {
+        matches!(self, NodeSeries::Pair(pair) if pair.metadata())
     }
 
     /// How many series leaf `leaf` reads: the rows of its table.

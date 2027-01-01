@@ -2338,7 +2338,7 @@ explain_status	ok
 lag	5,5,5
 explain	2863f38b7828d1e2	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2348,7 +2348,7 @@ stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -2366,7 +2366,7 @@ explain_status	ok
 lag	5,5,5
 explain	2863f38b7828d1e2	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2376,7 +2376,7 @@ stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -2394,7 +2394,7 @@ explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -2412,7 +2412,7 @@ explain_status	ok
 lag	5,5,5
 explain	1eb54598d40b8e64	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2422,7 +2422,7 @@ stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -2440,7 +2440,7 @@ explain_status	ok
 lag	5,5,5
 explain	1eb54598d40b8e64	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2450,7 +2450,7 @@ stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -2468,7 +2468,7 @@ explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -2486,7 +2486,7 @@ explain_status	ok
 lag	5,5,5
 explain	2863f38b7828d1e2	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2496,7 +2496,7 @@ stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -2514,7 +2514,7 @@ explain_status	ok
 lag	5,5,5
 explain	2863f38b7828d1e2	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2524,7 +2524,7 @@ stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -2542,7 +2542,7 @@ explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -2560,7 +2560,7 @@ explain_status	ok
 lag	5,5,5
 explain	1eb54598d40b8e64	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2570,7 +2570,7 @@ stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -2588,7 +2588,7 @@ explain_status	ok
 lag	5,5,5
 explain	1eb54598d40b8e64	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2598,7 +2598,7 @@ stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -2616,7 +2616,7 @@ explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -2632,7 +2632,7 @@ explain_status	ok
 lag	5,5
 explain	3364af203765b56b	rollup true	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5286	b3c640ba248ba3de	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A+0}
@@ -2641,7 +2641,7 @@ stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:174671	5116b4958e4f18ca	metric_samples_60s_dist.last served ({A-21300000}, {A+0}], built to {A+0}
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5286	b3c640ba248ba3de
@@ -2657,7 +2657,7 @@ explain_status	ok
 lag	5,5
 explain	3364af203765b56b	rollup true	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5286	b3c640ba248ba3de	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A+0}
@@ -2666,7 +2666,7 @@ stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:174671	5116b4958e4f18ca	metric_samples_60s_dist.last served ({A-21300000}, {A+0}], built to {A+0}
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5286	b3c640ba248ba3de
@@ -2682,7 +2682,7 @@ explain_status	MetricSamples { cap: 2175 }
 lag	5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5286	b3c640ba248ba3de
@@ -2698,7 +2698,7 @@ explain_status	ok
 lag	5,5
 explain	fe6d855e5f0b27c2	rollup true	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5335	3880fdb9edd2e238	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A+0}
@@ -2707,7 +2707,7 @@ stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:174851	5ef79cb28c4e714f	metric_samples_60s_dist.last served ({A-21300000}, {A+0}], built to {A+0}
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5335	3880fdb9edd2e238
@@ -2723,7 +2723,7 @@ explain_status	ok
 lag	5,5
 explain	fe6d855e5f0b27c2	rollup true	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5335	3880fdb9edd2e238	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A+0}
@@ -2732,7 +2732,7 @@ stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range 5m
 stage	rollup_piece	routed list:174851	5ef79cb28c4e714f	metric_samples_60s_dist.last served ({A-21300000}, {A+0}], built to {A+0}
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5335	3880fdb9edd2e238
@@ -2748,7 +2748,7 @@ explain_status	MetricSamples { cap: 2530 }
 lag	5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5335	3880fdb9edd2e238
@@ -2766,7 +2766,7 @@ explain_status	ok
 lag	5,5,5
 explain	c28ec3173802aff9	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
@@ -2778,7 +2778,7 @@ stage	rollup_piece	routed list:3669	0114695ed3625142	native histograms: read raw
 stage	pushed_aggregate	raw range push:4593	a7a555ad54cb61ad	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
@@ -2798,7 +2798,7 @@ explain_status	ok
 lag	5,5,5
 explain	c28ec3173802aff9	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
@@ -2810,7 +2810,7 @@ stage	rollup_piece	routed list:3669	0114695ed3625142	native histograms: read raw
 stage	pushed_aggregate	raw range push:4593	a7a555ad54cb61ad	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
@@ -2830,7 +2830,7 @@ explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
@@ -2850,7 +2850,7 @@ explain_status	ok
 lag	5,5,5
 explain	30c43306f5dc2c19	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
@@ -2862,7 +2862,7 @@ stage	rollup_piece	routed list:3763	148ffb0b5088943e	native histograms: read raw
 stage	pushed_aggregate	raw range push:4597	44e5c4914ad0c64c	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
@@ -2882,7 +2882,7 @@ explain_status	ok
 lag	5,5,5
 explain	30c43306f5dc2c19	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
@@ -2894,7 +2894,7 @@ stage	rollup_piece	routed list:3763	148ffb0b5088943e	native histograms: read raw
 stage	pushed_aggregate	raw range push:4597	44e5c4914ad0c64c	sum; * on (i); rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
@@ -2914,7 +2914,7 @@ explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
@@ -2934,7 +2934,7 @@ explain_status	ok
 lag	5,5,5,5,5
 explain	e7d0584a6acd5e39	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5415	b355de78026e7483	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2948,7 +2948,7 @@ stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum by (i); rate[5m]
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it", "node 58: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5415	b355de78026e7483
@@ -2970,7 +2970,7 @@ explain_status	ok
 lag	5,5,5,5,5
 explain	e7d0584a6acd5e39	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5415	b355de78026e7483	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -2984,7 +2984,7 @@ stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum by (i); rate[5m]
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it", "node 58: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5415	b355de78026e7483
@@ -3006,7 +3006,7 @@ explain_status	MetricSamples { cap: 1438 }
 lag	5,5,5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it", "node 58: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5415	b355de78026e7483
@@ -3028,7 +3028,7 @@ explain_status	ok
 lag	5,5,5,5,5
 explain	54a4332eca108c64	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5464	e7b9e0d36ac607ac	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3042,7 +3042,7 @@ stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum by (i); rate[5m]
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it", "node 58: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5464	e7b9e0d36ac607ac
@@ -3064,7 +3064,7 @@ explain_status	ok
 lag	5,5,5,5,5
 explain	54a4332eca108c64	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5464	e7b9e0d36ac607ac	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3078,7 +3078,7 @@ stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum by (i); rate[5m]
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it", "node 58: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5464	e7b9e0d36ac607ac
@@ -3100,7 +3100,7 @@ explain_status	MetricSamples { cap: 1441 }
 lag	5,5,5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it", "node 58: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5464	e7b9e0d36ac607ac
@@ -3122,7 +3122,7 @@ explain_status	ok
 lag	5,5,5
 explain	e0700b5cac6c01fa	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	pushed_aggregate	node:3844	37261699be139b12	max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows); metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
@@ -3132,7 +3132,7 @@ stage	rollup_piece	routed list:3243	e478cb96238d11f7	native histograms: read raw
 stage	pushed_aggregate	raw grouped push:2891	bec154e5d31b198f	max by (i); the last reading within 5m; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3844	37261699be139b12
@@ -3150,7 +3150,7 @@ explain_status	ok
 lag	5,5,5
 explain	e0700b5cac6c01fa	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	pushed_aggregate	node:3844	37261699be139b12	max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows); metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
@@ -3160,7 +3160,7 @@ stage	rollup_piece	routed list:3243	e478cb96238d11f7	native histograms: read raw
 stage	pushed_aggregate	raw grouped push:2891	bec154e5d31b198f	max by (i); the last reading within 5m; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3844	37261699be139b12
@@ -3178,7 +3178,7 @@ explain_status	MetricSamples { cap: 2803 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3844	37261699be139b12
@@ -3196,7 +3196,7 @@ explain_status	ok
 lag	5,5,5
 explain	ef37430326293cd0	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	pushed_aggregate	node:3850	d2a461424168a3cc	max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows); metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
@@ -3206,7 +3206,7 @@ stage	rollup_piece	routed list:3251	b0ad6c56dde3520b	native histograms: read raw
 stage	pushed_aggregate	raw grouped push:2895	668ed898278134ad	max by (i); the last reading within 5m; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3850	d2a461424168a3cc
@@ -3224,7 +3224,7 @@ explain_status	ok
 lag	5,5,5
 explain	ef37430326293cd0	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Last, step 1m, range none
 stage	pushed_aggregate	node:3850	d2a461424168a3cc	max by (i); the last reading within 5m; the series are sent beside the statement as an external table: ids_lhs (4 rows); metric_samples_60s_dist.last served ({A-21000000}, {A+0}], built to {A-21000000}
@@ -3234,7 +3234,7 @@ stage	rollup_piece	routed list:3251	b0ad6c56dde3520b	native histograms: read raw
 stage	pushed_aggregate	raw grouped push:2895	668ed898278134ad	max by (i); the last reading within 5m; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3850	d2a461424168a3cc
@@ -3252,7 +3252,7 @@ explain_status	MetricSamples { cap: 2803 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	node:3850	d2a461424168a3cc
@@ -3514,7 +3514,7 @@ explain_status	ok
 lag	5,5,5
 explain	a4cb2734e6bfdfd7	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3524,7 +3524,7 @@ stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum by (i); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3542,7 +3542,7 @@ explain_status	ok
 lag	5,5,5
 explain	a4cb2734e6bfdfd7	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3552,7 +3552,7 @@ stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum by (i); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3570,7 +3570,7 @@ explain_status	MetricSamples { cap: 1437 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3588,7 +3588,7 @@ explain_status	ok
 lag	5,5,5
 explain	bc0587644206ae07	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3598,7 +3598,7 @@ stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum by (i); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3616,7 +3616,7 @@ explain_status	ok
 lag	5,5,5
 explain	bc0587644206ae07	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum by (i); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3626,7 +3626,7 @@ stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum by (i); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3644,7 +3644,7 @@ explain_status	MetricSamples { cap: 1440 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3662,7 +3662,7 @@ explain_status	ok
 lag	5,5,5
 explain	3c24d3eef3b8fa3c	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3672,7 +3672,7 @@ stage	rollup_piece	routed list:173823	526b15e0dc55718b	native histograms: read r
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3690,7 +3690,7 @@ explain_status	ok
 lag	5,5,5
 explain	3c24d3eef3b8fa3c	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3700,7 +3700,7 @@ stage	rollup_piece	routed list:173823	526b15e0dc55718b	native histograms: read r
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3718,7 +3718,7 @@ explain_status	MetricSamples { cap: 1622 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3736,7 +3736,7 @@ explain_status	ok
 lag	5,5,5
 explain	568c5dbdb5e54387	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3746,7 +3746,7 @@ stage	rollup_piece	routed list:173831	f11e601d33b1a555	native histograms: read r
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3764,7 +3764,7 @@ explain_status	ok
 lag	5,5,5
 explain	568c5dbdb5e54387	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3774,7 +3774,7 @@ stage	rollup_piece	routed list:173831	f11e601d33b1a555	native histograms: read r
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3792,7 +3792,7 @@ explain_status	MetricSamples { cap: 1622 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3810,7 +3810,7 @@ explain_status	ok
 lag	5,5,5
 explain	8e33069b730d08dc	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum by (k1); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3820,7 +3820,7 @@ stage	rollup_piece	routed list:173823	526b15e0dc55718b	native histograms: read r
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum by (k1); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3838,7 +3838,7 @@ explain_status	ok
 lag	5,5,5
 explain	8e33069b730d08dc	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5074	bbfc80940315e95a	sum by (k1); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3848,7 +3848,7 @@ stage	rollup_piece	routed list:173823	526b15e0dc55718b	native histograms: read r
 stage	pushed_aggregate	raw range push:4326	dc61b54b0f2885ff	sum by (k1); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3866,7 +3866,7 @@ explain_status	MetricSamples { cap: 2042 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5074	bbfc80940315e95a
@@ -3884,7 +3884,7 @@ explain_status	ok
 lag	5,5,5
 explain	4b2bf9fb7d6c3727	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum by (k1); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3894,7 +3894,7 @@ stage	rollup_piece	routed list:173831	f11e601d33b1a555	native histograms: read r
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum by (k1); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3912,7 +3912,7 @@ explain_status	ok
 lag	5,5,5
 explain	4b2bf9fb7d6c3727	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8	sum by (k1); rate[5m]; the series are sent beside the statement as an external table: ids_lhs (4000 rows); metric_samples_60s_dist.last, inc served ({A-21300000}, {A+0}], built to {A-21300000}
@@ -3922,7 +3922,7 @@ stage	rollup_piece	routed list:173831	f11e601d33b1a555	native histograms: read r
 stage	pushed_aggregate	raw range push:4330	d20b76af661e81df	sum by (k1); rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3940,7 +3940,7 @@ explain_status	MetricSamples { cap: 2042 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 1: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	pushed_aggregate	level range push:5080	20fc170acb55e2f8
@@ -3958,7 +3958,7 @@ explain_status	ok
 lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 4000 matching series	
@@ -3970,7 +3970,7 @@ stage	rollup_piece	routed list:344657	472291415149ef49	native histograms: read r
 stage	pushed_aggregate	raw range push:4593	17c5513f3ede56b2	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 4000 matching series
@@ -3990,7 +3990,7 @@ explain_status	ok
 lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 4000 matching series	
@@ -4002,7 +4002,7 @@ stage	rollup_piece	routed list:344657	472291415149ef49	native histograms: read r
 stage	pushed_aggregate	raw range push:4593	17c5513f3ede56b2	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 4000 matching series
@@ -4022,7 +4022,7 @@ explain_status	MetricSamples { cap: 1420 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 4000 matching series
@@ -4042,7 +4042,7 @@ explain_status	ok
 lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 4000 matching series	
@@ -4054,7 +4054,7 @@ stage	rollup_piece	routed list:344665	fe0ae322759bdeda	native histograms: read r
 stage	pushed_aggregate	raw range push:4597	13bd39d0a86a5fd4	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 4000 matching series
@@ -4074,7 +4074,7 @@ explain_status	ok
 lag	5,5,5
 explain	33130957a336afae	rollup false	plans []
 stage	rollup_lattice	-	lattice 1m on the request's steps
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 4000 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 4000 matching series	
@@ -4086,7 +4086,7 @@ stage	rollup_piece	routed list:344665	fe0ae322759bdeda	native histograms: read r
 stage	pushed_aggregate	raw range push:4597	13bd39d0a86a5fd4	sum; /; rate[5m]; rate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 4000 matching series
@@ -4106,7 +4106,7 @@ explain_status	MetricSamples { cap: 1420 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
 eo_stage	rollup_lattice	-
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 4000 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 4000 matching series
@@ -4125,7 +4125,7 @@ explain_phase	1	raw range push:7782:cff8f9112e65e870:max_memory_usage=8589934592
 explain_status	ok
 lag	5,5,5
 explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
@@ -4135,7 +4135,7 @@ stage	pushed_aggregate	level range push:8621	8f40c85c9b111acf	sum; +; rate[5m]; 
 stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
 stage	pushed_aggregate	raw range push:7782	cff8f9112e65e870	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4153,7 +4153,7 @@ explain_phase	1	raw range push:7782:cff8f9112e65e870:max_memory_usage=8589934592
 explain_status	ok
 lag	5,5,5
 explain	bd81de631ff3e7e4	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 6 matching series	
@@ -4163,7 +4163,7 @@ stage	pushed_aggregate	level range push:8621	8f40c85c9b111acf	sum; +; rate[5m]; 
 stage	rollup_piece	routed list:3328	ba58ee4b5894c8ac	native histograms: read raw ({A-21300000}, {A+0}]
 stage	pushed_aggregate	raw range push:7782	cff8f9112e65e870	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4181,7 +4181,7 @@ explain_phase	1	raw range push:7782:cff8f9112e65e870:max_memory_usage=8589934592
 explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 6 matching series
@@ -4199,7 +4199,7 @@ explain_phase	1	raw range push:7788:9f8c22d31002b434:max_memory_usage=8589934592
 explain_status	ok
 lag	5,5,5
 explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
@@ -4209,7 +4209,7 @@ stage	pushed_aggregate	level range push:8629	66be7688ec89c1af	sum; +; rate[5m]; 
 stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
 stage	pushed_aggregate	raw range push:7788	9f8c22d31002b434	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
@@ -4227,7 +4227,7 @@ explain_phase	1	raw range push:7788:9f8c22d31002b434:max_memory_usage=8589934592
 explain_status	ok
 lag	5,5,5
 explain	50cccd93d49ccd14	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"RangeFn(irate)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	rollup_route	-	metric_samples_60s_dist, use Counter, step 1m, range 5m
 stage	series_resolution	label cache: 7 matching series	
@@ -4237,7 +4237,7 @@ stage	pushed_aggregate	level range push:8629	66be7688ec89c1af	sum; +; rate[5m]; 
 stage	rollup_piece	routed list:3379	45dd3158b9e28417	native histograms: read raw ({A-21300000}, {A+0}]
 stage	pushed_aggregate	raw range push:7788	9f8c22d31002b434	sum; +; rate[5m]; irate[5m]; native histograms in the query: pushed again raw
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
@@ -4255,7 +4255,7 @@ explain_phase	1	raw range push:7788:9f8c22d31002b434:max_memory_usage=8589934592
 explain_status	MetricSamples { cap: 1422 }
 lag	5,5,5
 explain_only	ok	undetermined ["selector 2: what it sends after this statement depends on its rows", "node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	rollup_route	-
 eo_stage	series_resolution	label cache: 7 matching series
@@ -4545,13 +4545,13 @@ explain_phase	0	paired:1198:d223b3f0542d7ea8:max_memory_usage=8589934592,max_rep
 explain_status	ok
 lag	5,5
 explain	3548ea4fcc9f8615	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1,2,3]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"OverTime(last)","how":"residual","why":"not_yet_lowered"},{"i":2,"part":2,"stage":"SetOp(unless)","how":"residual","why":"not_yet_lowered"},{"i":3,"part":2,"stage":"Aggregate(count)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	pushed_aggregate	raw range push:4320	346f7f815b06d4a8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)
 stage	series_resolution	label cache: 1 matching series	
 stage	sample_fetch	paired:1198	d223b3f0542d7ea8	
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	pushed_aggregate	raw range push:4320	346f7f815b06d4a8
 eo_stage	series_resolution	label cache: 1 matching series
@@ -4564,13 +4564,13 @@ explain_phase	0	paired:1198:d223b3f0542d7ea8:max_memory_usage=8589934592,max_rep
 explain_status	ok
 lag	5,5
 explain	3548ea4fcc9f8615	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1,2,3]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"OverTime(last)","how":"residual","why":"not_yet_lowered"},{"i":2,"part":2,"stage":"SetOp(unless)","how":"residual","why":"not_yet_lowered"},{"i":3,"part":2,"stage":"Aggregate(count)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 6 matching series	
 stage	pushed_aggregate	raw range push:4320	346f7f815b06d4a8	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (6 rows)
 stage	series_resolution	label cache: 1 matching series	
 stage	sample_fetch	paired:1198	d223b3f0542d7ea8	
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	pushed_aggregate	raw range push:4320	346f7f815b06d4a8
 eo_stage	series_resolution	label cache: 1 matching series
@@ -4583,7 +4583,7 @@ explain_phase	0	paired:1198:d223b3f0542d7ea8:max_memory_usage=8589934592,max_rep
 explain_status	MetricSamples { cap: 40 }
 lag	5,5
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 6 matching series
 eo_stage	pushed_aggregate	raw range push:4320	346f7f815b06d4a8
 eo_stage	series_resolution	label cache: 1 matching series
@@ -4596,13 +4596,13 @@ explain_phase	0	paired:1202:0e38af210c56826f:max_memory_usage=8589934592,max_rep
 explain_status	ok
 lag	5,5
 explain	763a088ca7ec8716	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1,2,3]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"OverTime(last)","how":"residual","why":"not_yet_lowered"},{"i":2,"part":2,"stage":"SetOp(unless)","how":"residual","why":"not_yet_lowered"},{"i":3,"part":2,"stage":"Aggregate(count)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	pushed_aggregate	raw range push:4324	2ebc1d97d2977b0a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)
 stage	series_resolution	label cache: 1 matching series	
 stage	sample_fetch	paired:1202	0e38af210c56826f	
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	pushed_aggregate	raw range push:4324	2ebc1d97d2977b0a
 eo_stage	series_resolution	label cache: 1 matching series
@@ -4615,13 +4615,13 @@ explain_phase	0	paired:1202:0e38af210c56826f:max_memory_usage=8589934592,max_rep
 explain_status	ok
 lag	5,5
 explain	763a088ca7ec8716	rollup false	plans [{"parts":[{"kind":"sql","name":"metric_samples","also_reads":["metric_hist_samples"],"issue":"once","cut":null,"seed":null,"yields":"candidates"}],"links":[{"i":0,"part":0,"stage":"Select(0)","how":"lowered","fidelity":"wider"},{"i":1,"part":0,"stage":"RangeFn(rate)","how":"lowered","fidelity":"wider"},{"i":2,"part":0,"stage":"Aggregate(sum)","how":"lowered","fidelity":"wider"}]},{"parts":[{"kind":"sql","name":"metric_samples","issue":"once","cut":null,"seed":null,"yields":"candidates"},{"kind":"sql","name":"metric_hist_samples","issue":"once","cut":{"why":"disjoint_sources","sources":["metric_samples","metric_hist_samples"]},"seed":null,"yields":"candidates"},{"kind":"engine","links":[1,2,3]}],"links":[{"i":0,"part":0,"stage":"Select(1)","how":"lowered","fidelity":"wider"},{"i":1,"part":2,"stage":"OverTime(last)","how":"residual","why":"not_yet_lowered"},{"i":2,"part":2,"stage":"SetOp(unless)","how":"residual","why":"not_yet_lowered"},{"i":3,"part":2,"stage":"Aggregate(count)","how":"residual","why":"not_yet_lowered"}]}]
-stage	pushed_aggregate	declined: Operator	issue #579: this node is evaluated over the sample fetch
+stage	pushed_aggregate	declined: Function	issue #579: this node is evaluated over the sample fetch
 stage	series_resolution	label cache: 7 matching series	
 stage	pushed_aggregate	raw range push:4324	2ebc1d97d2977b0a	sum; rate[5m]; the series are sent beside the statement as an external table: ids_lhs (7 rows)
 stage	series_resolution	label cache: 1 matching series	
 stage	sample_fetch	paired:1202	0e38af210c56826f	
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	pushed_aggregate	raw range push:4324	2ebc1d97d2977b0a
 eo_stage	series_resolution	label cache: 1 matching series
@@ -4634,7 +4634,7 @@ explain_phase	0	paired:1202:0e38af210c56826f:max_memory_usage=8589934592,max_rep
 explain_status	MetricSamples { cap: 40 }
 lag	5,5
 explain_only	ok	undetermined ["node 0: its selectors are read again if this statement's rows decline it"]	sent 0
-eo_stage	pushed_aggregate	declined: Operator
+eo_stage	pushed_aggregate	declined: Function
 eo_stage	series_resolution	label cache: 7 matching series
 eo_stage	pushed_aggregate	raw range push:4324	2ebc1d97d2977b0a
 eo_stage	series_resolution	label cache: 1 matching series

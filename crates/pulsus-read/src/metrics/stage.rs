@@ -10,9 +10,12 @@ use pulsus_promql::plan::{RangeSource, for_each_child};
 use pulsus_promql::{Grouping, PlanExpr, PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
 use super::grouped::{
-    Arm, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MatchSpec, OverGroup, RangeCall,
-    ScalarStep, ScalarSteps, by_name, constant_of, grid_of, range_scale,
+    Arm, Combine, Combined, JoinOp, JoinShape, Leaf, LeafShape, LeafValue, MOST_INPUTS, MatchSpec,
+    OverGroup, RangeCall, ScalarStep, ScalarSteps, Term, ValueFn, ValueStep, by_name, constant_of,
+    grid_of, is_general, range_scale, turns_on_last_digits,
 };
+use super::render::grouped::leaf_fits;
+use super::render::stages::result_fits;
 
 /// What the database works out for one aggregate. [`Stage::of`] is the one
 /// place that says so.
@@ -41,7 +44,7 @@ impl PushShape {
     pub fn selector(&self) -> SelectorId {
         match &self.kind {
             Stage::Fold(shape) => shape.leaf.selector,
-            Stage::Join(join) => join.lhs.selector,
+            Stage::Join(join) => join.inputs[0].selector,
         }
     }
 
@@ -49,14 +52,13 @@ impl PushShape {
     /// allocating: a join's left side then its right, else the one
     /// selector.
     pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
-        let (first, rhs) = match &self.kind {
-            Stage::Join(join) => {
-                let [lhs, rhs] = join.sides();
-                (lhs.selector, Some(rhs.selector))
-            }
-            _ => (self.selector(), None),
+        let (alone, inputs): (_, &[Leaf]) = match &self.kind {
+            Stage::Fold(shape) => (Some(shape.leaf.selector), &[]),
+            Stage::Join(join) => (None, &join.inputs),
         };
-        std::iter::once(first).chain(rhs)
+        alone
+            .into_iter()
+            .chain(inputs.iter().map(|input| input.selector))
     }
 }
 
@@ -71,7 +73,7 @@ pub enum NodeDecline {
     /// over another.
     Aggregation,
     /// A range function the database does not compute, or not with the
-    /// number it is given.
+    /// number it is given, or whose last digits the answer would turn on.
     RangeFunction,
     /// A function no statement computes over its series.
     Function,
@@ -91,6 +93,9 @@ pub enum NodeDecline {
     /// An operand that is a number not worked out beforehand: one that can
     /// change with the step, or `pi()`.
     Parameter,
+    /// What is applied to the values takes more text than
+    /// [`MOST_TEXT`](super::render::grouped::MOST_TEXT).
+    StatementTooLarge,
 }
 
 /// What [`Stage::of`] says of one aggregate of the query.
@@ -120,27 +125,35 @@ impl<'e> Operand<'e> {
         let mut leaf = expr;
         let mut steps = Vec::new();
         let mut declined = None;
-        while let PlanExpr::Binary {
-            op: bin,
-            lhs,
-            rhs,
-            bool_modifier,
-            ..
-        } = leaf
-        {
+        loop {
+            if let Some((funcs, inner)) = ValueFn::over(leaf) {
+                steps.extend(funcs.into_iter().rev().map(ValueStep::Function));
+                leaf = inner;
+                continue;
+            }
+            let PlanExpr::Binary {
+                op: bin,
+                lhs,
+                rhs,
+                bool_modifier,
+                ..
+            } = leaf
+            else {
+                break;
+            };
             let (number, number_on_left, inner) = match (constant_of(lhs), constant_of(rhs)) {
                 (None, Some(number)) => (number, false, lhs),
                 (Some(number), None) => (number, true, rhs),
                 (None, None) | (Some(_), Some(_)) => break,
             };
             match JoinOp::of(*bin) {
-                Ok(op) => steps.push(ScalarStep {
+                Ok(op) => steps.push(ValueStep::Number(ScalarStep {
                     op,
                     number,
                     number_on_left,
                     bool_modifier: *bool_modifier,
                     drops_name: binop::vector_scalar_drops_name(*bin, *bool_modifier),
-                }),
+                })),
                 Err(decline) => declined = Some(decline),
             }
             leaf = inner;
@@ -326,18 +339,7 @@ impl Stage {
         asked: &Asked<'_>,
     ) -> Result<Stage, NodeDecline> {
         let operand = Operand::of(expr);
-        let PlanExpr::Binary {
-            scalar_operand: false,
-            op: operator,
-            lhs,
-            rhs,
-            bool_modifier,
-            matching,
-            group,
-            fill,
-            ..
-        } = operand.leaf
-        else {
+        if !combines(operand.leaf) {
             let leaf = leaf_of(operand, asked)?;
             // The output's name channel is the group key's: a range function
             // gives no name to it.
@@ -347,50 +349,151 @@ impl Stage {
             if by_name(grouping) && !named {
                 return Err(NodeDecline::NameGrouping);
             }
+            let leaf = leaf.ok_or(NodeDecline::GridOverflow)?;
+            if is_general(std::slice::from_ref(&leaf), None) && !leaf_fits(&leaf.steps) {
+                return Err(NodeDecline::StatementTooLarge);
+            }
+            if turns_on_last_digits(op, std::slice::from_ref(&leaf), None) {
+                return Err(NodeDecline::RangeFunction);
+            }
             return Ok(Stage::Fold(LeafShape {
                 op,
                 grouping: grouping.cloned(),
-                leaf: leaf.ok_or(NodeDecline::GridOverflow)?,
+                leaf,
                 noted_at,
             }));
-        };
-        let side = |expr| {
-            let leaf = leaf_of(Operand::of(expr), asked)?;
-            match leaf {
-                // The match may be by the name, and one table holds its series.
-                Some(leaf) if leaf.metric_name.is_none() => Err(NodeDecline::Selector),
-                leaf => Ok(leaf),
-            }
-        };
-        let sides = (side(lhs)?, side(rhs)?);
+        }
+        let mut inputs = Vec::new();
+        let mut matched = Matched::default();
+        let result = combined(operand, asked, &mut inputs, &mut matched)?;
         if by_name(grouping) {
             return Err(NodeDecline::NameGrouping);
         }
-        let bin = JoinOp::of(*operator)?;
-        let steps = operand.steps?;
-        if *fill != pulsus_promql::FillValues::default() {
-            return Err(NodeDecline::Matching);
+        let result = result?;
+        if let Some(why) = matched.declined {
+            return Err(why);
         }
-        let (lhs, rhs) = sides.0.zip(sides.1).ok_or(NodeDecline::GridOverflow)?;
-        // `None` for the default matching.
-        let explicit =
-            matching.on || !matching.labels.is_empty() || *group != pulsus_promql::Group::OneToOne;
-        Ok(Stage::Join(Box::new(JoinShape {
+        let shape = JoinShape {
             op,
             grouping: grouping.cloned(),
-            steps,
-            bin,
-            operator: *operator,
-            bool_modifier: *bool_modifier,
+            // `None` for the default matching.
+            matching: matched.explicit,
+            inputs: inputs
+                .into_iter()
+                .collect::<Option<_>>()
+                .ok_or(NodeDecline::GridOverflow)?,
+            result,
+        };
+        if !shape.is_pair() {
+            if shape.matching.is_some() {
+                return Err(NodeDecline::Matching);
+            }
+            // A kept member's name can be any input's.
+            if shape.inputs.len() > MOST_INPUTS || op.pick().is_some() {
+                return Err(NodeDecline::Operator);
+            }
+        }
+        if is_general(&shape.inputs, Some(&shape.result)) && !result_fits(&shape) {
+            return Err(NodeDecline::StatementTooLarge);
+        }
+        if turns_on_last_digits(op, &shape.inputs, Some(&shape.result)) {
+            return Err(NodeDecline::RangeFunction);
+        }
+        Ok(Stage::Join(Box::new(shape)))
+    }
+}
+
+/// Whether `expr` makes one result of two.
+fn combines(expr: &PlanExpr) -> bool {
+    matches!(
+        expr,
+        PlanExpr::SetOp { .. }
+            | PlanExpr::Binary {
+                scalar_operand: false,
+                ..
+            }
+    )
+}
+
+/// How the results of an expression are matched.
+#[derive(Default)]
+struct Matched {
+    /// Any that is not the default.
+    explicit: Option<MatchSpec>,
+    declined: Option<NodeDecline>,
+}
+
+/// The result `operand` is of two, its inputs added to `inputs` in written
+/// order. A reason an input is read in comes first, then that of an operator.
+fn combined(
+    operand: Operand<'_>,
+    asked: &Asked<'_>,
+    inputs: &mut Vec<Option<Leaf>>,
+    matched: &mut Matched,
+) -> Result<Result<Combined, NodeDecline>, NodeDecline> {
+    let (by, lhs, rhs, matching, group, filled) = match operand.leaf {
+        PlanExpr::Binary {
+            op,
             lhs,
             rhs,
-            matching: explicit.then(|| MatchSpec {
-                on: matching.on,
-                labels: matching.labels.clone(),
-                group: group.clone(),
-            }),
-        })))
+            bool_modifier,
+            matching,
+            group,
+            fill,
+            ..
+        } => {
+            let by = JoinOp::of(*op).map(|written| Combine::Operator {
+                named: *op,
+                written,
+                bool_modifier: *bool_modifier,
+            });
+            let filled = *fill != pulsus_promql::FillValues::default();
+            (by, lhs, rhs, matching, group.clone(), filled)
+        }
+        PlanExpr::SetOp {
+            op,
+            lhs,
+            rhs,
+            matching,
+        } => {
+            let group = pulsus_promql::Group::OneToOne;
+            (Ok(Combine::Set(*op)), lhs, rhs, matching, group, false)
+        }
+        _ => return Err(NodeDecline::Operator),
+    };
+    let mut side = |expr| {
+        let operand = Operand::of(expr);
+        if combines(operand.leaf) {
+            let result = combined(operand, asked, inputs, matched)?;
+            return Ok(result.map(|result| Term::Result(Box::new(result))));
+        }
+        let leaf = leaf_of(operand, asked)?;
+        // The match may be by the name, and one table holds its series.
+        if leaf.as_ref().is_some_and(|leaf| leaf.metric_name.is_none()) {
+            return Err(NodeDecline::Selector);
+        }
+        inputs.push(leaf);
+        Ok(Ok(Term::Input(inputs.len() - 1)))
+    };
+    let sides = (side(lhs)?, side(rhs)?);
+    if filled {
+        matched.declined = Some(NodeDecline::Matching);
     }
+    if matching.on || !matching.labels.is_empty() || group != pulsus_promql::Group::OneToOne {
+        matched.explicit = Some(MatchSpec {
+            on: matching.on,
+            labels: matching.labels.clone(),
+            group,
+        });
+    }
+    let made = || {
+        Ok(Combined {
+            by: by?,
+            sides: [sides.0?, sides.1?],
+            steps: operand.steps?,
+        })
+    };
+    Ok(made())
 }
 
 /// Every aggregate of the query with what [`Stage::of`] says of it, in the
@@ -503,6 +606,16 @@ mod tests {
             (
                 "topk by (i) (2 * 5, m / n)",
                 format!("topk 10 by (i); /; {LAST}; {LAST}"),
+            ),
+            (
+                "sum(abs(m - 1) / clamp(n, 0, 1))",
+                format!(
+                    "sum; /; functions applied: abs; numbers applied: 1; {LAST}; functions applied: clamp_min 0, clamp_max 1; {LAST}"
+                ),
+            ),
+            (
+                "sum((abs(m) - 1) / n)",
+                format!("sum; /; numbers applied: 1; functions applied: abs; {LAST}; {LAST}"),
             ),
             (
                 "limitk without (i) (3.9, m / n)",
