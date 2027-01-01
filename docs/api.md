@@ -2647,6 +2647,8 @@ The routes are mounted in the modes `all` and `writer`. They need CostQL's table
 
 **A repeat is safe without a key of its own.** The same ID with the same content changes nothing and is answered as the first time; other content is `409`. Two bodies have the same content when their RFC 8785 forms are equal: the order of keys, spacing and `1.0` for `1` do not matter. A field left out and the same field given are different content. An `Idempotency-Key` header is ignored.
 
+After the loss of a ClickHouse server these routes can for a time answer from an older state; [configuration.md, Consistency](configuration.md#consistency) says when, and how to rule it out.
+
 ### 11.1 `POST /api/v1/cost/sources`
 
 ```json

@@ -148,20 +148,12 @@ pub enum Operand {
 
 // --- The checks ---
 
-/// What a source's ID has to be: the tenant's own rule, so that it stands in
-/// a path and in a claim's token as it is.
-pub fn is_source_id(text: &str) -> bool {
-    (1..=pulsus_model::MAX_TENANT_BYTES).contains(&text.len())
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-}
-
+/// What `pulsus_model::is_identifier` asks of a source's ID.
 pub const SOURCE_ID_RULE: &str = "must be 1 to 150 letters, digits, '_', '.' or '-'";
 
 fn source_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value.as_str() {
-        Some(text) if is_source_id(text) => Ok(()),
+        Some(text) if pulsus_model::is_identifier(text.as_bytes()) => Ok(()),
         _ => place.refuse(SOURCE_ID_RULE),
     }
 }

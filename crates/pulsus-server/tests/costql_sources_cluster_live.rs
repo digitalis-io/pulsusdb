@@ -14,13 +14,18 @@ mod lossy_proxy;
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
-use pulsus_catalogue::claim::{self as catalogue, CatalogueTables, ClaimError, Standing};
+use pulsus_catalogue::claim::{
+    self as catalogue, CatalogueRow, CatalogueTables, ClaimError, Standing,
+};
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ConsistencyConfig};
-use pulsus_costql::catalogue::SourceRow;
-use pulsus_costql::source::Registration;
+use pulsus_costql::catalogue::{ManifestRow, SourceRow, list_sources, newest_manifest};
+use pulsus_costql::source::{Manifest, Registration};
+use pulsus_costql::{answer, answer::Registered};
 use pulsus_schema::{CostRetention, RenderCtx};
 
-use costql::{SOURCES, Server, run, send, source, stored, texts};
+use costql::{
+    Reply, SOURCES, Server, call, manifest, manifest_path, run, send, source, stored, texts,
+};
 use lossy_proxy::{Fault, LossyProxy};
 
 const CLUSTER: &str = "pulsus_test_cluster";
@@ -160,9 +165,35 @@ impl Cluster {
         );
     }
 
-    /// Stops or starts `node` copying the sources the other servers store.
-    async fn copying(&self, node: &Node, verb: &str) {
-        let sql = format!("SYSTEM {verb} FETCHES {}.cost_sources", self.database);
+    /// The contents each server holds for version `version` of a manifest.
+    async fn held_manifests(&self, version: u64) -> [Vec<String>; 3] {
+        let sql = format!(
+            "SELECT content AS s FROM {}.cost_manifests WHERE mapping_version = {version}",
+            self.database
+        );
+        [
+            texts(&self.node_a.client, &sql).await,
+            texts(&self.node_b.client, &sql).await,
+            texts(&self.node_c.client, &sql).await,
+        ]
+    }
+
+    /// Waits until every server holds `body`, and only that, as `version`.
+    async fn wait_copied(&self, version: u64, body: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let held = self.held_manifests(version).await;
+            if held.iter().all(|rows| *rows == [body]) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "manifest {version}: {held:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Stops or starts `node` copying what the other servers store in `table`.
+    async fn copying(&self, table: &str, node: &Node, verb: &str) {
+        let sql = format!("SYSTEM {verb} FETCHES {}.{table}", self.database);
         run(&node.client, &sql).await;
     }
 
@@ -213,16 +244,16 @@ fn on_own_runtime(work: impl Future<Output = ()> + Send + 'static) {
     }
 }
 
-/// Two of the three servers under a cluster name of their own: a replicated
+/// Some of the three servers under a cluster name of their own: a replicated
 /// database's servers are a cluster of that database's name. It stands for
-/// the third being out of reach, which a test may not bring about.
-struct Pair<'a> {
+/// the others being out of reach, which a test may not bring about.
+struct Reachable<'a> {
     name: String,
-    nodes: [&'a Node; 2],
+    nodes: Vec<&'a Node>,
 }
 
-impl<'a> Pair<'a> {
-    async fn fresh(name: String, nodes: [&'a Node; 2]) -> Self {
+impl<'a> Reachable<'a> {
+    async fn fresh(name: String, nodes: &[&'a Node]) -> Self {
         for (i, node) in nodes.iter().enumerate() {
             run(
                 &node.client,
@@ -239,19 +270,22 @@ impl<'a> Pair<'a> {
                 "SELECT toString(count()) AS s FROM system.clusters WHERE cluster = '{name}'"
             );
             let deadline = Instant::now() + Duration::from_secs(10);
-            while texts(&node.client, &sql).await != ["2"] {
-                assert!(Instant::now() < deadline, "{name} is not a cluster of two");
+            while texts(&node.client, &sql).await != [nodes.len().to_string()] {
+                assert!(Instant::now() < deadline, "{name} is not their cluster");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        Pair { name, nodes }
+        Reachable {
+            name,
+            nodes: nodes.to_vec(),
+        }
     }
 }
 
-impl Drop for Pair<'_> {
+impl Drop for Reachable<'_> {
     fn drop(&mut self) {
         let sql = format!("DROP DATABASE IF EXISTS {} SYNC", self.name);
-        let configs = self.nodes.map(|node| node.config.clone());
+        let configs: Vec<_> = self.nodes.iter().map(|node| node.config.clone()).collect();
         on_own_runtime(async move {
             for config in configs {
                 run(&connect(config).await, &sql).await;
@@ -270,6 +304,21 @@ fn row(source_id: &str, within_hours: u32) -> SourceRow {
             .expect("a registration")
             .sha256,
         content,
+        registered_at: 1_794_819_600_000,
+        claim_id: catalogue::new_claim_id().expect("random bits"),
+    }
+}
+
+/// Version `version` of `source_id`'s manifest, as the route stores it.
+fn manifest_row(source_id: &str, version: u64, content: &str) -> ManifestRow {
+    ManifestRow {
+        tenant_id: TENANT.to_owned(),
+        source_id: source_id.to_owned(),
+        mapping_version: version,
+        sha256: Manifest::parse(content.as_bytes())
+            .expect("a manifest")
+            .sha256,
+        content: content.to_owned(),
         registered_at: 1_794_819_600_000,
         claim_id: catalogue::new_claim_id().expect("random bits"),
     }
@@ -532,15 +581,15 @@ async fn a_server_lost_before_it_copied() {
     let first = source("order-7", 24);
     let other = source("order-7", 48);
     for node in [node_b, node_c] {
-        cluster.copying(node, "STOP").await;
+        cluster.copying(SourceRow::TABLE, node, "STOP").await;
     }
     told(&on_a, &first, 503, "7a, X");
     told(&on_a, &first, 503, "7a, X's repeat");
     told(&on_b, &other, 503, "7a, Y");
     // A out of reach.
-    let without_a = Pair::fresh(
+    let without_a = Reachable::fresh(
         pulsus_testkit::test_db("pulsus_costql_cluster_it_without_a"),
-        [node_b, node_c],
+        &[node_b, node_c],
     )
     .await;
     let claimed = catalogue::claim(
@@ -559,7 +608,7 @@ async fn a_server_lost_before_it_copied() {
     );
     // Order 7b.
     for node in [node_b, node_c] {
-        cluster.copying(node, "START").await;
+        cluster.copying(SourceRow::TABLE, node, "START").await;
     }
     told(&on_b, &first, 200, "7b, same");
     told(&on_c, &other, 409, "7b, other");
@@ -583,10 +632,10 @@ async fn a_server_lost_before_it_copied() {
     cluster.assert_stands("order-8b", &body).await;
 
     // Order 8e: C goes away, and A and B are too few for the quorum of 3.
-    cluster.copying(node_c, "STOP").await;
-    let without_c = Pair::fresh(
+    cluster.copying(SourceRow::TABLE, node_c, "STOP").await;
+    let without_c = Reachable::fresh(
         pulsus_testkit::test_db("pulsus_costql_cluster_it_without_c"),
-        [node_a, node_b],
+        &[node_a, node_b],
     )
     .await;
     let claimed = row("order-8e", 24);
@@ -618,7 +667,7 @@ async fn a_server_lost_before_it_copied() {
     let of_8d = source("order-8d", 24);
     told(&of_three, &of_8d, 503, "8d");
     told(&of_three, &of_8d, 503, "8f, the repeat");
-    cluster.copying(node_c, "START").await;
+    cluster.copying(SourceRow::TABLE, node_c, "START").await;
     told(&of_three, &of_8d, 200, "8f, copied");
     told(&of_three, &source("order-8d", 48), 409, "8f, other");
     cluster.assert_stands("order-8d", &of_8d).await;
@@ -632,4 +681,129 @@ async fn a_server_lost_before_it_copied() {
     )
     .await;
     assert_eq!(stands.expect("8e, C back"), Standing::Theirs(claimed));
+}
+
+/// Order 8g, which docs/configuration.md's Consistency declares: without a
+/// write quorum A alone stores a manifest, then A goes away and B is back
+/// without it. B answers from the older state, and stores nothing wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_back_before_it_copied() {
+    skip_unless_live!();
+    let port = 31_054;
+    let source_id = "order-8g";
+    let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_cluster_it_back")).await;
+    let (node_a, node_b, node_c) = (&cluster.node_a, &cluster.node_b, &cluster.node_c);
+    let server = cluster.spawn(port, node_a);
+    let put = |version: u64, body: &str| -> Reply {
+        let path = manifest_path(source_id, version);
+        call(port, "PUT", &path, &[("x-scope-orgid", TENANT)], body)
+    };
+    let first = manifest(1, "");
+    let second = manifest(2, "");
+    let third = manifest(3, "");
+    let other_second = manifest(2, r#""export_time_us""#);
+
+    let registered = server.register(TENANT, &source(source_id, 24));
+    assert_eq!(registered.status, 201, "{}", registered.body);
+    let put_first = put(1, &first);
+    assert_eq!(put_first.status, 201, "{}", put_first.body);
+    cluster.wait_copied(1, &first).await;
+    for node in [node_b, node_c] {
+        cluster.copying(ManifestRow::TABLE, node, "STOP").await;
+    }
+
+    let only_a = Reachable::fresh(
+        pulsus_testkit::test_db("pulsus_costql_cluster_it_only_a"),
+        &[node_a],
+    )
+    .await;
+    let only_b = Reachable::fresh(
+        pulsus_testkit::test_db("pulsus_costql_cluster_it_only_b"),
+        &[node_b],
+    )
+    .await;
+
+    // A alone acknowledges manifest 2.
+    let sent = manifest_row(source_id, 2, &second);
+    let on_a = catalogue::claim(
+        &cluster.client_of(node_a, 0).await,
+        &cluster.tables(&only_a.name, 0),
+        sent.clone(),
+    )
+    .await;
+    assert_eq!(on_a.expect("manifest 2 on A"), Standing::Ours(sent));
+
+    // B alone knows of manifest 1 only.
+    let client_b = cluster.client_of(node_b, 0).await;
+    let tables_b = cluster.tables(&only_b.name, 0);
+    let listed = list_sources(&client_b, &tables_b, TENANT)
+        .await
+        .expect("the list from B");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].mapping_versions, [1]);
+    assert_eq!(listed[0].newest_manifest, first);
+    let again = manifest_row(source_id, 1, &first);
+    let newest = newest_manifest(&client_b, &tables_b, TENANT, source_id)
+        .await
+        .expect("the newest from B");
+    assert!(answer::may_register_manifest(&again, &newest).is_ok());
+    let standing = catalogue::claim(&client_b, &tables_b, again.clone())
+        .await
+        .expect("manifest 1 on B");
+    assert!(
+        matches!(&standing, Standing::Theirs(row) if row.content == first),
+        "{standing:?}"
+    );
+    assert!(matches!(
+        answer::register_manifest(&again, &standing),
+        Ok(Registered::Again)
+    ));
+
+    // B cannot give manifest 2 a second row.
+    let refused = catalogue::claim(
+        &client_b,
+        &tables_b,
+        manifest_row(source_id, 2, &other_second),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(ClaimError::NotOnEveryServer)),
+        "manifest 2 on B: {refused:?}"
+    );
+    assert_eq!(
+        cluster.held_manifests(2).await,
+        [vec![second.clone()], vec![], vec![]]
+    );
+
+    // With a quorum of 2, A alone acknowledges nothing.
+    let unmet = catalogue::claim(
+        &cluster.client_of(node_a, 2).await,
+        &cluster.tables(&only_a.name, 2),
+        manifest_row(source_id, 3, &third),
+    )
+    .await;
+    assert!(unmet.is_err(), "manifest 3 on A: {unmet:?}");
+
+    // A is back, and the others copy.
+    for node in [node_b, node_c] {
+        cluster.copying(ManifestRow::TABLE, node, "START").await;
+    }
+    cluster.wait_copied(2, &second).await;
+    cluster.wait_copied(3, &third).await;
+    let list = call(port, "GET", SOURCES, &[("x-scope-orgid", TENANT)], "");
+    assert!(
+        list.body.contains(r#""mapping_versions":[1,2,3]"#),
+        "{}",
+        list.body
+    );
+    for (version, body) in [(1, &first), (2, &second), (2, &other_second)] {
+        let below = put(version, body);
+        assert_eq!(below.status, 409, "manifest {version}: {}", below.body);
+        assert!(
+            below.body.contains("VERSION_CONFLICT"),
+            "manifest {version}: {}",
+            below.body
+        );
+    }
+    cluster.wait_copied(2, &second).await;
 }

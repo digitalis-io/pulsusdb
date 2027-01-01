@@ -13,7 +13,7 @@ use pulsus_costql::answer::{self, Registered};
 use pulsus_costql::catalogue::{self, ListedSource, ManifestRow, SourceRow};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBER_RULE};
-use pulsus_costql::source::{Manifest, Registration, SOURCE_ID_RULE, is_source_id};
+use pulsus_costql::source::{Manifest, Registration, SOURCE_ID_RULE};
 
 use crate::app::AppState;
 
@@ -61,7 +61,7 @@ pub(super) async fn register_manifest(
     request: CostRequest,
 ) -> Result<Response, Refused> {
     let source_id = request.path("source_id").to_owned();
-    if !is_source_id(&source_id) {
+    if !pulsus_model::is_identifier(source_id.as_bytes()) {
         return Err(Refusal::new("source_id", SOURCE_ID_RULE).into());
     }
     let mapping_version = path_version(request.path("mapping_version"))?;

@@ -21,7 +21,7 @@ use pulsus_clickhouse::ChClient;
 use pulsus_costql::catalogue::SourceRow;
 use pulsus_costql::source::Registration;
 
-use costql::{Reply, SOURCES, Server, call, run, source, stored, texts};
+use costql::{Reply, SOURCES, Server, call, manifest, manifest_path, run, source, stored, texts};
 use live_db::ScopedDb;
 
 macro_rules! skip_unless_live {
@@ -168,16 +168,11 @@ async fn a_source_and_its_manifests() {
 
     // Manifests: 1, 1 again, 1 changed, 2, then 1 once more, as the agent
     // sends them.
-    let manifest = |version: u64, elements: &str| {
-        format!(
-            r#"{{"mapping_version":{version},"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":[{elements}]}}"#
-        )
-    };
     let first = manifest(1, r#""mapping_version","export_time_us","row_count""#);
     let changed = manifest(1, r#""export_time_us""#);
     let second = manifest(2, r#""export_time_us""#);
     let put = |tenant: (&str, &str), source_id: &str, version: u64, body: &str| {
-        let path = format!("{SOURCES}/{source_id}/manifests/{version}");
+        let path = manifest_path(source_id, version);
         call(port, "PUT", &path, &[tenant], body)
     };
     for (version, body, status, statements, answer) in [
@@ -254,12 +249,12 @@ async fn no_cost_tables() {
     ))
     .await;
     let _server = spawn(port, &database);
-    let manifest = r#"{"mapping_version":1,"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":[]}"#;
-    let manifest_path = format!("{SOURCES}/gcp-main/manifests/1");
+    let manifest = manifest(1, "");
+    let manifest_path = manifest_path("gcp-main", 1);
     for (method, path, body) in [
         ("GET", SOURCES, ""),
         ("POST", SOURCES, source("gcp-main", 24).as_str()),
-        ("PUT", manifest_path.as_str(), manifest),
+        ("PUT", manifest_path.as_str(), manifest.as_str()),
     ] {
         let reply = call(port, method, path, &[], body);
         assert_eq!(reply.status, 503, "{method} {path}: {}", reply.body);
