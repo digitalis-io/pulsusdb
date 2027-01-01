@@ -8,10 +8,14 @@
 
 use std::collections::HashSet;
 
+use serde::de::IgnoredAny;
+use serde_json::{Map, Value as Json};
+
+use super::cell::Value;
 use super::columns::{Target, todays_name};
-use super::line::{Delivered, PlacedClass, place_of};
+use super::line::{Delivered, PlacedClass, place_of, text_at};
 use super::reader::Plan;
-use crate::focus::{self, Column, Dataset, Level, Version};
+use crate::focus::{self, Column, Dataset, Kind, Level, Version};
 use crate::source::Unknown;
 
 /// How many faults of one part are named; the others are counted.
@@ -154,7 +158,6 @@ fn mandatory(version: Version) -> impl Iterator<Item = &'static Column> {
     focus::columns(version, Dataset::CostAndUsage)
         .iter()
         .filter(|column| column.level == Level::Mandatory)
-        .filter(|column| matches!(column.name, "BillingPeriodStart" | "ChargePeriodStart"))
 }
 
 /// Names the columns that a file with the columns `sent` lacks.
@@ -239,33 +242,96 @@ fn null_where_none_may_be(plan: &Plan, targets: &[Target]) -> OfColumns {
 
 /// A line of a billing account that the source was not registered for.
 fn of_another_account(plan: &Plan, targets: &[Target]) -> OfColumns {
-    let _ = (plan, targets);
-    Vec::new()
+    let accounts: HashSet<String> = plan.account_scope.iter().cloned().collect();
+    of_text("BillingAccountId", targets, move |account| {
+        !accounts.contains(account)
+    })
+}
+
+type HasShape = fn(&str) -> bool;
+
+/// The JSON columns that have to be more than JSON.
+const SHAPES: [(&str, HasShape); 2] = [
+    ("RequesterDetails", |text| {
+        let entries: Option<Vec<Map<String, Json>>> = serde_json::from_str(text).ok();
+        let is_whole =
+            |entry: &Map<String, Json>| entry.contains_key("key") && entry.contains_key("value");
+        entries.is_some_and(|entries| entries.iter().all(is_whole))
+    }),
+    (SKU_PRICE_DETAILS, |text| object(text).is_some()),
+];
+
+const SKU_PRICE_DETAILS: &str = "SkuPriceDetails";
+
+fn object(text: &str) -> Option<Map<String, Json>> {
+    serde_json::from_str(text).ok()
 }
 
 fn of_another_shape(_: &Plan, targets: &[Target]) -> OfColumns {
-    let _ = targets;
-    Vec::new()
+    let columns = targets.iter().filter(|target| target.kind == Kind::Json);
+    let placed = columns.flat_map(|target| {
+        let own = SHAPES.iter().find(|(name, _)| *name == target.name);
+        let has_shape = own.map_or(is_json as HasShape, |(_, has_shape)| *has_shape);
+        of_text(&target.name, targets, move |text| !has_shape(text))
+    });
+    placed.collect()
+}
+
+fn is_json(text: &str) -> bool {
+    serde_json::from_str::<IgnoredAny>(text).is_ok()
 }
 
 /// A property of `SkuPriceDetails` with a value outside its list.
 fn with_an_unknown_value(plan: &Plan, targets: &[Target]) -> OfColumns {
-    let _ = (plan, targets);
-    Vec::new()
+    let allowed = focus::allowed_values(plan.focus_version);
+    of_text(SKU_PRICE_DETAILS, targets, move |text| {
+        let details = object(text).unwrap_or_default();
+        allowed.iter().any(|(property, values)| {
+            let is_allowed =
+                |value: &Json| value.as_str().is_some_and(|text| values.contains(&text));
+            details
+                .get(*property)
+                .is_some_and(|value| !is_allowed(value))
+        })
+    })
 }
 
 /// A cost that was divided, without the service it was divided for. The
 /// column of the service may be missing from the file.
 fn allocated_to_no_service(_: &Plan, targets: &[Target]) -> OfColumns {
-    let _ = targets;
-    Vec::new()
+    let service = "AllocatedServiceName";
+    let method = place_of(targets, "AllocatedMethodId");
+    let allocated_to = place_of(targets, service);
+    let fails: Fails = Box::new(move |line| {
+        text_at(line, method).is_some() && text_at(line, allocated_to).is_none()
+    });
+    vec![(service.to_owned(), fails)]
 }
 
 /// A line that a commitment has paid for, or that is what was left of one:
 /// the commitment itself was billed.
 fn billed_beside_a_commitment(_: &Plan, targets: &[Target]) -> OfColumns {
-    let _ = targets;
-    Vec::new()
+    let billed = "BilledCost";
+    let status = place_of(targets, "CommitmentDiscountStatus");
+    let Some(at) = place_of(targets, billed) else {
+        return Vec::new();
+    };
+    let fails: Fails = Box::new(move |line| {
+        matches!(text_at(line, status), Some("Used" | "Unused"))
+            && line[at]
+                .and_then(Value::number)
+                .is_some_and(|cost| cost != 0)
+    });
+    vec![(billed.to_owned(), fails)]
+}
+
+/// The column `name`, where the file has it, with the texts that are a fault.
+fn of_text(name: &str, targets: &[Target], fails: impl Fn(&str) -> bool + 'static) -> OfColumns {
+    let Some(at) = place_of(targets, name) else {
+        return Vec::new();
+    };
+    let fails: Fails = Box::new(move |line| text_at(line, Some(at)).is_some_and(&fails));
+    vec![(name.to_owned(), fails)]
 }
 
 /// What each line of one file is held against.
