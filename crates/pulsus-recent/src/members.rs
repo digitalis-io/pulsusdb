@@ -236,6 +236,7 @@ pub struct AlreadyLeft;
 #[derive(Debug, Clone)]
 struct Summary {
     at_ms: i64,
+    unheard: Vec<String>,
     members: Vec<Entry>,
 }
 
@@ -259,6 +260,9 @@ pub struct Members {
     /// When each member last called this server.
     called_ms: HashMap<String, i64>,
     accepted: bool,
+    /// This process was accepted once: it is no longer a first start, and
+    /// needs no majority of its configured names to be accepted again.
+    admitted: bool,
     leaving_since: Option<i64>,
 }
 
@@ -299,6 +303,7 @@ impl Members {
             held_since: HashMap::new(),
             called_ms: HashMap::new(),
             accepted: false,
+            admitted: false,
             leaving_since: None,
         }
     }
@@ -364,7 +369,10 @@ impl Members {
             if same {
                 // Set on this server's behalf: an operator removal.
                 let won = winner(&own, n);
-                if won != own {
+                if own.state == State::Active && won.state == State::Left {
+                    // Removed by the others while it runs: back above it.
+                    self.republish(won.epoch);
+                } else if won != own {
                     if won.state == State::Leaving && self.leaving_since.is_none() {
                         self.leaving_since = Some(now_ms);
                     }
@@ -372,18 +380,7 @@ impl Members {
                 }
             } else if n.epoch >= own.epoch {
                 // Another process's entry for this name: republished above it.
-                let e = self.entries.get_mut(&self.me).expect("own entry");
-                *e = Entry {
-                    name: self.me.clone(),
-                    addr: self.addr.clone(),
-                    build: self.build.clone(),
-                    incarnation: self.incarnation,
-                    state: State::Active,
-                    epoch: n.epoch + 1,
-                    removed_ms: None,
-                    gone_ms: None,
-                };
-                self.leaving_since = None;
+                self.republish(n.epoch);
             }
             return;
         }
@@ -411,6 +408,37 @@ impl Members {
         self.entries.insert(entry.name.clone(), entry);
     }
 
+    /// This server's entry, `Active` above `epoch`: accepted again once
+    /// the others list it.
+    fn republish(&mut self, epoch: u64) {
+        let own = self.entries.get_mut(&self.me).expect("own entry");
+        *own = Entry {
+            name: self.me.clone(),
+            addr: self.addr.clone(),
+            build: self.build.clone(),
+            incarnation: self.incarnation,
+            state: State::Active,
+            epoch: epoch + 1,
+            removed_ms: None,
+            gone_ms: None,
+        };
+        self.leaving_since = None;
+        self.accepted = false;
+        self.summaries.clear();
+    }
+
+    /// How many of `count` members are a majority.
+    fn majority(count: usize) -> usize {
+        count / 2 + 1
+    }
+
+    /// `name`'s last answer, when it is at most `age_ms` old.
+    fn answer(&self, name: &str, age_ms: i64, now_ms: i64) -> Option<&Summary> {
+        self.summaries
+            .get(name)
+            .filter(|said| now_ms.saturating_sub(said.at_ms) <= age_ms)
+    }
+
     /// The other members with no answer for `age_ms`, by name.
     fn silent_for(&self, age_ms: i64, now_ms: i64) -> Vec<String> {
         self.entries
@@ -434,6 +462,62 @@ impl Members {
             now_ms.saturating_sub(called) >= self.timings.fail_ms
         });
         silent
+    }
+
+    /// Whether `name`'s last answer listed `other` as a member.
+    fn knows(&self, name: &str, other: &str) -> bool {
+        self.summaries.get(name).is_some_and(|said| {
+            let mut listed = said.members.iter();
+            listed.any(|entry| entry.name == other && entry.state.is_member())
+        })
+    }
+
+    /// The names of the members, this server's too.
+    fn member_names(&self) -> Vec<String> {
+        let members = self.entries.values();
+        let members = members.filter(|entry| entry.state.is_member());
+        members.map(|entry| entry.name.clone()).collect()
+    }
+
+    /// Removes each member that a majority of the members have not heard
+    /// for `fail_ms`. Only a server the silent one knew has a vote: it
+    /// counts the others when it finds itself cut off.
+    fn remove_unheard(&mut self, now_ms: i64) {
+        for name in self.unheard(now_ms) {
+            let members = self.member_names();
+            let has_not_heard = |voter: &str| {
+                voter == self.me
+                    || self
+                        .answer(voter, self.timings.ready_age_ms, now_ms)
+                        .is_some_and(|said| said.unheard.contains(&name))
+            };
+            let votes = members
+                .iter()
+                .filter(|voter| self.knows(&name, voter) && has_not_heard(voter))
+                .count();
+            if votes >= Self::majority(members.len()) {
+                self.mark_left(&name, now_ms);
+            }
+        }
+    }
+
+    /// The silent members when they outnumber this server and those it
+    /// hears: they may remove it. One it hears counts only when each
+    /// silent member knew it, so that they count it too.
+    fn cut_off(&self, now_ms: i64) -> Option<Vec<String>> {
+        let silent = self.silent_for(self.timings.suspect_ms, now_ms);
+        let known = |other: &str| {
+            let mut answered = silent
+                .iter()
+                .filter(|name| self.summaries.contains_key(*name));
+            answered.all(|name| self.knows(name, other))
+        };
+        let hears = self
+            .member_names()
+            .into_iter()
+            .filter(|name| *name == self.me || (!silent.contains(name) && known(name)))
+            .count();
+        (silent.len() > hears).then_some(silent)
     }
 
     /// A call from `from` carrying `incoming`: merged, and the members the
@@ -471,6 +555,7 @@ impl Members {
             reply.name.clone(),
             Summary {
                 at_ms: now_ms,
+                unheard: reply.unheard.clone(),
                 members: reply.members.clone(),
             },
         );
@@ -519,7 +604,9 @@ impl Members {
             self.accepted = false;
         } else if !self.accepted && self.unmet(now_ms).is_none() {
             self.accepted = true;
+            self.admitted = true;
         }
+        self.remove_unheard(now_ms);
         self.version() != before
     }
 
@@ -531,7 +618,7 @@ impl Members {
             .iter()
             .filter(|n| self.entries.get(*n).is_some_and(|e| e.state.is_member()))
             .count();
-        if k < c / 2 + 1 {
+        if !self.admitted && k < Self::majority(c) {
             return Some(format!(
                 "cluster: joining, {k} of {c} configured names are members"
             ));
@@ -689,7 +776,9 @@ impl Members {
             State::Active => {}
         }
         if self.accepted {
-            return None;
+            return self
+                .cut_off(now_ms)
+                .map(|silent| format!("cluster: cut off, no answer from {}", silent.join(", ")));
         }
         Some(
             self.unmet(now_ms)
