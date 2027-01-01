@@ -326,20 +326,20 @@ impl RecentRoute {
 /// send.
 pub const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// The bytes a peer's answer to `c` makes its caller hold: the rows, their
+/// The bytes a peer's answer to `counts` makes its caller hold: the rows, their
 /// histograms' heap and the unrequested ids.
-pub fn gather_bytes(c: &GatherCounts) -> u64 {
-    let nu: usize = c.unrequested.iter().sum();
-    rows_bytes(c) + (nu * size_of::<Fingerprint>()) as u64
+pub fn gather_bytes(counts: &GatherCounts) -> u64 {
+    let nu: usize = counts.unrequested.iter().sum();
+    rows_bytes(counts) + (nu * size_of::<Fingerprint>()) as u64
 }
 
-/// The bytes this server's own gather of `c` copies: its rows and their
+/// The bytes this server's own gather of `counts` copies: its rows and their
 /// histograms' heap. Its unrequested ids are checked where they lie and
 /// copied nowhere.
-fn rows_bytes(c: &GatherCounts) -> u64 {
-    let nf: usize = c.floats.iter().sum();
-    let nh: usize = c.hists.iter().sum();
-    (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>()) as u64 + c.hist_heap_bytes
+fn rows_bytes(counts: &GatherCounts) -> u64 {
+    let nf: usize = counts.floats.iter().sum();
+    let nh: usize = counts.hists.iter().sum();
+    (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>()) as u64 + counts.hist_heap_bytes
 }
 
 // -- the route (§6) ---------------------------------------------------------
@@ -480,10 +480,10 @@ impl AnswerSink for PeerSink<'_> {
         // heap is counted once they are decoded.
         let adds: usize = counts
             .iter()
-            .map(|c| {
-                c.floats * size_of::<SampleRow>()
-                    + c.hists * size_of::<HistSampleRow>()
-                    + c.unrequested * size_of::<Fingerprint>()
+            .map(|count| {
+                count.floats * size_of::<SampleRow>()
+                    + count.hists * size_of::<HistSampleRow>()
+                    + count.unrequested * size_of::<Fingerprint>()
             })
             .sum();
         let would_hold = self.rows.counted() + adds as u64;
@@ -513,18 +513,18 @@ impl AnswerSink for PeerSink<'_> {
         self.unrequested[read].push(id);
     }
 
-    fn float(&mut self, read: usize, id: Fingerprint, t: i64, bits: u64) {
+    fn float(&mut self, read: usize, id: Fingerprint, at_ms: i64, bits: u64) {
         self.rows.rows[self.of_read[read]].0.push(SampleRow {
             fingerprint: id,
-            unix_milli: t,
+            unix_milli: at_ms,
             value: f64::from_bits(bits),
         });
     }
 
-    fn hist(&mut self, read: usize, id: Fingerprint, t: i64, columns: HistogramColumns) {
+    fn hist(&mut self, read: usize, id: Fingerprint, at_ms: i64, columns: HistogramColumns) {
         let row = HistSampleRow {
             fingerprint: id,
-            unix_milli: t,
+            unix_milli: at_ms,
             schema: columns.schema,
             zero_threshold: columns.zero_threshold,
             zero_count: columns.zero_count,
@@ -673,7 +673,7 @@ impl Iterator for MergedRuns<'_> {
     type Item = SampleRow;
 
     fn next(&mut self) -> Option<SampleRow> {
-        let key = |r: &SampleRow| (r.fingerprint, r.unix_milli, r.value.to_bits());
+        let key = |row: &SampleRow| (row.fingerprint, row.unix_milli, row.value.to_bits());
         let mut best = 0;
         for j in 1..self.runs.len() {
             if key(&self.rows[self.runs[j].0]) < key(&self.rows[self.runs[best].0]) {
@@ -742,8 +742,8 @@ impl PhaseClock {
                 ends[2] - ends[1],
                 ends[3] - ends[2]
             );
-            if let Ok(mut f) = file.lock() {
-                let _ = f.write_all(line.as_bytes());
+            if let Ok(mut appended) = file.lock() {
+                let _ = appended.write_all(line.as_bytes());
             }
         }
     }
@@ -755,8 +755,8 @@ fn too_large(detail: String) -> ReadError {
 }
 
 /// A peer's failed call, as the request's outcome.
-fn failure_outcome(f: PeerFailure) -> Outcome {
-    match f {
+fn failure_outcome(failure: PeerFailure) -> Outcome {
+    match failure {
         PeerFailure::OverLimit { .. } => Outcome::OverLimit,
         _ => Outcome::Peers,
     }
@@ -776,8 +776,8 @@ fn name_bytes(name: &Option<String>) -> u64 {
     name.as_ref().map_or(0, |n| n.capacity() as u64)
 }
 
-fn hist_opt_bytes(h: &Option<Box<pulsus_model::FloatHistogram>>) -> u64 {
-    h.as_deref()
+fn hist_opt_bytes(held: &Option<Box<pulsus_model::FloatHistogram>>) -> u64 {
+    held.as_deref()
         .map_or(0, |h| super::read_cache::histogram_bytes(h) as u64)
 }
 
@@ -828,17 +828,19 @@ fn series_bytes(one: &FetchedSeries) -> u64 {
 /// The evaluated result's bytes (§6.3).
 fn result_bytes(value: &QueryValue) -> u64 {
     match value {
-        QueryValue::Vector(v) => {
-            (v.capacity() * size_of::<InstantSample>()) as u64
-                + v.iter()
+        QueryValue::Vector(samples) => {
+            (samples.capacity() * size_of::<InstantSample>()) as u64
+                + samples
+                    .iter()
                     .map(|s| {
                         label_bytes(&s.labels) + name_bytes(&s.metric_name) + hist_opt_bytes(&s.h)
                     })
                     .sum::<u64>()
         }
-        QueryValue::Matrix(m) => {
-            (m.capacity() * size_of::<RangeSeries>()) as u64
-                + m.iter()
+        QueryValue::Matrix(matrix) => {
+            (matrix.capacity() * size_of::<RangeSeries>()) as u64
+                + matrix
+                    .iter()
                     .map(|one| {
                         label_bytes(&one.labels)
                             + name_bytes(&one.metric_name)
@@ -889,8 +891,8 @@ impl RequestBytes<'_> {
 
 impl Drop for RequestBytes<'_> {
     fn drop(&mut self) {
-        if let Some(b) = self.bytes {
-            self.route.request_bytes.observe(b);
+        if let Some(peak) = self.bytes {
+            self.route.request_bytes.observe(peak);
         }
         if let Some(crossed) = self.crossed {
             self.route.warnings.fetch_add(1, Ordering::Relaxed);
@@ -1106,8 +1108,8 @@ impl MetricsEngine {
             && !view.fresh(peers.now_ms())
         {
             // Issue #956: for the slow query log.
-            request_record::note(|n| {
-                n.peers = Some(PeerCalls {
+            request_record::note(|record| {
+                record.peers = Some(PeerCalls {
                     ending: "not_ready",
                     ..PeerCalls::default()
                 })
@@ -1129,9 +1131,9 @@ impl MetricsEngine {
                 Some(Err(FallbackReason::RegexTooLarge { .. })) => break,
                 Some(Ok(false)) => None,
                 None | Some(Err(_)) => Some(0),
-                Some(Ok(true)) => sel.matchers.iter().position(|m| {
-                    matches!(m.op, MatchOp::Re | MatchOp::Nre)
-                        && super::re2_authority::pattern_requires_re2_authority(&m.value)
+                Some(Ok(true)) => sel.matchers.iter().position(|matcher| {
+                    matches!(matcher.op, MatchOp::Re | MatchOp::Nre)
+                        && super::re2_authority::pattern_requires_re2_authority(&matcher.value)
                 }),
             };
             if let Some(cut) = cut {
@@ -1288,8 +1290,8 @@ impl MetricsEngine {
             }
             Ok((selected, mark))
         });
-        if let Some(e) = refused {
-            return Err(Decline::Refused(e));
+        if let Some(refusal) = refused {
+            return Err(Decline::Refused(refusal));
         }
         let (selected, mark) = match resolved {
             Ok(resolved) => resolved,
@@ -1530,9 +1532,9 @@ impl MetricsEngine {
                             let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
                                 + counts.hist_heap_bytes
                                 + label_and_slot_bytes;
-                            let p = (rows.counted() + rows_bytes(counts)).max(merged_pred);
-                            predicted = Some(p);
-                            if !admitted(p, limit, rows_bytes(counts)) {
+                            let would_hold = (rows.counted() + rows_bytes(counts)).max(merged_pred);
+                            predicted = Some(would_hold);
+                            if !admitted(would_hold, limit, rows_bytes(counts)) {
                                 return false;
                             }
                             rows.floats_total += nf;
@@ -1547,15 +1549,15 @@ impl MetricsEngine {
                             }
                             true
                         },
-                        |i, fp, t, v| {
+                        |i, fp, at_ms, value| {
                             let mut rows = cell.borrow_mut();
-                            rows.copy_in(&mut last, limit, (of_read[i], fp), t, v)
+                            rows.copy_in(&mut last, limit, (of_read[i], fp), at_ms, value)
                         },
                     );
                     let counted = rows.counted();
                     route.note_held(counted);
-                    if let Some(p) = predicted {
-                        observed.saw(p.max(counted));
+                    if let Some(bound) = predicted {
+                        observed.saw(bound.max(counted));
                     }
                     match gathered {
                         Gathered::Incomplete => return Err(Step::Decline(Outcome::Incomplete)),
@@ -1786,13 +1788,13 @@ impl MetricsEngine {
                 data,
                 move |plan, data, token| {
                     let _slot = slot;
-                    if let Some(h) = &hook {
-                        h(EvalPhase::Before);
+                    if let Some(before) = &hook {
+                        before(EvalPhase::Before);
                     }
                     let result =
                         pulsus_promql::evaluate_cancellable(plan, data, token.with_bound(bound));
-                    if let Some(h) = &hook {
-                        h(EvalPhase::After {
+                    if let Some(after) = &hook {
+                        after(EvalPhase::After {
                             cancelled: matches!(result, Err(PromqlError::Cancelled)),
                         });
                     }
@@ -1937,10 +1939,10 @@ pub(super) mod tests {
         let slots = (series.capacity() * size_of::<FetchedSeries>()) as u64;
         let inner: u64 = series
             .iter()
-            .map(|s| {
-                (s.samples.capacity() * size_of::<Sample>()) as u64
-                    + label_bytes(&s.labels)
-                    + name_bytes(&s.metric_name)
+            .map(|one_series| {
+                (one_series.samples.capacity() * size_of::<Sample>()) as u64
+                    + label_bytes(&one_series.labels)
+                    + name_bytes(&one_series.metric_name)
             })
             .sum();
         assert_eq!(merged_bytes(&series), inner + slots);
@@ -2012,10 +2014,10 @@ pub(super) mod tests {
     }
 
     /// A histogram row whose `count` tells sources apart.
-    fn q5_hist(fp: u128, t: i64, count: u64) -> HistSampleRow {
+    fn q5_hist(fp: u128, at_ms: i64, count: u64) -> HistSampleRow {
         HistSampleRow {
             fingerprint: Fingerprint::from_raw(fp),
-            unix_milli: t,
+            unix_milli: at_ms,
             schema: 0,
             zero_threshold: 0.0,
             zero_count: 0,
@@ -2070,10 +2072,10 @@ pub(super) mod tests {
         let mut floats = Vec::new();
         let mut hists = Vec::new();
         let mut starts = Vec::new();
-        for (f, h) in &runs {
+        for (run_floats, run_hists) in &runs {
             starts.push((floats.len(), hists.len()));
-            floats.extend(f.iter().copied());
-            hists.extend(h.iter().cloned());
+            floats.extend(run_floats.iter().copied());
+            hists.extend(run_hists.iter().cloned());
         }
         // Every id has labels, so every id is a series.
         let labels: HashMap<Fingerprint, LabelSet> = (1..=4u128)
@@ -2127,12 +2129,12 @@ pub(super) mod tests {
                             LabelSet::from_verbatim(vec![("instance".to_string(), i.to_string())]),
                         );
                     }
-                    for k in 0..60i64 {
-                        floats.push(q5_float(i, k * 10_000, k as f64));
+                    for step in 0..60i64 {
+                        floats.push(q5_float(i, step * 10_000, step as f64));
                     }
                     if with_hists {
-                        for k in 0..3i64 {
-                            hists.push(q5_hist(i, k * 10_000 + 5_000, k as u64));
+                        for step in 0..3i64 {
+                            hists.push(q5_hist(i, step * 10_000 + 5_000, step as u64));
                         }
                     }
                 }
@@ -2153,8 +2155,8 @@ pub(super) mod tests {
             // vector header, and the spare capacity of its pairs and text.
             let uncharged: i64 = series
                 .iter()
-                .map(|s| {
-                    let labels = &s.labels.0;
+                .map(|one_series| {
+                    let labels = &one_series.labels.0;
                     (2 * size_of::<usize>()
                         + size_of::<Vec<(String, String)>>()
                         + (labels.capacity() - labels.len()) * size_of::<(String, String)>()
@@ -2455,17 +2457,17 @@ pub(super) mod tests {
             }
         }
 
-        fn add(n: i64) {
-            let _ = LIVE.try_with(|c| {
-                let live = c.get() + n;
-                c.set(live);
+        fn add(bytes: i64) {
+            let _ = LIVE.try_with(|live_cell| {
+                let live = live_cell.get() + bytes;
+                live_cell.set(live);
                 if let Ok(Some(base)) = BASE.try_with(Cell::get) {
                     let _ = PEAK.try_with(|p| p.set(p.get().max(live - base)));
                     if let Ok(phase) = PHASE.try_with(Cell::get) {
-                        let _ = PHASE_PEAKS.try_with(|p| {
-                            let mut peaks = p.get();
+                        let _ = PHASE_PEAKS.try_with(|peaks_cell| {
+                            let mut peaks = peaks_cell.get();
                             peaks[phase] = peaks[phase].max(live - base);
-                            p.set(peaks);
+                            peaks_cell.set(peaks);
                         });
                     }
                 }
@@ -2503,8 +2505,8 @@ pub(super) mod tests {
                 if !moved.is_null() {
                     counted();
                     add(new_size as i64 - layout.size() as i64);
-                    joined(|s| {
-                        s.add(
+                    joined(|shared| {
+                        shared.add(
                             new_size as i64 - layout.size() as i64,
                             true,
                             task_key(),
@@ -2576,16 +2578,16 @@ pub(super) mod tests {
                     self.0
                 }
                 fn write(&mut self, bytes: &[u8]) {
-                    for b in bytes {
-                        self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+                    for byte in bytes {
+                        self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
                     }
                 }
             }
             match tokio::task::try_id() {
                 Some(id) => {
-                    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
-                    std::hash::Hash::hash(&id, &mut h);
-                    h.0 | 1
+                    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+                    std::hash::Hash::hash(&id, &mut hasher);
+                    hasher.0 | 1
                 }
                 None => 0,
             }
@@ -2595,9 +2597,9 @@ pub(super) mod tests {
             static JOINED: Cell<Option<&'static Shared>> = const { Cell::new(None) };
         }
 
-        fn joined(f: impl FnOnce(&'static Shared)) {
-            if let Ok(Some(s)) = JOINED.try_with(Cell::get) {
-                f(s);
+        fn joined(change: impl FnOnce(&'static Shared)) {
+            if let Ok(Some(shared)) = JOINED.try_with(Cell::get) {
+                change(shared);
             }
         }
 
@@ -2627,8 +2629,8 @@ pub(super) mod tests {
                 if task != 0 {
                     if self.learning.load(Relaxed) {
                         if counted && !self.background.iter().any(|b| b.load(Relaxed) == task) {
-                            for b in &self.background {
-                                if b.compare_exchange(0, task, Relaxed, Relaxed).is_ok() {
+                            for slot in &self.background {
+                                if slot.compare_exchange(0, task, Relaxed, Relaxed).is_ok() {
                                     break;
                                 }
                             }
@@ -2645,9 +2647,9 @@ pub(super) mod tests {
                         self.count.fetch_add(1, Relaxed);
                         self.bytes.fetch_add(size as u64, Relaxed);
                     }
-                    let d = live - self.base.load(Relaxed);
-                    self.peak.fetch_max(d, Relaxed);
-                    self.phase_peaks[self.phase.load(Relaxed)].fetch_max(d, Relaxed);
+                    let above_base = live - self.base.load(Relaxed);
+                    self.peak.fetch_max(above_base, Relaxed);
+                    self.phase_peaks[self.phase.load(Relaxed)].fetch_max(above_base, Relaxed);
                 }
             }
 
@@ -2671,8 +2673,8 @@ pub(super) mod tests {
                 self.count.store(0, Relaxed);
                 self.bytes.store(0, Relaxed);
                 self.phase.store(0, Relaxed);
-                for p in &self.phase_peaks {
-                    p.store(0, Relaxed);
+                for peak in &self.phase_peaks {
+                    peak.store(0, Relaxed);
                 }
                 self.on.store(true, Relaxed);
             }
@@ -2772,8 +2774,8 @@ pub(super) mod tests {
         let input = mb1c_input_of(e1::QUERIES[1].1);
         let (_, tripped, _, held, charges) = mb1c_run(&input, u64::MAX);
         assert!(!tripped);
-        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
-        let got = (held, charges, eval_verdict(&r, tripped));
+        let (evaluated, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        let got = (held, charges, eval_verdict(&evaluated, tripped));
         println!(
             "T-P4a-14c {} held={} charges={} verdict={:?}",
             e1::QUERIES[1].1,
@@ -2808,9 +2810,9 @@ pub(super) mod tests {
         let input = mb1c_input();
         let (_, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
         assert!(!tripped);
-        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        let (evaluated, tripped, _, _, _) = mb1c_run(&input, held - 1);
         assert_eq!(
-            eval_verdict(&r, tripped),
+            eval_verdict(&evaluated, tripped),
             Verdict::Refused,
             "G3, a mid-run trip"
         );

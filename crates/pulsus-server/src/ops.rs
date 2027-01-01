@@ -307,15 +307,15 @@ fn record_label_cache_metrics(cache: &LabelCache) {
 /// crate does not own.
 fn record_read_cache_metrics(cache: &pulsus_read::metrics::read_cache::ReadCache) {
     let snap = cache.snapshot();
-    for (outcome, n) in [
+    for (outcome, count) in [
         ("hit", snap.hits_total),
         ("miss", snap.misses_total),
         ("bypass", snap.bypasses_total),
     ] {
-        metrics::counter!("pulsus_read_cache_requests_total", "outcome" => outcome).absolute(n);
+        metrics::counter!("pulsus_read_cache_requests_total", "outcome" => outcome).absolute(count);
     }
-    for (reason, n) in snap.bypass_total {
-        metrics::counter!("pulsus_read_cache_bypass_total", "reason" => reason).absolute(n);
+    for (reason, count) in snap.bypass_total {
+        metrics::counter!("pulsus_read_cache_bypass_total", "reason" => reason).absolute(count);
     }
     metrics::gauge!("pulsus_read_cache_bytes").set(snap.bytes as f64);
     metrics::gauge!("pulsus_read_cache_entries").set(snap.entries as f64);
@@ -362,8 +362,8 @@ fn record_peer_metrics(peers: &pulsus_recent::peer::Peers) {
             }
         }
     }
-    for (state, n) in peers.member_counts() {
-        metrics::gauge!("pulsus_cluster_members", "state" => state.label()).set(n as f64);
+    for (state, count) in peers.member_counts() {
+        metrics::gauge!("pulsus_cluster_members", "state" => state.label()).set(count as f64);
     }
     metrics::gauge!("pulsus_cluster_accepted").set(if peers.view().accepted { 1.0 } else { 0.0 });
     metrics::counter!("pulsus_peer_bytes_total", "direction" => "sent")
@@ -419,8 +419,8 @@ fn render_buckets(
     use std::fmt::Write as _;
     let _ = writeln!(out, "# TYPE {name} histogram");
     let mut cumulative = 0u64;
-    for (bound, n) in snap.bounds.iter().zip(&snap.counts) {
-        cumulative += n;
+    for (bound, in_bucket) in snap.bounds.iter().zip(&snap.counts) {
+        cumulative += in_bucket;
         let le = *bound as f64 * scale;
         let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {cumulative}");
     }
@@ -494,50 +494,56 @@ fn record_ingest_metrics(state: &AppState) {
 /// not divided to seconds: the `metrics` 0.24 counter facade is `u64`-only,
 /// so a `/1e9` would truncate sub-second flush sums to `0` — the same
 /// reasoning as `pulsus_query_eval_wait_nanoseconds_total`.
-fn record_table_metrics(table: &'static str, t: &TableMetricsSnapshot) {
-    metrics::counter!("pulsus_ingest_rows_total", "table" => table).absolute(t.rows_total);
-    metrics::counter!("pulsus_ingest_bytes_total", "table" => table).absolute(t.bytes_total);
-    metrics::counter!("pulsus_ingest_flushes_total", "table" => table).absolute(t.flushes_total);
+fn record_table_metrics(table: &'static str, table_metrics: &TableMetricsSnapshot) {
+    metrics::counter!("pulsus_ingest_rows_total", "table" => table)
+        .absolute(table_metrics.rows_total);
+    metrics::counter!("pulsus_ingest_bytes_total", "table" => table)
+        .absolute(table_metrics.bytes_total);
+    metrics::counter!("pulsus_ingest_flushes_total", "table" => table)
+        .absolute(table_metrics.flushes_total);
     metrics::counter!("pulsus_ingest_flush_latency_nanoseconds_total", "table" => table)
-        .absolute(t.flush_latency_sum_ns);
-    metrics::counter!("pulsus_ingest_retries_total", "table" => table).absolute(t.retries_total);
-    metrics::gauge!("pulsus_ingest_inflight", "table" => table).set(t.inflight as f64);
+        .absolute(table_metrics.flush_latency_sum_ns);
+    metrics::counter!("pulsus_ingest_retries_total", "table" => table)
+        .absolute(table_metrics.retries_total);
+    metrics::gauge!("pulsus_ingest_inflight", "table" => table).set(table_metrics.inflight as f64);
     metrics::counter!("pulsus_ingest_spool_write_failures_total", "table" => table)
-        .absolute(t.spool_write_failures_total);
+        .absolute(table_metrics.spool_write_failures_total);
 }
 
 /// Issue #494's push-suppression series, per signal. Emitted for both
 /// signals from one helper so a counter cannot be wired on one and
 /// forgotten on the other. `declared="1"` is a push whose client sent
 /// `Retry-Attempt`; `declared="0"` is one that did not.
-fn record_dedup_metrics(signal: &'static str, d: &DedupMetricsSnapshot) {
+fn record_dedup_metrics(signal: &'static str, dedup: &DedupMetricsSnapshot) {
     metrics::counter!(
         "pulsus_ingest_duplicate_pushes_total",
         "signal" => signal,
         "declared" => "0",
     )
-    .absolute(d.duplicate_pushes_total);
+    .absolute(dedup.duplicate_pushes_total);
     metrics::counter!(
         "pulsus_ingest_duplicate_pushes_total",
         "signal" => signal,
         "declared" => "1",
     )
-    .absolute(d.duplicate_pushes_declared_total);
+    .absolute(dedup.duplicate_pushes_declared_total);
     metrics::counter!("pulsus_ingest_duplicate_rows_suppressed_total", "signal" => signal)
-        .absolute(d.duplicate_rows_suppressed_total);
+        .absolute(dedup.duplicate_rows_suppressed_total);
     metrics::counter!("pulsus_ingest_dedup_key_reused_total", "signal" => signal)
-        .absolute(d.key_reused_total);
+        .absolute(dedup.key_reused_total);
     metrics::counter!("pulsus_ingest_dedup_mixed_outcome_total", "signal" => signal)
-        .absolute(d.mixed_outcome_total);
+        .absolute(dedup.mixed_outcome_total);
     metrics::counter!("pulsus_ingest_dedup_unknown_total", "signal" => signal)
-        .absolute(d.unknown_total);
-    metrics::counter!("pulsus_ingest_dedup_shed_total", "signal" => signal).absolute(d.shed_total);
+        .absolute(dedup.unknown_total);
+    metrics::counter!("pulsus_ingest_dedup_shed_total", "signal" => signal)
+        .absolute(dedup.shed_total);
     metrics::counter!("pulsus_ingest_dedup_wait_shed_total", "signal" => signal)
-        .absolute(d.wait_shed_total);
+        .absolute(dedup.wait_shed_total);
     metrics::counter!("pulsus_ingest_dedup_rollbacks_total", "signal" => signal)
-        .absolute(d.rollbacks_total);
-    metrics::gauge!("pulsus_ingest_dedup_wait_bytes", "signal" => signal).set(d.wait_bytes as f64);
-    metrics::gauge!("pulsus_ingest_dedup_bytes", "signal" => signal).set(d.bytes as f64);
+        .absolute(dedup.rollbacks_total);
+    metrics::gauge!("pulsus_ingest_dedup_wait_bytes", "signal" => signal)
+        .set(dedup.wait_bytes as f64);
+    metrics::gauge!("pulsus_ingest_dedup_bytes", "signal" => signal).set(dedup.bytes as f64);
 }
 
 /// The log writer's `pulsus_ingest_*` series: per-table (`log_landing` — the
@@ -545,30 +551,30 @@ fn record_dedup_metrics(signal: &'static str, d: &DedupMetricsSnapshot) {
 /// registration-cache. No backfill series: with one insert per push there is
 /// no separate registration insert to lose, so the `log_streams` registration
 /// backfill is gone.
-fn record_log_ingest_snapshot(s: &WriterMetricsSnapshot) {
-    record_table_metrics("log_landing", &s.landing);
+fn record_log_ingest_snapshot(ingest: &WriterMetricsSnapshot) {
+    record_table_metrics("log_landing", &ingest.landing);
 
-    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "logs").set(s.queue_bytes as f64);
+    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "logs").set(ingest.queue_bytes as f64);
     metrics::counter!("pulsus_ingest_backpressure_total", "signal" => "logs")
-        .absolute(s.backpressure_total);
+        .absolute(ingest.backpressure_total);
     metrics::counter!("pulsus_ingest_spool_poison_total", "signal" => "logs")
-        .absolute(s.spool_poison_total);
+        .absolute(ingest.spool_poison_total);
     metrics::counter!("pulsus_ingest_spool_uncertain_total", "signal" => "logs")
-        .absolute(s.spool_uncertain_total);
+        .absolute(ingest.spool_uncertain_total);
     metrics::counter!("pulsus_ingest_rejected_total", "signal" => "logs")
-        .absolute(s.rejected_total);
+        .absolute(ingest.rejected_total);
 
     metrics::counter!("pulsus_ingest_registrations_total", "signal" => "logs")
-        .absolute(s.stream_registrations_total);
+        .absolute(ingest.stream_registrations_total);
     metrics::counter!("pulsus_ingest_registration_cache_hits_total", "signal" => "logs")
-        .absolute(s.lru_hits_total);
+        .absolute(ingest.lru_hits_total);
     metrics::counter!("pulsus_ingest_registration_cache_misses_total", "signal" => "logs")
-        .absolute(s.lru_misses_total);
+        .absolute(ingest.lru_misses_total);
     metrics::counter!("pulsus_ingest_collisions_total", "signal" => "logs")
-        .absolute(s.collisions_total);
+        .absolute(ingest.collisions_total);
     metrics::counter!("pulsus_ingest_patterns_dropped_total", "signal" => "logs")
-        .absolute(s.patterns_dropped_total);
-    record_dedup_metrics("logs", &s.dedup);
+        .absolute(ingest.patterns_dropped_total);
+    record_dedup_metrics("logs", &ingest.dedup);
 }
 
 /// The metric writer's `pulsus_ingest_*` series: per-table
@@ -577,31 +583,32 @@ fn record_log_ingest_snapshot(s: &WriterMetricsSnapshot) {
 /// `metadata_upserts`. No backfill series: with one insert per push there is
 /// no separate registration insert to lose, so the metrics registration
 /// backfill is gone.
-fn record_metric_ingest_snapshot(s: &MetricWriterMetricsSnapshot) {
-    record_table_metrics("metric_landing", &s.landing);
+fn record_metric_ingest_snapshot(ingest: &MetricWriterMetricsSnapshot) {
+    record_table_metrics("metric_landing", &ingest.landing);
 
-    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "metrics").set(s.queue_bytes as f64);
+    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "metrics")
+        .set(ingest.queue_bytes as f64);
     metrics::counter!("pulsus_ingest_backpressure_total", "signal" => "metrics")
-        .absolute(s.backpressure_total);
+        .absolute(ingest.backpressure_total);
     metrics::counter!("pulsus_ingest_spool_poison_total", "signal" => "metrics")
-        .absolute(s.spool_poison_total);
+        .absolute(ingest.spool_poison_total);
     metrics::counter!("pulsus_ingest_spool_uncertain_total", "signal" => "metrics")
-        .absolute(s.spool_uncertain_total);
+        .absolute(ingest.spool_uncertain_total);
     metrics::counter!("pulsus_ingest_rejected_total", "signal" => "metrics")
-        .absolute(s.rejected_total);
+        .absolute(ingest.rejected_total);
 
     metrics::counter!("pulsus_ingest_registrations_total", "signal" => "metrics")
-        .absolute(s.series_registrations_total);
+        .absolute(ingest.series_registrations_total);
     metrics::counter!("pulsus_ingest_registration_cache_hits_total", "signal" => "metrics")
-        .absolute(s.series_lru_hits_total);
+        .absolute(ingest.series_lru_hits_total);
     metrics::counter!("pulsus_ingest_registration_cache_misses_total", "signal" => "metrics")
-        .absolute(s.series_lru_misses_total);
+        .absolute(ingest.series_lru_misses_total);
     metrics::counter!("pulsus_ingest_collisions_total", "signal" => "metrics")
-        .absolute(s.collisions_total);
+        .absolute(ingest.collisions_total);
     metrics::counter!("pulsus_ingest_metadata_upserts_total", "signal" => "metrics")
-        .absolute(s.metadata_upserts_total);
+        .absolute(ingest.metadata_upserts_total);
 
-    record_dedup_metrics("metrics", &s.dedup);
+    record_dedup_metrics("metrics", &ingest.dedup);
 }
 
 /// The trace writer's `pulsus_ingest_*` series: the landing table's
@@ -610,39 +617,41 @@ fn record_metric_ingest_snapshot(s: &MetricWriterMetricsSnapshot) {
 /// registration-cache or collision counters (no label sets / LRU). No
 /// backfill series: with one insert per push there is no registration to
 /// re-insert.
-fn record_trace_ingest_snapshot(s: &TraceWriterMetricsSnapshot) {
-    record_table_metrics("trace_landing", &s.landing);
+fn record_trace_ingest_snapshot(ingest: &TraceWriterMetricsSnapshot) {
+    record_table_metrics("trace_landing", &ingest.landing);
 
-    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "traces").set(s.queue_bytes as f64);
+    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "traces")
+        .set(ingest.queue_bytes as f64);
     metrics::counter!("pulsus_ingest_backpressure_total", "signal" => "traces")
-        .absolute(s.backpressure_total);
+        .absolute(ingest.backpressure_total);
     metrics::counter!("pulsus_ingest_spool_poison_total", "signal" => "traces")
-        .absolute(s.spool_poison_total);
+        .absolute(ingest.spool_poison_total);
     metrics::counter!("pulsus_ingest_spool_uncertain_total", "signal" => "traces")
-        .absolute(s.spool_uncertain_total);
+        .absolute(ingest.spool_uncertain_total);
     metrics::counter!("pulsus_ingest_rejected_total", "signal" => "traces")
-        .absolute(s.rejected_total);
+        .absolute(ingest.rejected_total);
 
-    record_dedup_metrics("traces", &s.dedup);
+    record_dedup_metrics("traces", &ingest.dedup);
 }
 
 /// The profile writer's `pulsus_ingest_*` series (issue #817):
 /// [`record_trace_ingest_snapshot`]'s set, for `table="profile_landing"`
 /// and `signal="profiles"`.
-fn record_profile_ingest_snapshot(s: &TraceWriterMetricsSnapshot) {
-    record_table_metrics("profile_landing", &s.landing);
+fn record_profile_ingest_snapshot(ingest: &TraceWriterMetricsSnapshot) {
+    record_table_metrics("profile_landing", &ingest.landing);
 
-    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "profiles").set(s.queue_bytes as f64);
+    metrics::gauge!("pulsus_ingest_queue_bytes", "signal" => "profiles")
+        .set(ingest.queue_bytes as f64);
     metrics::counter!("pulsus_ingest_backpressure_total", "signal" => "profiles")
-        .absolute(s.backpressure_total);
+        .absolute(ingest.backpressure_total);
     metrics::counter!("pulsus_ingest_spool_poison_total", "signal" => "profiles")
-        .absolute(s.spool_poison_total);
+        .absolute(ingest.spool_poison_total);
     metrics::counter!("pulsus_ingest_spool_uncertain_total", "signal" => "profiles")
-        .absolute(s.spool_uncertain_total);
+        .absolute(ingest.spool_uncertain_total);
     metrics::counter!("pulsus_ingest_rejected_total", "signal" => "profiles")
-        .absolute(s.rejected_total);
+        .absolute(ingest.rejected_total);
 
-    record_dedup_metrics("profiles", &s.dedup);
+    record_dedup_metrics("profiles", &ingest.dedup);
 }
 
 /// `GET /config`: effective configuration, secrets redacted
@@ -867,10 +876,10 @@ mod tests {
         );
     }
 
-    fn render_local(f: impl FnOnce()) -> String {
+    fn render_local(record: impl FnOnce()) -> String {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
-        metrics::with_local_recorder(&recorder, f);
+        metrics::with_local_recorder(&recorder, record);
         handle.render()
     }
 
@@ -912,7 +921,7 @@ mod tests {
         }
     }
 
-    fn assert_dedup_types(r: &str) {
+    fn assert_dedup_types(rendered: &str) {
         for name in [
             "pulsus_ingest_duplicate_pushes_total",
             "pulsus_ingest_duplicate_rows_suppressed_total",
@@ -923,22 +932,22 @@ mod tests {
             "pulsus_ingest_dedup_wait_shed_total",
             "pulsus_ingest_dedup_rollbacks_total",
         ] {
-            assert_type(r, name, "counter");
+            assert_type(rendered, name, "counter");
         }
-        assert_type(r, "pulsus_ingest_dedup_wait_bytes", "gauge");
-        assert_type(r, "pulsus_ingest_dedup_bytes", "gauge");
+        assert_type(rendered, "pulsus_ingest_dedup_wait_bytes", "gauge");
+        assert_type(rendered, "pulsus_ingest_dedup_bytes", "gauge");
     }
 
     /// Asserts all eleven issue #494 series for `signal` carry their exact
     /// `dedup_snap(base)` values, including both `declared` label values.
-    fn assert_dedup_series(r: &str, signal: &str, base: u64) {
+    fn assert_dedup_series(rendered: &str, signal: &str, base: u64) {
         assert_sample(
-            r,
+            rendered,
             &format!(r#"pulsus_ingest_duplicate_pushes_total{{signal="{signal}",declared="0"}}"#),
             (base + 1) as f64,
         );
         assert_sample(
-            r,
+            rendered,
             &format!(r#"pulsus_ingest_duplicate_pushes_total{{signal="{signal}",declared="1"}}"#),
             (base + 2) as f64,
         );
@@ -954,7 +963,7 @@ mod tests {
             ("pulsus_ingest_dedup_bytes", 11),
         ] {
             assert_sample(
-                r,
+                rendered,
                 &format!(r#"{name}{{signal="{signal}"}}"#),
                 (base + off) as f64,
             );
@@ -963,7 +972,7 @@ mod tests {
 
     /// Asserts all seven `record_table_metrics` series for `table` carry their
     /// exact `table_snap(base)` values.
-    fn assert_table_series(r: &str, table: &str, base: u64) {
+    fn assert_table_series(rendered: &str, table: &str, base: u64) {
         for (name, off) in [
             ("pulsus_ingest_rows_total", 1u64),
             ("pulsus_ingest_bytes_total", 2),
@@ -974,7 +983,7 @@ mod tests {
             ("pulsus_ingest_spool_write_failures_total", 7),
         ] {
             assert_sample(
-                r,
+                rendered,
                 &format!(r#"{name}{{table="{table}"}}"#),
                 (base + off) as f64,
             );
@@ -983,28 +992,32 @@ mod tests {
 
     /// Asserts the `# TYPE` header for every per-table metric name (one line
     /// per name regardless of the number of `table` label values).
-    fn assert_table_types(r: &str) {
-        assert_type(r, "pulsus_ingest_rows_total", "counter");
-        assert_type(r, "pulsus_ingest_bytes_total", "counter");
-        assert_type(r, "pulsus_ingest_flushes_total", "counter");
+    fn assert_table_types(rendered: &str) {
+        assert_type(rendered, "pulsus_ingest_rows_total", "counter");
+        assert_type(rendered, "pulsus_ingest_bytes_total", "counter");
+        assert_type(rendered, "pulsus_ingest_flushes_total", "counter");
         assert_type(
-            r,
+            rendered,
             "pulsus_ingest_flush_latency_nanoseconds_total",
             "counter",
         );
-        assert_type(r, "pulsus_ingest_retries_total", "counter");
-        assert_type(r, "pulsus_ingest_inflight", "gauge");
-        assert_type(r, "pulsus_ingest_spool_write_failures_total", "counter");
+        assert_type(rendered, "pulsus_ingest_retries_total", "counter");
+        assert_type(rendered, "pulsus_ingest_inflight", "gauge");
+        assert_type(
+            rendered,
+            "pulsus_ingest_spool_write_failures_total",
+            "counter",
+        );
     }
 
     /// Asserts the `# TYPE` header for the five per-`signal` series shared by
     /// all three writers.
-    fn assert_signal_types(r: &str) {
-        assert_type(r, "pulsus_ingest_queue_bytes", "gauge");
-        assert_type(r, "pulsus_ingest_backpressure_total", "counter");
-        assert_type(r, "pulsus_ingest_spool_poison_total", "counter");
-        assert_type(r, "pulsus_ingest_spool_uncertain_total", "counter");
-        assert_type(r, "pulsus_ingest_rejected_total", "counter");
+    fn assert_signal_types(rendered: &str) {
+        assert_type(rendered, "pulsus_ingest_queue_bytes", "gauge");
+        assert_type(rendered, "pulsus_ingest_backpressure_total", "counter");
+        assert_type(rendered, "pulsus_ingest_spool_poison_total", "counter");
+        assert_type(rendered, "pulsus_ingest_spool_uncertain_total", "counter");
+        assert_type(rendered, "pulsus_ingest_rejected_total", "counter");
     }
 
     /// **T43.** `record_log_ingest_snapshot` emits ONE `table="log_landing"`
@@ -1036,86 +1049,102 @@ mod tests {
             rejected_total: 59,
             dedup: dedup_snap(70),
         };
-        let r = render_local(|| record_log_ingest_snapshot(&snap));
+        let rendered = render_local(|| record_log_ingest_snapshot(&snap));
 
         // # TYPE header for every emitted metric name.
-        assert_table_types(&r);
-        assert_signal_types(&r);
-        assert_type(&r, "pulsus_ingest_registrations_total", "counter");
-        assert_type(&r, "pulsus_ingest_registration_cache_hits_total", "counter");
+        assert_table_types(&rendered);
+        assert_signal_types(&rendered);
+        assert_type(&rendered, "pulsus_ingest_registrations_total", "counter");
         assert_type(
-            &r,
+            &rendered,
+            "pulsus_ingest_registration_cache_hits_total",
+            "counter",
+        );
+        assert_type(
+            &rendered,
             "pulsus_ingest_registration_cache_misses_total",
             "counter",
         );
-        assert_type(&r, "pulsus_ingest_collisions_total", "counter");
-        assert_type(&r, "pulsus_ingest_patterns_dropped_total", "counter");
+        assert_type(&rendered, "pulsus_ingest_collisions_total", "counter");
+        assert_type(&rendered, "pulsus_ingest_patterns_dropped_total", "counter");
 
         // Per-table values (7 series), for the ONE table the writer names.
-        assert_table_series(&r, "log_landing", 10);
+        assert_table_series(&rendered, "log_landing", 10);
         for absent in ["log_samples", "log_streams", "log_patterns"] {
             assert!(
-                !r.contains(&format!("table=\"{absent}\"")),
+                !rendered.contains(&format!("table=\"{absent}\"")),
                 "{absent} is maintained by materialized view and the writer \
                  never names it"
             );
         }
 
         // Per-signal values.
-        assert_sample(&r, r#"pulsus_ingest_queue_bytes{signal="logs"}"#, 1000.0);
         assert_sample(
-            &r,
+            &rendered,
+            r#"pulsus_ingest_queue_bytes{signal="logs"}"#,
+            1000.0,
+        );
+        assert_sample(
+            &rendered,
             r#"pulsus_ingest_backpressure_total{signal="logs"}"#,
             52.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_poison_total{signal="logs"}"#,
             53.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_uncertain_total{signal="logs"}"#,
             54.0,
         );
-        assert_sample(&r, r#"pulsus_ingest_rejected_total{signal="logs"}"#, 59.0);
+        assert_sample(
+            &rendered,
+            r#"pulsus_ingest_rejected_total{signal="logs"}"#,
+            59.0,
+        );
 
         // Registration-cache values.
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_registrations_total{signal="logs"}"#,
             55.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_registration_cache_hits_total{signal="logs"}"#,
             56.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_registration_cache_misses_total{signal="logs"}"#,
             57.0,
         );
-        assert_sample(&r, r#"pulsus_ingest_collisions_total{signal="logs"}"#, 58.0);
         assert_sample(
-            &r,
+            &rendered,
+            r#"pulsus_ingest_collisions_total{signal="logs"}"#,
+            58.0,
+        );
+        assert_sample(
+            &rendered,
             r#"pulsus_ingest_patterns_dropped_total{signal="logs"}"#,
             51.0,
         );
 
         // Issue #494's push-suppression series.
-        assert_dedup_types(&r);
-        assert_dedup_series(&r, "logs", 70);
+        assert_dedup_types(&rendered);
+        assert_dedup_series(&rendered, "logs", 70);
 
         // No backfill series: a registration row rides the lines' own block,
         // so there is no separate registration insert left to heal.
         assert!(
-            !r.contains("pulsus_ingest_backfill"),
+            !rendered.contains("pulsus_ingest_backfill"),
             "the log_streams registration backfill went with the flush loops"
         );
 
         // Logs have no per-metrics metadata-upsert series.
-        assert!(!r.contains("pulsus_ingest_metadata_upserts_total"));
+        assert!(!rendered.contains("pulsus_ingest_metadata_upserts_total"));
     }
 
     /// AC-2 (metrics): the metric-writer snapshot emits the ONE table it
@@ -1142,25 +1171,29 @@ mod tests {
             rejected_total: 69,
             dedup: dedup_snap(160),
         };
-        let r = render_local(|| record_metric_ingest_snapshot(&snap));
+        let rendered = render_local(|| record_metric_ingest_snapshot(&snap));
 
         // # TYPE header for every emitted metric name.
-        assert_table_types(&r);
-        assert_signal_types(&r);
-        assert_type(&r, "pulsus_ingest_registrations_total", "counter");
-        assert_type(&r, "pulsus_ingest_registration_cache_hits_total", "counter");
+        assert_table_types(&rendered);
+        assert_signal_types(&rendered);
+        assert_type(&rendered, "pulsus_ingest_registrations_total", "counter");
         assert_type(
-            &r,
+            &rendered,
+            "pulsus_ingest_registration_cache_hits_total",
+            "counter",
+        );
+        assert_type(
+            &rendered,
             "pulsus_ingest_registration_cache_misses_total",
             "counter",
         );
-        assert_type(&r, "pulsus_ingest_collisions_total", "counter");
-        assert_type(&r, "pulsus_ingest_metadata_upserts_total", "counter");
+        assert_type(&rendered, "pulsus_ingest_collisions_total", "counter");
+        assert_type(&rendered, "pulsus_ingest_metadata_upserts_total", "counter");
 
         // Per-table values (one table × 7 series), and none for any of the
         // seven tables the views maintain: the writer does not insert into
         // them, so it has nothing to report about them.
-        assert_table_series(&r, "metric_landing", 100);
+        assert_table_series(&rendered, "metric_landing", 100);
         for absent in [
             "metric_samples",
             "metric_series",
@@ -1171,57 +1204,61 @@ mod tests {
             "metric_label_values",
         ] {
             assert!(
-                !r.contains(&format!("table=\"{absent}\"")),
-                "the metrics writer must export no per-table series for {absent}: {r}"
+                !rendered.contains(&format!("table=\"{absent}\"")),
+                "the metrics writer must export no per-table series for {absent}: {rendered}"
             );
         }
 
         // Per-signal values.
-        assert_sample(&r, r#"pulsus_ingest_queue_bytes{signal="metrics"}"#, 2000.0);
         assert_sample(
-            &r,
+            &rendered,
+            r#"pulsus_ingest_queue_bytes{signal="metrics"}"#,
+            2000.0,
+        );
+        assert_sample(
+            &rendered,
             r#"pulsus_ingest_backpressure_total{signal="metrics"}"#,
             61.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_poison_total{signal="metrics"}"#,
             62.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_uncertain_total{signal="metrics"}"#,
             63.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_rejected_total{signal="metrics"}"#,
             69.0,
         );
 
         // Registration-cache + metadata-upsert values.
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_registrations_total{signal="metrics"}"#,
             64.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_registration_cache_hits_total{signal="metrics"}"#,
             65.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_registration_cache_misses_total{signal="metrics"}"#,
             66.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_collisions_total{signal="metrics"}"#,
             68.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_metadata_upserts_total{signal="metrics"}"#,
             67.0,
         );
@@ -1229,16 +1266,16 @@ mod tests {
         // No registration-backfill series: the mechanism has no subject
         // left on this path (issue #603).
         assert!(
-            !r.contains("pulsus_ingest_backfill_"),
-            "the metrics writer must export no registration-backfill series: {r}"
+            !rendered.contains("pulsus_ingest_backfill_"),
+            "the metrics writer must export no registration-backfill series: {rendered}"
         );
 
         // Issue #494's push-suppression series, on the other signal.
-        assert_dedup_types(&r);
-        assert_dedup_series(&r, "metrics", 160);
+        assert_dedup_types(&rendered);
+        assert_dedup_series(&rendered, "metrics", 160);
 
         // Metrics writer has no pattern-drop series.
-        assert!(!r.contains("pulsus_ingest_patterns_dropped_total"));
+        assert!(!rendered.contains("pulsus_ingest_patterns_dropped_total"));
     }
 
     /// AC-2 (traces): the trace-writer snapshot emits ONE
@@ -1263,48 +1300,56 @@ mod tests {
             // beside the bases above.
             dedup: dedup_snap(230),
         };
-        let r = render_local(|| record_trace_ingest_snapshot(&snap));
+        let rendered = render_local(|| record_trace_ingest_snapshot(&snap));
 
         // # TYPE header for every emitted metric name.
-        assert_table_types(&r);
-        assert_signal_types(&r);
+        assert_table_types(&rendered);
+        assert_signal_types(&rendered);
 
         // Per-table values (1 table × 7 series).
-        assert_table_series(&r, "trace_landing", 200);
+        assert_table_series(&rendered, "trace_landing", 200);
 
         // Per-signal values.
-        assert_sample(&r, r#"pulsus_ingest_queue_bytes{signal="traces"}"#, 500.0);
         assert_sample(
-            &r,
+            &rendered,
+            r#"pulsus_ingest_queue_bytes{signal="traces"}"#,
+            500.0,
+        );
+        assert_sample(
+            &rendered,
             r#"pulsus_ingest_backpressure_total{signal="traces"}"#,
             71.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_poison_total{signal="traces"}"#,
             72.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_uncertain_total{signal="traces"}"#,
             73.0,
         );
-        assert_sample(&r, r#"pulsus_ingest_rejected_total{signal="traces"}"#, 74.0);
+        assert_sample(
+            &rendered,
+            r#"pulsus_ingest_rejected_total{signal="traces"}"#,
+            74.0,
+        );
 
         // Issue #586's push-suppression series, on this signal. The label
         // value is `traces`, which is what every other series this writer
         // renders carries.
-        assert_dedup_types(&r);
-        assert_dedup_series(&r, "traces", 230);
+        assert_dedup_types(&rendered);
+        assert_dedup_series(&rendered, "traces", 230);
 
         // Traces track no registration-cache/collision/metadata/pattern series.
-        assert!(!r.contains("pulsus_ingest_registrations_total"));
-        assert!(!r.contains("pulsus_ingest_registration_cache_hits_total"));
-        assert!(!r.contains("pulsus_ingest_registration_cache_misses_total"));
-        assert!(!r.contains("pulsus_ingest_collisions_total"));
-        assert!(!r.contains("pulsus_ingest_metadata_upserts_total"));
-        assert!(!r.contains("pulsus_ingest_patterns_dropped_total"));
-        assert!(!r.contains("pulsus_ingest_backfill_"));
+        assert!(!rendered.contains("pulsus_ingest_registrations_total"));
+        assert!(!rendered.contains("pulsus_ingest_registration_cache_hits_total"));
+        assert!(!rendered.contains("pulsus_ingest_registration_cache_misses_total"));
+        assert!(!rendered.contains("pulsus_ingest_collisions_total"));
+        assert!(!rendered.contains("pulsus_ingest_metadata_upserts_total"));
+        assert!(!rendered.contains("pulsus_ingest_patterns_dropped_total"));
+        assert!(!rendered.contains("pulsus_ingest_backfill_"));
     }
 
     /// The profile writer's ingest series reach `/metrics` through
@@ -1339,38 +1384,42 @@ mod tests {
                     .unwrap()
             })
         });
-        let r = String::from_utf8(body.to_vec()).unwrap();
+        let rendered = String::from_utf8(body.to_vec()).unwrap();
 
-        assert_table_types(&r);
-        assert_signal_types(&r);
-        assert_table_series(&r, "profile_landing", 300);
-        assert_sample(&r, r#"pulsus_ingest_queue_bytes{signal="profiles"}"#, 600.0);
+        assert_table_types(&rendered);
+        assert_signal_types(&rendered);
+        assert_table_series(&rendered, "profile_landing", 300);
         assert_sample(
-            &r,
+            &rendered,
+            r#"pulsus_ingest_queue_bytes{signal="profiles"}"#,
+            600.0,
+        );
+        assert_sample(
+            &rendered,
             r#"pulsus_ingest_backpressure_total{signal="profiles"}"#,
             81.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_poison_total{signal="profiles"}"#,
             82.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_spool_uncertain_total{signal="profiles"}"#,
             83.0,
         );
         assert_sample(
-            &r,
+            &rendered,
             r#"pulsus_ingest_rejected_total{signal="profiles"}"#,
             84.0,
         );
-        assert_dedup_types(&r);
-        assert_dedup_series(&r, "profiles", 330);
-        assert!(!r.contains("pulsus_ingest_registrations_total"));
-        assert!(!r.contains("pulsus_ingest_collisions_total"));
-        assert!(!r.contains("pulsus_ingest_patterns_dropped_total"));
-        assert!(!r.contains("pulsus_ingest_backfill_"));
+        assert_dedup_types(&rendered);
+        assert_dedup_series(&rendered, "profiles", 330);
+        assert!(!rendered.contains("pulsus_ingest_registrations_total"));
+        assert!(!rendered.contains("pulsus_ingest_collisions_total"));
+        assert!(!rendered.contains("pulsus_ingest_patterns_dropped_total"));
+        assert!(!rendered.contains("pulsus_ingest_backfill_"));
     }
 
     /// AC-3 / reader-only guard: `metrics_handler` with empty writer slots

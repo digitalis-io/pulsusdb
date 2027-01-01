@@ -30,9 +30,9 @@ pub(crate) async fn stub_client_of(stubs: &[&StubServer], connections: usize) ->
     let cfg = ChConnConfig {
         endpoints: stubs
             .iter()
-            .map(|s| ChEndpoint {
+            .map(|stub| ChEndpoint {
                 host: "127.0.0.1".to_string(),
-                http_port: s.addr.port(),
+                http_port: stub.addr.port(),
                 zone: None,
             })
             .collect(),
@@ -108,14 +108,17 @@ fn generation(cache: &LabelCache, tenant: &Tenant) -> u64 {
 ///   alone): `t1` and `t2` both meet 210.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_label_pass_whose_two_attempts_fail_keeps_both_old_snapshots() {
-    let a = StubServer::start(Mode::Script(vec![e_series(), Reply::Code(210)]));
-    let b = StubServer::start(Mode::Script(vec![
+    let first_stub = StubServer::start(Mode::Script(vec![e_series(), Reply::Code(210)]));
+    let second_stub = StubServer::start(Mode::Script(vec![
         e_series(),
         e_series(),
         Reply::Code(210),
         Reply::Code(210),
     ]));
-    let cache = LabelCache::new(stub_client(&[&a, &b]).await, cache_config());
+    let cache = LabelCache::new(
+        stub_client(&[&first_stub, &second_stub]).await,
+        cache_config(),
+    );
     let t1 = Tenant::from_header(None, false).expect("the empty tenant");
     let t2 =
         Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false).expect("tenant t2");
@@ -138,8 +141,8 @@ async fn a_label_pass_whose_two_attempts_fail_keeps_both_old_snapshots() {
         2,
         "one refresh failure per tenant"
     );
-    assert_eq!(a.answered(), 2, "A: {:?}", a.requests());
-    assert_eq!(b.answered(), 4, "B: {:?}", b.requests());
+    assert_eq!(first_stub.answered(), 2, "A: {:?}", first_stub.requests());
+    assert_eq!(second_stub.answered(), 4, "B: {:?}", second_stub.requests());
 }
 
 /// **T7 (issue #880).** Pass 1 builds; both attempts of pass 2, a feed,
@@ -152,15 +155,16 @@ async fn a_label_pass_whose_two_attempts_fail_keeps_both_old_snapshots() {
 /// - `refresh()` 3: whichever stub it binds answers empty.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_feed_keeps_the_header_and_the_next_feed_reads_from_the_old_watermark() {
-    let a = StubServer::start(Mode::Script(vec![Reply::Code(210), e_series()]));
-    let b = StubServer::start(Mode::Script(vec![e_series(), Reply::Code(210), e_series()]));
+    let first_stub = StubServer::start(Mode::Script(vec![Reply::Code(210), e_series()]));
+    let second_stub =
+        StubServer::start(Mode::Script(vec![e_series(), Reply::Code(210), e_series()]));
     let config = cache_config();
     let overlap_ms = config.feed_overlap_ms;
-    let cache = LabelCache::new(stub_client(&[&a, &b]).await, config);
-    let t = Tenant::from_header(None, false).expect("the empty tenant");
+    let cache = LabelCache::new(stub_client(&[&first_stub, &second_stub]).await, config);
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
 
     cache.refresh().await.expect("pass 1, the build");
-    let (generation_1, sweep_1, watermark) = cache.header_for_test(&t);
+    let (generation_1, sweep_1, watermark) = cache.header_for_test(&tenant);
     assert_eq!(generation_1, 1, "pass 1 committed");
 
     let second = cache.refresh().await;
@@ -169,17 +173,17 @@ async fn a_failed_feed_keeps_the_header_and_the_next_feed_reads_from_the_old_wat
         "both attempts of pass 2 failed: {second:?}"
     );
     assert_eq!(
-        cache.header_for_test(&t),
+        cache.header_for_test(&tenant),
         (1, sweep_1, watermark),
         "a failed feed keeps the generation, the anchor and the watermark"
     );
 
-    let (seen_a, seen_b) = (a.answered(), b.answered());
+    let (seen_a, seen_b) = (first_stub.answered(), second_stub.answered());
     cache.refresh().await.expect("pass 3, the feed");
-    assert_eq!(cache.header_for_test(&t).0, 2, "pass 3 committed");
-    let third: Vec<String> = a.requests()[seen_a..]
+    assert_eq!(cache.header_for_test(&tenant).0, 2, "pass 3 committed");
+    let third: Vec<String> = first_stub.requests()[seen_a..]
         .iter()
-        .chain(&b.requests()[seen_b..])
+        .chain(&second_stub.requests()[seen_b..])
         .cloned()
         .collect();
     assert_eq!(third.len(), 1, "one statement in pass 3: {third:?}");
@@ -223,9 +227,10 @@ fn l0() -> Levels {
 ///   meets 210, so no shard count; the replica statement meets 210.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_level_pass_whose_replica_read_fails_after_levels_succeeded_commits_nothing() {
-    let a = StubServer::start(Mode::Script(vec![Reply::Code(210), Reply::Code(210)]));
-    let b = StubServer::start(Mode::Script(vec![e_levels(), e_shards(), Reply::Code(210)]));
-    let client = stub_client(&[&a, &b]).await;
+    let first_stub = StubServer::start(Mode::Script(vec![Reply::Code(210), Reply::Code(210)]));
+    let second_stub =
+        StubServer::start(Mode::Script(vec![e_levels(), e_shards(), Reply::Code(210)]));
+    let client = stub_client(&[&first_stub, &second_stub]).await;
     let slot = LevelSlot::new();
     slot.set(l0());
 
@@ -238,8 +243,8 @@ async fn a_level_pass_whose_replica_read_fails_after_levels_succeeded_commits_no
     );
     assert_eq!(slot.replicas(), None, "no replica rows were committed");
     assert_eq!(slot.failures(), 1);
-    assert_eq!(a.answered(), 2, "A: {:?}", a.requests());
-    assert_eq!(b.answered(), 3, "B: {:?}", b.requests());
+    assert_eq!(first_stub.answered(), 2, "A: {:?}", first_stub.requests());
+    assert_eq!(second_stub.answered(), 3, "B: {:?}", second_stub.requests());
 }
 
 /// P2b.
@@ -249,9 +254,9 @@ async fn a_level_pass_whose_replica_read_fails_after_levels_succeeded_commits_no
 /// - Attempt 2, bound `A` (`rr = 2`): the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_level_pass_whose_replica_read_succeeds_after_a_failure_commits_nothing() {
-    let a = StubServer::start(Mode::Script(vec![Reply::Code(210), e_delay()]));
-    let b = StubServer::start(Mode::Script(vec![Reply::Code(210), e_delay()]));
-    let client = stub_client(&[&a, &b]).await;
+    let first_stub = StubServer::start(Mode::Script(vec![Reply::Code(210), e_delay()]));
+    let second_stub = StubServer::start(Mode::Script(vec![Reply::Code(210), e_delay()]));
+    let client = stub_client(&[&first_stub, &second_stub]).await;
     let slot = LevelSlot::new();
     slot.set(l0());
 
@@ -264,8 +269,8 @@ async fn a_level_pass_whose_replica_read_succeeds_after_a_failure_commits_nothin
         "the empty replica read of each attempt is not committed"
     );
     assert_eq!(slot.failures(), 1);
-    assert_eq!(a.answered(), 2, "A: {:?}", a.requests());
-    assert_eq!(b.answered(), 2, "B: {:?}", b.requests());
+    assert_eq!(first_stub.answered(), 2, "A: {:?}", first_stub.requests());
+    assert_eq!(second_stub.answered(), 2, "B: {:?}", second_stub.requests());
 }
 
 // -- issue #946: a label cache that copies another server's ----------------
@@ -291,7 +296,7 @@ mod follow {
     use crate::metrics::refresh::now_unix_ms;
     use crate::metrics::stub_server::{Mode, StubServer};
 
-    const H: i64 = pulsus_model::ACTIVITY_BUCKET_MS;
+    const HOUR_MS: i64 = pulsus_model::ACTIVITY_BUCKET_MS;
     /// The source's epoch in every answer below.
     const L_EPOCH: i64 = 1_000;
 
@@ -410,12 +415,12 @@ mod follow {
     }
 
     /// One series of an answer's records.
-    fn series(k: u128, hour: i64) -> Record {
+    fn series(number: u128, hour: i64) -> Record {
         Record::Series {
-            fp: Fingerprint::from_raw(k + 1),
-            bucket: (hour / H) as u32,
+            fp: Fingerprint::from_raw(number + 1),
+            bucket: (hour / HOUR_MS) as u32,
             metric: "up".to_string(),
-            pairs: vec![("job".to_string(), format!("j{k}"))],
+            pairs: vec![("job".to_string(), format!("j{number}"))],
         }
     }
 
@@ -444,7 +449,7 @@ mod follow {
 
     /// A full section of 3 series, the source's pass at `watermark`.
     fn full(watermark: i64) -> Section {
-        let hour = watermark.div_euclid(H) * H;
+        let hour = watermark.div_euclid(HOUR_MS) * HOUR_MS;
         section(
             FULL,
             1,
@@ -458,9 +463,9 @@ mod follow {
         cache
             .tenants_in_use()
             .into_iter()
-            .map(|t| {
-                let s = cache.tenant_cache(&t);
-                (t, s)
+            .map(|tenant| {
+                let slot = cache.tenant_cache(&tenant);
+                (tenant, slot)
             })
             .collect()
     }
@@ -493,8 +498,8 @@ mod follow {
         assert_eq!(ch.answered(), 0, "no statement: {:?}", ch.requests());
         assert_eq!(asked.load(Ordering::SeqCst), 1, "one labels call");
         assert!(cache.is_warm(), "warm");
-        let w = sec.header.expect("a header").watermark_ms;
-        assert_eq!(cache.header_for_test(&empty()), (1, w, w));
+        let watermark = sec.header.expect("a header").watermark_ms;
+        assert_eq!(cache.header_for_test(&empty()), (1, watermark, watermark));
     }
 
     /// **T2.**
@@ -629,11 +634,11 @@ mod follow {
     async fn one_failed_tenant_does_not_stop_the_others_following() {
         let now = now_unix_ms();
         let ch = StubServer::start(Mode::Code(60));
-        let w = now - 5_000;
-        let hour = w.div_euclid(H) * H;
+        let watermark = now - 5_000;
+        let hour = watermark.div_euclid(HOUR_MS) * HOUR_MS;
         let delta = vec![
-            section(DELTA, 2, w, vec![series(7, hour)]),
-            section(DELTA, 2, w, vec![series(8, hour)]),
+            section(DELTA, 2, watermark, vec![series(7, hour)]),
+            section(DELTA, 2, watermark, vec![series(8, hour)]),
         ];
         let (addr, asked) = stub_peer(Some(200), answer(&delta)).await;
         let (peers, view) = peers("b", "a", &addr);
@@ -645,28 +650,39 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        let (a, b) = (empty(), named("b"));
+        let (tenant_a, tenant_b) = (empty(), named("b"));
         // Opened before the copies below.
-        cache
-            .tenants
-            .write()
-            .expect("tenants")
-            .insert(b.clone(), Arc::new(TenantCache::new(64, now - 200_000)));
-        assert_eq!(cache.tenants_in_use(), vec![a.clone(), b.clone()]);
+        cache.tenants.write().expect("tenants").insert(
+            tenant_b.clone(),
+            Arc::new(TenantCache::new(64, now - 200_000)),
+        );
+        assert_eq!(
+            cache.tenants_in_use(),
+            vec![tenant_a.clone(), tenant_b.clone()]
+        );
         warm(&cache, &[full(now - 121_000), full(now - 10_000)]);
-        let generations = |c: &LabelCache| (c.header_for_test(&a).0, c.header_for_test(&b).0);
+        let generations = |labels_of: &LabelCache| {
+            (
+                labels_of.header_for_test(&tenant_a).0,
+                labels_of.header_for_test(&tenant_b).0,
+            )
+        };
         assert_eq!(generations(&cache), (1, 1), "both warm by copy");
 
         cache.tick_with_view(now_unix_ms(), &view).await;
         let requests = ch.requests();
         assert!(!requests.is_empty(), "a's feed was sent");
-        for r in &requests {
-            assert!(r.contains("FROM metric_landing"), "a feed: {r}");
-            assert!(!r.contains("'b'"), "only a's: {r}");
+        for request in &requests {
+            assert!(request.contains("FROM metric_landing"), "a feed: {request}");
+            assert!(!request.contains("'b'"), "only a's: {request}");
         }
         assert_eq!(asked.load(Ordering::SeqCst), 1, "then the call");
         assert_eq!(generations(&cache), (2, 2), "both copies commit");
-        assert_eq!(cache.header_for_test(&a).2, w, "a recovers from the copy");
+        assert_eq!(
+            cache.header_for_test(&tenant_a).2,
+            watermark,
+            "a recovers from the copy"
+        );
 
         let seen = ch.answered();
         cache.tick_with_view(now_unix_ms(), &view).await;
@@ -678,11 +694,11 @@ mod follow {
     async fn a_late_failure_still_lets_every_tenant_copy() {
         let now = now_unix_ms();
         let ch = StubServer::start(Mode::Silent);
-        let w = now - 1_000;
-        let hour = w.div_euclid(H) * H;
+        let watermark = now - 1_000;
+        let hour = watermark.div_euclid(HOUR_MS) * HOUR_MS;
         let delta = vec![
-            section(DELTA, 2, w, vec![series(7, hour)]),
-            section(DELTA, 2, w, vec![series(8, hour)]),
+            section(DELTA, 2, watermark, vec![series(7, hour)]),
+            section(DELTA, 2, watermark, vec![series(8, hour)]),
         ];
         let (addr, asked) = stub_peer(Some(200), answer(&delta)).await;
         let (peers, view) = peers("b", "a", &addr);
@@ -694,12 +710,11 @@ mod follow {
             Duration::from_secs(3),
         )
         .await;
-        let (a, b) = (empty(), named("b"));
-        cache
-            .tenants
-            .write()
-            .expect("tenants")
-            .insert(b.clone(), Arc::new(TenantCache::new(64, now - 200_000)));
+        let (tenant_a, tenant_b) = (empty(), named("b"));
+        cache.tenants.write().expect("tenants").insert(
+            tenant_b.clone(),
+            Arc::new(TenantCache::new(64, now - 200_000)),
+        );
         warm(&cache, &[full(now - 4_100), full(now - 3_500)]);
         let failures = cache.metrics.snapshot().refresh_failures_total;
         cache.tick_with_view(now_unix_ms(), &view).await;
@@ -709,8 +724,8 @@ mod follow {
             "one failed pass each"
         );
         assert_eq!(asked.load(Ordering::SeqCst), 1, "the call was sent");
-        assert_eq!(cache.header_for_test(&a).0, 2, "a's copy committed");
-        assert_eq!(cache.header_for_test(&b).0, 2, "b's copy committed");
+        assert_eq!(cache.header_for_test(&tenant_a).0, 2, "a's copy committed");
+        assert_eq!(cache.header_for_test(&tenant_b).0, 2, "b's copy committed");
     }
 
     /// **U15.**
@@ -728,8 +743,8 @@ mod follow {
         )
         .await;
         let before = now_unix_ms();
-        let t = named("t");
-        let slot = cache.tenant_cache(&t);
+        let tenant = named("t");
+        let slot = cache.tenant_cache(&tenant);
         let after = now_unix_ms();
         assert!(
             (before..=after).contains(&slot.opened_ms),
@@ -739,12 +754,12 @@ mod follow {
         assert_eq!(cache.next_own_at(&slot, false), slot.opened_ms + 120_000);
         let req = decode_request(&encode_request(&LabelsRequest {
             window_ms: 3_600_000,
-            tenants: vec![request_of(&slot, &t, "a")],
+            tenants: vec![request_of(&slot, &tenant, "a")],
         }))
         .expect("a request")
         .tenants;
         assert_eq!(req.len(), 1);
-        assert_eq!(req[0].tenant, t);
+        assert_eq!(req[0].tenant, tenant);
         assert_eq!(req[0].watermark_ms, slot.opened_ms);
     }
 
@@ -781,11 +796,11 @@ mod follow {
 
     /// A source over `ch` with TTL 60 s and window 24 h, its empty tenant
     /// warm from a pass that started at `w`.
-    async fn source_at(ch: &StubServer, w: i64) -> Arc<LabelCache> {
+    async fn source_at(ch: &StubServer, watermark: i64) -> Arc<LabelCache> {
         let mut config = cache_config();
         config.window_ms = DAY;
         let cache = Arc::new(LabelCache::new(stub_client(&[ch]).await, config));
-        cache.warm_for_test(&empty(), w);
+        cache.warm_for_test(&empty(), watermark);
         cache
     }
 
@@ -853,16 +868,16 @@ mod follow {
             cache.pass_for_cold_askers(&req).await;
             let requests = ch.requests();
             assert_eq!(requests.len(), feeds, "{what}: {requests:?}");
-            for r in &requests {
+            for request in &requests {
                 assert!(
-                    r.starts_with("SELECT fingerprint, metric_name, unix_milli"),
-                    "{what}: a feed: {r}"
+                    request.starts_with("SELECT fingerprint, metric_name, unix_milli"),
+                    "{what}: a feed: {request}"
                 );
             }
-            let s = section_for(&cache, &req);
-            assert_eq!(s.status, status, "{what}");
+            let copied = section_for(&cache, &req);
+            assert_eq!(copied.status, status, "{what}");
             if status == FULL {
-                assert!(s.header.expect("a header").watermark_ms >= now - 1_000);
+                assert!(copied.header.expect("a header").watermark_ms >= now - 1_000);
                 // Asked again, the pass just run already covers the
                 // asker: no further statement, and the same full copy.
                 cache.pass_for_cold_askers(&req).await;

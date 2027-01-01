@@ -297,13 +297,13 @@ pub fn encode_entry(entry: &Entry) -> Vec<u8> {
                 for (at_ms, value) in points {
                     put_i64(&mut out, *at_ms);
                     match value {
-                        HistOrFloat::Float(x) => {
+                        HistOrFloat::Float(number) => {
                             out.push(TAG_FLOAT);
-                            put_u64(&mut out, x.to_bits());
+                            put_u64(&mut out, number.to_bits());
                         }
-                        HistOrFloat::Hist(h) => {
+                        HistOrFloat::Hist(histogram) => {
                             out.push(TAG_HIST);
-                            put_hist(&mut out, h);
+                            put_hist(&mut out, histogram);
                         }
                     }
                 }
