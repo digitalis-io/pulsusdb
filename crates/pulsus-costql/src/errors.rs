@@ -29,7 +29,7 @@ pub enum CostError {
     #[error("part {0} is held with another SHA-256")]
     OtherPart(u64),
     /// Of the parts that a commit misses, `numbers` are the first ones.
-    #[error("parts are missing")]
+    #[error("{count} of {of} parts are missing")]
     PartsMissing {
         numbers: Vec<u64>,
         count: u64,
@@ -106,7 +106,10 @@ impl CostError {
 
     /// The missing parts that the answer lists beside its text.
     pub fn missing_parts(&self) -> Option<&[u64]> {
-        None
+        match self {
+            CostError::PartsMissing { numbers, .. } => Some(numbers),
+            _ => None,
+        }
     }
 
     /// The text a client reads.

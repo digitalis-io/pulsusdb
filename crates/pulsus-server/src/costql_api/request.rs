@@ -1,11 +1,12 @@
 //! What every cost handler starts from, and how each refusal is answered.
 
-use axum::RequestPartsExt;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, MatchedPath, RawPathParams, Request};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use axum::{Json, RequestPartsExt};
+use serde::Serialize;
 
 use pulsus_catalogue::claim::{CatalogueTables, ClaimError};
 use pulsus_clickhouse::ChClient;
@@ -137,6 +138,16 @@ pub(super) fn http_status(status: u16) -> StatusCode {
     StatusCode::from_u16(status).expect("only HTTP statuses are decided on")
 }
 
+/// The PromQL error envelope with the parts that a commit misses.
+#[derive(Serialize)]
+struct PartsMissing<'a> {
+    status: &'static str,
+    #[serde(rename = "errorType")]
+    error_type: &'static str,
+    error: String,
+    missing_parts: &'a [u64],
+}
+
 /// A refusal as a response: the PromQL error envelope.
 pub(super) struct Refused(CostError);
 
@@ -152,6 +163,18 @@ impl IntoResponse for Refused {
             tracing::error!(table, key, "two cost registrations stand under one key");
         }
         let answer = self.0.answer();
-        prom_api::envelope_response(http_status(answer.status), answer.error_type, self.0.text())
+        let status = http_status(answer.status);
+        match self.0.missing_parts() {
+            None => prom_api::envelope_response(status, answer.error_type, self.0.text()),
+            Some(missing_parts) => {
+                let body = PartsMissing {
+                    status: "error",
+                    error_type: answer.error_type,
+                    error: self.0.text(),
+                    missing_parts,
+                };
+                (status, Json(body)).into_response()
+            }
+        }
     }
 }

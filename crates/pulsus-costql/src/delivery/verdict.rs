@@ -20,8 +20,31 @@ impl Verdict {
     /// `hash` is that of all digests; `None` is answered when it is needed
     /// and not given.
     pub fn of(delivery: &Delivery, parts: &[HeldPart], hash: Option<&str>) -> Option<Verdict> {
-        let _ = (delivery, parts, hash);
-        Some(Verdict::Validated)
+        if parts.iter().any(HeldPart::is_faulty) {
+            return Some(Verdict::Failed(Vec::new()));
+        }
+        let of_the_whole = |column: &str, check: &str| (0, column.to_owned(), check.to_owned());
+        let mut faults = Vec::new();
+        if hash? != delivery.content_hash {
+            faults.push(of_the_whole("", "content_hash"));
+        }
+        let sums = sums_of(parts);
+        for (i, sum) in delivery.sums.iter().enumerate() {
+            // A currency on one side alone is a difference, also at 0.
+            let of_each = |totals: &Totals| -> Vec<_> {
+                let currencies = totals.0.iter();
+                currencies
+                    .map(|(currency, sums)| (currency.clone(), sums[i]))
+                    .collect()
+            };
+            if of_each(&sums) != of_each(&delivery.control_totals) {
+                faults.push(of_the_whole(sum.column, "control_totals"));
+            }
+        }
+        Some(match faults.is_empty() {
+            true => Verdict::Validated,
+            false => Verdict::Failed(faults),
+        })
     }
 
     /// As the step that records it has it: its outcome and its faults.
@@ -103,21 +126,27 @@ impl HashOfParts {
     /// Whether `reading` had all digests of `wanted`. Only then is it kept,
     /// and the next part wanted.
     pub fn keep(&mut self, wanted: &WantedDigests, reading: Reading) -> bool {
-        let _ = (wanted, reading);
-        self.left.pop();
-        true
+        let is_whole =
+            reading.is_unbroken && reading.next_row == wanted.first_row + wanted.row_count;
+        if is_whole {
+            self.hasher = reading.hasher;
+            self.left.pop();
+        }
+        is_whole
     }
 
     /// The hash of all that was kept.
     pub fn finish(self) -> String {
-        String::new()
+        format!("{:x}", self.hasher.finalize())
     }
 }
 
 impl Reading {
     /// Takes the digests of the lines from `first_row` on, 32 bytes each.
     pub fn take(&mut self, first_row: u64, digests: &[u8]) {
-        let _ = (first_row, digests);
+        self.is_unbroken &= first_row == self.next_row && digests.len().is_multiple_of(32);
+        self.next_row += digests.len() as u64 / 32;
+        self.hasher.update(digests);
     }
 }
 

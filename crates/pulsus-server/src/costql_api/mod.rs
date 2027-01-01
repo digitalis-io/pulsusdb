@@ -36,7 +36,11 @@ pub(crate) fn router() -> Router<AppState> {
             post(imports::create),
         )
         .route("/api/v1/cost/imports/{import_id}", get(imports::show))
-        .layer(Extension(Arc::new(Checks)))
+        .route(
+            "/api/v1/cost/imports/{import_id}/commit",
+            post(imports::commit),
+        )
+        .layer(Extension(Arc::new(Checks::default())))
 }
 
 /// The one cost route without a request deadline: a part may take longer to

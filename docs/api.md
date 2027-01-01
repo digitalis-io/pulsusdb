@@ -2673,7 +2673,7 @@ Keyword resolution. The reference resolves keywords at **lex** time, so a keywor
 
 ## 11. Cost API (CostQL)
 
-Issue #1043. A bill source is registered with the files it will deliver, and listed; a bill is created as an import and sent in parts. Its lines are checked and stored where no query sees them: finishing an import, publishing it and querying it are not built yet.
+Issue #1043. A bill source is registered with the files it will deliver, and listed; a bill is created as an import, sent in parts, committed and checked. Its lines are stored where no query sees them: publishing a bill and querying it are not built yet.
 
 ```
 POST /api/v1/cost/sources                                          register a source
@@ -2681,6 +2681,7 @@ GET  /api/v1/cost/sources                                          list the tena
 PUT  /api/v1/cost/sources/{source_id}/manifests/{mapping_version}  register a manifest
 POST /api/v1/cost/sources/{source_id}/imports                      create an import
 PUT  /api/v1/cost/imports/{import_id}/parts/{part}                 send a part of it
+POST /api/v1/cost/imports/{import_id}/commit                       say that it is whole
 GET  /api/v1/cost/imports/{import_id}                              see how it stands
 ```
 
@@ -2704,7 +2705,7 @@ After the loss of a ClickHouse server these routes can for a time answer from an
 | Field | | Rule |
 |---|---|---|
 | `source_id` | required | 1 to 150 letters, digits, `_`, `.` or `-` |
-| `account_scope` | required | a list of one or more non-empty texts, none twice |
+| `account_scope` | required | a list of one or more non-empty texts, none twice: the billing accounts whose bills the source sends, spelled as `BillingAccountId` spells them. A line of another account is a fault |
 | `expected_coverage` | required | exactly `datasets`, by §11.3's rule, and `within_hours`, a whole number from 1 to 8760: how long after an hour its charges are expected |
 | `currency_exponents` | optional | the decimals of a consumption currency: an object of one or more currencies, each with a whole number from 0 to 12 |
 | `retention_class`, `failure_notifications`, `filter` | refused | not accepted yet |
@@ -2724,7 +2725,7 @@ After the loss of a ClickHouse server these routes can for a time answer from an
               "health": {"import_state": "none", "last_publication_at": null}}]}
 ```
 
-The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.6), `none` without one; a validation and a refused create do not count. `last_publication_at` is `null` until bills can be published.
+The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.7), `none` without one; a validation and a refused create do not count. `last_publication_at` is `null` until bills can be published.
 
 ### 11.3 `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`
 
@@ -2743,7 +2744,8 @@ A manifest says what the source's files hold.
 | `scope_keys` | optional | a list of non-empty texts, none twice: a name for each element of a delivery's scope, in order |
 | `unsupplied` | optional | the lines on which the provider leaves a column without a value, below |
 | `resource_id` | optional | how far a resource's identifier reaches: `{"unique": true}`, or `{"within": […]}` with one or more of `BillingAccountId`, `SubAccountId`, `RegionId`, `AvailabilityZone`, in this order |
-| `dataset_instance`, `columns`, `extensions`, `delivery_mechanism`, `time`, `financial_evidence`, `resources`, `features`, `conditions`, `quantity_tiers` | refused | not accepted yet |
+| `conditions` | optional | a list of condition IDs of FOCUS 1.5, none twice, and only with `focus_version` `1.5`: what holds for the provider, below |
+| `dataset_instance`, `columns`, `extensions`, `delivery_mechanism`, `time`, `financial_evidence`, `resources`, `features`, `quantity_tiers` | refused | not accepted yet |
 | any other | refused | `<name>: unknown field` |
 
 `unsupplied` is a list of `{"column": …, "rows": [[condition, …], …]}`. `column` is `ListCost`, `ContractedCost`, `ServiceName`, `ServiceProviderName` or `InvoiceIssuerName`, each at most once. A line is meant when every condition of one list in `rows` holds. A condition's `column` is a text column of Cost and Usage in the manifest's FOCUS version, or a name that begins `x_`, and its `is` takes:
@@ -2753,6 +2755,8 @@ A manifest says what the source's files hold.
 | `=`, `!=` | one more field: `value`, a text, or `other_column`, a column by the same rule |
 | `in` | one more field: `values`, one or more texts |
 | `null`, `not null` | no other field |
+
+FOCUS 1.5 asks for some columns only under conditions, as for `PrincipalId` under `IncludesRequesterAttribution`. A column whose level is Conditional has to be in every file when all its conditions are declared; `ResourceType` alone has two, `IncludesProvisionedResources` and `IncludesResourceTypeAssignment`. Without the declaration it may be left out, and a Recommended column may always be.
 
 `201` with `{"mapping_version":1}` for the source's first manifest or a version above its newest; `200` with the same body for the newest again; `409` for the newest with other content and for a version below it. Two higher versions sent at the same moment may both be registered.
 
@@ -2792,7 +2796,7 @@ A line's digest is the SHA-256 of its text, which is the RFC 8785 array of its v
 
 | The create | Answer |
 |---|---|
-| A delivery ID new to the source | `201`, the import (§11.6), `receiving` |
+| A delivery ID new to the source | `201`, the import (§11.7), `receiving` |
 | The same, under a mapping version below the source's newest | `409`, the import, `quarantined`, `reason` `stale_sequence`. It takes no part |
 | A delivery ID the source holds, with the same `content_hash` | `200`, the import as it stands: its own `rows_per_part` and the parts it holds. This is how a sender goes on after a stop |
 | The same, with another `content_hash` | `409`, an import answer with `import_id` `null` and `reason` `sequence_conflict`. The import that is held stands |
@@ -2804,7 +2808,7 @@ A validation is the same import again when its source, dataset, scope, sequence,
 
 The body is one Parquet file, uncompressed or compressed with Snappy, of at most 2 GiB. `X-Pulsus-Part-SHA256` is its SHA-256 as 64 lowercase hex digits. Part `n` holds the lines (`n` − 1) × `rows_per_part` + 1 to `n` × `rows_per_part`, the last part those that are left.
 
-`200` with `{"part":1}` when the part is held, now or already. **That says the bytes arrived, not that the lines are good**: a part with a fault is held too, and the import names the fault, since the same bytes sent again would have it again. `409` when the part is held with another SHA-256: a part with a fault cannot be replaced, and the corrected bill is sent as a new delivery.
+`200` with `{"part":1}` when the part is held, now or already. **That says the bytes arrived, not that the lines are good**: a part with a fault is held too, and the import names the fault at once, since the same bytes sent again would have it again. `409` when the part is held with another SHA-256: a part with a fault cannot be replaced, and the corrected bill is sent as a new delivery.
 
 | A column of the file | |
 |---|---|
@@ -2818,7 +2822,14 @@ Each fault has a `check`. `row_ordinal` is the line's number in the whole delive
 |---|---|
 | `format` | not a Parquet file, cut short, with other lines than its footer says, compressed in another way, or text that is not UTF-8. The file is read no further |
 | `unknown_column`, `repeated_column`, `column_type` | a column that is none of the above, a name twice, or another type |
-| `missing_column`, `not_null` | `BillingPeriodStart` or `ChargePeriodStart` is not in the file, or null on a line |
+| `missing_column` | a Mandatory column of the FOCUS version is not in the file |
+| `conditional_column` | 1.5: a column that the manifest's `conditions` ask for is not in the file |
+| `not_null` | a Mandatory column that may not be null is null. `ServiceName`, `ServiceProviderName` (before FOCUS 1.3 `ProviderName`) and `InvoiceIssuerName` may be on the lines that the manifest's `unsupplied` names for them. For `ListCost` and `ContractedCost` that list is about a delivered 0, and a null stays a fault |
+| `account_scope` | `BillingAccountId` is none of the source's `account_scope` |
+| `json_shape` | 1.5: a JSON column's value is not JSON, `RequesterDetails` is not a list of objects that each have `key` and `value`, or `SkuPriceDetails` is not an object |
+| `allowed_value` | 1.5: in `SkuPriceDetails`, `TokenDirection` is not `Input` or `Output`, or `TokenCacheAction` is not `Uncached`, `Read`, `Write` or `Other`. Both may be left out |
+| `allocated_service` | 1.5: `AllocatedMethodId` has a value and `AllocatedServiceName` has none |
+| `commitment_billed` | `CommitmentDiscountStatus` is `Used` or `Unused` and `BilledCost` is not 0 |
 | `PRECISION_LOSS` | a decimal with more than 26 whole digits or a digit past the 12th place, or a time with a part of a second |
 | `time_range` | a time before 1970-01-01T00:00:00Z or after 2106-02-07T06:28:15Z |
 | `row_count` | another number of lines than this part has |
@@ -2826,24 +2837,48 @@ Each fault has a `check`. `row_ordinal` is the line's number in the whole delive
 
 This route has no request deadline, since a body may take longer than that to arrive. It answers `503` instead when no byte came for 60 s, when the body is not whole an hour after the request began, and when the part is not stored 110 s after its last byte. What the disk takes counts in both. After any `503` the same part may be sent again. `PULSUS_COST_TENANT_PARTS` and `PULSUS_COST_SPOOL_BYTES` ([configuration.md §5](configuration.md)) say how many parts may be under way.
 
-### 11.6 `GET /api/v1/cost/imports/{import_id}`
+### 11.6 `POST /api/v1/cost/imports/{import_id}/commit`
+
+Says that every part has been sent. It takes no body.
+
+`202` with the import (§11.7), `committed`, once every part from 1 to `part_count` is held, with faults or without; a delivery without lines has no parts and is committed at once. The check then begins beside the request, and the `GET` shows its verdict. The same again is `202` with the import as it stands.
+
+`409` while a part is missing. The import still takes parts:
+
+```json
+{"status": "error", "errorType": "conflict", "error": "2 of 3 parts are missing", "missing_parts": [2, 3]}
+```
+
+`missing_parts` has the first 1,000. An import that is quarantined or has expired is `409` too (§11.8).
+
+| `check` | Fault of the delivery as a whole |
+|---|---|
+| `content_hash` | the SHA-256 of all line digests is not the create's `content_hash` |
+| `control_totals` | the lines have a currency that the create does not name, or the other way round, or a sum differs; `column` is `BilledCost`, `EffectiveCost`, or one fault for each. The sums are compared to the 12th place |
+
+These two are looked at only when no part has a fault. A verdict is final: a bill that `failed` is mended and sent as a new delivery. Four checks run at a time in one PulsusDB, three of them for one tenant; where no place is free the import stays `committed`, and a later commit, `GET` or repeated create begins its check. So a sender asks again until the state changes.
+
+### 11.7 `GET /api/v1/cost/imports/{import_id}`
 
 ```json
 {"import_id": "40c89f1246805bcf90c313cc3fb2e958-1", "state": "receiving", "rows_per_part": 1000000,
  "parts_held": [1], "reason": null, "active_sequence": null,
- "failures": [{"row_ordinal": 2, "column": "BilledCost", "check": "PRECISION_LOSS"}],
+ "failures": [{"part": 1, "row_ordinal": 2, "column": "BilledCost", "check": "PRECISION_LOSS"}],
  "failures_total": 1, "replay_eligible": false, "control_totals": null}
 ```
 
-Always these ten fields. `failures` names at most 1,000 faults of each part, `failures_total` counts all. `active_sequence`, `replay_eligible` and `control_totals` do not change yet.
+Always these ten fields. `failures` names at most 1,000 faults of each part, then those of the delivery as a whole, whose `part` is `null`; `failures_total` counts all. `control_totals` has the sums of the delivered lines once the import is checked and none of its parts has a fault, as `{"USD": {"billed": "11.691500000000", "effective": "18.891500000000"}}`, also when it `failed`, so that they can be compared with the declared ones; otherwise `null`. `active_sequence` and `replay_eligible` do not change yet.
 
 | `state` | `reason` | |
 |---|---|---|
 | `receiving` | `null` | it takes parts |
+| `committed` | `null` | it has all its parts and has not been checked yet |
+| `validated` | `null` | no fault was found |
+| `failed` | `checks` | `failures` says why |
 | `quarantined` | `stale_sequence` | its manifest was not the source's newest at the create |
 | `failed` | `expired` | 60 days have passed since its create. Its parts are dropped, and the same delivery may be created again |
 
-### 11.7 Errors
+### 11.8 Errors
 
 `{"status":"error","errorType":"...","error":"..."}`, §3's envelope, except in the first two rows and for `X-Pulsus-Explain: only`, which answer as on every other route. The first that applies is the answer.
 
@@ -2866,11 +2901,13 @@ A part is refused in this order, after the first three rows above:
 |---|---|---|---|
 | `X-Pulsus-Part-SHA256` absent, given twice or against its rule | `400` | `bad_data` | `X-Pulsus-Part-SHA256: must be 64 lowercase hex digits` |
 | The database was built without CostQL's settings | `503` | `unavailable` | as above |
-| An import the tenant does not have; also for the `GET` | `404` | `not_found` | `no import 40c8…-1` |
+| An import the tenant does not have; also for the commit and the `GET` | `404` | `not_found` | `no import 40c8…-1` |
 | A part the import does not have | `400` | `bad_data` | `part: must be 1 to 3`, or `part: this import has no parts` |
-| The import takes no parts | `409` | `conflict` | `VERSION_CONFLICT: import 40c8…-1 is quarantined`, or `… has expired; create it again` |
+| The import takes no parts; also for the commit | `409` | `conflict` | `VERSION_CONFLICT: import 40c8…-1 is quarantined`, or `… has expired; create it again` |
 | A body over 2 GiB | `413` | `bad_data` | `the part is over 2147483648 bytes; send fewer rows per part` |
 | Too many parts under way, no disk space for the part, or the part did not arrive in time | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 | The body's SHA-256 is not the header's | `400` | `bad_data` | `X-Pulsus-Part-SHA256: the body's SHA-256 is <hex>` |
 | The part is held with other content | `409` | `conflict` | `IDEMPOTENCY_CONFLICT: part 1 is held with another SHA-256` |
 | ClickHouse did not store the part, or not in time | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
+
+After a commit, a part that is held is answered as before: `200` with the same SHA-256, `409` with another. A commit is also `409` `conflict` while parts are missing (§11.6).

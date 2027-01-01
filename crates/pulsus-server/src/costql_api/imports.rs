@@ -16,13 +16,14 @@ use pulsus_catalogue::claim::{self, Standing};
 use pulsus_costql::bill;
 use pulsus_costql::catalogue::newest_manifest;
 use pulsus_costql::delivery::answer::{
-    CreateImport, PART_SHA256, Registered, create_import, created_status, may_send_part,
-    part_sha256,
+    CommitImport, CreateImport, PART_SHA256, Registered, commit_import, create_import,
+    created_status, may_send_part, part_sha256,
 };
 use pulsus_costql::delivery::catalogue::{
-    Attempt, HeldPart, ImportRow, expire_if_due, import_attempts, new_batch_id, parts_held,
+    Attempt, HeldPart, ImportRow, Step, expire_if_due, import_attempts, new_batch_id, parts_held,
+    take_step,
 };
-use pulsus_costql::delivery::import::ImportView;
+use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED, ImportView};
 use pulsus_costql::delivery::{Delivery, ImportId};
 use pulsus_costql::errors::CostError;
 use pulsus_write::ingest::costql::{ArrivingPart, Checks, Committed, Destination, Intake};
@@ -63,6 +64,32 @@ pub(super) async fn show(
     let (id, attempt) = imports.named(caller.path("import_id")).await?;
     let view = imports.stands(&checks, id, attempt).await?;
     Ok(Json(view).into_response())
+}
+
+/// `POST /api/v1/cost/imports/{import_id}/commit`.
+pub(super) async fn commit(
+    State(state): State<AppState>,
+    Extension(checks): Extension<Arc<Checks>>,
+    caller: CostCaller,
+) -> Result<Response, Refused> {
+    let imports = Imports {
+        storage: storage(&state).await?,
+        tenant: caller.tenant.as_str().to_owned(),
+    };
+    let (id, mut attempt) = imports.named(caller.path("import_id")).await?;
+    let delivery = stored_delivery(&attempt)?;
+    let mut held: Option<Vec<HeldPart>> = None;
+    loop {
+        match commit_import(&id, attempt.state(), &delivery, held.as_deref())? {
+            CommitImport::ReadParts => {
+                held = Some(imports.parts(&id, &attempt, &delivery).await?);
+            }
+            CommitImport::Claim => imports.commit(&id, &mut attempt).await?,
+            CommitImport::Stands => break,
+        }
+    }
+    let view = imports.shown(&checks, id, attempt, delivery, held.unwrap_or_default());
+    Ok((StatusCode::ACCEPTED, Json(view)).into_response())
 }
 
 /// `PUT /api/v1/cost/imports/{import_id}/parts/{part}`.
@@ -215,6 +242,18 @@ impl Imports {
     async fn expire(&self, identity: &str, attempt: &mut Attempt) -> Result<(), CostError> {
         let Storage { client, tables } = &self.storage;
         expire_if_due(client, tables, &self.tenant, identity, attempt, now_ms()).await?;
+        Ok(())
+    }
+
+    async fn commit(&self, id: &ImportId, attempt: &mut Attempt) -> Result<(), CostError> {
+        let Storage { client, tables } = &self.storage;
+        let step = Step {
+            number: COMMIT_STEP,
+            outcome: COMMITTED.to_owned(),
+            faults: Vec::new(),
+        };
+        let (tenant, identity) = (&self.tenant, &id.identity);
+        take_step(client, tables, tenant, identity, attempt, step, now_ms()).await?;
         Ok(())
     }
 

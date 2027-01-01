@@ -229,7 +229,16 @@ file ──► 1,024 lines at a time: check, digest, sum, encode        one thre
 all stored ──► claim the part's row in cost_import_parts
 ```
 
-The lines are stored under a batch ID made for this try, and the part's row names it. So a try that is cut short leaves lines that no row names, which never count, and the part is sent again under a batch of its own. A part that arrived as it was sent but is wrong is held too: its row has the faults and no batch. An import's state is read from its rows and nowhere written: `cost_import_steps` holds one claimed row a step, and its first says that the import has expired. **No read returns a claimed row before every server that answers holds it**, so no answer names a state that another server may not know yet.
+The lines are stored under a batch ID made for this try, and the part's row names it. So a try that is cut short leaves lines that no row names, which never count, and the part is sent again under a batch of its own. A part that arrived as it was sent but is wrong is held too: its row has the faults and no batch. An import's state is read from its rows and nowhere written: `cost_import_steps` holds one claimed row a step, the first the commit or the expiry, the second the verdict. **No read returns a claimed row before every server that answers holds it**, so no answer names a state that another server may not know yet. A server that answers alone may lack a row altogether, so a read also looks for gaps: among the steps, and from the commit on among the parts (`complete` in `crates/pulsus-costql/src/delivery/catalogue.rs`).
+
+**A commit starts the check, and does not wait for it** (`crates/pulsus-write/src/ingest/costql/checking.rs`). It compares the SHA-256 of all digests and the sums of the parts with what the create declared, and claims step 2 with the verdict. The digests are read one row at a time, so the size of a bill does not matter to memory; no line is read again. Where a part has a fault the verdict is there without reading anything.
+
+| | |
+|---|---|
+| How many at a time | Four in one PulsusDB, three of them for one tenant. There is no queue: where no place is free the import stays `committed` |
+| What starts one again | The next commit, `GET` or repeated create of an import that is committed and has no verdict, on any server. So a PulsusDB that stops in the middle of a check loses nothing |
+| Two servers at once | Both compute the same, and the claim keeps one |
+| Digests that the asked server has not copied yet | Read again for 10 s, then the check ends without a verdict and says so in the log. They are never a fault of the sender |
 
 ## 4. Ingestion pipeline (writer)
 

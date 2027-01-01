@@ -3,7 +3,7 @@
 
 use super::catalogue::{Attempt, HeldPart};
 use super::import::{ImportState, STALE_SEQUENCE};
-use super::{Delivery, ImportId, ManifestTerms, PartRows, is_hex};
+use super::{Delivery, ImportId, ManifestTerms, PartRows, are_all_parts, is_hex};
 use crate::errors::CostError;
 use crate::fields::Refusal;
 
@@ -151,8 +151,37 @@ pub fn commit_import(
     delivery: &Delivery,
     held: Option<&[HeldPart]>,
 ) -> Result<CommitImport, CostError> {
-    let _ = (id, state, delivery, held);
-    Ok(CommitImport::Stands)
+    may_go_on(id, state)?;
+    let Some(held) = held else {
+        return Ok(CommitImport::ReadParts);
+    };
+    if state != ImportState::Receiving {
+        return Ok(CommitImport::Stands);
+    }
+    let numbers = held.iter().map(|held| held.part);
+    if are_all_parts(numbers.clone(), delivery.part_count) {
+        return Ok(CommitImport::Claim);
+    }
+    Err(CostError::PartsMissing {
+        count: delivery.part_count - held.len() as u64,
+        numbers: missing(numbers, delivery.part_count),
+        of: delivery.part_count,
+    })
+}
+
+/// How many missing parts a commit is told the numbers of.
+const MISSING_NAMED: usize = 1000;
+
+/// The first numbers up to `part_count` that are not in `held`, from the
+/// gaps between those that are.
+fn missing(held: impl Iterator<Item = u64>, part_count: u64) -> Vec<u64> {
+    let mut from = 1;
+    let gaps = held.chain([part_count + 1]).flat_map(|held| {
+        let gap = from..held;
+        from = held + 1;
+        gap
+    });
+    gaps.take(MISSING_NAMED).collect()
 }
 
 /// What to do with a part whose body has arrived.
