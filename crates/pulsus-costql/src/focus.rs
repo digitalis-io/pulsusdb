@@ -133,7 +133,7 @@ fn read_line(line: &'static str) -> Option<((Version, Dataset), Column)> {
         kind: named(&Kind::ALL, cells.next()?)?,
         level: named(&Level::ALL, cells.next()?)?,
         nullable: named(&[(true, "True"), (false, "False")], cells.next()?)?,
-        conditions: Vec::new(),
+        conditions: cells.next()?.split_terminator(',').collect(),
     };
     cells.next().is_none().then_some((key, column))
 }
@@ -160,25 +160,43 @@ pub fn column(version: Version, dataset: Dataset, name: &str) -> Option<&'static
         .map(|found| &columns[found])
 }
 
+const CONDITIONS: &str = include_str!("focus/conditions.tsv");
+const ALLOWED_VALUES: &str = include_str!("focus/allowed_values.tsv");
+
+/// The lines of a table that belong to `version`, without it.
+fn of_version(table: &'static str, version: Version) -> impl Iterator<Item = &'static str> {
+    table
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter_map(move |(of, rest)| (of == version.name()).then_some(rest))
+}
+
 /// The IDs of the operating model conditions that `version` names.
 pub fn conditions(version: Version) -> impl Iterator<Item = &'static str> {
-    let _ = version;
-    std::iter::empty()
+    of_version(CONDITIONS, version)
 }
 
 /// The properties of `SkuPriceDetails` of which `version` lists the values,
 /// each with those values in byte order.
 pub fn allowed_values(version: Version) -> BTreeMap<&'static str, Vec<&'static str>> {
-    let _ = version;
-    BTreeMap::new()
+    let mut of_property: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (property, value) in
+        of_version(ALLOWED_VALUES, version).filter_map(|line| line.split_once('\t'))
+    {
+        of_property.entry(property).or_default().push(value);
+    }
+    of_property
 }
 
 /// The columns of Cost and Usage that a source with the conditions
 /// `declared` has to deliver beside the Mandatory ones: the Conditional ones
 /// of which every condition is declared.
 pub fn wanted(version: Version, declared: &[String]) -> impl Iterator<Item = &'static Column> {
-    let _ = (version, declared);
-    std::iter::empty()
+    let is_declared = |id: &&str| declared.iter().any(|one| one == id);
+    columns(version, Dataset::CostAndUsage)
+        .iter()
+        .filter(|column| column.level == Level::Conditional && !column.conditions.is_empty())
+        .filter(move |column| column.conditions.iter().all(is_declared))
 }
 
 #[cfg(test)]

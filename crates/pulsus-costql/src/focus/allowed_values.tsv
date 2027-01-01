@@ -1,0 +1,6 @@
+1.5	TokenCacheAction	Other
+1.5	TokenCacheAction	Read
+1.5	TokenCacheAction	Uncached
+1.5	TokenCacheAction	Write
+1.5	TokenDirection	Input
+1.5	TokenDirection	Output

@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::delivery::correction_style;
 use crate::fields::{
     Field, NOT_YET, Object, Place, Refusal, SentFields, check_fields, checked_body, in_order,
-    list_of_texts, optional, refused, required, text_of, true_or_false, whole_number,
+    list_of_texts, optional, refused, required, text_of, texts_of, true_or_false, whole_number,
 };
 use crate::focus::{self, Dataset, Kind, Version};
 
@@ -54,7 +54,7 @@ const MANIFEST: &[Field] = &[
     refused("financial_evidence", NOT_YET),
     refused("resources", NOT_YET),
     refused("features", NOT_YET),
-    refused("conditions", NOT_YET),
+    optional("conditions", conditions),
     refused("quantity_tiers", NOT_YET),
 ];
 
@@ -79,7 +79,7 @@ impl Registration {
         let (object, sha256) = checked_body(REGISTRATION, body)?;
         Ok(Registration {
             source_id: text_of(&object, "source_id"),
-            account_scope: Vec::new(),
+            account_scope: texts_of(&object, "account_scope"),
             sha256,
             fields: in_order(REGISTRATION, &object),
         })
@@ -123,7 +123,7 @@ impl Manifest {
                 None => Vec::new(),
             },
             resource_id: object.get("resource_id").and_then(read_resource_id),
-            conditions: Vec::new(),
+            conditions: texts_of(&object, "conditions"),
             scope_keys: object
                 .get("scope_keys")
                 .and_then(Value::as_array)
@@ -273,6 +273,34 @@ fn focus_version(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
 fn declared_version(body: &Object) -> Result<Version, Refusal> {
     Version::parse(&text_of(body, "focus_version"))
         .ok_or_else(|| Refusal::new("focus_version", "is required"))
+}
+
+/// The conditions a source declares, in the version whose files it sends.
+fn conditions(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let version = declared_version(place.body)?;
+    let has_conditions = |version| focus::conditions(version).next().is_some();
+    if !has_conditions(version) {
+        let with = Version::ALL
+            .iter()
+            .filter(|(version, _)| has_conditions(*version));
+        let with: Vec<&str> = with.map(|(_, name)| *name).collect();
+        return place.refuse(format!("only with focus_version {}", with.join(", ")));
+    }
+    let Some(declared) = list_of_texts(value) else {
+        return place.refuse("must be a list of condition IDs");
+    };
+    for (i, id) in declared.iter().enumerate() {
+        if focus::conditions(version).all(|known| known != id) {
+            return place.refuse(format!(
+                "{id} is not a condition of FOCUS {}",
+                version.name()
+            ));
+        }
+        if declared[..i].contains(id) {
+            return place.refuse(format!("{id} is named twice"));
+        }
+    }
+    Ok(())
 }
 
 /// The fields that can name a resource identifier's reach, widest first.

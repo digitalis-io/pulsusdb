@@ -170,14 +170,21 @@ fn column_line(
 /// The allowed values of a JSON column's properties, one a line: version,
 /// property, value. They stand in quotes in the last cell of a property's row.
 fn value_lines(version: &str, text: &str) -> Vec<String> {
-    let _ = (version, text);
-    Vec::new()
+    let of_property = |line: &str| {
+        let (property, rest) = line.trim().strip_prefix('|')?.split_once('|')?;
+        let (_, values) = rest.split_once("Allowed values:")?;
+        let values = values.split('"').skip(1).step_by(2);
+        let line = |value| format!("{version}\t{}\t{value}\n", property.trim());
+        Some(values.map(line).collect::<Vec<_>>())
+    };
+    text.lines().filter_map(of_property).flatten().collect()
 }
 
 /// The texts of the links `[text](target)` in `cell`.
 fn linked(cell: &str) -> impl Iterator<Item = &str> {
-    let _ = cell;
-    std::iter::empty()
+    cell.split('[')
+        .skip(1)
+        .filter_map(|link| link.split_once("](").map(|(text, _)| text))
 }
 
 /// The first line of text under the heading `name`.
