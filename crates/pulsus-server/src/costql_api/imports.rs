@@ -16,14 +16,14 @@ use pulsus_catalogue::claim::{self, Standing};
 use pulsus_costql::bill;
 use pulsus_costql::catalogue::newest_manifest;
 use pulsus_costql::delivery::answer::{
-    CommitImport, CreateImport, PART_SHA256, Registered, commit_import, create_import,
+    CommitImport, CreateImport, PART_SHA256, Registered, Sent, commit_import, create_import,
     created_status, may_send_part, part_sha256,
 };
 use pulsus_costql::delivery::catalogue::{
-    Attempt, HeldPart, ImportRow, Step, expire_if_due, import_attempts, new_batch_id, parts_held,
+    Attempt, HeldPart, ImportRow, expire_if_due, import_attempts, new_batch_id, parts_held,
     take_step,
 };
-use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED, ImportView};
+use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED, ImportView, Quarantine};
 use pulsus_costql::delivery::{Delivery, ImportId};
 use pulsus_costql::errors::CostError;
 use pulsus_write::ingest::costql::{ArrivingPart, Checks, Committed, Destination, Intake};
@@ -162,13 +162,20 @@ impl Imports {
         };
         let mut newest = self.attempts(&identity).await?.pop();
         let mut registered: Option<Registered> = None;
+        let created_at = now_ms();
+        let sent = Sent {
+            delivery: &delivery,
+            source_id,
+            identity: &identity,
+            created_at,
+        };
         loop {
             if let Some(newest) = &mut newest {
                 self.expire(&identity, newest).await?;
             }
-            match create_import(&delivery, source_id, newest.as_ref(), registered.as_ref())? {
+            match create_import(&sent, newest.as_ref(), registered.as_ref(), Some(&[]))? {
                 CreateImport::Conflict => {
-                    let view = ImportView::conflict(delivery.rows_per_part);
+                    let view = ImportView::conflict(delivery.rows_per_part, &[]);
                     return Ok((StatusCode::CONFLICT, view));
                 }
                 CreateImport::Again(held) => {
@@ -182,11 +189,13 @@ impl Imports {
                         newest_manifest(client, tables, &self.tenant, source_id, version).await?;
                     registered = Some(bill::registered(&found)?);
                 }
+                CreateImport::ReadScope => {}
                 CreateImport::Claim {
                     attempt,
-                    quarantine_reason,
+                    quarantine,
                     account_scope,
                 } => {
+                    let quarantine_reason = quarantine.map_or("", Quarantine::reason);
                     let row = ImportRow {
                         tenant_id: self.tenant.clone(),
                         identity: identity.clone(),
@@ -197,7 +206,7 @@ impl Imports {
                         quarantine_reason: quarantine_reason.to_owned(),
                         validate_only: delivery.validates.is_some(),
                         account_scope: account_scope.to_vec(),
-                        created_at: now_ms(),
+                        created_at,
                         claim_id: claim::new_claim_id()?,
                     };
                     match claim::claim(client, tables, row).await? {
@@ -247,11 +256,7 @@ impl Imports {
 
     async fn commit(&self, id: &ImportId, attempt: &mut Attempt) -> Result<(), CostError> {
         let Storage { client, tables } = &self.storage;
-        let step = Step {
-            number: COMMIT_STEP,
-            outcome: COMMITTED.to_owned(),
-            faults: Vec::new(),
-        };
+        let step = (COMMIT_STEP, COMMITTED, Vec::new());
         let (tenant, identity) = (&self.tenant, &id.identity);
         take_step(client, tables, tenant, identity, attempt, step, now_ms()).await?;
         Ok(())

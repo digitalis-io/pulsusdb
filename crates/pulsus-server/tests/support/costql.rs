@@ -248,6 +248,22 @@ impl Server {
         }
     }
 
+    /// The import once nothing more becomes of it by itself, which is waited
+    /// for 30 s.
+    pub fn ended(&self, tenant: &str, import: &str) -> Reply {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let reply = self.import(tenant, import);
+            let is_under_way = ["committed", "validated"]
+                .iter()
+                .any(|state| reply.body.contains(&format!(r#""state":"{state}""#)));
+            if !is_under_way || Instant::now() > deadline {
+                return reply;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     pub fn import(&self, tenant: &str, import: &str) -> Reply {
         let path = format!("{IMPORTS}/{import}");
         call(self.port, "GET", &path, &[("x-scope-orgid", tenant)], "")
@@ -301,7 +317,10 @@ pub fn source(source_id: &str, within_hours: u32) -> String {
     )
 }
 
-/// A delivery of `rows` lines, `per_part` a part.
+/// The sequence of [`delivery`], as an answer shows it.
+pub const SEQUENCE: &str = "[1,1794758400000000,4200]";
+
+/// A delivery of `rows` lines, `per_part` a part, for a scope of its own.
 pub fn delivery(
     delivery_id: &str,
     content_hash: &str,
@@ -311,7 +330,7 @@ pub fn delivery(
     serde_json::json!({
         "delivery_id": delivery_id,
         "dataset": "CostAndUsage",
-        "scope": ["A", "202611", "2026-11-15"],
+        "scope": ["A", "202611", delivery_id],
         "correction_style": "replacement",
         "sequence": [1, 1_794_758_400_000_000_u64, 4200],
         "mapping_version": 1,
@@ -350,6 +369,14 @@ pub fn view(
         r#"{{"import_id":{},"state":"{state}","rows_per_part":{per_part},"parts_held":[{parts_held}],"reason":{},"active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}}"#,
         text(import_id),
         text(reason),
+    )
+}
+
+/// `shown`, an import's answer, with this `active_sequence`.
+pub fn with_active(shown: &str, active: &str) -> String {
+    shown.replace(
+        r#""active_sequence":null"#,
+        &format!(r#""active_sequence":{active}"#),
     )
 }
 
@@ -451,6 +478,12 @@ impl Statements {
     /// The check of `import` is to have sent this many.
     pub fn of_check(&mut self, import: &str, statements: usize) {
         self.sent.insert(format!("check of {import}"), statements);
+    }
+
+    /// The publication of `import` is to have sent this many.
+    pub fn of_publication(&mut self, import: &str, statements: usize) {
+        let named = format!("publication of {import}");
+        self.sent.insert(named, statements);
     }
 
     /// `reply` has this status, and its request sent this many.

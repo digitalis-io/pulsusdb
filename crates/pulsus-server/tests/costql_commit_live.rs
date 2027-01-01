@@ -26,17 +26,19 @@ use serde_json::{Value, json};
 
 use costql::bill_lines::BillLines;
 use costql::{
-    OTHER5, PUSH5, Server, Statements, agent_file, agent_manifest, call, delivery, envelope,
-    import_of, manifest_path, source, sums, view, with, with_faults, with_sums,
+    OTHER5, PUSH5, SEQUENCE, Server, Statements, agent_file, agent_manifest, call, delivery,
+    envelope, import_of, manifest_path, source, sums, view, with, with_active, with_faults,
+    with_sums,
 };
 use costql_single::{
     DELIVERY, LINES, OF_T1, OF_T2, clickhouse_address, client, lines_held, of_import,
-    put_old_import, spawn, spawn_at, tables, value,
+    put_old_import, spawn, spawn_at, tables, value, wait_for_publication,
 };
 use live_db::ScopedDb;
 use lossy_proxy::{Fault, LossyProxy};
 
 const DIGESTS: &str = "read cost_import_digests";
+const EPOCH: &str = "read newest_epoch";
 
 macro_rules! skip_unless_live {
     () => {
@@ -114,6 +116,17 @@ impl Bill {
         let shown = view(Some(import), "validated", 1_000_000, &[1], None);
         with_sums(&shown, &self.sums())
     }
+
+    /// The answer for it once it is published.
+    fn published(&self, import: &str) -> String {
+        published(&self.validated(import), SEQUENCE)
+    }
+}
+
+/// The answer of a checked import, once that is published with `sequence`.
+fn published(validated: &str, sequence: &str) -> String {
+    let shown = validated.replace(r#""state":"validated""#, r#""state":"published""#);
+    with_active(&shown, sequence)
 }
 
 /// `delivery` with these control totals.
@@ -162,10 +175,12 @@ struct Ends<'a> {
     of_check: &'a [ShownFault],
     /// As the answer has them: `null` is none.
     sums: &'a str,
+    /// With which it is published, if it is.
+    sequence: Option<&'a str>,
 }
 
 impl<'a> Ends<'a> {
-    /// Without a fault.
+    /// Without a fault, and published.
     fn good(per_part: u64, parts: &'a [u64], sums: &'a str) -> Self {
         Ends {
             per_part,
@@ -173,6 +188,7 @@ impl<'a> Ends<'a> {
             of_parts: &[],
             of_check: &[],
             sums,
+            sequence: Some(SEQUENCE),
         }
     }
 
@@ -191,10 +207,14 @@ impl<'a> Ends<'a> {
             [] => shown("validated", None),
             _ => with_faults(&shown("failed", Some("checks")), &faults),
         };
+        let mut ended = with_sums(&ended, self.sums);
         wait_for_verdict(client, tenant, import).await;
-        let checked = server.import(tenant, import);
-        let ended = with_sums(&ended, self.sums);
-        assert_eq!((checked.status, checked.body), (200, ended), "{tenant}");
+        if let Some(sequence) = self.sequence {
+            wait_for_publication(client, tenant, import).await;
+            ended = published(&ended, sequence);
+        }
+        let shown = server.import(tenant, import);
+        assert_eq!((shown.status, shown.body), (200, ended), "{tenant}");
     }
 }
 
@@ -265,17 +285,21 @@ async fn a_delivery_is_checked() {
         let shown = sent.of(server.import(tenant, import), 200, 2, "the import");
         assert_eq!(shown.body, committed);
         assert_eq!(listed(&server, tenant), "committed");
+        proxy.lay(EPOCH, Fault::Delay);
         proxy.let_go(DIGESTS);
-        wait_for_verdict(&client, tenant, import).await;
-        let checked = server.import(tenant, import);
-        assert_eq!(
-            (checked.status, checked.body),
-            (200, bill.validated(import))
-        );
+        proxy.wait_arrived(EPOCH);
+        let checked = sent.of(server.import(tenant, import), 200, 3, "it is checked");
+        assert_eq!(checked.body, bill.validated(import));
         assert_eq!(listed(&server, tenant), "validated");
         sent.of_check(import, 4);
-        let again = sent.of(server.commit(tenant, import), 202, 2, "a commit again");
+        let again = sent.of(server.commit(tenant, import), 202, 3, "a commit again");
         assert_eq!(again.body, bill.validated(import));
+        proxy.let_go(EPOCH);
+        wait_for_publication(&client, tenant, import).await;
+        sent.of_publication(import, 7);
+        let shown = server.import(tenant, import);
+        assert_eq!((shown.status, shown.body), (200, bill.published(import)));
+        assert_eq!(listed(&server, tenant), "published");
     }
 
     // D2.
@@ -323,6 +347,7 @@ async fn a_delivery_is_checked() {
                 (None, 0, "EffectiveCost", "control_totals"),
             ],
             sums: &sums("USD", billed, effective),
+            sequence: None,
         }
         .follow(&server, &client, tenant, &import)
         .await;
@@ -336,6 +361,7 @@ async fn a_delivery_is_checked() {
             of_parts: &[(Some(2), 0, "", "row_count")],
             of_check: &[],
             sums: "null",
+            sequence: None,
         }
         .follow(&server, &client, tenant, &import)
         .await;
@@ -362,6 +388,7 @@ async fn a_delivery_is_checked() {
                 of_parts: &[],
                 of_check,
                 sums: &bill.sums(),
+                sequence: None,
             }
             .follow(&server, &client, bill.tenant, &import)
             .await;
@@ -397,6 +424,7 @@ async fn a_delivery_is_checked() {
                 (None, 0, "EffectiveCost", "control_totals"),
             ],
             sums: &format!("{{{}}}", of_both.join(",")),
+            sequence: None,
         }
         .follow(&server, &client, tenant, &import)
         .await;
@@ -424,6 +452,7 @@ async fn a_delivery_is_checked() {
             of_parts: &[(Some(1), 2, "AllocatedServiceName", "allocated_service")],
             of_check: &[],
             sums: "null",
+            sequence: None,
         }
         .follow(&server, &client, tenant, &import)
         .await;
@@ -449,10 +478,13 @@ async fn a_delivery_is_checked() {
         );
         let service = allocated(currency, Some("Compute Engine"));
         let import = send(&server, tenant, &mended, &[service]);
-        Ends::good(1000, &[1], &sums)
-            .follow(&server, &client, tenant, &import)
-            .await;
-        assert_eq!(listed(&server, tenant), "validated");
+        Ends {
+            sequence: Some("[1,1794758400000001,4200]"),
+            ..Ends::good(1000, &[1], &sums)
+        }
+        .follow(&server, &client, tenant, &import)
+        .await;
+        assert_eq!(listed(&server, tenant), "published");
     }
 
     // D6a: a source of the other bill's account.
@@ -475,6 +507,7 @@ async fn a_delivery_is_checked() {
                     .map(|line| (Some(1), line, "BillingAccountId", "account_scope")),
                 of_check: &[],
                 sums: "null",
+                sequence: None,
             }
             .follow(&server, &client, tenant, &import)
             .await;
@@ -496,6 +529,7 @@ async fn a_delivery_is_checked() {
             of_parts: &[(Some(2), 0, "BillingCurrency", "missing_column")],
             of_check: &[],
             sums: "null",
+            sequence: None,
         }
         .follow(&server, &client, tenant, &import)
         .await;
@@ -512,21 +546,27 @@ async fn a_delivery_is_checked() {
         sent.of_check(&import, 3);
     }
 
-    // D10: revision 2 is created after revision 3.
+    // D10: revision 2 is created after revision 3 of its scope.
     for bill in &OF_BOTH {
         let tenant = bill.tenant;
-        for (revision, before) in [(3, "validated"), (2, "validated")] {
-            let body = with(
+        let [third, second] = [3, 2].map(|revision| {
+            with(
                 &bill.delivery(&format!("revision-{revision}"), 1_000_000),
-                json!({"sequence": [1, revision, 4200]}),
-            );
-            assert_eq!(listed(&server, tenant), before);
-            let import = send(&server, tenant, &body, &[bill.whole()]);
-            assert_eq!(listed(&server, tenant), "receiving", "{revision}");
-            assert_eq!(server.commit(tenant, &import).status, 202);
-            let checked = server.checked(tenant, &import);
-            assert_eq!(checked.body, bill.validated(&import));
-        }
+                json!({"scope": ["A", "revisions"], "sequence": [1, revision, 4200]}),
+            )
+        });
+        assert_eq!(listed(&server, tenant), "published");
+        let import = send(&server, tenant, &third, &[bill.whole()]);
+        assert_eq!(listed(&server, tenant), "receiving");
+        assert_eq!(server.commit(tenant, &import).status, 202);
+        let ended = published(&bill.validated(&import), "[1,3,4200]");
+        assert_eq!(server.ended(tenant, &import).body, ended);
+        let stale = server.create(tenant, &second);
+        let import = import_of(&stale, 409);
+        let reason = Some("stale_sequence");
+        let quarantined = view(Some(&import), "quarantined", 1_000_000, &[], reason);
+        assert_eq!(stale.body, with_active(&quarantined, "[1,3,4200]"));
+        assert_eq!(listed(&server, tenant), "quarantined");
     }
 
     // D15: a trial run, whose lines are kept nowhere.
@@ -546,6 +586,7 @@ async fn a_delivery_is_checked() {
                 of_parts: &[],
                 of_check,
                 sums: &bill.sums(),
+                sequence: None,
             }
             .follow(&server, &client, tenant, &import)
             .await;
@@ -747,6 +788,7 @@ async fn the_hand_cases() {
         of_parts: &[(Some(1), 1, "InvoiceIssuerName", "not_null")],
         of_check: &[],
         sums: "null",
+        sequence: None,
     }
     .follow(&server, &client, "t1", &import)
     .await;
@@ -765,6 +807,7 @@ async fn the_hand_cases() {
                 of_parts: &[],
                 of_check: &[(None, 0, "", "content_hash")],
                 sums: &bill.sums(),
+                sequence: None,
             }
             .follow(&server, &client, bill.tenant, &import)
             .await;
@@ -777,9 +820,12 @@ async fn the_hand_cases() {
         json!({"mapping_version": 3, "validate_only": true, "manifest": of_version(3)}),
     );
     let import = send(&server, "t1", &trial, &[of_t1.whole()]);
-    Ends::good(1_000_000, &[1], &of_t1.sums())
-        .follow(&server, &client, "t1", &import)
-        .await;
+    Ends {
+        sequence: None,
+        ..Ends::good(1_000_000, &[1], &of_t1.sums())
+    }
+    .follow(&server, &client, "t1", &import)
+    .await;
     let again = server.create("t1", &trial);
     let validated = of_t1.validated(&import);
     assert_eq!((again.status, again.body), (200, validated));
@@ -800,6 +846,7 @@ async fn the_hand_cases() {
         of_parts: &[(Some(1), 2, "BilledCost", "not_null")],
         of_check: &[],
         sums: "null",
+        sequence: None,
     }
     .follow(&server, &client, "t1", &import)
     .await;
@@ -848,12 +895,16 @@ async fn a_commit_has_one_answer() {
         let committed = view(Some(&import), "committed", 2, &[1, 2, 3], None);
         let validated = view(Some(&import), "validated", 2, &[1, 2, 3], None);
         let validated = with_sums(&validated, &bill.sums());
-        for (state, stands) in [("committed", committed), ("validated", validated)] {
+        for (state, stands, statements) in
+            [("committed", committed, 2), ("validated", validated, 3)]
+        {
             if state == "validated" {
+                proxy.lay(EPOCH, Fault::Delay);
                 proxy.let_go(DIGESTS);
-                assert_eq!(server_x.checked(tenant, &import).body, stands);
+                proxy.wait_arrived(EPOCH);
             }
-            let again = sent.of(server_x.commit(tenant, &import), 202, 2, state);
+            let commit = server_x.commit(tenant, &import);
+            let again = sent.of(commit, 202, statements, state);
             assert_eq!(again.body, stands);
             let part = server_x.part(tenant, &import, 2, &files[1]);
             let part = sent.of(part, 200, 2, state);
@@ -863,6 +914,7 @@ async fn a_commit_has_one_answer() {
             let held = "IDEMPOTENCY_CONFLICT: part 2 is held with another SHA-256";
             assert_eq!(part.body, envelope("conflict", held));
         }
+        proxy.let_go(EPOCH);
         let steps = steps_of(&client, tenant, &import).await;
         assert_eq!(steps, "[(1,'committed'),(2,'validated')]");
     }
@@ -897,8 +949,8 @@ async fn a_commit_has_one_answer() {
         let second = send(&server_y, tenant, &body, &[bill.whole()]);
         assert_eq!(second, first.replace("-1", "-2"));
         assert_eq!(server_y.commit(tenant, &second).status, 202);
-        let checked = server_y.checked(tenant, &second);
-        assert_eq!(checked.body, bill.validated(&second));
+        let ended = server_y.ended(tenant, &second);
+        assert_eq!(ended.body, bill.published(&second));
     }
 
     // K6, twenty at once over two servers.
@@ -914,8 +966,8 @@ async fn a_commit_has_one_answer() {
                 assert_eq!(reply.status, 202, "{}", reply.body);
             }
         });
-        let checked = server_y.checked(tenant, &import);
-        assert_eq!(checked.body, bill.validated(&import));
+        let ended = server_y.ended(tenant, &import);
+        assert_eq!(ended.body, bill.published(&import));
         let steps = steps_of(&client, tenant, &import).await;
         assert_eq!(steps, "[(1,'committed'),(2,'validated')]");
     }
@@ -953,8 +1005,8 @@ async fn a_commit_has_one_answer() {
         rest();
         let again = server_x.commit("t1", &import);
         assert_eq!(again.status, 202, "{name}: {}", again.body);
-        let checked = server_y.checked("t1", &import);
-        assert_eq!(checked.body, of_t1.validated(&import), "{name}");
+        let ended = server_y.ended("t1", &import);
+        assert_eq!(ended.body, of_t1.published(&import), "{name}");
         let steps = steps_of(&client, "t1", &import).await;
         assert_eq!(steps, "[(1,'committed'),(2,'validated')]", "{name}");
     }
@@ -1025,8 +1077,8 @@ async fn a_check_goes_on() {
     let again = server_y.commit("t1", &import);
     let committed = view(Some(&import), "committed", 1_000_000, &[1], None);
     assert_eq!((again.status, again.body), (202, committed));
-    let checked = server_y.checked("t1", &import);
-    assert_eq!(checked.body, of_t1.validated(&import));
+    let ended = server_y.ended("t1", &import);
+    assert_eq!(ended.body, of_t1.published(&import));
     proxy.let_go(steps);
 
     // D13: stopped between the reads of two parts.
@@ -1058,7 +1110,14 @@ async fn a_check_goes_on() {
             "{name}"
         );
         let validated = with_sums(&shown("validated"), &bill.sums());
-        assert_eq!(server_y.checked(tenant, &import).body, validated, "{name}");
+        let (ended, stands) = match is_trial {
+            true => (server_y.checked(tenant, &import), validated),
+            false => (
+                server_y.ended(tenant, &import),
+                published(&validated, SEQUENCE),
+            ),
+        };
+        assert_eq!(ended.body, stands, "{name}");
         proxy.let_go(DIGESTS);
     }
 
@@ -1077,10 +1136,11 @@ async fn a_check_goes_on() {
         );
     }
     proxy.let_go(DIGESTS);
-    wait_for_verdict(&client, "t1", &import).await;
-    let checked = server_x.import("t1", &import);
-    assert_eq!(checked.body, of_t1.validated(&import));
+    wait_for_publication(&client, "t1", &import).await;
+    let shown = server_x.import("t1", &import);
+    assert_eq!(shown.body, of_t1.published(&import));
     sent.of_check(&import, 4);
+    sent.of_publication(&import, 7);
 
     // Three places for t1 and one for t2.
     let commit = |bill: &Bill, name: &str| {
@@ -1117,10 +1177,10 @@ async fn a_check_goes_on() {
         assert_eq!(steps_of(&client, "t1", import).await, "[(1,'committed')]");
     }
     for import in &five {
-        let checked = server_x.checked("t1", import);
-        assert_eq!(checked.body, of_t1.validated(import));
+        let ended = server_x.ended("t1", import);
+        assert_eq!(ended.body, of_t1.published(import));
     }
-    assert_eq!(server_x.import("t2", &one).body, of_t2.validated(&one));
+    assert_eq!(server_x.ended("t2", &one).body, of_t2.published(&one));
 
     // Four in all, whoever they are of.
     proxy.lay_on_every(DIGESTS, Fault::Delay);
@@ -1133,8 +1193,8 @@ async fn a_check_goes_on() {
     is_waiting(of_t2, &second);
     is_held_at(4);
     proxy.let_go(DIGESTS);
-    let checked = server_x.checked("t2", &second);
-    assert_eq!(checked.body, of_t2.validated(&second));
+    let ended = server_x.ended("t2", &second);
+    assert_eq!(ended.body, of_t2.published(&second));
 
     // ClickHouse is away when the digests are read.
     let import = of_t1.send(&server_y, "away");
@@ -1145,8 +1205,8 @@ async fn a_check_goes_on() {
     assert_eq!(steps_of(&client, "t1", &import).await, "[(1,'committed')]");
     proxy.lift(DIGESTS);
     is_waiting(of_t1, &import);
-    let checked = server_x.checked("t1", &import);
-    assert_eq!(checked.body, of_t1.validated(&import));
+    let ended = server_x.ended("t1", &import);
+    assert_eq!(ended.body, of_t1.published(&import));
 
     sent.assert_sent(&client, database.name()).await;
 }

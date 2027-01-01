@@ -188,11 +188,7 @@ impl Committed {
         verdict: Verdict,
     ) -> Result<Step, String> {
         let (outcome, faults) = verdict.into_step();
-        let step = Step {
-            number: CHECK_STEP,
-            outcome: outcome.to_owned(),
-            faults,
-        };
+        let step = (CHECK_STEP, outcome, faults);
         let (tenant, identity) = (&self.tenant, &self.id.identity);
         let (attempt, now) = (&mut self.attempt, now().as_millis() as i64);
         take_step(client, tables, tenant, identity, attempt, step, now)

@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+use std::time::{Duration, Instant};
+
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_clickhouse::ChClient;
 use pulsus_costql::bill;
@@ -103,6 +105,18 @@ pub async fn content_hash(client: &ChClient, tenant: &str, import: &str) -> Stri
         ),
     )
     .await
+}
+
+/// Waits until the publication of `import` is stored, for 20 s. No request
+/// asks for it: one that came meanwhile could start another try.
+pub async fn wait_for_publication(client: &ChClient, tenant: &str, import: &str) {
+    let held = of_import(tenant, import);
+    let rows = format!("FROM cost_publications WHERE {held}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while value(client, "count()", &rows).await != "1" {
+        assert!(Instant::now() < deadline, "{import}: no publication");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub const LONG_AGO: &str = "toDateTime64('2020-01-01 00:00:00', 3, 'UTC')";

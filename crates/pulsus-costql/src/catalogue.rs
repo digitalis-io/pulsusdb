@@ -9,6 +9,10 @@ use pulsus_catalogue::claim::{
 use pulsus_clickhouse::{ChClient, ChError};
 use serde::{Deserialize, Serialize};
 
+use crate::delivery::catalogue::Uuid;
+use crate::delivery::publish::LinesHeld;
+use crate::part::encode::LINE_TABLE;
+
 const SOURCE: KeyColumn = KeyColumn {
     column: "source_id",
     parameter: "source_id",
@@ -261,6 +265,79 @@ pub async fn list_sources(
     confirmed(client, tables, &source_list_statement(tables, tenant)).await
 }
 
+fn lines_held_statement(
+    tables: &CatalogueTables,
+    tenant: &str,
+    source_id: &str,
+    batches: &[Uuid],
+) -> Statement {
+    let _ = (tables, batches);
+    Statement {
+        tables: LINE_TABLE,
+        sql: String::new(),
+        parameters: vec![
+            (TENANT.parameter, tenant.to_owned()),
+            (SOURCE.parameter, source_id.to_owned()),
+        ],
+    }
+}
+
+/// By shard, how many lines of these batches its servers have.
+pub async fn lines_held(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    tenant: &str,
+    source_id: &str,
+    batches: &[Uuid],
+) -> Result<Vec<LinesHeld>, ClaimError> {
+    let _ = (client, tables, tenant, source_id, batches);
+    Ok(Vec::new())
+}
+
+/// The dates by which a report picks the bills it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateBasis {
+    /// Those of the charges.
+    Charges,
+    /// Those of the billing periods.
+    Bills,
+}
+
+/// What a report reads: one tenant's lines of a dataset, between two times in
+/// Unix seconds, the second one not in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span<'a> {
+    pub tenant: &'a str,
+    pub dataset: &'a str,
+    pub from: u32,
+    pub until: u32,
+}
+
+/// The batches of each scope's newest bill, of the bills that can have a line
+/// in `span`. Every report reads its lines by these.
+pub fn published_batches(tables: &CatalogueTables, basis: DateBasis, span: &Span<'_>) -> Statement {
+    let _ = (tables, basis, span);
+    Statement {
+        tables: "cost_publications",
+        sql: String::new(),
+        parameters: Vec::new(),
+    }
+}
+
+/// By currency, what was billed for the charges that start in `span`.
+/// `lines` is the line table, on a cluster the distributed one.
+pub fn billed(tables: &CatalogueTables, lines: &str, span: &Span<'_>) -> Statement {
+    let _ = lines;
+    published_batches(tables, DateBasis::Charges, span)
+}
+
+/// By currency, the sums of the bills that have most of their period in
+/// `span`.
+pub fn invoiced(tables: &CatalogueTables, lines: &str, span: &Span<'_>) -> Statement {
+    let _ = lines;
+    published_batches(tables, DateBasis::Bills, span)
+}
+
 #[cfg(test)]
 mod tests {
     use clickhouse::Row as _;
@@ -272,7 +349,11 @@ mod tests {
         DigestRow, ImportRow, PartRow, StepRow, attempts_statement, digests_statement,
         newest_statement, parts_statement,
     };
-    use crate::part::encode::{LINE_TABLE, line_columns};
+    use crate::delivery::publications::{
+        PublicationRow, newest_epoch_statement, scope_publications_statement,
+        source_publications_statement,
+    };
+    use crate::part::encode::line_columns;
 
     type Parameters = Vec<(&'static str, &'static str)>;
 
@@ -383,21 +464,79 @@ mod tests {
             claim_id: 2,
         };
 
-        for (tables, server_count) in [
-            (single, "toUInt64(1)"),
+        let publication = PublicationRow {
+            tenant_id: "t1".to_owned(),
+            epoch: 12,
+            source_id: "gcp-main".to_owned(),
+            dataset: "CostAndUsage".to_owned(),
+            scope: vec!["A".to_owned()],
+            scope_key: 7,
+            sequence: vec![1],
+            mapping_version: 1,
+            identity: id.identity.clone(),
+            attempt: 1,
+            batches: vec![(1, 2)],
+            row_count: 1,
+            charged_from: 1,
+            charged_until: 2,
+            billed_from: 3,
+            billed_until: 4,
+            arrived_at: 1,
+            published_at: 2,
+            claim_id: 2,
+        };
+        let batch = (0x0123_4567_89ab_4cde, 0x8f01_2345_6789_abcd);
+        let span = Span {
+            tenant: "t1",
+            dataset: "CostAndUsage",
+            from: 0,
+            until: 1_796_083_200,
+        };
+        let text_of = |name: &str| {
+            let mut planned = planned.iter();
+            planned
+                .find(|(other, _)| *other == name)
+                .expect("it is there")
+                .1
+        };
+
+        for (tables, server_count, every_server, shard, lines) in [
+            (
+                single,
+                "toUInt64(1)",
+                "system.one",
+                "'1'",
+                "focus_rows_CostAndUsage",
+            ),
             (
                 cluster,
                 "assumeNotNull((SELECT count() FROM clusterAllReplicas('prod', system.one)))",
+                "clusterAllReplicas('prod', system.one)",
+                "getMacro('shard')",
+                "focus_rows_CostAndUsage_dist",
             ),
         ] {
             let in_plan = |planned: &str| {
-                let mut text = planned.trim_end().replace("{servers}", server_count);
+                let mut text = planned.trim_end().to_owned();
+                let batches = text_of("published_batches").trim_end();
+                for dates in ["charged", "billed"] {
+                    let batches = batches.replace("{dates}", dates);
+                    text = text.replace(&format!("{{published_batches:{dates}}}"), &batches);
+                }
+                let mut text = text
+                    .replace("{dates}", "charged")
+                    .replace("{servers}", server_count)
+                    .replace("{every_server}", every_server)
+                    .replace("{shard}", shard)
+                    .replace("{lines}", &format!("pulsus.{lines}"));
                 for table in [
                     "cost_sources",
                     "cost_manifests",
                     "cost_imports",
                     "cost_import_steps",
                     "cost_import_parts",
+                    "cost_publications",
+                    "focus_rows_CostAndUsage",
                 ] {
                     let reached = match &tables.cluster {
                         Some(_) => format!("clusterAllReplicas('prod', pulsus.{table})"),
@@ -412,6 +551,12 @@ mod tests {
             let version = ("mapping_version", "1");
             let identity = ("identity", "40c89f1246805bcf90c313cc3fb2e958");
             let attempt = ("attempt", "1");
+            let of_span = [
+                tenant,
+                ("dataset", "CostAndUsage"),
+                ("from", "0000000000"),
+                ("until", "1796083200"),
+            ];
             let built: Vec<(&str, Statement, Parameters)> = vec![
                 (
                     "source_standing",
@@ -435,11 +580,7 @@ mod tests {
                 ),
                 (
                     "part_digests",
-                    digests_statement(
-                        &tables,
-                        "t1",
-                        (0x0123_4567_89ab_4cde, 0x8f01_2345_6789_abcd),
-                    ),
+                    digests_statement(&tables, "t1", batch),
                     vec![tenant, ("batch", "01234567-89ab-4cde-8f01-23456789abcd")],
                 ),
                 (
@@ -472,6 +613,50 @@ mod tests {
                     newest_statement(&tables, "t1"),
                     vec![tenant],
                 ),
+                (
+                    "newest_epoch",
+                    newest_epoch_statement(&tables, "t1"),
+                    vec![tenant],
+                ),
+                (
+                    "scope_publications",
+                    scope_publications_statement(&tables, "t1", 7),
+                    vec![tenant, ("scope_key", "7")],
+                ),
+                (
+                    "publication_standing",
+                    standing_statement::<PublicationRow>(&tables, &publication.key_values()),
+                    vec![tenant, ("epoch", "12")],
+                ),
+                (
+                    "lines_held",
+                    lines_held_statement(&tables, "t1", "gcp-main", &[batch, (1, 2)]),
+                    vec![
+                        tenant,
+                        source_id,
+                        (
+                            "batches",
+                            "['01234567-89ab-4cde-8f01-23456789abcd',\
+                             '00000000-0000-0001-0000-000000000002']",
+                        ),
+                    ],
+                ),
+                (
+                    "source_publications",
+                    source_publications_statement(&tables, "t1"),
+                    vec![tenant],
+                ),
+                (
+                    "published_batches",
+                    published_batches(&tables, DateBasis::Charges, &span),
+                    of_span.to_vec(),
+                ),
+                ("billed", billed(&tables, lines, &span), of_span.to_vec()),
+                (
+                    "invoiced",
+                    invoiced(&tables, lines, &span),
+                    of_span.to_vec(),
+                ),
             ];
             assert_eq!(
                 built.iter().map(|(name, ..)| *name).collect::<Vec<_>>(),
@@ -495,6 +680,7 @@ mod tests {
             (import.token(), import_token.to_owned()),
             (step.token(), format!("{import_token}/step/1")),
             (part.token(), format!("{import_token}/part/1")),
+            (publication.token(), "t1/epoch/12".to_owned()),
         ] {
             assert_eq!(token, expected);
         }
@@ -506,6 +692,7 @@ mod tests {
             (StepRow::COLUMN_NAMES, "cost_import_steps"),
             (PartRow::COLUMN_NAMES, "cost_import_parts"),
             (DigestRow::COLUMN_NAMES, "cost_import_digests"),
+            (PublicationRow::COLUMN_NAMES, "cost_publications"),
             (line_columns().as_slice(), LINE_TABLE),
         ] {
             let mut declared = declared_columns(table);

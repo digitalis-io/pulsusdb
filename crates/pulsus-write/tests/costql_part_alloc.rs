@@ -110,6 +110,7 @@ async fn peak_of(to: &Destination, intake: &Intake, path: &Path, lines: usize) -
                 created_at: 1_794_819_600_000,
             },
             steps: Vec::new(),
+            publications: None,
         },
         rows: delivery.rows_of(1).expect("the part"),
         delivery,

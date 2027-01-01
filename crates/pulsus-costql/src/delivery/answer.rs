@@ -2,7 +2,8 @@
 //! what came.
 
 use super::catalogue::{Attempt, HeldPart};
-use super::import::{ImportState, STALE_SEQUENCE};
+use super::import::{ImportState, Quarantine};
+use super::publications::Publication;
 use super::{Delivery, ImportId, ManifestTerms, PartRows, are_all_parts, is_hex};
 use crate::errors::CostError;
 use crate::fields::Refusal;
@@ -19,6 +20,17 @@ pub struct Registered {
     pub named: Option<ManifestTerms>,
 }
 
+/// A delivery whose create has come.
+#[derive(Debug, Clone, Copy)]
+pub struct Sent<'a> {
+    pub delivery: &'a Delivery,
+    pub source_id: &'a str,
+    /// Its import's.
+    pub identity: &'a str,
+    /// Unix milliseconds.
+    pub created_at: i64,
+}
+
 /// What to do with a create.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateImport<'a> {
@@ -28,22 +40,32 @@ pub enum CreateImport<'a> {
     Conflict,
     /// New, and what is registered is not known yet.
     LookUp,
+    /// New and as its manifest says, and the publications of its scope are
+    /// not known yet.
+    ReadScope,
     /// New: an import of its own, quarantined when a reason is given.
     Claim {
         attempt: u32,
-        quarantine_reason: &'static str,
+        quarantine: Option<Quarantine>,
         account_scope: &'a [String],
     },
 }
 
 /// `newest` is the newest attempt of the delivery's identity; `registered`
-/// is asked for only when the delivery turns out to be new.
+/// and `scope`, every publication of its scope, are asked for only when the
+/// delivery turns out to be new.
 pub fn create_import<'a>(
-    sent: &Delivery,
-    source_id: &str,
+    sent: &Sent<'_>,
     newest: Option<&'a Attempt>,
     registered: Option<&'a Registered>,
+    scope: Option<&[Publication]>,
 ) -> Result<CreateImport<'a>, CostError> {
+    let _ = (scope, sent.identity, sent.created_at);
+    let Sent {
+        delivery: sent,
+        source_id,
+        ..
+    } = *sent;
     if let Some(held) = newest {
         if held.import.content_hash != sent.content_hash {
             return Ok(CreateImport::Conflict);
@@ -71,7 +93,7 @@ pub fn create_import<'a>(
     let is_stale = newest_version.is_some_and(|newest| sent.mapping_version < newest);
     Ok(CreateImport::Claim {
         attempt: newest.map_or(0, |held| held.attempt) + 1,
-        quarantine_reason: if is_stale { STALE_SEQUENCE } else { "" },
+        quarantine: is_stale.then_some(Quarantine::StaleSequence),
         account_scope,
     })
 }
@@ -126,7 +148,7 @@ pub fn may_send_part(
 fn may_go_on(id: &ImportId, state: ImportState) -> Result<(), CostError> {
     let import = || id.to_string();
     match state {
-        ImportState::Quarantined => Err(CostError::Quarantined { import: import() }),
+        ImportState::QuarantinedAtCreate(_) => Err(CostError::Quarantined { import: import() }),
         ImportState::Expired => Err(CostError::Expired { import: import() }),
         _ => Ok(()),
     }
@@ -167,6 +189,22 @@ pub fn commit_import(
         numbers: missing(numbers, delivery.part_count),
         of: delivery.part_count,
     })
+}
+
+/// What to do with a replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayImport {
+    /// Its load has failed: this step, `replayed`, is to be claimed.
+    Claim { step: u32 },
+    /// Replayed already, or past it: 202, the import as it stands.
+    Stands,
+}
+
+/// What a replay of `attempt` does, once the publications of its scope are
+/// read where its state depends on them.
+pub fn replay_import(id: &ImportId, attempt: &Attempt) -> Result<ReplayImport, CostError> {
+    let _ = (id, attempt);
+    Ok(ReplayImport::Stands)
 }
 
 /// How many missing parts a commit is told the numbers of.
@@ -216,10 +254,13 @@ pub fn receive_part(
 mod tests {
     use super::super::InlineManifest;
     use super::super::catalogue::{Import, Step};
+    use super::super::publish::Dates;
     use super::*;
 
     const HASH: &str = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e";
     const OTHER_HASH: &str = "8a9fc4843bf9531e3e27aa129a3d029f2abf90ff78a370bcf0bfc9ac8b528bb2";
+
+    const QUARANTINED: ImportState = ImportState::QuarantinedAtCreate(Quarantine::StaleSequence);
 
     fn create(mapping_version: u64, content_hash: &str) -> Delivery {
         let body = format!(
@@ -255,8 +296,30 @@ mod tests {
                     number: *number,
                     outcome: (*outcome).to_owned(),
                     faults: Vec::new(),
+                    taken_at: 1,
                 })
                 .collect(),
+            publications: None,
+        }
+    }
+
+    fn arriving(delivery: &Delivery) -> Sent<'_> {
+        Sent {
+            delivery,
+            source_id: "gcp-main",
+            identity: "40c89f1246805bcf90c313cc3fb2e958",
+            created_at: 2,
+        }
+    }
+
+    fn published(identity: &str, sequence: &[u64]) -> Publication {
+        Publication {
+            epoch: 11,
+            identity: identity.to_owned(),
+            attempt: 1,
+            sequence: sequence.to_vec(),
+            arrived_at: 1,
+            dates: Dates::NONE,
         }
     }
 
@@ -282,9 +345,11 @@ mod tests {
             named: None,
         };
         let sent = create(1, HASH);
+        let (none, stale) = ("None", "Some(StaleSequence)");
+        let conflict = "Some(SequenceConflict)";
         let claim = |attempt, reason: &str| {
             format!(
-                "Claim {{ attempt: {attempt}, quarantine_reason: {reason:?}, \
+                "Claim {{ attempt: {attempt}, quarantine: {reason}, \
                  account_scope: [\"A\"] }}"
             )
         };
@@ -306,7 +371,7 @@ mod tests {
                 &sent,
                 None,
                 Some(registered(Some(1), Some(1))),
-                claim(1, ""),
+                claim(1, none),
             ),
             (
                 "C2",
@@ -334,7 +399,7 @@ mod tests {
                 &sent,
                 None,
                 Some(registered(Some(2), Some(1))),
-                claim(1, "stale_sequence"),
+                claim(1, stale),
             ),
             (
                 "C5",
@@ -383,14 +448,14 @@ mod tests {
                 &sent,
                 Some(expired()),
                 Some(registered(Some(1), Some(1))),
-                claim(2, ""),
+                claim(2, none),
             ),
             (
                 "C11 as C4",
                 &sent,
                 Some(expired()),
                 Some(registered(Some(2), Some(1))),
-                claim(2, "stale_sequence"),
+                claim(2, stale),
             ),
             (
                 "C11 as C6",
@@ -404,7 +469,7 @@ mod tests {
                 &of_other_form,
                 Some(expired()),
                 Some(registered(Some(1), Some(1))),
-                not_as_named,
+                not_as_named.clone(),
             ),
             (
                 "C12",
@@ -418,7 +483,7 @@ mod tests {
                 &validation,
                 None,
                 Some(registered(Some(7), None)),
-                claim(1, ""),
+                claim(1, none),
             ),
             (
                 "C18",
@@ -449,7 +514,9 @@ mod tests {
                 "Conflict".to_owned(),
             ),
         ] {
-            let answered = create_import(sent, "gcp-main", newest.as_ref(), registered.as_ref());
+            let sent = arriving(sent);
+            let (newest_import, registered) = (newest.as_ref(), registered.as_ref());
+            let answered = create_import(&sent, newest_import, registered, Some(&[]));
             if let Ok(CreateImport::Again(shown)) = &answered {
                 assert_eq!(Some(*shown), newest.as_ref(), "{case}");
                 assert_eq!(answer, "Again", "{case}");
@@ -458,9 +525,40 @@ mod tests {
             assert_eq!(text(answered), answer, "{case}");
         }
 
+        // What the scope has published: read once the delivery is found to be
+        // as its manifest says, and never for a validation.
+        let now = registered(Some(1), Some(1));
+        let at_second = registered(Some(2), Some(1));
+        let asked = |sent: &Delivery, registered: &Registered| {
+            text(create_import(&arriving(sent), None, Some(registered), None))
+        };
+        assert_eq!(asked(&sent, &now), "ReadScope");
+        assert_eq!(asked(&sent, &at_second), "ReadScope");
+        assert_eq!(asked(&of_other_form, &now), not_as_named);
+        assert_eq!(asked(&validation, &now), claim(1, none));
+        let old = expired();
+        let again = create_import(&arriving(&sent), Some(&old), Some(&now), None);
+        assert_eq!(text(again), "ReadScope");
+        for (active, answer) in [
+            (&[1, 1][..], none),
+            (&[1, 2], conflict),
+            (&[1, 3], stale),
+            (&[1, 2, 3], none),
+        ] {
+            let scope = [published("887ff0a44532cd7d975aaec567820c35", active)];
+            for (newest, attempt) in [(None, 1), (Some(&old), 2)] {
+                let sent = arriving(&sent);
+                let answered = create_import(&sent, newest, Some(&now), Some(&scope));
+                assert_eq!(text(answered), claim(attempt, answer), "{active:?}");
+            }
+            let sent = arriving(&validation);
+            let answered = create_import(&sent, None, Some(&now), Some(&scope));
+            assert_eq!(text(answered), claim(1, none), "{active:?}");
+        }
+
         // C1, C4 and C19: an import this create made.
         assert_eq!(created_status(ImportState::Receiving), 201);
-        assert_eq!(created_status(ImportState::Quarantined), 409);
+        assert_eq!(created_status(QUARANTINED), 409);
         // C22.
         let failure = CostError::from(pulsus_catalogue::claim::ClaimError::NotOnEveryServer);
         assert_eq!(failure.answer().status, 503);
@@ -520,10 +618,10 @@ mod tests {
             (&three, receiving, "4", one_to_three),
             (&three, receiving, "a", one_to_three),
             (&none, receiving, "1", "400 part: this import has no parts"),
-            (&three, ImportState::Quarantined, "4", one_to_three),
+            (&three, QUARANTINED, "4", one_to_three),
             (
                 &three,
-                ImportState::Quarantined,
+                QUARANTINED,
                 "1",
                 "409 VERSION_CONFLICT: import 40c89f1246805bcf90c313cc3fb2e958-1 is quarantined",
             ),
@@ -533,6 +631,13 @@ mod tests {
                 "1",
                 "409 VERSION_CONFLICT: import 40c89f1246805bcf90c313cc3fb2e958-1 has expired; \
                  create it again",
+            ),
+            // Refused after its commit: like any that is committed.
+            (
+                &three,
+                ImportState::Quarantined(Quarantine::StaleSequence),
+                "3",
+                "(3, PartRows { first: 5, count: 1 })",
             ),
         ] {
             let answered = may_send_part(&id, state, delivery, part);
@@ -594,7 +699,17 @@ mod tests {
             ("K2, K6", Committed, 3, Some(parts(&[1, 2, 3])), "Stands"),
             ("K2", Validated, 3, Some(parts(&[1, 2, 3])), "Stands"),
             ("K2", FailedChecks, 3, Some(parts(&[1, 2, 3])), "Stands"),
-            ("K4", Quarantined, 3, None, quarantined),
+            ("K2", FailedLoad, 3, Some(parts(&[1, 2, 3])), "Stands"),
+            ("K2", Published, 3, Some(parts(&[1, 2, 3])), "Stands"),
+            ("K2", Superseded, 3, Some(parts(&[1, 2, 3])), "Stands"),
+            (
+                "K2, refused after its commit",
+                Quarantined(Quarantine::SequenceConflict),
+                3,
+                Some(parts(&[1, 2, 3])),
+                "Stands",
+            ),
+            ("K4", QUARANTINED, 3, None, quarantined),
             ("K5", Expired, 3, None, expired),
             (
                 "K7, from what the claim found",
@@ -632,6 +747,135 @@ mod tests {
                 .expect_err("a part is missing");
             assert_eq!(refused.missing_parts(), Some(&numbers[..]), "{answer}");
             assert_eq!(text(Err::<(), _>(refused)), answer);
+        }
+    }
+
+    /// T5: the cases by their numbers in the plan.
+    #[test]
+    fn what_a_replay_answers() {
+        let id = ImportId {
+            identity: "40c89f1246805bcf90c313cc3fb2e958".to_owned(),
+            attempt: 1,
+        };
+        let (own, other) = (&id.identity, "887ff0a44532cd7d975aaec567820c35");
+        let (committed, validated) = ((1, "committed"), (2, "validated"));
+        let load_failed = (3, "load_failed");
+        let refused = |state: &str| {
+            format!(
+                "409 VERSION_CONFLICT: import {id} is {state}; only a failed load can be replayed"
+            )
+        };
+        let claim = |step: u32| format!("Claim {{ step: {step} }}");
+        let stands = || "Stands".to_owned();
+        let newest = vec![published(own, &[1, 2])];
+        let replaced = vec![published(other, &[1, 3]), published(own, &[1, 2])];
+        let others = vec![published(other, &[1, 3])];
+        for (case, reason, steps, publications, answer) in [
+            (
+                "R1",
+                "",
+                &[committed, validated, load_failed][..],
+                Some(vec![]),
+                claim(4),
+            ),
+            (
+                "R1, the second time",
+                "",
+                &[
+                    committed,
+                    validated,
+                    load_failed,
+                    (4, "replayed"),
+                    (5, "load_failed"),
+                ],
+                Some(others.clone()),
+                claim(6),
+            ),
+            (
+                "R2",
+                "",
+                &[committed, validated, load_failed, (4, "replayed")],
+                Some(vec![]),
+                stands(),
+            ),
+            (
+                "R3, published",
+                "",
+                &[committed, validated, load_failed],
+                Some(newest.clone()),
+                stands(),
+            ),
+            (
+                "R3, superseded",
+                "",
+                &[committed, validated, load_failed],
+                Some(replaced.clone()),
+                stands(),
+            ),
+            (
+                "R3, quarantined",
+                "",
+                &[committed, validated, load_failed, (4, "stale_sequence")],
+                Some(others.clone()),
+                stands(),
+            ),
+            (
+                "R3, replayed and then published",
+                "",
+                &[committed, validated, load_failed, (4, "replayed")],
+                Some(newest.clone()),
+                stands(),
+            ),
+            ("R4", "", &[], None, refused("receiving")),
+            ("R4", "", &[committed], None, refused("committed")),
+            (
+                "R4",
+                "",
+                &[committed, (2, "failed")],
+                None,
+                refused("failed"),
+            ),
+            ("R4", "", &[(1, "expired")], None, refused("failed")),
+            ("R4", "stale_sequence", &[], None, refused("quarantined")),
+            (
+                "R4, a validation",
+                "",
+                &[committed, validated],
+                None,
+                refused("validated"),
+            ),
+            (
+                "R4",
+                "",
+                &[committed, validated],
+                Some(others.clone()),
+                refused("validated"),
+            ),
+            (
+                "R4",
+                "",
+                &[committed, validated],
+                Some(newest),
+                refused("published"),
+            ),
+            (
+                "R4",
+                "",
+                &[committed, validated],
+                Some(replaced),
+                refused("superseded"),
+            ),
+            (
+                "R4, refused after its commit",
+                "",
+                &[committed, validated, (3, "stale_sequence")],
+                Some(others),
+                refused("quarantined"),
+            ),
+        ] {
+            let mut attempt = held(1, HASH, reason, steps);
+            attempt.publications = publications;
+            assert_eq!(text(replay_import(&id, &attempt)), answer, "{case}");
         }
     }
 }

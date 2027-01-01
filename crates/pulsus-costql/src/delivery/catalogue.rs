@@ -10,7 +10,8 @@ use pulsus_catalogue::claim::{
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
-use super::import::{COMMIT_STEP, COMMITTED, EXPIRED, ImportState};
+use super::import::{COMMIT_STEP, COMMITTED, EXPIRED, ImportState, Place};
+use super::publications::Publication;
 use super::totals::TotalsRow;
 use super::{ImportId, are_all_parts};
 
@@ -273,6 +274,8 @@ pub struct Attempt {
     pub attempt: u32,
     pub import: Import,
     pub steps: Vec<Step>,
+    /// Every publication of its scope, the newest first, once they are read.
+    pub publications: Option<Vec<Publication>>,
 }
 
 /// One step that was taken.
@@ -281,6 +284,8 @@ pub struct Step {
     pub number: u32,
     pub outcome: String,
     pub faults: Vec<StoredFault>,
+    /// Unix milliseconds.
+    pub taken_at: i64,
 }
 
 /// What a create left of an import.
@@ -309,6 +314,7 @@ impl Attempt {
                 created_at: row.created_at,
             },
             steps: Vec::new(),
+            publications: None,
         }
     }
 }
@@ -398,8 +404,10 @@ impl AttemptRead {
                     number,
                     outcome,
                     faults,
+                    taken_at: 0,
                 })
                 .collect(),
+            publications: None,
         }
     }
 }
@@ -475,16 +483,16 @@ pub async fn take_step(
     tenant: &str,
     identity: &str,
     attempt: &mut Attempt,
-    step: Step,
+    (number, outcome, faults): (u32, &str, Vec<StoredFault>),
     now: i64,
 ) -> Result<Step, ClaimError> {
     let row = StepRow {
         tenant_id: tenant.to_owned(),
         identity: identity.to_owned(),
         attempt: attempt.attempt,
-        step_number: step.number,
-        outcome: step.outcome,
-        failures: step.faults,
+        step_number: number,
+        outcome: outcome.to_owned(),
+        failures: faults,
         happened_at: now,
         claim_id: claim::new_claim_id()?,
     };
@@ -493,6 +501,7 @@ pub async fn take_step(
         number: row.step_number,
         outcome: row.outcome,
         faults: row.failures,
+        taken_at: row.happened_at,
     };
     attempt.steps.push(step.clone());
     Ok(step)
@@ -511,11 +520,7 @@ pub async fn expire_if_due(
     if !attempt.is_due_to_expire(now) {
         return Ok(());
     }
-    let step = Step {
-        number: COMMIT_STEP,
-        outcome: EXPIRED.to_owned(),
-        faults: Vec::new(),
-    };
+    let step = (COMMIT_STEP, EXPIRED, Vec::new());
     take_step(client, tables, tenant, identity, attempt, step, now).await?;
     Ok(())
 }
@@ -546,6 +551,15 @@ impl HeldPart {
             claims: 1,
             holders: 1,
             servers: 1,
+        }
+    }
+
+    /// A part without a fault that the one server there is holds.
+    #[cfg(test)]
+    pub(super) fn with_lines(part: u64, row_count: u64, batch_id: Uuid) -> HeldPart {
+        HeldPart {
+            held: (row_count, batch_id, Vec::new(), Vec::new(), 0),
+            ..HeldPart::confirmed(part, Vec::new(), Vec::new(), 0)
         }
     }
 
@@ -700,9 +714,10 @@ pub struct NewestImport {
 }
 
 impl NewestImport {
-    pub fn state(&self) -> ImportState {
+    /// Its state; `published` says whether it has a publication.
+    pub fn state(&self, published: Option<Place>) -> ImportState {
         let steps: Vec<(u32, &str)> = self.steps().collect();
-        ImportState::of(&self.quarantine_reason, &steps)
+        ImportState::of(&self.quarantine_reason, &steps, published)
     }
 
     fn steps(&self) -> impl Iterator<Item = (u32, &str)> + Clone {

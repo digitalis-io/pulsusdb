@@ -198,6 +198,12 @@ impl Drop for Cluster {
     }
 }
 
+/// Waits until `node` has copied every row of `table` that it knows of.
+pub async fn copied(cluster: &Cluster, table: &str, node: &Node) {
+    let sql = format!("SYSTEM SYNC REPLICA {}.{table}", cluster.database);
+    run(&node.client, &sql).await;
+}
+
 /// The answers of `requests`, sent side by side.
 pub fn all_of<const REQUESTS: usize>(
     requests: [&(dyn Fn() -> Reply + Sync); REQUESTS],

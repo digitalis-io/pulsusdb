@@ -54,7 +54,7 @@ pub(super) async fn list(
     let newest: HashMap<String, &'static str> = newest_imports(&client, &tables, tenant)
         .await?
         .into_iter()
-        .map(|import| (import.source_id.clone(), import.state().name()))
+        .map(|import| (import.source_id.clone(), import.state(None).name()))
         .collect();
     let sources = listed
         .into_iter()

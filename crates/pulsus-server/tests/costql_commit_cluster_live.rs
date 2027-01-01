@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use costql::{
-    OTHER5, PUSH5, Server, agent_file, delivery, import_of, lines_file, run, sums, texts, view,
-    with, with_faults, with_sums,
+    OTHER5, PUSH5, SEQUENCE, Server, agent_file, delivery, import_of, lines_file, sums, texts,
+    view, with, with_active, with_faults, with_sums,
 };
-use costql_cluster::{Cluster, Node, Reachable, TENANT, all_of, assert_unknown, rows_on_each};
+use costql_cluster::{
+    Cluster, Node, Reachable, TENANT, all_of, assert_unknown, copied, rows_on_each,
+};
 use lossy_proxy::{Fault, LossyProxy};
 
 const DIGESTS: &str = "read cost_import_digests";
@@ -47,6 +49,12 @@ fn forty_thousand() -> Vec<u8> {
 fn billed(delivery: &Value, sums: &str) -> Value {
     let sums: Value = serde_json::from_str(sums).expect("the sums");
     with(delivery, json!({"control_totals": sums}))
+}
+
+/// The answer for a published import with the sequence of [`delivery`].
+fn published(import: &str, per_part: u64, parts: &[u64], sums: &str) -> String {
+    let shown = view(Some(import), "published", per_part, parts, None);
+    with_active(&with_sums(&shown, sums), SEQUENCE)
 }
 
 /// The agent's five lines for `tenant`, two a part, and their sums.
@@ -78,12 +86,6 @@ fn send(server: &Server, tenant: &str, delivery: &Value, files: &[Vec<u8>]) -> S
         assert_eq!(reply.status, 200, "part {part}: {}", reply.body);
     }
     import
-}
-
-/// Waits until `node` has copied every row of `table` that it knows of.
-async fn copied(cluster: &Cluster, table: &str, node: &Node) {
-    let sql = format!("SYSTEM SYNC REPLICA {}.{table}", cluster.database);
-    run(&node.client, &sql).await;
 }
 
 /// The steps of `import` on every server, each as number and outcome.
@@ -152,11 +154,10 @@ async fn two_servers_check_one_import(cluster: &Cluster, servers: [(&Server, &Lo
         for (_, proxy) in &servers {
             proxy.let_go(DIGESTS);
         }
-        let checked = on_b.checked(tenant, &import);
-        let validated = view(Some(&import), "validated", 2, &[1, 2, 3], None);
-        let validated = with_sums(&validated, &sums);
-        assert_eq!((checked.status, checked.body), (200, validated));
-        assert_eq!(on_a.health(tenant)[0].1, "validated");
+        let ended = on_b.ended(tenant, &import);
+        let published = published(&import, 2, &[1, 2, 3], &sums);
+        assert_eq!((ended.status, ended.body), (200, published));
+        assert_eq!(on_a.health(tenant)[0].1, "published");
         // The slower of the two has had its time.
         tokio::time::sleep(Duration::from_secs(1)).await;
         let steps = steps_on_each(cluster, tenant, &import).await;
@@ -191,8 +192,8 @@ async fn digests_that_come_later(
     let next = on_c.import(TENANT, &import);
     let shown = |state| view(Some(&import), state, 2, &[1, 2, 3], None);
     assert_eq!((next.status, next.body), (200, shown("committed")));
-    let checked = on_c.checked(TENANT, &import);
-    assert_eq!(checked.body, with_sums(&shown("validated"), &five_sums));
+    let ended = on_c.ended(TENANT, &import);
+    assert_eq!(ended.body, published(&import, 2, &[1, 2, 3], &five_sums));
 
     // Two of a part's three rows, and the third while the check waits.
     let sums = sums("USD", "40000.000000000000", "40000.000000000000");
@@ -233,9 +234,9 @@ async fn digests_that_come_later(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!log_has(log_path, NO_VERDICT));
-    let checked = on_c.import(TENANT, &import);
-    let validated = view(Some(&import), "validated", 1_000_000, &[1], None);
-    assert_eq!(checked.body, with_sums(&validated, &sums));
+    let ended = on_c.ended(TENANT, &import);
+    let published = published(&import, 1_000_000, &[1], &sums);
+    assert_eq!(ended.body, published);
 }
 
 /// C does not copy the steps.
@@ -256,8 +257,8 @@ async fn a_step_that_one_server_lacks(cluster: &Cluster, on_a: &Server, on_b: &S
     let shown = |state| view(Some(&import), state, 2, &[1, 2, 3], None);
     let next = show();
     assert_eq!((next.status, next.body), (200, shown("committed")));
-    let checked = on_b.checked(TENANT, &import);
-    assert_eq!(checked.body, with_sums(&shown("validated"), &sums));
+    let ended = on_b.ended(TENANT, &import);
+    assert_eq!(ended.body, published(&import, 2, &[1, 2, 3], &sums));
 }
 
 /// C alone answers, with both steps of two imports and without their part 2,
@@ -301,11 +302,11 @@ async fn a_server_that_answers_alone(cluster: &Cluster, on_b: &Server) {
         let shown = view(Some(import), state, 2, &[1, 2, 3], reason);
         with_sums(&shown, &good_sums)
     };
-    let validated = shown(&imports[0], "validated", None);
+    let published = published(&imports[0], 2, &[1, 2, 3], &good_sums);
     let failed = shown(&imports[1], "failed", Some("checks"));
     let failed = with_faults(&failed, &[(None, 0, "", "content_hash")]);
-    for (import, ended) in imports.iter().zip([&validated, &failed]) {
-        assert_eq!(&without_c.checked(TENANT, import).body, ended);
+    for (import, ended) in imports.iter().zip([&published, &failed]) {
+        assert_eq!(&without_c.ended(TENANT, import).body, ended);
     }
     copied(cluster, "cost_import_steps", node_c).await;
 
@@ -341,7 +342,7 @@ async fn a_server_that_answers_alone(cluster: &Cluster, on_b: &Server) {
         &|| alone.commit(TENANT, of_wrong),
         &|| alone.create(TENANT, &wrong),
     ]);
-    let ends = [(200, &validated), (202, &validated), (200, &validated)];
+    let ends = [(200, &published), (202, &published), (200, &published)];
     let ends = ends
         .into_iter()
         .chain([(200, &failed), (202, &failed), (200, &failed)]);

@@ -306,6 +306,7 @@ mod tests {
                     created_at: 0,
                 },
                 steps: Vec::new(),
+                publications: None,
             },
             rows: delivery.rows_of(1).expect("the part"),
             delivery,

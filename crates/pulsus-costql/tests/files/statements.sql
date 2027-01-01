@@ -16,8 +16,8 @@ FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, 
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt) AS imports
-LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
-           FROM (SELECT attempt, step_number, any(outcome) AS outcome, any(failures) AS faults,
+LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults, recorded_at))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
+           FROM (SELECT attempt, step_number, any(outcome) AS outcome, any(failures) AS faults, any(happened_at) AS recorded_at,
                         uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                  FROM {all_servers:cost_import_steps}
                  WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt, step_number)
@@ -83,7 +83,7 @@ ORDER BY source_id
 -- stmt: newest_imports
 WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
                 FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
-SELECT source_id, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
+SELECT source_id, identity, attempt, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
 FROM (SELECT source_id, identity, attempt, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
@@ -97,3 +97,86 @@ LEFT JOIN (SELECT identity, attempt, arraySort(groupArray((step_number, outcome)
            GROUP BY identity, attempt) AS step_rows
     USING (identity, attempt)
 ORDER BY source_id
+
+-- stmt: newest_epoch
+SELECT epoch, any(published_at) AS newest_published_at, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
+FROM {all_servers:cost_publications}
+WHERE tenant_id = {tenant:String}
+  AND epoch = (SELECT epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} ORDER BY epoch DESC LIMIT 1)
+GROUP BY epoch
+
+-- stmt: scope_publications
+SELECT epoch, any((identity, attempt, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
+       uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
+FROM {all_servers:cost_publications}
+WHERE tenant_id = {tenant:String} AND scope_key = {scope_key:UInt128}
+GROUP BY epoch
+ORDER BY epoch DESC
+
+-- stmt: publication_standing
+SELECT uniqExact(claim_id) AS claims, min(claim_id) AS standing_claim, any((identity, attempt, sequence, published_at)) AS standing,
+       uniqExact(hostName()) AS holders, {servers} AS servers
+FROM {all_servers:cost_publications}
+WHERE tenant_id = {tenant:String} AND epoch = {epoch:UInt64}
+
+-- stmt: lines_held
+SELECT shard, min(held) AS fewest, max(held) AS most, min(first_charge) AS charged_from, max(last_charge) AS charged_until,
+       min(first_bill) AS billed_from, max(last_bill) AS billed_until
+FROM (SELECT shard, host, sum(line_count) AS held, min(charge_start) AS first_charge, max(charge_end) AS last_charge,
+             min(bill_start) AS first_bill, max(bill_end) AS last_bill
+      FROM (SELECT {shard} AS shard, hostName() AS host, toUInt64(0) AS line_count,
+                   toDateTime(4294967295, 'UTC') AS charge_start, toDateTime(0, 'UTC') AS charge_end,
+                   toDateTime(4294967295, 'UTC') AS bill_start, toDateTime(0, 'UTC') AS bill_end FROM {every_server}
+            UNION ALL
+            SELECT {shard} AS shard, hostName() AS host, count() AS line_count,
+                   min(ChargePeriodStart) AS charge_start,
+                   max(greatest(ifNull(ChargePeriodEnd, ChargePeriodStart), ChargePeriodStart + 1)) AS charge_end,
+                   min(BillingPeriodStart) AS bill_start,
+                   max(greatest(ifNull(BillingPeriodEnd, BillingPeriodStart), BillingPeriodStart + 1)) AS bill_end
+            FROM {all_servers:focus_rows_CostAndUsage}
+            WHERE tenant_id = {tenant:String} AND source_id = {source_id:String} AND batch_id IN {batches:Array(UUID)}
+            GROUP BY shard, host)
+      GROUP BY shard, host)
+GROUP BY shard
+ORDER BY shard
+
+-- stmt: source_publications
+WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
+                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id),
+     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
+SELECT source_id, max(published) AS last_publication_at, anyIf(import, is_newest) AS published_import,
+       max(claims) AS publication_claims, min(holders) AS publication_holders, {servers} AS servers
+FROM (SELECT source_id, epoch, any(published_at) AS published, any((identity, attempt)) AS import, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
+             max((identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)) AS is_newest
+      FROM {all_servers:cost_publications}
+      WHERE tenant_id = {tenant:String}
+        AND (epoch GLOBAL IN (SELECT last_epoch FROM last) OR (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest))
+      GROUP BY source_id, epoch)
+GROUP BY source_id
+ORDER BY source_id
+
+-- stmt: published_batches
+SELECT source_id, arrayJoin(newest_batches) AS batch_id
+FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
+      FROM {all_servers:cost_publications}
+      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
+        AND {dates}_from < {until:DateTime('UTC')} AND {dates}_until > {from:DateTime('UTC')}
+      GROUP BY scope_key)
+SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0
+
+-- stmt: billed
+SELECT BillingCurrency, sum(BilledCost) AS billed, count() AS line_count
+FROM {lines}
+WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches:charged})
+  AND ChargePeriodStart >= {from:DateTime('UTC')} AND ChargePeriodStart < {until:DateTime('UTC')}
+GROUP BY BillingCurrency
+ORDER BY BillingCurrency
+
+-- stmt: invoiced
+SELECT BillingCurrency, sum(BilledCost) AS billed, count() AS line_count
+FROM {lines}
+WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches:billed})
+  AND 2 * (least(BillingPeriodEnd, {until:DateTime('UTC')}) - greatest(BillingPeriodStart, {from:DateTime('UTC')}))
+      + (BillingPeriodStart >= {from:DateTime('UTC')}) > BillingPeriodEnd - BillingPeriodStart
+GROUP BY BillingCurrency
+ORDER BY BillingCurrency

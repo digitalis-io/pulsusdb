@@ -5,16 +5,31 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::catalogue::{Attempt, HeldPart, StoredFault};
+use super::publications::Publication;
 use super::verdict::sums_of;
 use super::{Delivery, ImportId};
 
 /// How long an import may wait for its commit.
 const OPEN_FOR_MS: i64 = 60 * 24 * 60 * 60 * 1000;
 
-/// The reason of an import whose manifest was not the newest at its create.
-pub const STALE_SEQUENCE: &str = "stale_sequence";
-/// The reason of a create that is another delivery under a held ID.
-const SEQUENCE_CONFLICT: &str = "sequence_conflict";
+/// Why a bill does not become its scope's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quarantine {
+    /// One that comes after it is published, or a newer manifest registered.
+    StaleSequence,
+    /// Another delivery has its sequence, or its ID.
+    SequenceConflict,
+}
+
+impl Quarantine {
+    /// The word for it, in a row and in an answer.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Quarantine::StaleSequence => "stale_sequence",
+            Quarantine::SequenceConflict => "sequence_conflict",
+        }
+    }
+}
 
 /// The step that commits an import, or says that it has expired.
 pub const COMMIT_STEP: u32 = 1;
@@ -25,6 +40,8 @@ pub const COMMITTED: &str = "committed";
 pub const EXPIRED: &str = "expired";
 pub const VALIDATED: &str = "validated";
 pub const FAILED: &str = "failed";
+pub const LOAD_FAILED: &str = "load_failed";
+pub const REPLAYED: &str = "replayed";
 
 /// What an import's rows say of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,9 +51,24 @@ pub enum ImportState {
     Validated,
     /// The check found a fault.
     FailedChecks,
+    /// Its lines did not reach every server in time.
+    FailedLoad,
     /// Nobody committed it in time.
     Expired,
-    Quarantined,
+    /// Refused at its create: it takes no part and no commit.
+    QuarantinedAtCreate(Quarantine),
+    /// Refused when it was to be published.
+    Quarantined(Quarantine),
+    Published,
+    /// A later bill of its scope is published.
+    Superseded,
+}
+
+/// Where an import's publication stands among those of its scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Newest,
+    Replaced,
 }
 
 /// What a step makes of an import that was not quarantined: of these, the
@@ -50,10 +82,16 @@ const BY_STEP: [(u32, &str, ImportState); 4] = [
 
 impl ImportState {
     /// `quarantine_reason` is the import row's, empty when it has none;
-    /// `steps` are the number and the outcome of each of its steps.
-    pub fn of(quarantine_reason: &str, steps: &[(u32, &str)]) -> ImportState {
+    /// `steps` are the number and the outcome of each of its steps, by
+    /// number; `published` is given when it has a publication.
+    pub fn of(
+        quarantine_reason: &str,
+        steps: &[(u32, &str)],
+        published: Option<Place>,
+    ) -> ImportState {
+        let _ = published;
         if !quarantine_reason.is_empty() {
-            return ImportState::Quarantined;
+            return ImportState::QuarantinedAtCreate(Quarantine::StaleSequence);
         }
         BY_STEP
             .into_iter()
@@ -69,7 +107,12 @@ impl ImportState {
             ImportState::Validated => (VALIDATED, None),
             ImportState::FailedChecks => (FAILED, Some("checks")),
             ImportState::Expired => (FAILED, Some(EXPIRED)),
-            ImportState::Quarantined => ("quarantined", Some(STALE_SEQUENCE)),
+            ImportState::FailedLoad => (FAILED, Some("load")),
+            ImportState::QuarantinedAtCreate(why) | ImportState::Quarantined(why) => {
+                ("quarantined", Some(why.reason()))
+            }
+            ImportState::Published => ("published", None),
+            ImportState::Superseded => ("superseded", None),
         }
     }
 
@@ -80,7 +123,10 @@ impl ImportState {
     /// Whether the import has parts to show; the others took none in, or
     /// have to be created again.
     pub fn has_parts(self) -> bool {
-        !matches!(self, ImportState::Expired | ImportState::Quarantined)
+        !matches!(
+            self,
+            ImportState::Expired | ImportState::QuarantinedAtCreate(_)
+        )
     }
 
     /// Whether the delivery as a whole has been checked.
@@ -126,7 +172,8 @@ pub struct ImportView {
     rows_per_part: u64,
     parts_held: Vec<u64>,
     reason: Option<&'static str>,
-    /// Nothing is published yet.
+    /// That of the scope's newest publication, in the states that a
+    /// publication has decided.
     active_sequence: Option<Vec<u64>>,
     failures: Vec<Failure>,
     failures_total: u64,
@@ -171,13 +218,15 @@ impl ImportView {
     }
 
     /// The answer to another delivery under a held ID: it is no import.
-    pub fn conflict(rows_per_part: u64) -> ImportView {
+    /// `publications` are those of the scope that it names.
+    pub fn conflict(rows_per_part: u64, publications: &[Publication]) -> ImportView {
+        let _ = publications;
         ImportView {
             import_id: None,
             state: "quarantined",
             rows_per_part,
             parts_held: Vec::new(),
-            reason: Some(SEQUENCE_CONFLICT),
+            reason: Some(Quarantine::SequenceConflict.reason()),
             active_sequence: None,
             failures: Vec::new(),
             failures_total: 0,
@@ -193,7 +242,7 @@ impl Attempt {
         let steps: Vec<(u32, &str)> = steps
             .map(|step| (step.number, step.outcome.as_str()))
             .collect();
-        ImportState::of(&self.import.quarantine_reason, &steps)
+        ImportState::of(&self.import.quarantine_reason, &steps, None)
     }
 
     pub fn is_due_to_expire(&self, now: i64) -> bool {
@@ -204,6 +253,7 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::super::catalogue::{Import, Step};
+    use super::super::publish::Dates;
     use super::super::totals::{Totals, TotalsRow};
     use super::*;
 
@@ -226,8 +276,10 @@ mod tests {
                     number: *number,
                     outcome: (*outcome).to_owned(),
                     faults: faults.to_vec(),
+                    taken_at: 1,
                 })
                 .collect(),
+            publications: None,
         }
     }
 
@@ -246,9 +298,38 @@ mod tests {
 
     /// An import as it is answered, where these fields differ between them.
     fn expected(state: &str, held: &str, reason: &str, failures: &str, sums: &str) -> String {
+        beside_others(state, held, reason, "null", failures, sums)
+    }
+
+    /// The same with its scope's `active_sequence`.
+    fn beside_others(
+        state: &str,
+        held: &str,
+        reason: &str,
+        active: &str,
+        failures: &str,
+        sums: &str,
+    ) -> String {
+        let eligible = reason == "\"load\"";
         format!(
-            r#"{{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"{state}","rows_per_part":1000,"parts_held":{held},"reason":{reason},"active_sequence":null,{failures},"replay_eligible":false,"control_totals":{sums}}}"#
+            r#"{{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"{state}","rows_per_part":1000,"parts_held":{held},"reason":{reason},"active_sequence":{active},{failures},"replay_eligible":{eligible},"control_totals":{sums}}}"#
         )
+    }
+
+    /// A publication of the scope: the import's own, or another's.
+    fn publication(epoch: u64, is_own: bool, sequence: &[u64]) -> Publication {
+        let identity = match is_own {
+            true => "40c89f1246805bcf90c313cc3fb2e958",
+            false => "887ff0a44532cd7d975aaec567820c35",
+        };
+        Publication {
+            epoch,
+            identity: identity.to_owned(),
+            attempt: 1,
+            sequence: sequence.to_vec(),
+            arrived_at: 1,
+            dates: Dates::NONE,
+        }
     }
 
     fn fault(row_ordinal: u64, column: &str, check: &str) -> StoredFault {
@@ -268,7 +349,7 @@ mod tests {
         HeldPart::confirmed(part, Vec::new(), faults, faults_total)
     }
 
-    /// T3; T1 of the third part.
+    /// T3; T1 of the third part; T4 of the fourth.
     #[test]
     fn the_state_of_an_import() {
         // -0.5 and 90 in one part, 90 and nothing in the next.
@@ -349,6 +430,133 @@ mod tests {
             assert_eq!(shown(&attempt, parts), answer, "{quarantine_reason:?}");
         }
 
+        // What a later step and the scope's publications make of it.
+        let load_failed = (3, "load_failed", &[][..]);
+        let replayed = (4, "replayed", &[][..]);
+        let failed_again = (5, "load_failed", &[][..]);
+        let stale = (3, "stale_sequence", &[][..]);
+        let conflict = (3, "sequence_conflict", &[][..]);
+        let (own, other) = (publication(4, true, &[2]), publication(3, false, &[1]));
+        let newer = publication(5, false, &[3]);
+        let replaced = [newer.clone(), own.clone(), other.clone()];
+        let beside_other = [own.clone(), other.clone()];
+        let (newer, other) = ([newer], [other]);
+        for (steps, publications, state, reason, active) in [
+            (
+                &[commit, validated][..],
+                &beside_other[..],
+                "published",
+                "null",
+                "[2]",
+            ),
+            (&[commit, validated], &replaced, "superseded", "null", "[3]"),
+            // One server published while another said this.
+            (
+                &[commit, validated, load_failed],
+                &[own],
+                "published",
+                "null",
+                "[2]",
+            ),
+            (
+                &[commit, validated, load_failed],
+                &replaced,
+                "superseded",
+                "null",
+                "[3]",
+            ),
+            (
+                &[commit, validated, stale],
+                &newer,
+                "quarantined",
+                "\"stale_sequence\"",
+                "[3]",
+            ),
+            (
+                &[
+                    commit,
+                    validated,
+                    load_failed,
+                    replayed,
+                    (5, "stale_sequence", &[]),
+                ],
+                &newer,
+                "quarantined",
+                "\"stale_sequence\"",
+                "[3]",
+            ),
+            (
+                &[commit, validated, conflict],
+                &[publication(3, false, &[1])],
+                "quarantined",
+                "\"sequence_conflict\"",
+                "[1]",
+            ),
+            // Its manifest was not the newest, and nothing is published.
+            (
+                &[commit, validated, stale],
+                &[],
+                "quarantined",
+                "\"stale_sequence\"",
+                "null",
+            ),
+            // Nobody names a sequence here.
+            (
+                &[commit, validated, stale],
+                &[publication(3, false, &[])],
+                "quarantined",
+                "\"stale_sequence\"",
+                "[]",
+            ),
+            (
+                &[commit, validated, load_failed],
+                &other,
+                "failed",
+                "\"load\"",
+                "null",
+            ),
+            (
+                &[commit, validated, load_failed, replayed],
+                &other,
+                "validated",
+                "null",
+                "null",
+            ),
+            (
+                &[commit, validated, load_failed, replayed, failed_again],
+                &[],
+                "failed",
+                "\"load\"",
+                "null",
+            ),
+            (&[commit, validated], &other, "validated", "null", "null"),
+        ] {
+            let mut attempt = attempt("", steps);
+            attempt.publications = Some(publications.to_vec());
+            assert_eq!(
+                shown(&attempt, &good),
+                beside_others(state, all, reason, active, none, good_sums),
+                "{steps:?}, {publications:?}"
+            );
+        }
+        for (reason, publications, active) in [
+            ("stale_sequence", &[publication(3, false, &[1])][..], "[1]"),
+            (
+                "sequence_conflict",
+                &[publication(3, false, &[1, 2])],
+                "[1,2]",
+            ),
+            ("stale_sequence", &[], "null"),
+        ] {
+            let mut attempt = attempt(reason, &[]);
+            attempt.publications = Some(publications.to_vec());
+            let text = format!("\"{reason}\"");
+            assert_eq!(
+                shown(&attempt, &[]),
+                beside_others("quarantined", "[]", &text, active, none, "null")
+            );
+        }
+
         // A part with a fault: no sums, in any state.
         let of_files = [
             good[0].clone(),
@@ -372,10 +580,18 @@ mod tests {
         assert_eq!(answer.matches(r#"{"part":1,"#).count(), 1000);
         assert!(answer.contains(r#""failures_total":1001,"#), "{answer}");
 
-        assert_eq!(
-            serde_json::to_string(&ImportView::conflict(1000)).expect("JSON"),
-            r#"{"import_id":null,"state":"quarantined","rows_per_part":1000,"parts_held":[],"reason":"sequence_conflict","active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}"#
-        );
+        for (publications, active) in [
+            (&[][..], "null"),
+            (&[publication(3, false, &[1, 2])], "[1,2]"),
+        ] {
+            let conflict = ImportView::conflict(1000, publications);
+            assert_eq!(
+                serde_json::to_string(&conflict).expect("JSON"),
+                format!(
+                    r#"{{"import_id":null,"state":"quarantined","rows_per_part":1000,"parts_held":[],"reason":"sequence_conflict","active_sequence":{active},"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}}"#
+                )
+            );
+        }
     }
 
     #[test]
@@ -390,7 +606,13 @@ mod tests {
             (ImportState::Committed, SIXTY_DAYS, false),
             (ImportState::Validated, SIXTY_DAYS, false),
             (ImportState::FailedChecks, SIXTY_DAYS, false),
-            (ImportState::Quarantined, SIXTY_DAYS, false),
+            (
+                ImportState::QuarantinedAtCreate(Quarantine::StaleSequence),
+                SIXTY_DAYS,
+                false,
+            ),
+            (ImportState::FailedLoad, SIXTY_DAYS, false),
+            (ImportState::Published, SIXTY_DAYS, false),
         ] {
             let found = due_to_expire(state, CREATED, CREATED + waited);
             assert_eq!(found, due, "{state:?}, {waited}");
