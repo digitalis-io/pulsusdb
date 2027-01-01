@@ -20,6 +20,10 @@
 //! A row that is not there at all has no holders to count. Whoever can tell
 //! that one has to be there says so to [`confirmed_when`] or
 //! [`standing_when`], which then read again for it too.
+//!
+//! What one try has shown, a later one has to show as well. The server that
+//! alone held a row may go away between two tries, and those left would then
+//! agree on what stood before it ([`Readings`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -319,6 +323,10 @@ impl<Values: StandingValues> Counted for Stands<Values> {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        self.claims >= earlier.claims
+    }
 }
 
 /// The claim's read: who holds what under one key.
@@ -390,11 +398,49 @@ pub trait Counted: ChRow {
     /// The servers that answered.
     fn servers(&self) -> u64;
 
+    /// Whether this shows each claimed row that `earlier`, an answer to the
+    /// same statement, was made from, or a newer one in its place.
+    fn covers(&self, earlier: &Self) -> bool;
+
     /// Whether each of its rows counts, by the module's rule.
     fn is_confirmed(&self, insert_quorum: u64) -> bool {
         let needed = self.servers().max(insert_quorum);
         self.rows()
             .all(|row| row.claims == 0 || (row.claims == 1 && row.holders >= needed))
+    }
+}
+
+/// The answers to one statement that is sent until its rows are confirmed.
+pub struct Readings<Answer> {
+    insert_quorum: u64,
+    /// What earlier tries have shown and no later one has yet.
+    unseen_since: Vec<Answer>,
+}
+
+impl<Answer: Counted> Readings<Answer> {
+    pub fn new(insert_quorum: u64) -> Self {
+        Readings {
+            insert_quorum,
+            unseen_since: Vec::new(),
+        }
+    }
+
+    /// `answers` when they may be told: see the module's text.
+    pub fn take(
+        &mut self,
+        answers: Vec<Answer>,
+        is_complete: impl Fn(&[Answer]) -> bool,
+    ) -> Option<Vec<Answer>> {
+        self.unseen_since
+            .retain(|earlier| !answers.iter().any(|answer| answer.covers(earlier)));
+        let are_confirmed = answers
+            .iter()
+            .all(|answer| answer.is_confirmed(self.insert_quorum));
+        if self.unseen_since.is_empty() && are_confirmed && is_complete(&answers) {
+            return Some(answers);
+        }
+        self.unseen_since.extend(answers);
+        None
     }
 }
 
@@ -428,6 +474,7 @@ async fn read_confirmed<Answer: Counted>(
     is_complete: impl Fn(&[Answer]) -> bool,
 ) -> Result<Vec<Answer>, ClaimError> {
     let deadline = Instant::now() + WAIT;
+    let mut readings = Readings::new(tables.insert_quorum);
     loop {
         let answers = tokio::time::timeout_at(deadline, read::<Answer>(client, tables, statement))
             .await
@@ -439,9 +486,7 @@ async fn read_confirmed<Answer: Counted>(
                 if most_claims > 1 {
                     return Err(ClaimError::two_rows(statement));
                 }
-                let quorum = tables.insert_quorum;
-                if is_complete(&answers) && answers.iter().all(|answer| answer.is_confirmed(quorum))
-                {
+                if let Some(answers) = readings.take(answers, &is_complete) {
                     return Ok(answers);
                 }
                 ClaimError::NotOnEveryServer
@@ -519,5 +564,29 @@ mod tests {
                 "{read:?}, quorum {quorum}"
             );
         }
+    }
+
+    /// The one of three servers that held the row went away: the two others
+    /// say that there is none, and what was seen says that there is.
+    #[test]
+    fn a_row_that_was_seen_is_not_forgotten() {
+        let read = |holders, servers| {
+            vec![Stands {
+                claims: u64::from(holders > 0),
+                standing_claim: 1,
+                standing: (String::new(),),
+                holders,
+                servers,
+            }]
+        };
+        let mut readings = Readings::new(2);
+        for (holders, servers, is_told) in
+            [(1, 3, false), (0, 2, false), (0, 2, false), (2, 2, true)]
+        {
+            let told = readings.take(read(holders, servers), |_| true);
+            assert_eq!(told.is_some(), is_told, "{holders} of {servers}");
+        }
+        let none = Readings::new(2).take(read(0, 3), |_| true);
+        assert!(none.is_some(), "nobody has seen a row");
     }
 }

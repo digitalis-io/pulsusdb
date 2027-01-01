@@ -83,8 +83,8 @@ ORDER BY source_id
 -- stmt: newest_imports
 WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
                 FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
-SELECT source_id, identity, attempt, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
-FROM (SELECT source_id, identity, attempt, any(quarantine_reason) AS quarantine_reason,
+SELECT source_id, place, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
+FROM (SELECT source_id, identity, attempt, (any(created_at), identity, attempt) AS place, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)

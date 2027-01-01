@@ -22,8 +22,8 @@ use super::receive::now;
 const CHECKS: usize = 4;
 const TENANT_CHECKS: usize = 3;
 
-/// How long the digests of a part are waited for, and how long a read that
-/// did not find them all rests before the next.
+/// How long the digests of a part are waited for, a read that stalls among
+/// them, and how long one that did not find them all rests before the next.
 const WAIT: Duration = Duration::from_secs(10);
 const READ_EVERY: Duration = Duration::from_millis(50);
 
@@ -108,7 +108,7 @@ impl Committed {
         let began = Instant::now();
         let outcome = match self.find_verdict(client, tables).await {
             Ok(Some(verdict)) => self.record(client, tables, verdict).await,
-            Ok(None) => Err("the server asked does not hold all digests yet".to_owned()),
+            Ok(None) => Err("the digests of a part could not all be read in time".to_owned()),
             Err(failure) => Err(failure.to_string()),
         };
         let took_ms = began.elapsed().as_millis() as u64;
@@ -160,14 +160,17 @@ impl Committed {
             let deadline = Instant::now() + WAIT;
             loop {
                 let mut reading = hash.read(&wanted);
-                part_digests(
+                let read = part_digests(
                     client,
                     tables,
                     &self.tenant,
                     wanted.batch_id,
                     |first_row, digests| reading.take(first_row, digests),
-                )
-                .await?;
+                );
+                match tokio::time::timeout_at(deadline, read).await {
+                    Ok(read) => read?,
+                    Err(_) => return Ok(None),
+                }
                 if hash.keep(&wanted, reading) {
                     break;
                 }
@@ -194,5 +197,151 @@ impl Committed {
         take_step(client, tables, tenant, identity, attempt, step, now)
             .await
             .map_err(|failure| failure.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use pulsus_clickhouse::ChConnConfig;
+    use pulsus_costql::bill;
+    use pulsus_costql::delivery::catalogue::Import;
+    use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED};
+
+    use super::*;
+
+    /// The first of two digests, as ClickHouse begins to answer
+    /// `part_digests`.
+    fn first_digest() -> Vec<u8> {
+        let mut block = vec![2];
+        for text in ["first_row", "digests", "UInt64", "String"] {
+            block.push(text.len() as u8);
+            block.extend_from_slice(text.as_bytes());
+        }
+        block.extend_from_slice(&1_u64.to_le_bytes());
+        block.push(32);
+        block.extend_from_slice(&[7; 32]);
+        let compressed = clickhouse::_priv::lz4_compress(&block).expect("a block");
+        let mut answer = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        answer.extend_from_slice(&compressed);
+        answer
+    }
+
+    /// A ClickHouse that answers the read of digests with `beginning`, and
+    /// then neither goes on nor ends.
+    async fn stalls_after(beginning: Vec<u8>) -> ChClient {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let address = listener.local_addr().expect("its address");
+        std::thread::spawn(move || {
+            let mut stalled = Vec::new();
+            for mut connection in listener.incoming().flatten() {
+                let (mut request, mut piece) = (Vec::new(), [0; 4096]);
+                let is_probe = loop {
+                    let read = connection.read(&mut piece).unwrap_or(0);
+                    request.extend_from_slice(&piece[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    if read == 0 || text.ends_with("SELECT 1") {
+                        break true;
+                    }
+                    if text.contains("cost_import_digests") {
+                        break false;
+                    }
+                };
+                let none = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let answer = if is_probe { &none[..] } else { &beginning };
+                let _ = connection.write_all(answer);
+                if !is_probe {
+                    stalled.push(connection);
+                }
+            }
+        });
+        let config = ChConnConfig {
+            server: address.ip().to_string(),
+            http_port: address.port(),
+            pool_size: 1,
+            query_timeout: Duration::from_secs(60),
+            ..ChConnConfig::default()
+        };
+        ChClient::new(config).await.expect("connected")
+    }
+
+    /// An import of one part with two lines, whose check is due.
+    fn committed() -> Committed {
+        let create = serde_json::json!({
+            "delivery_id": "stalls",
+            "dataset": "CostAndUsage",
+            "scope": ["A"],
+            "correction_style": "replacement",
+            "sequence": [1],
+            "mapping_version": 1,
+            "focus_version": "1.5",
+            "format": "parquet",
+            "rows_per_part": 2,
+            "part_count": 1,
+            "row_count": 2,
+            "content_hash": "0".repeat(64),
+            "control_totals": {},
+        });
+        let delivery = bill::delivery(create.to_string().as_bytes()).expect("a delivery");
+        let id = format!("{}-1", delivery.identity("t1", "gcp-main"));
+        let part = serde_json::json!({
+            "part": 1, "held": [2, [0, 1], [], [], 0], "claims": 1, "holders": 1, "servers": 1,
+        });
+        Committed {
+            tenant: "t1".to_owned(),
+            id: ImportId::parse(&id).expect("an import's ID"),
+            attempt: Attempt {
+                identity: delivery.identity("t1", "gcp-main"),
+                attempt: 1,
+                import: Import {
+                    source_id: "gcp-main".to_owned(),
+                    content_hash: String::new(),
+                    content: String::new(),
+                    quarantine_reason: String::new(),
+                    account_scope: Vec::new(),
+                    created_at: 0,
+                },
+                steps: vec![Step {
+                    number: COMMIT_STEP,
+                    outcome: COMMITTED.to_owned(),
+                    faults: Vec::new(),
+                    taken_at: 0,
+                }],
+                publications: None,
+            },
+            delivery,
+            parts: vec![serde_json::from_value(part).expect("a part")],
+        }
+    }
+
+    /// A read of digests that never begins, or never goes on, gives the
+    /// check's place back when the digests' time is over.
+    #[tokio::test]
+    async fn a_read_that_stalls_gives_its_place_back() {
+        let tables = CatalogueTables {
+            database: "pulsus".to_owned(),
+            cluster: None,
+            insert_quorum: 0,
+            log_comment: None,
+        };
+        let stalled = [("no answer", Vec::new()), ("one digest", first_digest())];
+        let mut started = Vec::new();
+        for (case, beginning) in stalled {
+            let client = stalls_after(beginning).await;
+            let checks = Arc::new(Checks::default());
+            checks.carry_on(client, tables.clone(), committed());
+            assert_eq!(checks.running().len(), 1, "{case}: a place is taken");
+            started.push((case, checks));
+        }
+        tokio::time::sleep(WAIT - Duration::from_secs(1)).await;
+        for (case, checks) in &started {
+            assert_eq!(checks.running().len(), 1, "{case}: still waiting");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for (case, checks) in &started {
+            assert_eq!(checks.running().len(), 0, "{case}: the place is free");
+        }
     }
 }

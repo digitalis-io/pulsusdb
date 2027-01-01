@@ -164,6 +164,13 @@ impl Counted for NewestManifest {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        self.source_claims >= earlier.source_claims
+            && self.versions >= earlier.versions
+            && self.newest >= earlier.newest
+            && self.registered >= earlier.registered
+    }
 }
 
 const MANIFEST_NEWEST: &str = "\
@@ -234,6 +241,12 @@ impl Counted for ListedSource {
 
     fn servers(&self) -> u64 {
         self.servers
+    }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        let mut versions = earlier.mapping_versions.iter();
+        self.source_id == earlier.source_id
+            && versions.all(|version| self.mapping_versions.contains(version))
     }
 }
 
@@ -431,7 +444,7 @@ fn report(
 #[cfg(test)]
 mod tests {
     use clickhouse::Row as _;
-    use pulsus_catalogue::claim::standing_statement;
+    use pulsus_catalogue::claim::{Readings, standing_statement};
 
     use super::*;
     use crate::delivery::ImportId;
@@ -491,6 +504,46 @@ mod tests {
             .filter_map(|line| line.split_whitespace().next())
             .map(str::to_owned)
             .collect()
+    }
+
+    /// A source and its manifests, as the one of three servers that had all
+    /// of them answered before it went away.
+    #[test]
+    fn a_manifest_that_was_seen_is_not_forgotten() {
+        let newest = |versions: &[u64], holders, servers| NewestManifest {
+            registration: String::new(),
+            source_claims: 1,
+            source_holders: servers,
+            versions: versions.len() as u64,
+            newest: versions.iter().copied().max().unwrap_or(0),
+            registered: u8::from(versions.contains(&2)),
+            manifest: String::new(),
+            manifest_claims: 1,
+            manifest_holders: holders,
+            servers,
+        };
+        let listed = |versions: &[u64], holders, servers| ListedSource {
+            source_id: "gcp-main".to_owned(),
+            standing: (String::new(), 0),
+            source_claims: 1,
+            source_holders: servers,
+            mapping_versions: versions.to_vec(),
+            newest_manifest: String::new(),
+            manifest_claims: 1,
+            manifest_holders: holders,
+            servers,
+        };
+        for (later, is_told) in [(&[1][..], false), (&[1, 2], true), (&[1, 2, 3], true)] {
+            let mut readings = Readings::new(2);
+            assert_eq!(readings.take(vec![newest(&[1, 2], 1, 3)], |_| true), None);
+            let told = readings.take(vec![newest(later, 2, 2)], |_| true);
+            assert_eq!(told.is_some(), is_told, "newest of {later:?}");
+
+            let mut readings = Readings::new(2);
+            assert_eq!(readings.take(vec![listed(&[1, 2], 1, 3)], |_| true), None);
+            let told = readings.take(vec![listed(later, 2, 2)], |_| true);
+            assert_eq!(told.is_some(), is_told, "list of {later:?}");
+        }
     }
 
     /// T10: the statements of `tests/files/statements.sql`, for one server

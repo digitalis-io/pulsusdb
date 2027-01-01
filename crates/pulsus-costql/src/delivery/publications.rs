@@ -115,6 +115,10 @@ impl Counted for NewestEpoch {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        self.epoch >= earlier.epoch
+    }
 }
 
 const NEWEST_EPOCH: &str = "\
@@ -203,6 +207,10 @@ impl Counted for ScopePublication {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        self.epoch == earlier.epoch
+    }
 }
 
 const SCOPE_PUBLICATIONS: &str = "\
@@ -267,6 +275,13 @@ impl Counted for SourcePublication {
     fn servers(&self) -> u64 {
         self.servers
     }
+
+    fn covers(&self, earlier: &Self) -> bool {
+        let names_an_import = |read: &Self| !read.published_import.0.is_empty();
+        self.source_id == earlier.source_id
+            && self.last_publication_at >= earlier.last_publication_at
+            && names_an_import(self) >= names_an_import(earlier)
+    }
 }
 
 const SOURCE_PUBLICATIONS: &str = "\
@@ -300,4 +315,67 @@ pub async fn source_publications(
 ) -> Result<Vec<SourcePublication>, ClaimError> {
     let statement = source_publications_statement(tables, tenant);
     confirmed(client, tables, &statement).await
+}
+
+#[cfg(test)]
+mod tests {
+    use pulsus_catalogue::claim::Readings;
+
+    use super::*;
+
+    /// Whether `later` is told after `first`, which one server of three held
+    /// that then went away.
+    fn is_told<Answer: Counted>(first: Answer, later: Vec<Answer>) -> bool {
+        let mut readings = Readings::new(2);
+        assert!(readings.take(vec![first], |_| true).is_none());
+        readings.take(later, |_| true).is_some()
+    }
+
+    #[test]
+    fn a_publication_that_was_seen_is_not_forgotten() {
+        let newest = |epoch, holders, servers| NewestEpoch {
+            epoch,
+            newest_published_at: 0,
+            claims: 1,
+            holders,
+            servers,
+        };
+        for (later, expected) in [(11, false), (12, true), (13, true)] {
+            let told = is_told(newest(12, 1, 3), vec![newest(later, 2, 2)]);
+            assert_eq!(told, expected, "epoch {later}");
+        }
+        assert!(!is_told(newest(1, 1, 3), vec![]), "no epoch");
+
+        let of_scope = |epoch, holders, servers| ScopePublication {
+            epoch,
+            publication: Default::default(),
+            claims: 1,
+            holders,
+            servers,
+        };
+        for (later, expected) in [(&[11][..], false), (&[12, 11], true), (&[13, 11], false)] {
+            let later = later.iter().map(|epoch| of_scope(*epoch, 2, 2)).collect();
+            let case = format!("{later:?}");
+            assert_eq!(is_told(of_scope(12, 1, 3), later), expected, "{case}");
+        }
+
+        let of_source = |last_publication_at, import: &str, holders, servers| SourcePublication {
+            source_id: "gcp-main".to_owned(),
+            last_publication_at,
+            published_import: (import.to_owned(), 1),
+            publication_claims: 1,
+            publication_holders: holders,
+            servers,
+        };
+        for (at, import, expected) in [
+            (5, "a", true),
+            (6, "b", true),
+            (4, "a", false),
+            (5, "", false),
+        ] {
+            let later = vec![of_source(at, import, 2, 2)];
+            let told = is_told(of_source(5, "a", 1, 3), later);
+            assert_eq!(told, expected, "{import:?} at {at}");
+        }
+    }
 }
