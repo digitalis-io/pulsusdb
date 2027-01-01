@@ -845,9 +845,9 @@ pub enum ReadError {
 }
 
 impl From<super::pipeline::PipelineError> for ReadError {
-    fn from(e: super::pipeline::PipelineError) -> Self {
+    fn from(error: super::pipeline::PipelineError) -> Self {
         ReadError::PipelineInvalid {
-            reason: e.to_string(),
+            reason: error.to_string(),
         }
     }
 }
@@ -862,10 +862,10 @@ mod tests {
     #[test]
     fn pipeline_invalid_display_is_the_bare_reason_byte_exact() {
         let reason = "count min sketches are only supported on instant queries";
-        let e = ReadError::PipelineInvalid {
+        let error = ReadError::PipelineInvalid {
             reason: reason.to_string(),
         };
-        assert_eq!(e.to_string(), reason);
+        assert_eq!(error.to_string(), reason);
     }
 
     #[test]

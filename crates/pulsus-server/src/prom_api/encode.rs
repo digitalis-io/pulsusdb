@@ -151,17 +151,17 @@ fn push_labels_object(out: &mut Vec<u8>, labels: &[(String, String)]) {
     refs.sort_by(|a, b| a.0.cmp(&b.0));
     out.push(b'{');
     let mut first = true;
-    for (i, (k, v)) in refs.iter().map(|kv| (&kv.0, &kv.1)).enumerate() {
-        if refs.get(i + 1).is_some_and(|next| next.0 == *k) {
+    for (i, (name, value)) in refs.iter().map(|kv| (&kv.0, &kv.1)).enumerate() {
+        if refs.get(i + 1).is_some_and(|next| next.0 == *name) {
             continue;
         }
         if !first {
             out.push(b',');
         }
         first = false;
-        push_json_string(out, k);
+        push_json_string(out, name);
         out.push(b':');
-        push_json_string(out, v);
+        push_json_string(out, value);
     }
     out.push(b'}');
 }
@@ -186,7 +186,7 @@ fn push_labels_object(out: &mut Vec<u8>, labels: &[(String, String)]) {
 /// This function therefore always renders `%f`-style via
 /// [`push_prom_float`]'s fixed-point step — never scientific notation —
 /// reproducing Go's shortest round-trip decimal digits (via
-/// `format!("{v:e}")`'s mantissa) placed at the correct decimal-point
+/// `format!("{value:e}")`'s mantissa) placed at the correct decimal-point
 /// position for *every* finite magnitude, including the `5e-324`
 /// subnormal boundary. Special values first (`NaN`/`+Inf`/
 /// `-Inf` as literal strings, `-0`/`0` verbatim). Sample values are always
@@ -197,28 +197,32 @@ fn push_labels_object(out: &mut Vec<u8>, labels: &[(String, String)]) {
 /// Since issue #795 a test wrapper over [`push_prom_float`], which every
 /// writer calls.
 #[cfg(test)]
-pub(crate) fn prom_float(v: f64) -> String {
+pub(crate) fn prom_float(value: f64) -> String {
     let mut out = Vec::new();
-    push_prom_float(&mut out, v);
+    push_prom_float(&mut out, value);
     String::from_utf8(out).expect("ASCII")
 }
 
 /// [`prom_float`] appended to `out` (issue #795).
-pub(crate) fn push_prom_float(out: &mut Vec<u8>, v: f64) {
-    if v.is_nan() {
+pub(crate) fn push_prom_float(out: &mut Vec<u8>, value: f64) {
+    if value.is_nan() {
         out.extend_from_slice(b"NaN");
         return;
     }
-    if v.is_infinite() {
-        out.extend_from_slice(if v.is_sign_positive() {
+    if value.is_infinite() {
+        out.extend_from_slice(if value.is_sign_positive() {
             b"+Inf"
         } else {
             b"-Inf"
         });
         return;
     }
-    if v == 0.0 {
-        out.extend_from_slice(if v.is_sign_negative() { b"-0" } else { b"0" });
+    if value == 0.0 {
+        out.extend_from_slice(if value.is_sign_negative() {
+            b"-0"
+        } else {
+            b"0"
+        });
         return;
     }
 
@@ -226,30 +230,30 @@ pub(crate) fn push_prom_float(out: &mut Vec<u8>, v: f64) {
     let mut buf = [0u8; 32];
     let len = {
         let mut cursor: &mut [u8] = &mut buf;
-        std::io::Write::write_fmt(&mut cursor, format_args!("{v:e}"))
+        std::io::Write::write_fmt(&mut cursor, format_args!("{value:e}"))
             .expect("an f64's {v:e} text fits 32 bytes");
         32 - cursor.len()
     };
     let sci = &buf[..len];
-    let e = sci
+    let exponent_at = sci
         .iter()
         .position(|&b| b == b'e')
         .expect("Rust's {v:e} formatter always emits exactly one 'e'");
-    let (mantissa_part, exp_part) = (&sci[..e], &sci[e + 1..]);
+    let (mantissa_part, exp_part) = (&sci[..exponent_at], &sci[exponent_at + 1..]);
     let exp: i32 = std::str::from_utf8(exp_part)
         .expect("ASCII")
         .parse()
         .expect("Rust's {v:e} exponent is always a valid integer literal");
 
     let mut digits = [0u8; 32];
-    let mut n = 0;
-    for &b in mantissa_part {
-        if b != b'-' && b != b'.' {
-            digits[n] = b;
-            n += 1;
+    let mut digit_count = 0;
+    for &byte in mantissa_part {
+        if byte != b'-' && byte != b'.' {
+            digits[digit_count] = byte;
+            digit_count += 1;
         }
     }
-    let digits = &digits[..n];
+    let digits = &digits[..digit_count];
     if mantissa_part.first() == Some(&b'-') {
         out.push(b'-');
     }
@@ -278,22 +282,22 @@ pub(crate) fn push_prom_float(out: &mut Vec<u8>, v: f64) {
 /// parses back to the same `f64`, bit for bit, `zmij`'s shortest round-trip
 /// text without a trailing `.0`; every NaN as `NaN`; the infinities as `+Inf`
 /// and `-Inf`.
-fn push_sample_value(out: &mut Vec<u8>, v: f64) {
-    if v.is_nan() {
+fn push_sample_value(out: &mut Vec<u8>, value: f64) {
+    if value.is_nan() {
         out.extend_from_slice(b"NaN");
-    } else if v.is_infinite() {
-        out.extend_from_slice(if v > 0.0 { b"+Inf" } else { b"-Inf" });
+    } else if value.is_infinite() {
+        out.extend_from_slice(if value > 0.0 { b"+Inf" } else { b"-Inf" });
     } else {
         let mut buf = zmij::Buffer::new();
-        let text = buf.format_finite(v).as_bytes();
+        let text = buf.format_finite(value).as_bytes();
         out.extend_from_slice(text.strip_suffix(b".0").unwrap_or(text));
     }
 }
 
 /// [`push_sample_value`] in quotes.
-fn push_quoted_sample(out: &mut Vec<u8>, v: f64) {
+fn push_quoted_sample(out: &mut Vec<u8>, value: f64) {
     out.push(b'"');
-    push_sample_value(out, v);
+    push_sample_value(out, value);
     out.push(b'"');
 }
 
@@ -333,18 +337,18 @@ fn push_prom_timestamp(out: &mut Vec<u8>, ms: i64) {
 }
 
 /// Sample values are always quoted JSON strings (docs/api.md §3.1).
-fn quoted_value(v: f64) -> String {
+fn quoted_value(value: f64) -> String {
     let mut out = Vec::new();
-    push_quoted_value(&mut out, v);
+    push_quoted_value(&mut out, value);
     String::from_utf8(out).expect("ASCII")
 }
 
 /// [`quoted_value`] appended to `out` (issue #795). The text is only
 /// digits, `.`, `-`, `+Inf`, `-Inf` and `NaN`, which JSON escaping leaves
 /// alone.
-fn push_quoted_value(out: &mut Vec<u8>, v: f64) {
+fn push_quoted_value(out: &mut Vec<u8>, value: f64) {
     out.push(b'"');
-    push_prom_float(out, v);
+    push_prom_float(out, value);
     out.push(b'"');
 }
 
@@ -391,21 +395,25 @@ struct StageWire<'a> {
     note: Option<&'a str>,
 }
 
-fn explain_json(e: &PlanExplain) -> String {
+fn explain_json(explain: &PlanExplain) -> String {
     let wire = ExplainWire {
-        result_type: e.result_type,
-        exactness: if e.rollup { "rollup" } else { "raw-exact" },
-        stages: e
+        result_type: explain.result_type,
+        exactness: if explain.rollup {
+            "rollup"
+        } else {
+            "raw-exact"
+        },
+        stages: explain
             .stages
             .iter()
-            .map(|s: &ExplainStage| StageWire {
-                name: s.name,
-                sql: &s.sql,
-                note: s.note.as_deref(),
+            .map(|stage: &ExplainStage| StageWire {
+                name: stage.name,
+                sql: &stage.sql,
+                note: stage.note.as_deref(),
             })
             .collect(),
-        plan: e.plan.as_ref(),
-        plans: &e.plans,
+        plan: explain.plan.as_ref(),
+        plans: &explain.plans,
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
 }
@@ -447,26 +455,26 @@ pub(crate) fn explain_only_response(
     answer: &pulsus_read::ExplainOnly,
     read_cache: Option<&str>,
 ) -> Response {
-    let e = &answer.explain;
+    let explain = &answer.explain;
     let wire = ExplainOnlyWire {
-        result_type: e.result_type,
-        routing: e.routing.as_ref().map(|r| RoutingWire {
-            chosen: match r.chosen {
+        result_type: explain.result_type,
+        routing: explain.routing.as_ref().map(|routing| RoutingWire {
+            chosen: match routing.chosen {
                 pulsus_read::RouteChoice::Raw => "raw",
                 pulsus_read::RouteChoice::Rollup => "rollup",
             },
-            reason: &r.reason,
+            reason: &routing.reason,
         }),
-        stages: e
+        stages: explain
             .stages
             .iter()
-            .map(|s: &ExplainStage| StageWire {
-                name: s.name,
-                sql: &s.sql,
-                note: s.note.as_deref(),
+            .map(|stage: &ExplainStage| StageWire {
+                name: stage.name,
+                sql: &stage.sql,
+                note: stage.note.as_deref(),
             })
             .collect(),
-        plans: &e.plans,
+        plans: &explain.plans,
         statements: answer
             .statements
             .iter()
@@ -479,7 +487,7 @@ pub(crate) fn explain_only_response(
                     .collect(),
             })
             .collect(),
-        undetermined: &e.undetermined,
+        undetermined: &explain.undetermined,
         memory: answer.memory.label(),
         read_cache,
     };
@@ -525,12 +533,12 @@ fn push_exact_item(series: &ExactSeries, range: bool, out: &mut Vec<u8>) {
     out.extend_from_slice(if range { b"]}" } else { b"}" });
 }
 
-fn push_matrix_item(s: &MatrixSeries, out: &mut Vec<u8>) {
-    out.reserve(64 + 32 * s.points.len());
+fn push_matrix_item(series: &MatrixSeries, out: &mut Vec<u8>) {
+    out.reserve(64 + 32 * series.points.len());
     out.extend_from_slice(b"{\"metric\":");
-    push_labels_object(out, &s.labels);
+    push_labels_object(out, &series.labels);
     out.extend_from_slice(b",\"values\":[");
-    for (i, (t_ms, value)) in s.points.iter().enumerate() {
+    for (i, (t_ms, value)) in series.points.iter().enumerate() {
         if i > 0 {
             out.push(b',');
         }
@@ -543,13 +551,13 @@ fn push_matrix_item(s: &MatrixSeries, out: &mut Vec<u8>) {
     out.extend_from_slice(b"]}");
 }
 
-fn push_vector_item(s: &VectorSample, at_ms: i64, out: &mut Vec<u8>) {
+fn push_vector_item(sample: &VectorSample, at_ms: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(b"{\"metric\":");
-    push_labels_object(out, &s.labels);
+    push_labels_object(out, &sample.labels);
     out.extend_from_slice(b",\"value\":[");
     push_prom_timestamp(out, at_ms);
     out.push(b',');
-    push_quoted_sample(out, s.value);
+    push_quoted_sample(out, sample.value);
     out.extend_from_slice(b"]}");
 }
 
@@ -574,27 +582,27 @@ fn histogram_boundary_code(lower_inclusive: bool, upper_inclusive: bool) -> u8 {
 /// ([`push_quoted_sample`], [`push_sample_value`]'s contract); zero-count
 /// buckets are skipped; the `buckets` key is omitted entirely when every
 /// bucket is empty (upstream's `bucketFound` guard).
-fn push_histogram_json(out: &mut Vec<u8>, h: &pulsus_model::FloatHistogram) {
+fn push_histogram_json(out: &mut Vec<u8>, histogram: &pulsus_model::FloatHistogram) {
     out.extend_from_slice(b"{\"count\":");
-    push_quoted_sample(out, h.count);
+    push_quoted_sample(out, histogram.count);
     out.extend_from_slice(b",\"sum\":");
-    push_quoted_sample(out, h.sum);
+    push_quoted_sample(out, histogram.sum);
     let mut any = false;
-    for b in h.all_buckets() {
-        if b.count == 0.0 {
+    for bucket in histogram.all_buckets() {
+        if bucket.count == 0.0 {
             continue;
         }
         out.extend_from_slice(if any { b"," } else { b",\"buckets\":[" });
         any = true;
-        let code = histogram_boundary_code(b.lower_inclusive, b.upper_inclusive);
+        let code = histogram_boundary_code(bucket.lower_inclusive, bucket.upper_inclusive);
         out.push(b'[');
         out.push(b'0' + code);
         out.push(b',');
-        push_quoted_sample(out, b.lower);
+        push_quoted_sample(out, bucket.lower);
         out.push(b',');
-        push_quoted_sample(out, b.upper);
+        push_quoted_sample(out, bucket.upper);
         out.push(b',');
-        push_quoted_sample(out, b.count);
+        push_quoted_sample(out, bucket.count);
         out.push(b']');
     }
     if any {
@@ -603,8 +611,8 @@ fn push_histogram_json(out: &mut Vec<u8>, h: &pulsus_model::FloatHistogram) {
     out.push(b'}');
 }
 
-fn push_hist_or_float(out: &mut Vec<u8>, v: &HistOrFloat) {
-    match v {
+fn push_hist_or_float(out: &mut Vec<u8>, value: &HistOrFloat) {
+    match value {
         HistOrFloat::Float(f) => push_quoted_sample(out, *f),
         HistOrFloat::Hist(h) => push_histogram_json(out, h),
     }
@@ -613,19 +621,19 @@ fn push_hist_or_float(out: &mut Vec<u8>, v: &HistOrFloat) {
 /// M7-A5b-i: one `QueryResult::VectorHist` element — `"value"` for a float,
 /// `"histogram"` for a native histogram (`web/api/v1/json_codec.go`
 /// `marshalSampleJSON`, pinned `40af9c2`).
-fn push_hist_vector_item(s: &HistVectorSample, at_ms: i64, out: &mut Vec<u8>) {
-    let key: &[u8] = match &s.value {
+fn push_hist_vector_item(sample: &HistVectorSample, at_ms: i64, out: &mut Vec<u8>) {
+    let key: &[u8] = match &sample.value {
         HistOrFloat::Float(_) => b"value",
         HistOrFloat::Hist(_) => b"histogram",
     };
     out.extend_from_slice(b"{\"metric\":");
-    push_labels_object(out, &s.labels);
+    push_labels_object(out, &sample.labels);
     out.extend_from_slice(b",\"");
     out.extend_from_slice(key);
     out.extend_from_slice(b"\":[");
     push_prom_timestamp(out, at_ms);
     out.push(b',');
-    push_hist_or_float(out, &s.value);
+    push_hist_or_float(out, &sample.value);
     out.extend_from_slice(b"]}");
 }
 
@@ -635,11 +643,11 @@ fn push_hist_vector_item(s: &HistVectorSample, at_ms: i64, out: &mut Vec<u8>) {
 /// `40af9c2`), each internally time-ordered but not interleaved with the
 /// other; both keys are omitted when empty (mirrors the float `"values"`-
 /// only shape when there are no histogram points at all).
-fn push_hist_matrix_item(s: &HistMatrixSeries, out: &mut Vec<u8>) {
+fn push_hist_matrix_item(series: &HistMatrixSeries, out: &mut Vec<u8>) {
     let mut values: Vec<u8> = Vec::new();
     let mut histograms: Vec<u8> = Vec::new();
-    for (t_ms, v) in &s.points {
-        let array = match v {
+    for (t_ms, value) in &series.points {
+        let array = match value {
             HistOrFloat::Float(_) => &mut values,
             HistOrFloat::Hist(_) => &mut histograms,
         };
@@ -649,11 +657,11 @@ fn push_hist_matrix_item(s: &HistMatrixSeries, out: &mut Vec<u8>) {
         array.push(b'[');
         push_prom_timestamp(array, *t_ms);
         array.push(b',');
-        push_hist_or_float(array, v);
+        push_hist_or_float(array, value);
         array.push(b']');
     }
     out.extend_from_slice(b"{\"metric\":");
-    push_labels_object(out, &s.labels);
+    push_labels_object(out, &series.labels);
     if !values.is_empty() {
         out.extend_from_slice(b",\"values\":[");
         out.extend_from_slice(&values);
@@ -690,28 +698,28 @@ fn annotations_suffix(
     if stats_requested {
         warnings.push(STATS_UNSUPPORTED_WARNING.to_string());
     }
-    let mut s = String::new();
+    let mut suffix = String::new();
     if !warnings.is_empty() {
-        s.push_str(",\"warnings\":[");
-        for (i, w) in warnings.iter().enumerate() {
+        suffix.push_str(",\"warnings\":[");
+        for (i, warning) in warnings.iter().enumerate() {
             if i > 0 {
-                s.push(',');
+                suffix.push(',');
             }
-            s.push_str(&json_string(w));
+            suffix.push_str(&json_string(warning));
         }
-        s.push(']');
+        suffix.push(']');
     }
     if !infos.is_empty() {
-        s.push_str(",\"infos\":[");
-        for (i, w) in infos.iter().enumerate() {
+        suffix.push_str(",\"infos\":[");
+        for (i, info) in infos.iter().enumerate() {
             if i > 0 {
-                s.push(',');
+                suffix.push(',');
             }
-            s.push_str(&json_string(w));
+            suffix.push_str(&json_string(info));
         }
-        s.push(']');
+        suffix.push(']');
     }
-    s
+    suffix
 }
 
 /// Encodes a `query`/`query_range` result (docs/api.md §3.1/§3.2):
@@ -756,10 +764,10 @@ pub(crate) fn query_response(
     )
 }
 
-/// Keeps the first `n` of `items`; `true` when that dropped some.
-fn cut_to<T>(items: &mut Vec<T>, n: usize) -> bool {
-    let cut = items.len() > n;
-    items.truncate(n);
+/// Keeps the first `most` of `items`; `true` when that dropped some.
+fn cut_to<T>(items: &mut Vec<T>, most: usize) -> bool {
+    let cut = items.len() > most;
+    items.truncate(most);
     cut
 }
 
@@ -908,13 +916,13 @@ pub(crate) fn query_response_annotated(
         // the root object) get appended. The prior version closed `data`
         // before calling `explain_suffix`, which put `explain` as a
         // top-level sibling of `data` instead of nested under it.
-        QueryResult::Scalar(v) => {
+        QueryResult::Scalar(value) => {
             meter.add(1, 1);
             let data_body = explain_suffix(
                 format!(
                     "{{\"status\":\"success\",\"data\":{{\"resultType\":\"scalar\",\"result\":[{},{}]",
                     prom_timestamp(at_ms),
-                    quoted_value(v)
+                    quoted_value(value)
                 ),
                 explain.as_ref(),
             );
@@ -924,13 +932,13 @@ pub(crate) fn query_response_annotated(
         // Prometheus `resultType:"string"` shape, `result: [<t>,"<val>"]`
         // with the request's evaluation time stamped here (the Scalar
         // precedent; the value variant carries no timestamp).
-        QueryResult::String(s) => {
+        QueryResult::String(text) => {
             meter.add(1, 1);
             let data_body = explain_suffix(
                 format!(
                     "{{\"status\":\"success\",\"data\":{{\"resultType\":\"string\",\"result\":[{},{}]",
                     prom_timestamp(at_ms),
-                    json_string(&s)
+                    json_string(&text)
                 ),
                 explain.as_ref(),
             );
@@ -1039,12 +1047,12 @@ pub(crate) fn series_response(
 // per distinct descriptor `metric_metadata` holds.
 // ---------------------------------------------------------------------
 
-fn render_metadata_descriptor(m: &MetricMeta) -> String {
+fn render_metadata_descriptor(metadata: &MetricMeta) -> String {
     format!(
         "{{\"type\":{},\"help\":{},\"unit\":{}}}",
-        json_string(&m.metric_type),
-        json_string(&m.help),
-        json_string(&m.unit)
+        json_string(&metadata.metric_type),
+        json_string(&metadata.help),
+        json_string(&metadata.unit)
     )
 }
 
@@ -1110,15 +1118,15 @@ fn render_exemplar_series(series: &ExemplarSeries) -> Vec<u8> {
         "{{\"seriesLabels\":{},\"exemplars\":[",
         labels_object_json(&series.series_labels)
     );
-    for (i, e) in series.exemplars.iter().enumerate() {
+    for (i, exemplar) in series.exemplars.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str(&format!(
             "{{\"labels\":{},\"value\":{},\"timestamp\":{}}}",
-            labels_object_json(&e.labels),
-            quoted_value(e.value),
-            prom_timestamp(e.unix_milli)
+            labels_object_json(&exemplar.labels),
+            quoted_value(exemplar.value),
+            prom_timestamp(exemplar.unix_milli)
         ));
     }
     out.push_str("]}");
@@ -2267,16 +2275,16 @@ mod tests {
         let res = query_response(QueryResult::Matrix(Vec::new()), Some(explain), 0, false);
         let body = body_string(res).await;
         let json: serde_json::Value = serde_json::from_str(&body).expect("json");
-        let e = &json["data"]["explain"];
-        assert_eq!(e["result_type"], "matrix");
-        assert_eq!(e["exactness"], "raw-exact");
-        assert_eq!(e["stages"][0]["name"], "series_resolution");
-        assert_eq!(e["stages"][0]["sql"], "SELECT fingerprint");
-        assert_eq!(e["stages"][0]["note"], serde_json::Value::Null);
-        assert_eq!(e["stages"][1]["name"], "sample_fetch");
-        assert_eq!(e["stages"][1]["note"], "note");
-        assert_eq!(e["plans"][0]["links"][0]["stage"], "Select(0)");
-        assert_eq!(e["plans"][0]["parts"][0]["kind"], "engine");
+        let explain = &json["data"]["explain"];
+        assert_eq!(explain["result_type"], "matrix");
+        assert_eq!(explain["exactness"], "raw-exact");
+        assert_eq!(explain["stages"][0]["name"], "series_resolution");
+        assert_eq!(explain["stages"][0]["sql"], "SELECT fingerprint");
+        assert_eq!(explain["stages"][0]["note"], serde_json::Value::Null);
+        assert_eq!(explain["stages"][1]["name"], "sample_fetch");
+        assert_eq!(explain["stages"][1]["note"], "note");
+        assert_eq!(explain["plans"][0]["links"][0]["stage"], "Select(0)");
+        assert_eq!(explain["plans"][0]["parts"][0]["kind"], "engine");
         // The key ORDER, which a `Value` comparison cannot see: the
         // three existing keys open the object exactly as they did, and
         // `plans` follows them.
@@ -2424,9 +2432,9 @@ mod tests {
     /// that name in row order.
     #[tokio::test]
     async fn one_key_per_name_with_every_entry() {
-        let meta = |name: &str, t: &str, help: &str, unit: &str| MetricMeta {
+        let meta = |name: &str, metric_type: &str, help: &str, unit: &str| MetricMeta {
             name: name.to_string(),
-            metric_type: t.to_string(),
+            metric_type: metric_type.to_string(),
             help: help.to_string(),
             unit: unit.to_string(),
         };
@@ -2489,8 +2497,8 @@ mod tests {
             series_row_json,
         };
         use pulsus_read::metrics::rows::{ExemplarRow, ExemplarSeriesRow};
-        let controls = |n: u32| -> String {
-            (0..n)
+        let controls = |count: u32| -> String {
+            (0..count)
                 .map(|i| char::from_u32(1 + i % 31).expect("a control character"))
                 .collect()
         };
@@ -2535,19 +2543,19 @@ mod tests {
             exemplars: Vec::new(),
         };
         let bare = body_len(vec![host()]).await;
-        for r in &rows {
+        for row in &rows {
             let mut one = host();
-            one.exemplars.push(keep_exemplar(r.clone()).1);
+            one.exemplars.push(keep_exemplar(row.clone()).1);
             let bytes = body_len(vec![one]).await - bare + 1;
             assert!(
-                bytes <= exemplar_row_json(r),
-                "an exemplar takes {bytes} bytes against its json charge of {}: {r:?}",
-                exemplar_row_json(r)
+                bytes <= exemplar_row_json(row),
+                "an exemplar takes {bytes} bytes against its json charge of {}: {row:?}",
+                exemplar_row_json(row)
             );
         }
         let empty = body_len(Vec::new()).await;
-        for s in &series {
-            let (_, series_labels) = keep_series(s.clone());
+        for row in &series {
+            let (_, series_labels) = keep_series(row.clone());
             let bytes = body_len(vec![ExemplarSeries {
                 series_labels,
                 exemplars: Vec::new(),
@@ -2556,15 +2564,15 @@ mod tests {
                 - empty
                 + 1;
             assert!(
-                bytes <= series_row_json(s),
+                bytes <= series_row_json(row),
                 "a series takes {bytes} bytes against its json charge of {}",
-                series_row_json(s)
+                series_row_json(row)
             );
         }
         let charged = ENVELOPE_CHARGE
             + rows.iter().map(exemplar_row_json).sum::<usize>()
             + series.iter().map(series_row_json).sum::<usize>();
-        let n = rows.len();
+        let row_count = rows.len();
         let answer = assemble(
             rows.into_iter().map(keep_exemplar).collect(),
             series.into_iter().map(keep_series).collect(),
@@ -2577,7 +2585,7 @@ mod tests {
             .iter()
             .map(|s| s["exemplars"].as_array().expect("exemplars").len())
             .sum();
-        assert_eq!(kept, n, "every row is in the answer");
+        assert_eq!(kept, row_count, "every row is in the answer");
         assert!(
             body.len() <= charged,
             "the body is {} bytes against a json charge of {charged}",
@@ -2782,26 +2790,26 @@ mod tests {
     //    they wrote before. The `_before` functions are the writers as they
     //    stood before the change, copied verbatim. --
 
-    fn prom_float_before(v: f64) -> String {
-        if v.is_nan() {
+    fn prom_float_before(value: f64) -> String {
+        if value.is_nan() {
             return "NaN".to_string();
         }
-        if v.is_infinite() {
-            return if v.is_sign_positive() {
+        if value.is_infinite() {
+            return if value.is_sign_positive() {
                 "+Inf".to_string()
             } else {
                 "-Inf".to_string()
             };
         }
-        if v == 0.0 {
-            return if v.is_sign_negative() {
+        if value == 0.0 {
+            return if value.is_sign_negative() {
                 "-0".to_string()
             } else {
                 "0".to_string()
             };
         }
 
-        let sci = format!("{v:e}");
+        let sci = format!("{value:e}");
         let (mantissa_part, exp_str) = sci
             .split_once('e')
             .expect("Rust's {v:e} formatter always emits exactly one 'e'");
@@ -2844,9 +2852,9 @@ mod tests {
 
     /// The new sample-value writer's quoted text (issue #795 part 3): the
     /// value calls of E4's `_before` renderers write through it.
-    fn quoted_sample_for_test(v: f64) -> String {
+    fn quoted_sample_for_test(value: f64) -> String {
         let mut out = Vec::new();
-        push_quoted_sample(&mut out, v);
+        push_quoted_sample(&mut out, value);
         String::from_utf8(out).expect("ASCII")
     }
 
@@ -2858,9 +2866,9 @@ mod tests {
         serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_string())
     }
 
-    fn render_matrix_item_before(s: &MatrixSeries) -> Vec<u8> {
+    fn render_matrix_item_before(series: &MatrixSeries) -> Vec<u8> {
         let mut points = String::new();
-        for (i, (t_ms, value)) in s.points.iter().enumerate() {
+        for (i, (t_ms, value)) in series.points.iter().enumerate() {
             if i > 0 {
                 points.push(',');
             }
@@ -2872,39 +2880,39 @@ mod tests {
         }
         format!(
             "{{\"metric\":{},\"values\":[{}]}}",
-            labels_object_json_before(&s.labels),
+            labels_object_json_before(&series.labels),
             points
         )
         .into_bytes()
     }
 
-    fn render_vector_item_before(s: &VectorSample, at_ms: i64) -> Vec<u8> {
+    fn render_vector_item_before(sample: &VectorSample, at_ms: i64) -> Vec<u8> {
         format!(
             "{{\"metric\":{},\"value\":[{},{}]}}",
-            labels_object_json_before(&s.labels),
+            labels_object_json_before(&sample.labels),
             prom_timestamp_before(at_ms),
-            quoted_sample_for_test(s.value)
+            quoted_sample_for_test(sample.value)
         )
         .into_bytes()
     }
 
-    fn render_histogram_json_before(h: &pulsus_model::FloatHistogram) -> String {
+    fn render_histogram_json_before(histogram: &pulsus_model::FloatHistogram) -> String {
         let mut buckets = String::new();
         let mut any = false;
-        for b in h.all_buckets() {
-            if b.count == 0.0 {
+        for bucket in histogram.all_buckets() {
+            if bucket.count == 0.0 {
                 continue;
             }
             if any {
                 buckets.push(',');
             }
             any = true;
-            let code = histogram_boundary_code(b.lower_inclusive, b.upper_inclusive);
+            let code = histogram_boundary_code(bucket.lower_inclusive, bucket.upper_inclusive);
             buckets.push_str(&format!(
                 "[{code},{},{},{}]",
-                quoted_sample_for_test(b.lower),
-                quoted_sample_for_test(b.upper),
-                quoted_sample_for_test(b.count)
+                quoted_sample_for_test(bucket.lower),
+                quoted_sample_for_test(bucket.upper),
+                quoted_sample_for_test(bucket.count)
             ));
         }
         let buckets_field = if any {
@@ -2914,40 +2922,40 @@ mod tests {
         };
         format!(
             "{{\"count\":{},\"sum\":{}{buckets_field}}}",
-            quoted_sample_for_test(h.count),
-            quoted_sample_for_test(h.sum)
+            quoted_sample_for_test(histogram.count),
+            quoted_sample_for_test(histogram.sum)
         )
     }
 
-    fn render_hist_or_float_before(v: &HistOrFloat) -> String {
-        match v {
+    fn render_hist_or_float_before(value: &HistOrFloat) -> String {
+        match value {
             HistOrFloat::Float(f) => quoted_sample_for_test(*f),
             HistOrFloat::Hist(h) => render_histogram_json_before(h),
         }
     }
 
-    fn render_hist_vector_item_before(s: &HistVectorSample, at_ms: i64) -> Vec<u8> {
-        let key = match &s.value {
+    fn render_hist_vector_item_before(sample: &HistVectorSample, at_ms: i64) -> Vec<u8> {
+        let key = match &sample.value {
             HistOrFloat::Float(_) => "value",
             HistOrFloat::Hist(_) => "histogram",
         };
         format!(
             "{{\"metric\":{},\"{key}\":[{},{}]}}",
-            labels_object_json_before(&s.labels),
+            labels_object_json_before(&sample.labels),
             prom_timestamp_before(at_ms),
-            render_hist_or_float_before(&s.value)
+            render_hist_or_float_before(&sample.value)
         )
         .into_bytes()
     }
 
-    fn render_hist_matrix_item_before(s: &HistMatrixSeries) -> Vec<u8> {
+    fn render_hist_matrix_item_before(series: &HistMatrixSeries) -> Vec<u8> {
         let mut values = String::new();
         let mut any_values = false;
         let mut histograms = String::new();
         let mut any_histograms = false;
-        for (t_ms, v) in &s.points {
-            match v {
-                HistOrFloat::Float(f) => {
+        for (t_ms, value) in &series.points {
+            match value {
+                HistOrFloat::Float(float) => {
                     if any_values {
                         values.push(',');
                     }
@@ -2955,10 +2963,10 @@ mod tests {
                     values.push_str(&format!(
                         "[{},{}]",
                         prom_timestamp_before(*t_ms),
-                        quoted_sample_for_test(*f)
+                        quoted_sample_for_test(*float)
                     ));
                 }
-                HistOrFloat::Hist(h) => {
+                HistOrFloat::Hist(histogram) => {
                     if any_histograms {
                         histograms.push(',');
                     }
@@ -2966,12 +2974,12 @@ mod tests {
                     histograms.push_str(&format!(
                         "[{},{}]",
                         prom_timestamp_before(*t_ms),
-                        render_histogram_json_before(h)
+                        render_histogram_json_before(histogram)
                     ));
                 }
             }
         }
-        let mut body = format!("{{\"metric\":{}", labels_object_json_before(&s.labels));
+        let mut body = format!("{{\"metric\":{}", labels_object_json_before(&series.labels));
         if any_values {
             body.push_str(&format!(",\"values\":[{values}]"));
         }
@@ -2991,12 +2999,12 @@ mod tests {
         }
 
         fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            self.0 = x;
-            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            let mut bits = self.0;
+            bits ^= bits >> 12;
+            bits ^= bits << 25;
+            bits ^= bits >> 27;
+            self.0 = bits;
+            bits.wrapping_mul(0x2545_F491_4F6C_DD1D)
         }
 
         fn below(&mut self, n: u64) -> usize {
@@ -3046,18 +3054,18 @@ mod tests {
     /// its text reads back to the same bits.
     #[test]
     fn prom_float_writes_what_it_wrote_before() {
-        for v in prom_float_inputs() {
-            let text = prom_float(v);
+        for value in prom_float_inputs() {
+            let text = prom_float(value);
             assert_eq!(
                 text,
-                prom_float_before(v),
-                "prom_float({v:e}), bits {:#x}",
-                v.to_bits()
+                prom_float_before(value),
+                "prom_float({value:e}), bits {:#x}",
+                value.to_bits()
             );
-            if v.is_finite() {
+            if value.is_finite() {
                 assert!(!text.contains('e'), "no exponent in {text}");
                 let back: f64 = text.parse().expect("the text is a number");
-                assert_eq!(back.to_bits(), v.to_bits(), "{text} reads back");
+                assert_eq!(back.to_bits(), value.to_bits(), "{text} reads back");
             }
         }
     }
@@ -3110,9 +3118,9 @@ mod tests {
     }
 
     /// V1 and V2's text of one value through [`push_sample_value`].
-    fn sample_text(v: f64) -> String {
+    fn sample_text(value: f64) -> String {
         let mut out = Vec::new();
-        push_sample_value(&mut out, v);
+        push_sample_value(&mut out, value);
         String::from_utf8(out).expect("ASCII")
     }
 
@@ -3155,13 +3163,13 @@ mod tests {
         }
         let mut rng = XorShift::new();
         values.extend((0..5_000_000).map(|_| f64::from_bits(rng.next())));
-        for v in values {
-            let text = sample_text(v);
-            if v.is_nan() {
+        for value in values {
+            let text = sample_text(value);
+            if value.is_nan() {
                 // Payload and sign are not kept: one spelling for every NaN.
-                assert_eq!(text, "NaN", "NaN bits {:#x}", v.to_bits());
-            } else if v.is_infinite() {
-                assert_eq!(text, if v > 0.0 { "+Inf" } else { "-Inf" });
+                assert_eq!(text, "NaN", "NaN bits {:#x}", value.to_bits());
+            } else if value.is_infinite() {
+                assert_eq!(text, if value > 0.0 { "+Inf" } else { "-Inf" });
             } else {
                 assert!(
                     text.bytes().all(|b| b"-0123456789.e+".contains(&b)),
@@ -3169,7 +3177,11 @@ mod tests {
                 );
                 assert!(!text.ends_with(".0"), "{text} ends in .0");
                 let back: f64 = text.parse().expect("the text is a number");
-                assert_eq!(back.to_bits(), v.to_bits(), "{text} reads back to {v:e}");
+                assert_eq!(
+                    back.to_bits(),
+                    value.to_bits(),
+                    "{text} reads back to {value:e}"
+                );
             }
         }
     }
@@ -3190,17 +3202,23 @@ mod tests {
             let mant =
                 10_u64.pow(digits as u32 - 1) + rng.next() % (9 * 10_u64.pow(digits as u32 - 1));
             let lead = -5 + rng.below(21) as i32;
-            let e = lead - (digits - 1);
+            let exponent = lead - (digits - 1);
             let sign = if rng.next() & 1 == 0 { "" } else { "-" };
-            let v: f64 = format!("{sign}{mant}e{e}").parse().expect("a decimal");
-            assert_eq!(sample_text(v), prom_float(v), "decimal {sign}{mant}e{e}");
+            let value: f64 = format!("{sign}{mant}e{exponent}")
+                .parse()
+                .expect("a decimal");
+            assert_eq!(
+                sample_text(value),
+                prom_float(value),
+                "decimal {sign}{mant}e{exponent}"
+            );
         }
     }
 
     /// **V3 (issue #795 part 3): extreme sample values use an exponent.**
     #[test]
     fn extreme_sample_values_use_an_exponent() {
-        for (v, want) in [
+        for (value, want) in [
             (1e21, "1e+21"),
             (1e-7, "1e-7"),
             (1e16, "1e+16"),
@@ -3211,7 +3229,7 @@ mod tests {
             (1e-5, "0.00001"),
             (1e15, "1000000000000000"),
         ] {
-            assert_eq!(sample_text(v), want, "{v:e}");
+            assert_eq!(sample_text(value), want, "{value:e}");
         }
     }
 
@@ -3241,10 +3259,10 @@ mod tests {
             pairs(&[("job", "api"), ("__name__", "up")]),
             pairs(&[("aB", "1"), ("a_b", "2"), ("a", "3")]),
         ];
-        for &k in LABEL_STRINGS {
+        for &name in LABEL_STRINGS {
             for &v in LABEL_STRINGS {
-                inputs.push(pairs(&[(k, v)]));
-                inputs.push(pairs(&[("job", v), (k, "x")]));
+                inputs.push(pairs(&[(name, v)]));
+                inputs.push(pairs(&[("job", v), (name, "x")]));
             }
         }
         for labels in inputs {
@@ -3285,8 +3303,8 @@ mod tests {
         }
     }
 
-    fn hist(h: NativeHistogramParts) -> HistOrFloat {
-        let (schema, zero_threshold, zero_count, count, sum, pos, neg, custom) = h;
+    fn hist(parts: NativeHistogramParts) -> HistOrFloat {
+        let (schema, zero_threshold, zero_count, count, sum, pos, neg, custom) = parts;
         HistOrFloat::Hist(Box::new(
             pulsus_model::NativeHistogram {
                 counter_reset_hint: pulsus_model::CounterResetHint::Unknown,

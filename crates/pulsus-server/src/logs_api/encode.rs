@@ -184,26 +184,26 @@ struct StageWire<'a> {
     note: Option<&'a str>,
 }
 
-fn explain_json(e: &PlanExplain) -> String {
+fn explain_json(explain: &PlanExplain) -> String {
     let wire = ExplainWire {
-        result_type: e.result_type,
-        routing: e.routing.as_ref().map(|r| RoutingWire {
-            chosen: match r.chosen {
+        result_type: explain.result_type,
+        routing: explain.routing.as_ref().map(|routing| RoutingWire {
+            chosen: match routing.chosen {
                 RouteChoice::Rollup => "rollup",
                 RouteChoice::Raw => "raw",
             },
-            reason: &r.reason,
+            reason: &routing.reason,
         }),
-        stages: e
+        stages: explain
             .stages
             .iter()
-            .map(|s: &ExplainStage| StageWire {
-                name: s.name,
-                sql: &s.sql,
-                note: s.note.as_deref(),
+            .map(|stage: &ExplainStage| StageWire {
+                name: stage.name,
+                sql: &stage.sql,
+                note: stage.note.as_deref(),
             })
             .collect(),
-        plan: e.plan.as_ref(),
+        plan: explain.plan.as_ref(),
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
 }
@@ -232,17 +232,17 @@ fn format_unix_seconds(ns: i64) -> String {
 /// strings, everything else via Rust's round-trip `f64` `Display` — always
 /// returned as a **quoted** JSON string (docs/api.md §3.1's convention,
 /// applied consistently here).
-fn format_value_json(v: f64) -> String {
-    let text = if v.is_nan() {
+fn format_value_json(value: f64) -> String {
+    let text = if value.is_nan() {
         "NaN".to_string()
-    } else if v.is_infinite() {
-        if v.is_sign_positive() {
+    } else if value.is_infinite() {
+        if value.is_sign_positive() {
             "+Inf".to_string()
         } else {
             "-Inf".to_string()
         }
     } else {
-        format!("{v}")
+        format!("{value}")
     };
     json_string(&text)
 }
@@ -250,9 +250,10 @@ fn format_value_json(v: f64) -> String {
 /// The UNESCAPED rendered size of one stream item — an exact reservation
 /// for the common case (no `\u00XX` expansion), computed in `O(entries)`
 /// with no per-byte work.
-fn stream_item_estimate(s: &StreamResult) -> usize {
-    23 + s.labels_json.len()
-        + s.entries
+fn stream_item_estimate(stream: &StreamResult) -> usize {
+    23 + stream.labels_json.len()
+        + stream
+            .entries
             .iter()
             .map(|(_, line)| 28 + line.len())
             .sum::<usize>()
@@ -345,22 +346,23 @@ const THIRD_ELEMENT_EMPTY: &str = ",{}";
 /// computed in `O(pairs)` with no per-byte work — the
 /// [`stream_item_estimate`] discipline.
 fn third_element_estimate(cats: &EntryCategories) -> usize {
-    let pairs = |v: &[(String, String)]| -> usize {
+    let pairs = |pairs: &[(String, String)]| -> usize {
         // `"k":"v",` per pair, plus the object's own braces.
-        v.iter()
+        pairs
+            .iter()
             .map(|(k, val)| k.len() + val.len() + 6)
             .sum::<usize>()
             + 2
     };
     // `,{` + `}` plus, per present category, its key and object.
-    let mut n = 3;
+    let mut estimate = 3;
     if !cats.structured_metadata.is_empty() {
-        n += 22 + pairs(&cats.structured_metadata);
+        estimate += 22 + pairs(&cats.structured_metadata);
     }
     if !cats.parsed.is_empty() {
-        n += 10 + pairs(&cats.parsed);
+        estimate += 10 + pairs(&cats.parsed);
     }
-    n
+    estimate
 }
 
 /// Writes one entry's third element (issue #463): `structuredMetadata`
@@ -373,15 +375,15 @@ fn write_third_element(out: &mut Vec<u8>, cats: &EntryCategories) {
     fn object(out: &mut Vec<u8>, key: &str, pairs: &[(String, String)]) {
         out.extend_from_slice(key.as_bytes());
         out.push(b'{');
-        for (i, (k, v)) in pairs.iter().enumerate() {
+        for (i, (name, value)) in pairs.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            if serde_json::to_writer(&mut *out, k).is_err() {
+            if serde_json::to_writer(&mut *out, name).is_err() {
                 out.extend_from_slice(b"\"\"");
             }
             out.push(b':');
-            if serde_json::to_writer(&mut *out, v).is_err() {
+            if serde_json::to_writer(&mut *out, value).is_err() {
                 out.extend_from_slice(b"\"\"");
             }
         }
@@ -425,10 +427,10 @@ enum LabelBytes {
 /// framing, timestamps and JSON-escaped lines are written in place, so
 /// no per-entry `String` and no whole-item second copy is ever live.
 ///
-/// `entries` is the half-open range of `s.entries` this OBJECT carries —
+/// `entries` is the half-open range of `stream.entries` this OBJECT carries —
 /// the whole stream on the query envelope (`ObjectGranularity::PerStream`)
 /// and one entry on the tail (`PerEntry`, issue #469). It is an ABSOLUTE
-/// range into `StreamResult::entries`, and `s.categories` is indexed with
+/// range into `StreamResult::entries`, and `stream.categories` is indexed with
 /// the same numbers, so a split object's third elements stay the ones
 /// belonging to its own entries. A relative index would desynchronise the
 /// two vectors on every object after the first.
@@ -438,7 +440,7 @@ enum LabelBytes {
 /// frame). See [`LabelBytes`].
 fn render_stream_item_into(
     out: &mut Vec<u8>,
-    s: &StreamResult,
+    stream: &StreamResult,
     entries: std::ops::Range<usize>,
     labels: LabelBytes,
     categorize: categorize::Categorize,
@@ -447,14 +449,14 @@ fn render_stream_item_into(
     out.extend_from_slice(b"{\"stream\":");
     match labels {
         LabelBytes::SpaceForReplacementChars => {
-            out.extend_from_slice(space_for_replacement_chars(&s.labels_json).as_bytes());
+            out.extend_from_slice(space_for_replacement_chars(&stream.labels_json).as_bytes());
         }
-        LabelBytes::Verbatim => out.extend_from_slice(s.labels_json.as_bytes()),
+        LabelBytes::Verbatim => out.extend_from_slice(stream.labels_json.as_bytes()),
     }
     out.extend_from_slice(b",\"values\":[");
     let first = entries.start;
-    for (n, (ts, line)) in s.entries[entries].iter().enumerate() {
-        if n > 0 {
+    for (number, (ts, line)) in stream.entries[entries].iter().enumerate() {
+        if number > 0 {
             out.push(b',');
         }
         out.extend_from_slice(b"[\"");
@@ -468,7 +470,7 @@ fn render_stream_item_into(
             // `WireArity::Three`, so the index is in range — but a
             // missing element would still render `,{}` rather than a
             // two-element entry inside a body that advertised three.
-            match s.categories.get(first + n) {
+            match stream.categories.get(first + number) {
                 Some(cats) => write_third_element(out, cats),
                 None => out.extend_from_slice(THIRD_ELEMENT_EMPTY.as_bytes()),
             }
@@ -487,12 +489,12 @@ fn render_stream_item_into(
 /// the shipped body rather than a transcription of it (the
 /// `StreamsFastPathProbe` pattern). Exactly two call sites, asserted by
 /// the source-scan gate.
-fn item_chunk(w: categorize::ItemWriter, s: &StreamResult) -> Vec<u8> {
-    let mut chunk: Vec<u8> = Vec::with_capacity(w.estimate(s));
+fn item_chunk(writer: categorize::ItemWriter, stream: &StreamResult) -> Vec<u8> {
+    let mut chunk: Vec<u8> = Vec::with_capacity(writer.estimate(stream));
     // The query envelope plans [`ObjectGranularity::PerStream`], whose
     // object for this item is its whole entry range — so the chunk is
     // one object carrying every entry, exactly as before issue #469.
-    w.write(&mut chunk, s, 0..s.entries.len());
+    writer.write(&mut chunk, stream, 0..stream.entries.len());
     chunk
 }
 
@@ -600,16 +602,21 @@ mod categorize {
         /// with its own base formula stays exactly as it was on the
         /// plain path.
         ///
-        /// The range is ABSOLUTE into `s.entries`/`s.categories` (issue
+        /// The range is ABSOLUTE into `stream.entries`/`stream.categories` (issue
         /// #469), so a per-entry tail object reserves for its own third
         /// element rather than for the first one's.
-        pub(super) fn third_element_bytes(self, s: &StreamResult, entries: Range<usize>) -> usize {
+        pub(super) fn third_element_bytes(
+            self,
+            stream: &StreamResult,
+            entries: Range<usize>,
+        ) -> usize {
             if !self.categorize.is_on() {
                 return 0;
             }
             entries
                 .map(|i| {
-                    s.categories
+                    stream
+                        .categories
                         .get(i)
                         .map_or(super::THIRD_ELEMENT_EMPTY.len(), third_element_estimate)
                 })
@@ -752,8 +759,8 @@ impl ObjectPlan {
     /// and on `labels_json` respectively. If that were ever wrong the
     /// two objects would still render identical bytes. A stable sort
     /// would additionally allocate scratch.
-    fn build(g: ObjectGranularity, items: &[StreamResult]) -> Self {
-        match g {
+    fn build(granularity: ObjectGranularity, items: &[StreamResult]) -> Self {
+        match granularity {
             ObjectGranularity::PerStream => ObjectPlan::PerStream,
             ObjectGranularity::PerEntry => {
                 let total: usize = items.iter().map(|s| s.entries.len()).sum();
@@ -762,12 +769,12 @@ impl ObjectPlan {
                     "the per-entry plan indexes streams and entries as u32"
                 );
                 let mut plan: Vec<StreamObject> = Vec::with_capacity(total);
-                for (stream, s) in items.iter().enumerate() {
+                for (stream, item) in items.iter().enumerate() {
                     // A stream with NO entries contributes no object:
                     // `{"stream":{…},"values":[]}` is not a shape the
                     // reference emits and not one this envelope ever
                     // carried.
-                    for first_entry in 0..s.entries.len() {
+                    for first_entry in 0..item.entries.len() {
                         plan.push(StreamObject {
                             stream: stream as u32,
                             first_entry: first_entry as u32,
@@ -784,14 +791,18 @@ impl ObjectPlan {
     /// The `PerEntry` comparator, extracted so the totality gate drives
     /// the SAME function [`ObjectPlan::build`] sorts with rather than a
     /// transcription of it.
-    fn order(items: &[StreamResult], a: &StreamObject, b: &StreamObject) -> std::cmp::Ordering {
-        let (sa, sb) = (&items[a.stream as usize], &items[b.stream as usize]);
-        sa.entries[a.first_entry as usize]
+    fn order(
+        items: &[StreamResult],
+        one: &StreamObject,
+        other: &StreamObject,
+    ) -> std::cmp::Ordering {
+        let (sa, sb) = (&items[one.stream as usize], &items[other.stream as usize]);
+        sa.entries[one.first_entry as usize]
             .0
-            .cmp(&sb.entries[b.first_entry as usize].0)
+            .cmp(&sb.entries[other.first_entry as usize].0)
             .then_with(|| sa.labels_json.cmp(&sb.labels_json))
             .then_with(|| sa.fingerprint.cmp(&sb.fingerprint))
-            .then_with(|| a.first_entry.cmp(&b.first_entry))
+            .then_with(|| one.first_entry.cmp(&other.first_entry))
     }
 
     /// How many objects the body renders.
@@ -872,11 +883,11 @@ fn streams_render(
     /// rendered, so the two envelopes cannot disagree about its bytes.
     fn write_advertisement<'a>(out: &mut Vec<u8>, tokens: impl Iterator<Item = &'a str>) {
         out.extend_from_slice(b"\"encodingFlags\":[");
-        for (i, f) in tokens.enumerate() {
+        for (i, token) in tokens.enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            if serde_json::to_writer(&mut *out, f).is_err() {
+            if serde_json::to_writer(&mut *out, token).is_err() {
                 out.extend_from_slice(b"\"\"");
             }
         }
@@ -906,14 +917,14 @@ fn streams_render(
             let drops: usize = dropped.iter().map(|d| d.labels_json.len() + 48).sum();
             let mut suffix: Vec<u8> = Vec::with_capacity(64 + drops + advertisement_len);
             suffix.extend_from_slice(b"],\"dropped_entries\":[");
-            for (i, d) in dropped.iter().enumerate() {
+            for (i, entry) in dropped.iter().enumerate() {
                 if i > 0 {
                     suffix.push(b',');
                 }
                 suffix.extend_from_slice(b"{\"labels\":");
-                suffix.extend_from_slice(d.labels_json.as_bytes());
+                suffix.extend_from_slice(entry.labels_json.as_bytes());
                 suffix.extend_from_slice(b",\"timestamp\":\"");
-                let _ = write!(&mut suffix, "{}", d.timestamp_ns);
+                let _ = write!(&mut suffix, "{}", entry.timestamp_ns);
                 suffix.extend_from_slice(b"\"}");
             }
             suffix.extend_from_slice(b"],\"dropped_total\":");
@@ -978,12 +989,12 @@ pub(crate) fn volume_response(
     json_response(stream_array(
         prefix,
         entries,
-        move |e: &VolumeEntry| {
+        move |entry: &VolumeEntry| {
             // Per-item adapter to reuse `render_vector_item` verbatim —
             // the clone is O(limit)-bounded label pairs, never row data.
             let sample = VectorSample {
-                labels: e.labels.clone(),
-                value: e.bytes as f64,
+                labels: entry.labels.clone(),
+                value: entry.bytes as f64,
             };
             render_vector_item(&sample, end_ns)
         },
@@ -1009,11 +1020,11 @@ pub(crate) fn detected_labels_response(
     json_response(stream_array(
         prefix,
         labels,
-        |l: &DetectedLabelOut| {
+        |label: &DetectedLabelOut| {
             format!(
                 "{{\"label\":{},\"cardinality\":{}}}",
-                json_string(&l.label),
-                l.cardinality
+                json_string(&label.label),
+                label.cardinality
             )
             .into_bytes()
         },
@@ -1104,16 +1115,16 @@ pub(crate) fn detected_fields_response(
     json_response(stream_array(
         prefix,
         out.fields,
-        |f: &DetectedFieldOut| {
+        |field: &DetectedFieldOut| {
             let mut item = String::new();
             item.push_str("{\"label\":");
-            item.push_str(&json_string(&f.label));
+            item.push_str(&json_string(&field.label));
             item.push_str(",\"type\":");
-            item.push_str(&json_string(f.field_type));
-            item.push_str(&format!(",\"cardinality\":{}", f.cardinality));
+            item.push_str(&json_string(field.field_type));
+            item.push_str(&format!(",\"cardinality\":{}", field.cardinality));
             item.push_str(",\"parsers\":");
-            push_json_string_array(&mut item, &f.parsers, JsonStringArray::NullWhenEmpty);
-            if let Some(path) = f.json_path.as_deref().filter(|p| !p.is_empty()) {
+            push_json_string_array(&mut item, &field.parsers, JsonStringArray::NullWhenEmpty);
+            if let Some(path) = field.json_path.as_deref().filter(|p| !p.is_empty()) {
                 item.push_str(",\"jsonPath\":");
                 push_json_string_array(&mut item, path, JsonStringArray::AlwaysArray);
             }
@@ -1192,11 +1203,11 @@ fn push_json_string_array<S: AsRef<str>>(out: &mut String, items: &[S], empty: J
         return;
     }
     out.push('[');
-    for (i, s) in items.iter().enumerate() {
+    for (i, text) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&json_string(s.as_ref()));
+        out.push_str(&json_string(text.as_ref()));
     }
     out.push(']');
 }
@@ -1220,9 +1231,9 @@ pub(crate) fn patterns_response(
     json_response(stream_array(
         prefix,
         series,
-        |s: &PatternSeries| {
+        |pattern: &PatternSeries| {
             let mut samples = String::new();
-            for (i, (secs, count)) in s.samples.iter().enumerate() {
+            for (i, (secs, count)) in pattern.samples.iter().enumerate() {
                 if i > 0 {
                     samples.push(',');
                 }
@@ -1230,8 +1241,8 @@ pub(crate) fn patterns_response(
             }
             format!(
                 "{{\"pattern\":{},\"level\":{},\"samples\":[{samples}]}}",
-                json_string(&s.pattern),
-                json_string(&s.level)
+                json_string(&pattern.pattern),
+                json_string(&pattern.level)
             )
             .into_bytes()
         },
@@ -1305,15 +1316,15 @@ pub(crate) fn tail_frame(
         + render.suffix.len()
         + (0..objects)
             .map(|i| {
-                let o = plan.get(i, &streams);
-                let s = &streams[o.stream as usize];
-                s.labels_json.len()
+                let object = plan.get(i, &streams);
+                let stream = &streams[object.stream as usize];
+                stream.labels_json.len()
                     + 32
-                    + s.entries[o.range()]
+                    + stream.entries[object.range()]
                         .iter()
                         .map(|(_, line)| line.len() + 48)
                         .sum::<usize>()
-                    + render.item.third_element_bytes(s, o.range())
+                    + render.item.third_element_bytes(stream, object.range())
             })
             .sum::<usize>();
     let mut buf: Vec<u8> = Vec::with_capacity(capacity);
@@ -1322,7 +1333,7 @@ pub(crate) fn tail_frame(
         if i > 0 {
             buf.push(b',');
         }
-        let o = plan.get(i, &streams);
+        let object = plan.get(i, &streams);
         // Rendered IN PLACE (issue #312): no per-item `String` copy, and
         // no whole-item temporary — the tail cannot stream, so it writes
         // straight into the frame buffer. The entries are BORROWED from
@@ -1331,15 +1342,15 @@ pub(crate) fn tail_frame(
         // independent of how many entries it carries.
         render
             .item
-            .write(&mut buf, &streams[o.stream as usize], o.range());
+            .write(&mut buf, &streams[object.stream as usize], object.range());
     }
     buf.extend_from_slice(&render.suffix);
     String::from_utf8(buf).expect("rendered JSON is UTF-8")
 }
 
-fn render_matrix_item(s: &MatrixSeries) -> Vec<u8> {
+fn render_matrix_item(series: &MatrixSeries) -> Vec<u8> {
     let mut points = String::new();
-    for (i, (step_ns, value)) in s.points.iter().enumerate() {
+    for (i, (step_ns, value)) in series.points.iter().enumerate() {
         if i > 0 {
             points.push(',');
         }
@@ -1351,18 +1362,18 @@ fn render_matrix_item(s: &MatrixSeries) -> Vec<u8> {
     }
     format!(
         "{{\"metric\":{},\"values\":[{}]}}",
-        labels_object_json(&s.labels),
+        labels_object_json(&series.labels),
         points
     )
     .into_bytes()
 }
 
-fn render_vector_item(s: &VectorSample, at_ns: i64) -> Vec<u8> {
+fn render_vector_item(sample: &VectorSample, at_ns: i64) -> Vec<u8> {
     format!(
         "{{\"metric\":{},\"value\":[{},{}]}}",
-        labels_object_json(&s.labels),
+        labels_object_json(&sample.labels),
         format_unix_seconds(at_ns),
-        format_value_json(s.value)
+        format_value_json(sample.value)
     )
     .into_bytes()
 }
@@ -1399,15 +1410,15 @@ fn warnings_suffix(warnings: &Warnings) -> String {
     if warnings.is_empty() {
         return String::new();
     }
-    let mut s = String::from(",\"warnings\":[");
-    for (i, w) in warnings.as_strings().iter().enumerate() {
+    let mut suffix = String::from(",\"warnings\":[");
+    for (i, warning) in warnings.as_strings().iter().enumerate() {
         if i > 0 {
-            s.push(',');
+            suffix.push(',');
         }
-        s.push_str(&json_string(w));
+        suffix.push_str(&json_string(warning));
     }
-    s.push(']');
-    s
+    suffix.push(']');
+    suffix
 }
 
 /// [`query_response_warned`] with no warnings.
@@ -1565,13 +1576,13 @@ pub(crate) fn query_response_warned(
         // does not yet wire `MetricsEngine` into a route (that is #32), so
         // this arm is unreachable from any request today, but keeps
         // `QueryResult` matches exhaustive and correct for when it lands.
-        QueryResult::Scalar(v) => {
+        QueryResult::Scalar(value) => {
             meter.add(1, 1);
             let body = explain_suffix(
                 format!(
                     "{{\"status\":\"success\",\"data\":{{\"resultType\":\"scalar\",\"result\":[{},{}]}}",
                     format_unix_seconds(at_ns),
-                    format_value_json(v)
+                    format_value_json(value)
                 ),
                 explain.as_ref(),
             );
@@ -1712,14 +1723,14 @@ mod tests {
         }
     }
 
-    fn probe312_item(n: usize, line_len: usize, ctrl: bool) -> StreamResult {
+    fn probe312_item(entry_count: usize, line_len: usize, ctrl: bool) -> StreamResult {
         let ch = if ctrl { '\u{1}' } else { 'a' };
         let line: String = std::iter::repeat_n(ch, line_len).collect();
         StreamResult {
             fingerprint: Fingerprint::from_raw(1),
             service: "svc".to_string(),
             labels_json: r#"{"service_name":"svc"}"#.to_string(),
-            entries: (0..n)
+            entries: (0..entry_count)
                 .map(|i| (1_700_000_000_000_000_000i64 + i as i64, line.clone()))
                 .collect(),
             categories: Vec::new(),
@@ -1757,8 +1768,8 @@ mod tests {
         // onto `item_chunk`, whose operations are the same ones in the
         // same order — and the writer comes from a real `streams_render`,
         // so this measures the shipped decision.
-        let w = query_item_writer(&[], std::slice::from_ref(&benign));
-        let (out, allocs, peak) = crate::probe_alloc::measure(|| item_chunk(w, &benign));
+        let writer = query_item_writer(&[], std::slice::from_ref(&benign));
+        let (out, allocs, peak) = crate::probe_alloc::measure(|| item_chunk(writer, &benign));
         // PEAK BYTES is the load-bearing figure: #312 guarantees a memory
         // bound, and peak live bytes is that quantity in its own unit. The
         // allocation COUNT is a companion — cheap and structural, but blind
@@ -2116,15 +2127,15 @@ mod tests {
         let repl = "{\"k\":\"\u{FFFD}\"}";
 
         let order_of = |first_holds_space: bool| {
-            let (a, b) = if first_holds_space {
+            let (first, second) = if first_holds_space {
                 (space, repl)
             } else {
                 (repl, space)
             };
             QueryResult::Streams {
                 items: vec![
-                    stream(2, a, vec![(1, "line-from-c1")]),
-                    stream(1, b, vec![(2, "line-from-c2")]),
+                    stream(2, first, vec![(1, "line-from-c1")]),
+                    stream(1, second, vec![(2, "line-from-c2")]),
                 ],
                 partial: false,
             }
@@ -3221,15 +3232,15 @@ mod tests {
             labels: vec![("__variant__".to_string(), "1".to_string())],
             points: vec![(0, 501.0)],
         };
-        let mut w = Warnings::new();
-        w.add("maximum of series (500) reached for variant (2)".to_string());
-        w.add("maximum of series (500) reached for variant (10)".to_string());
+        let mut warnings = Warnings::new();
+        warnings.add("maximum of series (500) reached for variant (2)".to_string());
+        warnings.add("maximum of series (500) reached for variant (10)".to_string());
         let body = body_string(query_response_warned(
             QueryResult::Matrix(vec![series]),
             None,
             0,
             false,
-            &w,
+            &warnings,
             &[],
         ))
         .await;
@@ -3330,12 +3341,15 @@ mod tests {
                 plain.status(),
                 "{name}: status moved with an empty accumulator"
             );
-            let a = body_string(with_empty).await;
-            let b = body_string(plain).await;
-            assert_eq!(a, b, "{name}: body moved with an empty accumulator");
+            let with_empty = body_string(with_empty).await;
+            let plain = body_string(plain).await;
+            assert_eq!(
+                with_empty, plain,
+                "{name}: body moved with an empty accumulator"
+            );
             assert!(
-                !a.contains("warnings"),
-                "{name}: an empty accumulator must emit no key at all: {a}"
+                !with_empty.contains("warnings"),
+                "{name}: an empty accumulator must emit no key at all: {with_empty}"
             );
         }
     }
@@ -3359,7 +3373,7 @@ mod tests {
             structured_metadata: sm.iter().map(|(k, v)| cat_pair(k, v)).collect(),
             parsed: parsed.iter().map(|(k, v)| cat_pair(k, v)).collect(),
         };
-        let mut a = StreamResult {
+        let mut checkout = StreamResult {
             fingerprint: Fingerprint::from_raw(7),
             service: "checkout".to_string(),
             labels_json: r#"{"app":"checkout","service_name":"checkout"}"#.to_string(),
@@ -3371,7 +3385,7 @@ mod tests {
             ],
             categories: Vec::new(),
         };
-        let mut b = StreamResult {
+        let mut billing = StreamResult {
             fingerprint: Fingerprint::from_raw(9),
             service: "billing".to_string(),
             labels_json: r#"{"app":"billing","service_name":"billing"}"#.to_string(),
@@ -3379,15 +3393,15 @@ mod tests {
             categories: Vec::new(),
         };
         if categorize {
-            a.categories = vec![
+            checkout.categories = vec![
                 cats(&[("trace_id", "abc")], &[("lvl", "warn")]),
                 cats(&[("user_id", "42")], &[]),
                 cats(&[], &[("__error__", "JSONParserErr")]),
                 cats(&[], &[]),
             ];
-            b.categories = vec![cats(&[], &[])];
+            billing.categories = vec![cats(&[], &[])];
         }
-        vec![a, b]
+        vec![checkout, billing]
     }
 
     fn flags(v: &[&str]) -> Vec<String> {
@@ -3396,10 +3410,10 @@ mod tests {
 
     /// Every `values` element in a rendered streams body, as arrays.
     fn value_arities(body: &str) -> Vec<usize> {
-        let v: serde_json::Value = serde_json::from_str(body).expect("valid JSON body");
-        let streams = v["data"]["result"]
+        let answer: serde_json::Value = serde_json::from_str(body).expect("valid JSON body");
+        let streams = answer["data"]["result"]
             .as_array()
-            .or_else(|| v["streams"].as_array())
+            .or_else(|| answer["streams"].as_array())
             .expect("a streams array");
         streams
             .iter()
@@ -3409,11 +3423,11 @@ mod tests {
     }
 
     fn encoding_flags_of(body: &str) -> Option<Vec<String>> {
-        let v: serde_json::Value = serde_json::from_str(body).expect("valid JSON body");
-        let node = if v["data"].is_object() {
-            &v["data"]["encodingFlags"]
+        let answer: serde_json::Value = serde_json::from_str(body).expect("valid JSON body");
+        let node = if answer["data"].is_object() {
+            &answer["data"]["encodingFlags"]
         } else {
-            &v["encodingFlags"]
+            &answer["encodingFlags"]
         };
         node.as_array().map(|a| {
             a.iter()
@@ -3504,7 +3518,7 @@ mod tests {
     /// appear on a matrix or a vector however the request was headed.
     #[tokio::test]
     async fn only_the_streams_arm_advertises_the_flag() {
-        let f = flags(&["categorize-labels"]);
+        let flags_sent = flags(&["categorize-labels"]);
         let matrix = body_string(query_response_warned(
             QueryResult::Matrix(vec![MatrixSeries {
                 labels: vec![("app".to_string(), "checkout".to_string())],
@@ -3514,7 +3528,7 @@ mod tests {
             0,
             false,
             &Warnings::new(),
-            &f,
+            &flags_sent,
         ))
         .await;
         let vector = body_string(query_response_warned(
@@ -3526,7 +3540,7 @@ mod tests {
             0,
             false,
             &Warnings::new(),
-            &f,
+            &flags_sent,
         ))
         .await;
         for (name, body) in [("matrix", &matrix), ("vector", &vector)] {
@@ -3672,8 +3686,8 @@ mod tests {
             value_arities(&body).iter().all(|n| *n == 3),
             "every value must be three-element: {body}"
         );
-        let v: serde_json::Value = serde_json::from_str(&body).expect("json");
-        let checkout = v["data"]["result"]
+        let answer: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let checkout = answer["data"]["result"]
             .as_array()
             .expect("result")
             .iter()
@@ -3708,8 +3722,8 @@ mod tests {
     /// N single-entry streams, optionally categorised with an EMPTY
     /// third element — the shape whose flag-on/flag-off delta is exactly
     /// the two things issue #463 adds to this path.
-    fn c463_tail_items(n: usize, categorize: bool) -> Vec<StreamResult> {
-        (0..n)
+    fn c463_tail_items(entry_count: usize, categorize: bool) -> Vec<StreamResult> {
+        (0..entry_count)
             .map(|i| StreamResult {
                 fingerprint: Fingerprint::from_raw(u128::from(i as u64)),
                 service: "svc".to_string(),
@@ -3764,8 +3778,8 @@ mod tests {
             let items = c463_tail_items(n, false);
             crate::probe_alloc::measure(move || tail_frame(items, &[], 0, &[]))
         };
-        let on = |n: usize| {
-            let items = c463_tail_items(n, true);
+        let on = |entry_count: usize| {
+            let items = c463_tail_items(entry_count, true);
             let f = flags(&["categorize-labels"]);
             crate::probe_alloc::measure(move || tail_frame(items, &[], 0, &f))
         };
@@ -3792,12 +3806,12 @@ mod tests {
         // accounting: `streams_render` reserves both envelope halves
         // exactly and writes the echo in place, so turning the flag on
         // costs no allocation at all.
-        for n in [1usize, 200] {
-            let (_, allocs_off, _) = off(n);
-            let (_, allocs_on, _) = on(n);
+        for entry_count in [1usize, 200] {
+            let (_, allocs_off, _) = off(entry_count);
+            let (_, allocs_on, _) = on(entry_count);
             assert_eq!(
                 allocs_on, allocs_off,
-                "n={n}: the categorised tail allocated {allocs_on} where the plain one \
+                "n={entry_count}: the categorised tail allocated {allocs_on} where the plain one \
                  allocated {allocs_off} — a temporary appeared"
             );
         }
@@ -3852,9 +3866,9 @@ mod tests {
         // Measured: 38 B at N = 1 and 38 B at N = 200 — exactly the
         // advertisement's own bytes, held in `suffix` while the frame
         // buffer holds its copy.
-        let overhead = |n: usize| -> i64 {
-            let (body_off, _, peak_off) = off(n);
-            let (body_on, _, peak_on) = on(n);
+        let overhead = |entry_count: usize| -> i64 {
+            let (body_off, _, peak_off) = off(entry_count);
+            let (body_on, _, peak_on) = on(entry_count);
             (peak_on as i64 - peak_off as i64) - (body_on.len() as i64 - body_off.len() as i64)
         };
         let (o1, o200) = (overhead(1), overhead(200));
@@ -3869,14 +3883,14 @@ mod tests {
         // `streams_render` call, exactly two allocations: `prefix` and
         // `suffix`. A third buffer, or a reintroduced boxed closure,
         // reds here.
-        let f = flags(&["categorize-labels"]);
+        let flags_sent = flags(&["categorize-labels"]);
         let (_, allocs, _) = crate::probe_alloc::measure(|| {
             streams_render(
                 StreamsEnvelope::Tail {
                     dropped: &[],
                     dropped_total: 0,
                 },
-                &f,
+                &flags_sent,
                 &items,
                 LabelBytes::Verbatim,
             )
@@ -4032,14 +4046,14 @@ mod tests {
         let (rendered, charged) = c463_factor_case(0);
         let ratio = rendered as f64 / charged as f64;
         // The recorded totals, in the row's own thousands-separated form.
-        let sep = |n: u64| {
-            let d = n.to_string();
+        let sep = |number: u64| {
+            let digits = number.to_string();
             let mut out = String::new();
-            for (i, c) in d.chars().enumerate() {
-                if i > 0 && (d.len() - i).is_multiple_of(3) {
+            for (i, digit) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
                     out.push(',');
                 }
-                out.push(c);
+                out.push(digit);
             }
             out
         };
@@ -4061,8 +4075,8 @@ mod tests {
             );
         }
         for variant in 1..4 {
-            let (r, c) = c463_factor_case(variant);
-            let recorded = format!("{:.3}", r as f64 / c as f64);
+            let (rendered, copied) = c463_factor_case(variant);
+            let recorded = format!("{:.3}", rendered as f64 / copied as f64);
             assert!(
                 ledger.contains(&recorded),
                 "variant {variant}'s ratio {recorded} is not recorded in the ledger"
@@ -4246,13 +4260,13 @@ mod tests {
             panic!("PerEntry must materialise a plan");
         };
         assert_eq!(plan.len(), 3);
-        for w in plan.windows(2) {
+        for pair in plan.windows(2) {
             assert_eq!(
-                ObjectPlan::order(&items, &w[0], &w[1]),
+                ObjectPlan::order(&items, &pair[0], &pair[1]),
                 std::cmp::Ordering::Less,
                 "adjacent plan objects {:?} and {:?} are not strictly ordered",
-                w[0],
-                w[1]
+                pair[0],
+                pair[1]
             );
         }
     }
@@ -4360,9 +4374,9 @@ mod tests {
     /// N entries per stream across TWO streams whose timestamps
     /// interleave (A even, B odd), so the stream-major plan is in the
     /// worst possible order for the key and the sort has real work.
-    fn c469_interleaved_n(n: usize) -> Vec<StreamResult> {
+    fn c469_interleaved_n(entry_count: usize) -> Vec<StreamResult> {
         let entries = |odd: i64| -> Vec<(i64, String)> {
-            (0..n)
+            (0..entry_count)
                 .map(|i| (2 * i as i64 + odd, format!("line {i}")))
                 .collect()
         };
@@ -4400,8 +4414,8 @@ mod tests {
     /// the count grow with N — measured 20 at N=5 against 210 at N=100.
     #[test]
     fn splitting_the_tail_frame_allocates_independently_of_the_entry_count() {
-        let measure_at = |n: usize| {
-            let items = c469_interleaved_n(n);
+        let measure_at = |entry_count: usize| {
+            let items = c469_interleaved_n(entry_count);
             let (_, allocs, _) =
                 crate::probe_alloc::measure(move || tail_frame(items, &[], 0, &[]));
             allocs
@@ -4531,8 +4545,8 @@ mod tests {
     /// entry's metadata — `sm-0` three times.
     #[test]
     fn each_split_object_carries_its_own_entrys_third_element() {
-        let cats = |v: &str| EntryCategories {
-            structured_metadata: vec![("trace_id".to_string(), v.to_string())],
+        let cats = |trace_id: &str| EntryCategories {
+            structured_metadata: vec![("trace_id".to_string(), trace_id.to_string())],
             parsed: Vec::new(),
         };
         let items = vec![StreamResult {
@@ -4547,11 +4561,11 @@ mod tests {
             categories: vec![cats("sm-0"), cats("sm-1"), cats("sm-2")],
         }];
         let frame = tail_frame(items, &[], 0, &flags(&["categorize-labels"]));
-        let v: serde_json::Value = serde_json::from_str(&frame).expect("frame JSON");
-        let objs = v["streams"].as_array().expect("streams");
+        let answer: serde_json::Value = serde_json::from_str(&frame).expect("frame JSON");
+        let objs = answer["streams"].as_array().expect("streams");
         assert_eq!(objs.len(), 3, "one object per entry: {frame}");
-        for (i, o) in objs.iter().enumerate() {
-            let vals = o["values"].as_array().expect("values");
+        for (i, object) in objs.iter().enumerate() {
+            let vals = object["values"].as_array().expect("values");
             assert_eq!(vals.len(), 1);
             assert_eq!(
                 vals[0][2]["structuredMetadata"]["trace_id"],

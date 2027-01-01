@@ -293,23 +293,23 @@ impl SimpleAcc {
     /// The reference's accumulators all start from a zero state and fold
     /// sample one like any other (`range_vector.go:704-802 @ v3.7.4`), so
     /// a hand-written seed is a second implementation of the recurrence
-    /// that can — and did — disagree with it (`aux += v*(v-mean)` is
+    /// that can — and did — disagree with it (`aux += value*(value-mean)` is
     /// `NaN`, not `0.0`, when the first sample is infinite).
-    fn new(ts_ns: i64, stream_hash: u64, v: f64) -> Self {
+    fn new(ts_ns: i64, stream_hash: u64, value: f64) -> Self {
         let mut acc = SimpleAcc {
             count: 0,
             sum: 0.0,
-            min: v,
-            max: v,
+            min: value,
+            max: value,
             avg_mean: 0.0,
             w_mean: 0.0,
             m2: 0.0,
-            first_key: (ts_ns, stream_hash, total_order_bits(v)),
-            first_v: v,
-            last_key: (ts_ns, stream_hash, total_order_bits(v)),
-            last_v: v,
+            first_key: (ts_ns, stream_hash, total_order_bits(value)),
+            first_v: value,
+            last_key: (ts_ns, stream_hash, total_order_bits(value)),
+            last_v: value,
         };
-        acc.fold(v);
+        acc.fold(value);
         acc
     }
 
@@ -334,23 +334,23 @@ impl SimpleAcc {
     /// non-NaN sample both leave it alone, where the plain recurrence
     /// would produce `Inf - Inf = NaN`. `count` is still incremented,
     /// exactly as the reference does before its `continue`.
-    fn fold(&mut self, v: f64) {
+    fn fold(&mut self, value: f64) {
         self.count += 1;
-        self.sum += v;
-        self.min = self.min.min(v);
-        self.max = self.max.max(v);
-        let n = self.count as f64;
+        self.sum += value;
+        self.min = self.min.min(value);
+        self.max = self.max.max(value);
+        let count = self.count as f64;
         // `avg_over_time` — `range_vector.go:379-401`, arm for arm.
         let skip_avg = self.avg_mean.is_infinite()
-            && ((v.is_infinite() && (self.avg_mean > 0.0) == (v > 0.0))
-                || (!v.is_infinite() && !v.is_nan()));
+            && ((value.is_infinite() && (self.avg_mean > 0.0) == (value > 0.0))
+                || (!value.is_infinite() && !value.is_nan()));
         if !skip_avg {
-            self.avg_mean += v / n - self.avg_mean / n;
+            self.avg_mean += value / count - self.avg_mean / count;
         }
         // `stddev_over_time`/`stdvar_over_time` — Welford, `:427-447`.
-        let delta = v - self.w_mean;
-        self.w_mean += delta / n;
-        self.m2 += delta * (v - self.w_mean);
+        let delta = value - self.w_mean;
+        self.w_mean += delta / count;
+        self.m2 += delta * (value - self.w_mean);
     }
 
     /// **`first`/`last` are positions in Loki's delivery order, not
@@ -382,16 +382,16 @@ impl SimpleAcc {
     /// on a group merging two streams at one nanosecond the two rules
     /// disagree: measured against the pinned v3.7.4 container,
     /// `last_over_time(…) by (fp)` answers 5 where the value rule gives 7.
-    fn add(&mut self, ts_ns: i64, stream_hash: u64, v: f64) {
-        self.fold(v);
-        let key = (ts_ns, stream_hash, total_order_bits(v));
+    fn add(&mut self, ts_ns: i64, stream_hash: u64, value: f64) {
+        self.fold(value);
+        let key = (ts_ns, stream_hash, total_order_bits(value));
         if key < self.first_key {
             self.first_key = key;
-            self.first_v = v;
+            self.first_v = value;
         }
         if key >= self.last_key {
             self.last_key = key;
-            self.last_v = v;
+            self.last_v = value;
         }
     }
 }
@@ -421,19 +421,19 @@ pub(in crate::logql) enum BucketAcc {
 }
 
 impl BucketAcc {
-    fn new(op: RangeAggOp, ts_ns: i64, stream_hash: u64, v: f64) -> Self {
+    fn new(op: RangeAggOp, ts_ns: i64, stream_hash: u64, value: f64) -> Self {
         match op {
-            RangeAggOp::QuantileOverTime => BucketAcc::Values(vec![v]),
-            RangeAggOp::RateCounter => BucketAcc::Counter(vec![(ts_ns, v)]),
-            _ => BucketAcc::Simple(SimpleAcc::new(ts_ns, stream_hash, v)),
+            RangeAggOp::QuantileOverTime => BucketAcc::Values(vec![value]),
+            RangeAggOp::RateCounter => BucketAcc::Counter(vec![(ts_ns, value)]),
+            _ => BucketAcc::Simple(SimpleAcc::new(ts_ns, stream_hash, value)),
         }
     }
 
-    fn add(&mut self, ts_ns: i64, stream_hash: u64, v: f64) {
+    fn add(&mut self, ts_ns: i64, stream_hash: u64, value: f64) {
         match self {
-            BucketAcc::Simple(acc) => acc.add(ts_ns, stream_hash, v),
-            BucketAcc::Values(vals) => vals.push(v),
-            BucketAcc::Counter(pts) => pts.push((ts_ns, v)),
+            BucketAcc::Simple(acc) => acc.add(ts_ns, stream_hash, value),
+            BucketAcc::Values(vals) => vals.push(value),
+            BucketAcc::Counter(pts) => pts.push((ts_ns, value)),
         }
     }
 
@@ -531,11 +531,11 @@ where
     let mut increase = last_f - first_f;
     let mut last_value = 0.0_f64;
     for i in 0..len {
-        let f = at(i).1;
-        if f < last_value {
+        let value = at(i).1;
+        if value < last_value {
             increase += last_value;
         }
-        last_value = f;
+        last_value = value;
     }
     rate_counter_extrapolate(
         len as u64,
@@ -561,7 +561,7 @@ where
 /// its first sample, which docs/reference-defects-we-do-not-copy.md
 /// records (entry 33). Fewer than two samples, or no window, answer `0.0`.
 pub(in crate::logql) fn rate_counter_extrapolate(
-    n: u64,
+    sample_count: u64,
     first_t: i64,
     first_f: f64,
     last_t: i64,
@@ -569,7 +569,7 @@ pub(in crate::logql) fn rate_counter_extrapolate(
     window_end_ns: i64,
     rate_window_ns: Option<u64>,
 ) -> f64 {
-    if n < 2 {
+    if sample_count < 2 {
         return 0.0;
     }
     let Some(rng_ns) = rate_window_ns.filter(|w| *w > 0) else {
@@ -580,7 +580,7 @@ pub(in crate::logql) fn rate_counter_extrapolate(
     let mut duration_to_start = seconds(i128::from(first_t), range_start);
     let duration_to_end = seconds(i128::from(window_end_ns), i128::from(last_t));
     let sampled_interval = seconds(i128::from(last_t), i128::from(first_t));
-    let average_duration = sampled_interval / (n - 1) as f64;
+    let average_duration = sampled_interval / (sample_count - 1) as f64;
     let mut result_value = increase;
     if result_value > 0.0 && first_f >= 0.0 {
         let duration_to_zero = sampled_interval * (first_f / result_value);
@@ -606,19 +606,19 @@ pub(in crate::logql) fn rate_counter_extrapolate(
 
 /// The reference oracle's quantile semantics (live-probed: `q=0.9` over
 /// `1,2,3,4` is `3.7` — linear interpolation on the sorted values):
-/// `q < 0` → `-Inf`, `q > 1` → `+Inf`, NaN propagates.
-fn quantile_of(values: &mut [f64], q: f64) -> f64 {
-    if values.is_empty() || q.is_nan() {
+/// `quantile < 0` → `-Inf`, `quantile > 1` → `+Inf`, NaN propagates.
+fn quantile_of(values: &mut [f64], quantile: f64) -> f64 {
+    if values.is_empty() || quantile.is_nan() {
         return f64::NAN;
     }
-    if q < 0.0 {
+    if quantile < 0.0 {
         return f64::NEG_INFINITY;
     }
-    if q > 1.0 {
+    if quantile > 1.0 {
         return f64::INFINITY;
     }
     values.sort_by(f64::total_cmp);
-    let rank = q * (values.len() - 1) as f64;
+    let rank = quantile * (values.len() - 1) as f64;
     let lower = rank.floor() as usize;
     let upper = rank.ceil() as usize;
     let weight = rank - rank.floor();
@@ -739,8 +739,8 @@ impl<'q> ClientAggState<'q> {
     ) -> Result<Self, ReadError> {
         let mut base_labels: HashMap<Fingerprint, Vec<(String, String)>> = HashMap::new();
         let mut hashes: HashMap<Fingerprint, u64> = HashMap::new();
-        for (fp, m) in meta {
-            let labels = series_labels(m);
+        for (fp, row) in meta {
+            let labels = series_labels(row);
             hashes.insert(*fp, stream_hash(&labels));
             base_labels.insert(*fp, labels);
         }
@@ -920,7 +920,7 @@ impl<'q> ClientAggState<'q> {
                 self.present = true;
                 return Ok(());
             }
-            let v = match self.client.value {
+            let value = match self.client.value {
                 ClientValue::Count => 1.0,
                 ClientValue::Bytes => line.len() as f64,
                 // A `None` unwrap value is a failed conversion, which carries
@@ -1010,15 +1010,15 @@ impl<'q> ClientAggState<'q> {
                         self.flush_pending(op)?;
                         self.pending_ts = row.timestamp_ns;
                     }
-                    self.stage(stream_hash, scratch, v)?;
+                    self.stage(stream_hash, scratch, value)?;
                     return Ok(());
                 }
                 let key = render_labels_json_sorted(scratch);
                 match self.label_groups.entry(key) {
                     std::collections::hash_map::Entry::Occupied(e) => {
-                        e.into_mut().1.add(row.timestamp_ns, stream_hash, v);
+                        e.into_mut().1.add(row.timestamp_ns, stream_hash, value);
                     }
-                    std::collections::hash_map::Entry::Vacant(e) => {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
                         let labels: LabelSet = scratch
                             .iter()
                             .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -1035,10 +1035,13 @@ impl<'q> ClientAggState<'q> {
                         // whole bound on this map: bytes, never a count.)
                         charge_group_bytes(
                             &mut self.group_bytes,
-                            group_entry_bytes(e.key(), &labels, INSTANT_GROUP_SLOT),
+                            group_entry_bytes(entry.key(), &labels, INSTANT_GROUP_SLOT),
                             self.caps.group_bytes,
                         )?;
-                        e.insert((labels, BucketAcc::new(op, row.timestamp_ns, stream_hash, v)));
+                        entry.insert((
+                            labels,
+                            BucketAcc::new(op, row.timestamp_ns, stream_hash, value),
+                        ));
                     }
                 }
             } else {
@@ -1059,10 +1062,10 @@ impl<'q> ClientAggState<'q> {
                 }
                 match self.fp_groups.entry(row.fingerprint) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
-                        e.get_mut().add(row.timestamp_ns, stream_hash, v);
+                        e.get_mut().add(row.timestamp_ns, stream_hash, value);
                     }
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(BucketAcc::new(op, row.timestamp_ns, stream_hash, v));
+                        e.insert(BucketAcc::new(op, row.timestamp_ns, stream_hash, value));
                     }
                 }
             }
@@ -1193,10 +1196,10 @@ impl<'q> ClientAggState<'q> {
 
         let mut bytes = (size_of::<PendingSample>() as u64).saturating_mul(VEC_GROWTH_FACTOR);
         bytes = bytes.saturating_add(grown_alloc_bytes(rendered_labels_json_len(scratch)));
-        for (k, v) in scratch {
+        for (name, text) in scratch {
             bytes = bytes
-                .saturating_add(alloc_block_bytes(k.len() as u64))
-                .saturating_add(alloc_block_bytes(v.len() as u64));
+                .saturating_add(alloc_block_bytes(name.len() as u64))
+                .saturating_add(alloc_block_bytes(text.len() as u64));
         }
         let elems = (scratch.len() as u64).saturating_mul(size_of::<(String, String)>() as u64);
         bytes.saturating_add(alloc_block_bytes(elems))
@@ -1214,34 +1217,37 @@ impl<'q> ClientAggState<'q> {
         let ts = self.pending_ts;
         let mut staged = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
-        staged.sort_by(|a, b| {
-            a.stream_hash
-                .cmp(&b.stream_hash)
-                .then(a.value.total_cmp(&b.value))
+        staged.sort_by(|one, other| {
+            one.stream_hash
+                .cmp(&other.stream_hash)
+                .then(one.value.total_cmp(&other.value))
         });
         let mut result = Ok(());
-        for p in staged.drain(..) {
+        for pending in staged.drain(..) {
             if result.is_err() {
                 continue;
             }
-            match self.label_groups.entry(p.key) {
+            match self.label_groups.entry(pending.key) {
                 std::collections::hash_map::Entry::Occupied(e) => {
-                    e.into_mut().1.add(ts, p.stream_hash, p.value);
+                    e.into_mut().1.add(ts, pending.stream_hash, pending.value);
                 }
-                std::collections::hash_map::Entry::Vacant(e) => {
+                std::collections::hash_map::Entry::Vacant(entry) => {
                     // `labels` is `Some` whenever the group was absent at
                     // staging time, and a Vacant entry here means it was
                     // absent for EVERY stager of this key, so the `Some`
                     // is guaranteed. `unwrap_or_default` is the
                     // never-taken defensive arm, not a silent empty set.
-                    let labels = p.labels.unwrap_or_default();
+                    let labels = pending.labels.unwrap_or_default();
                     result = charge_group_bytes(
                         &mut self.group_bytes,
-                        group_entry_bytes(e.key(), &labels, INSTANT_GROUP_SLOT),
+                        group_entry_bytes(entry.key(), &labels, INSTANT_GROUP_SLOT),
                         self.caps.group_bytes,
                     );
                     if result.is_ok() {
-                        e.insert((labels, BucketAcc::new(op, ts, p.stream_hash, p.value)));
+                        entry.insert((
+                            labels,
+                            BucketAcc::new(op, ts, pending.stream_hash, pending.value),
+                        ));
                     }
                 }
             }
@@ -1384,16 +1390,16 @@ fn accumulate_into(
         // per covered cell. `k_hi + 1` may be `kmax + 1`, which is a
         // delta index only and is never emitted.
         MutCells::IntDeltas(cells) => {
-            for (k, dv, dc) in [(k_lo, value as i64, 1i64), (k_hi + 1, -(value as i64), -1)] {
-                match cells.entry(k) {
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        let d = e.get_mut();
+            for (cell, dv, dc) in [(k_lo, value as i64, 1i64), (k_hi + 1, -(value as i64), -1)] {
+                match cells.entry(cell) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let d = entry.get_mut();
                         d.dvalue += dv;
                         d.dcount += dc;
                     }
-                    std::collections::hash_map::Entry::Vacant(e) => {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
                         charge_retention(retained, 1, cap)?;
-                        e.insert(IntDelta {
+                        entry.insert(IntDelta {
                             dvalue: dv,
                             dcount: dc,
                         });
@@ -1402,8 +1408,8 @@ fn accumulate_into(
             }
         }
         MutCells::IntExpanded(cells) => {
-            for k in k_lo..=k_hi {
-                match cells.entry(k) {
+            for cell in k_lo..=k_hi {
+                match cells.entry(cell) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
                         *e.get_mut() += value as u64;
                     }
@@ -1512,10 +1518,11 @@ const WIN_SAMPLE_MARKER: WinSample = WinSample {
 /// stream by `stream_hash` (Loki-exact cross-stream); same ts same stream
 /// (⇒ one collision group) by `tie_rank`, ascending value (ledger
 /// `unwrap-same-nanosecond-value-order`).
-fn win_order(a: &WinSample, b: &WinSample) -> std::cmp::Ordering {
-    a.ts.cmp(&b.ts)
-        .then(a.stream_hash.cmp(&b.stream_hash))
-        .then(a.tie_rank.cmp(&b.tie_rank))
+fn win_order(one: &WinSample, other: &WinSample) -> std::cmp::Ordering {
+    one.ts
+        .cmp(&other.ts)
+        .then(one.stream_hash.cmp(&other.stream_hash))
+        .then(one.tie_rank.cmp(&other.tie_rank))
 }
 
 /// One member of a consecutive same-`(fingerprint, timestamp_ns)` collision
@@ -1568,12 +1575,12 @@ fn reduce_window(
         RangeAggOp::CountOverTime | RangeAggOp::BytesOverTime => Some(run_int as f64),
         RangeAggOp::BytesRate => Some(apply_rate(run_int as f64, rate_window_ns)),
         RangeAggOp::Rate => {
-            let n = if matches!(class, ReducerClass::InvertInteger) {
+            let total = if matches!(class, ReducerClass::InvertInteger) {
                 run_int as f64
             } else {
                 ordered.iter().fold(0.0_f64, |acc, s| acc + s.value)
             };
-            Some(apply_rate(n, rate_window_ns))
+            Some(apply_rate(total, rate_window_ns))
         }
         RangeAggOp::FirstOverTime => Some(ordered[0].value),
         RangeAggOp::LastOverTime => Some(ordered[ordered.len() - 1].value),
@@ -1667,42 +1674,42 @@ struct FpSlide {
 }
 
 impl FpSlide {
-    fn grid_point(&self, k: i64) -> i64 {
+    fn grid_point(&self, number: i64) -> i64 {
         // i128 intermediate + a SATURATING narrowing (issue #227 arithmetic
-        // sweep): `k <= kmax` derives from `grid_point_count`, so every grid
+        // sweep): `number <= kmax` derives from `grid_point_count`, so every grid
         // point is in `[grid_start, end]` and the clamp never fires on a
         // real query — but a plain `as i64` would silently wrap rather than
         // saturate if that invariant were ever broken.
-        clamp_bucket(self.grid_start as i128 + k as i128 * self.step as i128)
+        clamp_bucket(self.grid_start as i128 + number as i128 * self.step as i128)
     }
 
     /// Emits every grid point `t` with `t < boundary` (all their samples are
     /// already loaded, since future samples have `ts ≥ boundary > t`).
     fn emit_until(&mut self, boundary: i64, retained: &mut u64) {
         while self.next_k <= self.kmax {
-            let t = self.grid_point(self.next_k);
-            if t >= boundary {
+            let time = self.grid_point(self.next_k);
+            if time >= boundary {
                 break;
             }
-            self.emit_at(t, retained);
+            self.emit_at(time, retained);
             self.next_k += 1;
         }
     }
 
-    /// Evicts `T ≤ t-range` from the window front (discharging retention),
+    /// Evicts `T ≤ time-range` from the window front (discharging retention),
     /// then reduces the window and records a point (empty ⇒ gap).
-    fn emit_at(&mut self, t: i64, retained: &mut u64) {
-        // `checked_sub` (issue #227 review round 11): for `t` near `i64::MIN`
+    fn emit_at(&mut self, time: i64, retained: &mut u64) {
+        // `checked_sub` (issue #227 review round 11): for `time` near `i64::MIN`
         // (or a `range` ≫ the whole window) the logical eviction bound
-        // `t-range` sits BELOW the representable domain — the window
-        // `(t-range, t]` then covers every stored ts ≤ t and there is
+        // `time-range` sits BELOW the representable domain — the window
+        // `(time-range, time]` then covers every stored ts ≤ time and there is
         // NOTHING to evict. The prior saturating form clamped the bound to
         // `i64::MIN` and the `ts <= lo` eviction wrongly dropped a sample
         // stored at exactly `i64::MIN`, which the reference includes. A
         // legitimately-computed `lo == i64::MIN` (no underflow) still
         // evicts a sample at exactly that timestamp — exclusive semantics
         // are lost only when the bound is genuinely sub-domain.
-        if let Some(lo) = t.checked_sub(self.range) {
+        if let Some(lo) = time.checked_sub(self.range) {
             while let Some(front) = self.win.front() {
                 if front.ts <= lo {
                     let ev = self.win.pop_front().expect("front present");
@@ -1737,7 +1744,7 @@ impl FpSlide {
             self.rate_window_ns,
             self.run_int,
         );
-        let v = if matches!(class, ReducerClass::InvertInteger) {
+        let value = if matches!(class, ReducerClass::InvertInteger) {
             if self.win.is_empty() {
                 None
             } else {
@@ -1749,15 +1756,15 @@ impl FpSlide {
                     rate_window_ns,
                     run_int,
                     std::slice::from_ref(&WIN_SAMPLE_MARKER),
-                    t,
+                    time,
                 )
             }
         } else {
             let window = self.win.make_contiguous();
-            reduce_window(op, class, param, rate_window_ns, run_int, window, t)
+            reduce_window(op, class, param, rate_window_ns, run_int, window, time)
         };
-        if let Some(v) = v {
-            self.points.push((t, v));
+        if let Some(v) = value {
+            self.points.push((time, v));
         }
     }
 
@@ -1779,11 +1786,11 @@ impl FpSlide {
         cap: u64,
     ) -> Result<(), ReadError> {
         self.emit_until(ts, retained);
-        for (rank, m) in members.iter().enumerate() {
-            if matches!(m.route, RowRoute::Labels) {
+        for (rank, member) in members.iter().enumerate() {
+            if matches!(member.route, RowRoute::Labels) {
                 continue;
             }
-            let value = m.value;
+            let value = member.value;
             // Size → check the cap → allocate, through the ONE gate (issue
             // #227 review round 5, finding 2): `push_back` may grow the
             // deque, so the cap must refuse before the push, not after it.
@@ -2103,8 +2110,8 @@ impl<'q> RangeSlideState<'q> {
         let kmax = count as i64 - 1;
         let mut base_labels: HashMap<Fingerprint, LabelSet> = HashMap::new();
         let mut hashes: HashMap<Fingerprint, u64> = HashMap::new();
-        for (fp, m) in meta {
-            let labels = series_labels(m);
+        for (fp, row) in meta {
+            let labels = series_labels(row);
             hashes.insert(*fp, stream_hash(&labels));
             base_labels.insert(*fp, labels);
         }
@@ -2271,9 +2278,9 @@ impl<'q> RangeSlideState<'q> {
             // scratch across the batch.
             if self.coll_active
                 && (self.coll_fp != row.fingerprint || self.coll_ts != row.timestamp_ns)
-                && let Err(e) = self.flush_collision(&base_labels)
+                && let Err(error) = self.flush_collision(&base_labels)
             {
-                result = Err(e);
+                result = Err(error);
                 break;
             }
             let Some(base) = base_labels.get(&row.fingerprint) else {
@@ -2287,7 +2294,7 @@ impl<'q> RangeSlideState<'q> {
                 memo_safe
             };
             if row.structured_metadata.is_empty() {
-                if let Err(e) = self.push_one_row(
+                if let Err(error) = self.push_one_row(
                     row,
                     base,
                     base,
@@ -2296,7 +2303,7 @@ impl<'q> RangeSlideState<'q> {
                     fp_slider_safe,
                     true,
                 ) {
-                    result = Err(e);
+                    result = Err(error);
                     break;
                 }
             } else {
@@ -2320,8 +2327,8 @@ impl<'q> RangeSlideState<'q> {
                 // Drop every borrow of `merge_buf` before the next row
                 // rewrites it; the allocation itself is handed back.
                 sm_scratch = recycle_label_scratch(row_scratch);
-                if let Err(e) = outcome {
-                    result = Err(e);
+                if let Err(error) = outcome {
+                    result = Err(error);
                     break;
                 }
             }
@@ -2385,7 +2392,7 @@ impl<'q> RangeSlideState<'q> {
             MetricRun::Kept { line, value } => (line, value),
         };
         check_surviving_error(scratch)?;
-        let v = match self.value_kind {
+        let value = match self.value_kind {
             ClientValue::Count => 1.0,
             ClientValue::Bytes => line.len() as f64,
             // A failed conversion that survived the check (issue #507): the
@@ -2441,7 +2448,7 @@ impl<'q> RangeSlideState<'q> {
         // JSON, cloned `LabelSet` — is sized, capped, THEN allocated in
         // one place. No reducer class has a path that stages anything
         // outside it.
-        self.stage_member(row, v, route, base_member, scratch)
+        self.stage_member(row, value, route, base_member, scratch)
     }
 
     /// **The single staging funnel** — the ONLY place a per-member
@@ -2594,10 +2601,10 @@ impl<'q> RangeSlideState<'q> {
             bytes = bytes.saturating_add(grown_alloc_bytes(rendered_labels_json_len(scratch)));
             // The cloned `LabelSet`: one owned `String` per key and per
             // value, each floored at the allocator's minimum block.
-            for (k, v) in scratch {
+            for (name, text) in scratch {
                 bytes = bytes
-                    .saturating_add(alloc_block_bytes(k.len() as u64))
-                    .saturating_add(alloc_block_bytes(v.len() as u64));
+                    .saturating_add(alloc_block_bytes(name.len() as u64))
+                    .saturating_add(alloc_block_bytes(text.len() as u64));
             }
             // ...plus its exactly-reserved element buffer.
             let elems = (scratch.len() as u64).saturating_mul(size_of::<(String, String)>() as u64);
@@ -2666,10 +2673,10 @@ impl<'q> RangeSlideState<'q> {
         // reducer. Skipped entirely for the common order-independent
         // reducers (which never retained a body).
         if self.needs_body_order {
-            members.sort_by(|a, b| {
-                a.value
-                    .total_cmp(&b.value)
-                    .then_with(|| a.body.as_bytes().cmp(b.body.as_bytes()))
+            members.sort_by(|one, other| {
+                one.value
+                    .total_cmp(&other.value)
+                    .then_with(|| one.body.as_bytes().cmp(other.body.as_bytes()))
             });
         }
 
@@ -2762,11 +2769,11 @@ impl<'q> RangeSlideState<'q> {
             cur.load_group(ts, &members, &mut self.retained, self.caps.retention_points)?;
         }
         if any_label_route {
-            for (rank, m) in members.iter_mut().enumerate() {
-                if matches!(m.route, RowRoute::Fingerprint) {
+            for (rank, member) in members.iter_mut().enumerate() {
+                if matches!(member.route, RowRoute::Fingerprint) {
                     continue;
                 }
-                if m.base {
+                if member.base {
                     // Issue #249 cost work: the member's output set IS its
                     // fingerprint's base set, so nothing was rendered or
                     // cloned for it and the cached key serves it.
@@ -2776,14 +2783,14 @@ impl<'q> RangeSlideState<'q> {
                         ts,
                         stream_hash,
                         rank as u32,
-                        m.value,
+                        member.value,
                     )?;
                 } else {
-                    let (key, labels) = m
+                    let (key, labels) = member
                         .out
                         .take()
                         .expect("a label-routed member carries its output set");
-                    self.fan_out_sample(key, labels, ts, stream_hash, rank as u32, m.value)?;
+                    self.fan_out_sample(key, labels, ts, stream_hash, rank as u32, member.value)?;
                 }
             }
         }
@@ -2943,13 +2950,13 @@ impl<'q> RangeSlideState<'q> {
         covering_k_of(ts, self.grid_start, self.step, self.range, self.kmax)
     }
 
-    fn grid_point(&self, k: i64) -> i64 {
+    fn grid_point(&self, number: i64) -> i64 {
         // i128 intermediate + a SATURATING narrowing (issue #227 arithmetic
-        // sweep): `k <= kmax` derives from `grid_point_count`, so every grid
+        // sweep): `number <= kmax` derives from `grid_point_count`, so every grid
         // point is in `[grid_start, end]` and the clamp never fires on a
         // real query — but a plain `as i64` would silently wrap rather than
         // saturate if that invariant were ever broken.
-        clamp_bucket(self.grid_start as i128 + k as i128 * self.step as i128)
+        clamp_bucket(self.grid_start as i128 + number as i128 * self.step as i128)
     }
 
     /// Finalizes into the query result, asserting the concurrent-retention
@@ -3086,10 +3093,10 @@ impl<'q> RangeSlideState<'q> {
         // leaves the state. Sized over the same (never-mutated) labels the
         // charge used, so `group_bytes` returns to exactly 0.
         let out = std::mem::take(&mut self.series_out);
-        for s in &out {
+        for series in &out {
             discharge_group_bytes(
                 &mut self.group_bytes,
-                group_entry_bytes("", &s.labels, SERIES_OUT_SLOT),
+                group_entry_bytes("", &series.labels, SERIES_OUT_SLOT),
             );
         }
         self.emit(out)
@@ -3123,9 +3130,9 @@ impl<'q> RangeSlideState<'q> {
                 let mut cells: Vec<(i64, u64)> = cells.into_iter().collect();
                 let staged = cells.len() as u64;
                 cells.sort_by_key(|(k, _)| *k);
-                for (k, run_int) in cells {
+                for (cell, run_int) in cells {
                     points.push((
-                        self.grid_point(k),
+                        self.grid_point(cell),
                         reduce_int_cell(self.op, self.rate_window_ns, run_int),
                     ));
                 }
@@ -3147,9 +3154,9 @@ impl<'q> RangeSlideState<'q> {
                 cells.sort_by_key(|(k, _)| *k);
                 let (mut run_value, mut run_count) = (0i64, 0i64);
                 for i in 0..cells.len() {
-                    let (k, d) = cells[i];
-                    run_value += d.dvalue;
-                    run_count += d.dcount;
+                    let (cell_start, delta) = cells[i];
+                    run_value += delta.dvalue;
+                    run_count += delta.dcount;
                     if run_count <= 0 {
                         continue;
                     }
@@ -3160,9 +3167,9 @@ impl<'q> RangeSlideState<'q> {
                         .map_or(self.kmax + 1, |(next, _)| *next)
                         .min(self.kmax + 1);
                     let run_int = u64::try_from(run_value).unwrap_or(0);
-                    let v = reduce_int_cell(self.op, self.rate_window_ns, run_int);
-                    for cell in k.max(0)..end {
-                        points.push((self.grid_point(cell), v));
+                    let value = reduce_int_cell(self.op, self.rate_window_ns, run_int);
+                    for cell in cell_start.max(0)..end {
+                        points.push((self.grid_point(cell), value));
                     }
                 }
                 discharge_retention(&mut self.retained, staged);
@@ -3187,42 +3194,42 @@ impl<'q> RangeSlideState<'q> {
                 // of grid free, exactly as the per-cell map made
                 // it free.
                 let mut covered: Vec<(i64, i64)> = Vec::new();
-                for s in &samples {
-                    let (a, b) = self.covering_k(s.ts);
-                    if a > b {
+                for sample in &samples {
+                    let (from_cell, to_cell) = self.covering_k(sample.ts);
+                    if from_cell > to_cell {
                         continue;
                     }
                     match covered.last_mut() {
-                        Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
-                        _ => covered.push((a, b)),
+                        Some(last) if from_cell <= last.1 + 1 => last.1 = last.1.max(to_cell),
+                        _ => covered.push((from_cell, to_cell)),
                     }
                 }
                 let (mut lo, mut hi) = (0usize, 0usize);
-                for (a, b) in covered {
-                    for cell in a..=b {
-                        let t = self.grid_point(cell);
-                        while hi < samples.len() && samples[hi].ts <= t {
+                for (from_cell, to_cell) in covered {
+                    for cell in from_cell..=to_cell {
+                        let time = self.grid_point(cell);
+                        while hi < samples.len() && samples[hi].ts <= time {
                             hi += 1;
                         }
                         // `checked_sub` for the same reason
                         // `FpSlide::emit_at` uses it: an eviction
                         // bound below the representable domain
                         // evicts nothing.
-                        if let Some(bound) = t.checked_sub(self.range) {
+                        if let Some(bound) = time.checked_sub(self.range) {
                             while lo < hi && samples[lo].ts <= bound {
                                 lo += 1;
                             }
                         }
-                        if let Some(v) = reduce_window(
+                        if let Some(value) = reduce_window(
                             self.op,
                             self.class,
                             self.param,
                             self.rate_window_ns,
                             0,
                             &samples[lo..hi],
-                            t,
+                            time,
                         ) {
-                            points.push((t, v));
+                            points.push((time, value));
                         }
                     }
                 }
@@ -3302,10 +3309,10 @@ impl<'q> RangeSlideState<'q> {
         // sum is bounded by the total collision-group count, itself bounded by
         // the byte-scan budget — it cannot overflow `i64`.
         let mut running: i64 = 0;
-        for k in 0..=self.kmax {
-            running += self.present_cover[k as usize];
+        for cell in 0..=self.kmax {
+            running += self.present_cover[cell as usize];
             if running == 0 {
-                points.push((self.grid_point(k), 1.0));
+                points.push((self.grid_point(cell), 1.0));
             }
         }
         Ok(if points.is_empty() {
@@ -3355,8 +3362,8 @@ pub(in crate::logql) fn shift_emitted_points(result: QueryResult, offset_ns: i64
     }
     match result {
         QueryResult::Matrix(mut series) => {
-            for s in &mut series {
-                for (ts, _) in &mut s.points {
+            for one in &mut series {
+                for (ts, _) in &mut one.points {
                     debug_assert!(
                         ts.checked_add(offset_ns).is_some(),
                         "issue #343: an emitted point must round-trip exactly \
@@ -3480,10 +3487,10 @@ pub fn run_client_agg_rows_folded_measured(
             state.push_rows(rows)?;
         } else {
             let mut sorted: Vec<MetricScanRow> = rows.to_vec();
-            sorted.sort_by(|a, b| {
-                a.fingerprint
-                    .cmp(&b.fingerprint)
-                    .then(a.timestamp_ns.cmp(&b.timestamp_ns))
+            sorted.sort_by(|one, other| {
+                one.fingerprint
+                    .cmp(&other.fingerprint)
+                    .then(one.timestamp_ns.cmp(&other.timestamp_ns))
             });
             state.push_rows(&sorted)?;
         }
@@ -3717,34 +3724,34 @@ pub fn instant_leaf_bounded_bytes(input: &LeafBoundedInput) -> u64 {
 /// [`LeafBoundedTerm::ALL`] is emitted by the enum's own declaration, so a
 /// new term cannot exist without being swept.
 pub fn instant_leaf_bounded_bytes_without(input: &LeafBoundedInput, drop: LeafBoundedTerm) -> u64 {
-    let w = |term: LeafBoundedTerm, bytes: u64| if drop == term { 0 } else { bytes };
-    let s = input.hydrated_streams;
+    let counted = |term: LeafBoundedTerm, bytes: u64| if drop == term { 0 } else { bytes };
+    let streams = input.hydrated_streams;
     // B1 — one map entry per hydrated stream, plus the cloned label sets.
-    let b1 = w(
+    let b1 = counted(
         LeafBoundedTerm::BaseLabels,
         map_entry_bytes(size_of::<(u64, Vec<(String, String)>)>())
-            .saturating_mul(s)
+            .saturating_mul(streams)
             .saturating_add(input.hydrated_label_bytes),
     );
     // B2 — the per-fingerprint stream hash.
-    let b2 = w(
+    let b2 = counted(
         LeafBoundedTerm::Hashes,
-        map_entry_bytes(size_of::<(u64, u64)>()).saturating_mul(s),
+        map_entry_bytes(size_of::<(u64, u64)>()).saturating_mul(streams),
     );
     // B3 — the slider-safe fingerprint set.
-    let b3 = w(
+    let b3 = counted(
         LeafBoundedTerm::SliderSafe,
-        map_entry_bytes(size_of::<u64>()).saturating_mul(s),
+        map_entry_bytes(size_of::<u64>()).saturating_mul(streams),
     );
     // B4 — the equal-timestamp staging buffer. The SHIPPED ceiling, which
     // is a true upper bound whatever the snapshot timing: the buffer is
     // charged against `AggCaps::collision_bytes` as it grows and keeps its
     // capacity after a flush, so its live heap never exceeds the cap and
     // no peak tracking is needed to bound it.
-    let b4 = w(LeafBoundedTerm::PendingStage, MAX_TS_COLLISION_GROUP_BYTES);
+    let b4 = counted(LeafBoundedTerm::PendingStage, MAX_TS_COLLISION_GROUP_BYTES);
     // B5 — the emitted vector: the exactly-reserved sample buffer plus the
     // label sets moved into it.
-    let b5 = w(
+    let b5 = counted(
         LeafBoundedTerm::EmittedVector,
         alloc_block_bytes(
             input
@@ -3924,8 +3931,8 @@ mod tests {
                 "{value:?} is not `true`"
             );
         }
-        let q = r#"sum_over_time({a="b"} | logfmt | unwrap latency [5m])"#;
-        let expr = pulsus_logql::parse(q).expect("parse");
+        let query = r#"sum_over_time({a="b"} | logfmt | unwrap latency [5m])"#;
+        let expr = pulsus_logql::parse(query).expect("parse");
         let pulsus_logql::Expr::Metric(pulsus_logql::MetricExpr::Range { range, .. }) = &expr
         else {
             panic!("shape");
@@ -3959,19 +3966,20 @@ mod tests {
             start_ns: 0,
             end_ns: 60_000_000_000,
         };
-        let QueryResult::Vector(v) =
+        let QueryResult::Vector(samples) =
             run_client_agg_rows(&rows, &compiled, &meta, &client, window, None)
                 .expect("a preserved error answers")
         else {
             panic!("instant");
         };
-        assert_eq!(v.len(), 1, "{v:?}");
-        assert_eq!(v[0].value.to_bits(), 0.0f64.to_bits(), "{v:?}");
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        assert_eq!(samples[0].value.to_bits(), 0.0f64.to_bits(), "{samples:?}");
         assert!(
-            v[0].labels
+            samples[0]
+                .labels
                 .iter()
                 .any(|(k, v)| k == "__error__" && v == "SampleExtractionErr"),
-            "{v:?}"
+            "{samples:?}"
         );
         // The same line through the range state: one point at 60 s, the
         // converter's zero, on the error series.
@@ -3986,20 +3994,25 @@ mod tests {
             range_ns: range,
             offset_ns: 0,
         };
-        let QueryResult::Matrix(m) =
+        let QueryResult::Matrix(matrix) =
             run_client_agg_rows(&rows, &compiled, &meta, &client, window, None)
                 .expect("a preserved error answers on the range state")
         else {
             panic!("range");
         };
-        assert_eq!(m.len(), 1, "{m:?}");
-        assert_eq!(m[0].points.len(), 1, "{m:?}");
-        assert_eq!(m[0].points[0].1.to_bits(), 0.0f64.to_bits(), "{m:?}");
+        assert_eq!(matrix.len(), 1, "{matrix:?}");
+        assert_eq!(matrix[0].points.len(), 1, "{matrix:?}");
+        assert_eq!(
+            matrix[0].points[0].1.to_bits(),
+            0.0f64.to_bits(),
+            "{matrix:?}"
+        );
         assert!(
-            m[0].labels
+            matrix[0]
+                .labels
                 .iter()
                 .any(|(k, v)| k == "__error__" && v == "SampleExtractionErr"),
-            "{m:?}"
+            "{matrix:?}"
         );
     }
 
@@ -4070,9 +4083,9 @@ mod tests {
 
     fn one_series_points(res: QueryResult) -> (LabelSet, Vec<(i64, f64)>) {
         match res {
-            QueryResult::Matrix(mut s) => {
-                assert_eq!(s.len(), 1, "expected one series, got {s:?}");
-                let s = s.remove(0);
+            QueryResult::Matrix(mut series) => {
+                assert_eq!(series.len(), 1, "expected one series, got {series:?}");
+                let s = series.remove(0);
                 (s.labels, s.points)
             }
             other => panic!("expected a matrix, got {other:?}"),
@@ -4190,9 +4203,14 @@ mod tests {
             Fingerprint::from_raw(1),
             &[(31_000_000_000, "x"), (59_000_000_000, "x")],
         );
-        let s = 1_000_000_000i64;
+        let second = 1_000_000_000i64;
         let run = |range_ns: i64| {
-            let window = slide_window(60 * s, 60 * s, (60 * s) as u64, range_ns as u64);
+            let window = slide_window(
+                60 * second,
+                60 * second,
+                (60 * second) as u64,
+                range_ns as u64,
+            );
             let res = run_client_agg_rows(
                 &rows,
                 &compiled,
@@ -4204,11 +4222,11 @@ mod tests {
             .unwrap();
             one_series_points(res).1
         };
-        let r1m = run(60 * s); // 2 lines / 60s = 0.0333…
-        let r10m = run(600 * s); // 2 lines / 600s = 0.0033…
+        let r1m = run(60 * second); // 2 lines / 60s = 0.0333…
+        let r10m = run(600 * second); // 2 lines / 600s = 0.0033…
         assert_ne!(r1m, r10m, "the [range] divisor must be live");
-        assert_eq!(r1m, vec![(60 * s, 2.0 / 60.0)]);
-        assert_eq!(r10m, vec![(60 * s, 2.0 / 600.0)]);
+        assert_eq!(r1m, vec![(60 * second, 2.0 / 60.0)]);
+        assert_eq!(r10m, vec![(60 * second, 2.0 / 600.0)]);
     }
 
     /// AC10: a forced same-`(fingerprint, timestamp_ns)` collision of ≥3 rows
@@ -4270,8 +4288,8 @@ mod tests {
         };
         let compiled = CompiledPipeline::compile(&client.pipeline).unwrap();
         let meta = slide_meta(1, r#"{"app":"a"}"#);
-        let n = (MAX_TS_COLLISION_GROUP + 1) as usize;
-        let rows: Vec<MetricScanRow> = (0..n)
+        let member_count = (MAX_TS_COLLISION_GROUP + 1) as usize;
+        let rows: Vec<MetricScanRow> = (0..member_count)
             .map(|i| scan_row(Fingerprint::from_raw(1), 5, &format!("line-{i}")))
             .collect();
         let window = slide_window(0, 10, 10, 10);
@@ -4299,15 +4317,15 @@ mod tests {
         };
         let compiled = CompiledPipeline::compile(&client.pipeline).unwrap();
         let meta = slide_meta(1, r#"{"app":"a"}"#);
-        const N: i64 = 50_000;
-        let rows: Vec<MetricScanRow> = (0..N)
+        const ROWS: i64 = 50_000;
+        let rows: Vec<MetricScanRow> = (0..ROWS)
             // 1ns apart, all inside the window
             .map(|i| scan_row(Fingerprint::from_raw(1), i + 1, "x"))
             .collect();
-        let window = slide_window(0, N, N as u64, N as u64);
+        let window = slide_window(0, ROWS, ROWS as u64, ROWS as u64);
         let res = run_client_agg_rows(&rows, &compiled, &meta, &client, window, None)
             .expect("a dense-but-servable window must stream, never 422");
-        assert_eq!(one_series_points(res).1, vec![(N, N as f64)]);
+        assert_eq!(one_series_points(res).1, vec![(ROWS, ROWS as f64)]);
     }
 
     /// AC5(b) + AC8: the concurrent-retention cap trips DURING the scan (as
@@ -4356,9 +4374,9 @@ mod tests {
         };
         let mut retained = 0u64;
         const TINY_CAP: u64 = 100;
-        let member = |v: f64| CollMember {
+        let member = |value: f64| CollMember {
             body: String::new(),
-            value: v,
+            value,
             route: RowRoute::Fingerprint,
             base: false,
             out: None,
@@ -4370,8 +4388,8 @@ mod tests {
             // call at increasing ts would evict; here the window only grows).
             let group = [member(i as f64)];
             loads += 1;
-            if let Err(e) = slide.load_group(1, &group, &mut retained, TINY_CAP) {
-                err = Some(e);
+            if let Err(error) = slide.load_group(1, &group, &mut retained, TINY_CAP) {
+                err = Some(error);
                 break;
             }
         }
@@ -4573,17 +4591,17 @@ mod tests {
         assert_eq!(quantile_of(&mut [1.0, f64::INFINITY], 0.0), 1.0);
         // The statement's form, `s[floor(rk) + 1] * (1 - w) + s[ceil(rk) + 1]
         // * w` over 1-based arrays, transcribed over 0-based ones.
-        let statement = |s: &[f64], q: f64| -> f64 {
-            let rk = q * (s.len() - 1) as f64;
+        let statement = |values: &[f64], quantile: f64| -> f64 {
+            let rk = quantile * (values.len() - 1) as f64;
             let w = rk - rk.floor();
-            s[rk.floor() as usize] * (1.0 - w) + s[rk.ceil() as usize] * w
+            values[rk.floor() as usize] * (1.0 - w) + values[rk.ceil() as usize] * w
         };
-        for q in [0.0, 0.5] {
-            let mut v = [1.0, 2.0];
+        for quantile in [0.0, 0.5] {
+            let mut values = [1.0, 2.0];
             assert_eq!(
-                statement(&[1.0, 2.0], q).to_bits(),
-                quantile_of(&mut v, q).to_bits(),
-                "q = {q}"
+                statement(&[1.0, 2.0], quantile).to_bits(),
+                quantile_of(&mut values, quantile).to_bits(),
+                "q = {quantile}"
             );
         }
     }
@@ -4655,12 +4673,12 @@ mod tests {
                     .unwrap();
             // Two rows per group, so the count is groups and not rows.
             let mut rows: Vec<MetricScanRow> = Vec::new();
-            for g in 0..groups {
-                for r in 0..2u64 {
+            for group in 0..groups {
+                for row in 0..2u64 {
                     rows.push(scan_row(
                         Fingerprint::from_raw(1),
-                        (g * 10 + r) as i64,
-                        &format!("id={g}"),
+                        (group * 10 + row) as i64,
+                        &format!("id={group}"),
                     ));
                 }
             }
@@ -5145,28 +5163,28 @@ mod tests {
                         panic!("{op:?} must retain samples");
                     };
                     let mut cells: HashMap<i64, Vec<WinSample>> = HashMap::new();
-                    for s in samples {
-                        let (lo, hi) = state.covering_k(s.ts);
+                    for sample in samples {
+                        let (lo, hi) = state.covering_k(sample.ts);
                         for k in lo..=hi {
-                            cells.entry(k).or_default().push(*s);
+                            cells.entry(k).or_default().push(*sample);
                         }
                     }
                     let mut keys: Vec<i64> = cells.keys().copied().collect();
                     keys.sort_unstable();
                     let mut points: Vec<(i64, u64)> = Vec::new();
-                    for k in keys {
-                        let pts = cells.get_mut(&k).expect("key present");
+                    for cell in keys {
+                        let pts = cells.get_mut(&cell).expect("key present");
                         pts.sort_by(win_order);
-                        if let Some(v) = reduce_window(
+                        if let Some(value) = reduce_window(
                             op,
                             state.class,
                             state.param,
                             state.rate_window_ns,
                             0,
                             pts,
-                            state.grid_point(k),
+                            state.grid_point(cell),
                         ) {
-                            points.push((state.grid_point(k), v.to_bits()));
+                            points.push((state.grid_point(cell), value.to_bits()));
                         }
                     }
                     want.push((group.labels.clone(), points));
@@ -5177,10 +5195,11 @@ mod tests {
                 };
                 let mut got: Vec<(LabelSet, Vec<(i64, u64)>)> = items
                     .into_iter()
-                    .map(|s| {
+                    .map(|series| {
                         (
-                            s.labels,
-                            s.points
+                            series.labels,
+                            series
+                                .points
                                 .into_iter()
                                 .map(|(t, v)| (t, v.to_bits()))
                                 .collect(),
@@ -5234,9 +5253,9 @@ mod tests {
             assert!(compiled.metric_mutates_labels());
             let mut charged: Vec<u64> = Vec::new();
             let mut expanded: Vec<u64> = Vec::new();
-            for w in [1u64, 5, 40] {
+            for width in [1u64, 5, 40] {
                 let step = 10u64;
-                let window = slide_window(0, 2_000, step, w * step);
+                let window = slide_window(0, 2_000, step, width * step);
                 let mut state =
                     RangeSlideState::new(&compiled, &meta, &client, window, None, AggCaps::DEFAULT)
                         .unwrap();
@@ -5253,7 +5272,10 @@ mod tests {
                     .sum();
                 expanded.push(cells * state.per_sample);
                 state.finish_in_place().expect("finish");
-                assert_eq!(state.retained, 0, "{op:?} W={w}: charge returns to zero");
+                assert_eq!(
+                    state.retained, 0,
+                    "{op:?} W={width}: charge returns to zero"
+                );
             }
             assert_eq!(
                 charged[0], charged[1],
@@ -5396,11 +5418,11 @@ mod tests {
             let last_f = pts[pts.len() - 1].1;
             let mut result_value = last_f - first_f;
             let mut last_value = 0.0_f64;
-            for &(_, f) in &pts {
-                if f < last_value {
+            for &(_, value) in &pts {
+                if value < last_value {
                     result_value += last_value;
                 }
-                last_value = f;
+                last_value = value;
             }
             let range_start = window_end_ns as i128 - rng_ns as i128;
             let mut duration_to_start = (first_t as i128 - range_start) as f64 / 1e9;
@@ -5536,8 +5558,8 @@ mod tests {
             let held: u64 = state
                 .groups
                 .values()
-                .map(|g| {
-                    g.cells.charged_units()
+                .map(|group| {
+                    group.cells.charged_units()
                         * if integer {
                             1
                         } else {
@@ -5704,7 +5726,7 @@ mod tests {
             + loop_start;
         let row_loop = &src[loop_start..loop_end];
         let stage_call = row_loop
-            .find("self.stage(stream_hash, scratch, v)")
+            .find("self.stage(stream_hash, scratch, value)")
             .expect("push_one_row must stage from the borrowed scratch");
         let direct_render = row_loop
             .find("let key = render_labels_json_sorted(scratch);")
@@ -5932,18 +5954,18 @@ mod tests {
     fn member_stage_bytes_upper_bounds_every_allocation_stage_member_makes() {
         /// The live heap footprint of everything currently staged in `coll`.
         fn staged_capacity(state: &RangeSlideState<'_>) -> u64 {
-            let mut n = (state.coll.capacity() * size_of::<CollMember>()) as u64;
-            for m in &state.coll {
-                n += m.body.capacity() as u64;
-                if let Some((key, labels)) = &m.out {
-                    n += key.capacity() as u64;
-                    n += (labels.capacity() * size_of::<(String, String)>()) as u64;
+            let mut total = (state.coll.capacity() * size_of::<CollMember>()) as u64;
+            for member in &state.coll {
+                total += member.body.capacity() as u64;
+                if let Some((key, labels)) = &member.out {
+                    total += key.capacity() as u64;
+                    total += (labels.capacity() * size_of::<(String, String)>()) as u64;
                     for (k, v) in labels {
-                        n += (k.capacity() + v.capacity()) as u64;
+                        total += (k.capacity() + v.capacity()) as u64;
                     }
                 }
             }
-            n
+            total
         }
 
         // Issue #249 cost work, AC-6: a BASE member stages nothing beyond
@@ -5996,13 +6018,13 @@ mod tests {
             )])
             .expect("staged");
             assert_eq!(st.coll.len(), 1);
-            let m = &st.coll[0];
+            let member = &st.coll[0];
             assert!(
-                m.base && m.out.is_none(),
+                member.base && member.out.is_none(),
                 "the fixture must stage a BASE member"
             );
             assert!(
-                m.body.is_empty() && m.body.capacity() == 0,
+                member.body.is_empty() && member.body.capacity() == 0,
                 "a base member retains no body (class A never needs tie_rank order)"
             );
             let staged = staged_capacity(&st);
@@ -6118,13 +6140,13 @@ mod tests {
     /// Drives the REAL `member_stage_bytes` (a class-A state stages
     /// nothing but the slot, so the returned charge IS the per-member
     /// slot charge) and replays `Vec`'s exact growth schedule; reverting
-    /// the slot factor to the pre-round-7 `4×` fails at `n = 1` and at
+    /// the slot factor to the pre-round-7 `4×` fails at `asked = 1` and at
     /// every realloc point.
     #[test]
     fn coll_member_slot_charge_covers_the_size_class_rounded_realloc_peak() {
-        fn worst_mainstream_retained(n: u64) -> u64 {
-            let pow2_class = n.max(1).next_power_of_two();
-            let glibc_chunk = (n + 8).div_ceil(16) * 16;
+        fn worst_mainstream_retained(asked: u64) -> u64 {
+            let pow2_class = asked.max(1).next_power_of_two();
+            let glibc_chunk = (asked + 8).div_ceil(16) * 16;
             pow2_class.max(glibc_chunk).max(32)
         }
 
@@ -6149,13 +6171,13 @@ mod tests {
 
         let slot = size_of::<CollMember>() as u64;
         let mut cap: u64 = 0;
-        for n in 1..=1_000u64 {
+        for length in 1..=1_000u64 {
             // `RawVec`: first push reserves `min_non_zero_cap = 4`; a full
             // buffer doubles, with the old buffer live during the realloc.
-            let old = if n == 1 {
+            let old = if length == 1 {
                 cap = 4;
                 0
-            } else if n > cap {
+            } else if length > cap {
                 let old = cap;
                 cap *= 2;
                 old
@@ -6168,10 +6190,10 @@ mod tests {
                 } else {
                     0
                 };
-            let charged = slot_charge * n;
+            let charged = slot_charge * length;
             assert!(
                 charged >= peak,
-                "after {n} members the cumulative slot charge {charged} \
+                "after {length} members the cumulative slot charge {charged} \
                  under-counts the rounded realloc peak {peak}"
             );
         }
@@ -6468,17 +6490,18 @@ mod tests {
                 .expect("staged");
             state.flush_collision(&HashMap::new()).expect("flushed");
             assert_eq!(state.groups.len(), 1, "{name}: one retained group");
-            for (key, g) in &state.groups {
+            for (key, group) in &state.groups {
                 // Everything measurable the entry retains (the map-table
                 // share is an unmeasurable documented margin, like
                 // `MIN_ALLOC_BYTES`).
                 let measured = key.capacity() as u64
-                    + (g.labels.capacity() * size_of::<(String, String)>()) as u64
-                    + g.labels
+                    + (group.labels.capacity() * size_of::<(String, String)>()) as u64
+                    + group
+                        .labels
                         .iter()
                         .map(|(k, v)| (k.capacity() + v.capacity()) as u64)
                         .sum::<u64>();
-                let charge = group_entry_bytes(key, &g.labels, MUT_GROUP_SLOT);
+                let charge = group_entry_bytes(key, &group.labels, MUT_GROUP_SLOT);
                 assert!(
                     charge >= measured,
                     "{name}: charge {charge} under-counts the {measured} bytes \
@@ -6719,19 +6742,25 @@ mod tests {
     #[test]
     fn rate_counter_extreme_timestamps_do_not_overflow() {
         // A window ending near i64::MIN underflows `window_end - range`.
-        let v = rate_counter_extrapolated(
+        let value = rate_counter_extrapolated(
             vec![(i64::MIN + 1, 1.0), (i64::MIN + 1_000, 2.0)],
             Some(60_000_000_000),
             i64::MIN + 2_000,
         );
-        assert!(v.is_finite(), "near-i64::MIN must not overflow, got {v}");
+        assert!(
+            value.is_finite(),
+            "near-i64::MIN must not overflow, got {value}"
+        );
         // A window spanning near-MIN to near-MAX overflows `last_t - first_t`.
-        let v = rate_counter_extrapolated(
+        let value = rate_counter_extrapolated(
             vec![(i64::MIN + 1, 1.0), (i64::MAX - 1, 2.0)],
             Some(60_000_000_000),
             i64::MAX - 1,
         );
-        assert!(v.is_finite(), "full-i64-span must not overflow, got {v}");
+        assert!(
+            value.is_finite(),
+            "full-i64-span must not overflow, got {value}"
+        );
     }
 
     /// Issue #227 review finding 1: `absent_over_time` retains NOTHING
@@ -6783,13 +6812,13 @@ mod tests {
     /// `vector(n)` grid materializes all 11_001 points.
     #[test]
     fn a_range_query_of_exactly_11000_intervals_is_served_not_422() {
-        const S: i64 = 1_000_000_000;
-        let step = super::super::params::validate_duration_ns(S as u64, "step").unwrap();
+        const SECOND: i64 = 1_000_000_000;
+        let step = super::super::params::validate_duration_ns(SECOND as u64, "step").unwrap();
 
         // The leafless vector(n) path: full inclusive grid, both endpoints.
         let window = GridWindow {
             start_ns: 0,
-            end_ns: 11_000 * S,
+            end_ns: 11_000 * SECOND,
             step_ns: Some(step),
         };
         let res = materialize_vector_lit(1.0, &window)
@@ -6799,7 +6828,7 @@ mod tests {
         };
         assert_eq!(series[0].points.len(), 11_001);
         assert_eq!(series[0].points.first().unwrap().0, 0);
-        assert_eq!(series[0].points.last().unwrap().0, 11_000 * S);
+        assert_eq!(series[0].points.last().unwrap().0, 11_000 * SECOND);
 
         // The sliding data path: RangeSlideState::new admits the same
         // window (kmax = 11_000) instead of tripping MetricBuckets.
@@ -6813,14 +6842,14 @@ mod tests {
         };
         let compiled = CompiledPipeline::compile(&client.pipeline).unwrap();
         let meta = slide_meta(1, r#"{"app":"a"}"#);
-        let window = slide_window(0, 11_000 * S, S as u64, S as u64);
+        let window = slide_window(0, 11_000 * SECOND, SECOND as u64, SECOND as u64);
         let state = RangeSlideState::new(&compiled, &meta, &client, window, None, AggCaps::DEFAULT)
             .expect("the engine must admit every request the HTTP guard admits");
         assert_eq!(state.kmax, 11_000);
 
         // One interval over IS the engine's 422 (the backstop still holds
         // for anything that bypasses the HTTP boundary).
-        let window = slide_window(0, 11_001 * S, S as u64, S as u64);
+        let window = slide_window(0, 11_001 * SECOND, SECOND as u64, SECOND as u64);
         match RangeSlideState::new(&compiled, &meta, &client, window, None, AggCaps::DEFAULT) {
             Err(ReadError::QueryTooBroad(TooBroadReason::MetricBuckets { buckets, cap })) => {
                 assert_eq!(buckets, 11_001);
@@ -7364,20 +7393,20 @@ mod tests {
         // at position 5, so the degenerate shapes are inside the sweep
         // rather than adjacent to it.
         let mut checked = 0usize;
-        for n in 0..=8usize {
-            let base: Vec<(String, String)> = (0..n)
+        for pair_count in 0..=8usize {
+            let base: Vec<(String, String)> = (0..pair_count)
                 .map(|i| {
-                    let k = if i == 3 {
+                    let name = if i == 3 {
                         String::new()
                     } else {
                         format!("k{i}")
                     };
-                    let v = if i == 5 {
+                    let value = if i == 5 {
                         String::new()
                     } else {
                         format!("v{i}")
                     };
-                    (k, v)
+                    (name, value)
                 })
                 .collect();
             let scratch: Vec<(Cow<'_, str>, Cow<'_, str>)> = base
@@ -7388,7 +7417,7 @@ mod tests {
                 row_route(false, true, &scratch, &base),
                 RowRoute::Fingerprint,
                 "an inert row under a slider-safe fingerprint must keep the \
-                 fingerprint accumulator ({n} label pairs)"
+                 fingerprint accumulator ({pair_count} label pairs)"
             );
             // ...and the three ways OUT of that route, each on its own.
             assert_eq!(
@@ -7620,34 +7649,34 @@ mod tests {
         };
         let mut got: Vec<(Vec<(String, String)>, f64)> = series
             .into_iter()
-            .map(|s| {
-                let mut l = s.labels;
+            .map(|series| {
+                let mut l = series.labels;
                 l.sort();
-                (l, s.points.last().map(|(_, v)| *v).unwrap_or(f64::NAN))
+                (l, series.points.last().map(|(_, v)| *v).unwrap_or(f64::NAN))
             })
             .collect();
         got.sort_by(|a, b| a.0.cmp(&b.0));
-        let l = |p: &[(&str, &str)]| -> Vec<(String, String)> {
-            let mut v: Vec<(String, String)> = p
+        let labels_of = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            let mut labels: Vec<(String, String)> = pairs
                 .iter()
                 .map(|(k, x)| (k.to_string(), x.to_string()))
                 .collect();
-            v.sort();
-            v
+            labels.sort();
+            labels
         };
         assert_eq!(
             got,
             vec![
                 // the slider's series
-                (l(&[("app", "a"), ("service_name", "svc")]), 1.0),
+                (labels_of(&[("app", "a"), ("service_name", "svc")]), 1.0),
                 // the metadata-merged group
                 (
-                    l(&[("app", "a"), ("service_name", "svc"), ("trace", "t")]),
+                    labels_of(&[("app", "a"), ("service_name", "svc"), ("trace", "t")]),
                     1.0
                 ),
                 // the withheld fingerprint's group
                 (
-                    l(&[("app", "a"), ("service_name", "svc"), ("zone", "eu")]),
+                    labels_of(&[("app", "a"), ("service_name", "svc"), ("zone", "eu")]),
                     1.0
                 ),
             ],
@@ -7758,7 +7787,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn metadata_free_rows_route_once_per_fingerprint() {
-        const N: usize = 20_000;
+        const ROWS: usize = 20_000;
 
         let client = ClientAgg {
             pipeline: vec![],
@@ -7786,12 +7815,12 @@ mod tests {
         }
 
         // --- leg 1: THE GATE. Fingerprint-contiguous runs, no metadata.
-        let contiguous: Vec<MetricScanRow> = (0..N)
+        let contiguous: Vec<MetricScanRow> = (0..ROWS)
             .map(|i| {
-                let fp = if i < N / 2 { 1 } else { 2 };
+                let fp = if i < ROWS / 2 { 1 } else { 2 };
                 scan_row(
                     Fingerprint::from_raw(fp),
-                    (i as i64 % (N as i64 / 2)) * 1_000_000,
+                    (i as i64 % (ROWS as i64 / 2)) * 1_000_000,
                     "line",
                 )
             })
@@ -7803,20 +7832,20 @@ mod tests {
         assert!(
             probes <= 2,
             "the slider-safety answer is a per-query constant of the fingerprint: \
-             expected at most one probe per fingerprint (2), got {probes} over {N} rows \
+             expected at most one probe per fingerprint (2), got {probes} over {ROWS} rows \
              — the memo in `push_rows` regressed"
         );
         assert_eq!(
             routes, 0,
             "an inert row's route is decided without comparing label vectors: \
-             expected 0 route calls, got {routes} over {N} rows — the inert \
+             expected 0 route calls, got {routes} over {ROWS} rows — the inert \
              shortcut in `push_one_row` regressed"
         );
 
         // --- leg 2: POSITIVE CONTROL for the route counter. Distinct
         // metadata per row makes `inert` false, so the general path runs
         // and every row is a counted route decision.
-        let sm_rows: Vec<MetricScanRow> = (0..N)
+        let sm_rows: Vec<MetricScanRow> = (0..ROWS)
             .map(|i| {
                 sm_row(
                     Fingerprint::from_raw(1),
@@ -7830,7 +7859,7 @@ mod tests {
         run_client_agg_rows(&sm_rows, &compiled, &meta, &client, window, None).unwrap();
         assert_eq!(
             route_counters::row_route_calls(),
-            N as u64,
+            ROWS as u64,
             "the control must force one counted route decision per row — otherwise \
              leg 1's `== 0` proves nothing about a counter that cannot move"
         );
@@ -7847,7 +7876,7 @@ mod tests {
         // streams the PK-ordered scan, so interleaved fingerprints do not
         // occur there either; forcing them here is precisely what makes
         // this a control.
-        let alternating: Vec<MetricScanRow> = (0..N)
+        let alternating: Vec<MetricScanRow> = (0..ROWS)
             .map(|i| {
                 scan_row(
                     Fingerprint::from_raw(u128::from(1 + (i as u64 % 2))),
@@ -7863,7 +7892,7 @@ mod tests {
         state.push_rows(&alternating).unwrap();
         assert_eq!(
             route_counters::slider_safe_probes(),
-            N as u64,
+            ROWS as u64,
             "the control must force one probe per row — otherwise leg 1's `<= 2` \
              proves nothing about a counter that cannot move"
         );
@@ -7888,7 +7917,7 @@ mod tests {
         // Each of these must leave `metric_mutates_labels()` false; that is
         // asserted per case, so a stage silently gaining the flag turns
         // this into a failure rather than a vacuous pass.
-        for q in [
+        for query in [
             r#"{app="a"}"#,
             r#"{app="a"} |= "line""#,
             r#"{app="a"} != "nope""#,
@@ -7896,11 +7925,11 @@ mod tests {
             r#"{app="a"} | line_format "static parts""#,
             r#"{app="a"} | decolorize"#,
         ] {
-            let stages = parse_pipeline(q);
+            let stages = parse_pipeline(query);
             let compiled = CompiledPipeline::compile(&stages).expect("compiles");
             assert!(
                 !compiled.metric_mutates_labels(),
-                "{q}: this case only tests the inert path if the pipeline is non-mutating"
+                "{query}: this case only tests the inert path if the pipeline is non-mutating"
             );
             let mut scratch: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
             let run = compiled
@@ -7912,13 +7941,13 @@ mod tests {
             assert_eq!(
                 scratch.len(),
                 base.len(),
-                "{q}: an inert pipeline must not change the label COUNT"
+                "{query}: an inert pipeline must not change the label COUNT"
             );
             for ((sk, sv), (bk, bv)) in scratch.iter().zip(base.iter()) {
                 assert_eq!(
                     (sk.as_ref(), sv.as_ref()),
                     (bk.as_str(), bv.as_str()),
-                    "{q}: an inert pipeline's output must be `base`, in order"
+                    "{query}: an inert pipeline's output must be `base`, in order"
                 );
             }
         }
@@ -8059,32 +8088,62 @@ mod tests {
     /// marks the pipeline label-changing.
     #[test]
     fn a_row_no_window_covers_neither_fails_nor_counts_on_todays_route() {
-        const S: i64 = 1_000_000_000;
-        let t: i64 = 1_000 * 60 * S;
-        let (a, b) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
+        const SECOND: i64 = 1_000_000_000;
+        let start: i64 = 1_000 * 60 * SECOND;
+        let (good, bad) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
         let mut meta = HashMap::new();
-        for (fp, n) in [(a, "7"), (b, "bad")] {
+        for (fp, number) in [(good, "7"), (bad, "bad")] {
             meta.insert(
                 fp,
                 StreamMetaRow {
                     fingerprint: fp,
                     service: "s".to_string(),
-                    labels: format!(r#"{{"n":"{n}","service_name":"s","v":"2"}}"#),
+                    labels: format!(r#"{{"n":"{number}","service_name":"s","v":"2"}}"#),
                 },
             );
         }
         let a_rows: Vec<MetricScanRow> = (-6..=27)
-            .map(|k| scan_row(a, t + k * 10 * S, "a"))
+            .map(|k| scan_row(good, start + k * 10 * SECOND, "a"))
             .collect();
         // (B's line, range, end, Some(count per point) | None = fails)
         let cases: [(&str, i64, i64, i64, Option<f64>); 5] = [
-            ("gap", t + 75 * S, 30, t + 240 * S, Some(3.0)),
-            ("open lower edge", t + 90 * S, 30, t + 240 * S, Some(3.0)),
-            ("tail", t + 250 * S, 60, t + 270 * S, Some(6.0)),
-            ("closed upper edge", t + 60 * S, 30, t + 240 * S, None),
-            ("in window", t + 75 * S, 60, t + 240 * S, None),
+            (
+                "gap",
+                start + 75 * SECOND,
+                30,
+                start + 240 * SECOND,
+                Some(3.0),
+            ),
+            (
+                "open lower edge",
+                start + 90 * SECOND,
+                30,
+                start + 240 * SECOND,
+                Some(3.0),
+            ),
+            (
+                "tail",
+                start + 250 * SECOND,
+                60,
+                start + 270 * SECOND,
+                Some(6.0),
+            ),
+            (
+                "closed upper edge",
+                start + 60 * SECOND,
+                30,
+                start + 240 * SECOND,
+                None,
+            ),
+            (
+                "in window",
+                start + 75 * SECOND,
+                60,
+                start + 240 * SECOND,
+                None,
+            ),
         ];
-        let step = super::super::params::validate_duration_ns(60 * S as u64, "step").unwrap();
+        let step = super::super::params::validate_duration_ns(60 * SECOND as u64, "step").unwrap();
         let mut checked = 0;
         for op in RangeAggOp::ALL.iter().copied() {
             let unwrap = !matches!(
@@ -8114,44 +8173,45 @@ mod tests {
             };
             for (name, b_at, range_s, end, per_point) in cases {
                 let range = super::super::params::validate_duration_ns(
-                    (range_s * S) as u64,
+                    (range_s * SECOND) as u64,
                     "range selector",
                 )
                 .unwrap();
                 let window = ClientWindow::Range {
-                    grid_start_ns: t,
+                    grid_start_ns: start,
                     end_ns: end,
                     step_ns: step,
                     range_ns: range,
                     offset_ns: 0,
                 };
                 let mut rows = a_rows.clone();
-                rows.push(scan_row(b, b_at, "b"));
-                let rw = Some((range_s * S) as u64);
+                rows.push(scan_row(bad, b_at, "b"));
+                let rw = Some((range_s * SECOND) as u64);
                 let got = run_client_agg_rows(&rows, &compiled, &meta, &client, window, rw);
                 match per_point {
                     None => assert!(
                         matches!(got, Err(ReadError::MetricPipelineError { .. })),
                         "{op:?} {name}: {got:?}"
                     ),
-                    Some(v) => {
+                    Some(reader_window) => {
                         let want =
                             run_client_agg_rows(&a_rows, &compiled, &meta, &client, window, rw)
                                 .expect("A alone answers");
                         let got = got.unwrap_or_else(|e| panic!("{op:?} {name}: {e:?}"));
                         assert_eq!(format!("{got:?}"), format!("{want:?}"), "{op:?} {name}");
                         if op == RangeAggOp::CountOverTime {
-                            let QueryResult::Matrix(m) = &got else {
+                            let QueryResult::Matrix(matrix) = &got else {
                                 panic!()
                             };
-                            assert_eq!(m.len(), 1, "{m:?}");
-                            let pts: Vec<(i64, u64)> = m[0]
+                            assert_eq!(matrix.len(), 1, "{matrix:?}");
+                            let pts: Vec<(i64, u64)> = matrix[0]
                                 .points
                                 .iter()
                                 .map(|(ts, x)| (*ts, x.to_bits()))
                                 .collect();
-                            let exp: Vec<(i64, u64)> =
-                                (0..5).map(|k| (t + k * 60 * S, v.to_bits())).collect();
+                            let exp: Vec<(i64, u64)> = (0..5)
+                                .map(|k| (start + k * 60 * SECOND, reader_window.to_bits()))
+                                .collect();
                             assert_eq!(pts, exp, "{name}");
                         }
                     }
@@ -8167,13 +8227,13 @@ mod tests {
     /// this path can meet is a stream label `__error__`.
     #[test]
     fn a_row_no_window_covers_neither_fails_nor_counts_on_the_fingerprint_path() {
-        const S: i64 = 1_000_000_000;
-        let t: i64 = 1_000 * 60 * S;
-        let (a, b) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
+        const SECOND: i64 = 1_000_000_000;
+        let start: i64 = 1_000 * 60 * SECOND;
+        let (good, bad) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
         let mut meta = HashMap::new();
         for (fp, labels) in [
-            (a, r#"{"app":"a","env":"e","service_name":"s"}"#),
-            (b, r#"{"__error__":"boom","app":"b","service_name":"s"}"#),
+            (good, r#"{"app":"a","env":"e","service_name":"s"}"#),
+            (bad, r#"{"__error__":"boom","app":"b","service_name":"s"}"#),
         ] {
             meta.insert(
                 fp,
@@ -8185,16 +8245,46 @@ mod tests {
             );
         }
         let a_rows: Vec<MetricScanRow> = (-6..=27)
-            .map(|k| scan_row(a, t + k * 10 * S, "a"))
+            .map(|k| scan_row(good, start + k * 10 * SECOND, "a"))
             .collect();
         let cases: [(&str, i64, i64, i64, Option<f64>); 5] = [
-            ("gap", t + 75 * S, 30, t + 240 * S, Some(3.0)),
-            ("open lower edge", t + 90 * S, 30, t + 240 * S, Some(3.0)),
-            ("tail", t + 250 * S, 60, t + 270 * S, Some(6.0)),
-            ("closed upper edge", t + 60 * S, 30, t + 240 * S, None),
-            ("in window", t + 75 * S, 60, t + 240 * S, None),
+            (
+                "gap",
+                start + 75 * SECOND,
+                30,
+                start + 240 * SECOND,
+                Some(3.0),
+            ),
+            (
+                "open lower edge",
+                start + 90 * SECOND,
+                30,
+                start + 240 * SECOND,
+                Some(3.0),
+            ),
+            (
+                "tail",
+                start + 250 * SECOND,
+                60,
+                start + 270 * SECOND,
+                Some(6.0),
+            ),
+            (
+                "closed upper edge",
+                start + 60 * SECOND,
+                30,
+                start + 240 * SECOND,
+                None,
+            ),
+            (
+                "in window",
+                start + 75 * SECOND,
+                60,
+                start + 240 * SECOND,
+                None,
+            ),
         ];
-        let step = super::super::params::validate_duration_ns(60 * S as u64, "step").unwrap();
+        let step = super::super::params::validate_duration_ns(60 * SECOND as u64, "step").unwrap();
         let stages = parse_pipeline(r#"{a="b"}"#);
         let compiled = CompiledPipeline::compile(&stages).expect("compile");
         let mut checked = 0;
@@ -8219,12 +8309,12 @@ mod tests {
             };
             for (name, b_at, range_s, end, per_point) in cases {
                 let range = super::super::params::validate_duration_ns(
-                    (range_s * S) as u64,
+                    (range_s * SECOND) as u64,
                     "range selector",
                 )
                 .unwrap();
                 let window = ClientWindow::Range {
-                    grid_start_ns: t,
+                    grid_start_ns: start,
                     end_ns: end,
                     step_ns: step,
                     range_ns: range,
@@ -8235,12 +8325,12 @@ mod tests {
                         .unwrap();
                 assert!(!probe.fan_out, "{op:?}");
                 assert!(
-                    probe.slider_safe.contains(&a) && probe.slider_safe.contains(&b),
+                    probe.slider_safe.contains(&good) && probe.slider_safe.contains(&bad),
                     "{op:?}"
                 );
                 let mut rows = a_rows.clone();
-                rows.push(scan_row(b, b_at, "b"));
-                let rw = Some((range_s * S) as u64);
+                rows.push(scan_row(bad, b_at, "b"));
+                let rw = Some((range_s * SECOND) as u64);
                 route_counters::reset();
                 let got = run_client_agg_rows(&rows, &compiled, &meta, &client, window, rw);
                 assert_eq!(
@@ -8253,24 +8343,25 @@ mod tests {
                         matches!(&got, Err(ReadError::MetricPipelineError { error_type, .. }) if error_type == "boom"),
                         "{op:?} {name}: {got:?}"
                     ),
-                    Some(v) => {
+                    Some(reader_window) => {
                         let want =
                             run_client_agg_rows(&a_rows, &compiled, &meta, &client, window, rw)
                                 .expect("A alone answers");
                         let got = got.unwrap_or_else(|e| panic!("{op:?} {name}: {e:?}"));
                         assert_eq!(format!("{got:?}"), format!("{want:?}"), "{op:?} {name}");
                         if op == RangeAggOp::CountOverTime {
-                            let QueryResult::Matrix(m) = &got else {
+                            let QueryResult::Matrix(matrix) = &got else {
                                 panic!()
                             };
-                            assert_eq!(m.len(), 1, "{m:?}");
-                            let pts: Vec<(i64, u64)> = m[0]
+                            assert_eq!(matrix.len(), 1, "{matrix:?}");
+                            let pts: Vec<(i64, u64)> = matrix[0]
                                 .points
                                 .iter()
                                 .map(|(ts, x)| (*ts, x.to_bits()))
                                 .collect();
-                            let exp: Vec<(i64, u64)> =
-                                (0..5).map(|k| (t + k * 60 * S, v.to_bits())).collect();
+                            let exp: Vec<(i64, u64)> = (0..5)
+                                .map(|k| (start + k * 60 * SECOND, reader_window.to_bits()))
+                                .collect();
                             assert_eq!(pts, exp, "{name}");
                         }
                     }

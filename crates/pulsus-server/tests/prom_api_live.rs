@@ -1993,10 +1993,13 @@ fn vector_bs_values(json: &serde_json::Value) -> Vec<(String, String)> {
         .as_array()
         .unwrap_or(&Vec::new())
         .iter()
-        .map(|s| {
+        .map(|series| {
             (
-                s["metric"]["bs"].as_str().unwrap_or_default().to_string(),
-                s["value"][1].as_str().unwrap_or_default().to_string(),
+                series["metric"]["bs"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                series["value"][1].as_str().unwrap_or_default().to_string(),
             )
         })
         .collect();
@@ -3115,10 +3118,10 @@ async fn prom_api_query_parameters_issue_499() {
             .as_array()
             .expect("counts")
             .iter()
-            .map(|e| {
+            .map(|entry| {
                 (
-                    e["name"].as_str().expect("name").to_string(),
-                    e["value"].as_u64().expect("value"),
+                    entry["name"].as_str().expect("name").to_string(),
+                    entry["value"].as_u64().expect("value"),
                 )
             })
             .collect()

@@ -421,8 +421,8 @@ fn start_pos_input(query: &str, pos: usize) -> String {
     }
     let mut last_line_break: isize = -1;
     let mut line = 1usize;
-    for (i, b) in query.as_bytes()[..pos].iter().enumerate() {
-        if *b == b'\n' {
+    for (i, byte) in query.as_bytes()[..pos].iter().enumerate() {
+        if *byte == b'\n' {
             last_line_break = i as isize;
             line += 1;
         }
@@ -515,8 +515,8 @@ pub(crate) mod go_float {
         let dp = exp + 1;
         let eprec = match prec {
             None => 6,
-            Some(p) => {
-                let mut eprec = p as i32;
+            Some(digits_asked) => {
+                let mut eprec = digits_asked as i32;
                 if eprec > nd && nd >= dp {
                     eprec = nd;
                 }
@@ -578,8 +578,8 @@ pub(crate) mod go_float {
         let (mantissa, _) = rust_shortest
             .split_once('e')
             .expect("Rust's LowerExp always emits an 'e'");
-        let n = mantissa.chars().filter(char::is_ascii_digit).count();
-        let refit = format!("{:.*e}", n - 1, abs);
+        let digit_count = mantissa.chars().filter(char::is_ascii_digit).count();
+        let refit = format!("{:.*e}", digit_count - 1, abs);
         let (rm, re) = refit
             .split_once('e')
             .expect("Rust's LowerExp always emits an 'e'");
@@ -591,8 +591,8 @@ pub(crate) mod go_float {
             rdigits.pop();
         }
         // Round-trip guard: value = rdigits (as an integer) x 10^(rexp-k).
-        let k = rdigits.len() as i32 - 1;
-        let candidate = format!("{rdigits}e{}", rexp - k);
+        let decimals = rdigits.len() as i32 - 1;
+        let candidate = format!("{rdigits}e{}", rexp - decimals);
         if candidate.parse::<f64>() == Ok(abs) {
             if rdigits.len() == 1 {
                 format!("{rdigits}e{rexp}")
@@ -681,13 +681,13 @@ pub mod messages {
 
     /// **Warning.** Upstream `NewInvalidQuantileWarning` (`annotations.go:225`):
     /// `histogram_quantile`'s φ (or `histogram_quantiles`' per-quantile arg)
-    /// is outside `[0, 1]` or NaN. `q` renders via Go `%g` (`fmt.Errorf("%w,
+    /// is outside `[0, 1]` or NaN. `quantile` renders via Go `%g` (`fmt.Errorf("%w,
     /// got %g", …)`) — `+Inf`/`-Inf`/scientific notation for out-of-range
     /// values, not Rust's bare `Display` (`#124` review finding 3).
-    pub fn invalid_quantile_warning(q: f64) -> String {
+    pub fn invalid_quantile_warning(quantile: f64) -> String {
         format!(
             "PromQL warning: quantile value should be between 0 and 1, got {}",
-            super::go_float::format_g(q)
+            super::go_float::format_g(quantile)
         )
     }
 
@@ -995,11 +995,11 @@ mod tests {
     /// with no position suffix.
     #[test]
     fn a_plain_warning_renders_without_a_position() {
-        let mut a = Annotations::new();
-        a.warning_at(0, "w");
-        a.plain_warning("x");
+        let mut annotations = Annotations::new();
+        annotations.warning_at(0, "w");
+        annotations.plain_warning("x");
         assert_eq!(
-            a.as_strings("up", 10, 10),
+            annotations.as_strings("up", 10, 10),
             (
                 vec!["w (1:1)".to_string(), "x".to_string()],
                 Vec::<String>::new()
@@ -1067,9 +1067,9 @@ mod tests {
     /// annotations, kept total).
     #[test]
     fn as_strings_renders_invalid_position_for_an_out_of_range_offset() {
-        let mut a = Annotations::new();
-        a.warning_at(99, "w");
-        let (warnings, _) = a.as_strings("up", 10, 10);
+        let mut annotations = Annotations::new();
+        annotations.warning_at(99, "w");
+        let (warnings, _) = annotations.as_strings("up", 10, 10);
         assert_eq!(warnings, vec!["w (invalid position)".to_string()]);
     }
 
@@ -1078,11 +1078,11 @@ mod tests {
     /// never carry a position suffix.
     #[test]
     fn overflow_lines_never_carry_a_position_suffix() {
-        let mut a = Annotations::new();
+        let mut annotations = Annotations::new();
         for i in 0..11 {
-            a.warning_at(0, format!("w{i}"));
+            annotations.warning_at(0, format!("w{i}"));
         }
-        let (warnings, _) = a.as_strings("up", 10, 10);
+        let (warnings, _) = annotations.as_strings("up", 10, 10);
         assert_eq!(warnings.len(), 11);
         assert_eq!(warnings[10], "1 more warning annotations omitted");
         for w in &warnings[..10] {
@@ -1099,18 +1099,18 @@ mod tests {
     #[test]
     fn plain_dedup_collision_keeps_the_newest_position() {
         // Direct repeated add.
-        let mut a = Annotations::new();
-        a.warning_at(0, "dup");
-        a.warning_at(5, "dup");
-        let (warnings, _) = a.as_strings("sum(\n  up\n)", 0, 0);
+        let mut annotations = Annotations::new();
+        annotations.warning_at(0, "dup");
+        annotations.warning_at(5, "dup");
+        let (warnings, _) = annotations.as_strings("sum(\n  up\n)", 0, 0);
         assert_eq!(warnings, vec!["dup (2:1)".to_string()]);
 
         // The cross-`Annotations` merge path.
         let mut collected = Annotations::new();
         collected.warning_at(0, "dup");
-        let mut b = Annotations::new();
-        b.warning_at(5, "dup");
-        collected.merge(b);
+        let mut other = Annotations::new();
+        other.warning_at(5, "dup");
+        collected.merge(other);
         let (warnings, _) = collected.as_strings("sum(\n  up\n)", 0, 0);
         assert_eq!(warnings, vec!["dup (2:1)".to_string()]);
     }
@@ -1221,42 +1221,42 @@ mod tests {
 
     #[test]
     fn as_strings_splits_by_kind() {
-        let mut a = Annotations::new();
-        a.warning_at(0, "w1");
-        a.info_at(0, "i1");
-        let (warnings, infos) = a.as_strings("", 0, 0);
+        let mut annotations = Annotations::new();
+        annotations.warning_at(0, "w1");
+        annotations.info_at(0, "i1");
+        let (warnings, infos) = annotations.as_strings("", 0, 0);
         assert_eq!(warnings, vec!["w1".to_string()]);
         assert_eq!(infos, vec!["i1".to_string()]);
     }
 
     #[test]
     fn as_strings_caps_at_max_and_appends_the_overflow_line() {
-        let mut a = Annotations::new();
+        let mut annotations = Annotations::new();
         for i in 0..11 {
-            a.warning_at(0, format!("w{i}"));
+            annotations.warning_at(0, format!("w{i}"));
         }
-        let (warnings, _) = a.as_strings("", 10, 10);
+        let (warnings, _) = annotations.as_strings("", 10, 10);
         assert_eq!(warnings.len(), 11, "10 kept + 1 overflow line");
         assert_eq!(warnings[10], "1 more warning annotations omitted");
     }
 
     #[test]
     fn as_strings_no_overflow_line_when_at_or_under_the_cap() {
-        let mut a = Annotations::new();
+        let mut annotations = Annotations::new();
         for i in 0..10 {
-            a.warning_at(0, format!("w{i}"));
+            annotations.warning_at(0, format!("w{i}"));
         }
-        let (warnings, _) = a.as_strings("", 10, 10);
+        let (warnings, _) = annotations.as_strings("", 10, 10);
         assert_eq!(warnings.len(), 10, "no overflow line at exactly the cap");
     }
 
     #[test]
     fn as_strings_zero_limit_means_unlimited() {
-        let mut a = Annotations::new();
+        let mut annotations = Annotations::new();
         for i in 0..15 {
-            a.info_at(0, format!("i{i}"));
+            annotations.info_at(0, format!("i{i}"));
         }
-        let (_, infos) = a.as_strings("", 0, 0);
+        let (_, infos) = annotations.as_strings("", 0, 0);
         assert_eq!(infos.len(), 15);
     }
 
@@ -1277,10 +1277,10 @@ mod tests {
     fn merge_preserves_dedup_across_both_sides() {
         let mut collected = Annotations::new();
         collected.warning_at(0, "shared");
-        let mut b = Annotations::new();
-        b.warning_at(0, "shared");
-        b.warning_at(0, "only-in-b");
-        collected.merge(b);
+        let mut other = Annotations::new();
+        other.warning_at(0, "shared");
+        other.warning_at(0, "only-in-b");
+        collected.merge(other);
         let (warnings, _) = collected.as_strings("", 0, 0);
         assert_eq!(
             warnings,
