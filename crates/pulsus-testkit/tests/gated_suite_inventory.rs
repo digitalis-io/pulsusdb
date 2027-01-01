@@ -229,6 +229,12 @@ fn at_least_the_migrated_population_still_mentions_the_testkit() {
 /// been wired up, or has been deleted, fails.
 const DELIBERATELY_UNWIRED: &[(&str, &str)] = &[
     (
+        "costql_check_alloc",
+        "issue #1043, run by hand with the release build: it checks a bill of twenty million \
+         lines, for the memory that takes. No job with a ClickHouse builds a release, and a \
+         debug build takes many times as long.",
+    ),
+    (
         "costql_part_alloc",
         "issue #1043, run by hand with the release build: it stores a bill of a million \
          lines, for the memory that takes. No job with a ClickHouse builds a release, and a \

@@ -725,6 +725,7 @@ mod tests {
             "/api/v1/cost/sources/gcp-main/manifests/1",
             "/api/v1/cost/sources/gcp-main/imports",
             "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1",
+            "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1/commit",
         ] {
             assert_eq!(
                 deadline_class(path),

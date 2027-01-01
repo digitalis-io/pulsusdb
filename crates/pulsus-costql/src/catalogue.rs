@@ -114,6 +114,8 @@ impl CatalogueRow for ManifestRow {
 /// A source, the newest of its manifests, and the one that was asked for.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct NewestManifest {
+    /// The source's `content`; empty when there is no such source.
+    pub(crate) registration: String,
     pub(crate) source_claims: u64,
     pub(crate) source_holders: u64,
     /// How many versions are registered.
@@ -130,8 +132,9 @@ pub struct NewestManifest {
 }
 
 impl NewestManifest {
-    pub fn source_exists(&self) -> bool {
-        self.source_claims > 0
+    /// The `content` of the source's registration.
+    pub fn registration(&self) -> Option<&str> {
+        (self.source_claims > 0).then_some(self.registration.as_str())
     }
 
     /// The `content` of the version asked for.
@@ -159,8 +162,8 @@ impl Counted for NewestManifest {
 }
 
 const MANIFEST_NEWEST: &str = "\
-SELECT source_claims, source_holders, versions, newest, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
-FROM (SELECT uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
+SELECT registration, source_claims, source_holders, versions, newest, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
+FROM (SELECT any(content) AS registration, uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
       FROM {all_servers:cost_sources} WHERE tenant_id = {tenant:String} AND source_id = {source_id:String}) AS source
 CROSS JOIN (SELECT count() AS versions, max(mapping_version) AS newest, countIf(mapping_version = {mapping_version:UInt64}) > 0 AS registered,
                    anyIf(content, mapping_version = {mapping_version:UInt64}) AS manifest, max(claims) AS manifest_claims, min(holders) AS manifest_holders
@@ -266,7 +269,8 @@ mod tests {
     use super::*;
     use crate::delivery::ImportId;
     use crate::delivery::catalogue::{
-        ImportRow, PartRow, StepRow, attempts_statement, newest_statement, parts_statement,
+        DigestRow, ImportRow, PartRow, StepRow, attempts_statement, digests_statement,
+        newest_statement, parts_statement,
     };
     use crate::part::encode::{LINE_TABLE, line_columns};
 
@@ -349,6 +353,7 @@ mod tests {
             content: "{}".to_owned(),
             quarantine_reason: String::new(),
             validate_only: false,
+            account_scope: Vec::new(),
             created_at: 1,
             claim_id: 2,
         };
@@ -358,6 +363,7 @@ mod tests {
             attempt: 1,
             step_number: 1,
             outcome: "expired".to_owned(),
+            failures: Vec::new(),
             happened_at: 1,
             claim_id: 2,
         };
@@ -399,7 +405,7 @@ mod tests {
                     };
                     text = text.replace(&format!("{{all_servers:{table}}}"), &reached);
                 }
-                text
+                text.replace("{table:cost_import_digests}", "pulsus.cost_import_digests")
             };
             let tenant = ("tenant", "t1");
             let source_id = ("source_id", "gcp-main");
@@ -426,6 +432,15 @@ mod tests {
                     "parts_held",
                     parts_statement(&tables, "t1", &id),
                     vec![tenant, identity, attempt],
+                ),
+                (
+                    "part_digests",
+                    digests_statement(
+                        &tables,
+                        "t1",
+                        (0x0123_4567_89ab_4cde, 0x8f01_2345_6789_abcd),
+                    ),
+                    vec![tenant, ("batch", "01234567-89ab-4cde-8f01-23456789abcd")],
                 ),
                 (
                     "manifest_newest",
@@ -490,6 +505,7 @@ mod tests {
             (ImportRow::COLUMN_NAMES, "cost_imports"),
             (StepRow::COLUMN_NAMES, "cost_import_steps"),
             (PartRow::COLUMN_NAMES, "cost_import_parts"),
+            (DigestRow::COLUMN_NAMES, "cost_import_digests"),
             (line_columns().as_slice(), LINE_TABLE),
         ] {
             let mut declared = declared_columns(table);

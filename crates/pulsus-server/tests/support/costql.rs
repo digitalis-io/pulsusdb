@@ -8,18 +8,15 @@ use std::fmt::Display;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parquet::basic::Compression;
-use parquet::data_type::{
-    ByteArray, ByteArrayType, FixedLenByteArray, FixedLenByteArrayType, Int64Type,
-};
-use parquet::file::properties::WriterProperties;
-use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::parser::parse_message_type;
 use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
+use pulsus_costql::focus::Version;
+
+#[path = "../../../pulsus-costql/tests/support/bill_lines.rs"]
+pub mod bill_lines;
+use bill_lines::{BillLines, CHARGED, Written};
 
 pub const SOURCES: &str = "/api/v1/cost/sources";
 pub const IMPORTS: &str = "/api/v1/cost/imports";
@@ -233,6 +230,24 @@ impl Server {
         stream
     }
 
+    pub fn commit(&self, tenant: &str, import: &str) -> Reply {
+        let path = format!("{IMPORTS}/{import}/commit");
+        call(self.port, "POST", &path, &[("x-scope-orgid", tenant)], "")
+    }
+
+    /// The import once its check has ended, which is waited for 10 s.
+    pub fn checked(&self, tenant: &str, import: &str) -> Reply {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let reply = self.import(tenant, import);
+            let is_waiting = reply.body.contains(r#""state":"committed""#);
+            if !is_waiting || Instant::now() > deadline {
+                return reply;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     pub fn import(&self, tenant: &str, import: &str) -> Reply {
         let path = format!("{IMPORTS}/{import}");
         call(self.port, "GET", &path, &[("x-scope-orgid", tenant)], "")
@@ -278,10 +293,11 @@ pub fn agent_manifest(version: u64) -> serde_json::Value {
     serde_json::from_str(&text).expect("a manifest")
 }
 
-/// A registration of `source_id`, its content told apart by `within_hours`.
+/// A registration of `source_id` for the accounts of the agent's files, its
+/// content told apart by `within_hours`.
 pub fn source(source_id: &str, within_hours: u32) -> String {
     format!(
-        r#"{{"source_id":"{source_id}","account_scope":["01AB-23CD"],"expected_coverage":{{"datasets":["CostAndUsage"],"within_hours":{within_hours}}}}}"#
+        r#"{{"source_id":"{source_id}","account_scope":["A","B"],"expected_coverage":{{"datasets":["CostAndUsage"],"within_hours":{within_hours}}}}}"#
     )
 }
 
@@ -337,6 +353,51 @@ pub fn view(
     )
 }
 
+/// The ID of the import that a create with `status` answered.
+pub fn import_of(reply: &Reply, status: u16) -> String {
+    assert_eq!(reply.status, status, "{}", reply.body);
+    let body: serde_json::Value = serde_json::from_str(&reply.body).expect("a JSON answer");
+    body["import_id"]
+        .as_str()
+        .expect("an import's ID")
+        .to_owned()
+}
+
+/// The sums of one currency as an import shows them.
+pub fn sums(currency: &str, billed: &str, effective: &str) -> String {
+    format!(r#"{{"{currency}":{{"billed":"{billed}","effective":"{effective}"}}}}"#)
+}
+
+/// `shown`, the answer for an import without faults and without sums, with
+/// these sums in it; `null` is none.
+pub fn with_sums(shown: &str, sums: &str) -> String {
+    shown.replace(
+        r#""control_totals":null"#,
+        &format!(r#""control_totals":{sums}"#),
+    )
+}
+
+/// The same with these faults in it, each as `part, line, column, check`.
+pub fn with_faults(shown: &str, faults: &[(Option<u64>, u64, &str, &str)]) -> String {
+    let failures: Vec<String> = faults
+        .iter()
+        .map(|(part, row_ordinal, column, check)| {
+            let part = part.map_or("null".to_owned(), |part| part.to_string());
+            format!(
+                r#"{{"part":{part},"row_ordinal":{row_ordinal},"column":"{column}","check":"{check}"}}"#
+            )
+        })
+        .collect();
+    shown.replace(
+        r#""failures":[],"failures_total":0"#,
+        &format!(
+            r#""failures":[{}],"failures_total":{}"#,
+            failures.join(","),
+            failures.len()
+        ),
+    )
+}
+
 /// An error's answer.
 pub fn envelope(error_type: &str, error: &str) -> String {
     format!(r#"{{"status":"error","errorType":"{error_type}","error":"{error}"}}"#)
@@ -354,63 +415,48 @@ pub fn agent_file(name: &str) -> Vec<u8> {
 /// A file of `lines` lines, each of USD 1 billed and described as
 /// `<name> <number>`. Line `faulty` begins within a second.
 pub fn lines_file(name: &str, lines: usize, faulty: Option<usize>) -> Vec<u8> {
-    const BILLED_AT: i64 = 1_793_491_200_000_000;
-    let schema = parse_message_type(
-        "message part {
-            required int64 BillingPeriodStart (TIMESTAMP(MICROS,true));
-            required int64 ChargePeriodStart (TIMESTAMP(MICROS,true));
-            required fixed_len_byte_array(16) BilledCost (DECIMAL(38,12));
-            required fixed_len_byte_array(16) EffectiveCost (DECIMAL(38,12));
-            required binary BillingCurrency (STRING);
-            required binary ChargeDescription (STRING);
-        }",
-    )
-    .expect("a schema");
-    let properties = WriterProperties::builder().set_compression(Compression::SNAPPY);
-    let mut file = Vec::new();
-    let mut writer =
-        SerializedFileWriter::new(&mut file, Arc::new(schema), Arc::new(properties.build()))
-            .expect("a writer");
-    let mut group = writer.next_row_group().expect("a row group");
-    let charged = (1..=lines).map(|number| match faulty == Some(number) {
-        true => BILLED_AT + 500_000,
-        false => BILLED_AT,
+    const SECOND: i64 = 1_000_000;
+    let described: Vec<String> = (1..=lines).map(|line| format!("{name} {line}")).collect();
+    let described: Vec<Option<&str>> = described.iter().map(|text| Some(text.as_str())).collect();
+    let charged = (1..=lines).map(|line| match faulty == Some(line) {
+        true => Some(CHARGED * SECOND + SECOND / 2),
+        false => Some(CHARGED * SECOND),
     });
-    let one = FixedLenByteArray::from(1_000_000_000_000_i128.to_be_bytes().to_vec());
-    macro_rules! column {
-        ($type:ty, $values:expr) => {{
-            let mut column = group.next_column().expect("no error").expect("a column");
-            let values: Vec<_> = $values;
-            let written = column.typed::<$type>().write_batch(&values, None, None);
-            written.expect("the values are written");
-            column.close().expect("the column ends");
-        }};
-    }
-    column!(Int64Type, vec![BILLED_AT; lines]);
-    column!(Int64Type, charged.collect());
-    column!(FixedLenByteArrayType, vec![one.clone(); lines]);
-    column!(FixedLenByteArrayType, vec![one; lines]);
-    column!(ByteArrayType, vec![ByteArray::from("USD"); lines]);
-    column!(
-        ByteArrayType,
-        (1..=lines)
-            .map(|number| ByteArray::from(format!("{name} {number}").into_bytes()))
-            .collect()
-    );
-    group.close().expect("the row group ends");
-    writer.close().expect("the file ends");
-    file
+    let charged = Written::Int64(charged.collect());
+    BillLines::new(Version::V1_5, lines)
+        .with("ChargeDescription", &described)
+        .with_declared(&[("int64 ChargePeriodStart (TIMESTAMP(MICROS,true))", charged)])
+        .to_parquet()
 }
 
 /// How many statements on the cost tables each request is to have sent.
-#[derive(Default)]
-pub struct Statements(pub BTreeMap<String, usize>);
+pub struct Statements {
+    sent: BTreeMap<String, usize>,
+    /// Unix milliseconds. A check is named in the log by its import, which
+    /// has the same ID in every run.
+    since: u128,
+}
+
+impl Default for Statements {
+    fn default() -> Self {
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        Statements {
+            sent: BTreeMap::new(),
+            since: since.expect("a clock").as_millis(),
+        }
+    }
+}
 
 impl Statements {
+    /// The check of `import` is to have sent this many.
+    pub fn of_check(&mut self, import: &str, statements: usize) {
+        self.sent.insert(format!("check of {import}"), statements);
+    }
+
     /// `reply` has this status, and its request sent this many.
     pub fn of(&mut self, reply: Reply, status: u16, statements: usize, ctx: &str) -> Reply {
         assert_eq!(reply.status, status, "{ctx}: {}", reply.body);
-        self.0.insert(reply.query_id.clone(), statements);
+        self.sent.insert(reply.query_id.clone(), statements);
         reply
     }
 
@@ -418,9 +464,11 @@ impl Statements {
     pub async fn assert_sent(&self, client: &ChClient, database: &str) {
         let sql = format!(
             "SELECT log_comment AS s FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_start_time_microseconds >= fromUnixTimestamp64Milli({}) \
              AND query_kind IN ('Select', 'Insert') \
              AND arrayExists(name -> startsWith(name, '{database}.cost_') \
-             OR startsWith(name, '{database}.focus_rows_'), tables)"
+             OR startsWith(name, '{database}.focus_rows_'), tables)",
+            self.since
         );
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -429,9 +477,9 @@ impl Statements {
             for request in texts(client, &sql).await {
                 *counts.entry(request).or_insert(0) += 1;
             }
-            counts.retain(|request, _| self.0.contains_key(request));
-            if counts == self.0 || Instant::now() > deadline {
-                return assert_eq!(counts, self.0);
+            counts.retain(|request, _| self.sent.contains_key(request));
+            if counts == self.sent || Instant::now() > deadline {
+                return assert_eq!(counts, self.sent);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }

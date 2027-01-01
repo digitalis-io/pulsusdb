@@ -10,11 +10,11 @@
 //!     --test costql_part_alloc -- --nocapture
 //! ```
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[path = "support/costql_alloc.rs"]
+mod costql_alloc;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
 
 use arrow_array::{RecordBatch, UInt64Array};
 use axum::body::Body;
@@ -23,72 +23,22 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use pulsus_catalogue::canonical::sha256_hex;
-use pulsus_catalogue::claim::{self, CatalogueTables};
-use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, Idempotency, QuerySettings};
+use pulsus_catalogue::claim;
 use pulsus_costql::bill;
 use pulsus_costql::catalogue::{ManifestRow, SourceRow};
 use pulsus_costql::delivery::ImportId;
-use pulsus_costql::delivery::catalogue::new_batch_id;
+use pulsus_costql::delivery::catalogue::{Attempt, Import, new_batch_id};
 use pulsus_costql::source::{Manifest, Registration};
-use pulsus_schema::{CostRetention, RenderCtx};
 use pulsus_write::ingest::costql::places::Places;
 use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake, Limits};
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
-/// What is allocated now, and the most since [`peak_from_here`].
-static HELD: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct Counting;
-
-fn grown(bytes: usize) {
-    PEAK.fetch_max(HELD.fetch_add(bytes, Relaxed) + bytes, Relaxed);
-}
-
-// SAFETY: every call goes to the system allocator as it came; beside it only
-// two counters change, which allocates nothing.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        grown(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
-        HELD.fetch_sub(layout.size(), Relaxed);
-        unsafe { System.dealloc(memory, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
+use costql_alloc::{MIB, build, connect, count_from_here, drop_database, peak_beyond, run};
 
 const TENANT: &str = "t1";
 const SOURCE: &str = "gcp-main";
 const LINES: usize = 50_000;
-const MIB: usize = 1 << 20;
-
-async fn connect(database: &str) -> ChClient {
-    let http_at = std::env::var("PULSUS_TEST_CH_HTTP_PORT").unwrap_or_else(|_| "19123".to_owned());
-    ChClient::new(ChConnConfig {
-        server: std::env::var("PULSUS_TEST_CH_HOST").unwrap_or_else(|_| "localhost".to_owned()),
-        http_port: http_at.parse().expect("a port"),
-        database: database.to_owned(),
-        proto: ChProto::Http,
-        pool_size: 4,
-        query_timeout: Duration::from_secs(60),
-        ..ChConnConfig::default()
-    })
-    .await
-    .expect("connect to ClickHouse")
-}
-
-async fn run(client: &ChClient, sql: &str) {
-    client
-        .execute(sql, &QuerySettings::new(), Idempotency::Idempotent)
-        .await
-        .unwrap_or_else(|failure| panic!("{sql}: {failure}"));
-}
 
 /// A file of [`LINES`] lines, `times` over: the agent's own 69 columns.
 fn write_part(path: &Path, times: usize) {
@@ -149,7 +99,18 @@ async fn peak_of(to: &Destination, intake: &Intake, path: &Path, lines: usize) -
     let arriving = ArrivingPart {
         tenant: TENANT.to_owned(),
         id: ImportId::parse(&id).expect("an import's ID"),
-        source_id: SOURCE.to_owned(),
+        attempt: Attempt {
+            attempt: 1,
+            import: Import {
+                source_id: SOURCE.to_owned(),
+                content_hash: delivery.content_hash.clone(),
+                content: String::new(),
+                quarantine_reason: String::new(),
+                account_scope: vec!["A".to_owned()],
+                created_at: 1_794_819_600_000,
+            },
+            steps: Vec::new(),
+        },
         rows: delivery.rows_of(1).expect("the part"),
         delivery,
         part: 1,
@@ -172,10 +133,9 @@ async fn peak_of(to: &Destination, intake: &Intake, path: &Path, lines: usize) -
     let body = Body::from_stream(chunks);
 
     let began = Instant::now();
-    let before = HELD.load(Relaxed);
-    PEAK.store(before, Relaxed);
+    let before = count_from_here();
     let received = intake.receive(to, arriving, body).await;
-    let peak = PEAK.load(Relaxed) - before;
+    let peak = peak_beyond(before);
     assert!(received.is_ok(), "{lines} lines: {received:?}");
     // A part with a fault is answered the same, but names no batch.
     let digests = lines * 32;
@@ -196,26 +156,7 @@ async fn memory_of_a_part() {
         return;
     }
     let database = pulsus_testkit::test_db("pulsus_costql_part_alloc");
-    let admin = connect("default").await;
-    let drop_database = format!("DROP DATABASE IF EXISTS {database} SYNC");
-    run(&admin, &drop_database).await;
-    let params = RenderCtx {
-        cost: Some(CostRetention {
-            // The fixtures are bills of fixed months.
-            months: 1200,
-            revision_days: 90,
-        }),
-        ..RenderCtx::for_tests(&database, 7)
-    };
-    pulsus_schema_testkit::run_init(&admin, &params)
-        .await
-        .expect("build the schema");
-    let tables = CatalogueTables {
-        database: database.clone(),
-        cluster: None,
-        insert_quorum: 0,
-        log_comment: None,
-    };
+    let (admin, tables) = build(&database).await;
     let to = Destination::new(connect(&database).await, tables, None);
     register(&to).await;
 
@@ -233,7 +174,7 @@ async fn memory_of_a_part() {
         peaks.push(peak_of(&to, &intake, &path, times * LINES).await);
         std::fs::remove_file(&path).expect("remove the part");
     }
-    run(&admin, &drop_database).await;
+    drop_database(&admin, &database).await;
     assert!(
         peaks[1] <= peaks[0] + 8 * MIB,
         "20 times the lines took {} bytes, and once {}",
@@ -245,7 +186,7 @@ async fn memory_of_a_part() {
 /// The source, and the manifest by which the lines are read.
 async fn register(to: &Destination) {
     let source = format!(
-        r#"{{"source_id":"{SOURCE}","account_scope":["01AB-23CD"],"expected_coverage":{{"datasets":["CostAndUsage"],"within_hours":24}}}}"#
+        r#"{{"source_id":"{SOURCE}","account_scope":["A"],"expected_coverage":{{"datasets":["CostAndUsage"],"within_hours":24}}}}"#
     );
     let source = SourceRow {
         tenant_id: TENANT.to_owned(),

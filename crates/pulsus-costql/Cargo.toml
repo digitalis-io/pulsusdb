@@ -12,6 +12,7 @@ pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-model = { path = "../pulsus-model" }
 # `#[derive(Row)]` expands to paths rooted at `clickhouse::`.
 clickhouse.workspace = true
+futures.workspace = true
 # A part of a bill is a Parquet file. Its columns are plain or compressed
 # with Snappy; no other feature is needed.
 arrow-array = { version = "57", default-features = false }

@@ -1,9 +1,12 @@
 //! An import's state, when it expires, and how it is shown.
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 
-use super::ImportId;
-use super::catalogue::{Attempt, HeldPart};
+use super::catalogue::{Attempt, HeldPart, StoredFault};
+use super::verdict::sums_of;
+use super::{Delivery, ImportId};
 
 /// How long an import may wait for its commit.
 const OPEN_FOR_MS: i64 = 60 * 24 * 60 * 60 * 1000;
@@ -12,73 +15,102 @@ const OPEN_FOR_MS: i64 = 60 * 24 * 60 * 60 * 1000;
 pub const STALE_SEQUENCE: &str = "stale_sequence";
 /// The reason of a create that is another delivery under a held ID.
 const SEQUENCE_CONFLICT: &str = "sequence_conflict";
-/// The first step of an import that was never committed.
+
+/// The step that commits an import, or says that it has expired.
+pub const COMMIT_STEP: u32 = 1;
+/// The step that says what the check of the whole delivery found.
+pub const CHECK_STEP: u32 = 2;
+
+pub const COMMITTED: &str = "committed";
 pub const EXPIRED: &str = "expired";
+pub const VALIDATED: &str = "validated";
+pub const FAILED: &str = "failed";
 
 /// What an import's rows say of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportState {
     Receiving,
-    Quarantined { reason: String },
-    Failed { reason: String },
+    Committed,
+    Validated,
+    /// The check found a fault.
+    FailedChecks,
+    /// Nobody committed it in time.
+    Expired,
+    Quarantined,
 }
 
+/// What a step makes of an import that was not quarantined: of these, the
+/// first that is there.
+const BY_STEP: [(u32, &str, ImportState); 1] = [(COMMIT_STEP, EXPIRED, ImportState::Expired)];
+
 impl ImportState {
-    /// `quarantine_reason` is the import row's, `first_step` the outcome of
-    /// its step 1; each is empty when there is none.
-    pub fn of(quarantine_reason: &str, first_step: &str) -> ImportState {
+    /// `quarantine_reason` is the import row's, empty when it has none;
+    /// `steps` are the number and the outcome of each of its steps.
+    pub fn of(quarantine_reason: &str, steps: &[(u32, &str)]) -> ImportState {
         if !quarantine_reason.is_empty() {
-            return ImportState::Quarantined {
-                reason: quarantine_reason.to_owned(),
-            };
+            return ImportState::Quarantined;
         }
-        match first_step {
-            EXPIRED => ImportState::Failed {
-                reason: first_step.to_owned(),
-            },
-            _ => ImportState::Receiving,
-        }
+        BY_STEP
+            .into_iter()
+            .find(|(number, outcome, _)| steps.contains(&(*number, *outcome)))
+            .map_or(ImportState::Receiving, |(_, _, state)| state)
     }
 
-    pub fn name(&self) -> &'static str {
+    /// Its name, and the reason that is shown with it.
+    fn shown(self) -> (&'static str, Option<&'static str>) {
         match self {
-            ImportState::Receiving => "receiving",
-            ImportState::Quarantined { .. } => "quarantined",
-            ImportState::Failed { .. } => "failed",
+            ImportState::Receiving => ("receiving", None),
+            ImportState::Committed => (COMMITTED, None),
+            ImportState::Validated => (VALIDATED, None),
+            ImportState::FailedChecks => (FAILED, Some("checks")),
+            ImportState::Expired => (FAILED, Some(EXPIRED)),
+            ImportState::Quarantined => ("quarantined", Some(STALE_SEQUENCE)),
         }
     }
 
-    /// Whether the import takes parts, and so shows those it holds.
-    pub fn is_receiving(&self) -> bool {
-        *self == ImportState::Receiving
+    pub fn name(self) -> &'static str {
+        self.shown().0
     }
 
-    /// The one failure after which the delivery may be created again.
-    pub fn is_expired(&self) -> bool {
-        matches!(self, ImportState::Failed { reason } if reason == EXPIRED)
+    /// Whether the import has parts to show; the others took none in, or
+    /// have to be created again.
+    pub fn has_parts(self) -> bool {
+        !matches!(self, ImportState::Expired | ImportState::Quarantined)
     }
 
-    fn reason(&self) -> Option<&str> {
-        match self {
-            ImportState::Receiving => None,
-            ImportState::Quarantined { reason } | ImportState::Failed { reason } => Some(reason),
-        }
+    /// Whether the delivery as a whole has been checked.
+    fn has_verdict(self) -> bool {
+        matches!(self, ImportState::Validated | ImportState::FailedChecks)
     }
 }
 
 /// Whether an import created at `created_at` has waited too long at `now`,
 /// both in Unix milliseconds, and nobody has said so yet.
-pub fn due_to_expire(quarantine_reason: &str, first_step: &str, created_at: i64, now: i64) -> bool {
-    quarantine_reason.is_empty() && first_step.is_empty() && now - created_at >= OPEN_FOR_MS
+pub fn due_to_expire(state: ImportState, created_at: i64, now: i64) -> bool {
+    state == ImportState::Receiving && now - created_at >= OPEN_FOR_MS
 }
 
-/// One fault of a delivery's lines.
+/// One fault of a delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Failure {
+struct Failure {
+    /// `None` for a fault of the delivery as a whole.
+    part: Option<u64>,
     /// 0 for a part's file as a whole.
-    pub row_ordinal: u64,
-    pub column: String,
-    pub check: String,
+    row_ordinal: u64,
+    column: String,
+    check: String,
+}
+
+impl Failure {
+    fn of(part: Option<u64>, fault: &StoredFault) -> Failure {
+        let (row_ordinal, column, check) = fault.clone();
+        Failure {
+            part,
+            row_ordinal,
+            column,
+            check,
+        }
+    }
 }
 
 /// An import as it is answered: always these fields, in this order.
@@ -88,35 +120,48 @@ pub struct ImportView {
     state: &'static str,
     rows_per_part: u64,
     parts_held: Vec<u64>,
-    reason: Option<String>,
+    reason: Option<&'static str>,
     /// Nothing is published yet.
     active_sequence: Option<Vec<u64>>,
     failures: Vec<Failure>,
     failures_total: u64,
     replay_eligible: bool,
-    /// Nothing is summed over a whole delivery yet.
-    control_totals: Option<()>,
+    /// The sums of its lines, by currency and by name, once it has been
+    /// checked and no part has a fault.
+    control_totals: Option<BTreeMap<String, BTreeMap<&'static str, String>>>,
 }
 
 impl ImportView {
-    /// `parts` are those it shows, by number.
+    /// `delivery` is what the import's create said, and `parts` are those it
+    /// shows, by number.
     pub fn of(
         id: &ImportId,
-        rows_per_part: u64,
-        state: &ImportState,
-        parts: Vec<HeldPart>,
+        delivery: &Delivery,
+        attempt: &Attempt,
+        parts: &[HeldPart],
     ) -> ImportView {
+        let state = attempt.state();
+        let (name, reason) = state.shown();
+        let of_parts = parts.iter().flat_map(|held| {
+            let faults = held.faults().iter();
+            faults.map(|fault| Failure::of(Some(held.part), fault))
+        });
+        let of_steps = || attempt.steps.iter().flat_map(|step| &step.faults);
+        let has_sums = state.has_verdict() && !parts.iter().any(HeldPart::is_faulty);
         ImportView {
             import_id: Some(id.to_string()),
-            state: state.name(),
-            rows_per_part,
+            state: name,
+            rows_per_part: delivery.rows_per_part,
             parts_held: parts.iter().map(|held| held.part).collect(),
-            reason: state.reason().map(str::to_owned),
+            reason,
             active_sequence: None,
-            failures_total: parts.iter().map(HeldPart::faults_total).sum(),
-            failures: parts.into_iter().flat_map(HeldPart::failures).collect(),
+            failures: of_parts
+                .chain(of_steps().map(|fault| Failure::of(None, fault)))
+                .collect(),
+            failures_total: parts.iter().map(HeldPart::faults_total).sum::<u64>()
+                + of_steps().count() as u64,
             replay_eligible: false,
-            control_totals: None,
+            control_totals: has_sums.then(|| sums_of(parts).shown(&delivery.sums)),
         }
     }
 
@@ -127,7 +172,7 @@ impl ImportView {
             state: "quarantined",
             rows_per_part,
             parts_held: Vec::new(),
-            reason: Some(SEQUENCE_CONFLICT.to_owned()),
+            reason: Some(SEQUENCE_CONFLICT),
             active_sequence: None,
             failures: Vec::new(),
             failures_total: 0,
@@ -139,116 +184,211 @@ impl ImportView {
 
 impl Attempt {
     pub fn state(&self) -> ImportState {
-        ImportState::of(&self.import.quarantine_reason, &self.first_step)
+        let steps = self.steps.iter();
+        let steps: Vec<(u32, &str)> = steps
+            .map(|step| (step.number, step.outcome.as_str()))
+            .collect();
+        ImportState::of(&self.import.quarantine_reason, &steps)
     }
 
     pub fn is_due_to_expire(&self, now: i64) -> bool {
-        let import = &self.import;
-        due_to_expire(
-            &import.quarantine_reason,
-            &self.first_step,
-            import.created_at,
-            now,
-        )
+        due_to_expire(self.state(), self.import.created_at, now)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::catalogue::{Import, Step};
+    use super::super::totals::{Totals, TotalsRow};
     use super::*;
 
-    const IDENTITY: &str = "40c89f1246805bcf90c313cc3fb2e958";
+    const HASH: &str = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e";
 
-    fn shown(state: &ImportState, parts: Vec<HeldPart>) -> String {
+    fn attempt(quarantine_reason: &str, steps: &[(u32, &str, &[StoredFault])]) -> Attempt {
+        let steps = steps.iter();
+        Attempt {
+            attempt: 1,
+            import: Import {
+                source_id: "gcp-main".to_owned(),
+                content_hash: HASH.to_owned(),
+                content: String::new(),
+                quarantine_reason: quarantine_reason.to_owned(),
+                account_scope: Vec::new(),
+                created_at: 1,
+            },
+            steps: steps
+                .map(|(number, outcome, faults)| Step {
+                    number: *number,
+                    outcome: (*outcome).to_owned(),
+                    faults: faults.to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    fn shown(attempt: &Attempt, parts: &[HeldPart]) -> String {
         let id = ImportId {
-            identity: IDENTITY.to_owned(),
+            identity: "40c89f1246805bcf90c313cc3fb2e958".to_owned(),
             attempt: 1,
         };
-        let view = ImportView::of(&id, 1000, state, parts);
+        let create = format!(
+            r#"{{"delivery_id":"d1","dataset":"CostAndUsage","scope":["A"],"correction_style":"replacement","sequence":[1],"mapping_version":1,"focus_version":"1.5","format":"parquet","rows_per_part":1000,"part_count":3,"row_count":3000,"content_hash":"{HASH}","control_totals":{{}}}}"#
+        );
+        let delivery = crate::bill::delivery(create.as_bytes()).expect("accepted");
+        let view = ImportView::of(&id, &delivery, attempt, parts);
         serde_json::to_string(&view).expect("JSON")
     }
 
-    fn held(part: u64, faults: &[(u64, &str, &str)], faults_total: u64) -> HeldPart {
-        let faults = faults
-            .iter()
-            .map(|(row, column, check)| (*row, (*column).to_owned(), (*check).to_owned()))
-            .collect();
-        HeldPart::confirmed(part, faults, faults_total)
+    /// An import as it is answered, where these fields differ between them.
+    fn expected(state: &str, held: &str, reason: &str, failures: &str, sums: &str) -> String {
+        format!(
+            r#"{{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"{state}","rows_per_part":1000,"parts_held":{held},"reason":{reason},"active_sequence":null,{failures},"replay_eligible":false,"control_totals":{sums}}}"#
+        )
     }
 
-    /// T3.
+    fn fault(row_ordinal: u64, column: &str, check: &str) -> StoredFault {
+        (row_ordinal, column.to_owned(), check.to_owned())
+    }
+
+    fn sums(currency: &str, billed: i128, effective: i128) -> Vec<TotalsRow> {
+        let mut totals = Totals::default();
+        totals.add(
+            currency,
+            [billed, effective].map(arrow_buffer::i256::from_i128),
+        );
+        totals.rows()
+    }
+
+    fn with_faults(part: u64, faults: Vec<StoredFault>, faults_total: u64) -> HeldPart {
+        HeldPart::confirmed(part, Vec::new(), faults, faults_total)
+    }
+
+    /// T3; T1 of the third part.
     #[test]
     fn the_state_of_an_import() {
-        for (quarantine_reason, first_step, name, reason) in [
-            ("stale_sequence", "", "quarantined", Some("stale_sequence")),
+        // -0.5 and 90 in one part, 90 and nothing in the next.
+        let good = [
+            HeldPart::confirmed(
+                1,
+                sums("GBP", -500_000_000_000, 90_000_000_000_000),
+                vec![],
+                0,
+            ),
+            HeldPart::confirmed(2, sums("EUR", 1, 0), vec![], 0),
+            HeldPart::confirmed(3, sums("GBP", 0, 1), vec![], 0),
+        ];
+        let all = "[1,2,3]";
+        let none = r#""failures":[],"failures_total":0"#;
+        let good_sums = r#"{"EUR":{"billed":"0.000000000001","effective":"0.000000000000"},"GBP":{"billed":"-0.500000000000","effective":"90.000000000001"}}"#;
+        let of_the_whole = [fault(0, "BilledCost", "control_totals")];
+        let (commit, validated) = ((1, "committed", &[][..]), (2, "validated", &[][..]));
+        let failed = (2, "failed", &of_the_whole[..]);
+        let first_failed = (2, "failed", &[][..]);
+        for (quarantine_reason, steps, parts, answer) in [
+            (
+                "",
+                &[][..],
+                &good[..2],
+                expected("receiving", "[1,2]", "null", none, "null"),
+            ),
+            (
+                "",
+                &[commit],
+                &good,
+                expected("committed", all, "null", none, "null"),
+            ),
+            (
+                "",
+                &[commit, validated],
+                &good,
+                expected("validated", all, "null", none, good_sums),
+            ),
+            (
+                "",
+                &[commit, failed],
+                &good,
+                expected(
+                    "failed",
+                    all,
+                    "\"checks\"",
+                    r#""failures":[{"part":null,"row_ordinal":0,"column":"BilledCost","check":"control_totals"}],"failures_total":1"#,
+                    good_sums,
+                ),
+            ),
+            (
+                "",
+                &[commit, validated],
+                &[],
+                expected("validated", "[]", "null", none, "{}"),
+            ),
+            (
+                "",
+                &[(1, "expired", &[][..])],
+                &[],
+                expected("failed", "[]", "\"expired\"", none, "null"),
+            ),
             (
                 "stale_sequence",
-                "expired",
-                "quarantined",
-                Some("stale_sequence"),
+                &[],
+                &[],
+                expected("quarantined", "[]", "\"stale_sequence\"", none, "null"),
             ),
-            ("", "expired", "failed", Some("expired")),
-            ("", "", "receiving", None),
+            (
+                "stale_sequence",
+                &[(1, "expired", &[][..])],
+                &[],
+                expected("quarantined", "[]", "\"stale_sequence\"", none, "null"),
+            ),
         ] {
-            let state = ImportState::of(quarantine_reason, first_step);
-            assert_eq!(
-                (state.name(), state.reason()),
-                (name, reason),
-                "{quarantine_reason:?}, {first_step:?}"
-            );
+            let attempt = attempt(quarantine_reason, steps);
+            assert_eq!(shown(&attempt, parts), answer, "{quarantine_reason:?}");
         }
 
-        const CREATED: i64 = 1_794_819_600_000;
-        const SIXTY_DAYS: i64 = 5_184_000_000;
-        for (quarantine_reason, first_step, waited, due) in [
-            ("", "", SIXTY_DAYS - 1, false),
-            ("", "", SIXTY_DAYS, true),
-            ("", "", 10 * SIXTY_DAYS, true),
-            ("", "expired", SIXTY_DAYS, false),
-            ("", "committed", SIXTY_DAYS, false),
-            ("stale_sequence", "", SIXTY_DAYS, false),
+        // A part with a fault: no sums, in any state.
+        let of_files = [
+            good[0].clone(),
+            with_faults(2, vec![fault(0, "BillingCurrency", "missing_column")], 1),
+            with_faults(3, vec![fault(0, "x", "column_type")], 1),
+        ];
+        let failures = r#""failures":[{"part":2,"row_ordinal":0,"column":"BillingCurrency","check":"missing_column"},{"part":3,"row_ordinal":0,"column":"x","check":"column_type"}],"failures_total":2"#;
+        for (steps, state, reason) in [
+            (&[][..], "receiving", "null"),
+            (&[commit, first_failed], "failed", "\"checks\""),
         ] {
             assert_eq!(
-                due_to_expire(quarantine_reason, first_step, CREATED, CREATED + waited),
-                due,
-                "{quarantine_reason:?}, {first_step:?}, {waited}"
+                shown(&attempt("", steps), &of_files),
+                expected(state, all, reason, failures, "null")
             );
         }
+        // Of more than a thousand faults the first thousand are there.
+        let first = (1..=1000).map(|row| fault(row, "BilledCost", "not_null"));
+        let many = [with_faults(1, first.collect(), 1001)];
+        let answer = shown(&attempt("", &[commit, first_failed]), &many);
+        assert_eq!(answer.matches(r#"{"part":1,"#).count(), 1000);
+        assert!(answer.contains(r#""failures_total":1001,"#), "{answer}");
 
-        let parts = || {
-            vec![
-                held(1, &[], 0),
-                held(
-                    2,
-                    &[
-                        (0, "x", "column_type"),
-                        (1001, "BilledCost", "PRECISION_LOSS"),
-                    ],
-                    2,
-                ),
-                held(3, &[(2001, "BilledCost", "PRECISION_LOSS")], 1200),
-            ]
-        };
-        let receiving = ImportState::of("", "");
-        assert_eq!(
-            shown(&receiving, Vec::new()),
-            r#"{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"receiving","rows_per_part":1000,"parts_held":[],"reason":null,"active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}"#
-        );
-        assert_eq!(
-            shown(&receiving, parts()),
-            r#"{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"receiving","rows_per_part":1000,"parts_held":[1,2,3],"reason":null,"active_sequence":null,"failures":[{"row_ordinal":0,"column":"x","check":"column_type"},{"row_ordinal":1001,"column":"BilledCost","check":"PRECISION_LOSS"},{"row_ordinal":2001,"column":"BilledCost","check":"PRECISION_LOSS"}],"failures_total":1202,"replay_eligible":false,"control_totals":null}"#
-        );
-        assert_eq!(
-            shown(&ImportState::of("", "expired"), Vec::new()),
-            r#"{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"failed","rows_per_part":1000,"parts_held":[],"reason":"expired","active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}"#
-        );
-        assert_eq!(
-            shown(&ImportState::of("stale_sequence", ""), Vec::new()),
-            r#"{"import_id":"40c89f1246805bcf90c313cc3fb2e958-1","state":"quarantined","rows_per_part":1000,"parts_held":[],"reason":"stale_sequence","active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}"#
-        );
         assert_eq!(
             serde_json::to_string(&ImportView::conflict(1000)).expect("JSON"),
             r#"{"import_id":null,"state":"quarantined","rows_per_part":1000,"parts_held":[],"reason":"sequence_conflict","active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}"#
         );
+    }
+
+    #[test]
+    fn when_an_import_expires() {
+        const CREATED: i64 = 1_794_819_600_000;
+        const SIXTY_DAYS: i64 = 5_184_000_000;
+        for (state, waited, due) in [
+            (ImportState::Receiving, SIXTY_DAYS - 1, false),
+            (ImportState::Receiving, SIXTY_DAYS, true),
+            (ImportState::Receiving, 10 * SIXTY_DAYS, true),
+            (ImportState::Expired, SIXTY_DAYS, false),
+            (ImportState::Committed, SIXTY_DAYS, false),
+            (ImportState::Validated, SIXTY_DAYS, false),
+            (ImportState::FailedChecks, SIXTY_DAYS, false),
+            (ImportState::Quarantined, SIXTY_DAYS, false),
+        ] {
+            let found = due_to_expire(state, CREATED, CREATED + waited);
+            assert_eq!(found, due, "{state:?}, {waited}");
+        }
     }
 }

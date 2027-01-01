@@ -1,6 +1,7 @@
-//! What a create and a part are answered, from what stands and what came.
+//! What a create, a part and a commit are answered, from what stands and
+//! what came.
 
-use super::catalogue::Attempt;
+use super::catalogue::{Attempt, HeldPart};
 use super::import::{ImportState, STALE_SEQUENCE};
 use super::{Delivery, ImportId, ManifestTerms, PartRows, is_hex};
 use crate::errors::CostError;
@@ -9,7 +10,9 @@ use crate::fields::Refusal;
 /// What the catalogue says of the source a new delivery names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registered {
-    pub source_exists: bool,
+    /// The accounts that the source's registration names; `None` when there
+    /// is no such source.
+    pub account_scope: Option<Vec<String>>,
     /// The newest mapping version; `None` when there is none.
     pub newest: Option<u64>,
     /// The manifest of the version the delivery names, when it is there.
@@ -29,6 +32,7 @@ pub enum CreateImport<'a> {
     Claim {
         attempt: u32,
         quarantine_reason: &'static str,
+        account_scope: &'a [String],
     },
 }
 
@@ -38,22 +42,22 @@ pub fn create_import<'a>(
     sent: &Delivery,
     source_id: &str,
     newest: Option<&'a Attempt>,
-    registered: Option<&Registered>,
+    registered: Option<&'a Registered>,
 ) -> Result<CreateImport<'a>, CostError> {
     if let Some(held) = newest {
         if held.import.content_hash != sent.content_hash {
             return Ok(CreateImport::Conflict);
         }
-        if !held.state().is_expired() {
+        if held.state() != ImportState::Expired {
             return Ok(CreateImport::Again(held));
         }
     }
     let Some(registered) = registered else {
         return Ok(CreateImport::LookUp);
     };
-    if !registered.source_exists {
+    let Some(account_scope) = &registered.account_scope else {
         return Err(CostError::NoSource(source_id.to_owned()));
-    }
+    };
     // A validation brings its manifest and asks for none that is registered.
     let (terms, newest_version) = match &sent.validates {
         Some(manifest) => (Some(&manifest.terms), None),
@@ -68,14 +72,15 @@ pub fn create_import<'a>(
     Ok(CreateImport::Claim {
         attempt: newest.map_or(0, |held| held.attempt) + 1,
         quarantine_reason: if is_stale { STALE_SEQUENCE } else { "" },
+        account_scope,
     })
 }
 
 /// The status of a create that was not held.
-pub fn created_status(state: &ImportState) -> u16 {
-    match state.is_receiving() {
-        true => 201,
-        false => 409,
+pub fn created_status(state: ImportState) -> u16 {
+    match state {
+        ImportState::Receiving => 201,
+        _ => 409,
     }
 }
 
@@ -98,7 +103,7 @@ pub const PART_SHA256: &str = "X-Pulsus-Part-SHA256";
 /// hold.
 pub fn may_send_part(
     id: &ImportId,
-    state: &ImportState,
+    state: ImportState,
     delivery: &Delivery,
     part: &str,
 ) -> Result<(u64, PartRows), CostError> {
@@ -113,14 +118,41 @@ pub fn may_send_part(
         };
         return Err(Refusal::new("part", must).into());
     };
-    if state.is_receiving() {
-        return Ok((part, rows));
+    may_go_on(id, state)?;
+    Ok((part, rows))
+}
+
+/// Whether anything more can become of an import.
+fn may_go_on(id: &ImportId, state: ImportState) -> Result<(), CostError> {
+    let import = || id.to_string();
+    match state {
+        ImportState::Quarantined => Err(CostError::Quarantined { import: import() }),
+        ImportState::Expired => Err(CostError::Expired { import: import() }),
+        _ => Ok(()),
     }
-    let import = id.to_string();
-    Err(match state.is_expired() {
-        true => CostError::Expired { import },
-        false => CostError::Quarantined { import },
-    })
+}
+
+/// What to do with a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitImport {
+    /// The parts that are held are not known yet.
+    ReadParts,
+    /// Every part is held: its step is to be claimed.
+    Claim,
+    /// Committed, now or before: 202, the import as it stands.
+    Stands,
+}
+
+/// `held` are the parts of the import, by number; they are asked for only
+/// when the import can be committed, or has been.
+pub fn commit_import(
+    id: &ImportId,
+    state: ImportState,
+    delivery: &Delivery,
+    held: Option<&[HeldPart]>,
+) -> Result<CommitImport, CostError> {
+    let _ = (id, state, delivery, held);
+    Ok(CommitImport::Stands)
 }
 
 /// What to do with a part whose body has arrived.
@@ -154,7 +186,7 @@ pub fn receive_part(
 #[cfg(test)]
 mod tests {
     use super::super::InlineManifest;
-    use super::super::catalogue::Import;
+    use super::super::catalogue::{Import, Step};
     use super::*;
 
     const HASH: &str = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e";
@@ -177,7 +209,7 @@ mod tests {
         }
     }
 
-    fn held(attempt: u32, content_hash: &str, reason: &str, first_step: &str) -> Attempt {
+    fn held(attempt: u32, content_hash: &str, reason: &str, steps: &[(u32, &str)]) -> Attempt {
         Attempt {
             attempt,
             import: Import {
@@ -185,9 +217,17 @@ mod tests {
                 content_hash: content_hash.to_owned(),
                 content: String::new(),
                 quarantine_reason: reason.to_owned(),
+                account_scope: Vec::new(),
                 created_at: 1,
             },
-            first_step: first_step.to_owned(),
+            steps: steps
+                .iter()
+                .map(|(number, outcome)| Step {
+                    number: *number,
+                    outcome: (*outcome).to_owned(),
+                    faults: Vec::new(),
+                })
+                .collect(),
         }
     }
 
@@ -203,20 +243,23 @@ mod tests {
     fn what_a_create_answers() {
         // The newest version, and whether the one that is named is there.
         let registered = |newest, named: Option<u64>| Registered {
-            source_exists: true,
+            account_scope: Some(vec!["A".to_owned()]),
             newest,
             named: named.map(terms),
         };
         let unknown = Registered {
-            source_exists: false,
+            account_scope: None,
             newest: None,
             named: None,
         };
         let sent = create(1, HASH);
         let claim = |attempt, reason: &str| {
-            format!("Claim {{ attempt: {attempt}, quarantine_reason: {reason:?} }}")
+            format!(
+                "Claim {{ attempt: {attempt}, quarantine_reason: {reason:?}, \
+                 account_scope: [\"A\"] }}"
+            )
         };
-        let expired = || held(1, HASH, "", "expired");
+        let expired = || held(1, HASH, "", &[(1, "expired")]);
         let mut of_other_form = create(1, HASH);
         of_other_form.sequence.push(3);
         let not_as_named =
@@ -239,21 +282,21 @@ mod tests {
             (
                 "C2",
                 &sent,
-                Some(held(1, HASH, "", "")),
+                Some(held(1, HASH, "", &[])),
                 Some(registered(Some(2), Some(1))),
                 "Again".to_owned(),
             ),
             (
                 "C2, committed",
                 &sent,
-                Some(held(1, HASH, "", "committed")),
+                Some(held(1, HASH, "", &[(1, "committed")])),
                 None,
                 "Again".to_owned(),
             ),
             (
                 "C3",
                 &sent,
-                Some(held(1, OTHER_HASH, "", "")),
+                Some(held(1, OTHER_HASH, "", &[])),
                 None,
                 "Conflict".to_owned(),
             ),
@@ -267,7 +310,7 @@ mod tests {
             (
                 "C5",
                 &sent,
-                Some(held(1, HASH, "stale_sequence", "")),
+                Some(held(1, HASH, "stale_sequence", &[])),
                 None,
                 "Again".to_owned(),
             ),
@@ -337,7 +380,7 @@ mod tests {
             (
                 "C12",
                 &sent,
-                Some(held(2, OTHER_HASH, "", "expired")),
+                Some(held(2, OTHER_HASH, "", &[(1, "expired")])),
                 None,
                 "Conflict".to_owned(),
             ),
@@ -365,14 +408,14 @@ mod tests {
             (
                 "C20, from what the claim found",
                 &sent,
-                Some(held(1, HASH, "", "")),
+                Some(held(1, HASH, "", &[])),
                 None,
                 "Again".to_owned(),
             ),
             (
                 "C21, from what the claim found",
                 &sent,
-                Some(held(1, OTHER_HASH, "", "")),
+                Some(held(1, OTHER_HASH, "", &[])),
                 None,
                 "Conflict".to_owned(),
             ),
@@ -387,8 +430,8 @@ mod tests {
         }
 
         // C1, C4 and C19: an import this create made.
-        assert_eq!(created_status(&ImportState::of("", "")), 201);
-        assert_eq!(created_status(&ImportState::of("stale_sequence", "")), 409);
+        assert_eq!(created_status(ImportState::Receiving), 201);
+        assert_eq!(created_status(ImportState::Quarantined), 409);
         // C22.
         let failure = CostError::from(pulsus_catalogue::claim::ClaimError::NotOnEveryServer);
         assert_eq!(failure.answer().status, 503);
@@ -430,7 +473,7 @@ mod tests {
             identity: "40c89f1246805bcf90c313cc3fb2e958".to_owned(),
             attempt: 1,
         };
-        let receiving = ImportState::of("", "");
+        let receiving = ImportState::Receiving;
         let three = create(1, HASH);
         let mut none = three.clone();
         (none.row_count, none.part_count) = (0, 0);
@@ -438,37 +481,32 @@ mod tests {
         for (delivery, state, part, answer) in [
             (
                 &three,
-                receiving.clone(),
+                receiving,
                 "3",
                 "(3, PartRows { first: 5, count: 1 })",
             ),
-            (&three, receiving.clone(), "0", one_to_three),
-            (&three, receiving.clone(), "01", one_to_three),
-            (&three, receiving.clone(), "+1", one_to_three),
-            (&three, receiving.clone(), "4", one_to_three),
-            (&three, receiving.clone(), "a", one_to_three),
+            (&three, receiving, "0", one_to_three),
+            (&three, receiving, "01", one_to_three),
+            (&three, receiving, "+1", one_to_three),
+            (&three, receiving, "4", one_to_three),
+            (&three, receiving, "a", one_to_three),
             (&none, receiving, "1", "400 part: this import has no parts"),
+            (&three, ImportState::Quarantined, "4", one_to_three),
             (
                 &three,
-                ImportState::of("stale_sequence", ""),
-                "4",
-                one_to_three,
-            ),
-            (
-                &three,
-                ImportState::of("stale_sequence", ""),
+                ImportState::Quarantined,
                 "1",
                 "409 VERSION_CONFLICT: import 40c89f1246805bcf90c313cc3fb2e958-1 is quarantined",
             ),
             (
                 &three,
-                ImportState::of("", "expired"),
+                ImportState::Expired,
                 "1",
                 "409 VERSION_CONFLICT: import 40c89f1246805bcf90c313cc3fb2e958-1 has expired; \
                  create it again",
             ),
         ] {
-            let answered = may_send_part(&id, &state, delivery, part);
+            let answered = may_send_part(&id, state, delivery, part);
             assert_eq!(text(answered), answer, "{part}, {state:?}");
         }
 
@@ -489,6 +527,82 @@ mod tests {
         ] {
             let read = part_sha256(&sent).unwrap_or_else(|refusal| refusal.to_string());
             assert_eq!(read, answer);
+        }
+    }
+
+    /// T2 of the third part: the cases by their numbers in the plan.
+    #[test]
+    fn what_a_commit_answers() {
+        use ImportState::*;
+        const MOST: u64 = 9_007_199_254_740_991;
+        let id = ImportId {
+            identity: "40c89f1246805bcf90c313cc3fb2e958".to_owned(),
+            attempt: 1,
+        };
+        let of_parts = |part_count| Delivery {
+            part_count,
+            ..create(1, HASH)
+        };
+        let parts = |numbers: &[u64]| -> Vec<HeldPart> {
+            let numbers = numbers.iter();
+            numbers
+                .map(|part| HeldPart::confirmed(*part, Vec::new(), Vec::new(), 0))
+                .collect()
+        };
+        let mut with_a_fault = parts(&[1, 2, 3]);
+        let fault = (3, "BilledCost".to_owned(), "not_null".to_owned());
+        with_a_fault[1] = HeldPart::confirmed(2, Vec::new(), vec![fault], 1);
+        let quarantined =
+            "409 VERSION_CONFLICT: import 40c89f1246805bcf90c313cc3fb2e958-1 is quarantined";
+        let expired = "409 VERSION_CONFLICT: import 40c89f1246805bcf90c313cc3fb2e958-1 has \
+                       expired; create it again";
+        for (case, state, part_count, held, answer) in [
+            ("K1, asked first", Receiving, 3, None, "ReadParts"),
+            ("K1", Receiving, 3, Some(parts(&[1, 2, 3])), "Claim"),
+            ("K1, a fault", Receiving, 3, Some(with_a_fault), "Claim"),
+            ("K1, no parts", Receiving, 0, Some(vec![]), "Claim"),
+            ("K2, asked first", Committed, 3, None, "ReadParts"),
+            ("K2, K6", Committed, 3, Some(parts(&[1, 2, 3])), "Stands"),
+            ("K2", Validated, 3, Some(parts(&[1, 2, 3])), "Stands"),
+            ("K2", FailedChecks, 3, Some(parts(&[1, 2, 3])), "Stands"),
+            ("K4", Quarantined, 3, None, quarantined),
+            ("K5", Expired, 3, None, expired),
+            (
+                "K7, from what the claim found",
+                Expired,
+                3,
+                Some(parts(&[1, 2, 3])),
+                expired,
+            ),
+        ] {
+            let answered = commit_import(&id, state, &of_parts(part_count), held.as_deref());
+            assert_eq!(text(answered), answer, "{case}");
+        }
+
+        // K3: the numbers that are missing, and the text.
+        let first_thousand: Vec<u64> = (1..=1000).collect();
+        for (part_count, held, numbers, answer) in [
+            (3, &[1, 3][..], vec![2], "409 1 of 3 parts are missing"),
+            (3, &[1], vec![2, 3], "409 2 of 3 parts are missing"),
+            (4, &[2, 3], vec![1, 4], "409 2 of 4 parts are missing"),
+            (
+                1500,
+                &[],
+                first_thousand.clone(),
+                "409 1500 of 1500 parts are missing",
+            ),
+            (
+                MOST,
+                &[],
+                first_thousand,
+                "409 9007199254740991 of 9007199254740991 parts are missing",
+            ),
+        ] {
+            let held = parts(held);
+            let refused = commit_import(&id, Receiving, &of_parts(part_count), Some(&held))
+                .expect_err("a part is missing");
+            assert_eq!(refused.missing_parts(), Some(&numbers[..]), "{answer}");
+            assert_eq!(text(Err::<(), _>(refused)), answer);
         }
     }
 }

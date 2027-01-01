@@ -1,16 +1,17 @@
-//! The claimed rows of an import, and the statements over them.
+//! The claimed rows of an import, the statements over them, and when what
+//! they answered is complete.
 
 use clickhouse::Row;
-use clickhouse::types::Int256;
 use pulsus_catalogue::claim::{
     self, CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Standing,
-    Statement, TENANT, confirmed,
+    Statement, TENANT, confirmed_when, standing_when,
 };
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
 use super::ImportId;
-use super::import::{EXPIRED, Failure, ImportState};
+use super::import::{COMMIT_STEP, COMMITTED, EXPIRED, ImportState};
+use super::totals::TotalsRow;
 
 const IDENTITY: KeyColumn = KeyColumn {
     column: "identity",
@@ -24,14 +25,26 @@ const ATTEMPT: KeyColumn = KeyColumn {
     kind: "UInt32",
 };
 
-/// The step that commits an import, or says that it has expired.
-const FIRST_STEP: u32 = 1;
-
 /// A UUID as ClickHouse's `UUID` is sent: its upper and its lower half.
 pub type Uuid = (u64, u64);
 
 /// The batch of a part whose lines are not stored. No line has it.
 pub const NO_BATCH: Uuid = (0, 0);
+
+/// A batch as ClickHouse writes its UUID.
+pub fn uuid_text((upper, lower): Uuid) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        upper >> 32,
+        upper >> 16 & 0xFFFF,
+        upper & 0xFFFF,
+        lower >> 48,
+        lower & 0xFFFF_FFFF_FFFF
+    )
+}
+
+/// A fault as a part's row and a step's hold it: row, column and check.
+pub type StoredFault = (u64, String, String);
 
 /// An import's create, as `cost_imports` holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
@@ -46,6 +59,8 @@ pub struct ImportRow {
     /// Empty unless the import was quarantined at its create.
     pub quarantine_reason: String,
     pub validate_only: bool,
+    /// The accounts that the source's registration names.
+    pub account_scope: Vec<String>,
     /// Unix milliseconds.
     pub created_at: i64,
     pub claim_id: u128,
@@ -91,13 +106,15 @@ pub struct StepRow {
     pub attempt: u32,
     pub step_number: u32,
     pub outcome: String,
+    /// The faults of the delivery as a whole.
+    pub failures: Vec<StoredFault>,
     /// Unix milliseconds.
     pub happened_at: i64,
     pub claim_id: u128,
 }
 
 impl CatalogueRow for StepRow {
-    type Standing = (String, i64);
+    type Standing = (String, Vec<StoredFault>, i64);
 
     const TABLE: &'static str = "cost_import_steps";
     const KEY: &'static [KeyColumn] = &[
@@ -110,7 +127,7 @@ impl CatalogueRow for StepRow {
             kind: "UInt32",
         },
     ];
-    const STANDING: &'static str = "outcome, happened_at";
+    const STANDING: &'static str = "outcome, failures, happened_at";
 
     fn key_values(&self) -> Vec<String> {
         let mut key = import_key(&self.tenant_id, &self.identity, self.attempt).to_vec();
@@ -123,9 +140,10 @@ impl CatalogueRow for StepRow {
     }
 
     fn with_standing(self, standing: Self::Standing, claim_id: u128) -> Self {
-        let (outcome, happened_at) = standing;
+        let (outcome, failures, happened_at) = standing;
         StepRow {
             outcome,
+            failures,
             happened_at,
             claim_id,
             ..self
@@ -150,10 +168,10 @@ pub struct PartRow {
     pub row_count: u64,
     /// The lines' batch; [`NO_BATCH`] when the part has a fault.
     pub batch_id: Uuid,
-    /// By currency: billed and effective, in units of the 12th place.
-    pub totals: Vec<(String, (Int256, Int256))>,
-    /// Row, column and check of the first faults.
-    pub faults: Vec<(u64, String, String)>,
+    /// By currency, in units of the 12th place.
+    pub totals: Vec<TotalsRow>,
+    /// The first ones.
+    pub faults: Vec<StoredFault>,
     pub faults_total: u64,
     /// Unix milliseconds.
     pub held_at: i64,
@@ -248,13 +266,20 @@ fn import_token(tenant: &str, identity: &str, attempt: u32) -> String {
     format!("{tenant}/{identity}-{attempt}")
 }
 
-/// One attempt of an identity, and its first step.
+/// One attempt of an identity, and its steps by number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
     pub attempt: u32,
     pub import: Import,
-    /// Its outcome; empty when there is none.
-    pub first_step: String,
+    pub steps: Vec<Step>,
+}
+
+/// One step that was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub number: u32,
+    pub outcome: String,
+    pub faults: Vec<StoredFault>,
 }
 
 /// What a create left of an import.
@@ -264,6 +289,7 @@ pub struct Import {
     pub content_hash: String,
     pub content: String,
     pub quarantine_reason: String,
+    pub account_scope: Vec<String>,
     /// Unix milliseconds.
     pub created_at: i64,
 }
@@ -278,30 +304,99 @@ impl Attempt {
                 content_hash: row.content_hash,
                 content: row.content,
                 quarantine_reason: row.quarantine_reason,
+                account_scope: row.account_scope,
                 created_at: row.created_at,
             },
-            first_step: String::new(),
+            steps: Vec::new(),
         }
     }
 }
 
+/// The parts that a request has read of an import, for [`complete`].
+enum Parts<'a> {
+    /// None, and it says nothing of them.
+    NotRead,
+    /// All that are held, by number, of `part_count`.
+    All {
+        held: &'a [HeldPart],
+        part_count: u64,
+    },
+    /// The one that was sent.
+    Sent { is_held: bool },
+}
+
+/// Whether nothing is missing between the rows of one import that were read.
+/// A server that is alone in answering may not have copied all of them yet,
+/// and a row that is not there has no count of holders that would show it.
+/// Steps are taken in their order, and a committed import has all its parts.
+fn complete(mut steps: impl Iterator<Item = (u32, bool)> + Clone, parts: Parts<'_>) -> bool {
+    let _ = (steps.next(), parts);
+    true
+}
+
+/// Each step's number, and whether it committed the import.
+fn commits<'a>(
+    steps: impl Iterator<Item = (u32, &'a str)> + Clone,
+) -> impl Iterator<Item = (u32, bool)> + Clone {
+    steps.map(|(number, outcome)| (number, outcome == COMMITTED))
+}
+
+impl Attempt {
+    fn is_complete_with(&self, parts: Parts<'_>) -> bool {
+        let steps = self.steps.iter();
+        complete(
+            commits(steps.map(|step| (step.number, step.outcome.as_str()))),
+            parts,
+        )
+    }
+}
+
+/// What a create left, as [`IMPORT_ATTEMPTS`] answers it.
+type ImportRead = (String, String, String, String, Vec<String>, i64);
+
 #[derive(Debug, Row, Serialize, Deserialize)]
 struct AttemptRead {
     attempt: u32,
-    import: (String, String, String, String, i64),
+    import: ImportRead,
     import_claims: u64,
     import_holders: u64,
-    first_step: String,
-    step_claims: u64,
-    step_holders: u64,
+    steps: Vec<(u32, String, Vec<StoredFault>)>,
+    steps_claims: u64,
+    steps_holders: u64,
     servers: u64,
+}
+
+impl AttemptRead {
+    fn attempt(self) -> Attempt {
+        let (source_id, content_hash, content, quarantine_reason, account_scope, created_at) =
+            self.import;
+        let steps = self.steps.into_iter();
+        Attempt {
+            attempt: self.attempt,
+            import: Import {
+                source_id,
+                content_hash,
+                content,
+                quarantine_reason,
+                account_scope,
+                created_at,
+            },
+            steps: steps
+                .map(|(number, outcome, faults)| Step {
+                    number,
+                    outcome,
+                    faults,
+                })
+                .collect(),
+        }
+    }
 }
 
 impl Counted for AttemptRead {
     fn rows(&self) -> impl Iterator<Item = Copies> {
         [
             Copies::new(self.import_claims, self.import_holders),
-            Copies::new(self.step_claims, self.step_holders),
+            Copies::new(self.steps_claims, self.steps_holders),
         ]
         .into_iter()
     }
@@ -312,14 +407,17 @@ impl Counted for AttemptRead {
 }
 
 const IMPORT_ATTEMPTS: &str = "\
-SELECT attempt, import, import_claims, import_holders, first_step, step_claims, step_holders, {servers} AS servers
-FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, created_at)) AS import,
+SELECT attempt, import, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
+FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, account_scope, created_at)) AS import,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt) AS imports
-LEFT JOIN (SELECT attempt, any(outcome) AS first_step, uniqExact(claim_id) AS step_claims, uniqExact(hostName()) AS step_holders
-           FROM {all_servers:cost_import_steps}
-           WHERE tenant_id = {tenant:String} AND identity = {identity:String} AND step_number = 1 GROUP BY attempt) AS steps
+LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
+           FROM (SELECT attempt, step_number, any(outcome) AS outcome, any(failures) AS faults,
+                        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
+                 FROM {all_servers:cost_import_steps}
+                 WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt, step_number)
+           GROUP BY attempt) AS step_rows
     USING (attempt)
 ORDER BY attempt";
 
@@ -346,22 +444,46 @@ pub async fn import_attempts(
     identity: &str,
 ) -> Result<Vec<Attempt>, ClaimError> {
     let statement = attempts_statement(tables, tenant, identity);
-    let attempts = confirmed::<AttemptRead>(client, tables, &statement).await?;
-    let attempts = attempts.into_iter().map(|read| {
-        let (source_id, content_hash, content, quarantine_reason, created_at) = read.import;
-        Attempt {
-            attempt: read.attempt,
-            import: Import {
-                source_id,
-                content_hash,
-                content,
-                quarantine_reason,
-                created_at,
-            },
-            first_step: read.first_step,
-        }
-    });
-    Ok(attempts.collect())
+    let are_complete = |attempts: &[AttemptRead]| {
+        attempts.iter().all(|read| {
+            let steps = read.steps.iter();
+            let steps = steps.map(|(number, outcome, _)| (*number, outcome.as_str()));
+            complete(commits(steps), Parts::NotRead)
+        })
+    };
+    let attempts = confirmed_when(client, tables, &statement, are_complete).await?;
+    Ok(attempts.into_iter().map(AttemptRead::attempt).collect())
+}
+
+/// Claims the next step of an import. The one that stands, this one or
+/// another's, is answered, and is the attempt's from then on.
+pub async fn take_step(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    tenant: &str,
+    identity: &str,
+    attempt: &mut Attempt,
+    step: Step,
+    now: i64,
+) -> Result<Step, ClaimError> {
+    let row = StepRow {
+        tenant_id: tenant.to_owned(),
+        identity: identity.to_owned(),
+        attempt: attempt.attempt,
+        step_number: step.number,
+        outcome: step.outcome,
+        failures: step.faults,
+        happened_at: now,
+        claim_id: claim::new_claim_id()?,
+    };
+    let (Standing::Ours(row) | Standing::Theirs(row)) = claim::claim(client, tables, row).await?;
+    let step = Step {
+        number: row.step_number,
+        outcome: row.outcome,
+        faults: row.failures,
+    };
+    attempt.steps.push(step.clone());
+    Ok(step)
 }
 
 /// Says of an import that has waited too long that it has expired, by
@@ -377,63 +499,68 @@ pub async fn expire_if_due(
     if !attempt.is_due_to_expire(now) {
         return Ok(());
     }
-    let step = StepRow {
-        tenant_id: tenant.to_owned(),
-        identity: identity.to_owned(),
-        attempt: attempt.attempt,
-        step_number: FIRST_STEP,
+    let step = Step {
+        number: COMMIT_STEP,
         outcome: EXPIRED.to_owned(),
-        happened_at: now,
-        claim_id: claim::new_claim_id()?,
+        faults: Vec::new(),
     };
-    let (Standing::Ours(step) | Standing::Theirs(step)) =
-        claim::claim(client, tables, step).await?;
-    attempt.first_step = step.outcome;
+    take_step(client, tables, tenant, identity, attempt, step, now).await?;
     Ok(())
 }
 
-/// A part that is held, as an import shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+/// A part that is held.
+#[derive(Debug, Clone, PartialEq, Row, Serialize, Deserialize)]
 pub struct HeldPart {
     pub part: u64,
-    /// Its `row_count`, `batch_id`, `faults` and `faults_total`.
-    held: (u64, Uuid, Vec<(u64, String, String)>, u64),
+    /// Its `row_count`, `batch_id`, `totals`, `faults` and `faults_total`.
+    held: (u64, Uuid, Vec<TotalsRow>, Vec<StoredFault>, u64),
     claims: u64,
     holders: u64,
     servers: u64,
 }
 
 impl HeldPart {
-    /// A part with these faults, held by the one server there is.
+    /// A part that the one server there is holds.
     #[cfg(test)]
     pub(super) fn confirmed(
         part: u64,
-        faults: Vec<(u64, String, String)>,
+        totals: Vec<TotalsRow>,
+        faults: Vec<StoredFault>,
         faults_total: u64,
     ) -> HeldPart {
         HeldPart {
             part,
-            held: (1, NO_BATCH, faults, faults_total),
+            held: (1, NO_BATCH, totals, faults, faults_total),
             claims: 1,
             holders: 1,
             servers: 1,
         }
     }
 
-    pub fn faults_total(&self) -> u64 {
-        self.held.3
+    pub fn row_count(&self) -> u64 {
+        self.held.0
     }
 
-    pub fn failures(self) -> Vec<Failure> {
-        let (_, _, faults, _) = self.held;
-        let failures = faults
-            .into_iter()
-            .map(|(row_ordinal, column, check)| Failure {
-                row_ordinal,
-                column,
-                check,
-            });
-        failures.collect()
+    pub fn batch_id(&self) -> Uuid {
+        self.held.1
+    }
+
+    /// None when it has a fault.
+    pub fn totals(&self) -> &[TotalsRow] {
+        &self.held.2
+    }
+
+    /// The first ones.
+    pub fn faults(&self) -> &[StoredFault] {
+        &self.held.3
+    }
+
+    pub fn faults_total(&self) -> u64 {
+        self.held.4
+    }
+
+    pub fn is_faulty(&self) -> bool {
+        self.faults_total() > 0
     }
 }
 
@@ -448,7 +575,7 @@ impl Counted for HeldPart {
 }
 
 const PARTS_HELD: &str = "\
-SELECT part, any((row_count, batch_id, faults, faults_total)) AS held,
+SELECT part, any((row_count, batch_id, totals, faults, faults_total)) AS held,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:cost_import_parts}
 WHERE tenant_id = {tenant:String} AND identity = {identity:String} AND attempt = {attempt:UInt32}
@@ -467,14 +594,69 @@ pub(crate) fn parts_statement(tables: &CatalogueTables, tenant: &str, id: &Impor
     }
 }
 
-/// The parts an import holds, by number.
+/// The parts that `attempt` holds, by number, of `part_count`.
 pub async fn parts_held(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
     id: &ImportId,
+    attempt: &Attempt,
+    part_count: u64,
 ) -> Result<Vec<HeldPart>, ClaimError> {
-    confirmed(client, tables, &parts_statement(tables, tenant, id)).await
+    let statement = parts_statement(tables, tenant, id);
+    confirmed_when(client, tables, &statement, |held: &[HeldPart]| {
+        attempt.is_complete_with(Parts::All { held, part_count })
+    })
+    .await
+}
+
+/// The SHA-256 of the part `part` that `attempt` holds.
+pub async fn part_standing(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    tenant: &str,
+    id: &ImportId,
+    attempt: &Attempt,
+    part: u64,
+) -> Result<Option<String>, ClaimError> {
+    let key = part_key(tenant, id, part);
+    let stands = standing_when::<PartRow>(client, tables, &key, |is_held| {
+        attempt.is_complete_with(Parts::Sent { is_held })
+    })
+    .await?;
+    Ok(stands.map(|stands| stands.standing.0))
+}
+
+const PART_DIGESTS: &str = "";
+
+pub(crate) fn digests_statement(tables: &CatalogueTables, tenant: &str, batch: Uuid) -> Statement {
+    Statement {
+        tables: DigestRow::TABLE,
+        sql: tables.render(PART_DIGESTS),
+        parameters: vec![
+            (TENANT.parameter, tenant.to_owned()),
+            ("batch", uuid_text(batch)),
+        ],
+    }
+}
+
+/// Hands each row of digests of one part that the server asked holds to
+/// `take`, in the order of its lines.
+pub async fn part_digests(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    tenant: &str,
+    batch: Uuid,
+    mut take: impl FnMut(u64, &[u8]),
+) -> Result<(), ClaimError> {
+    let _ = (
+        client,
+        tables,
+        tenant,
+        batch,
+        &mut take as &mut dyn FnMut(u64, &[u8]),
+    );
+    Ok(())
 }
 
 /// The newest production import of one source.
@@ -484,15 +666,21 @@ pub struct NewestImport {
     quarantine_reason: String,
     import_claims: u64,
     import_holders: u64,
-    first_step: String,
-    step_claims: u64,
-    step_holders: u64,
+    steps: Vec<(u32, String)>,
+    steps_claims: u64,
+    steps_holders: u64,
     servers: u64,
 }
 
 impl NewestImport {
     pub fn state(&self) -> ImportState {
-        ImportState::of(&self.quarantine_reason, &self.first_step)
+        let steps: Vec<(u32, &str)> = self.steps().collect();
+        ImportState::of(&self.quarantine_reason, &steps)
+    }
+
+    fn steps(&self) -> impl Iterator<Item = (u32, &str)> + Clone {
+        let steps = self.steps.iter();
+        steps.map(|(number, outcome)| (*number, outcome.as_str()))
     }
 }
 
@@ -500,7 +688,7 @@ impl Counted for NewestImport {
     fn rows(&self) -> impl Iterator<Item = Copies> {
         [
             Copies::new(self.import_claims, self.import_holders),
-            Copies::new(self.step_claims, self.step_holders),
+            Copies::new(self.steps_claims, self.steps_holders),
         ]
         .into_iter()
     }
@@ -513,16 +701,18 @@ impl Counted for NewestImport {
 const NEWEST_IMPORTS: &str = "\
 WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
                 FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
-SELECT source_id, quarantine_reason, import_claims, import_holders, first_step, step_claims, step_holders, {servers} AS servers
+SELECT source_id, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
 FROM (SELECT source_id, identity, attempt, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
       GROUP BY source_id, identity, attempt) AS imports
-LEFT JOIN (SELECT identity, attempt, any(outcome) AS first_step, uniqExact(claim_id) AS step_claims, uniqExact(hostName()) AS step_holders
-           FROM {all_servers:cost_import_steps}
-           WHERE tenant_id = {tenant:String} AND step_number = 1 AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
-           GROUP BY identity, attempt) AS steps
+LEFT JOIN (SELECT identity, attempt, arraySort(groupArray((step_number, outcome))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
+           FROM (SELECT identity, attempt, step_number, any(outcome) AS outcome, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
+                 FROM {all_servers:cost_import_steps}
+                 WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+                 GROUP BY identity, attempt, step_number)
+           GROUP BY identity, attempt) AS step_rows
     USING (identity, attempt)
 ORDER BY source_id";
 
@@ -540,14 +730,19 @@ pub async fn newest_imports(
     tables: &CatalogueTables,
     tenant: &str,
 ) -> Result<Vec<NewestImport>, ClaimError> {
-    confirmed(client, tables, &newest_statement(tables, tenant)).await
+    let are_complete = |imports: &[NewestImport]| {
+        let mut imports = imports.iter();
+        imports.all(|import| complete(commits(import.steps()), Parts::NotRead))
+    };
+    let statement = newest_statement(tables, tenant);
+    confirmed_when(client, tables, &statement, are_complete).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// T10: an import's row and its first step each have to be confirmed.
+    /// T10: an import's row and its steps each have to be confirmed.
     #[test]
     fn an_attempt_counts_with_its_step() {
         let read = |import: (u64, u64), step: (u64, u64), servers| AttemptRead {
@@ -555,9 +750,9 @@ mod tests {
             import: Default::default(),
             import_claims: import.0,
             import_holders: import.1,
-            first_step: String::new(),
-            step_claims: step.0,
-            step_holders: step.1,
+            steps: Vec::new(),
+            steps_claims: step.0,
+            steps_holders: step.1,
             servers,
         };
         for (read, quorum, counts) in [
@@ -571,5 +766,51 @@ mod tests {
         ] {
             assert_eq!(read.is_confirmed(quorum), counts, "{read:?}, {quorum}");
         }
+    }
+
+    /// T1 of the third part: nothing may be missing between the rows.
+    #[test]
+    fn rows_that_are_complete() {
+        let parts = |numbers: &[u64]| -> Vec<HeldPart> {
+            let numbers = numbers.iter();
+            numbers
+                .map(|part| HeldPart::confirmed(*part, Vec::new(), Vec::new(), 0))
+                .collect()
+        };
+        let committed = (1, "committed");
+        for (steps, held, expected) in [
+            (&[][..], &[1, 3][..], true),
+            (&[(2, "validated")], &[1, 2, 3], false),
+            (&[committed, (2, "validated")], &[1, 3], false),
+            (&[committed, (2, "failed")], &[1, 3], false),
+            (&[committed], &[], false),
+            (&[committed], &[1, 2, 3], true),
+            (&[committed, (2, "validated")], &[1, 2, 3], true),
+            (&[(1, "expired")], &[1], true),
+        ] {
+            let held = parts(held);
+            let all = Parts::All {
+                held: &held,
+                part_count: 3,
+            };
+            let found = complete(commits(steps.iter().copied()), all);
+            assert_eq!(found, expected, "{steps:?}, {held:?}");
+        }
+        for (steps, is_held, expected) in [
+            (&[committed][..], true, true),
+            (&[committed], false, false),
+            (&[committed, (2, "validated")], false, false),
+            (&[], false, true),
+            (&[(2, "validated")], true, false),
+        ] {
+            let found = complete(commits(steps.iter().copied()), Parts::Sent { is_held });
+            assert_eq!(found, expected, "{steps:?}, held: {is_held}");
+        }
+        let steps = [committed, (2, "failed")];
+        assert!(complete(commits(steps.into_iter()), Parts::NotRead));
+        assert!(!complete(
+            commits(steps[1..].iter().copied()),
+            Parts::NotRead
+        ));
     }
 }

@@ -1538,7 +1538,8 @@ GROUP BY org_id, bucket, service, resource_id;
 -- The deliveries of a source, a row for each create that was accepted. This
 -- table and the next two are claimed as the two above, but a token is kept
 -- 30 days: it is needed only by an insert whose request read "no row"
--- before the row was there. `content` is the create's body as it was sent.
+-- before the row was there. `content` is the create's body as it was sent,
+-- `account_scope` that of the source's registration.
 --@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_imports{{on_cluster}}
 --@cost (
 --@cost     tenant_id LowCardinality(String),
@@ -1549,6 +1550,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@cost     content String CODEC(ZSTD(3)),
 --@cost     quarantine_reason LowCardinality(String),
 --@cost     validate_only Bool,
+--@cost     account_scope Array(String),
 --@cost     created_at DateTime64(3, 'UTC'),
 --@cost     claim_id UInt128
 --@cost )
@@ -1560,7 +1562,8 @@ GROUP BY org_id, bucket, service, resource_id;
 --@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
 --@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
 --
--- The steps of each import, in order: each is claimed once.
+-- The steps of each import, in order: each is claimed once. `failures` are
+-- the faults of the delivery as a whole; those of a part are in its own row.
 --@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_import_steps{{on_cluster}}
 --@cost (
 --@cost     tenant_id LowCardinality(String),
@@ -1568,6 +1571,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@cost     attempt UInt32,
 --@cost     step_number UInt32,
 --@cost     outcome LowCardinality(String),
+--@cost     failures Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
 --@cost     happened_at DateTime64(3, 'UTC'),
 --@cost     claim_id UInt128
 --@cost )

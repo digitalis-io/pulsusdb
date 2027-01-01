@@ -1,4 +1,5 @@
-//! The handlers of a delivery: its create, its parts, and how it stands.
+//! The handlers of a delivery: its create, its parts, its commit, and how it
+//! stands.
 //! What each is answered is decided in `pulsus_costql::delivery`.
 
 use std::sync::Arc;
@@ -19,12 +20,12 @@ use pulsus_costql::delivery::answer::{
     part_sha256,
 };
 use pulsus_costql::delivery::catalogue::{
-    Attempt, ImportRow, expire_if_due, import_attempts, new_batch_id, parts_held,
+    Attempt, HeldPart, ImportRow, expire_if_due, import_attempts, new_batch_id, parts_held,
 };
 use pulsus_costql::delivery::import::ImportView;
 use pulsus_costql::delivery::{Delivery, ImportId};
 use pulsus_costql::errors::CostError;
-use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake};
+use pulsus_write::ingest::costql::{ArrivingPart, Checks, Committed, Destination, Intake};
 
 use crate::app::AppState;
 use crate::chconfig;
@@ -34,6 +35,7 @@ use super::request::{CostCaller, CostRequest, Refused, Storage, http_status, now
 /// `POST /api/v1/cost/sources/{source_id}/imports`.
 pub(super) async fn create(
     State(state): State<AppState>,
+    Extension(checks): Extension<Arc<Checks>>,
     request: CostRequest,
 ) -> Result<Response, Refused> {
     let delivery = bill::delivery(&request.body)?;
@@ -43,7 +45,7 @@ pub(super) async fn create(
     };
     let source_id = request.caller.path("source_id");
     let (status, view) = imports
-        .create(&delivery, source_id, request.content())
+        .create(&checks, delivery, source_id, request.content())
         .await?;
     Ok((status, Json(view)).into_response())
 }
@@ -51,6 +53,7 @@ pub(super) async fn create(
 /// `GET /api/v1/cost/imports/{import_id}`.
 pub(super) async fn show(
     State(state): State<AppState>,
+    Extension(checks): Extension<Arc<Checks>>,
     caller: CostCaller,
 ) -> Result<Response, Refused> {
     let imports = Imports {
@@ -58,7 +61,8 @@ pub(super) async fn show(
         tenant: caller.tenant.as_str().to_owned(),
     };
     let (id, attempt) = imports.named(caller.path("import_id")).await?;
-    Ok(Json(imports.view(&id, &attempt).await?).into_response())
+    let view = imports.stands(&checks, id, attempt).await?;
+    Ok(Json(view).into_response())
 }
 
 /// `PUT /api/v1/cost/imports/{import_id}/parts/{part}`.
@@ -82,7 +86,7 @@ pub(super) async fn send_part(
     };
     let (id, attempt) = imports.named(caller.path("import_id")).await?;
     let delivery = stored_delivery(&attempt)?;
-    let (part, rows) = may_send_part(&id, &attempt.state(), &delivery, caller.path("part"))?;
+    let (part, rows) = may_send_part(&id, attempt.state(), &delivery, caller.path("part"))?;
     let Imports { storage, tenant } = imports;
     let to = Destination::new(
         storage.client,
@@ -92,7 +96,7 @@ pub(super) async fn send_part(
     let arriving = ArrivingPart {
         tenant,
         id,
-        source_id: attempt.import.source_id,
+        attempt,
         delivery,
         part,
         rows,
@@ -101,11 +105,11 @@ pub(super) async fn send_part(
         began,
     };
     intake.receive(&to, arriving, body).await?;
-    Ok(Json(HeldPart { part }).into_response())
+    Ok(Json(PartIsHeld { part }).into_response())
 }
 
 #[derive(Serialize)]
-struct HeldPart {
+struct PartIsHeld {
     part: u64,
 }
 
@@ -117,8 +121,9 @@ struct Imports {
 
 impl Imports {
     async fn create(
-        &self,
-        delivery: &Delivery,
+        self,
+        checks: &Arc<Checks>,
+        delivery: Delivery,
         source_id: &str,
         content: String,
     ) -> Result<(StatusCode, ImportView), CostError> {
@@ -134,13 +139,14 @@ impl Imports {
             if let Some(newest) = &mut newest {
                 self.expire(&identity, newest).await?;
             }
-            match create_import(delivery, source_id, newest.as_ref(), registered.as_ref())? {
+            match create_import(&delivery, source_id, newest.as_ref(), registered.as_ref())? {
                 CreateImport::Conflict => {
                     let view = ImportView::conflict(delivery.rows_per_part);
                     return Ok((StatusCode::CONFLICT, view));
                 }
                 CreateImport::Again(held) => {
-                    let view = self.view(&id(held.attempt), held).await?;
+                    let held = held.clone();
+                    let view = self.stands(checks, id(held.attempt), held).await?;
                     return Ok((StatusCode::OK, view));
                 }
                 CreateImport::LookUp => {
@@ -152,6 +158,7 @@ impl Imports {
                 CreateImport::Claim {
                     attempt,
                     quarantine_reason,
+                    account_scope,
                 } => {
                     let row = ImportRow {
                         tenant_id: self.tenant.clone(),
@@ -162,20 +169,16 @@ impl Imports {
                         content: content.clone(),
                         quarantine_reason: quarantine_reason.to_owned(),
                         validate_only: delivery.validates.is_some(),
+                        account_scope: account_scope.to_vec(),
                         created_at: now_ms(),
                         claim_id: claim::new_claim_id()?,
                     };
                     match claim::claim(client, tables, row).await? {
                         Standing::Ours(row) => {
                             let created = Attempt::created(row);
-                            let state = created.state();
-                            let view = ImportView::of(
-                                &id(attempt),
-                                delivery.rows_per_part,
-                                &state,
-                                Vec::new(),
-                            );
-                            return Ok((http_status(created_status(&state)), view));
+                            let status = http_status(created_status(created.state()));
+                            let view = ImportView::of(&id(attempt), &delivery, &created, &[]);
+                            return Ok((status, view));
                         }
                         // Another's stands: this create is its repeat, or
                         // another delivery under its ID.
@@ -215,15 +218,53 @@ impl Imports {
         Ok(())
     }
 
-    async fn view(&self, id: &ImportId, attempt: &Attempt) -> Result<ImportView, CostError> {
+    /// The parts that `attempt` shows.
+    async fn parts(
+        &self,
+        id: &ImportId,
+        attempt: &Attempt,
+        delivery: &Delivery,
+    ) -> Result<Vec<HeldPart>, CostError> {
+        if !attempt.state().has_parts() {
+            return Ok(Vec::new());
+        }
         let Storage { client, tables } = &self.storage;
-        let state = attempt.state();
-        let parts = match state.is_receiving() {
-            true => parts_held(client, tables, &self.tenant, id).await?,
-            false => Vec::new(),
+        let (tenant, part_count) = (&self.tenant, delivery.part_count);
+        Ok(parts_held(client, tables, tenant, id, attempt, part_count).await?)
+    }
+
+    /// The answer of a request that shows an import.
+    async fn stands(
+        self,
+        checks: &Arc<Checks>,
+        id: ImportId,
+        attempt: Attempt,
+    ) -> Result<ImportView, CostError> {
+        let delivery = stored_delivery(&attempt)?;
+        let parts = self.parts(&id, &attempt, &delivery).await?;
+        Ok(self.shown(checks, id, attempt, delivery, parts))
+    }
+
+    /// The view of an import, whose check is started if it is due.
+    fn shown(
+        self,
+        checks: &Arc<Checks>,
+        id: ImportId,
+        attempt: Attempt,
+        delivery: Delivery,
+        parts: Vec<HeldPart>,
+    ) -> ImportView {
+        let view = ImportView::of(&id, &delivery, &attempt, &parts);
+        let Storage { client, tables } = self.storage;
+        let import = Committed {
+            tenant: self.tenant,
+            id,
+            attempt,
+            delivery,
+            parts,
         };
-        let rows_per_part = stored_delivery(attempt)?.rows_per_part;
-        Ok(ImportView::of(id, rows_per_part, &state, parts))
+        checks.carry_on(client, tables, import);
+        view
     }
 }
 

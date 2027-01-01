@@ -16,6 +16,10 @@
 //! answers holds it, and at least the configured write quorum of them do.
 //! [`confirmed`] reads again until that holds for each row it was given, so
 //! nobody is told of what another server does not know yet.
+//!
+//! A row that is not there at all has no holders to count. Whoever can tell
+//! that one has to be there says so to [`confirmed_when`] or
+//! [`standing_when`], which then read again for it too.
 
 use std::time::Duration;
 
@@ -64,17 +68,14 @@ impl CatalogueTables {
     }
 
     /// A statement's text for these tables. In `text`, `{all_servers:cost_sources}`
-    /// stands for that table as every server holds it, and `{servers}` for
-    /// the number of servers that answer.
+    /// stands for that table as every server holds it, `{table:cost_sources}`
+    /// for it on the server that is asked, and `{servers}` for the number of
+    /// servers that answer.
     pub fn render(&self, text: &str) -> String {
-        const TABLE: &str = "{all_servers:";
-        let mut parts = text.split(TABLE);
-        let mut rendered = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            let (table, rest) = part.split_once('}').unwrap_or((part, ""));
-            rendered.push_str(&self.on_all_servers(table));
-            rendered.push_str(rest);
-        }
+        let rendered = put_tables(text, "{all_servers:", |table| self.on_all_servers(table));
+        let rendered = put_tables(&rendered, "{table:", |table| {
+            format!("{}.{table}", self.database)
+        });
         rendered.replace("{servers}", &self.server_count())
     }
 
@@ -90,6 +91,18 @@ impl CatalogueTables {
             None => "toUInt64(1)".to_owned(),
         }
     }
+}
+
+/// `text` with `reached` in place of each `<opening><table>}`.
+fn put_tables(text: &str, opening: &str, reached: impl Fn(&str) -> String) -> String {
+    let mut parts = text.split(opening);
+    let mut rendered = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let (table, rest) = part.split_once('}').unwrap_or((part, ""));
+        rendered.push_str(&reached(table));
+        rendered.push_str(rest);
+    }
+    rendered
 }
 
 /// One column of a claimed row's key: its name, and the query parameter and
@@ -213,7 +226,10 @@ pub async fn store<Row: CatalogueRow>(
     }
     let [row] = rows;
     let statement = standing_statement::<Row>(tables, &row.key_values());
-    let stands = read_confirmed::<Stands<Row::Standing>>(client, tables, &statement, true).await?;
+    // No row yet is not the end, and no failure of a read says what became
+    // of ours.
+    let stands =
+        read_confirmed(client, tables, &statement, true, is_there::<Row::Standing>).await?;
     match stands.into_iter().next() {
         Some(stands) => Ok(stands.beside(row)),
         None => Err(ClaimError::NotOnEveryServer),
@@ -227,9 +243,27 @@ pub async fn standing<Row: CatalogueRow>(
     tables: &CatalogueTables,
     key: &[String],
 ) -> Result<Option<Stands<Row::Standing>>, ClaimError> {
+    standing_when::<Row>(client, tables, key, |_| true).await
+}
+
+/// [`standing`], read again until `is_complete` accepts that the row is
+/// there or is not.
+pub async fn standing_when<Row: CatalogueRow>(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    key: &[String],
+    is_complete: impl Fn(bool) -> bool,
+) -> Result<Option<Stands<Row::Standing>>, ClaimError> {
     let statement = standing_statement::<Row>(tables, key);
-    let stands = confirmed::<Stands<Row::Standing>>(client, tables, &statement).await?;
+    let stands = confirmed_when(client, tables, &statement, |stands| {
+        is_complete(is_there::<Row::Standing>(stands))
+    })
+    .await?;
     Ok(stands.into_iter().find(|stands| stands.claims > 0))
+}
+
+fn is_there<Values>(stands: &[Stands<Values>]) -> bool {
+    stands.iter().any(|stands| stands.claims > 0)
 }
 
 /// What all servers hold under one key.
@@ -304,6 +338,16 @@ pub struct Statement {
     pub parameters: Vec<(&'static str, String)>,
 }
 
+impl Statement {
+    /// Its parameters, and what every statement is sent with.
+    pub fn settings(&self, tables: &CatalogueTables) -> QuerySettings {
+        let parameters = self.parameters.iter();
+        parameters.fold(tables.settings(), |settings, (name, value)| {
+            settings.parameter(name, value)
+        })
+    }
+}
+
 /// How many claims one key has, and how many servers hold its row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Copies {
@@ -340,19 +384,29 @@ pub async fn confirmed<Answer: Counted>(
     tables: &CatalogueTables,
     statement: &Statement,
 ) -> Result<Vec<Answer>, ClaimError> {
-    read_confirmed(client, tables, statement, false).await
+    confirmed_when(client, tables, statement, |_| true).await
 }
 
-/// [`confirmed`]. After an insert, no row yet is a row that is not
-/// confirmed, and no failure of a read says what became of it.
+/// [`confirmed`], and until `is_complete` accepts the rows together.
+pub async fn confirmed_when<Answer: Counted>(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    statement: &Statement,
+    is_complete: impl Fn(&[Answer]) -> bool,
+) -> Result<Vec<Answer>, ClaimError> {
+    read_confirmed(client, tables, statement, false, is_complete).await
+}
+
+/// [`confirmed_when`]. Once `a_row_is_there`, a read that fails is made
+/// again like one that is not confirmed.
 async fn read_confirmed<Answer: Counted>(
     client: &ChClient,
     tables: &CatalogueTables,
     statement: &Statement,
-    after_insert: bool,
+    mut a_row_is_there: bool,
+    is_complete: impl Fn(&[Answer]) -> bool,
 ) -> Result<Vec<Answer>, ClaimError> {
     let deadline = Instant::now() + WAIT;
-    let mut a_row_is_there = after_insert;
     loop {
         let answers = tokio::time::timeout_at(deadline, read::<Answer>(client, tables, statement))
             .await
@@ -365,8 +419,7 @@ async fn read_confirmed<Answer: Counted>(
                     return Err(ClaimError::two_rows(statement));
                 }
                 let quorum = tables.insert_quorum;
-                if (most_claims > 0 || !after_insert)
-                    && answers.iter().all(|answer| answer.is_confirmed(quorum))
+                if is_complete(&answers) && answers.iter().all(|answer| answer.is_confirmed(quorum))
                 {
                     return Ok(answers);
                 }
@@ -389,13 +442,10 @@ async fn read<Answer: ChRow>(
     tables: &CatalogueTables,
     statement: &Statement,
 ) -> Result<Vec<Answer>, ClaimError> {
-    let settings = statement.parameters.iter().fold(
-        tables
-            .settings()
-            .set("skip_unavailable_shards", 1)
-            .replica_connect_timeout(),
-        |settings, (name, value)| settings.parameter(name, value),
-    );
+    let settings = statement
+        .settings(tables)
+        .set("skip_unavailable_shards", 1)
+        .replica_connect_timeout();
     let mut rows = client
         .query_stream::<Answer>(&statement.sql, &settings)
         .await?;

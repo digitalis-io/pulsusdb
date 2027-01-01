@@ -8,18 +8,23 @@
 //! |---|---|
 //! | this one | what a create may say, and which import it names |
 //! | [`import`] | an import's state, when it expires, and how it is shown |
-//! | [`answer`] | what a create and a part are answered |
-//! | [`catalogue`] | the claimed rows of an import, and the statements over them |
+//! | [`answer`] | what a create, a part and a commit are answered |
+//! | [`verdict`] | what is wrong with a delivery as a whole |
+//! | [`totals`] | how sums are added up, stored and shown |
+//! | [`catalogue`] | the claimed rows of an import, the statements over them, and when rows that were read are complete |
 
 pub mod answer;
 pub mod catalogue;
 pub mod import;
+pub mod totals;
+pub mod verdict;
 
 use std::fmt;
 
 use pulsus_catalogue::canonical::{canonical_json, sha256_hex};
 use serde_json::{Value, json};
 
+use self::totals::{Sum, Totals};
 use crate::fields::{
     Check, Field, MAX_WHOLE_NUMBER, NOT_YET, Object, Place, Refusal, checked_body, list_of_texts,
     optional, refused, required, text_of, true_or_false, whole_number,
@@ -32,6 +37,10 @@ pub const MAX_ROWS_PER_PART: u64 = 1_000_000;
 pub(crate) struct Accepts {
     pub(crate) dataset: Check,
     pub(crate) control_totals: Check,
+    /// Reads what `control_totals` lets through.
+    pub(crate) totals: fn(&Value) -> Option<Totals>,
+    /// The two sums of a currency there.
+    pub(crate) sums: [Sum; 2],
     /// Reads the manifest of a validation.
     pub(crate) manifest: fn(&[u8]) -> Result<ManifestTerms, Refusal>,
 }
@@ -60,6 +69,9 @@ pub struct Delivery {
     pub row_count: u64,
     pub part_count: u64,
     pub content_hash: String,
+    pub control_totals: Totals,
+    /// The two sums of each currency there.
+    pub sums: [Sum; 2],
     /// The manifest a validation brings; `None` for a production delivery.
     pub validates: Option<InlineManifest>,
     /// `None` when it is no text; then it is no manifest's either.
@@ -115,6 +127,8 @@ impl Delivery {
             row_count: number("row_count"),
             part_count: number("part_count"),
             content_hash: text_of(&object, "content_hash"),
+            control_totals: (accepts.totals)(&object["control_totals"]).unwrap_or_default(),
+            sums: accepts.sums,
             validates,
             focus_version: object["focus_version"].as_str().map(str::to_owned),
         })
@@ -183,6 +197,11 @@ impl Delivery {
             count: self.rows_per_part.min(self.row_count - before),
         })
     }
+}
+
+/// Whether `parts`, in order, are all of 1 to `part_count`.
+pub fn are_all_parts(parts: impl ExactSizeIterator<Item = u64>, part_count: u64) -> bool {
+    parts.len() as u64 == part_count && parts.zip(1..).all(|(held, number)| held == number)
 }
 
 /// The lines of one part: the ordinal of its first, and how many it has.

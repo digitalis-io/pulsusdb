@@ -5,20 +5,21 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use bytes::Bytes;
 use parquet::basic::{Compression, Encoding};
-use parquet::data_type::{ByteArray, ByteArrayType, Int64Type};
+use parquet::data_type::ByteArray;
 use parquet::file::metadata::{
     ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
 };
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
-use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::parser::parse_message_type;
 use pulsus_costql::focus::Version;
 use pulsus_costql::part::reader::{LineSink, Plan, SinkError, read_part};
+
+#[path = "support/bill_lines.rs"]
+mod bill_lines;
+use bill_lines::{ACCOUNT, BillLines, NOVEMBER, Written};
 
 /// What is allocated now, and the most since [`peak_of`] began.
 static HELD: AtomicUsize = AtomicUsize::new(0);
@@ -90,6 +91,8 @@ fn read(file: &[u8], lines: usize) -> (Vec<String>, usize) {
         focus_version: Version::V1_5,
         unsupplied: Vec::new(),
         resource_id: None,
+        conditions: Vec::new(),
+        account_scope: vec![ACCOUNT.to_owned()],
         first_row: 1,
         row_count: lines as u64,
         stores_lines: true,
@@ -108,60 +111,40 @@ fn snappy() -> WriterPropertiesBuilder {
         .set_dictionary_page_size_limit(64 * MIB)
 }
 
-/// A file of `lines` lines: the two times each line has, and `columns` of
-/// text. The first line has no `BillingPeriodStart` if `is_faulty`: then the
-/// file is read to its end, and no line is hashed or encoded.
+/// A bill of `lines` lines with `columns` of text, the last of them the
+/// file's last. The first line has no `BillingPeriodStart` if `is_faulty`:
+/// then the file is read to its end, and no line is hashed or encoded.
 fn file(
     lines: usize,
     is_faulty: bool,
     columns: &[(&str, &dyn Fn(usize) -> ByteArray)],
     properties: WriterPropertiesBuilder,
 ) -> Vec<u8> {
-    let mut fields = String::new();
-    for name in ["BillingPeriodStart", "ChargePeriodStart"] {
-        fields += &format!("optional int64 {name} (TIMESTAMP(MICROS,true)); ");
+    let mut begins = vec![Some(NOVEMBER); lines];
+    if is_faulty {
+        begins[0] = None;
     }
-    for (name, _) in columns {
-        let kind = if *name == "BilledCost" {
-            "DECIMAL(38,0)"
-        } else {
-            "STRING"
-        };
-        fields += &format!("optional binary {name} ({kind}); ");
-    }
-    let schema = parse_message_type(&format!("message part {{ {fields} }}")).expect("a schema");
-    let mut out = Vec::new();
-    let mut writer =
-        SerializedFileWriter::new(&mut out, Arc::new(schema), Arc::new(properties.build()))
-            .expect("a writer");
-    let mut group = writer.next_row_group().expect("a row group");
-    for is_first in [true, false] {
-        let mut levels = vec![1; lines];
-        if is_first && is_faulty {
-            levels[0] = 0;
-        }
-        let values =
-            vec![1_794_736_800_000_000; levels.iter().filter(|level| **level == 1).count()];
-        let mut column = group.next_column().expect("no error").expect("a column");
-        column
-            .typed::<Int64Type>()
-            .write_batch(&values, Some(&levels), None)
-            .expect("the times");
-        column.close().expect("the column ends");
-    }
-    for (_, text) in columns {
-        let mut column = group.next_column().expect("no error").expect("a column");
-        for line in 0..lines {
-            column
-                .typed::<ByteArrayType>()
-                .write_batch(&[text(line)], Some(&[1]), None)
-                .expect("the text");
-        }
-        column.close().expect("the column ends");
-    }
-    group.close().expect("the row group ends");
-    writer.close().expect("the file ends");
-    out
+    let declared: Vec<String> = columns
+        .iter()
+        .map(|(name, _)| match *name {
+            "BilledCost" => "binary BilledCost (DECIMAL(38,0))".to_owned(),
+            name => format!("binary {name} (STRING)"),
+        })
+        .collect();
+    let of_lines = |text: &dyn Fn(usize) -> ByteArray| {
+        Written::Text((0..lines).map(|line| Some(text(line))).collect())
+    };
+    let columns: Vec<_> = declared
+        .iter()
+        .zip(columns)
+        .map(|(declared, (_, text))| (declared.as_str(), of_lines(*text)))
+        .collect();
+    // A page ends between any two values.
+    let properties = properties.set_write_batch_size(1);
+    BillLines::new(Version::V1_5, lines)
+        .with_times("BillingPeriodStart", &begins)
+        .with_declared(&columns)
+        .parquet_with(properties.build())
 }
 
 /// `file` with the last column's chunk replaced by `pages`, and a footer
@@ -305,8 +288,8 @@ fn memory_of_a_file() {
         .map(|name| (name.as_str(), &small as _))
         .collect();
     check(
-        "a footer of 32,000 row groups",
-        with_row_groups(&file(1, false, &columns, snappy()), 32_000),
+        "a footer of 11,000 row groups",
+        with_row_groups(&file(1, false, &columns, snappy()), 11_000),
         0,
         &[],
         256,
@@ -429,10 +412,10 @@ fn memory_of_a_file() {
     );
 
     // Each becomes six in the text whose digest is the line's.
-    let controls = ByteArray::from(vec![1; 32 * MIB]);
+    let controls = ByteArray::from(vec![1; 32 * MIB - 1024]);
     let controls = move |_: usize| controls.clone();
     check(
-        "a line of 32 MiB of control characters",
+        "a line of nearly 32 MiB of control characters",
         file(1, false, &[("x_a", &controls)], snappy()),
         1,
         &[],

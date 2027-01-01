@@ -101,6 +101,12 @@ impl LossyProxy {
         );
     }
 
+    /// Lets every later request called `name` through.
+    pub fn lift(&self, name: &str) {
+        let mut shared = self.shared.0.lock().expect("the proxy's state");
+        shared.faults.remove(name);
+    }
+
     fn put(&self, name: &str, laid: Laid) {
         let mut shared = self.shared.0.lock().expect("the proxy's state");
         shared.arrived.remove(name);
