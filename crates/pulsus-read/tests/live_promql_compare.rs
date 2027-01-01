@@ -317,6 +317,14 @@ fn added_up() -> Vec<Made> {
         gauge("copied", "pod=p1 node=n1", 1.),
         gauge("copied", "pod=p1 node=n2", 0.),
     ]);
+    // Labels that arithmetic takes off its result, as a sender can put them.
+    for (pod, first) in [("p1", 6.), ("p2", 2.)] {
+        let typed = format!("__type__=gauge pod={pod}");
+        made.push(gauge("typed_a", &typed, first));
+        made.push(gauge("typed_b", &typed, 2.));
+        let labels = format!("__unit__=bytes pod={pod}");
+        made.push(gauge("with_unit", &labels, 1.));
+    }
     made
 }
 
@@ -2098,6 +2106,13 @@ async fn compare_of_two_different_aggregations() {
             ("two ratios", "", two_ratios, default),
             ("two ratios, the other tenant", "other", two_ratios, other),
             (
+                "a type among the labels",
+                "",
+                "compare(sum by (pod) (typed_a / typed_b), \
+                 sum by (pod) (typed_a or typed_b) > 3)",
+                P1_ALONE,
+            ),
+            (
                 "more than two selectors",
                 "",
                 "compare(sum by (pod) (ratio_a or ratio_c), \
@@ -2390,6 +2405,8 @@ async fn compare_tells_a_wrong_match() {
     failures.end();
 }
 
+const TYPE_OR_UNIT: &str = "sum() of this match of series with the label __type__ or __unit__";
+
 /// What the database does not work out of an aggregation is refused before
 /// its data is asked for.
 #[tokio::test(flavor = "multi_thread")]
@@ -2410,6 +2427,9 @@ async fn compare_of_aggregations_is_refused() {
             "sum by (node) (over * on (pod) group_left (node) (copied > 0))",
             "sum() with a copied label that changes within the range",
         ),
+        ("sum by (pod) ((typed_a + typed_b) / matches)", TYPE_OR_UNIT),
+        ("sum by (pod) (with_unit + matches + one_pod)", TYPE_OR_UNIT),
+        ("sum by (__type__) (typed_a or typed_b)", TYPE_OR_UNIT),
     ] {
         for query in [
             format!("compare({argument}, sum(up))"),
