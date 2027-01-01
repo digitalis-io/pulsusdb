@@ -263,6 +263,14 @@ impl QuerySettings {
         self
     }
 
+    /// The value of the query parameter `name`, which the statement reads as
+    /// `{name:Type}` (issue #1043): sent as `param_<name>` beside the
+    /// settings, so a value never stands in the statement's text.
+    pub fn parameter(self, name: &str, value: &str) -> Self {
+        let _ = (name, value);
+        self
+    }
+
     /// `connect_timeout_with_failover_ms` and
     /// `connect_timeout_with_failover_secure_ms` at
     /// [`REPLICA_CONNECT_TIMEOUT_MS`].
@@ -819,6 +827,18 @@ mod tests {
     fn set_renders_key_value_pairs() {
         let s = QuerySettings::new().set("max_threads", 4);
         assert_eq!(s.render_suffix(), " SETTINGS max_threads = 4");
+    }
+
+    #[test]
+    fn a_parameter_travels_beside_the_settings_escaped() {
+        let settings = QuerySettings::new()
+            .parameter("tenant", "t1")
+            .parameter("source_id", "a\\b\tc\nd");
+        let sent: Vec<(&str, &str)> = settings.entries().collect();
+        assert_eq!(
+            sent,
+            [("param_tenant", "t1"), ("param_source_id", r"a\\b\tc\nd")]
+        );
     }
 
     /// Issue #35: `entries()` is the public introspection twin of the

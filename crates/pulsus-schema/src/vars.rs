@@ -446,5 +446,6 @@ pub fn ctx_from_vars(
         profiles_hot_days: tiering.profiles_hot_days,
         rollup_retention_days: tiering.rollup_retention_days,
         rollup_hot_days: tiering.rollup_hot_days,
+        cost: None,
     })
 }

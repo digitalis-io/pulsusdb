@@ -14,6 +14,7 @@ mod app;
 mod azdetect;
 mod chconfig;
 mod compat;
+mod costql_api;
 mod explain_only;
 mod grpc;
 mod ingest;

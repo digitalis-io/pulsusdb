@@ -162,5 +162,9 @@ live_metric_writer	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19
 # histograms-only series land kind-2 rows carrying value_type = 1.
 # Reuses this job's ClickHouse 26.11 container.
 live_remote_write_hist	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test live_remote_write_hist
+# Issue #1043: a bill source and its manifests, registered and listed by
+# the spawned binary, statements counted per request. In this job because
+# it has the most time left.
+costql_sources_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test costql_sources_live
 # Every test of a suite divided into parts runs in exactly one job.
 suite_parts	pool	all		ci/checks/suite_parts.sh

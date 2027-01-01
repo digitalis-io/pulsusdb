@@ -197,6 +197,7 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
         profiles_hot_days: None,
         rollup_retention_days: Vec::new(),
         rollup_hot_days: Vec::new(),
+        cost: None,
     };
     run_init(&admin, &schema).await?;
     let mut data_cfg = admin_cfg.clone();

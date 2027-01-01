@@ -700,6 +700,8 @@ mod tests {
             "/api/v1/status/flags",
             "/api/v1/status/runtimeinfo",
             "/api/v1/status/tsdb",
+            "/api/v1/cost/sources",
+            "/api/v1/cost/sources/gcp-main/manifests/1",
         ] {
             assert_eq!(
                 deadline_class(path),

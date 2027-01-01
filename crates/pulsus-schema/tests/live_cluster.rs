@@ -163,6 +163,7 @@ fn cluster_ctx(db: &str) -> SchemaParams {
         profiles_hot_days: None,
         rollup_retention_days: Vec::new(),
         rollup_hot_days: Vec::new(),
+        cost: None,
     }
 }
 

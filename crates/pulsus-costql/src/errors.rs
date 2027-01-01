@@ -1,0 +1,175 @@
+//! Why a cost request is refused, and how that is answered.
+
+use crate::catalogue::ClaimError;
+use crate::source::Refusal;
+
+/// Every refusal of a cost route behind the login.
+#[derive(Debug, thiserror::Error)]
+pub enum CostError {
+    #[error("{0}")]
+    Tenant(#[from] pulsus_model::TenantError),
+    #[error("the body is over 1 MiB")]
+    BodyTooLarge,
+    #[error("{0}")]
+    Refused(#[from] Refusal),
+    #[error("no source {0}")]
+    NoSource(String),
+    /// The ID is registered with other content: `source <id>`, `manifest <n>`.
+    #[error("{0} is registered with other content")]
+    OtherContent(String),
+    #[error("manifest {asked} is below the newest, {newest}")]
+    BelowNewest { asked: u64, newest: u64 },
+    #[error("this database was built without CostQL")]
+    NotBuilt,
+    #[error("the storage connection is not ready; send it again")]
+    NotReady,
+    #[error("{0}; send it again")]
+    Unavailable(ClaimError),
+}
+
+/// The name ClickHouse gives a table that does not exist (`UNKNOWN_TABLE`).
+const UNKNOWN_TABLE: i32 = 60;
+
+impl From<ClaimError> for CostError {
+    fn from(failure: ClaimError) -> Self {
+        match failure {
+            ClaimError::Server(pulsus_clickhouse::ChError::Server {
+                code: UNKNOWN_TABLE,
+                ..
+            }) => CostError::NotBuilt,
+            failure => CostError::Unavailable(failure),
+        }
+    }
+}
+
+/// How an error is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorAnswer {
+    /// The design's own code, which begins the text.
+    pub code: Option<&'static str>,
+    pub status: u16,
+    pub error_type: &'static str,
+}
+
+impl CostError {
+    pub fn answer(&self) -> ErrorAnswer {
+        ErrorAnswer {
+            code: None,
+            status: 501,
+            error_type: "not built",
+        }
+    }
+
+    /// The text a client reads.
+    pub fn text(&self) -> String {
+        match self.answer().code {
+            Some(code) => format!("{code}: {self}"),
+            None => self.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pulsus_clickhouse::ChError;
+
+    use super::*;
+
+    /// T7.
+    #[test]
+    fn each_error_has_one_answer() {
+        let server = |code| {
+            CostError::from(ClaimError::Server(ChError::Server {
+                code,
+                message: "refused".to_owned(),
+            }))
+        };
+        let cases = [
+            (
+                CostError::Tenant(pulsus_model::TenantError),
+                (400, "bad_data", "invalid X-Scope-OrgID"),
+            ),
+            (
+                CostError::BodyTooLarge,
+                (413, "bad_data", "the body is over 1 MiB"),
+            ),
+            (
+                CostError::Refused(Refusal::new("source_id", "is required")),
+                (400, "bad_data", "source_id: is required"),
+            ),
+            (
+                CostError::NoSource("gcp-main".to_owned()),
+                (404, "not_found", "no source gcp-main"),
+            ),
+            (
+                CostError::OtherContent("source gcp-main".to_owned()),
+                (
+                    409,
+                    "conflict",
+                    "IDEMPOTENCY_CONFLICT: source gcp-main is registered with other content",
+                ),
+            ),
+            (
+                CostError::BelowNewest {
+                    asked: 1,
+                    newest: 2,
+                },
+                (
+                    409,
+                    "conflict",
+                    "VERSION_CONFLICT: manifest 1 is below the newest, 2",
+                ),
+            ),
+            (
+                server(60),
+                (
+                    503,
+                    "unavailable",
+                    "SOURCE_UNAVAILABLE: this database was built without CostQL",
+                ),
+            ),
+            (
+                CostError::NotReady,
+                (
+                    503,
+                    "unavailable",
+                    "SOURCE_UNAVAILABLE: the storage connection is not ready; send it again",
+                ),
+            ),
+            (
+                server(210),
+                (
+                    503,
+                    "unavailable",
+                    "SOURCE_UNAVAILABLE: server [210]: refused; send it again",
+                ),
+            ),
+            (
+                CostError::from(ClaimError::NotOnEveryServer),
+                (
+                    503,
+                    "unavailable",
+                    "SOURCE_UNAVAILABLE: the registration is not yet on every server; send it again",
+                ),
+            ),
+            (
+                CostError::from(ClaimError::TwoRows {
+                    table: "cost_sources",
+                    key: "t1/gcp-main".to_owned(),
+                }),
+                (
+                    503,
+                    "unavailable",
+                    "SOURCE_UNAVAILABLE: two registrations stand under one key; send it again",
+                ),
+            ),
+        ];
+        for (error, (status, error_type, text)) in cases {
+            let answer = error.answer();
+            assert_eq!(
+                (answer.status, answer.error_type, error.text().as_str()),
+                (status, error_type, text)
+            );
+        }
+    }
+}

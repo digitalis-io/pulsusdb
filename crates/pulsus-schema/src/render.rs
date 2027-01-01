@@ -112,6 +112,19 @@ pub struct RenderCtx {
     /// B): each level's move age in days, one per level; empty: no level
     /// moves.
     pub rollup_hot_days: Vec<u32>,
+    /// `PULSUS_COST_RETENTION_MONTHS` and
+    /// `PULSUS_COST_REVISION_RETENTION_DAYS` (docs/configuration.md §7,
+    /// issue #1043); `None` builds no cost table.
+    pub cost: Option<CostRetention>,
+}
+
+/// How long CostQL keeps what it stores (issue #1043).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CostRetention {
+    /// The months the lines of a bill are kept.
+    pub months: u32,
+    /// The days a bill's replaced versions are kept.
+    pub revision_days: u32,
 }
 
 /// The rows one run of the service-graph job may read (issue #599), the
@@ -220,7 +233,7 @@ pub fn rollup_suffix(d: Duration) -> String {
 /// ClickHouse's own single-brace `{shard}`/`{replica}` macros — they are
 /// simply absent from double-brace matching.
 ///
-/// `schema.sh` carries the same list as twenty-six `sed` expressions and two
+/// `schema.sh` carries the same list as twenty-eight `sed` expressions and two
 /// `awk` steps;
 /// `the_script_renders_exactly_what_this_crate_renders` holds the two
 /// together.
@@ -241,7 +254,7 @@ pub(crate) fn substitute_tokens(tmpl: &str, ctx: &RenderCtx) -> String {
         Some(_) => String::new(),
         None => storage_policy.clone(),
     };
-    let days = |d: Option<u32>| d.map(|d| d.to_string()).unwrap_or_default();
+    let given = |number: Option<u32>| number.map(|number| number.to_string()).unwrap_or_default();
 
     tmpl.replace("{{db}}", &ctx.db)
         .replace("{{on_cluster}}", &on_cluster)
@@ -294,10 +307,10 @@ pub(crate) fn substitute_tokens(tmpl: &str, ctx: &RenderCtx) -> String {
             "{{cold_volume}}",
             &escape_literal(ctx.cold_volume.as_deref().unwrap_or("")),
         )
-        .replace("{{metrics_hot_days}}", &days(ctx.metrics_hot_days))
-        .replace("{{logs_hot_days}}", &days(ctx.logs_hot_days))
-        .replace("{{traces_hot_days}}", &days(ctx.traces_hot_days))
-        .replace("{{profiles_hot_days}}", &days(ctx.profiles_hot_days))
+        .replace("{{metrics_hot_days}}", &given(ctx.metrics_hot_days))
+        .replace("{{logs_hot_days}}", &given(ctx.logs_hot_days))
+        .replace("{{traces_hot_days}}", &given(ctx.traces_hot_days))
+        .replace("{{profiles_hot_days}}", &given(ctx.profiles_hot_days))
         .replace(
             "{{metrics_catalogue_retention_days}}",
             &ctx.metrics_catalogue_retention_days().to_string(),
@@ -869,6 +882,7 @@ mod tests {
             profiles_hot_days: None,
             rollup_retention_days: Vec::new(),
             rollup_hot_days: Vec::new(),
+            cost: None,
         }
     }
 

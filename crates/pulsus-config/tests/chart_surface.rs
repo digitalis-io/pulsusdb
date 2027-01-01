@@ -266,6 +266,9 @@ const README_WORD_DEFAULTS: &[(&str, &str)] = &[
         "initJob.retentionDays",
         "none: required while `initJob.enabled`",
     ),
+    // Issue #1043: without them the schema has no cost table.
+    ("initJob.costRetentionMonths", "unset"),
+    ("initJob.costRevisionRetentionDays", "unset"),
 ];
 
 /// The chart README's "Values reference" table and `values.yaml`, both ways:

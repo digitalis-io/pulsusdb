@@ -157,6 +157,7 @@ fn every_replication_path_names_the_table_of_its_own_create() {
         if line.starts_with("--") && !line.starts_with("--@") {
             continue;
         }
+        let line = line.trim_start_matches("--@cost ");
         let bare = line.trim_start_matches("--@cluster ").trim_start();
         if let Some(rest) = bare.strip_prefix("CREATE TABLE IF NOT EXISTS {{db}}.") {
             // The name may itself carry a token (`log_metrics_{{...}}`),
@@ -184,7 +185,7 @@ fn every_replication_path_names_the_table_of_its_own_create() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 37, "every replicated table's path was checked");
+    assert_eq!(checked, 39, "every replicated table's path was checked");
 }
 
 /// The splitter the script relies on: a statement ends at a line whose last
@@ -561,6 +562,10 @@ fn the_script_renders_exactly_what_this_crate_renders() {
                 rollup_retention_days: vec![31, 40, 50],
                 // The `60s` level's move age is its retention: it does not move.
                 rollup_hot_days: vec![3, 40, 9],
+                cost: Some(pulsus_schema::CostRetention {
+                    months: 36,
+                    revision_days: 180,
+                }),
             },
         ),
         (
@@ -668,6 +673,13 @@ fn the_script_renders_exactly_what_this_crate_renders() {
             "PULSUS_ROLLUP_COUNTER_BUCKETS",
             ctx.rollup_counter_buckets.to_string(),
         );
+        if let Some(cost) = ctx.cost {
+            cmd.env("PULSUS_COST_RETENTION_MONTHS", cost.months.to_string());
+            cmd.env(
+                "PULSUS_COST_REVISION_RETENTION_DAYS",
+                cost.revision_days.to_string(),
+            );
+        }
         match &ctx.cluster {
             Some(name) => cmd.env("PULSUS_CLUSTER", name),
             None => cmd.env_remove("PULSUS_CLUSTER"),
@@ -938,6 +950,7 @@ fn tables() -> Vec<Table> {
         if line.starts_with("--") && !line.starts_with("--@") {
             continue;
         }
+        let line = line.trim_start_matches("--@cost ");
         let wrapper = line.starts_with("--@cluster ");
         let bare = line.trim_start_matches("--@cluster ");
         if let Some(rest) = bare.strip_prefix("CREATE TABLE IF NOT EXISTS {{db}}.") {
@@ -1052,9 +1065,9 @@ fn the_wrapper_sentences_name_every_table_without_a_routing_sibling() {
     let no_wrapper = tables_without_a_wrapper();
     assert_eq!(
         no_wrapper.len(),
-        13,
-        "the label values, `service_edges`, nine cluster-wide ones and the two \
-         rollup stages: {no_wrapper:?}"
+        15,
+        "the label values, `service_edges`, eleven cluster-wide ones and the \
+         two rollup stages: {no_wrapper:?}"
     );
     let all = tables();
     let wrapped: Vec<&String> = all.iter().filter(|t| t.wrapper).map(|t| &t.name).collect();
@@ -1461,6 +1474,8 @@ fn the_citing_clustering_passages_name_the_section_holding_the_list() {
         11 => "eleven",
         12 => "twelve",
         13 => "thirteen",
+        14 => "fourteen",
+        15 => "fifteen",
         n => panic!("spell {n} out here before the count can be cited"),
     };
     let cites = |name: &str, line: &str, before: &str, after: &str| {
@@ -1757,7 +1772,7 @@ fn no_insert_triggered_view_reads_a_table_another_view_writes() {
     }
 }
 
-/// **The cluster-wide replica set is exactly these nine tables.** A data
+/// **The cluster-wide replica set is exactly these eleven tables.** A data
 /// table given an `/all/` path would make every shard a replica of one
 /// table and silently collapse the cluster to one shard's worth of data.
 #[test]
@@ -1771,6 +1786,8 @@ fn the_cluster_wide_replica_set_is_exactly_the_catalog_tables() {
     assert_eq!(
         names,
         vec![
+            "cost_manifests",
+            "cost_sources",
             "metric_metadata",
             "profile_locations",
             "profile_settings",
@@ -5531,6 +5548,32 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
         ),
     ];
     cases.extend(two);
+    let months = "PULSUS_COST_RETENTION_MONTHS";
+    let revision_days = "PULSUS_COST_REVISION_RETENTION_DAYS";
+    for alone in [months, revision_days] {
+        cases.push(refusal_case(
+            42,
+            &[(alone, some("24"))],
+            Single,
+            format!("{months} and {revision_days} are set together or not at all"),
+        ));
+    }
+    for refused in ["0", "07", "1201", "24m"] {
+        cases.push(refusal_case(
+            43,
+            &[(months, some(refused)), (revision_days, some("0"))],
+            Single,
+            format!("{months} must be a whole number of months from 1 to 1200: {refused}"),
+        ));
+    }
+    for refused in ["0", "07", "36501", "-1"] {
+        cases.push(refusal_case(
+            44,
+            &[(months, some("24")), (revision_days, some(refused))],
+            Single,
+            format!("{revision_days} must be a whole number of days from 1 to 36500: {refused}"),
+        ));
+    }
 
     for (row, overrides, mode, want) in &cases {
         let vars = case_vars(overrides);
@@ -5616,6 +5659,8 @@ fn a2_cases() -> Vec<RenderCase> {
                 ("PULSUS_PROFILES_HOT_DAYS", "8"),
                 ("PULSUS_ROLLUP_RETENTION_DAYS", "31,40,50"),
                 ("PULSUS_ROLLUP_HOT_DAYS", "3,40,9"),
+                ("PULSUS_COST_RETENTION_MONTHS", "36"),
+                ("PULSUS_COST_REVISION_RETENTION_DAYS", "180"),
             ],
             Cluster,
         ),
@@ -5793,6 +5838,8 @@ fn the_variable_lists_are_every_variable_the_script_reads() {
         "PULSUS_ROLLUP_RETENTION_DAYS",
         "PULSUS_ROLLUP_HOT_DAYS",
         "PULSUS_TRACEQL_INDEXED_ATTRIBUTES",
+        "PULSUS_COST_RETENTION_MONTHS",
+        "PULSUS_COST_REVISION_RETENTION_DAYS",
     ];
     let connection_vars = [
         "CLICKHOUSE_SERVER",
@@ -5827,7 +5874,7 @@ fn the_variable_lists_are_every_variable_the_script_reads() {
             scanned.insert(name);
         }
     }
-    assert_eq!(scanned.len(), 31, "the scan found {scanned:?}");
+    assert_eq!(scanned.len(), 33, "the scan found {scanned:?}");
     let union: std::collections::BTreeSet<String> = union.into_iter().map(String::from).collect();
     assert_eq!(union, scanned, "the lists against the script");
 }
@@ -7054,4 +7101,86 @@ fn every_table_keeps_replaced_parts_sixty_seconds_and_flushes_what_it_merges_and
         }
         assert_eq!(tables, 39, "{what}: table count");
     }
+}
+
+/// **T8 (issue #1043): CostQL's two tables are built when both of its
+/// settings are given, and nothing of them is when neither is.** The script
+/// and the crate alike, on a single node and on a cluster.
+#[test]
+fn cost_tables_need_both_settings() {
+    let retention = ("PULSUS_RETENTION_DAYS", "30");
+    let both = [
+        retention,
+        ("PULSUS_COST_RETENTION_MONTHS", "24"),
+        ("PULSUS_COST_REVISION_RETENTION_DAYS", "90"),
+    ];
+    for mode in [SchemaMode::Single, SchemaMode::Cluster] {
+        let render = |settings: &[(&'static str, &'static str)]| -> (String, Vec<String>) {
+            let mut vars = settings.to_vec();
+            if mode == SchemaMode::Cluster {
+                vars.push(("PULSUS_CLUSTER", "prod"));
+            }
+            assert_eq!(script_and_crate_differ(&vars, Some(mode)), None);
+            let vars: std::collections::BTreeMap<&str, &str> = vars.into_iter().collect();
+            let ctx = ctx_from_vars(&vars, Some(mode)).expect("the settings are valid");
+            (rendered(&ctx), rendered_statements(&ctx))
+        };
+        let (without, statements_without) = render(&[retention]);
+        assert!(
+            !without.contains("cost_"),
+            "{mode:?}: no setting, no cost table"
+        );
+
+        let (_, statements) = render(&both);
+        let added: Vec<&String> = statements
+            .iter()
+            .filter(|statement| !statements_without.contains(statement))
+            .collect();
+        assert_eq!(
+            statements.len(),
+            statements_without.len() + 2,
+            "{mode:?}: two statements more"
+        );
+        assert_eq!(added.len(), 2, "{mode:?}: and no other changed");
+        for (statement, table) in added.iter().zip(["cost_sources", "cost_manifests"]) {
+            assert!(
+                statement.starts_with(&format!("CREATE TABLE IF NOT EXISTS pulsus.{table}")),
+                "{mode:?}: {statement}"
+            );
+            assert!(statement.ends_with(';'), "{mode:?}: {statement}");
+            let single_form = "\nnon_replicated_deduplication_window = 2000000000,";
+            let cluster_form = "\nreplicated_deduplication_window = 2000000000, \
+                replicated_deduplication_window_seconds = 3153600000,";
+            let (has, lacks) = match mode {
+                SchemaMode::Single => (single_form, "replicated_deduplication_window_seconds"),
+                SchemaMode::Cluster => (cluster_form, "non_replicated"),
+            };
+            assert!(
+                statement.contains(has) && !statement.contains(lacks),
+                "{mode:?}: {statement}"
+            );
+        }
+        assert!(
+            added[0]
+                .ends_with("\nCOMMENT 'cost_retention_months=24 cost_revision_retention_days=90';"),
+            "{mode:?}: {}",
+            added[0]
+        );
+    }
+
+    let clustered_with_policy = RenderCtx {
+        storage_policy: Some("hot_cold".to_string()),
+        cost: Some(pulsus_schema::CostRetention {
+            months: 24,
+            revision_days: 90,
+        }),
+        ..clustered()
+    };
+    let text = rendered(&clustered_with_policy);
+    assert_eq!(text.matches("/clickhouse/tables/all/").count(), 11);
+    assert_eq!(
+        text.matches("storage_policy = 'hot_cold'").count(),
+        41,
+        "every table carries the storage policy"
+    );
 }

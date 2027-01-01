@@ -11,6 +11,7 @@
 
 mod bench;
 mod ch_bench;
+mod focus_catalogue;
 mod setup_bundle;
 mod template_audit;
 mod traceql_catalogue;
@@ -50,6 +51,9 @@ enum Command {
     /// `field=value` lines (issue #746): the same generator as the admin
     /// UI's setup page.
     SetupBundle(setup_bundle::Args),
+    /// Write the FOCUS column table of `pulsus-costql` from a checkout of the
+    /// FOCUS specification (issue #1043).
+    FocusCatalogue(focus_catalogue::Args),
 }
 
 #[derive(Parser)]
@@ -123,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
         Command::TemplateAudit(args) => template_audit::run(args).await,
         Command::TraceqlCatalogue(args) => traceql_catalogue::run(args).await,
         Command::SetupBundle(args) => setup_bundle::run(args),
+        Command::FocusCatalogue(args) => focus_catalogue::run(args),
     }
 }
 

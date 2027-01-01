@@ -31,6 +31,10 @@ const COLD_LOGS: &str = "--@cold-logs";
 const COLD_TRACES: &str = "--@cold-traces";
 const COLD_PROFILES: &str = "--@cold-profiles";
 
+/// A line of CostQL's tables (issue #1043).
+#[cfg(test)]
+const COST: &str = "--@cost ";
+
 /// The file with its level block expanded for the context's rollup levels
 /// (issue #18), the other variant's lines dropped, this variant's markers
 /// stripped, comments removed and every `{{token}}` resolved.
@@ -238,16 +242,19 @@ mod tests {
         assert_eq!(marked("ENGINE = x", SINGLE), None);
     }
 
-    /// Only the two mode markers, the five level markers (issue #18; issue
-    /// #743 part B added `--@level-cold `) and the four cold markers (issue
+    /// Only the two mode markers, CostQL's marker (issue #1043), the five
+    /// level markers (issue #18; issue #743 part B added `--@level-cold `) and the four cold markers (issue
     /// #743 part A; issue #813 added `--@cold-profiles`) may prefix a line
     /// with `--@`: another would reach the server as text. The level block carries one `--@level-cold ` line.
     #[test]
-    fn the_file_carries_no_marker_but_the_two_modes_and_the_level_and_the_cold_markers() {
+    fn the_file_carries_no_marker_but_the_modes_the_cost_the_level_and_the_cold_markers() {
+        let mut cost_lines = 0;
         let mut level_lines = 0;
         let mut level_cold_lines = 0;
         let mut cold_lines = [0usize; 4];
         for line in SCHEMA_SQL.lines() {
+            cost_lines += usize::from(line.starts_with(COST));
+            let line = line.strip_prefix(COST).unwrap_or(line);
             if !line.starts_with("--@") {
                 continue;
             }
@@ -275,6 +282,7 @@ mod tests {
                 "unknown marker: {line}"
             );
         }
+        assert!(cost_lines > 0, "the file carries CostQL's tables");
         assert!(level_lines > 0, "the file carries the level block");
         assert_eq!(
             level_cold_lines, 1,

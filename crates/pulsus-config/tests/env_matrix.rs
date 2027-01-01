@@ -717,7 +717,7 @@ fn rows_of(tables: &str) -> Vec<DocRow> {
 /// `PULSUS_ROLLUP_LEVELS`, and its follow-up `PULSUS_ROLLUP_RANGES` and
 /// `PULSUS_ROLLUP_COUNTER_BUCKETS`. Issue #743 part A added the four tiering
 /// variables. Issue #743 part B added the two level lists, and issue #813
-/// the profiles' landing hours and move age.
+/// the profiles' landing hours and move age. Issue #1043 added CostQL's two.
 #[test]
 fn section_7_names_the_script_s_retention_variables_and_the_binary_reads_none() {
     let mut got: Vec<String> = rows_of(&sections().1)
@@ -730,6 +730,8 @@ fn section_7_names_the_script_s_retention_variables_and_the_binary_reads_none() 
         got,
         [
             "PULSUS_COLD_VOLUME",
+            "PULSUS_COST_RETENTION_MONTHS",
+            "PULSUS_COST_REVISION_RETENTION_DAYS",
             "PULSUS_LOGS_HOT_DAYS",
             "PULSUS_LOG_LANDING_RETENTION_HOURS",
             "PULSUS_METRICS_HOT_DAYS",
