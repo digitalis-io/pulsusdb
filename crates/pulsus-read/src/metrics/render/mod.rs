@@ -36,18 +36,20 @@ pub(in crate::metrics) struct Statement {
     facts: Facts,
 }
 
-/// How many sets a statement names: one, or a join's two, left first.
+/// What a statement names its series by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::metrics) enum Forms {
     One(Form),
-    Two(Form, Form),
+    /// Several tables sent beside it, this many, named by
+    /// [`names::TableName::of_side`].
+    Tables(u8),
 }
 
 /// The five facts in one word: the shape (bit 0), the charge rule's tag
-/// (bits 1–4, 0 for none), the forms (bit 40 for two, three bits a form at
-/// 41–43 and 44–46), the label source (bits 47–48), and what its rows may
-/// decide (bits 50–57, [`Then`]'s own), none as built. Issue #989 step 9c:
-/// with the shape, bits 58 and 59 say what it is sent with
+/// (bits 1–4, 0 for none), the forms (bit 40 for several tables, their number
+/// less one at 41–43, or the one form there), the label source (bits 47–48),
+/// and what its rows may decide (bits 50–57, [`Then`]'s own), none as built.
+/// Issue #989 step 9c: with the shape, bits 58 and 59 say what it is sent with
 /// ([`ReadSettings`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts(u64);
@@ -91,7 +93,7 @@ impl Facts {
         };
         let forms = match forms {
             Forms::One(a) => form(a) << 1,
-            Forms::Two(a, b) => 1 | (form(a) << 1) | (form(b) << 4),
+            Forms::Tables(count) => 1 | (u64::from(count - 1) << 1),
         };
         let labels = match labels {
             LabelSource::List => 0,
@@ -157,7 +159,7 @@ impl Facts {
         };
         let bits = self.0 >> 40;
         if bits & 1 == 1 {
-            Forms::Two(form(bits >> 1), form(bits >> 4))
+            Forms::Tables((bits >> 1 & 7) as u8 + 1)
         } else {
             Forms::One(form(bits >> 1))
         }
@@ -211,6 +213,7 @@ impl Statement {
             shape: self.shape(),
             lag_guard: self.facts.0 & Facts::LAG_GUARD != 0,
             grid_functions: self.facts.0 & Facts::GRID_FUNCTIONS != 0,
+            groups: self.charge() == Some(ChargeRule::Runs),
         }
     }
 
@@ -245,20 +248,21 @@ impl Statement {
     pub(in crate::metrics) fn table_sides(
         &self,
     ) -> impl Iterator<Item = (usize, names::TableName)> {
-        let forms = match self.form() {
-            Forms::One(a) => [Some(a), None],
-            Forms::Two(a, b) => [Some(a), Some(b)],
+        let (alone, count) = match self.form() {
+            Forms::One(Form::Table { name }) => (Some((0, name)), 0),
+            Forms::One(_) => (None, 0),
+            Forms::Tables(count) => (None, usize::from(count)),
         };
-        forms.into_iter().enumerate().filter_map(|(i, f)| match f {
-            Some(Form::Table { name }) => Some((i, name)),
-            _ => None,
-        })
+        let several = (0..count).map(|leaf| (leaf, names::TableName::of_side(leaf)));
+        alone.into_iter().chain(several)
     }
 
     /// Issue #989 step 9c: the names of the tables sent with the statement,
     /// by side, for whatever reads its text: none is a stored table.
-    pub(in crate::metrics) fn external_names(&self) -> [Option<&'static str>; 2] {
-        let mut names = [None; 2];
+    pub(in crate::metrics) fn external_names(
+        &self,
+    ) -> [Option<&'static str>; super::grouped::MOST_INPUTS] {
+        let mut names = [None; super::grouped::MOST_INPUTS];
         for (i, name) in self.table_sides() {
             names[i] = Some(name.as_str());
         }
@@ -587,9 +591,9 @@ pub(in crate::metrics) fn fold(cq: &CompiledQuery<'_>, sql: &stages::FoldSql<'_>
     let table = |name| Form::Table { name };
     let mut lists = sql.lists().map(table);
     let first = lists.next().expect("a leaf");
-    let forms = match lists.next() {
-        Some(second) => Forms::Two(first, second),
-        None => Forms::One(first),
+    let forms = match lists.count() {
+        0 => Forms::One(first),
+        later => Forms::Tables(later as u8 + 1),
     };
     built(
         cq,
@@ -761,8 +765,8 @@ mod tests {
     use pulsus_model::Fingerprint;
 
     use super::super::grouped::{
-        BuiltLeaves, Grid, LeafValue, OnHistogram, OverGroup, PushedRangeFn, RangeAggOp,
-        ScalarSteps,
+        BuiltLeaves, Combined, Grid, JoinOp, LeafValue, OnHistogram, OverGroup, PushedRangeFn,
+        RangeAggOp, ScalarSteps,
     };
     use super::*;
 
@@ -943,6 +947,7 @@ mod tests {
                         table: name,
                         ..folded.side
                     },
+                    pair: None,
                     ..folded
                 },
             );
@@ -978,24 +983,22 @@ mod tests {
         };
         for (name, leaf, forms) in [
             ("pair of one read", None, one(sent(first))),
-            (
-                "pair of two reads",
-                Some(own_leaf),
-                Forms::Two(sent(first), sent(second)),
-            ),
+            ("pair of two reads", Some(own_leaf), Forms::Tables(2)),
         ] {
             let paired = stages::FoldSql {
                 pair: Some(stages::PairSql {
-                    second: leaf,
-                    sides: [&ScalarSteps::NONE; 2],
-                    steps: &ScalarSteps::NONE,
-                    op: crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
-                        .expect("a pushed operator"),
-                    bool_modifier: false,
+                    others: leaf.into_iter().collect(),
+                    inputs: vec![&ScalarSteps::NONE; 2],
+                    result: Combined::for_test(
+                        JoinOp::of(pulsus_promql::BinOp::Add).expect("a pushed operator"),
+                        false,
+                        ScalarSteps::NONE,
+                    ),
                     one_is_left: None,
                     checked: true,
                     adds: false,
                     apart: None,
+                    leads_apart: None,
                 }),
                 ..folded
             };
@@ -1734,19 +1737,19 @@ mod tests {
                                                     &cq,
                                                     &stages::FoldSql {
                                                         pair: Some(stages::PairSql {
-                                                            second,
-                                                            sides: [&ScalarSteps::NONE; 2],
-                                                            steps: &ScalarSteps::NONE,
-                                                            op:
-                                                                crate::metrics::grouped::JoinOp::of(
-                                                                    bin,
-                                                                )
-                                                                .expect("a pushed operator"),
-                                                            bool_modifier,
+                                                            others: second.into_iter().collect(),
+                                                            inputs: vec![&ScalarSteps::NONE; 2],
+                                                            result: Combined::for_test(
+                                                                JoinOp::of(bin)
+                                                                    .expect("a pushed operator"),
+                                                                bool_modifier,
+                                                                ScalarSteps::NONE,
+                                                            ),
                                                             one_is_left,
                                                             checked,
                                                             adds,
                                                             apart: None,
+                                                            leads_apart: None,
                                                         }),
                                                         hist_parts: parts.as_deref(),
                                                         built,
@@ -1838,13 +1841,13 @@ mod tests {
         let tenant = t2();
         let cq = compiled_for(&TEST_GRID, &tenant);
         let hist = cq.config().hist_samples_table.clone();
-        let [lhs, rhs] = tables_sent();
+        let [lhs, _] = tables_sent();
         let texts = [
             (
                 "12j",
                 include_str!("../../../tests/golden/promql_compiler/p3b_12j_table.txt"),
-                Forms::Two(lhs, rhs),
-                Forms::Two(Form::Inline, Form::Inline),
+                Forms::Tables(2),
+                Forms::One(lhs),
             ),
             (
                 "13p",
@@ -1922,10 +1925,8 @@ mod tests {
         let mut forms = Vec::new();
         for first in forms_of {
             forms.push(Forms::One(first));
-            for second in forms_of {
-                forms.push(Forms::Two(first, second));
-            }
         }
+        forms.extend((2..=8).map(Forms::Tables));
         let mut failures = Vec::new();
         for shape in [ReadShape::Samples, ReadShape::Series] {
             for rule in rules {
@@ -1991,7 +1992,6 @@ mod tests {
                 stmt.checked(),
             )
         };
-        let [lhs, rhs] = tables_sent();
         for (shape, charge, forms, labels) in [
             (
                 ReadShape::Samples,
@@ -2002,7 +2002,7 @@ mod tests {
             (
                 ReadShape::Series,
                 Some(ChargeRule::Runs),
-                Forms::Two(lhs, rhs),
+                Forms::Tables(2),
                 LabelSource::PerRead,
             ),
         ] {
@@ -2025,7 +2025,8 @@ mod tests {
 
     /// **U9c-2** (issue #989 step 9c): a statement holds what it is sent
     /// with once it is checked: its shape, and the lag guard when its text
-    /// reads one table per access, a table sent with it none; beside its
+    /// reads one table per access, a table sent with it none, and the settings
+    /// of an aggregate's own statement when it is one; beside its
     /// other facts, whichever they are, and kept by a copy.
     #[test]
     fn u9c_2_a_checked_statement_holds_its_settings() {
@@ -2035,20 +2036,17 @@ mod tests {
         const RHS: &str = "SELECT a FROM t WHERE f IN (SELECT fp FROM ids_rhs)";
         // No name is an empty one.
         const NO_NAME: &str = "SELECT a FROM t WHERE f IN (SELECT a FROM (SELECT 1))";
-        let [lhs, rhs] = tables_sent();
+        let [lhs, _] = tables_sent();
         let (inline, lookup) = (Form::Inline, Form::Lookup);
         for (sql, forms, lag_guard) in [
             (ONE, Forms::One(inline), true),
             (NESTED, Forms::One(lookup), false),
             (LHS, Forms::One(lhs), true),
-            (LHS, Forms::Two(lhs, inline), true),
-            (LHS, Forms::Two(inline, rhs), false),
             (LHS, Forms::One(inline), false),
-            (RHS, Forms::Two(inline, rhs), true),
-            (RHS, Forms::Two(lhs, rhs), true),
+            (RHS, Forms::Tables(2), true),
             (RHS, Forms::One(lhs), false),
             (NO_NAME, Forms::One(lhs), false),
-            (NO_NAME, Forms::Two(inline, inline), false),
+            (NO_NAME, Forms::Tables(2), false),
         ] {
             for shape in [ReadShape::Samples, ReadShape::Series] {
                 for charge in [None, Some(ChargeRule::Every), Some(ChargeRule::Runs)] {
@@ -2061,6 +2059,7 @@ mod tests {
                             shape,
                             lag_guard,
                             grid_functions: false,
+                            groups: charge == Some(ChargeRule::Runs),
                         };
                         assert_eq!(stmt.settings(), want, "{case}");
                         assert_eq!(
@@ -2195,7 +2194,6 @@ mod tests {
             &[
                 "STALE_NAN_DECIMAL",
                 "series_windows",
-                "value_text",
                 "value_parts",
                 "range_window",
                 "kahan_inc",
@@ -2825,7 +2823,6 @@ mod tests {
             "split_lookup_query",
             "shard_expr",
             "series_windows",
-            "value_text",
             "value_parts",
             "kahan_inc",
             "range_agg_expression",
