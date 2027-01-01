@@ -107,8 +107,8 @@ fn try_http(
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = req.into_bytes();
@@ -144,13 +144,13 @@ fn try_http(
     })
 }
 
-fn encode(s: &str) -> String {
+fn encode(text: &str) -> String {
     let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+            out.push(byte as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push_str(&format!("%{byte:02X}"));
         }
     }
     out
@@ -196,8 +196,8 @@ impl Server {
             .env("CLICKHOUSE_SERVER", live_db::ch_host())
             .env("CLICKHOUSE_HTTP_PORT", live_db::ch_http_port().to_string())
             .env("CLICKHOUSE_DB", db.name());
-        for (k, v) in env {
-            cmd.env(k, v);
+        for (name, value) in env {
+            cmd.env(name, value);
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
         Server {
@@ -212,7 +212,7 @@ impl Server {
     fn wait_ready(servers: &mut [&mut Server]) {
         let deadline = Instant::now() + Duration::from_secs(60);
         while servers.iter().any(|s| s.ready_ms == 0) {
-            for s in servers.iter_mut().filter(|s| s.ready_ms == 0) {
+            for s in servers.iter_mut().filter(|server| server.ready_ms == 0) {
                 if try_http(s.port, "GET", "/ready", &[], b"").map(|r| r.status) == Some(200) {
                     s.ready_ms = now_ms();
                 }
@@ -237,8 +237,8 @@ impl Server {
         body.lines()
             .filter_map(|l| l.rsplit_once(' '))
             .find(|(series, _)| {
-                let (n, rest) = series.split_once('{').unwrap_or((series, ""));
-                n == name
+                let (listed, rest) = series.split_once('{').unwrap_or((series, ""));
+                listed == name
                     && labels
                         .iter()
                         .all(|(k, v)| rest.contains(&format!("{k}=\"{v}\"")))
@@ -251,20 +251,20 @@ impl Server {
     fn outcomes(&self) -> Vec<(String, u64)> {
         OUTCOMES
             .iter()
-            .map(|o| {
+            .map(|outcome| {
                 (
-                    o.to_string(),
-                    self.metric("pulsus_recent_requests_total", &[("outcome", o)]),
+                    outcome.to_string(),
+                    self.metric("pulsus_recent_requests_total", &[("outcome", outcome)]),
                 )
             })
             .collect()
     }
 
-    fn query(&self, q: &str, t: i64) -> Resp {
+    fn query(&self, query: &str, at_ms: i64) -> Resp {
         let path = format!(
             "/api/v1/query?query={}&time={}&lookback_delta=15s",
-            encode(q),
-            secs(t)
+            encode(query),
+            secs(at_ms)
         );
         http(self.port, "GET", &path, &[], b"")
     }
@@ -324,16 +324,16 @@ fn remote_write(series: &[FloatSeries]) -> Vec<u8> {
             .map(|(labels, points)| TimeSeries {
                 labels: labels
                     .iter()
-                    .map(|(n, v)| Label {
-                        name: n.clone(),
-                        value: v.clone(),
+                    .map(|(name, value)| Label {
+                        name: name.clone(),
+                        value: value.clone(),
                     })
                     .collect(),
                 samples: points
                     .iter()
-                    .map(|(t, v)| Sample {
-                        value: *v,
-                        timestamp: *t,
+                    .map(|(at_ms, value)| Sample {
+                        value: *value,
+                        timestamp: *at_ms,
                     })
                     .collect(),
                 ..Default::default()
@@ -347,14 +347,19 @@ fn remote_write(series: &[FloatSeries]) -> Vec<u8> {
 }
 
 fn push(port: u16, body: &[u8]) {
-    let r = http(
+    let answer = http(
         port,
         "POST",
         "/api/v1/write",
         &[("Content-Type", "application/x-protobuf")],
         body,
     );
-    assert!(r.status / 100 == 2, "push: {} {}", r.status, r.body);
+    assert!(
+        answer.status / 100 == 2,
+        "push: {} {}",
+        answer.status,
+        answer.body
+    );
 }
 
 fn labels(name: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -363,8 +368,8 @@ fn labels(name: &str, extra: &[(&str, &str)]) -> Vec<(String, String)> {
     out
 }
 
-/// One native-histogram sample at `t` with count `3 * n`.
-fn push_histogram(port: u16, labels: Vec<(String, String)>, t: i64, n: u64) {
+/// One native-histogram sample at `at_ms` with count `3 * third`.
+fn push_histogram(port: u16, labels: Vec<(String, String)>, at_ms: i64, third: u64) {
     use prost::Message;
     use pulsus_write::protocols::remote_write::{
         BucketSpan, Histogram, HistogramCount, Label, TimeSeries, WriteRequest,
@@ -373,14 +378,14 @@ fn push_histogram(port: u16, labels: Vec<(String, String)>, t: i64, n: u64) {
         timeseries: vec![TimeSeries {
             labels: labels
                 .iter()
-                .map(|(n, v)| Label {
-                    name: n.clone(),
-                    value: v.clone(),
+                .map(|(name, value)| Label {
+                    name: name.clone(),
+                    value: value.clone(),
                 })
                 .collect(),
             histograms: vec![Histogram {
-                count: Some(HistogramCount::Int(3 * n)),
-                sum: 1.5 * n as f64,
+                count: Some(HistogramCount::Int(3 * third)),
+                sum: 1.5 * third as f64,
                 schema: 0,
                 zero_threshold: 0.001,
                 zero_count: Some(HistogramCount::Int(0)),
@@ -388,8 +393,8 @@ fn push_histogram(port: u16, labels: Vec<(String, String)>, t: i64, n: u64) {
                     offset: 0,
                     length: 3,
                 }],
-                positive_deltas: vec![n as i64, 0, 0],
-                timestamp: t,
+                positive_deltas: vec![third as i64, 0, 0],
+                timestamp: at_ms,
                 ..Default::default()
             }],
             ..Default::default()
@@ -448,14 +453,14 @@ fn settle(servers: &[&Server], series: u64) {
 struct Ports {
     api: [u16; 3],
     peer: [u16; 3],
-    z: u16,
+    no_peers: u16,
 }
 
 const NAMES: [&str; 3] = ["a", "b", "c"];
 
 struct Rig {
     servers: [Option<Server>; 3],
-    z: Server,
+    no_peers: Server,
     ports: Ports,
     db: live_db::ScopedDb,
     /// Per server, its environment beyond the rig's own.
@@ -482,9 +487,9 @@ impl Rig {
             ("PULSUS_PEERS".to_string(), list),
             ("PULSUS_PEER_SELF".to_string(), NAMES[i].to_string()),
         ];
-        for (k, v) in extra {
-            env.retain(|(ek, _)| ek != k);
-            env.push((k.clone(), v.clone()));
+        for (name, value) in extra {
+            env.retain(|(ek, _)| ek != name);
+            env.push((name.clone(), value.clone()));
         }
         env
     }
@@ -503,23 +508,23 @@ impl Rig {
 fn rig(db: live_db::ScopedDb, ports: Ports, extra: [Vec<(String, String)>; 3]) -> Rig {
     let mut abc: [Server; 3] =
         std::array::from_fn(|i| Server::launch(ports.api[i], &db, &Rig::env(&ports, i, &extra[i])));
-    let mut z = Server::launch(ports.z, &db, &[]);
+    let mut no_peers = Server::launch(ports.no_peers, &db, &[]);
     {
-        let [a, b, c] = &mut abc;
-        Server::wait_ready(&mut [a, b, c, &mut z]);
+        let [first, second, third] = &mut abc;
+        Server::wait_ready(&mut [first, second, third, &mut no_peers]);
     }
     let servers: [Option<Server>; 3] = abc.map(Some);
     let latest = servers
         .iter()
         .flatten()
         .map(|s| s.ready_ms)
-        .chain([z.ready_ms])
+        .chain([no_peers.ready_ms])
         .max()
         .expect("servers");
     wait_until(latest + WAIT_MS);
     Rig {
         servers,
-        z,
+        no_peers,
         ports,
         db,
         extra,
@@ -530,62 +535,68 @@ fn rig(db: live_db::ScopedDb, ports: Ports, extra: [Vec<(String, String)>; 3]) -
 /// `a_sent` statements (`None`: as many as Z) and Z sent `z_sent`
 /// (`None`: at least one). Returns A's body.
 async fn assert_pair(
-    r: &Rig,
-    q: &str,
-    t: i64,
+    rig: &Rig,
+    query: &str,
+    at_ms: i64,
     outcome: &str,
     a_sent: Option<usize>,
     z_sent: Option<usize>,
 ) -> String {
-    let a = r.a();
-    let before = a.outcomes();
-    let ra = a.query(q, t);
-    let after = a.outcomes();
-    let rz = r.z.query(q, t);
-    assert_eq!(ra.status, 200, "{q}: A {}", ra.body);
-    assert_eq!(rz.status, 200, "{q}: Z {}", rz.body);
+    let server_a = rig.a();
+    let before = server_a.outcomes();
+    let ra = server_a.query(query, at_ms);
+    let after = server_a.outcomes();
+    let rz = rig.no_peers.query(query, at_ms);
+    assert_eq!(ra.status, 200, "{query}: A {}", ra.body);
+    assert_eq!(rz.status, 200, "{query}: Z {}", rz.body);
     assert!(
         ra.body == rz.body,
-        "{q}: A and Z differ\nA: {}\nZ: {}",
+        "{query}: A and Z differ\nA: {}\nZ: {}",
         ra.body,
         rz.body
     );
     assert_eq!(
         moved(&before, &after),
         [(outcome.to_string(), 1)],
-        "{q}: A's outcomes"
+        "{query}: A's outcomes"
     );
     assert_eq!(
         ra.header("x-pulsus-recent"),
         Some(outcome),
-        "{q}: A's X-Pulsus-Recent"
+        "{query}: A's X-Pulsus-Recent"
     );
-    let za = statements_of(&r.db, &query_id(&rz)).await.len();
-    let aa = statements_of(&r.db, &query_id(&ra)).await.len();
+    let za = statements_of(&rig.db, &query_id(&rz)).await.len();
+    let aa = statements_of(&rig.db, &query_id(&ra)).await.len();
     match z_sent {
-        Some(n) => assert_eq!(za, n, "{q}: Z's statements"),
-        None => assert!(za >= 1, "{q}: Z sent none"),
+        Some(count) => assert_eq!(za, count, "{query}: Z's statements"),
+        None => assert!(za >= 1, "{query}: Z sent none"),
     }
-    assert_eq!(aa, a_sent.unwrap_or(za), "{q}: A's statements");
+    assert_eq!(aa, a_sent.unwrap_or(za), "{query}: A's statements");
     ra.body
 }
 
-/// **served(q)**.
-async fn served(r: &Rig, q: &str, t: i64) -> String {
-    assert_pair(r, q, t, "served", Some(0), None).await
+/// **served(query)**.
+async fn served(rig: &Rig, query: &str, at_ms: i64) -> String {
+    assert_pair(rig, query, at_ms, "served", Some(0), None).await
 }
 
-/// **served(q)**, sent as soon as A's label cache has committed a pass.
-async fn served_after_pass(r: &Rig, q: &str, t: i64) -> String {
-    let passes = |r: &Rig| r.a().metric("pulsus_label_cache_refreshes_total", &[]);
-    let before = passes(r);
-    wait_for("a pass on A", || passes(r) > before);
-    served(r, q, t).await
+/// **served(query)**, sent as soon as A's label cache has committed a pass.
+async fn served_after_pass(rig: &Rig, query: &str, at_ms: i64) -> String {
+    let passes = |rig: &Rig| rig.a().metric("pulsus_label_cache_refreshes_total", &[]);
+    let before = passes(rig);
+    wait_for("a pass on A", || passes(rig) > before);
+    served(rig, query, at_ms).await
 }
 
-/// **declined(q, outcome, n)**; `n` `None` is Z's own count.
-async fn declined(r: &Rig, q: &str, t: i64, outcome: &str, n: Option<usize>) -> String {
-    assert_pair(r, q, t, outcome, n, n).await
+/// **declined(query, outcome, count)**; `count` `None` is Z's own count.
+async fn declined(
+    rig: &Rig,
+    query: &str,
+    at_ms: i64,
+    outcome: &str,
+    count: Option<usize>,
+) -> String {
+    assert_pair(rig, query, at_ms, outcome, count, count).await
 }
 
 // -- the database ---------------------------------------------------------
@@ -596,8 +607,9 @@ async fn client(db: &str) -> ChClient {
         .expect("connect")
 }
 
-async fn exec(c: &ChClient, sql: &str) {
-    c.execute(sql, &QuerySettings::new(), Idempotency::NonIdempotent)
+async fn exec(client: &ChClient, sql: &str) {
+    client
+        .execute(sql, &QuerySettings::new(), Idempotency::NonIdempotent)
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
@@ -606,10 +618,10 @@ async fn exec(c: &ChClient, sql: &str) {
 /// `(query_id, query_start_time_microseconds)` by its end in any terminal
 /// state. A statement started with no end fails the count.
 async fn statements_of(db: &str, id: &str) -> Vec<String> {
-    let c = client(db).await;
-    exec(&c, "SYSTEM FLUSH LOGS").await;
+    let client = client(db).await;
+    exec(&client, "SYSTEM FLUSH LOGS").await;
     let settings = QuerySettings::new().set("log_comment", "t917-log");
-    let open = c
+    let open = client
         .query_strings(
             &format!(
                 "SELECT toString(count()) AS s FROM (SELECT query_id, \
@@ -623,21 +635,23 @@ async fn statements_of(db: &str, id: &str) -> Vec<String> {
         .await
         .expect("query_log");
     assert_eq!(open, ["0"], "{id}: statements started with no end");
-    c.query_strings(
-        &format!(
-            "SELECT query AS s FROM system.query_log \
+    client
+        .query_strings(
+            &format!(
+                "SELECT query AS s FROM system.query_log \
              WHERE type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing') \
              AND is_initial_query AND log_comment = '{id}' \
              ORDER BY query_start_time_microseconds"
-        ),
-        &settings,
-    )
-    .await
-    .expect("query_log")
+            ),
+            &settings,
+        )
+        .await
+        .expect("query_log")
 }
 
-fn query_id(r: &Resp) -> String {
-    r.header("x-pulsus-query-id")
+fn query_id(answer: &Resp) -> String {
+    answer
+        .header("x-pulsus-query-id")
         .expect("an X-Pulsus-Query-Id")
         .to_string()
 }
@@ -646,11 +660,11 @@ fn query_id(r: &Resp) -> String {
 fn value_of(body: &str, needle: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
     let result = v["data"]["result"].as_array().expect("a result array");
-    let s = result
+    let found = result
         .iter()
         .find(|s| s["metric"].to_string().contains(needle))
         .unwrap_or_else(|| panic!("no series with {needle} in {body}"));
-    s["value"][1].as_str().expect("a value").to_string()
+    found["value"][1].as_str().expect("a value").to_string()
 }
 
 fn series_in(body: &str) -> usize {
@@ -664,20 +678,20 @@ fn series_in(body: &str) -> usize {
 const S1_QUERY: &str = "sum by (job) (rate(m[30s]))";
 const WAIT_MS: i64 = 105_000;
 
-/// F-50 stamped from `t - 40 s`, series `i` pushed to server `i % 3`;
+/// F-50 stamped from `at_ms - 40 s`, series `i` pushed to server `i % 3`;
 /// waits until A's and Z's caches list them.
-fn load_thirds(r: &Rig, t: i64) {
-    let series = f50(t - 40_000, 8);
-    for w in 0..3 {
+fn load_thirds(rig: &Rig, at_ms: i64) {
+    let series = f50(at_ms - 40_000, 8);
+    for holder in 0..3 {
         let part: Vec<FloatSeries> = series
             .iter()
             .enumerate()
-            .filter(|(i, _)| i % 3 == w)
+            .filter(|(i, _)| i % 3 == holder)
             .map(|(_, s)| s.clone())
             .collect();
-        push(r.server(w).port, &remote_write(&part));
+        push(rig.server(holder).port, &remote_write(&part));
     }
-    settle(&[r.a(), &r.z], 50);
+    settle(&[rig.a(), &rig.no_peers], 50);
 }
 
 fn no_extra() -> [Vec<(String, String)>; 3] {
@@ -701,15 +715,15 @@ async fn s1p_and_s8b_every_server_is_asked() {
     let ports = Ports {
         api: [a_port, b_port, c_port],
         peer: [a_peer_port, b_peer_port, c_peer_port],
-        z: z_port,
+        no_peers: z_port,
     };
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s1p_it")).await;
-    let r = rig(db, ports, no_extra());
-    let t = now_ms();
-    load_thirds(&r, t);
-    assert_pair(&r, S1_QUERY, t, "served", Some(0), Some(1)).await;
+    let rig = rig(db, ports, no_extra());
+    let at_ms = now_ms();
+    load_thirds(&rig, at_ms);
+    assert_pair(&rig, S1_QUERY, at_ms, "served", Some(0), Some(1)).await;
 
-    let n = |first: i64| -> Vec<FloatSeries> {
+    let ten_series = |first: i64| -> Vec<FloatSeries> {
         (0..10)
             .map(|i| {
                 (
@@ -720,8 +734,8 @@ async fn s1p_and_s8b_every_server_is_asked() {
             .collect()
     };
     let t1 = now_ms();
-    push(r.server(1).port, &remote_write(&n(t1 - 1_000)));
-    settle(&[r.a(), &r.z], 60);
+    push(rig.server(1).port, &remote_write(&ten_series(t1 - 1_000)));
+    settle(&[rig.a(), &rig.no_peers], 60);
     std::thread::sleep(Duration::from_secs(30));
     let t2 = now_ms();
     let newer: Vec<FloatSeries> = (0..10)
@@ -732,8 +746,8 @@ async fn s1p_and_s8b_every_server_is_asked() {
             )
         })
         .collect();
-    push(r.server(2).port, &remote_write(&newer));
-    let body = served(&r, "sum(n)", t2).await;
+    push(rig.server(2).port, &remote_write(&newer));
+    let body = served(&rig, "sum(n)", t2).await;
     assert_eq!(value_of(&body, "{}"), "550", "C's samples are in: {body}");
 }
 
@@ -753,77 +767,77 @@ async fn sm_rows_from_several_servers_merge_as_clickhouse_reads_them() {
     let ports = Ports {
         api: [a_port, b_port, c_port],
         peer: [a_peer_port, b_peer_port, c_peer_port],
-        z: z_port,
+        no_peers: z_port,
     };
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_sm_it")).await;
     // A's label cache refreshes every 10 s, and each query waits for a
     // refresh to land first: no pass commits on A while a query runs, so a
     // pass between its two snapshots cannot decline it.
     let slow = || vec![("PULSUS_CACHE_TTL".to_string(), "10s".to_string())];
-    let r = rig(db, ports, [slow(), slow(), slow()]);
-    let t = now_ms();
-    let at = |k: i64| t - 40_000 + 5_000 * k;
-    let (a, b, c) = (r.server(0).port, r.server(1).port, r.server(2).port);
-    for (port, other) in [(a, "1"), (b, "2")] {
+    let rig = rig(db, ports, [slow(), slow(), slow()]);
+    let at_ms = now_ms();
+    let at = |k: i64| at_ms - 40_000 + 5_000 * k;
+    let (port_a, port_b, port_c) = (rig.server(0).port, rig.server(1).port, rig.server(2).port);
+    for (port, other) in [(port_a, "1"), (port_b, "2")] {
         push(
             port,
             &remote_write(&[
-                (labels("r", &[("i", "0")]), vec![(t - 10_000, 7.0)]),
-                (labels("r", &[("i", other)]), vec![(t - 10_000, 1.0)]),
+                (labels("r", &[("i", "0")]), vec![(at_ms - 10_000, 7.0)]),
+                (labels("r", &[("i", other)]), vec![(at_ms - 10_000, 1.0)]),
             ]),
         );
     }
     push(
-        a,
+        port_a,
         &remote_write(&[(
             labels("mv", &[("i", "0")]),
             (0..=4).map(|k| (at(k), (k + 1) as f64)).collect(),
         )]),
     );
     push(
-        b,
+        port_b,
         &remote_write(&[(
             labels("mv", &[("i", "0")]),
             (5..=8).map(|k| (at(k), (k - 4) as f64)).collect(),
         )]),
     );
     push(
-        a,
-        &remote_write(&[(labels("s", &[("i", "0")]), vec![(t - 10_000, 1.0)])]),
+        port_a,
+        &remote_write(&[(labels("s", &[("i", "0")]), vec![(at_ms - 10_000, 1.0)])]),
     );
     push(
-        c,
-        &remote_write(&[(labels("s", &[("i", "0")]), vec![(t - 10_000, 2.0)])]),
+        port_c,
+        &remote_write(&[(labels("s", &[("i", "0")]), vec![(at_ms - 10_000, 2.0)])]),
     );
     push(
-        a,
+        port_a,
         &remote_write(&[(
             labels("stale_probe", &[("i", "0")]),
             (0..=7).map(|k| (at(k), k as f64)).collect(),
         )]),
     );
     push(
-        b,
+        port_b,
         &remote_write(&[(
             labels("stale_probe", &[("i", "0")]),
             vec![(at(8), f64::from_bits(0x7FF0_0000_0000_0002))],
         )]),
     );
     push(
-        a,
-        &remote_write(&[(labels("hf", &[("i", "0")]), vec![(t - 10_000, 3.0)])]),
+        port_a,
+        &remote_write(&[(labels("hf", &[("i", "0")]), vec![(at_ms - 10_000, 3.0)])]),
     );
-    push_histogram(b, labels("hf", &[("i", "0")]), t - 10_000, 2);
-    settle(&[r.a(), &r.z], 7);
+    push_histogram(port_b, labels("hf", &[("i", "0")]), at_ms - 10_000, 2);
+    settle(&[rig.a(), &rig.no_peers], 7);
 
-    let body = served_after_pass(&r, "count_over_time(r{i=\"0\"}[30s])", t).await;
+    let body = served_after_pass(&rig, "count_over_time(r{i=\"0\"}[30s])", at_ms).await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "1", "{body}");
-    served_after_pass(&r, "increase(mv[30s])", t).await;
-    let body = served_after_pass(&r, "count_over_time(s[30s])", t).await;
+    served_after_pass(&rig, "increase(mv[30s])", at_ms).await;
+    let body = served_after_pass(&rig, "count_over_time(s[30s])", at_ms).await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "2", "{body}");
-    let body = served_after_pass(&r, "stale_probe", t).await;
+    let body = served_after_pass(&rig, "stale_probe", at_ms).await;
     assert_eq!(series_in(&body), 0, "{body}");
-    let body = served_after_pass(&r, "histogram_count(hf)", t).await;
+    let body = served_after_pass(&rig, "histogram_count(hf)", at_ms).await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "6", "{body}");
 }
 
@@ -842,25 +856,25 @@ async fn s7_a_stopped_server_declines_then_is_not_asked() {
     let ports = Ports {
         api: [a_port, b_port, c_port],
         peer: [a_peer_port, b_peer_port, c_peer_port],
-        z: z_port,
+        no_peers: z_port,
     };
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s7_it")).await;
-    let mut r = rig(db, ports, no_extra());
-    let t = now_ms();
-    load_thirds(&r, t);
-    let errors = |r: &Rig| {
-        r.a().metric(
+    let mut rig = rig(db, ports, no_extra());
+    let at_ms = now_ms();
+    load_thirds(&rig, at_ms);
+    let errors = |rig: &Rig| {
+        rig.a().metric(
             "pulsus_peer_calls_total",
             &[("peer", "c"), ("call", "samples"), ("result", "error")],
         )
     };
-    let before = errors(&r);
-    r.servers[2] = None;
-    declined(&r, S1_QUERY, t, "peers", Some(1)).await;
-    assert_eq!(errors(&r), before + 1, "the call to C failed");
+    let before = errors(&rig);
+    rig.servers[2] = None;
+    declined(&rig, S1_QUERY, at_ms, "peers", Some(1)).await;
+    assert_eq!(errors(&rig), before + 1, "the call to C failed");
     std::thread::sleep(Duration::from_secs(6));
-    declined(&r, S1_QUERY, t, "peers", Some(1)).await;
-    assert_eq!(errors(&r), before + 1, "C was not asked");
+    declined(&rig, S1_QUERY, at_ms, "peers", Some(1)).await;
+    assert_eq!(errors(&rig), before + 1, "C was not asked");
 }
 
 /// **S8**: a restarted server answers "incomplete" for windows before its
@@ -878,28 +892,90 @@ async fn s8_a_restarted_server_vouches_only_after_its_start() {
     let ports = Ports {
         api: [a_port, b_port, c_port],
         peer: [a_peer_port, b_peer_port, c_peer_port],
-        z: z_port,
+        no_peers: z_port,
     };
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s8_it")).await;
-    let mut r = rig(db, ports, no_extra());
-    load_thirds(&r, now_ms());
-    let summaries = |r: &Rig| {
-        r.a().metric(
+    let mut rig = rig(db, ports, no_extra());
+    load_thirds(&rig, now_ms());
+    let summaries = |rig: &Rig| {
+        rig.a().metric(
             "pulsus_peer_calls_total",
             &[("peer", "b"), ("call", "members"), ("result", "ok")],
         )
     };
-    r.restart(1);
-    let b_ready = r.server(1).ready_ms;
-    let s0 = summaries(&r);
-    wait_for("a members reply from the new B", || summaries(&r) > s0);
-    let t = now_ms();
-    push(r.a().port, &remote_write(&f50(t - 40_000, 8)));
-    declined(&r, S1_QUERY, t, "incomplete", Some(1)).await;
+    rig.restart(1);
+    let b_ready = rig.server(1).ready_ms;
+    let s0 = summaries(&rig);
+    wait_for("a members reply from the new B", || summaries(&rig) > s0);
+    let at_ms = now_ms();
+    push(rig.a().port, &remote_write(&f50(at_ms - 40_000, 8)));
+    declined(&rig, S1_QUERY, at_ms, "incomplete", Some(1)).await;
     wait_until(b_ready + WAIT_MS);
-    let t = now_ms();
-    push(r.a().port, &remote_write(&f50(t - 40_000, 8)));
-    served(&r, S1_QUERY, t).await;
+    let at_ms = now_ms();
+    push(rig.a().port, &remote_write(&f50(at_ms - 40_000, 8)));
+    served(&rig, S1_QUERY, at_ms).await;
+}
+
+/// **S26** (issue #948): a server of three stops answering. Queries stay
+/// right; the others remove it and answer from memory again; it comes back
+/// by itself when it runs on, and is asked for the rows it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s26_a_server_that_hangs_is_removed_and_comes_back() {
+    skip_unless_live!();
+    let a_port: u16 = 31_360;
+    let b_port: u16 = 31_361;
+    let c_port: u16 = 31_362;
+    let a_peer_port: u16 = 31_363;
+    let b_peer_port: u16 = 31_364;
+    let c_peer_port: u16 = 31_365;
+    let z_port: u16 = 31_366;
+    let ports = Ports {
+        api: [a_port, b_port, c_port],
+        peer: [a_peer_port, b_peer_port, c_peer_port],
+        no_peers: z_port,
+    };
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s26_it")).await;
+    let rig = rig(db, ports, no_extra());
+    let signal = |name: &str| {
+        let sent = Command::new("kill")
+            .args([name, &rig.server(2).child.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "kill {name}");
+    };
+    let held = |state: &str| {
+        rig.a()
+            .metric("pulsus_cluster_members", &[("state", state)])
+    };
+    let first = now_ms();
+    load_thirds(&rig, first);
+    served(&rig, S1_QUERY, first).await;
+    signal("-STOP");
+    declined(&rig, S1_QUERY, first, "peers", Some(1)).await;
+    wait_for("C's removal", || held("left") == 1);
+    let removed = now_ms();
+    declined(&rig, S1_QUERY, first, "incomplete", Some(1)).await;
+    wait_until(removed + WAIT_MS);
+    let at_ms = now_ms();
+    push(rig.a().port, &remote_write(&f50(at_ms - 40_000, 8)));
+    served(&rig, S1_QUERY, at_ms).await;
+    signal("-CONT");
+    wait_for("C's return", || {
+        held("active") == 3
+            && try_http(rig.server(2).port, "GET", "/ready", &[], b"").map(|got| got.status)
+                == Some(200)
+    });
+    // The first query again: a third of its samples are only in C's memory
+    // and in ClickHouse.
+    let asked = |rig: &Rig| {
+        rig.a().metric(
+            "pulsus_peer_calls_total",
+            &[("peer", "c"), ("call", "samples"), ("result", "ok")],
+        )
+    };
+    let before = asked(&rig);
+    served(&rig, S1_QUERY, first).await;
+    assert_eq!(asked(&rig), before + 1, "C was asked");
 }
 
 /// **S25** (issue #948, L4): a server whose peer list differs, naming a
@@ -917,7 +993,7 @@ async fn s25_a_server_with_another_peer_list_is_still_asked() {
     let ports = Ports {
         api: [a_port, b_port, c_port],
         peer: [a_peer_port, b_peer_port, c_peer_port],
-        z: z_port,
+        no_peers: z_port,
     };
     let unserved_port: u16 = 31_352;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s25_it")).await;
@@ -925,7 +1001,7 @@ async fn s25_a_server_with_another_peer_list_is_still_asked() {
         "a=127.0.0.1:{},b=127.0.0.1:{},c=127.0.0.1:{},d=127.0.0.1:{unserved_port}",
         ports.peer[0], ports.peer[1], ports.peer[2]
     );
-    let r = rig(
+    let rig = rig(
         db,
         ports,
         [
@@ -934,9 +1010,9 @@ async fn s25_a_server_with_another_peer_list_is_still_asked() {
             vec![("PULSUS_PEERS".to_string(), list)],
         ],
     );
-    let t = now_ms();
-    load_thirds(&r, t);
-    served(&r, S1_QUERY, t).await;
+    let at_ms = now_ms();
+    load_thirds(&rig, at_ms);
+    served(&rig, S1_QUERY, at_ms).await;
 }
 
 /// A statement that ended in an exception is one of the request's
@@ -946,8 +1022,8 @@ async fn statements_of_counts_a_failed_statement() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_stmt_it")).await;
     let id = format!("t917-failed-{}", now_ms());
-    let c = client(&db).await;
-    let failed = c
+    let client = client(&db).await;
+    let failed = client
         .query_strings(
             "SELECT toString(throwIf(number = 0)) AS s FROM numbers(1)",
             &QuerySettings::new().set("log_comment", id.as_str()),
@@ -977,33 +1053,33 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
     let ports = Ports {
         api: [a_port, b_port, c_port],
         peer: [a_peer_port, b_peer_port, c_peer_port],
-        z: z_port,
+        no_peers: z_port,
     };
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s11_it")).await;
-    let r = rig(db, ports, no_extra());
+    let rig = rig(db, ports, no_extra());
     let t0 = now_ms().div_euclid(15_000) * 15_000;
     let series = f50(t0 - 3_600_000, 720);
-    for w in 0..3 {
+    for holder in 0..3 {
         let part: Vec<FloatSeries> = series
             .iter()
             .enumerate()
-            .filter(|(i, _)| i % 3 == w)
+            .filter(|(i, _)| i % 3 == holder)
             .map(|(_, s)| s.clone())
             .collect();
-        push(r.server(w).port, &remote_write(&part));
+        push(rig.server(holder).port, &remote_write(&part));
     }
-    settle(&[r.a(), r.server(1), r.server(2), &r.z], 50);
-    let q = "sum by (job) (rate(m[1m]))";
+    settle(&[rig.a(), rig.server(1), rig.server(2), &rig.no_peers], 50);
+    let query = "sum by (job) (rate(m[1m]))";
     let path = format!(
         "/api/v1/query_range?query={}&start={}&end={}&step=15",
-        encode(q),
+        encode(query),
         (t0 - 3_600_000) / 1000,
         t0 / 1000
     );
-    let ask = |s: &Server| http(s.port, "GET", &path, &[], b"");
+    let ask = |server: &Server| http(server.port, "GET", &path, &[], b"");
     let grid = |n: i64| format!("{n} AS grid_n");
 
-    let ra = ask(r.a());
+    let ra = ask(rig.a());
     assert_eq!(ra.status, 200, "A: {}", ra.body);
     assert_eq!(ra.header("x-pulsus-read-cache"), Some("miss"), "A");
     let c1: i64 = ra
@@ -1011,24 +1087,32 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
         .expect("A kept points")
         .parse()
         .expect("milliseconds");
-    let sa = statements_of(&r.db, &query_id(&ra)).await;
+    let sa = statements_of(&rig.db, &query_id(&ra)).await;
     assert_eq!(sa.len(), 1, "A's statements: {sa:?}");
     assert!(sa[0].contains(&grid(241)), "A: {}", sa[0]);
 
     // B's own cache calls to A: A's served total also counts the label
     // cache's background polls.
-    let copied_ok = |r: &Rig| {
-        r.server(1).metric(
+    let copied_ok = |rig: &Rig| {
+        rig.server(1).metric(
             "pulsus_peer_calls_total",
             &[("peer", "a"), ("call", "cache"), ("result", "ok")],
         )
     };
-    let ok_before = copied_ok(&r);
+    let ok_before = copied_ok(&rig);
     // Issue #914: B's explain-only preview misses locally, lists the whole
     // range, and says another server may hold the points; it asks no
     // other server and copies nothing.
-    let only = |s: &Server| http(s.port, "GET", &path, &[("X-Pulsus-Explain", "only")], b"");
-    let pb = only(r.server(1));
+    let only = |server: &Server| {
+        http(
+            server.port,
+            "GET",
+            &path,
+            &[("X-Pulsus-Explain", "only")],
+            b"",
+        )
+    };
+    let pb = only(rig.server(1));
     let eb = explain_only::explain_of(pb.status, &pb.body);
     assert_eq!(eb["read_cache"], "miss", "B's preview: {eb}");
     assert_eq!(
@@ -1040,31 +1124,31 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
     assert_eq!(lb.len(), 1, "B's preview: {eb}");
     assert!(lb[0].sql.contains(&grid(241)), "B's preview: {}", lb[0].sql);
     assert_eq!(
-        statements_of(&r.db, &query_id(&pb)).await,
+        statements_of(&rig.db, &query_id(&pb)).await,
         Vec::<String>::new(),
         "B's preview sent nothing"
     );
     assert_eq!(
-        r.server(1).metric("pulsus_read_cache_copies_total", &[]),
+        rig.server(1).metric("pulsus_read_cache_copies_total", &[]),
         0,
         "B's preview copied nothing"
     );
-    let rb = ask(r.server(1));
+    let rb = ask(rig.server(1));
     assert_eq!(rb.status, 200, "B: {}", rb.body);
     assert_eq!(rb.header("x-pulsus-read-cache"), Some("hit"), "B");
     assert_eq!(rb.header("x-pulsus-recent"), Some("incomplete"), "B's tail");
-    let sb = statements_of(&r.db, &query_id(&rb)).await;
+    let sb = statements_of(&rig.db, &query_id(&rb)).await;
     assert_eq!(sb.len(), 1, "B's statements: {sb:?}");
     assert!(sb[0].contains(&grid((t0 - c1) / 15_000)), "B: {}", sb[0]);
     assert_eq!(
-        r.server(1).metric("pulsus_read_cache_copies_total", &[]),
+        rig.server(1).metric("pulsus_read_cache_copies_total", &[]),
         1,
         "B copied one entry"
     );
-    assert_eq!(copied_ok(&r), ok_before + 1, "B copied A's entry");
+    assert_eq!(copied_ok(&rig), ok_before + 1, "B copied A's entry");
 
     // Issue #914: Z lists no other server, so its preview has no peer entry.
-    let pz = only(&r.z);
+    let pz = only(&rig.no_peers);
     let ez = explain_only::explain_of(pz.status, &pz.body);
     assert_eq!(ez["read_cache"], "miss", "Z's preview: {ez}");
     assert!(
@@ -1073,10 +1157,10 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
             .any(|u| u == pulsus_read::metrics::read_cache::PEER_ENTRY),
         "Z's preview: {ez}"
     );
-    let rz = ask(&r.z);
+    let rz = ask(&rig.no_peers);
     assert_eq!(rz.status, 200, "Z: {}", rz.body);
     assert_eq!(rz.header("x-pulsus-read-cache"), Some("miss"), "Z");
-    let sz = statements_of(&r.db, &query_id(&rz)).await;
+    let sz = statements_of(&rig.db, &query_id(&rz)).await;
     assert_eq!(sz.len(), 1, "Z's statements: {sz:?}");
     assert!(sz[0].contains(&grid(241)), "Z: {}", sz[0]);
 
