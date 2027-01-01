@@ -8,7 +8,7 @@ use pulsus_promql::plan::{OverTimeParamFn, RangeSource, for_each_child};
 use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId};
 
 use super::compile::spelled;
-use super::grouped::{Grid, Leaf, MadeInto, OnHistogram, RangeCall, ValueStep};
+use super::grouped::{Grid, Leaf, MadeInto, OnHistogram, RangeCall};
 use super::pair_table::NumberedSide;
 use super::stage::{NodeDecline, Refused};
 use crate::compare::{META_TYPE, SIDES};
@@ -120,14 +120,6 @@ fn argument_of(expr: &PlanExpr, self_pos: usize, at: usize) -> Option<&PlanExpr>
 fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
     let node = super::stage::declined_in(argument, why);
     not_over(&match why {
-        NodeDecline::LastDigits => match super::stage::decided_in(argument) {
-            Some(ValueStep::Function(func)) => {
-                let func = func.told();
-                let (name, _) = func.split_once(' ').unwrap_or((&func, ""));
-                format!("{name}() of {}", spelled(node))
-            }
-            _ => format!("a comparison of {} with a number", spelled(node)),
-        },
         NodeDecline::Parameter => "a number that can change with the step".to_string(),
         NodeDecline::GridOverflow => "times this far apart".to_string(),
         NodeDecline::StatementTooLarge => return TOO_LONG.to_string(),
