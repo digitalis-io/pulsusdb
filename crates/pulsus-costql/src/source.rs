@@ -1,104 +1,15 @@
 //! What a source's registration and its manifests may say.
 //!
-//! Each object of a body has one list of its fields ([`Field`]), which says
-//! of each name what is accepted or why it is refused. A name outside the
-//! list is refused too, so nothing that is sent is stored without effect.
+//! Each object of a body has one list of its fields (`fields.rs`).
 
-use serde::{Serialize, Serializer};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::canonical::{NotCanonical, canonical_json, sha256_hex};
+use crate::delivery::correction_style;
+use crate::fields::{
+    Field, NOT_YET, Object, Place, Refusal, SentFields, check_fields, checked_body, in_order,
+    list_of_texts, optional, refused, required, text_of, true_or_false, whole_number,
+};
 use crate::focus::{self, Dataset, Kind, Version};
-
-/// The largest whole number every JSON reader holds exactly.
-pub const MAX_MAPPING_VERSION: u64 = 9_007_199_254_740_991;
-
-/// Why a body is refused: the field, and what it has to be.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{field}: {must}")]
-pub struct Refusal {
-    pub field: String,
-    pub must: String,
-}
-
-impl Refusal {
-    pub fn new(field: impl Into<String>, must: impl Into<String>) -> Self {
-        Refusal {
-            field: field.into(),
-            must: must.into(),
-        }
-    }
-}
-
-type Object = Map<String, Value>;
-
-/// The fields of a body that were sent, in the order the interface lists
-/// them; serialised, a JSON object in that order.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SentFields(pub Vec<(&'static str, Value)>);
-
-impl Serialize for SentFields {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.0.iter().map(|(name, value)| (name, value)))
-    }
-}
-
-/// Where a value stands: its path in the body, and the whole body's fields.
-struct Place<'a> {
-    path: String,
-    body: &'a Object,
-}
-
-impl<'a> Place<'a> {
-    /// A field of this object, or an element of this list.
-    fn inner(&self, path: String) -> Place<'a> {
-        Place {
-            path,
-            body: self.body,
-        }
-    }
-
-    fn refuse<T>(&self, must: impl Into<String>) -> Result<T, Refusal> {
-        Err(Refusal::new(&self.path, must))
-    }
-}
-
-type Check = fn(&Value, &Place<'_>) -> Result<(), Refusal>;
-
-/// What is done with a field that is sent.
-enum Rule {
-    Required(Check),
-    Optional(Check),
-    Refused(&'static str),
-}
-
-struct Field {
-    name: &'static str,
-    rule: Rule,
-}
-
-const fn required(name: &'static str, check: Check) -> Field {
-    Field {
-        name,
-        rule: Rule::Required(check),
-    }
-}
-
-const fn optional(name: &'static str, check: Check) -> Field {
-    Field {
-        name,
-        rule: Rule::Optional(check),
-    }
-}
-
-const fn refused(name: &'static str, why: &'static str) -> Field {
-    Field {
-        name,
-        rule: Rule::Refused(why),
-    }
-}
-
-const NOT_YET: &str = "not accepted yet";
 
 const REGISTRATION: &[Field] = &[
     required("source_id", source_id),
@@ -123,7 +34,7 @@ const EXPECTED_COVERAGE: &[Field] = &[
 ];
 
 const MANIFEST: &[Field] = &[
-    required("mapping_version", mapping_version),
+    required("mapping_version", whole_number),
     required("focus_version", focus_version),
     required("datasets", datasets),
     required("sequence_elements", texts),
@@ -152,63 +63,6 @@ const UNSUPPLIED: &[Field] = &[
     required("rows", row_class),
 ];
 
-/// Holds `object` against its list of fields; `at` is the object's own path,
-/// empty for a whole body.
-fn check_fields(fields: &[Field], object: &Object, at: &str, body: &Object) -> Result<(), Refusal> {
-    let path = |name: &str| match at {
-        "" => name.to_owned(),
-        _ => format!("{at}.{name}"),
-    };
-    for field in fields {
-        match (&field.rule, object.get(field.name)) {
-            (Rule::Required(check) | Rule::Optional(check), Some(value)) => check(
-                value,
-                &Place {
-                    path: path(field.name),
-                    body,
-                },
-            )?,
-            (Rule::Required(_), None) => {
-                return Err(Refusal::new(path(field.name), "is required"));
-            }
-            (Rule::Refused(why), Some(_)) => return Err(Refusal::new(path(field.name), *why)),
-            (Rule::Optional(_) | Rule::Refused(_), None) => {}
-        }
-    }
-    match object
-        .keys()
-        .find(|name| fields.iter().all(|field| field.name != *name))
-    {
-        Some(name) => Err(Refusal::new(path(name), "unknown field")),
-        None => Ok(()),
-    }
-}
-
-/// The fields that were sent, in the order of the object's list.
-fn in_order(fields: &[Field], object: &Object) -> SentFields {
-    let sent = fields
-        .iter()
-        .filter_map(|field| Some((field.name, object.get(field.name)?.clone())))
-        .collect();
-    SentFields(sent)
-}
-
-/// A body that passed its list of fields, and its content's SHA-256.
-fn checked_body(fields: &[Field], body: &[u8]) -> Result<(Object, String), Refusal> {
-    let canonical = canonical_json(body).map_err(|reason| {
-        let field = match &reason {
-            NotCanonical::NotJson(_) => "body",
-            NotCanonical::RepeatedName(name) => name,
-        };
-        Refusal::new(field, reason.to_string())
-    })?;
-    let Ok(Value::Object(object)) = serde_json::from_slice(&canonical) else {
-        return Err(Refusal::new("body", "must be a JSON object"));
-    };
-    check_fields(fields, &object, "", &object)?;
-    Ok((object, sha256_hex(&canonical)))
-}
-
 /// A source's registration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registration {
@@ -235,6 +89,12 @@ pub struct Manifest {
     pub mapping_version: u64,
     pub focus_version: Version,
     pub unsupplied: Vec<RowClass>,
+    /// How its resource identifiers are told apart, when it says so.
+    pub resource_id: Option<ResourceId>,
+    /// How many texts a delivery's scope has, when it says so.
+    pub scope_keys: Option<usize>,
+    /// How many numbers a delivery's sequence has.
+    pub sequence_elements: usize,
     /// The SHA-256 of the body's canonical form.
     pub sha256: String,
     pub fields: SentFields,
@@ -257,6 +117,12 @@ impl Manifest {
                 )?,
                 None => Vec::new(),
             },
+            resource_id: object.get("resource_id").and_then(read_resource_id),
+            scope_keys: object
+                .get("scope_keys")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            sequence_elements: object["sequence_elements"].as_array().map_or(0, Vec::len),
             sha256,
             fields: in_order(MANIFEST, &object),
         })
@@ -295,30 +161,13 @@ pub enum Operand {
 
 // --- The checks ---
 
-fn text_of(object: &Object, name: &str) -> String {
-    object
-        .get(name)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
 /// What `pulsus_model::is_identifier` asks of a source's ID.
 pub const SOURCE_ID_RULE: &str = "must be 1 to 150 letters, digits, '_', '.' or '-'";
-
-pub const MAPPING_VERSION_RULE: &str = "must be a whole number from 0 to 9007199254740991";
 
 fn source_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value.as_str() {
         Some(text) if pulsus_model::is_identifier(text.as_bytes()) => Ok(()),
         _ => place.refuse(SOURCE_ID_RULE),
-    }
-}
-
-fn mapping_version(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    match value.as_u64() {
-        Some(version) if version <= MAX_MAPPING_VERSION => Ok(()),
-        _ => place.refuse(MAPPING_VERSION_RULE),
     }
 }
 
@@ -353,13 +202,6 @@ fn some_texts(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match distinct_texts(value) {
         Some(items) if !items.is_empty() => Ok(()),
         _ => place.refuse("must be a list of one or more non-empty texts, none twice"),
-    }
-}
-
-fn true_or_false(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    match value {
-        Value::Bool(_) => Ok(()),
-        _ => place.refuse("must be true or false"),
     }
 }
 
@@ -420,14 +262,6 @@ fn declared_version(body: &Object) -> Result<Version, Refusal> {
         .ok_or_else(|| Refusal::new("focus_version", "is required"))
 }
 
-fn correction_style(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    match value.as_str() {
-        Some("replacement") => Ok(()),
-        Some(style @ ("delta" | "ledger")) => place.refuse(format!("{style} is not accepted yet")),
-        _ => place.refuse("must be replacement"),
-    }
-}
-
 /// The fields that can name a resource identifier's reach, widest first.
 const REACH: [&str; 4] = [
     "BillingAccountId",
@@ -436,34 +270,46 @@ const REACH: [&str; 4] = [
     "AvailabilityZone",
 ];
 
+/// How far a resource identifier is unique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceId {
+    /// Everywhere.
+    Unique,
+    /// Within one provider and one value of each of these columns.
+    Within(Vec<String>),
+}
+
 fn resource_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let accepted = value.as_object().is_some_and(|object| {
-        let mut entries = object.iter();
-        match (entries.next(), entries.next()) {
-            (Some((name, Value::Bool(true))), None) => name == "unique",
-            (Some((name, reach)), None) if name == "within" => is_reach(reach),
-            _ => false,
-        }
-    });
-    if accepted {
-        return Ok(());
+    match read_resource_id(value) {
+        Some(_) => Ok(()),
+        None => place.refuse(format!(
+            "must be {{\"unique\": true}}, or {{\"within\": […]}} with one or more of {}, in this order",
+            REACH.join(", ")
+        )),
     }
-    place.refuse(format!(
-        "must be {{\"unique\": true}}, or {{\"within\": […]}} with one or more of {}, in this order",
-        REACH.join(", ")
-    ))
+}
+
+fn read_resource_id(value: &Value) -> Option<ResourceId> {
+    let mut entries = value.as_object()?.iter();
+    match (entries.next(), entries.next()) {
+        (Some((name, Value::Bool(true))), None) if name == "unique" => Some(ResourceId::Unique),
+        (Some((name, reach)), None) if name == "within" => {
+            read_reach(reach).map(ResourceId::Within)
+        }
+        _ => None,
+    }
 }
 
 /// One or more of [`REACH`], in its order, none twice.
-fn is_reach(value: &Value) -> bool {
-    let Some(items) = value.as_array().filter(|items| !items.is_empty()) else {
-        return false;
-    };
-    let positions: Option<Vec<usize>> = items
+fn read_reach(value: &Value) -> Option<Vec<String>> {
+    let names = list_of_texts(value).filter(|names| !names.is_empty())?;
+    let positions: Option<Vec<usize>> = names
         .iter()
-        .map(|item| REACH.iter().position(|name| item.as_str() == Some(name)))
+        .map(|name| REACH.iter().position(|reach| reach == name))
         .collect();
-    positions.is_some_and(|positions| positions.is_sorted_by(|left, right| left < right))
+    positions?
+        .is_sorted_by(|left, right| left < right)
+        .then_some(names)
 }
 
 /// The columns a provider can leave without a value on a class of lines.
@@ -614,15 +460,6 @@ fn one_operand(name: &str) -> String {
     format!("{name} takes exactly one of value and other_column")
 }
 
-/// The items of a list of texts.
-fn list_of_texts(value: &Value) -> Option<Vec<String>> {
-    value
-        .as_array()?
-        .iter()
-        .map(|item| item.as_str().map(str::to_owned))
-        .collect()
-}
-
 /// A column a condition may read: a text column of Cost and Usage in the
 /// version the manifest declares, or one of the provider's own.
 fn read_column(value: Option<&Value>, place: &Place<'_>) -> Result<String, Refusal> {
@@ -644,6 +481,8 @@ fn read_column(value: Option<&Value>, place: &Place<'_>) -> Result<String, Refus
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use crate::fields::WHOLE_NUMBER_RULE;
 
     use super::*;
 
@@ -826,7 +665,7 @@ mod tests {
             assert_eq!(text(Registration::parse(&body)), answer, "{field}: {value}");
         }
 
-        let whole = format!("mapping_version: {MAPPING_VERSION_RULE}");
+        let whole = format!("mapping_version: {WHOLE_NUMBER_RULE}");
         let versions = "focus_version: must be one of 1.0, 1.1, 1.2, 1.3, 1.4, 1.5";
         let reach = "resource_id: must be {\"unique\": true}, or {\"within\": […]} with one or \
                      more of BillingAccountId, SubAccountId, RegionId, AvailabilityZone, in this \

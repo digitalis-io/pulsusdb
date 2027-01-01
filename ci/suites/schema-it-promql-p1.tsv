@@ -166,5 +166,8 @@ live_remote_write_hist	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_POR
 # the spawned binary, statements counted per request. In this job because
 # it has the most time left.
 costql_sources_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test costql_sources_live
+# Issue #1043: a bill arrives in parts: created, received, refused, cut off,
+# expired, each line stored once and every answer in full.
+costql_imports_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test costql_imports_live
 # Every test of a suite divided into parts runs in exactly one job.
 suite_parts	pool	all		ci/checks/suite_parts.sh

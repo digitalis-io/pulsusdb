@@ -1,16 +1,34 @@
-//! What the two suites of the cost routes share (issue #1043): one HTTP
+//! What the suites of the cost routes share (issue #1043): one HTTP
 //! exchange, a spawned server, the bodies they send and the rows they read.
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parquet::basic::Compression;
+use parquet::data_type::{
+    ByteArray, ByteArrayType, FixedLenByteArray, FixedLenByteArrayType, Int64Type,
+};
+use parquet::file::properties::WriterProperties;
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::parser::parse_message_type;
+use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
 
 pub const SOURCES: &str = "/api/v1/cost/sources";
+pub const IMPORTS: &str = "/api/v1/cost/imports";
+pub const PART_SHA256: &str = "x-pulsus-part-sha256";
+
+/// The content hashes of the agent's files `push5` and `other5`, which a
+/// script outside both programs computed.
+pub const PUSH5: &str = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e";
+pub const OTHER5: &str = "4e1d23c2401c130beae0fbe34d4e22529a5c41c1732c68fcac1c2f27c9d4f5c7";
 
 pub struct Reply {
     pub status: u16,
@@ -35,7 +53,21 @@ pub fn send(
     method: &str,
     path: &str,
     headers: &[(&str, &str)],
-    body: &str,
+    body: impl AsRef<[u8]>,
+) -> TcpStream {
+    let body = body.as_ref();
+    let mut stream = begin(port, method, path, headers, body.len());
+    stream.write_all(body).expect("send the body");
+    stream
+}
+
+/// Sends the head of a request whose body of `length` bytes is to follow.
+pub fn begin(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    length: usize,
 ) -> TcpStream {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to pulsusdb");
     stream
@@ -46,17 +78,26 @@ pub fn send(
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
-    request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    request.push_str(&format!("Content-Length: {length}\r\n\r\n"));
     stream.write_all(request.as_bytes()).expect("send");
     stream
 }
 
-/// One exchange. The cost routes' answers carry a `Content-Length`.
-pub fn call(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Reply {
+/// One exchange.
+pub fn call(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: impl AsRef<[u8]>,
+) -> Reply {
+    answer(send(port, method, path, headers, body))
+}
+
+/// Reads an answer. The cost routes' carry a `Content-Length`.
+pub fn answer(mut stream: TcpStream) -> Reply {
     let mut answer = Vec::new();
-    send(port, method, path, headers, body)
-        .read_to_end(&mut answer)
-        .expect("read the answer");
+    stream.read_to_end(&mut answer).expect("read the answer");
     let answer = String::from_utf8(answer).expect("a UTF-8 answer");
     let (head, body) = answer.split_once("\r\n\r\n").expect("a header block");
     let held = |wanted: &str| {
@@ -66,7 +107,7 @@ pub fn call(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body:
             .map_or("", |(_, value)| value.trim())
             .to_owned()
     };
-    assert_eq!(held("transfer-encoding"), "", "{method} {path}: {head}");
+    assert_eq!(held("transfer-encoding"), "", "{head}");
     Reply {
         status: head
             .split_whitespace()
@@ -93,10 +134,16 @@ impl Drop for Server {
 impl Server {
     /// A PulsusDB on `port`, once it is ready.
     pub fn spawn(port: u16, env: &[(&str, &str)]) -> Self {
+        Self::spawn_logging_to(port, env, Stdio::inherit())
+    }
+
+    /// The same, its log lines written to `log`.
+    pub fn spawn_logging_to(port: u16, env: &[(&str, &str)], log: Stdio) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_pulsusdb"))
             .env("PULSUS_HOST", "127.0.0.1")
             .env("PULSUS_PORT", port.to_string())
             .envs(env.iter().copied())
+            .stdout(log)
             .spawn()
             .expect("spawn pulsusdb");
         let server = Server { child, port };
@@ -122,6 +169,95 @@ impl Server {
             body,
         )
     }
+
+    pub fn register_manifest(&self, tenant: &str, source_id: &str, version: u64) -> Reply {
+        let path = manifest_path(source_id, version);
+        let body = agent_manifest(version).to_string();
+        call(self.port, "PUT", &path, &[("x-scope-orgid", tenant)], body)
+    }
+
+    /// Registers the source `gcp-main` and its manifest 1 for `tenant`.
+    pub fn with_source(&self, tenant: &str) {
+        let reply = self.register(tenant, &source("gcp-main", 24));
+        assert_eq!(reply.status, 201, "{}", reply.body);
+        let reply = self.register_manifest(tenant, "gcp-main", 1);
+        assert_eq!(reply.status, 201, "{}", reply.body);
+    }
+
+    /// Creates an import of `gcp-main`.
+    pub fn create(&self, tenant: &str, delivery: &serde_json::Value) -> Reply {
+        self.create_of(tenant, "gcp-main", delivery)
+    }
+
+    pub fn create_of(&self, tenant: &str, source_id: &str, delivery: &serde_json::Value) -> Reply {
+        call(
+            self.port,
+            "POST",
+            &format!("{SOURCES}/{source_id}/imports"),
+            &[("x-scope-orgid", tenant)],
+            delivery.to_string(),
+        )
+    }
+
+    /// Sends a part with the SHA-256 it has.
+    pub fn part(&self, tenant: &str, import: &str, part: impl Display, file: &[u8]) -> Reply {
+        self.part_named(tenant, import, part, file, &sha256_hex(file))
+    }
+
+    /// Sends a part with this SHA-256.
+    pub fn part_named(
+        &self,
+        tenant: &str,
+        import: &str,
+        part: impl Display,
+        file: &[u8],
+        sha256: &str,
+    ) -> Reply {
+        answer(self.begin_part(tenant, import, part, file, sha256, file.len()))
+    }
+
+    /// Sends the first `sent` bytes of a part.
+    pub fn begin_part(
+        &self,
+        tenant: &str,
+        import: &str,
+        part: impl Display,
+        file: &[u8],
+        sha256: &str,
+        sent: usize,
+    ) -> TcpStream {
+        let path = format!("{IMPORTS}/{import}/parts/{part}");
+        let headers = [("x-scope-orgid", tenant), (PART_SHA256, sha256)];
+        let mut stream = begin(self.port, "PUT", &path, &headers, file.len());
+        stream.write_all(&file[..sent]).expect("send the body");
+        stream
+    }
+
+    pub fn import(&self, tenant: &str, import: &str) -> Reply {
+        let path = format!("{IMPORTS}/{import}");
+        call(self.port, "GET", &path, &[("x-scope-orgid", tenant)], "")
+    }
+
+    pub fn sources(&self, tenant: &str) -> Reply {
+        call(self.port, "GET", SOURCES, &[("x-scope-orgid", tenant)], "")
+    }
+
+    /// The `health.import_state` of each of the tenant's sources.
+    pub fn health(&self, tenant: &str) -> Vec<(String, String)> {
+        let reply = self.sources(tenant);
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        let body: serde_json::Value = serde_json::from_str(&reply.body).expect("a JSON answer");
+        let text = |value: &serde_json::Value| value.as_str().expect("a text").to_owned();
+        body["sources"]
+            .as_array()
+            .expect("the sources")
+            .iter()
+            .map(|source| {
+                let state = &source["health"]["import_state"];
+                (text(&source["source_id"]), text(state))
+            })
+            .collect()
+    }
 }
 
 /// A manifest's path.
@@ -136,11 +272,170 @@ pub fn manifest(version: u64, elements: &str) -> String {
     )
 }
 
+/// The manifest of `version` that the cost agent sends.
+pub fn agent_manifest(version: u64) -> serde_json::Value {
+    let text = manifest(version, r#""mapping_version","export_time_us","row_count""#);
+    serde_json::from_str(&text).expect("a manifest")
+}
+
 /// A registration of `source_id`, its content told apart by `within_hours`.
 pub fn source(source_id: &str, within_hours: u32) -> String {
     format!(
         r#"{{"source_id":"{source_id}","account_scope":["01AB-23CD"],"expected_coverage":{{"datasets":["CostAndUsage"],"within_hours":{within_hours}}}}}"#
     )
+}
+
+/// A delivery of `rows` lines, `per_part` a part.
+pub fn delivery(
+    delivery_id: &str,
+    content_hash: &str,
+    rows: u64,
+    per_part: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "delivery_id": delivery_id,
+        "dataset": "CostAndUsage",
+        "scope": ["A", "202611", "2026-11-15"],
+        "correction_style": "replacement",
+        "sequence": [1, 1_794_758_400_000_000_u64, 4200],
+        "mapping_version": 1,
+        "focus_version": "1.5",
+        "format": "parquet",
+        "rows_per_part": per_part,
+        "part_count": rows.div_ceil(per_part),
+        "row_count": rows,
+        "content_hash": content_hash,
+        "control_totals": {},
+    })
+}
+
+/// `object` with the fields of `others` in place of its own.
+pub fn with(object: &serde_json::Value, others: serde_json::Value) -> serde_json::Value {
+    let mut changed = object.as_object().expect("an object").clone();
+    changed.extend(others.as_object().expect("an object").clone());
+    changed.into()
+}
+
+/// The answer to a create or a `GET` of an import without faults.
+pub fn view(
+    import_id: Option<&str>,
+    state: &str,
+    per_part: u64,
+    parts_held: &[u64],
+    reason: Option<&str>,
+) -> String {
+    let text = |text: Option<&str>| text.map_or("null".to_owned(), |text| format!("\"{text}\""));
+    let parts_held = parts_held
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"import_id":{},"state":"{state}","rows_per_part":{per_part},"parts_held":[{parts_held}],"reason":{},"active_sequence":null,"failures":[],"failures_total":0,"replay_eligible":false,"control_totals":null}}"#,
+        text(import_id),
+        text(reason),
+    )
+}
+
+/// An error's answer.
+pub fn envelope(error_type: &str, error: &str) -> String {
+    format!(r#"{{"status":"error","errorType":"{error_type}","error":"{error}"}}"#)
+}
+
+/// A file the cost agent wrote.
+pub fn agent_file(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../pulsus-costql/tests/files/{name}.parquet",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read(&path).unwrap_or_else(|failure| panic!("{path}: {failure}"))
+}
+
+/// A file of `lines` lines, each of USD 1 billed and described as
+/// `<name> <number>`. Line `faulty` begins within a second.
+pub fn lines_file(name: &str, lines: usize, faulty: Option<usize>) -> Vec<u8> {
+    const BILLED_AT: i64 = 1_793_491_200_000_000;
+    let schema = parse_message_type(
+        "message part {
+            required int64 BillingPeriodStart (TIMESTAMP(MICROS,true));
+            required int64 ChargePeriodStart (TIMESTAMP(MICROS,true));
+            required fixed_len_byte_array(16) BilledCost (DECIMAL(38,12));
+            required fixed_len_byte_array(16) EffectiveCost (DECIMAL(38,12));
+            required binary BillingCurrency (STRING);
+            required binary ChargeDescription (STRING);
+        }",
+    )
+    .expect("a schema");
+    let properties = WriterProperties::builder().set_compression(Compression::SNAPPY);
+    let mut file = Vec::new();
+    let mut writer =
+        SerializedFileWriter::new(&mut file, Arc::new(schema), Arc::new(properties.build()))
+            .expect("a writer");
+    let mut group = writer.next_row_group().expect("a row group");
+    let charged = (1..=lines).map(|number| match faulty == Some(number) {
+        true => BILLED_AT + 500_000,
+        false => BILLED_AT,
+    });
+    let one = FixedLenByteArray::from(1_000_000_000_000_i128.to_be_bytes().to_vec());
+    macro_rules! column {
+        ($type:ty, $values:expr) => {{
+            let mut column = group.next_column().expect("no error").expect("a column");
+            let values: Vec<_> = $values;
+            let written = column.typed::<$type>().write_batch(&values, None, None);
+            written.expect("the values are written");
+            column.close().expect("the column ends");
+        }};
+    }
+    column!(Int64Type, vec![BILLED_AT; lines]);
+    column!(Int64Type, charged.collect());
+    column!(FixedLenByteArrayType, vec![one.clone(); lines]);
+    column!(FixedLenByteArrayType, vec![one; lines]);
+    column!(ByteArrayType, vec![ByteArray::from("USD"); lines]);
+    column!(
+        ByteArrayType,
+        (1..=lines)
+            .map(|number| ByteArray::from(format!("{name} {number}").into_bytes()))
+            .collect()
+    );
+    group.close().expect("the row group ends");
+    writer.close().expect("the file ends");
+    file
+}
+
+/// How many statements on the cost tables each request is to have sent.
+#[derive(Default)]
+pub struct Statements(pub BTreeMap<String, usize>);
+
+impl Statements {
+    /// `reply` has this status, and its request sent this many.
+    pub fn of(&mut self, reply: Reply, status: u16, statements: usize, ctx: &str) -> Reply {
+        assert_eq!(reply.status, status, "{ctx}: {}", reply.body);
+        self.0.insert(reply.query_id.clone(), statements);
+        reply
+    }
+
+    /// Reads the log until it has what is expected, for at most 20 s.
+    pub async fn assert_sent(&self, client: &ChClient, database: &str) {
+        let sql = format!(
+            "SELECT log_comment AS s FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_kind IN ('Select', 'Insert') \
+             AND arrayExists(name -> startsWith(name, '{database}.cost_') \
+             OR startsWith(name, '{database}.focus_rows_'), tables)"
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            run(client, "SYSTEM FLUSH LOGS query_log").await;
+            let mut counts = BTreeMap::new();
+            for request in texts(client, &sql).await {
+                *counts.entry(request).or_insert(0) += 1;
+            }
+            counts.retain(|request, _| self.0.contains_key(request));
+            if counts == self.0 || Instant::now() > deadline {
+                return assert_eq!(counts, self.0);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
 }
 
 pub async fn run(client: &ChClient, sql: &str) {

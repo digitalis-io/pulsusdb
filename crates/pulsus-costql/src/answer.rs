@@ -1,6 +1,8 @@
 //! What a registration is answered, from what stands and what came.
 
-use crate::catalogue::{ManifestRow, NewestManifest, SourceRow, Standing};
+use pulsus_catalogue::claim::Standing;
+
+use crate::catalogue::{ManifestRow, NewestManifest, SourceRow};
 use crate::errors::CostError;
 
 /// A registration that is accepted.
@@ -27,16 +29,16 @@ pub fn register_source(
 /// Whether a manifest may be claimed: its source exists, and none newer
 /// stands.
 pub fn may_register_manifest(sent: &ManifestRow, newest: &NewestManifest) -> Result<(), CostError> {
-    if !newest.source_exists {
+    if !newest.source_exists() {
         return Err(CostError::NoSource(sent.source_id.clone()));
     }
-    if newest.any_version && newest.newest > sent.mapping_version {
-        return Err(CostError::BelowNewest {
+    match newest.newest_version() {
+        Some(newest) if newest > sent.mapping_version => Err(CostError::BelowNewest {
             asked: sent.mapping_version,
-            newest: newest.newest,
-        });
+            newest,
+        }),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// What the claim of a manifest is answered.
@@ -112,10 +114,11 @@ mod tests {
             assert_eq!(text(register_source(&sent, &standing)), answer);
         }
 
-        let newest = |source_exists, any_version, newest| NewestManifest {
-            source_exists,
-            any_version,
+        let newest = |source_exists: bool, any_version: bool, newest| NewestManifest {
+            source_claims: source_exists.into(),
+            versions: any_version.into(),
             newest,
+            ..NewestManifest::default()
         };
         for (asked, newest, answer) in [
             (1, newest(false, false, 0), "no source gcp-main"),

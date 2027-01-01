@@ -20,6 +20,7 @@
 use std::process::Command;
 use std::time::Duration;
 
+use pulsus_costql::focus::{self, Dataset, Kind, Version};
 use pulsus_schema::{
     RenderCtx, SCHEMA_SQL, SchemaMode, ctx_from_vars, rendered, rendered_statements,
 };
@@ -185,7 +186,7 @@ fn every_replication_path_names_the_table_of_its_own_create() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 39, "every replicated table's path was checked");
+    assert_eq!(checked, 44, "every replicated table's path was checked");
 }
 
 /// The splitter the script relies on: a statement ends at a line whose last
@@ -1065,8 +1066,8 @@ fn the_wrapper_sentences_name_every_table_without_a_routing_sibling() {
     let no_wrapper = tables_without_a_wrapper();
     assert_eq!(
         no_wrapper.len(),
-        15,
-        "the label values, `service_edges`, eleven cluster-wide ones and the \
+        19,
+        "the label values, `service_edges`, fifteen cluster-wide ones and the \
          two rollup stages: {no_wrapper:?}"
     );
     let all = tables();
@@ -1476,6 +1477,7 @@ fn the_citing_clustering_passages_name_the_section_holding_the_list() {
         13 => "thirteen",
         14 => "fourteen",
         15 => "fifteen",
+        19 => "nineteen",
         n => panic!("spell {n} out here before the count can be cited"),
     };
     let cites = |name: &str, line: &str, before: &str, after: &str| {
@@ -1772,7 +1774,7 @@ fn no_insert_triggered_view_reads_a_table_another_view_writes() {
     }
 }
 
-/// **The cluster-wide replica set is exactly these eleven tables.** A data
+/// **The cluster-wide replica set is exactly these fifteen tables.** A data
 /// table given an `/all/` path would make every shard a replica of one
 /// table and silently collapse the cluster to one shard's worth of data.
 #[test]
@@ -1786,6 +1788,10 @@ fn the_cluster_wide_replica_set_is_exactly_the_catalog_tables() {
     assert_eq!(
         names,
         vec![
+            "cost_import_digests",
+            "cost_import_parts",
+            "cost_import_steps",
+            "cost_imports",
             "cost_manifests",
             "cost_sources",
             "metric_metadata",
@@ -3218,6 +3224,8 @@ fn the_documented_expiry_table_names_every_table() {
                 name.replace("log_metrics_5s", "log_metrics_<res>")
             }
         })
+        // CostQL's tables are built with its two settings alone (issue #1043).
+        .chain(["cost_import_digests", "focus_rows_CostAndUsage"].map(str::to_owned))
         .collect();
     want.sort();
     want.dedup();
@@ -7136,30 +7144,82 @@ fn cost_tables_need_both_settings() {
             .iter()
             .filter(|statement| !statements_without.contains(statement))
             .collect();
+        const YEARS: (&str, &str) = (
+            "\nnon_replicated_deduplication_window = 2000000000,",
+            "\nreplicated_deduplication_window = 2000000000, \
+             replicated_deduplication_window_seconds = 3153600000,",
+        );
+        const DAYS: (&str, &str) = (
+            "\nnon_replicated_deduplication_window = 1000000,",
+            "\nreplicated_deduplication_window = 2000000000, \
+             replicated_deduplication_window_seconds = 2592000,",
+        );
+        // Each table, and how long a claimed one keeps its tokens.
+        let mut tables = vec![
+            ("cost_sources", Some(YEARS)),
+            ("cost_manifests", Some(YEARS)),
+            ("cost_imports", Some(DAYS)),
+            ("cost_import_steps", Some(DAYS)),
+            ("cost_import_parts", Some(DAYS)),
+            ("cost_import_digests", None),
+            ("focus_rows_CostAndUsage", None),
+        ];
+        if mode == SchemaMode::Cluster {
+            tables.push(("focus_rows_CostAndUsage_dist", None));
+        }
         assert_eq!(
             statements.len(),
-            statements_without.len() + 2,
-            "{mode:?}: two statements more"
+            statements_without.len() + tables.len(),
+            "{mode:?}: and no other changed"
         );
-        assert_eq!(added.len(), 2, "{mode:?}: and no other changed");
-        for (statement, table) in added.iter().zip(["cost_sources", "cost_manifests"]) {
+        assert_eq!(added.len(), tables.len(), "{mode:?}");
+        for (statement, (table, window)) in added.iter().zip(&tables) {
             assert!(
-                statement.starts_with(&format!("CREATE TABLE IF NOT EXISTS pulsus.{table}")),
+                statement.starts_with(&format!("CREATE TABLE IF NOT EXISTS pulsus.{table}\n"))
+                    || statement
+                        .starts_with(&format!("CREATE TABLE IF NOT EXISTS pulsus.{table} ON")),
                 "{mode:?}: {statement}"
             );
             assert!(statement.ends_with(';'), "{mode:?}: {statement}");
-            let single_form = "\nnon_replicated_deduplication_window = 2000000000,";
-            let cluster_form = "\nreplicated_deduplication_window = 2000000000, \
-                replicated_deduplication_window_seconds = 3153600000,";
-            let (has, lacks) = match mode {
-                SchemaMode::Single => (single_form, "replicated_deduplication_window_seconds"),
-                SchemaMode::Cluster => (cluster_form, "non_replicated"),
+            let (has, lacks) = match (window, mode) {
+                (Some((single, _)), SchemaMode::Single) => {
+                    (*single, "replicated_deduplication_window_seconds")
+                }
+                (Some((_, cluster)), SchemaMode::Cluster) => (*cluster, "non_replicated"),
+                (None, _) => ("", "deduplication"),
             };
             assert!(
                 statement.contains(has) && !statement.contains(lacks),
                 "{mode:?}: {statement}"
             );
         }
+        let lines = added[6];
+        assert!(
+            lines.contains("TTL addMonths(toStartOfMonth(BillingPeriodStart), 24 + 1)"),
+            "{mode:?}: {lines}"
+        );
+        let declared: Vec<(&str, &str)> = lines
+            .lines()
+            .map(str::trim)
+            .skip_while(|line| *line != "row_ordinal UInt64,")
+            .skip(1)
+            .take_while(|line| !line.starts_with("extensions "))
+            .filter_map(|line| line.trim_end_matches(',').split_once(' '))
+            .collect();
+        let of_focus: Vec<(&str, &str)> = focus::columns(Version::V1_5, Dataset::CostAndUsage)
+            .iter()
+            .map(|column| {
+                let kind = match (column.name, column.kind) {
+                    ("BillingPeriodStart" | "ChargePeriodStart", _) => "DateTime('UTC')",
+                    (_, Kind::String | Kind::Json) => "Nullable(String)",
+                    (_, Kind::Decimal) => "Nullable(Decimal(38, 12))",
+                    (_, Kind::DateTime) => "Nullable(DateTime('UTC'))",
+                };
+                (column.name, kind)
+            })
+            .collect();
+        assert_eq!(declared, of_focus, "{mode:?}");
+        assert_eq!(declared.len(), 69);
         assert!(
             added[0]
                 .ends_with("\nCOMMENT 'cost_retention_months=24 cost_revision_retention_days=90';"),
@@ -7177,10 +7237,10 @@ fn cost_tables_need_both_settings() {
         ..clustered()
     };
     let text = rendered(&clustered_with_policy);
-    assert_eq!(text.matches("/clickhouse/tables/all/").count(), 11);
+    assert_eq!(text.matches("/clickhouse/tables/all/").count(), 15);
     assert_eq!(
         text.matches("storage_policy = 'hot_cold'").count(),
-        41,
+        46,
         "every table carries the storage policy"
     );
 }

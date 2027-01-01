@@ -207,6 +207,7 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
     if modes::mounted(config).contains(&modes::Subsystem::Writer) {
         authed = crate::costql_api::router()
             .layer(middleware::timeout_layer(config))
+            .merge(crate::costql_api::upload_router(config))
             .merge(authed);
     }
 
@@ -1252,7 +1253,7 @@ mod tests {
             .collect();
         let expected: std::collections::BTreeSet<&str> =
             ROUTE_TEMPLATES.iter().copied().chain([UNMATCHED]).collect();
-        assert_eq!(expected.len(), 152);
+        assert_eq!(expected.len(), 155);
         assert_eq!(seen, expected, "{text}");
     }
 
@@ -1283,13 +1284,13 @@ mod tests {
                     }),
                 )
         };
-        let data_plane = |m: Option<&'static RequestMetrics>| {
-            outer_layers(fixture(), &Config::default(), m)
+        let data_plane = |metrics: Option<&'static RequestMetrics>| {
+            outer_layers(fixture(), &Config::default(), metrics)
                 .unwrap()
                 .with_state(test_state())
         };
-        let admin = |m: Option<&'static RequestMetrics>| {
-            crate::admin::router(&Config::default(), m).with_state(test_state())
+        let admin = |metrics: Option<&'static RequestMetrics>| {
+            crate::admin::router(&Config::default(), metrics).with_state(test_state())
         };
         let get_ready = || Request::get("/ready").body(Body::empty()).unwrap();
         let preflight = || {
