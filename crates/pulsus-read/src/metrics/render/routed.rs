@@ -110,10 +110,17 @@ pub(crate) fn hist_alternatives(own: &[&str], others: &[&str]) -> Option<String>
 
 /// P3b: a level side's part of the count: its series' histograms.
 pub fn hist_part(set: Set<'_>, window: (i64, i64)) -> String {
+    hist_part_read(set, window, None)
+}
+
+/// The same of those alone that `read` tells, where it is given.
+pub(crate) fn hist_part_read(set: Set<'_>, window: (i64, i64), read: Option<&str>) -> String {
+    let and = if read.is_some() { " AND " } else { "" };
     sql_text(format_args!(
-        "({} AND {})",
+        "({} AND {}{and}{})",
         member(Col::Fp, set),
-        super::sample::sample_window(window)
+        super::sample::sample_window(window),
+        read.unwrap_or_default()
     ))
 }
 

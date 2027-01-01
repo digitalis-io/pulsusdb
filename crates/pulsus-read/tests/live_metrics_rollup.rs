@@ -10304,7 +10304,6 @@ fn t1_render(
                     markers_hi: window.1,
                 }),
             },
-            on_histogram: OnHistogram::ReadIn,
             hist_samples_table: "metric_hist_samples",
             built: BuiltLeaves::of([window.0].into_iter()),
             others: vec![],
@@ -10313,6 +10312,8 @@ fn t1_render(
         op: OverGroup::Fold(RangeAggOp::Sum),
         steps: &pulsus_read::metrics::grouped::ScalarSteps::NONE,
         hist_parts: Some(&parts.join(" OR ")),
+        on_histogram: OnHistogram::ReadIn,
+        sent: true,
     })
 }
 

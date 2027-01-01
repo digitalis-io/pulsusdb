@@ -12,13 +12,13 @@ use super::grouped::{
     RangePush, ScalarSteps,
 };
 use super::labels::MetricGroups;
-use super::pair_table::{NumberedSide, PairTable, SideRule};
-use super::promql_compare::{CompareShape, CompareTable, refusal};
+use super::pair_table::{PairTable, SideRule};
+use super::promql_compare::{Argument, ArgumentSeries, CompareShape, CompareTable, refusal};
 use super::render::names::TableName;
 use super::render::stages::PairSql;
 use super::render::{Statement, Then};
 use super::series::{ByIndex, SelectorSeries, Taken};
-use super::series_table::{NodeSeries, SeriesTable, Wanted};
+use super::series_table::{NodeSeries, Numbered, SeriesTable, Wanted};
 use super::stage::{NodeDecline, PushShape, Refused, Stage, Verdict};
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
@@ -42,14 +42,7 @@ impl Candidates {
 
     /// What the series of `id` are numbered for, where a node reads it.
     pub(super) fn wanted(&self, id: SelectorId) -> Option<Wanted<'_>> {
-        match &self.owner(id)?.kind {
-            Stage::Fold(shape) => Some(Wanted::Group(shape)),
-            Stage::Join(join) => {
-                let at = join.inputs.iter().position(|input| input.selector == id)?;
-                Some(Wanted::Side(SideRule::of(join)(at)))
-            }
-            Stage::Compare(_) => Some(Wanted::Side(SideRule::whole())),
-        }
+        wanted_by(&self.owner(id)?.kind, id)
     }
 
     /// The accepted nodes, in verdict (written) order.
@@ -60,12 +53,9 @@ impl Candidates {
     }
 
     /// The accepted nodes over several selectors, in the same order.
-    pub(super) fn joins(&self) -> impl Iterator<Item = (&PushShape, Several<'_>)> {
-        self.nodes().filter_map(|node| match &node.kind {
-            Stage::Join(shape) => Some((node, Several::Pair(shape))),
-            Stage::Compare(shape) => Some((node, Several::Compare(shape))),
-            Stage::Fold(_) => None,
-        })
+    pub(super) fn joins(&self) -> impl Iterator<Item = &PushShape> {
+        self.nodes()
+            .filter(|node| !matches!(node.kind, Stage::Fold(_)))
     }
 
     /// What the query of `plan` is refused with: a comparison that is
@@ -103,6 +93,25 @@ impl Candidates {
     }
 }
 
+/// What the series of `id`, a selector of `stage`, are numbered for; `None`
+/// where it reads no such selector.
+fn wanted_by(stage: &Stage, id: SelectorId) -> Option<Wanted<'_>> {
+    let at = || stage.inputs().iter().position(|leaf| leaf.selector == id);
+    match stage {
+        Stage::Fold(shape) => at().map(|_| Wanted::Group(shape)),
+        Stage::Join(join) => at().map(|at| Wanted::Side(SideRule::of(join)(at))),
+        Stage::Compare(compare) => compare
+            .arguments
+            .iter()
+            .find_map(|argument| match argument {
+                Argument::Leaf(leaf, _) => {
+                    (leaf.selector == id).then(|| Wanted::Side(SideRule::whole()))
+                }
+                Argument::Results(stage, _) => wanted_by(stage, id),
+            }),
+    }
+}
+
 /// Issue #989 step 9b-4: the candidate at `self_pos` in the plan: what a
 /// staged node, or a kept one, names its candidate by.
 pub(super) fn node_at<'c>(
@@ -128,40 +137,9 @@ pub(super) enum FoldShape<'n> {
     Compare(&'n CompareShape),
 }
 
-/// What a node over several selectors works out.
-#[derive(Clone, Copy)]
-pub(super) enum Several<'n> {
-    Pair(&'n JoinShape),
-    Compare(&'n CompareShape),
-}
-
-impl Several<'_> {
-    /// The series of its `sides`, in written order, each read by the leaf
-    /// `leaf_of` tells: matched, or compared.
-    fn series(self, sides: Vec<NumberedSide>, leaf_of: &[usize]) -> NodeSeries {
-        match self {
-            Several::Pair(join) => NodeSeries::Pair(PairTable::of(join, sides, leaf_of)),
-            Several::Compare(_) => {
-                let one_read = leaf_of.iter().all(|leaf| *leaf == 0);
-                let sides = sides.try_into().expect("an argument each");
-                NodeSeries::Compare(Box::new(CompareTable::of(sides, one_read)))
-            }
-        }
-    }
-}
-
-impl<'n> From<Several<'n>> for FoldShape<'n> {
-    fn from(several: Several<'n>) -> Self {
-        match several {
-            Several::Pair(join) => FoldShape::Pair(join),
-            Several::Compare(compare) => FoldShape::Compare(compare),
-        }
-    }
-}
-
 impl<'n> FoldShape<'n> {
-    pub(super) fn of(node: &'n PushShape) -> Self {
-        match &node.kind {
+    pub(super) fn of(stage: &'n Stage) -> Self {
+        match stage {
             Stage::Fold(shape) => FoldShape::One(shape),
             Stage::Join(join) => FoldShape::Pair(join),
             Stage::Compare(compare) => FoldShape::Compare(compare),
@@ -204,8 +182,8 @@ impl<'n> FoldShape<'n> {
             FoldShape::One(shape) => vec![spec_of(&shape.leaf)],
             FoldShape::Pair(join) => join.inputs.iter().map(spec_of).collect(),
             FoldShape::Compare(compare) => {
-                let arguments = compare.arguments.iter();
-                arguments.map(|argument| spec_of(&argument.leaf)).collect()
+                let inputs = compare.arguments.iter().flat_map(Argument::inputs);
+                inputs.map(spec_of).collect()
             }
         }
     }
@@ -252,11 +230,20 @@ impl<'n> FoldShape<'n> {
         }
     }
 
-    /// Where a note about values no share can be taken of points.
-    pub(super) fn shares_at(self) -> Option<usize> {
+    /// The comparison it is, if it is one.
+    pub(super) fn compared(self) -> Option<&'n CompareShape> {
         match self {
             FoldShape::One(_) | FoldShape::Pair(_) => None,
-            FoldShape::Compare(compare) => Some(compare.self_pos),
+            FoldShape::Compare(compare) => Some(compare),
+        }
+    }
+
+    /// What it is refused with for its `series`: `None` for an aggregate,
+    /// whose selectors are read in then.
+    pub(super) fn refused_over(self, series: &NodeSeries) -> Option<PromqlError> {
+        match series {
+            NodeSeries::One(_) | NodeSeries::Pair(_) => None,
+            NodeSeries::Compare(table) => self.compared()?.refused_over(table),
         }
     }
 
@@ -309,14 +296,140 @@ pub(super) struct FoldNode<'n> {
     pub sides: Vec<(SelectorId, NodeLeaf)>,
 }
 
-impl FoldNode<'_> {
-    /// The leaves its statement reads, each with the table of its series. Two
-    /// selectors read alike are one.
-    pub(super) fn leaves(&self) -> impl Iterator<Item = (TableName, usize, &NodeLeaf)> {
-        (0..self.series.leaves()).map(|leaf| {
-            let input = self.series.read_by(leaf);
-            (TableName::of_side(leaf), input, &self.sides[input].1)
+/// What a node reads, or an aggregation that is an argument of it.
+pub(super) struct NodeReads<'f, 'n> {
+    pub shape: FoldShape<'n>,
+    pub series: &'f NodeSeries,
+    /// The node's sides, and the place of its own first among them.
+    sides: &'f [(SelectorId, NodeLeaf)],
+    from: usize,
+    argument: Option<usize>,
+}
+
+/// One read of a selector: the table of its series, its place among the node's
+/// inputs, and where it is read.
+pub(super) struct LeafRead<'f> {
+    pub table: TableName,
+    pub input: usize,
+    pub leaf: &'f NodeLeaf,
+}
+
+/// One read of a node: a selector's, or the aggregation an argument is, whose
+/// results are of the series of the table named.
+pub(super) enum NodeRead<'f, 'n> {
+    Leaf(LeafRead<'f>),
+    Results(TableName, NodeReads<'f, 'n>),
+}
+
+impl<'f, 'n> NodeReads<'f, 'n> {
+    /// Each of its statement's reads. Two inputs read alike are one.
+    pub(super) fn each(&self) -> impl Iterator<Item = NodeRead<'f, 'n>> {
+        (0..self.series.leaves()).map(|leaf| self.read(leaf))
+    }
+
+    /// Those of a selector.
+    pub(super) fn leaves(&self) -> impl Iterator<Item = LeafRead<'f>> {
+        self.each().filter_map(|read| match read {
+            NodeRead::Leaf(leaf) => Some(leaf),
+            NodeRead::Results(..) => None,
         })
+    }
+
+    fn read(&self, leaf: usize) -> NodeRead<'f, 'n> {
+        let given = self.series.read_by(leaf);
+        let (input, results) = match (self.shape, self.series) {
+            (FoldShape::Compare(compare), NodeSeries::Compare(table)) => {
+                let before = compare.arguments[..given].iter();
+                let input = before.map(|argument| argument.inputs().len()).sum();
+                let results = compare.arguments[given].results();
+                (input, results.zip(table.results(leaf)))
+            }
+            _ => (given, None),
+        };
+        let input = self.from + input;
+        if let Some((stage, series)) = results {
+            let reads = NodeReads {
+                shape: FoldShape::of(stage),
+                series,
+                sides: self.sides,
+                from: input,
+                argument: Some(leaf),
+            };
+            return NodeRead::Results(TableName::of_side(leaf), reads);
+        }
+        let table = match self.argument {
+            Some(argument) => TableName::of_argument(argument, leaf),
+            None => TableName::of_side(leaf),
+        };
+        NodeRead::Leaf(LeafRead {
+            table,
+            input,
+            leaf: &self.sides[input].1,
+        })
+    }
+}
+
+/// The series `stage` works on, of its inputs' `series` in written order:
+/// matched, grouped or compared. `alike` tells whether two inputs, by their
+/// places from `from`, are read alike.
+fn series_of(
+    stage: &Stage,
+    mut series: Vec<Numbered>,
+    from: usize,
+    alike: &dyn Fn(usize, usize) -> bool,
+) -> NodeSeries {
+    match stage {
+        Stage::Fold(_) => match series.pop() {
+            Some(Numbered::Group(table)) => NodeSeries::One(table),
+            _ => unreachable!("an aggregate's series are grouped"),
+        },
+        Stage::Join(join) => {
+            let (mut leaf_of, mut reads) = (Vec::with_capacity(series.len()), 0);
+            for at in 0..series.len() {
+                let same = (0..at).find(|before| alike(from + before, from + at));
+                leaf_of.push(same.map_or(reads, |before| leaf_of[before]));
+                reads += usize::from(same.is_none());
+            }
+            let sides = series.into_iter().map(Numbered::into_side).collect();
+            NodeSeries::Pair(PairTable::of(join, sides, &leaf_of))
+        }
+        Stage::Compare(compare) => {
+            let inputs = compare.arguments[0].inputs().len();
+            // Two selectors' series are compared one by one, and can differ.
+            let one_read = compare.one_read(|first, second| {
+                let results = compare.arguments[0].results().is_some();
+                alike(from + first, from + second) && (!results || series[first] == series[second])
+            });
+            let second = series.split_off(inputs);
+            let of_argument = |argument: &Argument, mut series: Vec<Numbered>, from| match argument
+            {
+                Argument::Leaf(..) => {
+                    let side = series.pop().expect("a selector's series");
+                    ArgumentSeries::Selector(side.into_side())
+                }
+                Argument::Results(stage, _) => {
+                    ArgumentSeries::Results(series_of(stage, series, from, alike))
+                }
+            };
+            let sides = [
+                of_argument(&compare.arguments[0], series, from),
+                of_argument(&compare.arguments[1], second, from + inputs),
+            ];
+            NodeSeries::Compare(Box::new(CompareTable::of(sides, one_read)))
+        }
+    }
+}
+
+impl<'n> FoldNode<'n> {
+    /// What its statement reads.
+    pub(super) fn reads(&self) -> NodeReads<'_, 'n> {
+        NodeReads {
+            shape: self.shape,
+            series: &self.series,
+            sides: &self.sides,
+            from: 0,
+            argument: None,
+        }
     }
 
     /// The window the native histograms of `leaf`'s series are counted over,
@@ -335,7 +448,7 @@ impl<'n> NodePlan<'n> {
         table: SeriesTable,
         leaf: NodeLeaf,
     ) -> Self {
-        let shape = FoldShape::of(node);
+        let shape = FoldShape::of(&node.kind);
         let found = table.len();
         let series = Arc::new(NodeSeries::One(table));
         Self::fold(node, shape, series, found, vec![(selector, leaf)])
@@ -344,32 +457,22 @@ impl<'n> NodePlan<'n> {
     /// A node over several selectors, its `sides` in written order: the one
     /// place their series are matched, and the one that says whether one read
     /// gives two of them.
-    pub(super) fn pair(node: &'n PushShape, several: Several<'n>, sides: Vec<PushSide>) -> Self {
-        let specs = FoldShape::from(several).specs();
-        let (mut leaf_of, mut reads) = (Vec::with_capacity(sides.len()), 0);
-        for (at, side) in sides.iter().enumerate() {
-            let alike = |before: &usize| {
-                specs[*before] == specs[at] && sides[*before].leaf.reads_as(&side.leaf)
-            };
-            leaf_of.push(match (0..at).find(alike) {
-                Some(before) => leaf_of[before],
-                None => {
-                    reads += 1;
-                    reads - 1
-                }
-            });
-        }
+    pub(super) fn several(node: &'n PushShape, sides: Vec<PushSide>) -> Self {
+        let shape = FoldShape::of(&node.kind);
+        let specs = shape.specs();
         let found = sides.iter().map(|side| side.series.len()).sum();
         let mut leaves = Vec::with_capacity(sides.len());
-        let series = sides
-            .into_iter()
-            .map(|side| {
-                leaves.push((side.selector, side.leaf));
-                side.series
-            })
-            .collect();
-        let series = Arc::new(several.series(series, &leaf_of));
-        Self::fold(node, several.into(), series, found, leaves)
+        // Collected, they would keep the room of `sides`.
+        let mut series = Vec::with_capacity(sides.len());
+        for side in sides {
+            leaves.push((side.selector, side.leaf));
+            series.push(side.series);
+        }
+        let alike = |first: usize, second: usize| {
+            specs[first] == specs[second] && leaves[first].1.reads_as(&leaves[second].1)
+        };
+        let series = Arc::new(series_of(&node.kind, series, 0, &alike));
+        Self::fold(node, shape, series, found, leaves)
     }
 
     /// Issue #989 step P9: a node read again, its series the numbers they

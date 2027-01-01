@@ -1134,6 +1134,15 @@ fn math_fn_name(func: MathFn) -> &'static str {
     }
 }
 
+/// The operator between two vectors that `node` is, as the query has it.
+pub(super) fn operator_of(node: &PlanExpr) -> Option<&'static str> {
+    match node {
+        PlanExpr::Binary { op, .. } => Some(op.item_type_str()),
+        PlanExpr::SetOp { op, .. } => Some(set_op_name(*op)),
+        _ => None,
+    }
+}
+
 /// What `node` is called in a refusal: a function or an aggregation by its
 /// name, an operator as the query has it. **No `_` arm.**
 pub(super) fn spelled(node: &PlanExpr) -> String {
