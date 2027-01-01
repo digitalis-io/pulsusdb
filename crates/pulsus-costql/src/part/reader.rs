@@ -6,11 +6,12 @@ use std::fs::File;
 use bytes::Bytes;
 
 use super::cell::{Cells, Value};
-use super::check::{Check, Faults};
-use super::columns::{NEEDED, targets};
+use super::check::{Check, Faults, LineChecks, missing_columns};
+use super::columns::targets;
 use super::encode::Encoder;
-use super::line::{CURRENCY, Delivered, Maker, Stored, Totals, digest, write_line};
+use super::line::{CURRENCY, Delivered, Maker, Stored, digest, write_line};
 use super::pages::Opened;
+use crate::delivery::totals::Totals;
 use crate::focus::Version;
 use crate::source::{Manifest, ResourceId, RowClass};
 
@@ -33,6 +34,10 @@ pub struct Plan {
     pub focus_version: Version,
     pub unsupplied: Vec<RowClass>,
     pub resource_id: Option<ResourceId>,
+    /// The conditions of FOCUS that the source declares.
+    pub conditions: Vec<String>,
+    /// The billing accounts whose lines the source may send.
+    pub account_scope: Vec<String>,
     /// The ordinal of its first line, and how many lines it has to have.
     pub first_row: u64,
     pub row_count: u64,
@@ -47,6 +52,7 @@ impl Plan {
             focus_version: manifest.focus_version,
             unsupplied: manifest.unsupplied.clone(),
             resource_id: manifest.resource_id.clone(),
+            conditions: manifest.conditions.clone(),
             ..self
         }
     }
@@ -96,12 +102,13 @@ pub fn read_part(
     let mut totals = Totals::default();
     match Opened::of(file) {
         Ok(opened) => {
+            let columns = opened.schema().root_schema().get_fields();
+            let sent = columns.iter().map(|column| column.name()).collect();
+            let targets = targets(opened.schema(), plan.focus_version, &mut faults);
+            missing_columns(&sent, plan, &mut faults);
             let mut part = Part {
-                maker: Maker::new(
-                    targets(opened.schema(), plan.focus_version, &mut faults),
-                    &plan.unsupplied,
-                    plan.resource_id.as_ref(),
-                ),
+                checks: LineChecks::new(plan, &targets),
+                maker: Maker::new(targets, &plan.unsupplied, plan.resource_id.as_ref()),
                 encoder: Encoder::new(&plan.tenant, &plan.source_id, plan.batch_id),
                 plan,
                 faults,
@@ -130,6 +137,7 @@ pub fn read_part(
 /// A part under way.
 struct Part<'a> {
     plan: &'a Plan,
+    checks: LineChecks,
     maker: Maker,
     encoder: Encoder,
     faults: Faults,
@@ -187,26 +195,27 @@ impl Part<'_> {
                 return self.unreadable(Check::Format, sink);
             };
             let mut line: Vec<Option<Value<'_>>> = Vec::with_capacity(cells.len());
+            let mut not_kept: Vec<&str> = Vec::new();
             let mut stored = Stored::default();
             for i in 0..batch.num_rows() {
                 let row_ordinal = self.plan.first_row + self.row_count;
                 line.clear();
+                not_kept.clear();
                 let had_faults = !self.faults.is_empty();
                 for (cells, target) in cells.iter().zip(self.maker.targets()) {
-                    let value = match cells.value(i) {
-                        Ok(None) if NEEDED.contains(&target.name.as_str()) => Err(Check::NotNull),
-                        value => value,
-                    };
-                    match value {
+                    match cells.value(i) {
                         Ok(value) => line.push(value),
                         Err(Check::Format) => return self.unreadable(Check::Format, sink),
                         Err(check) => {
                             line.push(None);
+                            not_kept.push(&target.name);
                             self.faults.of_line(row_ordinal, &target.name, check);
                         }
                     }
                 }
                 self.row_count += 1;
+                self.checks
+                    .of_line(row_ordinal, &line, &not_kept, &mut self.faults);
                 if let Err(column) = add(&self.maker, &line, &mut self.totals) {
                     self.faults.of_line(row_ordinal, column, Check::TooLarge);
                 }
@@ -304,7 +313,7 @@ mod tests {
     use parquet::file::properties::{WriterProperties, WriterVersion};
 
     use super::super::testing::{
-        Taken, Written, file_with, lines_with, named, needed, plan, read, texts,
+        Taken, Written, bill, bytes_file, lines_with, named, plan, read, texts,
     };
     use super::*;
 
@@ -365,21 +374,17 @@ mod tests {
             .map(|line| format!("projects/production/instances/a-long-common-name-{line:07}"))
             .collect();
         let names: Vec<Option<&str>> = names.iter().map(|name| Some(name.as_str())).collect();
-        let columns = [
-            needed(lines),
-            vec![
-                (
-                    "fixed_len_byte_array(16) BilledCost (DECIMAL(38,12))",
-                    Written::Fixed(numbers.collect()),
-                ),
-                ("binary ResourceId (STRING)", texts(&names)),
-            ],
-        ]
-        .concat();
+        let bill = bill(lines).with_declared(&[
+            (
+                "fixed_len_byte_array(16) BilledCost (DECIMAL(38,12))",
+                Written::Fixed(numbers.collect()),
+            ),
+            ("binary ResourceId (STRING)", texts(&names)),
+        ]);
         let read_of = |version| {
             let properties = WriterProperties::builder().set_writer_version(version);
-            let (summary, taken) =
-                read(file_with(&columns, properties.build()), &plan(lines as u64));
+            let file = bytes_file(&bill.parquet_with(properties.build()));
+            let (summary, taken) = read(file, &plan(lines as u64));
             assert_eq!(named(&summary.faults), [""; 0], "{version:?}");
             assert_eq!(summary.row_count, lines as u64);
             (summary.totals, taken)

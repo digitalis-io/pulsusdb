@@ -11,7 +11,9 @@ use pulsus_config::{COST_PART_MAX_BYTES, COST_READERS, Config};
 use pulsus_costql::bill;
 use pulsus_costql::catalogue::newest_manifest;
 use pulsus_costql::delivery::answer::{ReceivePart, receive_part};
-use pulsus_costql::delivery::catalogue::{NO_BATCH, PartRow, Uuid, part_key};
+use pulsus_costql::delivery::catalogue::{
+    Attempt, NO_BATCH, PartRow, Uuid, part_standing, uuid_text,
+};
 use pulsus_costql::delivery::{Delivery, ImportId, PartRows};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::part::encode::LINE_TABLE;
@@ -86,7 +88,8 @@ impl Destination {
 pub struct ArrivingPart {
     pub tenant: String,
     pub id: ImportId,
-    pub source_id: String,
+    /// The import it is for, as it stood when its request began.
+    pub attempt: Attempt,
     pub delivery: Delivery,
     pub part: u64,
     pub rows: PartRows,
@@ -159,20 +162,22 @@ impl Intake {
             |held: Option<&str>| receive_part(sent.part, &sent.sha256, &spooled.sha256, held);
         // A body that is not as it was sent is no part, held or not.
         stands(None)?;
-        let key = part_key(&sent.tenant, &sent.id, sent.part);
-        let held = claim::standing::<PartRow>(&to.client, &to.tables, &key).await?;
-        let held = held.map(|stands| stands.standing.0);
+        let Destination { client, tables, .. } = to;
+        let ArrivingPart { tenant, id, .. } = &sent;
+        let held = part_standing(client, tables, tenant, id, &sent.attempt, sent.part).await?;
         if stands(held.as_deref())? == ReceivePart::Held {
             return Ok(());
         }
         let manifest = manifest_of(to, &sent).await?;
         let plan = Plan {
             tenant: sent.tenant.clone(),
-            source_id: sent.source_id.clone(),
+            source_id: sent.attempt.import.source_id.clone(),
             batch_id: sent.batch_id,
             focus_version: manifest.focus_version,
             unsupplied: manifest.unsupplied,
             resource_id: manifest.resource_id,
+            conditions: manifest.conditions,
+            account_scope: sent.attempt.import.account_scope.clone(),
             first_row: sent.rows.first,
             row_count: sent.rows.count,
             stores_lines: sent.delivery.validates.is_none(),
@@ -193,7 +198,7 @@ impl Intake {
         tracing::info!(
             import = %sent.id,
             part = sent.part,
-            batch = %Batch(row.batch_id),
+            batch = %uuid_text(row.batch_id),
             lines = row.row_count,
             bytes,
             took_ms = began.elapsed().as_millis() as u64,
@@ -216,7 +221,7 @@ async fn manifest_of(to: &Destination, sent: &ArrivingPart) -> Result<Manifest, 
         &to.client,
         &to.tables,
         &sent.tenant,
-        &sent.source_id,
+        &sent.attempt.import.source_id,
         version,
     )
     .await?;
@@ -260,27 +265,10 @@ pub(super) fn now() -> Duration {
         .unwrap_or_default()
 }
 
-/// A batch as ClickHouse writes its UUID.
-struct Batch(Uuid);
-
-impl std::fmt::Display for Batch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Batch((upper, lower)) = self;
-        write!(
-            f,
-            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-            upper >> 32,
-            upper >> 16 & 0xFFFF,
-            upper & 0xFFFF,
-            lower >> 48,
-            lower & 0xFFFF_FFFF_FFFF
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::body::Bytes;
+    use pulsus_costql::delivery::catalogue::Import;
 
     use super::*;
 
@@ -307,7 +295,18 @@ mod tests {
         ArrivingPart {
             tenant: tenant.to_owned(),
             id: ImportId::parse(&id).expect("an import's ID"),
-            source_id: "gcp-main".to_owned(),
+            attempt: Attempt {
+                attempt: 1,
+                import: Import {
+                    source_id: "gcp-main".to_owned(),
+                    content_hash: delivery.content_hash.clone(),
+                    content: String::new(),
+                    quarantine_reason: String::new(),
+                    account_scope: vec!["A".to_owned()],
+                    created_at: 0,
+                },
+                steps: Vec::new(),
+            },
             rows: delivery.rows_of(1).expect("the part"),
             delivery,
             part: 1,

@@ -99,6 +99,7 @@ const COST_PATHS: &[&str] = &[
     "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
     "/api/v1/cost/sources/{source_id}/imports",
     "/api/v1/cost/imports/{import_id}",
+    "/api/v1/cost/imports/{import_id}/commit",
 ];
 
 /// The one cost path without a request deadline: a part of a bill may take

@@ -25,8 +25,10 @@ use pulsus_write::ingest::costql::places::Places;
 use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake, Limits};
 use serde_json::json;
 
-use costql::{PUSH5, Reply, Server, delivery, lines_file, run, source, texts, view, with};
-use costql_cluster::{CLUSTER, Cluster, Reachable, TENANT};
+use costql::{
+    PUSH5, Reply, Server, delivery, import_of, lines_file, run, source, texts, view, with,
+};
+use costql_cluster::{CLUSTER, Cluster, Reachable, TENANT, all_of, assert_unknown, rows_on_each};
 
 const LINES: &str = "focus_rows_CostAndUsage";
 const SUFFIX: &str = "_spread";
@@ -56,15 +58,6 @@ async fn batch_on(client: &ChClient, shards: (u8, u8)) -> (Uuid, String) {
     (((number >> 64) as u64, number as u64), text)
 }
 
-fn import_of(reply: &Reply, status: u16) -> String {
-    assert_eq!(reply.status, status, "{}", reply.body);
-    let body: serde_json::Value = serde_json::from_str(&reply.body).expect("a JSON answer");
-    body["import_id"]
-        .as_str()
-        .expect("an import's ID")
-        .to_owned()
-}
-
 /// Two requests at the same moment; their statuses in order.
 fn at_once(one: impl FnOnce() -> Reply + Send, other: impl FnOnce() -> Reply + Send) -> [u16; 2] {
     let together = Barrier::new(2);
@@ -79,48 +72,6 @@ fn at_once(one: impl FnOnce() -> Reply + Send, other: impl FnOnce() -> Reply + S
     });
     statuses.sort_unstable();
     statuses
-}
-
-/// The answers of `requests`, sent side by side.
-fn all_of<const REQUESTS: usize>(
-    requests: [&(dyn Fn() -> Reply + Sync); REQUESTS],
-) -> [Reply; REQUESTS] {
-    std::thread::scope(|scope| {
-        requests
-            .map(|request| scope.spawn(request))
-            .map(|waits| waits.join().expect("a request"))
-    })
-}
-
-/// Of each of them: 503, and no word of what only some servers know.
-fn assert_unknown<const REQUESTS: usize>(
-    ctx: &str,
-    requests: [&(dyn Fn() -> Reply + Sync); REQUESTS],
-) {
-    for (i, reply) in all_of(requests).into_iter().enumerate() {
-        assert_eq!(reply.status, 503, "{ctx}, {i}: {}", reply.body);
-        assert!(
-            !reply.body.contains("expired"),
-            "{ctx}, {i}: {}",
-            reply.body
-        );
-        assert!(reply.body.ends_with(r#"send it again"}"#), "{}", reply.body);
-    }
-}
-
-/// How many rows `table` has under `import`, on each server.
-async fn rows_on_each(cluster: &Cluster, table: &str, tenant: &str, import: &str) -> [String; 3] {
-    let (identity, _) = import.split_once('-').expect("an import's ID");
-    let sql = format!(
-        "SELECT toString(count()) AS s FROM {}.{table} \
-         WHERE tenant_id = '{tenant}' AND identity = '{identity}'",
-        cluster.database
-    );
-    [
-        texts(&cluster.node_a.client, &sql).await.concat(),
-        texts(&cluster.node_b.client, &sql).await.concat(),
-        texts(&cluster.node_c.client, &sql).await.concat(),
-    ]
 }
 
 /// The lines under the batches that `import`'s parts name, over both shards.
@@ -163,12 +114,12 @@ impl Direct<'_> {
         let to = Destination::new(client, tables, Some(SUFFIX));
         let id = ImportId::parse(import).expect("an import's ID");
         let attempts = import_attempts(&to.client, &to.tables, TENANT, &id.identity).await?;
-        let attempt = &attempts.last().expect("the import").import;
-        let delivery = bill::delivery(attempt.content.as_bytes()).expect("the delivery");
+        let attempt = attempts.last().expect("the import").clone();
+        let delivery = bill::delivery(attempt.import.content.as_bytes()).expect("the delivery");
         let arriving = ArrivingPart {
             tenant: TENANT.to_owned(),
             id,
-            source_id: attempt.source_id.clone(),
+            attempt,
             rows: delivery.rows_of(1).expect("the part"),
             delivery,
             part: 1,
@@ -301,7 +252,7 @@ async fn rows_that_one_server_lacks(cluster: &Cluster, servers: &[Server; 3]) {
         &cluster.node_a.client,
         &format!(
             "INSERT INTO {}.cost_imports SELECT '{TENANT}', '{identity}', 1, 'gcp-main', \
-             '{hash}', '{content}', '', false, toDateTime64('2020-01-01 00:00:00', 3, 'UTC'), 1",
+             '{hash}', '{content}', '', false, ['A'], toDateTime64('2020-01-01 00:00:00', 3, 'UTC'), 1",
             cluster.database
         ),
     )

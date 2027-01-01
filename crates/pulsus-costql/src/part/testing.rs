@@ -3,20 +3,13 @@
 use std::fs::File;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use parquet::basic::Compression;
-use parquet::data_type::{
-    ByteArray, ByteArrayType, DoubleType, FixedLenByteArray, FixedLenByteArrayType, Int64Type,
-};
 use parquet::file::metadata::{
     FileMetaData, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
 };
 use parquet::file::properties::WriterProperties;
-use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::parser::parse_message_type;
 
 use super::cell::Cells;
 use super::check::Faults;
@@ -24,106 +17,43 @@ use super::columns::{Target, targets};
 use super::line::Delivered;
 use super::pages::Opened;
 use super::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
+pub(super) use crate::bill_lines::{
+    ACCOUNT, BillLines, CHARGED, Column, NOVEMBER, Written, parquet_of, texts, times,
+};
 use crate::focus::Version;
-
-/// 1 November 2026 and 15 November 2026, 10:00.
-pub(super) const NOVEMBER: i64 = 1_793_491_200;
-pub(super) const CHARGED: i64 = 1_794_736_800;
-
-/// The values of one column; `None` is a null.
-#[derive(Clone)]
-pub(super) enum Written {
-    Text(Vec<Option<Vec<u8>>>),
-    Fixed(Vec<Option<Vec<u8>>>),
-    Int64(Vec<Option<i64>>),
-    Double(Vec<Option<f64>>),
-}
-
-pub(super) fn texts(values: &[Option<&str>]) -> Written {
-    Written::Text(
-        values
-            .iter()
-            .map(|text| text.map(|text| text.as_bytes().to_vec()))
-            .collect(),
-    )
-}
-
-/// A column as a Parquet message declares it, without its repetition.
-pub(super) type Column<'a> = (&'a str, Written);
 
 /// A file of these columns, all optional.
 pub(super) fn file(columns: &[Column<'_>]) -> File {
     file_with(columns, WriterProperties::builder().build())
 }
 
-pub(super) fn compressed(columns: &[Column<'_>], compression: Compression) -> File {
-    let properties = WriterProperties::builder().set_compression(compression);
-    file_with(columns, properties.build())
-}
-
 pub(super) fn file_with(columns: &[Column<'_>], properties: WriterProperties) -> File {
-    let fields: Vec<String> = columns
-        .iter()
-        .map(|(declared, _)| match declared.strip_prefix("repeated ") {
-            Some(declared) => format!("repeated {declared};"),
-            None => format!("optional {declared};"),
-        })
-        .collect();
-    let schema = parse_message_type(&format!("message part {{ {} }}", fields.join(" ")))
-        .expect("the columns are declared as Parquet declares them");
-    let mut file = temporary();
-    let mut writer = SerializedFileWriter::new(&mut file, Arc::new(schema), Arc::new(properties))
-        .expect("a writer");
-    let mut group = writer.next_row_group().expect("a row group");
-    for (declared, written) in columns {
-        let mut column = group.next_column().expect("no error").expect("a column");
-        macro_rules! write {
-            ($type:ty, $values:expr, $of:expr) => {{
-                let levels: Vec<i16> = $values.iter().map(|one| one.is_some().into()).collect();
-                let values: Vec<_> = $values.iter().flatten().map($of).collect();
-                let repeats = vec![0; levels.len()];
-                let repeats = declared.starts_with("repeated ").then_some(&repeats[..]);
-                column
-                    .typed::<$type>()
-                    .write_batch(&values, Some(&levels), repeats)
-                    .expect("the values are written");
-            }};
-        }
-        match written {
-            Written::Text(values) => {
-                write!(ByteArrayType, values, |text| ByteArray::from(text.clone()))
-            }
-            Written::Fixed(values) => write!(FixedLenByteArrayType, values, |bytes| {
-                FixedLenByteArray::from(bytes.clone())
-            }),
-            Written::Int64(values) => write!(Int64Type, values, |number| *number),
-            Written::Double(values) => write!(DoubleType, values, |number| *number),
-        }
-        column.close().expect("the column ends");
-    }
-    group.close().expect("the row group ends");
-    writer.close().expect("the file ends");
-    file.rewind().expect("the file is read from its start");
-    file
+    bytes_file(&parquet_of(columns, properties))
 }
 
-/// The two columns every line has to have, for `lines` lines.
+/// A bill of FOCUS 1.5.
+pub(super) fn bill(lines: usize) -> BillLines {
+    BillLines::new(Version::V1_5, lines)
+}
+
+/// Lines with every Mandatory column, and these columns in place of any of
+/// their names.
+pub(super) fn lines_with(lines: usize, columns: &[Column<'_>]) -> File {
+    bytes_file(&bill(lines).with_declared(columns).to_parquet())
+}
+
+/// The two columns every stored line has to have, for `lines` lines.
 pub(super) fn needed(lines: usize) -> Vec<Column<'static>> {
     vec![
         (
             "int64 BillingPeriodStart (TIMESTAMP(MICROS,true))",
-            Written::Int64(vec![Some(NOVEMBER * 1_000_000); lines]),
+            times(&vec![Some(NOVEMBER); lines]),
         ),
         (
             "int64 ChargePeriodStart (TIMESTAMP(MICROS,true))",
-            Written::Int64(vec![Some(CHARGED * 1_000_000); lines]),
+            times(&vec![Some(CHARGED); lines]),
         ),
     ]
-}
-
-/// A file of `needed` and these columns.
-pub(super) fn lines_with(lines: usize, columns: &[Column<'_>]) -> File {
-    file(&[needed(lines), columns.to_vec()].concat())
 }
 
 pub(super) fn bytes_file(bytes: &[u8]) -> File {
@@ -218,6 +148,8 @@ pub(super) fn plan(row_count: u64) -> Plan {
         focus_version: Version::V1_5,
         unsupplied: Vec::new(),
         resource_id: None,
+        conditions: Vec::new(),
+        account_scope: vec![ACCOUNT.to_owned()],
         first_row: 1,
         row_count,
         stores_lines: true,

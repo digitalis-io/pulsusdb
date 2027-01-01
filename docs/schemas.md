@@ -1331,6 +1331,7 @@ CREATE TABLE IF NOT EXISTS <db>.cost_imports
     content String CODEC(ZSTD(3)),
     quarantine_reason LowCardinality(String),
     validate_only Bool,
+    account_scope Array(String),
     created_at DateTime64(3, 'UTC'),
     claim_id UInt128
 )
@@ -1347,6 +1348,7 @@ CREATE TABLE IF NOT EXISTS <db>.cost_import_steps
     attempt UInt32,
     step_number UInt32,
     outcome LowCardinality(String),
+    failures Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
     happened_at DateTime64(3, 'UTC'),
     claim_id UInt128
 )
@@ -1484,7 +1486,8 @@ On a cluster the line table is a table of each shard, with a Distributed wrapper
 
 - An import is one attempt at a delivery. `identity` is the first 32 hex digits of the SHA-256 of the RFC 8785 array `["production", tenant, source_id, delivery_id]`; a validation's array names what it validates instead. The import's ID is `<identity>-<attempt>`.
 - `cost_imports`, `cost_import_steps` and `cost_import_parts` are claimed like the two tables above, with the tokens `<tenant>/<import>`, `<tenant>/<import>/step/<step_number>` and `<tenant>/<import>/part/<part>`. A token is kept 30 days, on a single server the last 1,000,000 of them: it is needed only by an insert whose request read "no row" before the row was there.
-- `quarantine_reason` is empty for an import that takes parts. Step 1 with the outcome `expired` ends an import that waited 60 days.
+- `quarantine_reason` is empty for an import that takes parts. `account_scope` is that of the source's registration: every line of the import names one of these billing accounts.
+- Step 1 is the commit, `committed`, or the end of an import that waited 60 days, `expired`. Step 2 is the verdict of the check, `validated` or `failed`, and its `failures` are those of the delivery as a whole; those of a line or a file stay with its part.
 - A part's row says what the part is and what is wrong with it. `totals` are the sums of `BilledCost` and `EffectiveCost` by `BillingCurrency`. A part with a fault has no totals and the all-zero `batch_id`, which no line has; `faults` holds the first 1,000, `faults_total` counts all.
-- `digests` holds 32 bytes a line, those of one insert, `first_row` being the `row_ordinal` of the first. A delivery's content hash is the SHA-256 of all its digests in order.
+- `digests` holds 32 bytes a line, those of one insert, `first_row` being the `row_ordinal` of the first. A check reads them from one server, which may not have copied all of them yet: they count when they follow one another without a gap to the part's last line. A delivery's content hash is the SHA-256 of all its digests in order.
 - A line is in the table as soon as it has arrived, and counts only when its `batch_id` is named. `extensions` holds the columns whose name begins `x_`, and `ProviderName` and `PublisherName` of the FOCUS versions that have them. `ListCost` and `ContractedCost` are NULL where the manifest's `unsupplied` says that the delivered value is none. `resource_key` is `ResourceId`, or an RFC 8785 array with what it is unique within.

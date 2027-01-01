@@ -1,7 +1,7 @@
 //! A line as the `INSERT` sends it: RowBinary, and the list of its columns.
 
 use super::cell::Value;
-use super::columns::{NEEDED, STORED_VERSION};
+use super::columns::STORED_VERSION;
 use super::line::Stored;
 use crate::focus::{self, Column, Dataset};
 
@@ -12,6 +12,9 @@ pub const LINE_TABLE: &str = "focus_rows_CostAndUsage";
 const FIRST: [&str; 4] = ["tenant_id", "source_id", "batch_id", "row_ordinal"];
 /// And after them.
 const LAST: [&str; 2] = ["extensions", "resource_key"];
+
+/// The columns without which no line can be stored.
+const NEEDED: [&str; 2] = ["BillingPeriodStart", "ChargePeriodStart"];
 
 fn specified() -> &'static [Column] {
     focus::columns(STORED_VERSION, Dataset::CostAndUsage)

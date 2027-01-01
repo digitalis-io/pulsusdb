@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::delivery::correction_style;
 use crate::fields::{
     Field, NOT_YET, Object, Place, Refusal, SentFields, check_fields, checked_body, in_order,
-    list_of_texts, optional, refused, required, text_of, true_or_false, whole_number,
+    list_of_texts, optional, refused, required, text_of, texts_of, true_or_false, whole_number,
 };
 use crate::focus::{self, Dataset, Kind, Version};
 
@@ -54,7 +54,7 @@ const MANIFEST: &[Field] = &[
     refused("financial_evidence", NOT_YET),
     refused("resources", NOT_YET),
     refused("features", NOT_YET),
-    refused("conditions", NOT_YET),
+    optional("conditions", conditions),
     refused("quantity_tiers", NOT_YET),
 ];
 
@@ -67,6 +67,8 @@ const UNSUPPLIED: &[Field] = &[
 #[derive(Debug, Clone, PartialEq)]
 pub struct Registration {
     pub source_id: String,
+    /// The billing accounts whose lines it may send.
+    pub account_scope: Vec<String>,
     /// The SHA-256 of the body's canonical form.
     pub sha256: String,
     pub fields: SentFields,
@@ -77,6 +79,7 @@ impl Registration {
         let (object, sha256) = checked_body(REGISTRATION, body)?;
         Ok(Registration {
             source_id: text_of(&object, "source_id"),
+            account_scope: texts_of(&object, "account_scope"),
             sha256,
             fields: in_order(REGISTRATION, &object),
         })
@@ -91,6 +94,8 @@ pub struct Manifest {
     pub unsupplied: Vec<RowClass>,
     /// How its resource identifiers are told apart, when it says so.
     pub resource_id: Option<ResourceId>,
+    /// The operating model conditions of FOCUS that it declares.
+    pub conditions: Vec<String>,
     /// How many texts a delivery's scope has, when it says so.
     pub scope_keys: Option<usize>,
     /// How many numbers a delivery's sequence has.
@@ -118,6 +123,7 @@ impl Manifest {
                 None => Vec::new(),
             },
             resource_id: object.get("resource_id").and_then(read_resource_id),
+            conditions: texts_of(&object, "conditions"),
             scope_keys: object
                 .get("scope_keys")
                 .and_then(Value::as_array)
@@ -135,6 +141,13 @@ impl Manifest {
 pub struct RowClass {
     pub column: String,
     pub rows: Vec<Vec<Condition>>,
+}
+
+impl RowClass {
+    /// Whether the provider writes an unknown value of its column so.
+    pub fn is_written_as(&self, unknown: Unknown) -> bool {
+        CAN_BE_UNSUPPLIED.contains(&(self.column.as_str(), unknown))
+    }
 }
 
 /// One condition on a line.
@@ -262,6 +275,34 @@ fn declared_version(body: &Object) -> Result<Version, Refusal> {
         .ok_or_else(|| Refusal::new("focus_version", "is required"))
 }
 
+/// The conditions a source declares, in the version whose files it sends.
+fn conditions(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let version = declared_version(place.body)?;
+    let has_conditions = |version| focus::conditions(version).next().is_some();
+    if !has_conditions(version) {
+        let with = Version::ALL
+            .iter()
+            .filter(|(version, _)| has_conditions(*version));
+        let with: Vec<&str> = with.map(|(_, name)| *name).collect();
+        return place.refuse(format!("only with focus_version {}", with.join(", ")));
+    }
+    let Some(declared) = list_of_texts(value) else {
+        return place.refuse("must be a list of condition IDs");
+    };
+    for (i, id) in declared.iter().enumerate() {
+        if focus::conditions(version).all(|known| known != id) {
+            return place.refuse(format!(
+                "{id} is not a condition of FOCUS {}",
+                version.name()
+            ));
+        }
+        if declared[..i].contains(id) {
+            return place.refuse(format!("{id} is named twice"));
+        }
+    }
+    Ok(())
+}
+
 /// The fields that can name a resource identifier's reach, widest first.
 const REACH: [&str; 4] = [
     "BillingAccountId",
@@ -312,13 +353,22 @@ fn read_reach(value: &Value) -> Option<Vec<String>> {
         .then_some(names)
 }
 
+/// How a provider writes that it does not know a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unknown {
+    /// As a 0, which is stored as no value.
+    Zero,
+    /// As a null.
+    Null,
+}
+
 /// The columns a provider can leave without a value on a class of lines.
-const CAN_BE_UNSUPPLIED: [&str; 5] = [
-    "ListCost",
-    "ContractedCost",
-    "ServiceName",
-    "ServiceProviderName",
-    "InvoiceIssuerName",
+const CAN_BE_UNSUPPLIED: [(&str, Unknown); 5] = [
+    ("ListCost", Unknown::Zero),
+    ("ContractedCost", Unknown::Zero),
+    ("ServiceName", Unknown::Null),
+    ("ServiceProviderName", Unknown::Null),
+    ("InvoiceIssuerName", Unknown::Null),
 ];
 
 fn unsupplied(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
@@ -352,9 +402,10 @@ fn read_unsupplied(value: &Value, place: &Place<'_>) -> Result<Vec<RowClass>, Re
 }
 
 fn unsupplied_column(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    let names = CAN_BE_UNSUPPLIED.map(|(name, _)| name);
     match value.as_str() {
-        Some(name) if CAN_BE_UNSUPPLIED.contains(&name) => Ok(()),
-        _ => place.refuse(format!("must be one of {}", CAN_BE_UNSUPPLIED.join(", "))),
+        Some(name) if names.contains(&name) => Ok(()),
+        _ => place.refuse(format!("must be one of {}", names.join(", "))),
     }
 }
 
@@ -805,7 +856,6 @@ mod tests {
             "financial_evidence",
             "resources",
             "features",
-            "conditions",
             "quantity_tiers",
         ] {
             manifests.push((name, json!({}), format!("{name}: not accepted yet")));
@@ -946,6 +996,47 @@ mod tests {
             assert_eq!(text(Manifest::parse(body.as_bytes())), answer);
         }
         assert!(text(Registration::parse(b"{")).starts_with("body: must be JSON: "));
+    }
+
+    /// T7 of the third part.
+    #[test]
+    fn a_manifest_has_these_fields() {
+        let must = "conditions: must be a list of condition IDs";
+        for (version, value, answer) in [
+            ("1.5", json!(["IncludesTags", "IncludesRegions"]), ACCEPTED),
+            ("1.5", json!([]), ACCEPTED),
+            (
+                "1.5",
+                json!(["IncludesTags", "IncludesMagic"]),
+                "conditions: IncludesMagic is not a condition of FOCUS 1.5",
+            ),
+            (
+                "1.5",
+                json!(["IncludesTags", "IncludesRegions", "IncludesTags"]),
+                "conditions: IncludesTags is named twice",
+            ),
+            ("1.5", json!({}), must),
+            ("1.5", json!("IncludesTags"), must),
+            ("1.5", json!([1]), must),
+            (
+                "1.4",
+                json!(["IncludesTags"]),
+                "conditions: only with focus_version 1.5",
+            ),
+        ] {
+            let mut body = manifest();
+            body["focus_version"] = json!(version);
+            let body = with(body, "conditions", &value);
+            assert_eq!(text(Manifest::parse(&body)), answer, "{version} {value}");
+        }
+        let declared = with(manifest(), "conditions", &json!(["IncludesTags"]));
+        let declared = Manifest::parse(&declared).expect("accepted");
+        assert_eq!(declared.conditions, ["IncludesTags"]);
+        let fields = serde_json::to_string(&declared.fields).expect("JSON");
+        assert!(fields.ends_with(r#","conditions":["IncludesTags"]}"#));
+        let registration = with(registration(), "account_scope", &json!(["A", "B"]));
+        let registration = Registration::parse(&registration).expect("accepted");
+        assert_eq!(registration.account_scope, ["A", "B"]);
     }
 
     /// What a reader of a parsed body is given.

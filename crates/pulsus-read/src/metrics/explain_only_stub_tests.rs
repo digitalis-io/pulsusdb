@@ -3517,12 +3517,14 @@ mod split_lookup {
     /// argument.
     #[tokio::test]
     async fn s3_10_name_less_series_are_held_as_the_base_holds_them() {
-        let lit = |k: u128| format!("'{}'", FP + 60_000 + k);
+        let lit = |series: u128| format!("'{}'", FP + 60_000 + series);
         let mut failures = Vec::new();
         for (case, meter) in nameless_cases() {
             let (got, sent) = phased(meter).await;
             eprintln!("S3-10 ({case}) {got:?}");
-            let holds = |s: &String, ks: &[u128]| ks.iter().all(|k| s.contains(&lit(*k)));
+            let holds = |text: &String, listed: &[u128]| {
+                listed.iter().all(|series| text.contains(&lit(*series)))
+            };
             let reached = match case {
                 "a" | "f" => sent.iter().any(|s| holds(s, &[0, 399])),
                 "b" => sent.iter().any(|s| holds(s, &[0])) && sent.iter().any(|s| holds(s, &[399])),
@@ -5722,23 +5724,26 @@ mod split_lookup {
     /// Issue #873: A and AS allocate one more, 707 bytes in all, A's peak is
     /// 128 higher and both hold 224 more after the loop: what a comparison
     /// tells of each argument.
+    /// Issue #873: a node's staged record is 8 bytes smaller and its rows'
+    /// reader 16 larger, for a comparison's two arguments: A and AS bytes +240,
+    /// live after the loop −32, in both tenants.
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             15_871,
-            25_856_700,
+            25_856_940,
             3_862_561,
             [320_550, 312_666, 3_862_561],
-            365_904,
+            365_872,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
             15_871,
-            25_856_742,
+            25_856_982,
             3_862_561,
             [320_550, 312_666, 3_862_561],
-            365_908,
+            365_876,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
@@ -5746,19 +5751,19 @@ mod split_lookup {
         want(
             None,
             26_601,
-            12_373_500,
+            12_373_740,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            334_204,
+            334_172,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
             26_601,
-            12_373_542,
+            12_373_782,
             2_290_006,
             [217_650, 209_766, 2_290_006],
-            334_208,
+            334_176,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -12257,9 +12262,10 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// that are not bucket ends.
                 #[test]
                 fn t9b5_2_many_level_nodes_hold_no_more() {
-                    let range = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
-                    let join =
-                        |k: usize| format!("sum(rate(m[12m]) / on(job) rate(n[12m])) * {}", k + 1);
+                    let range = |number: usize| format!("sum(rate(m[12m])) * {}", number + 1);
+                    let join = |number: usize| {
+                        format!("sum(rate(m[12m]) / on(job) rate(n[12m])) * {}", number + 1)
+                    };
                     let any = |node: usize| {
                         if node.is_multiple_of(2) {
                             range(node)
@@ -12637,10 +12643,11 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                 /// comparison tells of each argument.
                 #[test]
                 fn t9b7_2_no_outcome_holds_more() {
-                    let instant = |k: usize| format!("max by (job) (m) * {}", k + 1);
-                    let looked = |k: usize| format!("max by (job) ({{job=\"x\"}}) * {}", k + 1);
-                    let level = |k: usize| format!("sum(rate(m[12m])) * {}", k + 1);
-                    let range = |k: usize| format!("sum(rate(m[5m])) * {}", k + 1);
+                    let instant = |number: usize| format!("max by (job) (m) * {}", number + 1);
+                    let looked =
+                        |number: usize| format!("max by (job) ({{job=\"x\"}}) * {}", number + 1);
+                    let level = |number: usize| format!("sum(rate(m[12m])) * {}", number + 1);
+                    let range = |number: usize| format!("sum(rate(m[5m])) * {}", number + 1);
                     let join =
                         |k: usize| format!("sum(rate(m[5m]) / on(job) rate(n[5m])) * {}", k + 1);
                     let of = |count: usize, member: &dyn Fn(usize) -> String| {
@@ -14508,7 +14515,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             3,
-                            [129_457, 140_687],
+                            [129_457, 140_695],
                         ),
                         (
                             "a pair declined",
@@ -14518,7 +14525,7 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                             Some(12_000),
                             counted(),
                             4,
-                            [279_544, 287_422],
+                            [279_552, 287_430],
                         ),
                         (
                             "fan-out",

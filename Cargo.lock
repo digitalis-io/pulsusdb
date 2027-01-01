@@ -2115,6 +2115,7 @@ dependencies = [
  "arrow-schema",
  "bytes",
  "clickhouse",
+ "futures",
  "parquet",
  "pulsus-catalogue",
  "pulsus-clickhouse",

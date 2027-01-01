@@ -133,6 +133,7 @@ pub(crate) const ROUTE_TEMPLATES: &[&str] = &[
     "/api/traces/{traceId}",
     "/api/traces/{traceId}/json",
     "/api/v1/cost/imports/{import_id}",
+    "/api/v1/cost/imports/{import_id}/commit",
     "/api/v1/cost/imports/{import_id}/parts/{part}",
     "/api/v1/cost/sources",
     "/api/v1/cost/sources/{source_id}/imports",
@@ -673,7 +674,7 @@ mod tests {
             ROUTE_TEMPLATES.windows(2).all(|w| w[0] < w[1]),
             "{ROUTE_TEMPLATES:?}"
         );
-        assert_eq!(ROUTE_TEMPLATES.len(), 154);
+        assert_eq!(ROUTE_TEMPLATES.len(), 155);
         assert!(
             ROUTE_TEMPLATES
                 .iter()

@@ -29,7 +29,7 @@ pub fn register_source(
 /// Whether a manifest may be claimed: its source exists, and none newer
 /// stands.
 pub fn may_register_manifest(sent: &ManifestRow, newest: &NewestManifest) -> Result<(), CostError> {
-    if !newest.source_exists() {
+    if newest.registration().is_none() {
         return Err(CostError::NoSource(sent.source_id.clone()));
     }
     match newest.newest_version() {

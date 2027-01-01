@@ -1,18 +1,17 @@
 //! What is made from one line: its digest, the costs its provider left
 //! out, the resource it is for, and the part's sums.
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use arrow_buffer::i256;
-use clickhouse::types::Int256;
 use pulsus_catalogue::canonical::json_text;
 use sha2::{Digest, Sha256};
 
-use super::cell::{PLACES, Value};
+use super::cell::Value;
 use super::columns::{Goes, Target, stored_at};
+use crate::delivery::totals::{PLACES, Totals, write_amount};
 use crate::focus::{self, Dataset};
-use crate::source::{Condition, Operand, ResourceId, RowClass, Test};
+use crate::source::{Condition, Operand, ResourceId, RowClass, Test, Unknown};
 
 /// The values of one line, one for each [`Target`].
 pub type Delivered<'a> = [Option<Value<'a>>];
@@ -38,11 +37,9 @@ pub fn write_line(out: &mut String, line: &Delivered<'_>) {
 fn write_number(out: &mut String, number: i128) {
     let in_one = 10_u128.pow(PLACES);
     let size = number.unsigned_abs();
-    let sign = if number < 0 { "-" } else { "" };
-    let (whole, places) = (size / in_one, size % in_one);
-    let places_wide = PLACES as usize;
-    // Writing to a String cannot fail.
-    let _ = write!(out, "\"{sign}{whole}.{places:0places_wide$}\"");
+    out.push('"');
+    write_amount(out, number < 0, size / in_one, size % in_one);
+    out.push('"');
 }
 
 fn write_time(out: &mut String, seconds: u32) {
@@ -79,19 +76,14 @@ pub fn digest(line: &str) -> [u8; 32] {
 }
 
 /// The place of the column `name` among the delivered ones.
-fn place_of(targets: &[Target], name: &str) -> Option<usize> {
+pub(super) fn place_of(targets: &[Target], name: &str) -> Option<usize> {
     targets.iter().position(|target| target.name == name)
 }
 
-/// The costs a class of lines comes without.
-pub struct Unsupplied {
-    /// Of the cost among a stored line's columns.
-    stored_at: usize,
+/// A class of lines whose columns have been looked up in the file.
+pub(super) struct PlacedClass {
     rows: Vec<Vec<PlacedCondition>>,
 }
-
-/// The columns whose delivered 0 is no cost on such a line.
-const UNSUPPLIED_COSTS: [&str; 2] = ["ListCost", "ContractedCost"];
 
 /// A condition whose columns have been looked up in the file; `None` for one
 /// the file lacks.
@@ -113,7 +105,7 @@ enum PlacedOperand {
     Column(Option<usize>),
 }
 
-fn text_at<'a>(line: &Delivered<'a>, column: Option<usize>) -> Option<&'a str> {
+pub(super) fn text_at<'a>(line: &Delivered<'a>, column: Option<usize>) -> Option<&'a str> {
     line[column?]?.text()
 }
 
@@ -154,27 +146,19 @@ impl PlacedCondition {
     }
 }
 
-impl Unsupplied {
-    fn all(classes: &[RowClass], targets: &[Target]) -> Vec<Unsupplied> {
-        let costs = classes
-            .iter()
-            .filter(|class| UNSUPPLIED_COSTS.contains(&class.column.as_str()));
-        costs
-            .filter_map(|class| {
-                let placed = |set: &Vec<Condition>| {
-                    set.iter()
-                        .map(|condition| PlacedCondition::of(condition, targets))
-                        .collect()
-                };
-                Some(Unsupplied {
-                    stored_at: stored_at(&class.column)?,
-                    rows: class.rows.iter().map(placed).collect(),
-                })
-            })
-            .collect()
+impl PlacedClass {
+    pub(super) fn of(class: &RowClass, targets: &[Target]) -> PlacedClass {
+        let placed = |set: &Vec<Condition>| {
+            set.iter()
+                .map(|condition| PlacedCondition::of(condition, targets))
+                .collect()
+        };
+        PlacedClass {
+            rows: class.rows.iter().map(placed).collect(),
+        }
     }
 
-    fn meets(&self, line: &Delivered<'_>) -> bool {
+    pub(super) fn meets(&self, line: &Delivered<'_>) -> bool {
         self.rows
             .iter()
             .any(|set| set.iter().all(|condition| condition.holds(line)))
@@ -184,7 +168,9 @@ impl Unsupplied {
 /// What a part's lines are made into, beside their digests.
 pub struct Maker {
     targets: Vec<Target>,
-    unsupplied: Vec<Unsupplied>,
+    /// The costs that are 0 where they are not known: of each, its place
+    /// among a stored line's columns, and the lines it is not known on.
+    unsupplied: Vec<(usize, PlacedClass)>,
     /// `CommitmentDiscountStatus` among the delivered columns.
     commitment_status: Option<usize>,
     resource: Option<PlacedResource>,
@@ -218,6 +204,9 @@ impl Maker {
         resource_id: Option<&ResourceId>,
     ) -> Maker {
         let place = |name| place_of(&targets, name);
+        let costs = unsupplied
+            .iter()
+            .filter(|class| class.is_written_as(Unknown::Zero));
         let resource = resource_id.and_then(|resource_id| {
             Some(PlacedResource {
                 resource: place("ResourceId"),
@@ -231,7 +220,11 @@ impl Maker {
             })
         });
         Maker {
-            unsupplied: Unsupplied::all(unsupplied, &targets),
+            unsupplied: costs
+                .filter_map(|class| {
+                    Some((stored_at(&class.column)?, PlacedClass::of(class, &targets)))
+                })
+                .collect(),
             commitment_status: place("CommitmentDiscountStatus"),
             resource,
             currency: place(CURRENCY),
@@ -265,9 +258,9 @@ impl Maker {
             }
         }
         let is_unused = text_at(line, self.commitment_status) == Some("Unused");
-        for cost in &self.unsupplied {
-            if !is_unused && cost.meets(line) {
-                stored.columns[cost.stored_at] = None;
+        for (cost, class) in &self.unsupplied {
+            if !is_unused && class.meets(line) {
+                stored.columns[*cost] = None;
             }
         }
         stored.resource_key = self.resource_key(line, &stored.columns);
@@ -294,11 +287,18 @@ impl Maker {
         Some(key)
     }
 
-    /// Adds `line`'s costs to the sums, if there is room for its currency.
+    /// Adds `line`'s billed and effective cost to the sums, if there is room
+    /// for its currency.
     pub fn add(&self, line: &Delivered<'_>, totals: &mut Totals) -> Result<(), TooMany> {
         let cost = |column: Option<usize>| column.and_then(|at| line[at]?.number()).unwrap_or(0);
         let currency = text_at(line, self.currency).unwrap_or_default();
-        totals.add(currency, cost(self.billed), cost(self.effective))
+        let is_full = totals.0.len() == CURRENCIES;
+        if (is_full || currency.len() > CURRENCY_BYTES) && !totals.has(currency) {
+            return Err(TooMany);
+        }
+        let costs = [self.billed, self.effective].map(|column| i256::from_i128(cost(column)));
+        totals.add(currency, costs);
+        Ok(())
     }
 }
 
@@ -313,45 +313,13 @@ const CURRENCY_BYTES: usize = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TooMany;
 
-/// A part's sums by currency: billed and effective, in units of the 12th
-/// place. A currency that is not given is `''`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Totals(pub BTreeMap<String, (i256, i256)>);
-
-impl Totals {
-    /// As a part's row holds them.
-    pub fn rows(&self) -> Vec<(String, (Int256, Int256))> {
-        let stored = |sum: i256| Int256::from_le_bytes(sum.to_le_bytes());
-        let rows = self.0.iter().map(|(currency, (billed, effective))| {
-            (currency.clone(), (stored(*billed), stored(*effective)))
-        });
-        rows.collect()
-    }
-
-    fn add(&mut self, currency: &str, billed: i128, effective: i128) -> Result<(), TooMany> {
-        let add = |sum: &mut (i256, i256)| {
-            // A part has too few lines to fill 256 bits.
-            sum.0 = sum.0.wrapping_add(i256::from_i128(billed));
-            sum.1 = sum.1.wrapping_add(i256::from_i128(effective));
-        };
-        let is_full = self.0.len() == CURRENCIES;
-        match self.0.get_mut(currency) {
-            Some(sum) => add(sum),
-            None if is_full || currency.len() > CURRENCY_BYTES => {
-                return Err(TooMany);
-            }
-            None => add(self.0.entry(currency.to_owned()).or_default()),
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::super::testing::{
-        CHARGED, Column, Written, each_line, file, lines_with, of_the_agent, plan, read, texts,
+        CHARGED, Column, Written, each_line, file, lines_with, needed, of_the_agent, plan, read,
+        texts,
     };
     use super::*;
     use crate::focus::Version;
@@ -450,7 +418,7 @@ mod tests {
     }
 
     fn sums(totals: &Totals) -> Vec<Sum> {
-        let sums = totals.0.iter().map(|(currency, (billed, effective))| {
+        let sums = totals.0.iter().map(|(currency, [billed, effective])| {
             (currency.clone(), billed.to_string(), effective.to_string())
         });
         sums.collect()
@@ -461,10 +429,17 @@ mod tests {
     /// JPY of 26 whole digits and 1.
     #[test]
     fn the_totals_of_a_part() {
-        let (summary, _) = read(of_the_agent("totals7-1.parquet"), &plan(7));
-        assert!(summary.faults.is_empty(), "{:?}", summary.faults);
+        let mut totals = Totals::default();
+        each_line(
+            of_the_agent("totals7-1.parquet"),
+            Version::V1_5,
+            |targets, line| {
+                let maker = Maker::new(targets.to_vec(), &[], None);
+                assert_eq!(maker.add(line, &mut totals), Ok(()));
+            },
+        );
         assert_eq!(
-            sums(&summary.totals),
+            sums(&totals),
             [
                 ("", "7000000000000", "7000000000000"),
                 ("EUR", "3250000000000", "-1250000000000"),
@@ -565,13 +540,16 @@ mod tests {
         let (_, taken) = read(list_costs(), &by_rule);
         assert_eq!(taken.digests, digests(list_costs(), Version::V1_5).concat());
         let mut text = String::new();
-        let mut last = String::new();
-        each_line(list_costs(), Version::V1_5, |_, line| {
-            write_line(&mut text, line);
-            last.clone_from(&text);
-        });
+        let bare = || {
+            let delivered = [
+                (cost, Written::Int64(vec![Some(0)])),
+                ("binary x_AgentRule (STRING)", texts(&[Some("R1c")])),
+            ];
+            file(&[needed(1), delivered.to_vec()].concat())
+        };
+        each_line(bare(), Version::V1_5, |_, line| write_line(&mut text, line));
         assert_eq!(
-            last,
+            text,
             "[\"2026-11-01T00:00:00.000000Z\",\"2026-11-15T10:00:00.000000Z\",\"0.000000000000\",\"R1c\"]\n"
         );
 
@@ -666,6 +644,7 @@ mod tests {
                     "binary CommitmentDiscountStatus (STRING)",
                     texts(&[Some("Unused"), Some("Used")]),
                 ),
+                ("binary ServiceName (STRING)", texts(&[None, None])),
             ],
         );
         let always = rule(json!({"column": "ServiceName", "is": "null"}));
@@ -693,11 +672,12 @@ mod tests {
                 .concat(),
             )
         };
-        let named = |name: &'static str, provider: &str| -> Column<'static> {
-            (name, texts(&[Some(provider); 3]))
+        let named = |name: &'static str, provider: Option<&str>| -> Column<'static> {
+            (name, texts(&[provider; 3]))
         };
-        let service_provider = || named("binary ServiceProviderName (STRING)", "gcp");
-        let provider = || named("binary ProviderName (STRING)", "gcp old");
+        let service_provider = || named("binary ServiceProviderName (STRING)", Some("gcp"));
+        let no_provider = || named("binary ServiceProviderName (STRING)", None);
+        let provider = || named("binary ProviderName (STRING)", Some("gcp old"));
         let unique = json!({"unique": true});
         let in_two = json!({"within": ["SubAccountId", "RegionId"]});
         for (version, providers, resource_id, key) in [
@@ -715,7 +695,7 @@ mod tests {
             ),
             (
                 Version::V1_5,
-                vec![],
+                vec![no_provider()],
                 in_two.clone(),
                 Some(r#"[null,"proj-1",null,"db-prod"]"#),
             ),

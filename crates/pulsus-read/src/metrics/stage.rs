@@ -30,7 +30,8 @@ pub enum Stage {
     /// metric. Boxed: each side has its own grid (step P7b), and a node of
     /// another kind does not hold it.
     Join(Box<JoinShape>),
-    /// `compare()` over two selectors (issue #873).
+    /// `compare()` over two arguments, each a selector or one of the two above
+    /// (issue #873).
     Compare(Box<CompareShape>),
 }
 
@@ -45,26 +46,22 @@ pub struct PushShape {
 impl PushShape {
     /// The first selector under this node: shape C's left side.
     pub fn selector(&self) -> SelectorId {
-        match &self.kind {
-            Stage::Fold(shape) => shape.leaf.selector,
-            Stage::Join(join) => join.inputs[0].selector,
-            Stage::Compare(compare) => compare.arguments[0].leaf.selector,
-        }
+        self.selector_ids().next().expect("a node reads a selector")
     }
 
     /// Every selector under this node, in written order, without
     /// allocating: a join's left side then its right, else the one
-    /// selector.
+    /// selector; of a comparison, those of its first argument, then of its
+    /// second.
     pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
-        let (alone, inputs, arguments): (_, &[Leaf], &[Argument]) = match &self.kind {
-            Stage::Fold(shape) => (Some(shape.leaf.selector), &[], &[]),
-            Stage::Join(join) => (None, &join.inputs, &[]),
-            Stage::Compare(compare) => (None, &[], &compare.arguments),
+        let arguments: &[Argument] = match &self.kind {
+            Stage::Fold(_) | Stage::Join(_) => &[],
+            Stage::Compare(compare) => &compare.arguments,
         };
-        let arguments = arguments.iter().map(|argument| &argument.leaf);
-        alone
-            .into_iter()
-            .chain(inputs.iter().chain(arguments).map(|leaf| leaf.selector))
+        let inputs = self.kind.inputs().iter();
+        inputs
+            .chain(arguments.iter().flat_map(Argument::inputs))
+            .map(|leaf| leaf.selector)
     }
 }
 
@@ -104,6 +101,81 @@ pub enum NodeDecline {
     StatementTooLarge,
 }
 
+/// Why an expression is not worked out in the database, as closely as the
+/// place that decides it knows. A comparison's refusal says it
+/// (`promql_compare.rs`); explain tells an aggregate's [`NodeDecline`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// An aggregation no statement computes, or one under another.
+    Aggregation,
+    /// An aggregation that is computed, but not with its number.
+    AggregationNumber,
+    /// A range function the database does not compute.
+    RangeFunction,
+    /// One it does, but not with its number.
+    RangeFunctionNumber,
+    /// `predict_linear` whose time is another distance from each step.
+    RangeFunctionFixed,
+    /// A function no statement computes.
+    Function,
+    /// One that is computed, but not with its numbers.
+    FunctionNumbers,
+    /// A range function over a subquery.
+    OfSubquery,
+    /// A selector that stands in a subquery.
+    InSubquery,
+    Smoothed,
+    Anchored,
+    /// A metric name with another matcher on the name.
+    SecondName,
+    /// A side of a pair without a metric name.
+    NoName,
+    /// Any other that is not plain, such as `info()`'s.
+    Selector,
+    NameGrouping,
+    GridOverflow,
+    /// An operator no statement computes, or two vectors right under none.
+    Operator,
+    /// More than [`MOST_INPUTS`] vectors.
+    TooManyVectors,
+    /// Members kept of the results of two vectors whose names differ.
+    MembersOfSeveral,
+    /// `fill` in a vector match.
+    Fill,
+    /// Labels chosen for the match of more than two vectors.
+    ChosenLabels,
+    Parameter,
+    StatementTooLarge,
+}
+
+impl Cause {
+    /// The name explain has for it.
+    pub fn decline(self) -> NodeDecline {
+        match self {
+            Cause::Aggregation | Cause::AggregationNumber => NodeDecline::Aggregation,
+            Cause::RangeFunction | Cause::RangeFunctionNumber | Cause::RangeFunctionFixed => {
+                NodeDecline::RangeFunction
+            }
+            Cause::Function | Cause::FunctionNumbers => NodeDecline::Function,
+            Cause::OfSubquery
+            | Cause::InSubquery
+            | Cause::Smoothed
+            | Cause::Anchored
+            | Cause::SecondName
+            | Cause::NoName
+            | Cause::Selector => NodeDecline::Selector,
+            Cause::NameGrouping => NodeDecline::NameGrouping,
+            Cause::GridOverflow => NodeDecline::GridOverflow,
+            Cause::Operator | Cause::TooManyVectors | Cause::MembersOfSeveral => {
+                NodeDecline::Operator
+            }
+            Cause::Fill | Cause::ChosenLabels => NodeDecline::Matching,
+            Cause::Parameter => NodeDecline::Parameter,
+            Cause::StatementTooLarge => NodeDecline::StatementTooLarge,
+        }
+    }
+}
+
 /// What [`Stage::of`] says of one aggregate of the query.
 pub type Verdict = Result<PushShape, Refused>;
 
@@ -113,9 +185,10 @@ pub type Verdict = Result<PushShape, Refused>;
 pub struct Refused {
     pub self_pos: Option<usize>,
     pub why: NodeDecline,
-    /// Of a comparison, the place of what in it is declined: nothing else can
-    /// work that one out, so the query is refused, and says this.
-    pub declined: Option<Place>,
+    /// Of a comparison, the place of what in it is declined, and the cause:
+    /// nothing else can work that one out, so the query is refused, and says
+    /// this.
+    pub declined: Option<(Place, Cause)>,
 }
 
 /// Where an expression stands in a query: how many [`for_each_child`] meets
@@ -127,49 +200,57 @@ impl Place {
     /// The place of `node`, an expression of `plan` itself.
     fn of(plan: &QueryPlan, node: &PlanExpr) -> Option<Place> {
         let mut met = 0;
-        first_met(&plan.root, &mut |expr| {
+        let wanted = &mut |expr: &PlanExpr| {
             met += 1;
             std::ptr::eq(expr, node)
-        })?;
-        Some(Place(met - 1))
+        };
+        first_met(&plan.root, wanted, &mut Vec::new()).then(|| Place(met - 1))
     }
 
-    /// The expression of `plan` that stands here.
-    pub fn in_query(self, plan: &QueryPlan) -> Option<&PlanExpr> {
-        let mut before = self.0;
-        first_met(&plan.root, &mut |_| match before.checked_sub(1) {
-            Some(left) => {
-                before = left;
-                false
-            }
-            None => true,
-        })
+    /// The expression of `plan` that stands here, the last, after those it
+    /// stands in, from the whole query in.
+    pub fn in_query(self, plan: &QueryPlan) -> Vec<&PlanExpr> {
+        let mut left = self.0 + 1;
+        let wanted = &mut |_: &PlanExpr| {
+            left -= 1;
+            left == 0
+        };
+        let mut path = Vec::new();
+        first_met(&plan.root, wanted, &mut path);
+        path
     }
 }
 
-/// The first expression of `expr`, itself included, that is `wanted`.
+/// Adds to `path` the way from `expr` to the first expression of it, itself
+/// included, that is `wanted`, if one is.
 fn first_met<'e>(
     expr: &'e PlanExpr,
     wanted: &mut dyn FnMut(&PlanExpr) -> bool,
-) -> Option<&'e PlanExpr> {
-    if wanted(expr) {
-        return Some(expr);
+    path: &mut Vec<&'e PlanExpr>,
+) -> bool {
+    path.push(expr);
+    let mut found = wanted(expr);
+    if !found {
+        for_each_child(expr, &mut |child| {
+            found = found || first_met(child, wanted, path);
+        });
     }
-    let mut found = None;
-    for_each_child(expr, &mut |child| {
-        if found.is_none() {
-            found = first_met(child, wanted);
-        }
-    });
+    if !found {
+        path.pop();
+    }
     found
 }
 
+/// Why an expression is not worked out in the database, and which one it is:
+/// said once, where it is decided.
+type Declined<'e> = (Cause, &'e PlanExpr);
+
 /// Issue #989 step P5c: what an aggregate is over: `leaf`, and the numbers
 /// applied to its value, or the decline for an operator no statement
-/// computes, with the expression it is of.
+/// computes.
 struct Operand<'e> {
     leaf: &'e PlanExpr,
-    steps: Result<ScalarSteps, (NodeDecline, &'e PlanExpr)>,
+    steps: Result<ScalarSteps, Declined<'e>>,
 }
 
 impl<'e> Operand<'e> {
@@ -181,7 +262,7 @@ impl<'e> Operand<'e> {
         let mut steps = Vec::new();
         let mut declined = None;
         loop {
-            if let Some((funcs, inner)) = ValueFn::over(leaf) {
+            if let Some(Ok((funcs, inner))) = ValueFn::over(leaf) {
                 steps.extend(funcs.into_iter().rev().map(ValueStep::Function));
                 leaf = inner;
                 continue;
@@ -209,7 +290,7 @@ impl<'e> Operand<'e> {
                     bool_modifier: *bool_modifier,
                     drops_name: binop::vector_scalar_drops_name(*bin, *bool_modifier),
                 })),
-                Err(decline) => declined = Some((decline, leaf)),
+                Err(_) => declined = Some((Cause::Operator, leaf)),
             }
             leaf = inner;
         }
@@ -252,25 +333,25 @@ struct Read<'q> {
 /// new kind of expression is under an aggregate is said here before it
 /// compiles. A pair is no leaf.
 #[deny(clippy::wildcard_enum_match_arm)]
-fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, NodeDecline> {
+fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, Cause> {
     if let Some(call) = RangeCall::of(expr) {
         let (func, source) = call.parts();
-        let func = func.ok_or(NodeDecline::RangeFunction)?;
+        let func = func?;
         let RangeSource::Selector(id) = source else {
-            return Err(NodeDecline::Selector);
+            return Err(Cause::OfSubquery);
         };
         let selector = &asked.plan.selectors[*id];
         return Ok(Read {
             value: LeafValue::Window(func),
             selector,
-            range_ms: selector.range_ms.ok_or(NodeDecline::Selector)?,
+            range_ms: selector.range_ms.ok_or(Cause::Selector)?,
         });
     }
     match expr {
         PlanExpr::Selector(id) => {
             let selector = &asked.plan.selectors[*id];
             if selector.range_ms.is_some() {
-                return Err(NodeDecline::Selector);
+                return Err(Cause::Selector);
             }
             Ok(Read {
                 value: LeafValue::LastReading,
@@ -281,13 +362,16 @@ fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, NodeDecli
         PlanExpr::Binary {
             scalar_operand: true,
             ..
-        } => Err(NodeDecline::Parameter),
+        } => Err(Cause::Parameter),
         // A pair is worked out only right under an aggregate.
-        PlanExpr::Binary { .. } | PlanExpr::SetOp { .. } => Err(NodeDecline::Operator),
-        PlanExpr::Aggregate { .. } | PlanExpr::CountValues { .. } => Err(NodeDecline::Aggregation),
-        PlanExpr::Info { .. } => Err(NodeDecline::Selector),
-        PlanExpr::MathFn { .. }
-        | PlanExpr::DateFn { .. }
+        PlanExpr::Binary { .. } | PlanExpr::SetOp { .. } => Err(Cause::Operator),
+        PlanExpr::Aggregate { .. } | PlanExpr::CountValues { .. } => Err(Cause::Aggregation),
+        PlanExpr::Info { .. } => Err(Cause::Selector),
+        PlanExpr::MathFn { .. } => Err(match ValueFn::over(expr) {
+            Some(Err(cause)) => cause,
+            _ => Cause::Function,
+        }),
+        PlanExpr::DateFn { .. }
         | PlanExpr::Timestamp { .. }
         | PlanExpr::Absent { .. }
         | PlanExpr::AbsentOverTime { .. }
@@ -300,10 +384,10 @@ fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, NodeDecli
         | PlanExpr::HistogramQuantile { .. }
         | PlanExpr::HistogramQuantiles { .. }
         | PlanExpr::HistogramAccessor { .. }
-        | PlanExpr::HistogramFraction { .. } => Err(NodeDecline::Function),
+        | PlanExpr::HistogramFraction { .. } => Err(Cause::Function),
         // Calls, which `RangeCall::of` has taken above.
         PlanExpr::RangeFn { .. } | PlanExpr::OverTime { .. } | PlanExpr::OverTimeParam { .. } => {
-            Err(NodeDecline::RangeFunction)
+            Err(Cause::RangeFunction)
         }
         // Numbers, a string and a bare range: the parser puts none of
         // them under an aggregate.
@@ -312,27 +396,28 @@ fn read_of<'q>(expr: &PlanExpr, asked: &Asked<'q>) -> Result<Read<'q>, NodeDecli
         | PlanExpr::ScalarFn { .. }
         | PlanExpr::ScalarOf { .. }
         | PlanExpr::StringLiteral(_)
-        | PlanExpr::RangeVector { .. } => Err(NodeDecline::Function),
+        | PlanExpr::RangeVector { .. } => Err(Cause::Function),
     }
 }
 
 /// The leaf `operand` is, of an aggregate alone or of a side of a pair: the
 /// one place it is decided. Its grid is given apart: one that would overflow
 /// is the last reason of all.
-fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, NodeDecline> {
+fn leaf_of<'e>(operand: Operand<'e>, asked: &Asked<'_>) -> Result<Option<Leaf>, Declined<'e>> {
+    let node = operand.leaf;
     let Read {
         value,
         selector,
         range_ms,
-    } = read_of(operand.leaf, asked)?;
-    let metric_name = plain_metric_name(selector).ok_or(NodeDecline::Selector)?;
-    let steps = operand.steps.map_err(|(decline, _)| decline)?;
+    } = read_of(node, asked).map_err(|cause| (cause, node))?;
+    let metric_name = plain_metric_name(selector).map_err(|cause| (cause, node))?;
+    let steps = operand.steps?;
     let Some(grid) = grid_of(selector, asked.params, range_ms) else {
         return Ok(None);
     };
     let (value, scale) = match value {
         LeafValue::Window(func) => {
-            let func = func.on(grid).ok_or(NodeDecline::RangeFunction)?;
+            let func = func.on(grid).ok_or((Cause::RangeFunctionFixed, node))?;
             (LeafValue::Window(func), range_scale(func, selector))
         }
         LeafValue::LastReading => (LeafValue::LastReading, None),
@@ -349,26 +434,86 @@ fn leaf_of(operand: Operand<'_>, asked: &Asked<'_>) -> Result<Option<Leaf>, Node
     }))
 }
 
+/// The leaf `operand` is, a side of a pair.
+fn input_of<'e>(operand: Operand<'e>, asked: &Asked<'_>) -> Result<Option<Leaf>, Declined<'e>> {
+    let node = operand.leaf;
+    let leaf = leaf_of(operand, asked)?;
+    // The match may be by the name, and one table holds its series.
+    if leaf.as_ref().is_some_and(|leaf| leaf.metric_name.is_none()) {
+        return Err((Cause::NoName, node));
+    }
+    Ok(leaf)
+}
+
 impl Stage {
+    /// The selectors it reads, in written order; none for a comparison, whose
+    /// [arguments](Argument::inputs) have them.
+    pub fn inputs(&self) -> &[Leaf] {
+        match self {
+            Stage::Fold(shape) => std::slice::from_ref(&shape.leaf),
+            Stage::Join(join) => &join.inputs,
+            Stage::Compare(_) => &[],
+        }
+    }
+
+    /// Its aggregation's name; `compare` for a comparison.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Stage::Fold(shape) => shape.op.name(),
+            Stage::Join(join) => join.op.name(),
+            Stage::Compare(_) => "compare",
+        }
+    }
+
+    /// Whether its answer would turn on a last digit
+    /// ([`turns_on_last_digits`]).
+    fn turns_on_last_digits(&self) -> bool {
+        match self {
+            Stage::Fold(shape) => turns_on_last_digits(shape.op, self.inputs(), None),
+            Stage::Join(join) => turns_on_last_digits(join.op, self.inputs(), Some(&join.result)),
+            Stage::Compare(_) => false,
+        }
+    }
+
+    /// What the database works out for `node`, or why not; `None` where it is
+    /// no aggregation of groups.
+    fn aggregate<'e>(node: &'e PlanExpr, asked: &Asked<'_>) -> Option<Result<Self, Declined<'e>>> {
+        let PlanExpr::Aggregate {
+            op,
+            expr,
+            param,
+            grouping,
+            self_pos,
+            expr_pos,
+            ..
+        } = node
+        else {
+            return None;
+        };
+        let noted_at = op.noted_at(*expr_pos, *self_pos);
+        let over = OverGroup::of(*op, param.as_deref()).map_err(|cause| (cause, node));
+        let name_declined = by_name(grouping.as_ref()).then_some((Cause::NameGrouping, node));
+        Some(
+            over.and_then(|op| {
+                Self::over(op, expr, grouping.as_ref(), name_declined, noted_at, asked)
+            }),
+        )
+    }
+
     /// Whether the database works out `node`, and as what, or why it is read
     /// in, with its place; `None` when `node` is no aggregate. The one place
     /// that decides it from the query.
     pub fn of(node: &PlanExpr, asked: &Asked<'_>) -> Option<Verdict> {
         match node {
-            PlanExpr::Aggregate {
-                op,
-                expr,
-                param,
-                grouping,
-                self_pos,
-                expr_pos,
-                ..
-            } => {
+            PlanExpr::Aggregate { self_pos, .. } => {
                 let self_pos = *self_pos;
-                let noted_at = op.noted_at(*expr_pos, self_pos);
-                let stage = OverGroup::of(*op, param.as_deref())
-                    .ok_or(NodeDecline::Aggregation)
-                    .and_then(|op| Self::over(op, expr, grouping.as_ref(), noted_at, asked));
+                let stage = Self::aggregate(node, asked)?;
+                // By itself it is better read in than decided by a last digit.
+                let stage = stage.map_err(|(cause, _)| cause.decline());
+                let stage = stage.and_then(|stage| match stage.turns_on_last_digits() {
+                    true => Err(NodeDecline::RangeFunction),
+                    false => Ok(stage),
+                });
                 Some(match stage {
                     Ok(kind) => Ok(PushShape { self_pos, kind }),
                     Err(why) => Err(Refused {
@@ -393,12 +538,11 @@ impl Stage {
             } => {
                 let self_pos = *self_pos;
                 let argument = |expr: &PlanExpr, noted_at: usize| {
-                    let leaf = Self::argument(expr, asked).map_err(|(why, node)| Refused {
+                    Self::argument(expr, noted_at, asked).map_err(|(cause, node)| Refused {
                         self_pos: Some(self_pos),
-                        why,
-                        declined: Place::of(asked.plan, node),
-                    })?;
-                    Ok(Argument { leaf, noted_at })
+                        why: cause.decline(),
+                        declined: Place::of(asked.plan, node).map(|place| (place, cause)),
+                    })
                 };
                 let both = argument(first, *first_pos)
                     .and_then(|input| Ok([input, argument(second, *second_pos)?]));
@@ -414,39 +558,67 @@ impl Stage {
         }
     }
 
-    /// The leaf a comparison's argument is, or what of it is declined, and
-    /// why: the expression inside the numbers and the functions of one value
-    /// first, then an operator with a number. The one place that orders them;
-    /// the refusal names what is given here. Its last digits are no reason to
-    /// decline it: nothing else can work a comparison out. `docs/api.md` §3.8
-    /// says what they do.
+    /// Whether `other` is the same aggregation as this one, worked out of other
+    /// selectors: of the same series, the two have the same results. Whatever
+    /// else they have has to be equal.
+    pub fn works_as(&self, other: &Stage) -> bool {
+        let mut other = other.clone();
+        if let (Stage::Fold(own), Stage::Fold(other)) = (self, &mut other) {
+            other.noted_at = own.noted_at;
+        }
+        let inputs = match &mut other {
+            Stage::Fold(shape) => std::slice::from_mut(&mut shape.leaf),
+            Stage::Join(join) => &mut join.inputs[..],
+            Stage::Compare(_) => &mut [],
+        };
+        for (own, other) in self.inputs().iter().zip(inputs) {
+            other.selector = own.selector;
+        }
+        *self == other
+    }
+
+    /// What a comparison's argument is, or what of it is declined, and why: the
+    /// expression inside the numbers and the functions of one value first, then
+    /// an operator with a number. The refusal names what is given here. Its
+    /// last digits are no reason to decline it: nothing else can work a
+    /// comparison out. `docs/api.md` §3.8 says what they do.
     fn argument<'e>(
         expr: &'e PlanExpr,
+        noted_at: usize,
         asked: &Asked<'_>,
-    ) -> Result<Leaf, (NodeDecline, &'e PlanExpr)> {
+    ) -> Result<Argument, Declined<'e>> {
         let Operand { leaf: node, steps } = Operand::of(expr);
-        let by_itself = Operand {
-            leaf: node,
-            steps: Ok(ScalarSteps::NONE),
+        let argument = match Self::aggregate(node, asked) {
+            Some(stage) => Argument::Results(stage?, steps?),
+            None => {
+                let by_itself = Operand {
+                    leaf: node,
+                    steps: Ok(ScalarSteps::NONE),
+                };
+                let leaf = leaf_of(by_itself, asked)?;
+                let steps = steps?;
+                let leaf = leaf.ok_or((Cause::GridOverflow, node))?;
+                Argument::Leaf(Leaf { steps, ..leaf }, noted_at)
+            }
         };
-        let leaf = leaf_of(by_itself, asked).map_err(|why| (why, node))?;
-        let steps = steps?;
-        let leaf = leaf.ok_or((NodeDecline::GridOverflow, node))?;
-        match leaf_fits(&steps) {
-            true => Ok(Leaf { steps, ..leaf }),
-            false => Err((NodeDecline::StatementTooLarge, node)),
+        match leaf_fits(argument.steps()) {
+            true => Ok(argument),
+            false => Err((Cause::StatementTooLarge, node)),
         }
     }
 
-    /// `op` over `expr`.
-    fn over(
+    /// `op` over `expr`. `name_declined` is the decline of a grouping by the
+    /// metric's name, for what gives no name to it.
+    fn over<'e>(
         op: OverGroup,
-        expr: &PlanExpr,
+        expr: &'e PlanExpr,
         grouping: Option<&Grouping>,
+        name_declined: Option<Declined<'e>>,
         noted_at: usize,
         asked: &Asked<'_>,
-    ) -> Result<Stage, NodeDecline> {
+    ) -> Result<Stage, Declined<'e>> {
         let operand = Operand::of(expr);
+        let node = operand.leaf;
         if !combines(operand.leaf) {
             let leaf = leaf_of(operand, asked)?;
             // The output's name channel is the group key's: a range function
@@ -454,15 +626,12 @@ impl Stage {
             let named = leaf
                 .as_ref()
                 .is_none_or(|leaf| leaf.value == LeafValue::LastReading);
-            if by_name(grouping) && !named {
-                return Err(NodeDecline::NameGrouping);
+            if let Some(declined) = name_declined.filter(|_| !named) {
+                return Err(declined);
             }
-            let leaf = leaf.ok_or(NodeDecline::GridOverflow)?;
+            let leaf = leaf.ok_or((Cause::GridOverflow, node))?;
             if is_general(std::slice::from_ref(&leaf), None) && !leaf_fits(&leaf.steps) {
-                return Err(NodeDecline::StatementTooLarge);
-            }
-            if turns_on_last_digits(op, std::slice::from_ref(&leaf), None) {
-                return Err(NodeDecline::RangeFunction);
+                return Err((Cause::StatementTooLarge, node));
             }
             return Ok(Stage::Fold(LeafShape {
                 op,
@@ -474,12 +643,12 @@ impl Stage {
         let mut inputs = Vec::new();
         let mut matched = Matched::default();
         let result = combined(operand, asked, &mut inputs, &mut matched)?;
-        if by_name(grouping) {
-            return Err(NodeDecline::NameGrouping);
+        if let Some(declined) = name_declined {
+            return Err(declined);
         }
         let result = result?;
-        if let Some(why) = matched.declined {
-            return Err(why);
+        if let Some(declined) = matched.declined {
+            return Err(declined);
         }
         let shape = JoinShape {
             op,
@@ -489,30 +658,30 @@ impl Stage {
             inputs: inputs
                 .into_iter()
                 .collect::<Option<_>>()
-                .ok_or(NodeDecline::GridOverflow)?,
+                .ok_or((Cause::GridOverflow, node))?,
             result,
         };
         if !shape.is_pair() {
             if shape.matching.is_some() {
-                return Err(NodeDecline::Matching);
+                return Err((Cause::ChosenLabels, node));
             }
             // A kept member's name can be any input's.
-            if shape.inputs.len() > MOST_INPUTS || op.pick().is_some() {
-                return Err(NodeDecline::Operator);
+            if op.pick().is_some() {
+                return Err((Cause::MembersOfSeveral, node));
+            }
+            if shape.inputs.len() > MOST_INPUTS {
+                return Err((Cause::TooManyVectors, node));
             }
         }
         if is_general(&shape.inputs, Some(&shape.result)) && !result_fits(&shape) {
-            return Err(NodeDecline::StatementTooLarge);
-        }
-        if turns_on_last_digits(op, &shape.inputs, Some(&shape.result)) {
-            return Err(NodeDecline::RangeFunction);
+            return Err((Cause::StatementTooLarge, node));
         }
         Ok(Stage::Join(Box::new(shape)))
     }
 }
 
 /// Whether `expr` makes one result of two.
-fn combines(expr: &PlanExpr) -> bool {
+pub(super) fn combines(expr: &PlanExpr) -> bool {
     matches!(
         expr,
         PlanExpr::SetOp { .. }
@@ -525,21 +694,22 @@ fn combines(expr: &PlanExpr) -> bool {
 
 /// How the results of an expression are matched.
 #[derive(Default)]
-struct Matched {
+struct Matched<'e> {
     /// Any that is not the default.
     explicit: Option<MatchSpec>,
-    declined: Option<NodeDecline>,
+    declined: Option<Declined<'e>>,
 }
 
 /// The result `operand` is of two, its inputs added to `inputs` in written
 /// order. A reason an input is read in comes first, then that of an operator.
-fn combined(
-    operand: Operand<'_>,
+fn combined<'e>(
+    operand: Operand<'e>,
     asked: &Asked<'_>,
     inputs: &mut Vec<Option<Leaf>>,
-    matched: &mut Matched,
-) -> Result<Result<Combined, NodeDecline>, NodeDecline> {
-    let (by, lhs, rhs, matching, group, filled) = match operand.leaf {
+    matched: &mut Matched<'e>,
+) -> Result<Result<Combined, Declined<'e>>, Declined<'e>> {
+    let node = operand.leaf;
+    let (by, lhs, rhs, matching, group, filled) = match node {
         PlanExpr::Binary {
             op,
             lhs,
@@ -567,25 +737,20 @@ fn combined(
             let group = pulsus_promql::Group::OneToOne;
             (Ok(Combine::Set(*op)), lhs, rhs, matching, group, false)
         }
-        _ => return Err(NodeDecline::Operator),
+        _ => return Err((Cause::Operator, node)),
     };
-    let mut side = |expr| {
+    let mut side = |expr: &'e PlanExpr| {
         let operand = Operand::of(expr);
         if combines(operand.leaf) {
             let result = combined(operand, asked, inputs, matched)?;
             return Ok(result.map(|result| Term::Result(Box::new(result))));
         }
-        let leaf = leaf_of(operand, asked)?;
-        // The match may be by the name, and one table holds its series.
-        if leaf.as_ref().is_some_and(|leaf| leaf.metric_name.is_none()) {
-            return Err(NodeDecline::Selector);
-        }
-        inputs.push(leaf);
+        inputs.push(input_of(operand, asked)?);
         Ok(Ok(Term::Input(inputs.len() - 1)))
     };
     let sides = (side(lhs)?, side(rhs)?);
     if filled {
-        matched.declined = Some(NodeDecline::Matching);
+        matched.declined = Some((Cause::Fill, node));
     }
     if matching.on || !matching.labels.is_empty() || group != pulsus_promql::Group::OneToOne {
         matched.explicit = Some(MatchSpec {
@@ -596,9 +761,9 @@ fn combined(
     }
     let made = || {
         Ok(Combined {
-            by: by?,
+            by: by.map_err(|_| (Cause::Operator, node))?,
             sides: [sides.0?, sides.1?],
-            steps: operand.steps.map_err(|(decline, _)| decline)?,
+            steps: operand.steps?,
         })
     };
     Ok(made())
@@ -637,25 +802,32 @@ fn walk(parent: &PlanExpr, asked: &Asked<'_>, out: &mut Vec<Verdict>) {
     for_each_child(parent, &mut |child| walk(child, asked, out));
 }
 
-/// `None` when the selector is not PLAIN: an enclosing subquery, the
+/// Why, when the selector is not PLAIN: an enclosing subquery, the
 /// `info()` family, a histogram-stats reduction, either extended-range
 /// modifier, or a concrete name that also carries `__name__` matchers. An
 /// `offset` or an `@` is its grid's ([`grid_of`]). Otherwise its concrete
-/// name, or `Some(None)` for a selector with no concrete name — a `__name__`
+/// name, or `None` for a selector with no concrete name — a `__name__`
 /// regex or label matchers only, which the multi-name fan-out resolves (issue
 /// #579 part 2). The range is the caller's to check.
-fn plain_metric_name(selector: &SelectorSpec) -> Option<Option<String>> {
+fn plain_metric_name(selector: &SelectorSpec) -> Result<Option<String>, Cause> {
     let name = selector.metric_name.clone();
-    if (name.is_some() && !selector.name_matchers.is_empty())
-        || selector.in_subquery
-        || selector.info_family
-        || selector.histogram_stats
-        || selector.anchored
-        || selector.smoothed
-    {
-        return None;
+    let causes = [
+        (selector.in_subquery, Cause::InSubquery),
+        (selector.smoothed, Cause::Smoothed),
+        (selector.anchored, Cause::Anchored),
+        (
+            name.is_some() && !selector.name_matchers.is_empty(),
+            Cause::SecondName,
+        ),
+        (
+            selector.info_family || selector.histogram_stats,
+            Cause::Selector,
+        ),
+    ];
+    match causes.into_iter().find(|(holds, _)| *holds) {
+        Some((_, cause)) => Err(cause),
+        None => Ok(name),
     }
-    Some(name)
 }
 
 #[cfg(test)]
@@ -784,6 +956,137 @@ mod tests {
                 .collect();
             assert_eq!(told, [want], "{query}");
         }
+    }
+
+    /// The stage `query` is, one aggregate over selectors read raw, its first
+    /// selector the `before`th after others.
+    fn stage_after(before: usize, query: &str) -> Stage {
+        let text = format!("{}{query}", "sum(before) or ".repeat(before));
+        let expr = pulsus_promql::parse(&text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        let params = asked_at(END - HOUR, 60_000);
+        let plan = pulsus_promql::plan(&expr, params).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let verdicts = node_verdicts(&plan, &plan.params, true, &HashMap::new());
+        let last = verdicts.into_iter().last().expect("an aggregate");
+        last.unwrap_or_else(|why| panic!("{query}: {why:?}")).kind
+    }
+
+    /// Two aggregations are one where nothing of them differs but their
+    /// selectors and their places in the query.
+    #[test]
+    fn two_aggregations_alike_work_as_one() {
+        let base = "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)";
+        let pick = "topk by (i) (2, rate(m[5m]))";
+        for (one, other, alike) in [
+            (base, base, true),
+            (pick, pick, true),
+            ("max by (i) (m)", "max by (i) (m)", true),
+            (
+                base,
+                "avg by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (pick, "topk by (i) (3, rate(m[5m]))", false),
+            (pick, "bottomk by (i) (2, rate(m[5m]))", false),
+            (
+                base,
+                "sum without (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (b) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (irate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[10m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 3 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) (n * 2) > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 2)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 * on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (j) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (c) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_right (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m] offset 1m) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n @ 1700000000 > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(k[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            ("sum(m > n)", "sum(m > bool n)", false),
+            ("sum(m / n)", "sum(m)", false),
+            ("sum(m + n + m)", "sum(m + n)", false),
+            ("sum(m or n)", "sum(m and n)", false),
+        ] {
+            for (one, other) in [(one, other), (other, one)] {
+                let told = stage_after(0, one).works_as(&stage_after(3, other));
+                assert_eq!(told, alike, "{one}\n{other}");
+            }
+        }
+        // What only a level changes: the range's scale, and the level.
+        let raw = stage_after(0, pick);
+        let changed = |change: &dyn Fn(&mut Leaf)| {
+            let mut other = stage_after(1, pick);
+            let Stage::Fold(shape) = &mut other else {
+                panic!("one selector");
+            };
+            change(&mut shape.leaf);
+            raw.works_as(&other)
+        };
+        assert!(changed(&|_| ()));
+        assert!(!changed(&|leaf| leaf.scale = Some(0.9)));
+        assert!(!changed(&|leaf| {
+            leaf.arm = Arm::Level(super::super::rollup::Route {
+                level: 0,
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                use_: pulsus_promql::RollupUse::Counter,
+            });
+        }));
     }
 
     /// The kind of each aggregate's operand under `parent`.

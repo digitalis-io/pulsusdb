@@ -537,7 +537,13 @@ fn tables_note(stmt: &Statement, reading: &Reading) -> Option<String> {
     let series = &reading.push.series;
     let tables: Vec<String> = stmt
         .table_sides()
-        .map(|(leaf, name)| format!("{} ({} rows)", name.as_str(), series.rows(leaf)))
+        .map(|(leaf, name)| {
+            format!(
+                "{} ({} rows)",
+                name.as_str(),
+                series.of_table(name).rows(leaf)
+            )
+        })
         .collect();
     let as_what = match tables.len() {
         1 => "as an external table",

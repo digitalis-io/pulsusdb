@@ -1149,7 +1149,6 @@ mod tests {
                 grid,
                 side,
                 built: BuiltLeaves::of_sides(grid, &[Some(side)]),
-                on_histogram: OnHistogram::of(value, OverGroup::Fold(op), steps, 0),
                 hist_samples_table: "metric_hist_samples",
                 others: vec![],
             },
@@ -1157,6 +1156,8 @@ mod tests {
             op: OverGroup::Fold(op),
             steps,
             hist_parts: level.map(|_| "P"),
+            on_histogram: OnHistogram::of(value, OverGroup::Fold(op), steps, 0),
+            sent: true,
         })
     }
 
@@ -1340,7 +1341,6 @@ mod tests {
                 grid,
                 side: first,
                 built: BuiltLeaves::of_sides(grid, &[Some(first), second]),
-                on_histogram: OnHistogram::ReadIn,
                 hist_samples_table: "metric_hist_samples",
                 others: second.into_iter().collect(),
             },
@@ -1348,6 +1348,8 @@ mod tests {
             op,
             steps: &ScalarSteps::NONE,
             hist_parts: has("level").then_some("P"),
+            on_histogram: OnHistogram::ReadIn,
+            sent: true,
         })
     }
 
@@ -1519,7 +1521,7 @@ mod tests {
         let verdicts = stage::node_verdicts(&plan, &params, true, &Default::default());
         let shapes = shape::Candidates::new(verdicts);
         let node = shapes.nodes().next().expect("a node");
-        let shape = shape::FoldShape::of(node);
+        let shape = shape::FoldShape::of(&node.kind);
         let mut specs: Vec<exec::SideSpec> = Vec::new();
         for spec in shape.specs() {
             if !specs.contains(&spec) {
@@ -1560,7 +1562,6 @@ mod tests {
                 grid,
                 side: sides[0],
                 built: BuiltLeaves::of_sides(grid, &leaves),
-                on_histogram: shape.on_histogram(),
                 hist_samples_table: "metric_hist_samples",
                 others: sides[1..].to_vec(),
             },
@@ -1568,6 +1569,8 @@ mod tests {
             op,
             steps,
             hist_parts: at_a_level.then_some("P"),
+            on_histogram: shape.on_histogram(),
+            sent: true,
         })
     }
 
@@ -1810,7 +1813,6 @@ mod tests {
             leaves: LeavesSql {
                 grid: grid(),
                 side: side(TableName::Lhs, 300_000),
-                on_histogram: OnHistogram::ReadIn,
                 hist_samples_table: "metric_hist_samples",
                 built: None,
                 others: second.into_iter().collect(),
@@ -1831,6 +1833,8 @@ mod tests {
             op: OverGroup::Fold(RangeAggOp::Sum),
             steps: &ScalarSteps::NONE,
             hist_parts: None,
+            on_histogram: OnHistogram::ReadIn,
+            sent: true,
         };
         let one = "(fingerprint IN (SELECT fp FROM ids_lhs) AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000)";
         eq(
@@ -1881,7 +1885,6 @@ mod tests {
                 leaves: LeavesSql {
                     grid: grid(),
                     side: side(TableName::Lhs, level),
-                    on_histogram: OnHistogram::ReadIn,
                     hist_samples_table: "metric_hist_samples",
                     built: None,
                     others: pair
@@ -1893,6 +1896,8 @@ mod tests {
                 op: OverGroup::Fold(RangeAggOp::Sum),
                 steps: &ScalarSteps::NONE,
                 hist_parts,
+                on_histogram: OnHistogram::ReadIn,
+                sent: true,
             })
         };
         check(

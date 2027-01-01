@@ -2198,6 +2198,17 @@ static MANIFEST: &[RouteSpec] = &[
         cases: &[],
     },
     RouteSpec {
+        path: "/api/v1/cost/imports/{import_id}/commit",
+        methods: &[Method::Post],
+        surface: Surface::CostApi,
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
+        cases: &[],
+    },
+    RouteSpec {
         path: "/api/v1/cost/imports/{import_id}/parts/{part}",
         methods: &[Method::Put],
         surface: Surface::CostApi,

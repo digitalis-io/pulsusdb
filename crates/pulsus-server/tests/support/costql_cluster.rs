@@ -3,13 +3,14 @@
 
 #![allow(dead_code)]
 
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ConsistencyConfig};
 use pulsus_schema::{CostRetention, RenderCtx};
 
-use super::costql::{Server, run, stored, texts};
+use super::costql::{Reply, Server, run, stored, texts};
 
 pub const CLUSTER: &str = "pulsus_test_cluster";
 pub const TENANT: &str = "t1";
@@ -115,6 +116,17 @@ impl Cluster {
 
     /// A PulsusDB on `port` whose ClickHouse is at `address`, `host:port`.
     pub fn spawn_at(&self, port: u16, address: &str, env: &[(&str, &str)]) -> Server {
+        self.spawn_logging_to(port, address, env, Stdio::inherit())
+    }
+
+    /// The same, its log lines written to `log`.
+    pub fn spawn_logging_to(
+        &self,
+        port: u16,
+        address: &str,
+        env: &[(&str, &str)],
+        log: Stdio,
+    ) -> Server {
         let of_cluster = [
             ("PULSUS_MODE", "writer"),
             ("PULSUS_CLUSTER", CLUSTER),
@@ -122,7 +134,7 @@ impl Cluster {
             ("CLICKHOUSE_DB", self.database.as_str()),
             ("PULSUS_DIST_SUFFIX", self.dist_suffix),
         ];
-        Server::spawn(port, &[of_cluster.as_slice(), env].concat())
+        Server::spawn_logging_to(port, &[of_cluster.as_slice(), env].concat(), log)
     }
 
     pub fn spawn(&self, port: u16, node: &Node) -> Server {
@@ -184,6 +196,53 @@ impl Drop for Cluster {
         let (sql, config) = (self.drop_sql(), self.node_a.config.clone());
         on_own_runtime(async move { run(&connect(config).await, &sql).await });
     }
+}
+
+/// The answers of `requests`, sent side by side.
+pub fn all_of<const REQUESTS: usize>(
+    requests: [&(dyn Fn() -> Reply + Sync); REQUESTS],
+) -> [Reply; REQUESTS] {
+    std::thread::scope(|scope| {
+        requests
+            .map(|request| scope.spawn(request))
+            .map(|waits| waits.join().expect("a request"))
+    })
+}
+
+/// Of each of them: 503, and no word of what only some servers know.
+pub fn assert_unknown<const REQUESTS: usize>(
+    ctx: &str,
+    requests: [&(dyn Fn() -> Reply + Sync); REQUESTS],
+) {
+    for (i, reply) in all_of(requests).into_iter().enumerate() {
+        assert_eq!(reply.status, 503, "{ctx}, {i}: {}", reply.body);
+        assert!(
+            !reply.body.contains("expired"),
+            "{ctx}, {i}: {}",
+            reply.body
+        );
+        assert!(reply.body.ends_with(r#"send it again"}"#), "{}", reply.body);
+    }
+}
+
+/// How many rows `table` has under `import`, on each server.
+pub async fn rows_on_each(
+    cluster: &Cluster,
+    table: &str,
+    tenant: &str,
+    import: &str,
+) -> [String; 3] {
+    let (identity, _) = import.split_once('-').expect("an import's ID");
+    let sql = format!(
+        "SELECT toString(count()) AS s FROM {}.{table} \
+         WHERE tenant_id = '{tenant}' AND identity = '{identity}'",
+        cluster.database
+    );
+    [
+        texts(&cluster.node_a.client, &sql).await.concat(),
+        texts(&cluster.node_b.client, &sql).await.concat(),
+        texts(&cluster.node_c.client, &sql).await.concat(),
+    ]
 }
 
 /// Runs `work` to its end from a `Drop`, which cannot wait for it otherwise.

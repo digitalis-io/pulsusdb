@@ -28,6 +28,13 @@ pub enum CostError {
     Expired { import: String },
     #[error("part {0} is held with another SHA-256")]
     OtherPart(u64),
+    /// Of the parts that a commit misses, `numbers` are the first ones.
+    #[error("{count} of {of} parts are missing")]
+    PartsMissing {
+        numbers: Vec<u64>,
+        count: u64,
+        of: u64,
+    },
     #[error("the part is over {0} bytes; send fewer rows per part")]
     PartTooLarge(u64),
     #[error("this database was built without CostQL")]
@@ -81,6 +88,7 @@ impl CostError {
             CostError::OtherContent(_) | CostError::OtherPart(_) => {
                 (Some("IDEMPOTENCY_CONFLICT"), 409, "conflict")
             }
+            CostError::PartsMissing { .. } => (None, 409, "conflict"),
             CostError::BelowNewest { .. }
             | CostError::Quarantined { .. }
             | CostError::Expired { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
@@ -93,6 +101,14 @@ impl CostError {
             code,
             status,
             error_type,
+        }
+    }
+
+    /// The missing parts that the answer lists beside its text.
+    pub fn missing_parts(&self) -> Option<&[u64]> {
+        match self {
+            CostError::PartsMissing { numbers, .. } => Some(numbers),
+            _ => None,
         }
     }
 
@@ -189,6 +205,14 @@ mod tests {
                 ),
             ),
             (
+                CostError::PartsMissing {
+                    numbers: vec![2, 3],
+                    count: 2,
+                    of: 3,
+                },
+                (409, "conflict", "2 of 3 parts are missing"),
+            ),
+            (
                 CostError::PartTooLarge(1 << 31),
                 (
                     413,
@@ -250,6 +274,8 @@ mod tests {
         ];
         for (error, (status, error_type, text)) in cases {
             let answer = error.answer();
+            let is_missing = matches!(error, CostError::PartsMissing { .. });
+            assert_eq!(error.missing_parts(), is_missing.then_some(&[2, 3][..]));
             assert_eq!(
                 (answer.status, answer.error_type, error.text().as_str()),
                 (status, error_type, text)

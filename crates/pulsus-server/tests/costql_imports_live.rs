@@ -9,6 +9,8 @@
 
 #[path = "support/costql.rs"]
 mod costql;
+#[path = "support/costql_single.rs"]
+mod costql_single;
 #[path = "support/live_db.rs"]
 mod live_db;
 #[path = "support/lossy_proxy.rs"]
@@ -30,26 +32,25 @@ use pulsus_costql::delivery::catalogue::{
     ImportRow, NO_BATCH, PartRow, StepRow, import_attempts, new_batch_id, newest_imports, part_key,
     parts_held,
 };
+use pulsus_costql::delivery::import::ImportState;
 use pulsus_costql::errors::CostError;
+use pulsus_costql::focus::Version;
 use pulsus_costql::part::encode::line_columns;
 use pulsus_write::ingest::costql::places::Places;
 use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake, Limits};
 use serde_json::json;
 
+use costql::bill_lines::BillLines;
 use costql::{
     OTHER5, PUSH5, Reply, Server, Statements, agent_file, agent_manifest, answer, delivery,
-    envelope, lines_file, run, send, source, texts, view, with,
+    envelope, import_of, lines_file, run, send, source, texts, view, with, with_faults,
+};
+use costql_single::{
+    DELIVERY, LINES, LONG_AGO, OF_T1, OF_T2, clickhouse_address, client, content_hash, lines_held,
+    of_import, part_rows, put_old_import, spawn, spawn_at, tables, value,
 };
 use live_db::ScopedDb;
 use lossy_proxy::{Fault, LossyProxy};
-
-/// The delivery ID the cost agent makes for [`PUSH5`].
-const DELIVERY: &str = "3eebbf68f4876d22ef9499b16d159ab54851af0b7d8ba0a70dffd5fa1dcc1687";
-/// Its import for `t1` and for `t2`, computed outside the code.
-const OF_T1: &str = "40c89f1246805bcf90c313cc3fb2e958-1";
-const OF_T2: &str = "887ff0a44532cd7d975aaec567820c35-1";
-
-const LINES: &str = "focus_rows_CostAndUsage";
 
 macro_rules! skip_unless_live {
     () => {
@@ -58,93 +59,6 @@ macro_rules! skip_unless_live {
             return;
         }
     };
-}
-
-/// A PulsusDB whose ClickHouse is at `address`, `host:port`.
-fn spawn_at(port: u16, database: &ScopedDb, address: &str) -> Server {
-    Server::spawn(
-        port,
-        &[
-            ("CLICKHOUSE_SERVERS", address),
-            ("CLICKHOUSE_DB", database.name()),
-        ],
-    )
-}
-
-fn clickhouse_address() -> String {
-    format!("{}:{}", live_db::ch_host(), live_db::ch_http_port())
-}
-
-fn spawn(port: u16, database: &ScopedDb) -> Server {
-    spawn_at(port, database, &clickhouse_address())
-}
-
-async fn client(database: &ScopedDb) -> ChClient {
-    ChClient::new(live_db::conn_config(database.name()))
-        .await
-        .expect("connect to the test database")
-}
-
-fn tables(database: &ScopedDb) -> CatalogueTables {
-    CatalogueTables {
-        database: database.name().to_owned(),
-        cluster: None,
-        insert_quorum: 0,
-        log_comment: None,
-    }
-}
-
-/// What holds for every part of `import`, in SQL.
-fn of_import(tenant: &str, import: &str) -> String {
-    let (identity, attempt) = import.split_once('-').expect("an import's ID");
-    format!("tenant_id = '{tenant}' AND identity = '{identity}' AND attempt = {attempt}")
-}
-
-/// The one value of `expression` over `rest`, as a text.
-async fn value(client: &ChClient, expression: &str, rest: &str) -> String {
-    let sql = format!("SELECT toString({expression}) AS s {rest}");
-    texts(client, &sql).await.concat()
-}
-
-/// The lines stored under the batches that `import`'s parts name: how many,
-/// and how many different ones.
-async fn lines_held(client: &ChClient, tenant: &str, import: &str) -> String {
-    let held = of_import(tenant, import);
-    value(
-        client,
-        "(count(), uniqExact(row_ordinal))",
-        &format!(
-            "FROM {LINES} WHERE tenant_id = '{tenant}' \
-             AND batch_id IN (SELECT batch_id FROM cost_import_parts WHERE {held})"
-        ),
-    )
-    .await
-}
-
-/// The rows of `import` in `cost_import_parts`.
-async fn part_rows(client: &ChClient, tenant: &str, import: &str) -> String {
-    let held = of_import(tenant, import);
-    value(
-        client,
-        "count()",
-        &format!("FROM cost_import_parts WHERE {held}"),
-    )
-    .await
-}
-
-/// The SHA-256 of the digests of `import`'s lines, in order.
-async fn content_hash(client: &ChClient, tenant: &str, import: &str) -> String {
-    let held = of_import(tenant, import);
-    value(
-        client,
-        "lower(hex(SHA256(arrayStringConcat(groupArray(digests)))))",
-        &format!(
-            "FROM (SELECT digests FROM cost_import_digests WHERE tenant_id = '{tenant}' \
-             AND batch_id IN (SELECT batch_id FROM cost_import_parts WHERE {held}) \
-             ORDER BY first_row)"
-        ),
-    )
-    .await
 }
 
 /// Every stored column of every line of `import` against ClickHouse's own
@@ -310,7 +224,7 @@ async fn a_delivery_arrives() {
         assert_eq!(content_hash(&client, tenant, &import).await, hash);
     }
 
-    // Every column filled, and the sums of seven lines in four currencies.
+    // Every column filled, and the sums of seven lines in three currencies.
     let all_columns = delivery("full69", &"0".repeat(64), 4, 1000);
     let all_columns = import_of(&server.create("t1", &all_columns), 201);
     let part = server.part("t1", &all_columns, 1, &agent_file("full69-1"));
@@ -318,12 +232,12 @@ async fn a_delivery_arrives() {
     assert_lines_are(&client, &database, ("t1", &all_columns), &["full69-1"]).await;
     let seven = delivery("totals7", &"0".repeat(64), 7, 1000);
     let seven = import_of(&server.create("t1", &seven), 201);
-    let part = server.part("t1", &seven, 1, &agent_file("totals7-1"));
+    let part = server.part("t1", &seven, 1, &seven_lines());
     sent.of(part, 200, 8, "seven lines");
     assert_eq!(
         totals(&client, "t1", &seven).await,
-        "{'':(7,7),'EUR':(3.25,-1.25),\
-         'JPY':(199999999999999999999999999.999999999998,2),'USD':(10.25,10.5)}"
+        "{'EUR':(3.25,-1.25),\
+         'JPY':(199999999999999999999999999.999999999998,2),'USD':(17.25,17.5)}"
     );
 
     // A part has no limit of 1 MiB; a create has.
@@ -341,14 +255,24 @@ async fn a_delivery_arrives() {
     each_statement_gives_each_tenant_its_own(&client, &tables(&database)).await;
 }
 
-/// The ID of the import that a create with `status` answered.
-fn import_of(reply: &Reply, status: u16) -> String {
-    assert_eq!(reply.status, status, "{}", reply.body);
-    let body: serde_json::Value = serde_json::from_str(&reply.body).expect("a JSON answer");
-    body["import_id"]
-        .as_str()
-        .expect("an import's ID")
-        .to_owned()
+/// Seven lines in three currencies, with the most that one amount can be.
+fn seven_lines() -> Vec<u8> {
+    let most = "99999999999999999999999999.999999999999";
+    let of = |values: [&'static str; 7]| values.map(Some);
+    BillLines::new(Version::V1_5, 7)
+        .with(
+            "BillingCurrency",
+            &of(["USD", "JPY", "USD", "EUR", "JPY", "USD", "EUR"]),
+        )
+        .with(
+            "BilledCost",
+            &of(["10.5", most, "-0.25", "3.25", most, "7", "0"]),
+        )
+        .with(
+            "EffectiveCost",
+            &of(["10.5", "1", "0", "-1.25", "1", "7", "0"]),
+        )
+        .to_parquet()
 }
 
 /// The same identity, source and attempt under two tenants.
@@ -388,6 +312,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
             content: tenant.to_owned(),
             quarantine_reason: tenant.to_owned(),
             validate_only: false,
+            account_scope: vec![tenant.to_owned()],
             created_at: own,
             claim_id: own as u128,
         };
@@ -397,6 +322,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
             attempt: 1,
             step_number: 1,
             outcome: tenant.to_owned(),
+            failures: vec![(own as u64, tenant.to_owned(), tenant.to_owned())],
             happened_at: own,
             claim_id: own as u128,
         };
@@ -434,13 +360,21 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
         let attempts = attempts.expect("the attempts");
         assert_eq!(attempts.len(), 1, "{tenant}");
         assert_eq!(attempts[0].import.content, tenant);
-        assert_eq!(attempts[0].first_step, tenant);
-        let parts = parts_held(client, tables, tenant, &id).await;
+        assert_eq!(attempts[0].import.account_scope, [tenant]);
+        let of_step = vec![(own, tenant.to_owned(), tenant.to_owned())];
+        let [step] = &attempts[0].steps[..] else {
+            panic!("{tenant}: {:?}", attempts[0].steps);
+        };
+        assert_eq!((step.number, step.outcome.as_str()), (1, tenant));
+        assert_eq!(step.faults, of_step);
+        let parts = parts_held(client, tables, tenant, &id, &attempts[0], 1).await;
         let parts = parts.expect("the parts");
         assert_eq!(parts.len(), 1, "{tenant}");
         assert_eq!(parts[0].faults_total(), own);
         let newest = newest_manifest(client, tables, tenant, &source_id, version).await;
-        assert_eq!(newest.expect("the manifest").named_manifest(), Some(tenant));
+        let newest = newest.expect("the manifest");
+        assert_eq!(newest.named_manifest(), Some(tenant));
+        assert_eq!(newest.registration(), Some(tenant));
         let listed = list_sources(client, tables, tenant).await;
         let listed = listed.expect("the sources");
         assert_eq!(listed.len(), 1, "{tenant}");
@@ -448,12 +382,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
         let newest = newest_imports(client, tables, tenant).await;
         let newest = newest.expect("the newest imports");
         assert_eq!(newest.len(), 1, "{tenant}");
-        assert_eq!(
-            newest[0].state(),
-            pulsus_costql::delivery::import::ImportState::Quarantined {
-                reason: tenant.to_owned()
-            }
-        );
+        assert_eq!(newest[0].state(), ImportState::Quarantined);
 
         let mut key = part_key(tenant, &id, 1);
         let part = standing::<PartRow>(client, tables, &key).await;
@@ -461,7 +390,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
         assert_eq!(part, (tenant.to_owned(), 1, own));
         let step = standing::<StepRow>(client, tables, &key).await;
         let step = step.expect("the step").expect("a row").standing;
-        assert_eq!(step, (tenant.to_owned(), own as i64));
+        assert_eq!(step, (tenant.to_owned(), of_step, own as i64));
         key.truncate(3);
         let import = standing::<ImportRow>(client, tables, &key).await;
         let import = import.expect("the import").expect("a row").standing;
@@ -598,30 +527,6 @@ async fn a_create_has_one_answer() {
     let of_t2 = with(&first, json!({"content_hash": OTHER5}));
     let of_t2 = server.create("t2", &of_t2);
     assert_ne!(import_of(&of_t2, 409), import);
-}
-
-const LONG_AGO: &str = "toDateTime64('2020-01-01 00:00:00', 3, 'UTC')";
-
-/// Puts an import of `delivery` there as if it had been created in 2020.
-async fn put_old_import(
-    client: &ChClient,
-    tenant: &str,
-    delivery: &serde_json::Value,
-    quarantine_reason: &str,
-) -> String {
-    let content = delivery.to_string();
-    let parsed = bill::delivery(content.as_bytes()).expect("a delivery");
-    let identity = parsed.identity(tenant, "gcp-main");
-    run(
-        client,
-        &format!(
-            "INSERT INTO cost_imports SELECT '{tenant}', '{identity}', 1, 'gcp-main', '{}', \
-             '{content}', '{quarantine_reason}', false, {LONG_AGO}, 1",
-            parsed.content_hash
-        ),
-    )
-    .await;
-    format!("{identity}-1")
 }
 
 /// T13.
@@ -951,7 +856,7 @@ async fn arriving(
     ArrivingPart {
         tenant: tenant.to_owned(),
         id,
-        source_id: attempt.import.source_id,
+        attempt,
         rows: delivery.rows_of(part).expect("the part"),
         delivery,
         part,
@@ -1150,7 +1055,7 @@ async fn a_part_is_cut_off() {
     run(
         &client,
         &format!(
-            "INSERT INTO cost_import_steps SELECT 't1', '{identity}', 1, 1, 'expired', \
+            "INSERT INTO cost_import_steps SELECT 't1', '{identity}', 1, 1, 'expired', [], \
              now64(3, 'UTC'), 1"
         ),
     )
@@ -1358,13 +1263,13 @@ async fn a_faulty_part_is_held() {
             (
                 "no-parquet",
                 b"no Parquet file".to_vec(),
-                r#"{"row_ordinal":0,"column":"","check":"format"}"#,
+                (0, "", "format"),
                 0,
             ),
             (
                 "one-line",
                 lines,
-                r#"{"row_ordinal":19000,"column":"ChargePeriodStart","check":"PRECISION_LOSS"}"#,
+                (19_000, "ChargePeriodStart", "PRECISION_LOSS"),
                 20_000,
             ),
         ] {
@@ -1376,10 +1281,9 @@ async fn a_faulty_part_is_held() {
                 assert_eq!(told, (200, r#"{"part":1}"#), "{name}, {attempt}");
             }
             let shown = server.import(tenant, &import);
-            let named = view(Some(&import), "receiving", 1_000_000, &[1], None).replace(
-                r#""failures":[],"failures_total":0"#,
-                &format!(r#""failures":[{fault}],"failures_total":1"#),
-            );
+            let named = view(Some(&import), "receiving", 1_000_000, &[1], None);
+            let (row_ordinal, column, check) = fault;
+            let named = with_faults(&named, &[(Some(1), row_ordinal, column, check)]);
             assert_eq!(shown.body, named, "{name}");
             let row = value(
                 &client,

@@ -22,3 +22,10 @@ pub mod fields;
 pub mod focus;
 pub mod part;
 pub mod source;
+
+// The builder of bill lines is the live suites' too, and names this crate.
+#[cfg(test)]
+extern crate self as pulsus_costql;
+#[cfg(test)]
+#[path = "../tests/support/bill_lines.rs"]
+mod bill_lines;

@@ -1,19 +1,32 @@
 //! What a create has to say for Cost and Usage: the values `delivery` is
 //! handed.
 
+use arrow_buffer::i256;
 use serde_json::Value;
 
 use crate::catalogue::NewestManifest;
 use crate::delivery::answer::Registered;
+use crate::delivery::totals::{PLACES, Sum, Totals};
 use crate::delivery::{Accepts, Delivery, ManifestTerms};
 use crate::errors::CostError;
 use crate::fields::{Place, Refusal};
 use crate::focus::Dataset;
-use crate::source::Manifest;
+use crate::source::{Manifest, Registration};
 
 const ACCEPTS: Accepts = Accepts {
     dataset,
     control_totals,
+    totals,
+    sums: [
+        Sum {
+            name: "billed",
+            column: "BilledCost",
+        },
+        Sum {
+            name: "effective",
+            column: "EffectiveCost",
+        },
+    ],
     manifest: |body| Ok(Manifest::parse(body)?.terms()),
 };
 
@@ -28,8 +41,16 @@ pub fn registered(found: &NewestManifest) -> Result<Registered, CostError> {
         Some(content) => Some(stored_manifest(content)?.terms()),
         None => None,
     };
+    let account_scope = match found.registration() {
+        Some(content) => Some(
+            Registration::parse(content.as_bytes())
+                .map_err(CostError::not_readable)?
+                .account_scope,
+        ),
+        None => None,
+    };
     Ok(Registered {
-        source_exists: found.source_exists(),
+        account_scope,
         newest: found.newest_version(),
         named,
     })
@@ -61,44 +82,53 @@ fn dataset(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     }
 }
 
-/// For each currency, its two sums.
 fn control_totals(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let sums = |sums: &Value| {
-        let Some(sums) = sums.as_object().filter(|sums| sums.len() == 2) else {
-            return false;
-        };
-        ["billed", "effective"].iter().all(|name| {
-            sums.get(*name)
-                .and_then(Value::as_str)
-                .is_some_and(is_amount)
-        })
-    };
-    let accepted = value.as_object().is_some_and(|currencies| {
-        currencies
-            .iter()
-            .all(|(currency, sent)| !currency.is_empty() && sums(sent))
-    });
-    match accepted {
-        true => Ok(()),
-        false => place.refuse(
+    match totals(value) {
+        Some(_) => Ok(()),
+        None => place.refuse(
             "must name for each currency billed and effective, each a decimal text with at most \
              26 whole digits and 12 decimal places, zeros at the end aside",
         ),
     }
 }
 
-/// Whether `Decimal(38, 12)` holds the number `text` names, exactly.
-fn is_amount(text: &str) -> bool {
-    let digits = text.strip_prefix('-').unwrap_or(text);
+/// For each currency, its two sums.
+fn totals(value: &Value) -> Option<Totals> {
+    let mut totals = Totals::default();
+    for (currency, sent) in value.as_object()? {
+        let sent = sent.as_object().filter(|sums| sums.len() == 2)?;
+        let sum = |sum: Sum| amount(sent.get(sum.name)?.as_str()?);
+        let [billed, effective] = ACCEPTS.sums.map(sum);
+        if currency.is_empty() {
+            return None;
+        }
+        totals.add(currency, [billed?, effective?].map(i256::from_i128));
+    }
+    Some(totals)
+}
+
+/// The number `text` names, in units of the 12th place, if `Decimal(38, 12)`
+/// holds it exactly.
+fn amount(text: &str) -> Option<i128> {
+    let (sign, digits) = match text.strip_prefix('-') {
+        Some(digits) => (-1, digits),
+        None => (1, text),
+    };
     let (whole, places) = match digits.split_once('.') {
-        Some((_, "")) => return false,
+        Some((_, "")) => return None,
         Some(split) => split,
         None => (digits, ""),
     };
     let all_digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
-    !whole.is_empty()
-        && all_digits(whole)
-        && all_digits(places)
-        && whole.trim_start_matches('0').len() <= 26
-        && places.trim_end_matches('0').len() <= 12
+    if whole.is_empty() || !all_digits(whole) || !all_digits(places) {
+        return None;
+    }
+    let whole = whole.trim_start_matches('0');
+    let places = places.trim_end_matches('0');
+    if whole.len() > 26 || places.len() > PLACES as usize {
+        return None;
+    }
+    let places_wide = PLACES as usize;
+    let size: i128 = format!("{whole}{places:0<places_wide$}").parse().ok()?;
+    Some(sign * size)
 }

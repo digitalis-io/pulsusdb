@@ -178,6 +178,11 @@ pub(crate) fn list_of_texts(value: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+/// The texts of a list that has passed its check; none when it was not sent.
+pub(crate) fn texts_of(object: &Object, name: &str) -> Vec<String> {
+    object.get(name).and_then(list_of_texts).unwrap_or_default()
+}
+
 pub(crate) fn true_or_false(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value {
         Value::Bool(_) => Ok(()),

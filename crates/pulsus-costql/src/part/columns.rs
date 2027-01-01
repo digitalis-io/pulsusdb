@@ -9,9 +9,6 @@ use crate::focus::{self, Dataset, Kind, Version};
 /// The version whose columns the table of lines has.
 pub const STORED_VERSION: Version = Version::V1_5;
 
-/// The columns without which no line can be stored.
-pub const NEEDED: [&str; 2] = ["BillingPeriodStart", "ChargePeriodStart"];
-
 /// The most bytes a number of a file may have: those of 76 digits.
 pub(super) const NUMBER_BYTES: usize = 32;
 
@@ -71,11 +68,6 @@ pub fn targets(schema: &SchemaDescriptor, version: Version, faults: &mut Faults)
             Err(check) => faults.of_file(name, check),
         }
     }
-    for needed in NEEDED {
-        if sent.iter().all(|(_, column)| column.name() != needed) {
-            faults.of_file(needed, Check::MissingColumn);
-        }
-    }
     targets
 }
 
@@ -86,18 +78,21 @@ fn place(name: &str, version: Version) -> Option<(Kind, Goes)> {
         return Some((Kind::String, Goes::Extension));
     }
     let column = focus::column(version, Dataset::CostAndUsage, name)?;
-    let goes = match stored_at(name) {
-        Some(at) => Goes::Column(at),
-        None if name == PROVIDER && !has(version, SERVICE_PROVIDER) => {
-            stored_at(SERVICE_PROVIDER).map_or(Goes::Extension, Goes::Both)
-        }
-        None => Goes::Extension,
+    let goes = match (stored_at(name), stored_at(todays_name(name, version))) {
+        (Some(at), _) => Goes::Column(at),
+        (None, Some(at)) => Goes::Both(at),
+        (None, None) => Goes::Extension,
     };
     Some((column.kind, goes))
 }
 
-fn has(version: Version, name: &str) -> bool {
-    focus::column(version, Dataset::CostAndUsage, name).is_some()
+/// What the stored version calls the column `name` of `version`.
+pub(super) fn todays_name(name: &str, version: Version) -> &str {
+    let has = |name| focus::column(version, Dataset::CostAndUsage, name).is_some();
+    match name {
+        PROVIDER if !has(SERVICE_PROVIDER) => SERVICE_PROVIDER,
+        _ => name,
+    }
 }
 
 /// The place of a column among those of a stored line.
@@ -340,7 +335,9 @@ mod tests {
                 .iter()
                 .map(|check| format!("0 {name} {check}"))
                 .collect();
-            assert_eq!(named(&summary.faults), faults, "{declared}");
+            let mut found = named(&summary.faults);
+            found.retain(|fault| !fault.ends_with("missing_column"));
+            assert_eq!(found, faults, "{declared}");
         }
     }
 }

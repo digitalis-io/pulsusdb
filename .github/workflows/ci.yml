@@ -1823,6 +1823,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test costql_imports_cluster_live
 
+      # Issue #1043: a bill is checked from a server that lacks some of its
+      # rows: no verdict before they are all there, and one verdict from two.
+      - name: The check of a bill on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test costql_commit_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v
