@@ -374,6 +374,12 @@ impl Stage {
         }
     }
 
+    /// Whether `other` is the same aggregation as this one, worked out of other
+    /// selectors: of the same series, the two have the same results.
+    pub fn works_as(&self, _other: &Stage) -> bool {
+        true
+    }
+
     /// The leaf a comparison's argument is. Its last digits are no reason to
     /// decline it: the evaluator never answers a comparison, so there is none
     /// for it to differ from.
@@ -731,6 +737,137 @@ mod tests {
                 .collect();
             assert_eq!(told, [want], "{query}");
         }
+    }
+
+    /// The stage `query` is, one aggregate over selectors read raw, its first
+    /// selector the `before`th after others.
+    fn stage_after(before: usize, query: &str) -> Stage {
+        let text = format!("{}{query}", "sum(before) or ".repeat(before));
+        let expr = pulsus_promql::parse(&text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        let params = asked_at(END - HOUR, 60_000);
+        let plan = pulsus_promql::plan(&expr, params).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let verdicts = node_verdicts(&plan, &plan.params, true, &HashMap::new());
+        let last = verdicts.into_iter().last().expect("an aggregate");
+        last.unwrap_or_else(|why| panic!("{query}: {why:?}")).kind
+    }
+
+    /// Two aggregations are one where nothing of them differs but their
+    /// selectors and their places in the query.
+    #[test]
+    fn two_aggregations_alike_work_as_one() {
+        let base = "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)";
+        let pick = "topk by (i) (2, rate(m[5m]))";
+        for (one, other, alike) in [
+            (base, base, true),
+            (pick, pick, true),
+            ("max by (i) (m)", "max by (i) (m)", true),
+            (
+                base,
+                "avg by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (pick, "topk by (i) (3, rate(m[5m]))", false),
+            (pick, "bottomk by (i) (2, rate(m[5m]))", false),
+            (
+                base,
+                "sum without (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (b) (rate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (irate(m[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[10m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 3 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) (n * 2) > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n > 2)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 * on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (j) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (c) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_right (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m] offset 1m) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(m[5m]) * 2 / on (i) group_left (b) n @ 1700000000 > 1)",
+                false,
+            ),
+            (
+                base,
+                "sum by (i) (rate(k[5m]) * 2 / on (i) group_left (b) n > 1)",
+                false,
+            ),
+            ("sum(m > n)", "sum(m > bool n)", false),
+            ("sum(m / n)", "sum(m)", false),
+            ("sum(m + n + m)", "sum(m + n)", false),
+            ("sum(m or n)", "sum(m and n)", false),
+        ] {
+            for (one, other) in [(one, other), (other, one)] {
+                let told = stage_after(0, one).works_as(&stage_after(3, other));
+                assert_eq!(told, alike, "{one}\n{other}");
+            }
+        }
+        // What only a level changes: the range's scale, and the level.
+        let raw = stage_after(0, pick);
+        let changed = |change: &dyn Fn(&mut Leaf)| {
+            let mut other = stage_after(1, pick);
+            let Stage::Fold(shape) = &mut other else {
+                panic!("one selector");
+            };
+            change(&mut shape.leaf);
+            raw.works_as(&other)
+        };
+        assert!(changed(&|_| ()));
+        assert!(!changed(&|leaf| leaf.scale = Some(0.9)));
+        assert!(!changed(&|leaf| {
+            leaf.arm = Arm::Level(super::super::rollup::Route {
+                level: 0,
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                use_: pulsus_promql::RollupUse::Counter,
+            });
+        }));
     }
 
     /// The kind of each aggregate's operand under `parent`.

@@ -46,6 +46,18 @@ pub(in crate::metrics) enum Forms {
     Tables(u8),
 }
 
+impl Forms {
+    /// Those of a statement sent with the tables `names`.
+    fn of(names: impl Iterator<Item = names::TableName>) -> Self {
+        let mut names = names.map(|name| Form::Table { name });
+        let first = names.next().expect("a table");
+        match names.count() {
+            0 => Forms::One(first),
+            later => Forms::Tables(later as u8 + 1),
+        }
+    }
+}
+
 /// The five facts in one word: the shape (bit 0), the charge rule's tag
 /// (bits 1–4, 0 for none), the forms (bit 40 for several tables, their number
 /// less one at 41–43, or the one form there), the label source (bits 47–48),
@@ -603,13 +615,7 @@ pub(in crate::metrics) fn compare(
 
 /// A statement written from the stages over `leaves`: a table sent for each.
 fn over_leaves(cq: &CompiledQuery<'_>, leaves: &stages::LeavesSql<'_>, text: String) -> Statement {
-    let table = |name| Form::Table { name };
-    let mut lists = leaves.lists().map(table);
-    let first = lists.next().expect("a leaf");
-    let forms = match lists.count() {
-        0 => Forms::One(first),
-        later => Forms::Tables(later as u8 + 1),
-    };
+    let forms = Forms::of(leaves.lists());
     built(
         cq,
         Statement::new(
@@ -2004,6 +2010,54 @@ mod tests {
         }
         assert!(failures.is_empty(), "T63a-4:\n{}", failures.join("\n"));
         assert_eq!(size_of::<Statement>(), 24, "T-P3b-5: a statement's size");
+    }
+
+    /// A comparison of two ratios goes with six tables (issue #873), and each
+    /// is a table of the request where its text is checked; one it does not go
+    /// with is not.
+    #[test]
+    fn every_table_of_a_comparison_is_sent() {
+        use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
+        use names::TableName;
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("a tenant");
+        let cq = compiled_for(&TEST_GRID, &tenant);
+        let own = [0, 1].map(TableName::of_side);
+        let of_arguments = [(0, 0), (0, 1), (1, 0), (1, 1)]
+            .map(|(argument, side)| TableName::of_argument(argument, side));
+        let six: Vec<TableName> = own.into_iter().chain(of_arguments).collect();
+        let texts: Vec<&str> = six.iter().map(|name| name.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "ids_lhs",
+                "ids_rhs",
+                "first_lhs",
+                "first_rhs",
+                "second_lhs",
+                "second_rhs"
+            ]
+        );
+        let text: Vec<String> = texts
+            .iter()
+            .map(|name| format!("SELECT fp FROM {name}"))
+            .collect();
+        let text = text.join("\nUNION ALL\n");
+        for (sent, passes) in [(&six[..], true), (&six[..5], false), (&six[1..], false)] {
+            let statement = built(
+                &cq,
+                Statement::new(
+                    text.clone(),
+                    Facts::given(
+                        Some(ChargeRule::Runs),
+                        Forms::of(sent.iter().copied()),
+                        LabelSource::List,
+                    ),
+                ),
+            );
+            let names: Vec<TableName> = statement.table_sides().map(|(_, name)| name).collect();
+            assert_eq!(names, sent);
+            assert_eq!(statement.checked(), passes, "{sent:?}");
+        }
     }
 
     /// **U9b6-2** (issue #989 step 9b-6): a statement is built deciding

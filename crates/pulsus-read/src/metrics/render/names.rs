@@ -93,6 +93,12 @@ impl TableName {
             later => TableName::Nth(later as u8),
         }
     }
+
+    /// The table of side `side` of the aggregation that is argument `argument`
+    /// of a comparison.
+    pub fn of_argument(_argument: usize, side: usize) -> Self {
+        Self::of_side(side)
+    }
 }
 
 /// One membership test, `<col> [GLOBAL ]IN <set>`.

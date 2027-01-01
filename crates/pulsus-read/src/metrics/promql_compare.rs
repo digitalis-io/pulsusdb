@@ -362,6 +362,24 @@ mod tests {
             ),
             ("compare(m_total >= bool 0, irate(n_total[5m]) > 5)", 0),
             ("compare(m_total, rate(n_total[12m]) > 5)", 2 * DAY),
+            // Aggregations: two alike, two that are not, one of which has other
+            // times, and one beside a selector.
+            (
+                "compare(sum by (i) (rate(m_total[12m])), sum by (i) (rate(m_total[12m])) > 5)",
+                2 * DAY,
+            ),
+            (
+                "compare(sum by (i) (m_total / n_total), max by (i) (m_total @ 1764990000) * 2)",
+                2 * DAY,
+            ),
+            (
+                "compare(topk(3, irate(m_total[5m])), sum by (i) (n_total offset 1h))",
+                0,
+            ),
+            (
+                "compare(m_total, count by (i) (n_total offset 12m))",
+                2 * DAY,
+            ),
         ] {
             let sent = sent(query, back_ms).await;
             let [text] = texts(&sent)[..] else {
@@ -460,8 +478,47 @@ mod tests {
             (r#"{__name__="m_total"} * 60 > bool 5"#, None),
             ("-rate(m_total[5m] offset 1h) > 5", None),
             ("quantile_over_time(0.9, m_total[5m])", None),
-            ("sum(m_total)", Some("sum()")),
+            ("sum by (i) (m_total) * 60 > bool 5", None),
+            ("-sum(rate(m_total[5m] offset 1h) / n_total) > 5", None),
+            ("topk(3, rate(m_total[5m]))", None),
+            ("sum(stddev_over_time(m_total[5m]) == 0)", None),
+            ("sum by (i) (m_total or n_total or m_total)", None),
             ("count_values(\"v\", m_total)", Some("count_values()")),
+            ("sum(max by (i) (m_total))", Some("sum() of max()")),
+            ("max(sum(rate(m_total[1h:1m])))", Some("max() of sum()")),
+            (
+                "sum by (__name__) (rate(m_total[5m]))",
+                Some("sum() by the metric's name"),
+            ),
+            (
+                "sum(m_total + fill(0) n_total)",
+                Some("sum() of \"+\" with fill"),
+            ),
+            (
+                "sum(m_total / on (i) n_total / n_total)",
+                Some("sum() of \"/\" of more than two vectors, matched by chosen labels"),
+            ),
+            ("topk(3, m_total or n_total)", Some("topk() of \"or\"")),
+            (
+                "sum(label_join(m_total, \"a\", \"\", \"i\"))",
+                Some("sum() of label_join()"),
+            ),
+            (
+                "sum(n_total / abs(timestamp(m_total)))",
+                Some("sum() of \"/\" of timestamp()"),
+            ),
+            (
+                "sum(n_total / {i=\"a\"})",
+                Some("sum() of \"/\" of a selector without a metric name"),
+            ),
+            (
+                "avg(rate(m_total[1h:1m]))",
+                Some("avg() of rate() of a subquery"),
+            ),
+            (
+                "avg(m_total * scalar(n_total))",
+                Some("avg() of a number that can change with the step"),
+            ),
             (
                 "abs(label_join(m_total, \"a\", \"\", \"i\"))",
                 Some("label_join()"),
