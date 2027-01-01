@@ -126,14 +126,14 @@ pub(super) fn bucketed_range_sql(
     // Issue #624, part 3a (D2): a `regexp` count's captures join the group
     // key. The planner rendered the pattern before it chose this route.
     let regexp = match &mp.value {
-        super::sql::MetricValue::Staged(s) => s.regexp.as_ref().map(|r| {
-            let indexes: Vec<usize> = r.groups.iter().map(|(_, i)| *i).collect();
-            match r.parser {
+        super::sql::MetricValue::Staged(staged) => staged.regexp.as_ref().map(|regexp| {
+            let indexes: Vec<usize> = regexp.groups.iter().map(|(_, i)| *i).collect();
+            match regexp.parser {
                 super::sql::CaptureParser::Regexp => {
-                    super::predicate::regexp_group_columns(&r.pattern, &indexes)
+                    super::predicate::regexp_group_columns(&regexp.pattern, &indexes)
                 }
                 super::sql::CaptureParser::Pattern => {
-                    super::predicate::pattern_group_columns(&r.pattern, &indexes)
+                    super::predicate::pattern_group_columns(&regexp.pattern, &indexes)
                 }
             }
             .expect("the planner rendered this pattern (issue #624, parts 3a and 3c)")
@@ -142,9 +142,9 @@ pub(super) fn bucketed_range_sql(
     };
     // Issue #624, part 3b: a `| json` count's key labels join the group key.
     let json = match &mp.value {
-        super::sql::MetricValue::Staged(s) => match &s.json {
-            Some(j) => Some(
-                super::sql::json_count_columns(j.form, &j.keys)
+        super::sql::MetricValue::Staged(staged) => match &staged.json {
+            Some(json) => Some(
+                super::sql::json_count_columns(json.form, &json.keys)
                     .map_err(|_| BucketGridRefusal::RollupSource)?,
             ),
             None => None,
@@ -154,16 +154,16 @@ pub(super) fn bucketed_range_sql(
     // Issue #624, part 3d: a `| logfmt` count's relevant fields join the
     // group key.
     let logfmt = match &mp.value {
-        super::sql::MetricValue::Staged(s) => s
+        super::sql::MetricValue::Staged(staged) => staged
             .logfmt
             .as_ref()
             .map(|l| super::sql::logfmt_count_columns(&l.names)),
         _ => None,
     };
     let extraction = match (&regexp, &json, &logfmt) {
-        (Some(r), _, _) => Some(super::sql::GroupExtraction::Regexp(r)),
-        (None, Some(j), _) => Some(super::sql::GroupExtraction::Json(j)),
-        (None, None, Some(l)) => Some(super::sql::GroupExtraction::Logfmt(l)),
+        (Some(regexp), _, _) => Some(super::sql::GroupExtraction::Regexp(regexp)),
+        (None, Some(json), _) => Some(super::sql::GroupExtraction::Json(json)),
+        (None, None, Some(logfmt)) => Some(super::sql::GroupExtraction::Logfmt(logfmt)),
         (None, None, None) => None,
     };
     // Issue #624: #507's statement when the range equals the step, which is
@@ -243,12 +243,12 @@ pub(super) fn remove_unkept_reserved<R: CarriesMetadata>(
     row: &R,
     sm_ctx: &StructuredMetadataCtx,
 ) {
-    let Some(p) = parent_sum else {
+    let Some(parent_sum) = parent_sum else {
         return;
     };
     let slot_err = !row.metadata_text().is_empty() && !sm_ctx.err.is_empty();
     if !slot_err {
-        p.remove_unkept_reserved(labels);
+        parent_sum.remove_unkept_reserved(labels);
     }
 }
 
@@ -260,9 +260,9 @@ pub(super) fn remove_unkept_reserved<R: CarriesMetadata>(
 /// where the statement could not. The scan budget (307) is its `422`, a
 /// timeout (159) is the timeout response, and a row that does not decode is
 /// a defect in the row type — none of them is a reason to read the lines.
-pub(super) fn bucketed_statement_failure_goes_to_todays_route(e: &ChError) -> bool {
+pub(super) fn bucketed_statement_failure_goes_to_todays_route(error: &ChError) -> bool {
     matches!(
-        e,
+        error,
         ChError::Server {
             code: CODE_MEMORY_LIMIT_EXCEEDED | CODE_THROW_IF,
             ..
@@ -298,10 +298,10 @@ pub(in crate::logql) async fn fold_bucketed_rows(
     while let Some(row) = rows.next().await {
         match row {
             Ok(row) => groups.push_row(&row)?,
-            Err(e) if bucketed_statement_failure_goes_to_todays_route(&e) => {
+            Err(error) if bucketed_statement_failure_goes_to_todays_route(&error) => {
                 return Ok(BucketedRows::TodaysRoute);
             }
-            Err(e) => return Ok(BucketedRows::Failed(e)),
+            Err(error) => return Ok(BucketedRows::Failed(error)),
         }
     }
     Ok(BucketedRows::Folded(groups))
@@ -375,9 +375,9 @@ pub(super) fn one_point_answer(mp: &MetricPlan, result: QueryResult) -> QueryRes
         QueryResult::Matrix(series) => QueryResult::Vector(
             series
                 .into_iter()
-                .filter_map(|s| {
-                    s.points.last().map(|(_, value)| VectorSample {
-                        labels: s.labels,
+                .filter_map(|one| {
+                    one.points.last().map(|(_, value)| VectorSample {
+                        labels: one.labels,
                         value: *value,
                     })
                 })
@@ -409,12 +409,12 @@ pub(super) fn one_point_answer(mp: &MetricPlan, result: QueryResult) -> QueryRes
 pub fn bucketed_fallback_client_agg(mp: &MetricPlan) -> ClientAgg {
     // Issue #624, part 2: a staged plan carries the aggregation today's
     // route runs, its stages included.
-    if let super::sql::MetricValue::Staged(s) = &mp.value {
-        return s.todays_route.clone();
+    if let super::sql::MetricValue::Staged(staged) = &mp.value {
+        return staged.todays_route.clone();
     }
     // Issue #624, part 4: so does a reduced one.
-    if let super::sql::MetricValue::Reduced(r) = &mp.value {
-        return r.todays_route.clone();
+    if let super::sql::MetricValue::Reduced(reduced) = &mp.value {
+        return reduced.todays_route.clone();
     }
     ClientAgg {
         pipeline: Vec::new(),
