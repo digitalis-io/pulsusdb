@@ -396,14 +396,45 @@ where
 /// `ValidateRequestHeaderLayer::custom` rather than tower-http's own
 /// `::basic` constructor, which has been deprecated since tower-http 0.6.7.
 pub(crate) fn auth_layer(config: &Config) -> Option<ValidateRequestHeaderLayer<BasicAuth>> {
+    Some(ValidateRequestHeaderLayer::custom(BasicAuth {
+        expected: expected_login(config)?,
+        json: false,
+    }))
+}
+
+/// The `Authorization` value of the configured login; `None` when none is
+/// configured.
+fn expected_login(config: &Config) -> Option<String> {
     let user = config.auth_user.as_deref()?;
     let password = config.auth_password.as_ref()?;
     let credentials = format!("{user}:{}", password.expose());
-    let expected = format!("Basic {}", base64_encode(credentials.as_bytes()));
-    Some(ValidateRequestHeaderLayer::custom(BasicAuth {
-        expected,
-        json: false,
-    }))
+    Some(format!("Basic {}", base64_encode(credentials.as_bytes())))
+}
+
+/// Issue #1043: what [`auth_layer`] answers a request with `headers`, for a
+/// router that has to answer a wrong method first; `None` lets it pass.
+pub(crate) fn login_refusal(
+    config: &Config,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response<Body>> {
+    refuse_other_login(&expected_login(config)?, headers)
+}
+
+/// `401` unless `headers` carry exactly the `expected` login.
+fn refuse_other_login(expected: &str, headers: &axum::http::HeaderMap) -> Option<Response<Body>> {
+    let matches = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == expected);
+    if matches {
+        return None;
+    }
+    let mut refusal = Response::new(Body::from("unauthorized"));
+    *refusal.status_mut() = StatusCode::UNAUTHORIZED;
+    refusal
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+    Some(refusal)
 }
 
 /// HTTP Basic auth for the admin UI (issue #746): the pair
@@ -437,36 +468,24 @@ impl<B> ValidateRequest<B> for BasicAuth {
     type ResponseBody = Body;
 
     fn validate(&mut self, request: &mut Request<B>) -> Result<(), Response<Self::ResponseBody>> {
-        let matches = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value == self.expected);
-        if matches {
+        let Some(mut refusal) = refuse_other_login(&self.expected, request.headers()) else {
             return Ok(());
-        }
+        };
         // Issue #816: a gRPC export is refused as a gRPC server refuses it.
         // A client that decodes the body before the HTTP status (tonic)
         // would read this `401`'s text body as a broken frame.
         if DEADLINE_GRPC_PATHS.contains(&request.uri().path()) {
             return Err(crate::grpc::unauthenticated_response());
         }
-        let mut res = if self.json {
-            let mut res = Response::new(Body::from(
-                r#"{"errors":[{"field":null,"message":"unauthorized"}]}"#,
-            ));
-            res.headers_mut().insert(
+        if self.json {
+            *refusal.body_mut() =
+                Body::from(r#"{"errors":[{"field":null,"message":"unauthorized"}]}"#);
+            refusal.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
-            res
-        } else {
-            Response::new(Body::from("unauthorized"))
-        };
-        *res.status_mut() = StatusCode::UNAUTHORIZED;
-        res.headers_mut()
-            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
-        Err(res)
+        }
+        Err(refusal)
     }
 }
 
@@ -563,6 +582,18 @@ pub(crate) fn explain_only_route(
         .map(|(_, _, w)| *w)
 }
 
+/// Issue #914: the `400` of `X-Pulsus-Explain: only` on a route that does
+/// not answer it.
+pub(crate) fn explain_only_refusal(
+    pattern: Option<&axum::extract::MatchedPath>,
+    uri: &axum::http::Uri,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let route = pattern.map_or(uri.path(), axum::extract::MatchedPath::as_str);
+    let body = format!("X-Pulsus-Explain: only is not supported on {route}");
+    (StatusCode::BAD_REQUEST, body).into_response()
+}
+
 /// Issue #914: refuses `X-Pulsus-Explain: only` with `400` on every route
 /// [`explain_only_route`] does not list, and answers a route whose engine
 /// withholds through [`crate::explain_only::answer`]. A route layer: it
@@ -572,20 +603,10 @@ pub(crate) async fn explain_only_gate(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse;
     if explain_mode(req.headers()) == ExplainMode::Only {
-        let pattern = req
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .map(axum::extract::MatchedPath::as_str);
-        match pattern.and_then(|p| explain_only_route(p, req.method())) {
-            None => {
-                let body = format!(
-                    "X-Pulsus-Explain: only is not supported on {}",
-                    pattern.unwrap_or(req.uri().path())
-                );
-                return (StatusCode::BAD_REQUEST, body).into_response();
-            }
+        let pattern = req.extensions().get::<axum::extract::MatchedPath>();
+        match pattern.and_then(|pattern| explain_only_route(pattern.as_str(), req.method())) {
+            None => return explain_only_refusal(pattern, req.uri()),
             Some(Withholding::Handler) => {}
             Some(Withholding::Engine(name)) => {
                 return crate::explain_only::answer(name, next.run(req)).await;
@@ -700,6 +721,8 @@ mod tests {
             "/api/v1/status/flags",
             "/api/v1/status/runtimeinfo",
             "/api/v1/status/tsdb",
+            "/api/v1/cost/sources",
+            "/api/v1/cost/sources/gcp-main/manifests/1",
         ] {
             assert_eq!(
                 deadline_class(path),
@@ -1317,11 +1340,14 @@ mod tests {
     #[test]
     fn explain_mode_reads_the_header_values() {
         fn mode(values: &[&str]) -> ExplainMode {
-            let mut h = axum::http::HeaderMap::new();
-            for v in values {
-                h.append("x-pulsus-explain", HeaderValue::from_str(v).expect("value"));
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append(
+                    "x-pulsus-explain",
+                    HeaderValue::from_str(value).expect("value"),
+                );
             }
-            explain_mode(&h)
+            explain_mode(&headers)
         }
         let got = [
             mode(&[]),

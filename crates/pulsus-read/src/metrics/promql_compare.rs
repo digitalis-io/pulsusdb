@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use pulsus_promql::plan::{OverTimeParamFn, RangeSource, for_each_child};
+use pulsus_promql::plan::{OverTimeParamFn, RangeSource};
 use pulsus_promql::{Labels, PlanExpr, PromqlError, QueryPlan, SelectorId, SelectorSpec};
 
 use super::compile::{operator_of, spelled};
@@ -15,7 +15,7 @@ use super::grouped::{
 use super::pair_table::NumberedSide;
 use super::series_table::{GroupKey, NodeSeries};
 use super::shape::FoldShape;
-use super::stage::{DeclinedAt, NodeDecline, Refused, Stage};
+use super::stage::{NodeDecline, Refused, Stage, combines};
 use crate::compare::{META_TYPE, SIDES};
 
 /// How many arguments a comparison has.
@@ -236,43 +236,28 @@ pub fn too_long() -> PromqlError {
 }
 
 /// What the comparison of `plan` that `refused` is about is refused with;
-/// `None` for an aggregate, which is read in. The one place that words it:
-/// from the outside in, down to the node that is declined, the numbers
-/// around each passed over.
+/// `None` for an aggregate, which is read in. The one place that words it.
 pub fn refusal(plan: &QueryPlan, refused: &Refused) -> Option<PromqlError> {
-    let argument = argument_of(&plan.root, refused.self_pos?, refused.argument?)?;
-    Some(unsupported(declined(plan, argument, refused.why)))
+    let path = refused.declined?.in_query(plan);
+    declined(plan, &path, refused.why).map(unsupported)
 }
 
-/// The argument `at` of the comparison at `self_pos` under `expr`.
-fn argument_of(expr: &PlanExpr, self_pos: usize, at: usize) -> Option<&PlanExpr> {
-    if let PlanExpr::Compare {
-        first,
-        second,
-        self_pos: own,
-        ..
-    } = expr
-        && *own == self_pos
-    {
-        return [first, second].get(at).map(|argument| &***argument);
-    }
-    let mut found = None;
-    for_each_child(expr, &mut |child| {
-        found = found.or_else(|| argument_of(child, self_pos, at));
-    });
-    found
-}
-
-fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
-    let DeclinedAt { around, node } = super::stage::declined_in(plan, argument, why);
+/// What is said where the last expression of `path` is declined for `why`: it,
+/// and what of the comparison's argument stands around it, from the outside
+/// in, but for the numbers and the functions of one value.
+fn declined(plan: &QueryPlan, path: &[&PlanExpr], why: NodeDecline) -> Option<String> {
+    let (&node, outer) = path.split_last()?;
+    let argument = outer.rsplit(|expr| matches!(expr, PlanExpr::Compare { .. }));
+    let around = argument.take(1).flatten().copied();
+    let around: Vec<&PlanExpr> = around.filter(|expr| groups(expr)).collect();
     let over = match why {
         NodeDecline::Parameter => "a number that can change with the step".to_string(),
-        NodeDecline::GridOverflow => return not_over("times this far apart"),
-        NodeDecline::StatementTooLarge => return TOO_LONG.to_string(),
+        NodeDecline::GridOverflow => return Some(not_over("times this far apart")),
+        NodeDecline::StatementTooLarge => return Some(TOO_LONG.to_string()),
         NodeDecline::Selector => {
             let inside = selector_of(node).is_some_and(|id| plan.selectors[id].in_subquery);
             if inside {
-                return "compare() inside a subquery".to_string();
+                return Some("compare() inside a subquery".to_string());
             }
             unread_selector(plan, node)
         }
@@ -291,7 +276,13 @@ fn declined(plan: &QueryPlan, argument: &PlanExpr, why: NodeDecline) -> String {
         Some(operator) => format!("\"{operator}\" of "),
         None => format!("{} of ", spelled(outer)),
     });
-    not_over(&(around.collect::<String>() + &over))
+    Some(not_over(&(around.collect::<String>() + &over)))
+}
+
+/// Whether `expr` makes series of several: an aggregation, or an operator
+/// between two vectors.
+fn groups(expr: &PlanExpr) -> bool {
+    matches!(expr, PlanExpr::Aggregate { .. }) || combines(expr)
 }
 
 /// An operator whose results are not worked out: no statement computes it, or
@@ -310,28 +301,15 @@ fn uncombined(around: &[&PlanExpr], node: &PlanExpr) -> String {
     }
 }
 
-/// What of a match, `node` the outermost operator of it, is not worked out.
+/// What of the match of `node` is not worked out.
 fn unmatched(node: &PlanExpr) -> String {
-    let quoted = |node| format!("\"{}\"", operator_of(node).unwrap_or_default());
-    match filled(node) {
-        Some(filled) => format!("{} with fill", quoted(filled)),
-        None => format!(
-            "{} of more than two vectors, matched by chosen labels",
-            quoted(node)
-        ),
+    let operator = operator_of(node).unwrap_or_default();
+    match node {
+        PlanExpr::Binary { fill, .. } if *fill != pulsus_promql::FillValues::default() => {
+            format!("\"{operator}\" with fill")
+        }
+        _ => format!("\"{operator}\" of more than two vectors, matched by chosen labels"),
     }
-}
-
-/// The first operator in `node` with a `fill`.
-fn filled(node: &PlanExpr) -> Option<&PlanExpr> {
-    if let PlanExpr::Binary { fill, .. } = node
-        && *fill != pulsus_promql::FillValues::default()
-    {
-        return Some(node);
-    }
-    let mut found = None;
-    for_each_child(node, &mut |child| found = found.or_else(|| filled(child)));
-    found
 }
 
 /// What a range function reads, `None` for any other expression.
@@ -884,6 +862,10 @@ mod tests {
                 Some("a metric name with a second matcher on the name"),
             ),
             (
+                r#"rate({__name__="m_total", __name__!="n"}[5m])"#,
+                Some("rate() of a metric name with a second matcher on the name"),
+            ),
+            (
                 "m_total * scalar(n_total)",
                 Some("a number that can change with the step"),
             ),
@@ -904,6 +886,27 @@ mod tests {
                     (Err(refused), None) => panic!("{query}: {refused}"),
                 }
             }
+        }
+    }
+
+    /// `predict_linear` at a fixed time, in a query over many steps, is refused
+    /// for the time, not for its number.
+    #[tokio::test]
+    async fn a_prediction_at_a_fixed_time_is_named() {
+        let fixed = "predict_linear(m_total[5m] @ end(), 60)";
+        for query in [
+            format!("compare({fixed}, n_total)"),
+            format!("compare(n_total, {fixed})"),
+            format!("compare({fixed} ^ 2, n_total)"),
+        ] {
+            let Err(refused) = explain_only_back(&query, 2 * DAY, 12 * MINUTE, None).await else {
+                panic!("{query} is answered");
+            };
+            assert_eq!(
+                refused.to_string(),
+                "promql: not yet supported: compare() over predict_linear() at a fixed time",
+                "{query}"
+            );
         }
     }
 

@@ -110,9 +110,59 @@ pub type Verdict = Result<PushShape, Refused>;
 pub struct Refused {
     pub self_pos: Option<usize>,
     pub why: NodeDecline,
-    /// Of a comparison, the argument it is declined for: nothing else can
-    /// work that one out, so the query is refused.
-    pub argument: Option<usize>,
+    /// Of a comparison, the place of what in it is declined: nothing else can
+    /// work that one out, so the query is refused, and says this.
+    pub declined: Option<Place>,
+}
+
+/// Where an expression stands in a query: how many [`for_each_child`] meets
+/// before it, from the whole of it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place(usize);
+
+impl Place {
+    /// The place of `node`, an expression of `plan` itself.
+    fn of(plan: &QueryPlan, node: &PlanExpr) -> Option<Place> {
+        let mut met = 0;
+        let wanted = &mut |expr: &PlanExpr| {
+            met += 1;
+            std::ptr::eq(expr, node)
+        };
+        first_met(&plan.root, wanted, &mut Vec::new()).then(|| Place(met - 1))
+    }
+
+    /// The expression of `plan` that stands here, the last, after those it
+    /// stands in, from the whole query in.
+    pub fn in_query(self, plan: &QueryPlan) -> Vec<&PlanExpr> {
+        let mut left = self.0 + 1;
+        let wanted = &mut |_: &PlanExpr| {
+            left -= 1;
+            left == 0
+        };
+        let mut path = Vec::new();
+        first_met(&plan.root, wanted, &mut path);
+        path
+    }
+}
+
+/// Adds to `path` the way from `expr` to the first expression of it, itself
+/// included, that is `wanted`, if one is.
+fn first_met<'e>(
+    expr: &'e PlanExpr,
+    wanted: &mut dyn FnMut(&PlanExpr) -> bool,
+    path: &mut Vec<&'e PlanExpr>,
+) -> bool {
+    path.push(expr);
+    let mut found = wanted(expr);
+    if !found {
+        for_each_child(expr, &mut |child| {
+            found = found || first_met(child, wanted, path);
+        });
+    }
+    if !found {
+        path.pop();
+    }
+    found
 }
 
 /// Why an expression is not worked out in the database, and which one it is:
@@ -178,96 +228,6 @@ impl<'e> Operand<'e> {
             },
         }
     }
-}
-
-/// Where a comparison's argument was declined.
-pub(super) struct DeclinedAt<'e> {
-    /// What of it that stands in is read in the database, from the outside in:
-    /// the argument's aggregation, and the operators inside it.
-    pub around: Vec<&'e PlanExpr>,
-    pub node: &'e PlanExpr,
-}
-
-/// What of a comparison's `argument`, one of `plan`, was declined for `why`: an
-/// operator with a number, or the expression inside the numbers and the
-/// functions of one value; of an aggregation, whatever inside it was.
-pub(super) fn declined_in<'e>(
-    plan: &QueryPlan,
-    argument: &'e PlanExpr,
-    why: NodeDecline,
-) -> DeclinedAt<'e> {
-    // No reason is one of the arms.
-    let arms = HashMap::new();
-    let asked = Asked {
-        plan,
-        params: &plan.params,
-        arms: &arms,
-    };
-    let (mut around, mut node) = (Vec::new(), argument);
-    loop {
-        let Operand { leaf, steps } = Operand::of(node);
-        // A pair was declined before what is around it, but inside an
-        // aggregation.
-        if let Err((decline, operator)) = steps
-            && why == decline
-            && (!around.is_empty() || !combines(leaf))
-        {
-            return DeclinedAt {
-                around,
-                node: operator,
-            };
-        }
-        let inside = match leaf {
-            PlanExpr::Aggregate {
-                op, param, expr, ..
-            } if around.is_empty()
-                && why != NodeDecline::NameGrouping
-                && OverGroup::of(*op, param.as_deref()).is_some() =>
-            {
-                Some(&**expr)
-            }
-            _ if !around.is_empty() => declined_side(leaf, &asked),
-            _ => None,
-        };
-        let Some(inside) = inside else {
-            return DeclinedAt { around, node: leaf };
-        };
-        around.push(leaf);
-        node = inside;
-    }
-}
-
-/// The sides of a pair; `None` for any other expression.
-fn sides_of(expr: &PlanExpr) -> Option<[&PlanExpr; 2]> {
-    match expr {
-        PlanExpr::SetOp { lhs, rhs, .. }
-        | PlanExpr::Binary {
-            lhs,
-            rhs,
-            scalar_operand: false,
-            ..
-        } => Some([lhs, rhs]),
-        _ => None,
-    }
-}
-
-/// The side `expr`, a pair, is declined for, if not for its own operator: one
-/// that is not read, before one whose operator is not computed.
-fn declined_side<'e>(expr: &'e PlanExpr, asked: &Asked<'_>) -> Option<&'e PlanExpr> {
-    let sides = sides_of(expr)?;
-    let made = sides.map(|side| {
-        let operand = Operand::of(side);
-        if combines(operand.leaf) {
-            let (mut inputs, mut matched) = (Vec::new(), Matched::default());
-            let made = combined(operand, asked, &mut inputs, &mut matched);
-            return made.map(|made| made.is_ok()).map_err(|(why, _)| why);
-        }
-        let input = input_of(operand, asked);
-        input.map(|_| true).map_err(|(why, _)| why)
-    });
-    let place = |test: &dyn Fn(&Result<bool, NodeDecline>) -> bool| made.iter().position(test);
-    let unread = place(&|side| side.is_err()).or_else(|| place(&|side| *side == Ok(false)));
-    unread.map(|at| sides[at])
 }
 
 /// What [`Stage::of`] reads beside the aggregate: the query's selectors and
@@ -480,7 +440,7 @@ impl Stage {
                     Err(why) => Err(Refused {
                         self_pos: Some(self_pos),
                         why,
-                        argument: None,
+                        declined: None,
                     }),
                 })
             }
@@ -488,7 +448,7 @@ impl Stage {
             PlanExpr::CountValues { .. } => Some(Err(Refused {
                 self_pos: None,
                 why: NodeDecline::Aggregation,
-                argument: None,
+                declined: None,
             })),
             PlanExpr::Compare {
                 first,
@@ -498,15 +458,15 @@ impl Stage {
                 second_pos,
             } => {
                 let self_pos = *self_pos;
-                let argument = |at: usize, expr: &PlanExpr, noted_at: usize| {
-                    Self::argument(expr, noted_at, asked).map_err(|why| Refused {
+                let argument = |expr: &PlanExpr, noted_at: usize| {
+                    Self::argument(expr, noted_at, asked).map_err(|(why, node)| Refused {
                         self_pos: Some(self_pos),
                         why,
-                        argument: Some(at),
+                        declined: Place::of(asked.plan, node),
                     })
                 };
-                let both = argument(0, first, *first_pos)
-                    .and_then(|input| Ok([input, argument(1, second, *second_pos)?]));
+                let both = argument(first, *first_pos)
+                    .and_then(|input| Ok([input, argument(second, *second_pos)?]));
                 Some(both.map(|arguments| PushShape {
                     self_pos,
                     kind: Stage::Compare(Box::new(CompareShape {
@@ -538,29 +498,33 @@ impl Stage {
         *self == other
     }
 
-    /// What a comparison's argument is. Its last digits are no reason to
-    /// decline it: nothing else can work a comparison out. `docs/api.md` §3.8
-    /// says what they do.
-    fn argument(
-        expr: &PlanExpr,
+    /// What a comparison's argument is, or what of it is declined, and why: the
+    /// expression inside the numbers and the functions of one value first, then
+    /// an operator with a number. The refusal names what is given here. Its
+    /// last digits are no reason to decline it: nothing else can work a
+    /// comparison out. `docs/api.md` §3.8 says what they do.
+    fn argument<'e>(
+        expr: &'e PlanExpr,
         noted_at: usize,
         asked: &Asked<'_>,
-    ) -> Result<Argument, NodeDecline> {
-        let operand = Operand::of(expr);
-        let argument = match Self::aggregate(operand.leaf, asked) {
-            Some(stage) => {
-                let steps = operand.steps.map_err(|(decline, _)| decline)?;
-                Argument::Results(stage.map_err(|(why, _)| why)?, steps)
-            }
+    ) -> Result<Argument, Declined<'e>> {
+        let Operand { leaf: node, steps } = Operand::of(expr);
+        let argument = match Self::aggregate(node, asked) {
+            Some(stage) => Argument::Results(stage?, steps?),
             None => {
-                let leaf = leaf_of(operand, asked).map_err(|(why, _)| why)?;
-                let leaf = leaf.ok_or(NodeDecline::GridOverflow)?;
-                Argument::Leaf(leaf, noted_at)
+                let by_itself = Operand {
+                    leaf: node,
+                    steps: Ok(ScalarSteps::NONE),
+                };
+                let leaf = leaf_of(by_itself, asked)?;
+                let steps = steps?;
+                let leaf = leaf.ok_or((NodeDecline::GridOverflow, node))?;
+                Argument::Leaf(Leaf { steps, ..leaf }, noted_at)
             }
         };
         match leaf_fits(argument.steps()) {
             true => Ok(argument),
-            false => Err(NodeDecline::StatementTooLarge),
+            false => Err((NodeDecline::StatementTooLarge, node)),
         }
     }
 
@@ -635,8 +599,15 @@ impl Stage {
 }
 
 /// Whether `expr` makes one result of two.
-fn combines(expr: &PlanExpr) -> bool {
-    sides_of(expr).is_some()
+pub(super) fn combines(expr: &PlanExpr) -> bool {
+    matches!(
+        expr,
+        PlanExpr::SetOp { .. }
+            | PlanExpr::Binary {
+                scalar_operand: false,
+                ..
+            }
+    )
 }
 
 /// How the results of an expression are matched.

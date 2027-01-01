@@ -71,6 +71,8 @@ rollup_retention=${PULSUS_ROLLUP_RETENTION_DAYS-}
 retention_given=${PULSUS_ROLLUP_RETENTION_DAYS+1}
 rollup_hot=${PULSUS_ROLLUP_HOT_DAYS-}
 hot_given=${PULSUS_ROLLUP_HOT_DAYS+1}
+cost_months=${PULSUS_COST_RETENTION_MONTHS:-}
+cost_revision_days=${PULSUS_COST_REVISION_RETENTION_DAYS:-}
 
 # `pulsus_schema::DEDUP_WINDOW_SECONDS`. Not a knob: the startup check in
 # `pulsus-server` holds it against the landing budget.
@@ -481,6 +483,33 @@ done
 set +f
 IFS=$old_ifs
 
+# Issue #1043: CostQL's tables are built when both settings are given and
+# left out when neither is. Neither has a default.
+cost_lines='/^--@cost /d'
+if [ -n "$cost_months$cost_revision_days" ]; then
+    if [ -z "$cost_months" ] || [ -z "$cost_revision_days" ]; then
+        echo "schema.sh: PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are set together or not at all" >&2
+        exit 2
+    fi
+    case "$cost_months" in
+        0* | *[!0-9]* | ?????*) cost_ok=0 ;;
+        *) cost_ok=1 ;;
+    esac
+    if [ "$cost_ok" = 0 ] || [ "$cost_months" -gt 1200 ]; then
+        echo "schema.sh: PULSUS_COST_RETENTION_MONTHS must be a whole number of months from 1 to 1200: $cost_months" >&2
+        exit 2
+    fi
+    case "$cost_revision_days" in
+        0* | *[!0-9]* | ??????*) cost_ok=0 ;;
+        *) cost_ok=1 ;;
+    esac
+    if [ "$cost_ok" = 0 ] || [ "$cost_revision_days" -gt 36500 ]; then
+        echo "schema.sh: PULSUS_COST_REVISION_RETENTION_DAYS must be a whole number of days from 1 to 36500: $cost_revision_days" >&2
+        exit 2
+    fi
+    cost_lines='s/^--@cost //'
+fi
+
 on_cluster=""
 cluster_token=""
 route_suffix=""
@@ -569,7 +598,7 @@ expand_levels() {
 }
 
 render() {
-    expand_levels < "$sql" | sed -e "/^--@$other /d" -e "s/^--@$mode *//" \
+    expand_levels < "$sql" | sed -e "$cost_lines" -e "/^--@$other /d" -e "s/^--@$mode *//" \
         -e "$cold_metrics" -e "$cold_logs" -e "$cold_traces" -e "$cold_profiles" -e "/^--/d" |
         sed -e "s|{{db}}|$db|g" \
             -e "s|{{on_cluster}}|$on_cluster|g" \
@@ -596,7 +625,9 @@ render() {
             -e "s|{{logs_hot_days}}|$logs_hot|g" \
             -e "s|{{traces_hot_days}}|$traces_hot|g" \
             -e "s|{{profiles_hot_days}}|$profiles_hot|g" \
-            -e "s|{{metrics_catalogue_retention_days}}|$catalogue_days|g" |
+            -e "s|{{metrics_catalogue_retention_days}}|$catalogue_days|g" \
+            -e "s|{{cost_retention_months}}|$cost_months|g" \
+            -e "s|{{cost_revision_retention_days}}|$cost_revision_days|g" |
         TRACE_ATTR_INDEXES=$attr_indexes awk '{
             i = index($0, "{{trace_attr_indexes}}")
             if (i) $0 = substr($0, 1, i - 1) ENVIRON["TRACE_ATTR_INDEXES"] substr($0, i + 22)

@@ -31,11 +31,15 @@ const COLD_LOGS: &str = "--@cold-logs";
 const COLD_TRACES: &str = "--@cold-traces";
 const COLD_PROFILES: &str = "--@cold-profiles";
 
+/// A line of CostQL's tables (issue #1043), the one space after the marker
+/// included: kept when the context has the two cost settings.
+const COST: &str = "--@cost ";
+
 /// The file with its level block expanded for the context's rollup levels
 /// (issue #18), the other variant's lines dropped, this variant's markers
 /// stripped, comments removed and every `{{token}}` resolved.
 ///
-/// `schema.sh` does exactly this with an `awk` step, three `sed`
+/// `schema.sh` does exactly this with an `awk` step, a few `sed`
 /// expressions and the same token list, and the two outputs are the same
 /// bytes;
 /// `the_script_renders_exactly_what_this_crate_renders` holds the two
@@ -58,6 +62,11 @@ pub fn rendered(ctx: &RenderCtx) -> String {
     );
     let mut out = String::with_capacity(expanded.len());
     'lines: for line in expanded.lines() {
+        let line = match (line.strip_prefix(COST), ctx.cost) {
+            (Some(rest), Some(_)) => rest,
+            (Some(_), None) => continue,
+            (None, _) => line,
+        };
         // Issue #743 part A: a family's move clause, kept when it moves.
         for (marker, hot_days) in [
             (COLD_METRICS, ctx.metrics_hot_days),
@@ -183,8 +192,8 @@ pub fn table_column_names(table: &str) -> Option<Vec<&'static str>> {
     let open = body.find('(')?;
     let mut depth = 0usize;
     let mut close = None;
-    for (i, c) in body[open..].char_indices() {
-        match c {
+    for (i, letter) in body[open..].char_indices() {
+        match letter {
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -210,8 +219,8 @@ pub fn table_column_names(table: &str) -> Option<Vec<&'static str>> {
         }
         names.push(name);
     };
-    for (i, c) in list.char_indices() {
-        match c {
+    for (i, letter) in list.char_indices() {
+        match letter {
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
@@ -238,16 +247,19 @@ mod tests {
         assert_eq!(marked("ENGINE = x", SINGLE), None);
     }
 
-    /// Only the two mode markers, the five level markers (issue #18; issue
-    /// #743 part B added `--@level-cold `) and the four cold markers (issue
+    /// Only the two mode markers, CostQL's marker (issue #1043), the five
+    /// level markers (issue #18; issue #743 part B added `--@level-cold `) and the four cold markers (issue
     /// #743 part A; issue #813 added `--@cold-profiles`) may prefix a line
     /// with `--@`: another would reach the server as text. The level block carries one `--@level-cold ` line.
     #[test]
-    fn the_file_carries_no_marker_but_the_two_modes_and_the_level_and_the_cold_markers() {
+    fn the_file_carries_no_marker_but_the_modes_the_cost_the_level_and_the_cold_markers() {
+        let mut cost_lines = 0;
         let mut level_lines = 0;
         let mut level_cold_lines = 0;
         let mut cold_lines = [0usize; 4];
         for line in SCHEMA_SQL.lines() {
+            cost_lines += usize::from(line.starts_with(COST));
+            let line = line.strip_prefix(COST).unwrap_or(line);
             if !line.starts_with("--@") {
                 continue;
             }
@@ -264,8 +276,8 @@ mod tests {
             level_cold_lines += usize::from(line.starts_with("--@level-cold "));
             let cold = [COLD_METRICS, COLD_LOGS, COLD_TRACES, COLD_PROFILES]
                 .map(|m| marked(line, m).is_some());
-            for (n, c) in cold_lines.iter_mut().zip(cold) {
-                *n += usize::from(c);
+            for (count, cold) in cold_lines.iter_mut().zip(cold) {
+                *count += usize::from(cold);
             }
             assert!(
                 level
@@ -275,16 +287,17 @@ mod tests {
                 "unknown marker: {line}"
             );
         }
+        assert!(cost_lines > 0, "the file carries CostQL's tables");
         assert!(level_lines > 0, "the file carries the level block");
         assert_eq!(
             level_cold_lines, 1,
             "the level block carries one --@level-cold line"
         );
-        for (marker, n) in [COLD_METRICS, COLD_LOGS, COLD_TRACES, COLD_PROFILES]
+        for (marker, count) in [COLD_METRICS, COLD_LOGS, COLD_TRACES, COLD_PROFILES]
             .iter()
             .zip(cold_lines)
         {
-            assert!(n > 0, "the file carries a {marker} line");
+            assert!(count > 0, "the file carries a {marker} line");
         }
     }
 }

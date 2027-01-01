@@ -11,6 +11,8 @@
 #  C. `pulsusdb.extraEnv` is the last environment entry of every pulsusdb
 #     container, the Job included, so it can override the chart's own.
 #  D. Every generated name is within its kind's length limit.
+#  E. The Job carries CostQL's two settings when both values are set, and
+#     names neither when they are not (issue #1043).
 #
 # Run from the repo root:
 #   deploy/charts/pulsusdb/tests/render_test.sh
@@ -158,6 +160,17 @@ check_names "single" "$long_release"
 check_names "cluster, split" "$long_release" --set topology=cluster --set clickhouse.shards=3 --set pulsusdb.split.enabled=true
 check_names "a 63-character fullnameOverride" pulsusdb --set fullnameOverride="$(printf 'f%.0s' $(seq 1 63))" \
     --set topology=cluster --set clickhouse.shards=3 --set pulsusdb.split.enabled=true
+
+# E. CostQL's two settings.
+cost_env() {
+    awk '/^ *- name: PULSUS_COST_/ { name = $3; next } name { print name "=" $2; name = "" }'
+}
+with_cost=$(helm template pulsusdb "$CHART" --set initJob.retentionDays=7 \
+    --set initJob.costRetentionMonths=24 --set initJob.costRevisionRetentionDays=90 | job_doc | cost_env)
+expected='PULSUS_COST_RETENTION_MONTHS="24"
+PULSUS_COST_REVISION_RETENTION_DAYS="90"'
+if [ "$with_cost" = "$expected" ]; then echo "ok:   E both"; else fail "E both: the Job carries '$with_cost'"; fi
+if grep -q PULSUS_COST_ <<<"$base"; then fail "E neither: the Job names a cost setting"; else echo "ok:   E neither"; fi
 
 echo "render_test: $failures failed"
 [ "$failures" = 0 ]
