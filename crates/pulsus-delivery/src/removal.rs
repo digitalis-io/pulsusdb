@@ -18,7 +18,7 @@ use std::time::Duration;
 use clickhouse::Row;
 use futures::StreamExt;
 use pulsus_catalogue::claim::{CatalogueTables, Statement};
-use pulsus_clickhouse::{ChClient, ChError, ChRow, Idempotency};
+use pulsus_clickhouse::{ChClient, ChError, ChRow, Idempotency, QuerySettings};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -64,8 +64,7 @@ impl Page {
 const UNFINISHED_REMOVALS: &str = "\
 SELECT count() AS unfinished, max(latest_fail_reason) AS reason
 FROM {all_servers_system:mutations}
-WHERE database = {database:String} AND table = {line_table_name:String} AND NOT is_done
-SETTINGS skip_unavailable_shards = 0";
+WHERE database = {database:String} AND table = {line_table_name:String} AND NOT is_done";
 
 /// Whether a removal still runs, and why it does not end.
 pub fn unfinished_removals<Kind: Removable>(tables: &CatalogueTables) -> Statement {
@@ -129,7 +128,7 @@ SELECT tenant_id, source_id, batch_id,
 FROM page
 LEFT JOIN judged USING (tenant_id, batch_id)
 ORDER BY tenant_id, source_id, batch_id
-SETTINGS skip_unavailable_shards = 0, max_threads = 2, max_memory_usage = 4294967296";
+SETTINGS max_threads = 2, max_memory_usage = 4294967296";
 
 /// What is to become of each batch of `page` at `now`, in Unix milliseconds:
 /// a [`JudgedBatch`] for each, in their order.
@@ -361,8 +360,21 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// What every statement of a run is sent with. A list that a server's
+    /// profile cuts short, or answers in another way, would name lines that
+    /// count: a limit is an error, and nothing is left out.
+    fn settings(&self, statement: &Statement) -> QuerySettings {
+        statement
+            .settings(self.tables)
+            .answer_pins(false, false)
+            .set("limit", 0)
+            .set("offset", 0)
+            .set("join_use_nulls", 0)
+            .replica_connect_timeout()
+    }
+
     async fn read<Answer: ChRow>(&self, statement: &Statement) -> Result<Vec<Answer>, ChError> {
-        let settings = statement.settings(self.tables).replica_connect_timeout();
+        let settings = self.settings(statement);
         let mut rows = self
             .client
             .query_stream::<Answer>(&statement.sql, &settings)
@@ -378,8 +390,8 @@ impl Run<'_> {
     const QUEUED_WITHIN_SECONDS: u64 = 10;
 
     async fn send(&self, removal: &Statement) -> Result<(), ChError> {
-        let settings = removal
-            .settings(self.tables)
+        let settings = self
+            .settings(removal)
             .set("distributed_ddl_task_timeout", Self::QUEUED_WITHIN_SECONDS);
         self.client
             .execute(&removal.sql, &settings, Idempotency::NonIdempotent)

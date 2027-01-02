@@ -191,7 +191,6 @@ ORDER BY BillingCurrency
 SELECT count() AS unfinished, max(latest_fail_reason) AS reason
 FROM {all_servers_system:mutations}
 WHERE database = {database:String} AND table = {line_table_name:String} AND NOT is_done
-SETTINGS skip_unavailable_shards = 0
 
 -- part: stored_batches
 SELECT DISTINCT tenant_id, source_id, batch_id FROM {lines}
@@ -242,7 +241,7 @@ SELECT tenant_id, source_id, batch_id,
 FROM page
 LEFT JOIN judged USING (tenant_id, batch_id)
 ORDER BY tenant_id, source_id, batch_id
-SETTINGS skip_unavailable_shards = 0, max_threads = 2, max_memory_usage = 4294967296
+SETTINGS max_threads = 2, max_memory_usage = 4294967296
 
 -- stmt: end_of_page
 SELECT count() AS batches, max((tenant_id, source_id, batch_id)) AS last

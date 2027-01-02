@@ -85,7 +85,9 @@ const INJECTED_SETTINGS: &[&str] = &[
     // Issue #623: the label join on every series read that returns labels.
     "join_algorithm",
     "join_overflow_mode",
+    "join_use_nulls",
     "json_type_escape_dots_in_keys",
+    "limit",
     // Issue #599 part B: the clustered graph read takes a shard's
     // replicas in order.
     "load_balancing",
@@ -119,6 +121,7 @@ const INJECTED_SETTINGS: &[&str] = &[
     "min_insert_block_size_bytes_for_materialized_views",
     "min_insert_block_size_rows",
     "min_insert_block_size_rows_for_materialized_views",
+    "offset",
     "optimize_aggregators_of_group_by_keys",
     "optimize_distributed_group_by_sharding_key",
     // A default-tenant read keeps `org_id = ''` and reads in key order.

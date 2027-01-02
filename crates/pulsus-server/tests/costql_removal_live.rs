@@ -384,7 +384,8 @@ async fn a_removal_that_breaks_off() {
 }
 
 /// A profile's settings that cut a read short or change it, each at its least,
-/// and whether a run with them ends with an error.
+/// and whether a run with them ends with an error. Those of a leaf act on a
+/// cluster alone.
 const PROFILES: [(&str, bool); 15] = [
     (
         "max_rows_to_group_by = 1, group_by_overflow_mode = 'any'",
@@ -403,7 +404,7 @@ const PROFILES: [(&str, bool); 15] = [
     ("max_rows_to_read = 1, read_overflow_mode = 'break'", true),
     (
         "max_rows_to_read_leaf = 1, read_overflow_mode_leaf = 'break'",
-        true,
+        false,
     ),
     ("max_rows_to_sort = 1, sort_overflow_mode = 'break'", true),
     (
