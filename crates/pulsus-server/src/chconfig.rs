@@ -13,6 +13,8 @@ use pulsus_clickhouse::{
     ChClient, ChConnConfig, ChEndpoint, ChError, ChPool, ChProto, ConsistencyConfig, ReadSpread,
 };
 use pulsus_config::Config;
+use pulsus_costql::part::encode::LINE_TABLE;
+use pulsus_costql::query::BillTables;
 use pulsus_read::{EngineConfig, LabelCache, LabelCacheConfig, MetricsConfig, TraceReadConfig};
 use pulsus_schema::{NameCatalogue, SchemaError};
 use pulsus_write::{MetricWriterTables, ProfileWriterTables, TraceWriterTables, WriterTables};
@@ -424,6 +426,21 @@ pub(crate) fn metrics_config_from(config: &Config) -> MetricsConfig {
         read_max_memory_bytes: config.reader.promql_read_max_memory_bytes,
         // #603 follow-up: sent on every metrics read as part of the answer pins.
         skip_unavailable_shards: config.skip_unavailable_shards,
+    }
+}
+
+/// Where the bills are that a cost query reads, and how much it may take.
+pub(crate) fn bill_tables_from(config: &Config) -> BillTables {
+    let dist = match config.cluster {
+        Some(_) => config.dist_suffix.as_str(),
+        None => "",
+    };
+    BillTables {
+        database: config.clickhouse.database.clone(),
+        cluster: config.cluster.clone(),
+        lines: format!("{LINE_TABLE}{dist}"),
+        most_series: config.reader.cost_max_series,
+        most_rows_read: config.reader.cost_max_rows_read,
     }
 }
 

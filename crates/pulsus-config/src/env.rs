@@ -95,6 +95,8 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_CACHE_MAX_SERIES",
     "PULSUS_CACHE_WINDOW",
     "PULSUS_PROMQL_MAX_SAMPLES",
+    "PULSUS_COST_MAX_SERIES",
+    "PULSUS_COST_MAX_ROWS_READ",
     "PULSUS_PROMQL_LOOKBACK",
     "PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS",
     "PULSUS_PROMQL_MAX_METRIC_FANOUT",
@@ -507,6 +509,12 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     }
     if let Some(value) = read("PULSUS_PROMQL_MAX_SAMPLES") {
         cfg.reader.promql_max_samples = parse_int("PULSUS_PROMQL_MAX_SAMPLES", &value)?;
+    }
+    if let Some(value) = read("PULSUS_COST_MAX_SERIES") {
+        cfg.reader.cost_max_series = parse_int("PULSUS_COST_MAX_SERIES", &value)?;
+    }
+    if let Some(value) = read("PULSUS_COST_MAX_ROWS_READ") {
+        cfg.reader.cost_max_rows_read = parse_int("PULSUS_COST_MAX_ROWS_READ", &value)?;
     }
     if let Some(value) = read("PULSUS_PROMQL_LOOKBACK") {
         cfg.reader.promql_lookback = parse_dur("PULSUS_PROMQL_LOOKBACK", &value)?;

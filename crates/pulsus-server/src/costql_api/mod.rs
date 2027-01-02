@@ -20,6 +20,8 @@ use pulsus_write::ingest::costql::{Checks, Intake};
 
 use crate::app::AppState;
 
+pub(crate) use request::http_status;
+
 /// `.route`-only with literal paths.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()

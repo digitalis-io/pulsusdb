@@ -165,8 +165,8 @@ pub use detected::{
 pub use detected_probe::{DetectedFieldsProbe, MAX_FEEDER_SCRATCH_BYTES};
 pub use error::{ReadError, TooBroadReason};
 pub use exec::{
-    CatchUpPage, DiscoveryAnswer, EngineConfig, EntryCategories, HistMatrixSeries, HistOrFloat,
-    HistVectorSample, LogQlEngine, LogStats, MatrixSeries, PatternSeries, QueryResult,
+    CatchUpPage, DiscoveryAnswer, EngineConfig, EntryCategories, ExactAnswer, HistMatrixSeries,
+    HistOrFloat, HistVectorSample, LogQlEngine, LogStats, MatrixSeries, PatternSeries, QueryResult,
     STREAM_FEED_CHUNK_BYTES, StreamAccumulator, StreamResult, StreamsFastPathProbe,
     StreamsPagedProbe, TAIL_CATCH_UP_RECHECK_NS, TAIL_REGISTRATION_GRACE_NS, TailAttempt,
     TailCeiling, TailCursor, TailLower, TailPage, TailSetup, VectorSample, VolumeAggregateBy,

@@ -138,6 +138,23 @@ impl Trace {
         self.out.stages.len() - 1
     }
 
+    /// The statement of a language that is asked through PromQL, in the
+    /// stage named by its member of the response.
+    pub(super) fn language(
+        &mut self,
+        member: &'static str,
+        sql: &str,
+        parameters: &[(String, String)],
+    ) {
+        let parameters: Vec<String> = parameters
+            .iter()
+            .map(|(name, value)| format!("{name} = {value}"))
+            .collect();
+        self.stage(member, sql, Some(parameters.join("\n")));
+        // It is the only one.
+        self.out.fetch_started = true;
+    }
+
     /// Issue #914: the routing decision, from the planned reads; issue #18
     /// (D9): the lattice, before the reads' stages. A filled step takes its
     /// bucket's value.
@@ -638,6 +655,25 @@ mod tests {
         text.find("\nmod tests {").map_or(text, |at| &text[..at])
     }
 
+    /// The other half of T12 (issue #1044), which the server's encoder has: a
+    /// language's stage has the name of its member, whichever it is.
+    #[test]
+    fn a_languages_stage() {
+        let parameters = [("tenant", "t1"), ("match_0", "a = b")]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let mut trace = super::Trace::new();
+        trace.language("test", "SELECT 1", &parameters);
+        let explain = trace.finish_unsent(false, true);
+        let stages: Vec<_> = explain
+            .stages
+            .iter()
+            .map(|stage| (stage.name, stage.sql.as_str(), stage.note.as_deref()))
+            .collect();
+        let note = "tenant = t1\nmatch_0 = a = b";
+        assert_eq!(stages, [("test", "SELECT 1", Some(note))]);
+        assert!(explain.undetermined.is_empty());
+    }
+
     /// **U10-1** (issue #989 step 10): what explain says is written in this
     /// module alone, by a [`super::Trace`] that only the drivers are given;
     /// each finished value is handed to it in one place; and each stage's
@@ -649,6 +685,7 @@ mod tests {
         let series = product(include_str!("series.rs"));
         let compile = product(include_str!("compile.rs"));
         let sample = product(include_str!("render/sample.rs"));
+        let language = product(include_str!("language.rs"));
         let others = [
             ("exec.rs", exec),
             ("series.rs", series),
@@ -658,6 +695,7 @@ mod tests {
             ("route.rs", product(include_str!("route.rs"))),
             ("rollup.rs", product(include_str!("rollup.rs"))),
             ("dispatch.rs", product(include_str!("dispatch.rs"))),
+            ("language.rs", language),
         ];
         let mut failures = Vec::new();
         for (file, text) in others {
@@ -702,6 +740,7 @@ mod tests {
         for (text, call, want) in [
             (exec, "trace.routed(", &["query_inner_facts"][..]),
             (exec, "trace.evaluated_raw(", &["query_inner_facts"]),
+            (language, "trace.language(", &["answer_language"]),
             (
                 exec,
                 "trace.not_offered(",

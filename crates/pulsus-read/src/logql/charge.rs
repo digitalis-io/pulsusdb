@@ -130,7 +130,10 @@ pub fn result_series_breach(result: &QueryResult) -> Option<u64> {
         QueryResult::Matrix(m) => m.len() as u64,
         QueryResult::VectorHist(v) => v.len() as u64,
         QueryResult::MatrixHist(m) => m.len() as u64,
-        QueryResult::Streams { .. } | QueryResult::Scalar(_) | QueryResult::String(_) => {
+        QueryResult::Streams { .. }
+        | QueryResult::Scalar(_)
+        | QueryResult::String(_)
+        | QueryResult::Exact(_) => {
             return None;
         }
     };
@@ -1625,12 +1628,12 @@ pub fn truncate_or_refuse(
     }
     let keep = cap as usize;
     let result = match result {
-        QueryResult::Vector(mut v) => {
+        QueryResult::Vector(mut samples) => {
             if order != PartialOrder::AsGiven {
-                v.select_nth_unstable_by(keep, |a, b| a.labels.cmp(&b.labels));
+                samples.select_nth_unstable_by(keep, |a, b| a.labels.cmp(&b.labels));
             }
-            v.truncate(keep);
-            QueryResult::Vector(v)
+            samples.truncate(keep);
+            QueryResult::Vector(samples)
         }
         QueryResult::Matrix(mut matrix) => {
             let dir = match order {

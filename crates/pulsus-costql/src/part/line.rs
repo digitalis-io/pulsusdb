@@ -52,7 +52,7 @@ fn write_time(out: &mut String, seconds: u32) {
 }
 
 /// The date `days` after 1 January 1970.
-fn date(days: u32) -> (u32, u32, u32) {
+pub(crate) fn date(days: u32) -> (u32, u32, u32) {
     // Counted in years that begin on 1 March, so that a leap day is a year's
     // last, from 1 March of the year 0.
     let days = days + 719_468;

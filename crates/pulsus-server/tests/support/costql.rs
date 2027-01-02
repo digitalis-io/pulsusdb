@@ -92,7 +92,31 @@ pub fn call(
 }
 
 /// Reads an answer. The cost routes' carry a `Content-Length`.
-pub fn answer(mut stream: TcpStream) -> Reply {
+pub fn answer(stream: TcpStream) -> Reply {
+    let (reply, encoding) = read_answer(stream);
+    assert_eq!(encoding, "", "{}", reply.body);
+    reply
+}
+
+/// Reads the answer of a route that may send it in chunks.
+pub fn streamed(stream: TcpStream) -> Reply {
+    let (reply, encoding) = read_answer(stream);
+    if encoding.is_empty() {
+        return reply;
+    }
+    let mut body = String::new();
+    let mut rest = reply.body.as_str();
+    while let Some((size, chunk)) = rest.split_once("\r\n") {
+        let size = usize::from_str_radix(size, 16).expect("the size of a chunk");
+        body.push_str(&chunk[..size]);
+        rest = &chunk[size..];
+        rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+    }
+    Reply { body, ..reply }
+}
+
+/// An answer as it came, and its `Transfer-Encoding`.
+fn read_answer(mut stream: TcpStream) -> (Reply, String) {
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).expect("read the answer");
     let answer = String::from_utf8(answer).expect("a UTF-8 answer");
@@ -104,8 +128,7 @@ pub fn answer(mut stream: TcpStream) -> Reply {
             .map_or("", |(_, value)| value.trim())
             .to_owned()
     };
-    assert_eq!(held("transfer-encoding"), "", "{head}");
-    Reply {
+    let reply = Reply {
         status: head
             .split_whitespace()
             .nth(1)
@@ -113,7 +136,8 @@ pub fn answer(mut stream: TcpStream) -> Reply {
             .expect("a status line"),
         query_id: held("x-pulsus-query-id"),
         body: body.to_owned(),
-    }
+    };
+    (reply, held("transfer-encoding"))
 }
 
 pub struct Server {

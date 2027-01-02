@@ -1837,6 +1837,14 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test costql_publish_cluster_live
 
+      # What something costs by charge date, asked of each of three servers:
+      # the same money also while one lacks the lines of a bill, and an error
+      # while no server of a shard has them all.
+      - name: The cost by charge date on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test costql_query_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v
