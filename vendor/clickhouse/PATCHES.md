@@ -224,7 +224,7 @@ on 24.8.14.39 (`tag=None`), a real exception after 2 M rows streamed:
 Startup refuses a server below the supported floor
 (`pulsus_schema::check_version`,
 `crates/pulsus-schema/src/checks.rs:19`, called at
-`crates/pulsus-server/src/chconfig.rs:137`) on one query's answer,
+`crates/pulsus-server/src/chconfig.rs:138`) on one query's answer,
 so another configured endpoint, or a header-stripping proxy, can still send
 `tag=None`. On that arm the parsed code remains forgeable —
 that is the documented out-of-support path, and the failure mode is the status

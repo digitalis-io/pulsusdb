@@ -20,11 +20,13 @@ use pulsus_config::Config;
 
 use crate::serve::ServeError;
 
+/// Opens the span of a request.
+type OpenSpan = fn(&Request<Body>) -> tracing::Span;
+
 /// Request/response tracing span for every route it wraps (applied
 /// globally in `app::build_router`, including 404s). Of the address it has
 /// the path alone: a query can hold what nobody else may read.
-pub(crate) fn trace_layer()
--> TraceLayer<SharedClassifier<ServerErrorsAsFailures>, fn(&Request<Body>) -> tracing::Span> {
+pub(crate) fn trace_layer() -> TraceLayer<SharedClassifier<ServerErrorsAsFailures>, OpenSpan> {
     TraceLayer::new_for_http().make_span_with(|request| {
         tracing::debug_span!(
             "request",

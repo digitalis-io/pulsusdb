@@ -2751,7 +2751,7 @@ fn assert_gzip_identity(port: u16, path: &str, query: &str, spawn: &str) {
 ///
 /// * the identity leg carries NO `Content-Encoding` — a per-route cell,
 ///   and the matrix exists precisely to catch a route that stops going
-///   through the global `CompressionLayer` (`middleware.rs:26`), which is
+///   through the global `CompressionLayer` (`middleware.rs:45`), which is
 ///   something the other routes' passing legs cannot show;
 /// * the gzip leg negotiates gzip and says so;
 /// * status and Content-Type on both.

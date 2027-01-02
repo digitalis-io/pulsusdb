@@ -329,7 +329,7 @@ async fn a_tagged_success_whose_last_row_ends_in_close_parens_yields_its_row() {
 ///
 /// Startup refuses a server below the supported floor
 /// (`crates/pulsus-schema/src/checks.rs:19`, called at
-/// `crates/pulsus-server/src/chconfig.rs:137`) on one query's answer, so
+/// `crates/pulsus-server/src/chconfig.rs:138`) on one query's answer, so
 /// another configured endpoint, or a header-stripping proxy, can still send
 /// an untagged response. Deleting the
 /// old extractor turns this into
