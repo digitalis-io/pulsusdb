@@ -6,6 +6,7 @@ use pulsus_language::registry::{self, Registry, Shown, Use, label};
 
 use crate::catalogue::DateBasis;
 use crate::coverage::Tells;
+use crate::query::tags::TagPart;
 
 /// What is read for a cost name.
 #[derive(Debug, PartialEq, Eq)]
@@ -29,6 +30,8 @@ pub struct Value {
 pub enum Source {
     /// A column of the lines. One without a value is the empty text.
     Column(&'static str),
+    /// This of the tag whose key the label names.
+    Tag(TagPart),
     /// The `basis` of the name that is asked.
     Basis,
     Fixed(&'static str),
@@ -40,6 +43,7 @@ pub enum Source {
 
 pub type Name = registry::Name<Amount, Value>;
 pub type Label = registry::Label<Value>;
+pub type NamedLabel = registry::NamedLabel<Value>;
 
 /// The names and labels that can be asked for.
 pub static COST: Registry<Amount, Value> = Registry {
@@ -138,6 +142,11 @@ const fn of_column(name: &'static str, column: &'static str, shown: Shown) -> La
     label(name, value(Source::Column(column)), shown)
 }
 
+/// What a tag is, whose key follows the name.
+const fn of_tag(name: &'static str, part: TagPart) -> Label {
+    label(name, value(Source::Tag(part)), Shown::Named)
+}
+
 const fn of_sources(name: &'static str, column: &'static str, tells: Tells) -> Label {
     let value = Value {
         source: Source::Column(column),
@@ -180,11 +189,12 @@ static LABELS_OF_BILLS: &[Label] = &labels(Label {
 
 const BILLING_MONTH: Label = date("billing_month", Source::BillMonth);
 
-const fn labels(billing_month: Label) -> [Label; 29] {
+const fn labels(billing_month: Label) -> [Label; 37] {
     [
         of_sources("provider", "ServiceProviderName", Tells::Providers),
         of_sources("billing_account", "BillingAccountId", Tells::Accounts),
         of_column("sub_account", "SubAccountId", Shown::Default),
+        of_column("sub_account_name", "SubAccountName", Shown::Named),
         of_column("region", "RegionId", Shown::Default),
         of_column("service_category", "ServiceCategory", Shown::Default),
         of_column("cloud_service", "ServiceName", Shown::Default),
@@ -213,6 +223,24 @@ const fn labels(billing_month: Label) -> [Label; 29] {
             "CommitmentDiscountType",
             Shown::Named,
         ),
+        Label {
+            beside: &["tag_type:", "tag_state:"],
+            ..of_tag("tag:", TagPart::Value)
+        },
+        of_tag("tag_type:", TagPart::Type),
+        of_tag("tag_state:", TagPart::State),
+        of_column(
+            "focus:BillingAccountName",
+            "BillingAccountName",
+            Shown::Named,
+        ),
+        of_column("focus:ResourceName", "ResourceName", Shown::Named),
+        of_column(
+            "focus:CommitmentDiscountName",
+            "CommitmentDiscountName",
+            Shown::Named,
+        ),
+        of_column("focus:ChargeDescription", "ChargeDescription", Shown::Named),
         of_currency("currency", "BillingCurrency"),
         of_currency("billing_currency", "BillingCurrency"),
         of_all_lines("cost_basis", Source::Basis),
@@ -238,15 +266,15 @@ impl Value {
         match self.source {
             Source::Basis => Some(amount.basis),
             Source::Fixed(text) => Some(text),
-            Source::Column(_) | Source::BillMonth | Source::Date => None,
+            Source::Column(_) | Source::Tag(_) | Source::BillMonth | Source::Date => None,
         }
     }
 }
 
 /// The label whose value tells this of a source.
-pub fn telling(tells: Tells) -> &'static Label {
+pub fn telling(tells: Tells) -> NamedLabel {
     let label = LABELS.iter().find(|label| label.value.tells == Some(tells));
-    label.expect("LABELS has a row for each")
+    label.expect("LABELS has a row for each").named()
 }
 
 #[cfg(test)]
@@ -340,6 +368,7 @@ mod tests {
                 of_column("provider", "ServiceProviderName", default),
                 of_column("billing_account", "BillingAccountId", default),
                 of_column("sub_account", "SubAccountId", default),
+                of_column("sub_account_name", "SubAccountName", when_named),
                 of_column("region", "RegionId", default),
                 of_column("service_category", "ServiceCategory", default),
                 of_column("cloud_service", "ServiceName", default),
@@ -364,6 +393,17 @@ mod tests {
                     "CommitmentDiscountType",
                     when_named
                 ),
+                ("tag:", Source::Tag(TagPart::Value), when_named),
+                ("tag_type:", Source::Tag(TagPart::Type), when_named),
+                ("tag_state:", Source::Tag(TagPart::State), when_named),
+                of_column("focus:BillingAccountName", "BillingAccountName", when_named),
+                of_column("focus:ResourceName", "ResourceName", when_named),
+                of_column(
+                    "focus:CommitmentDiscountName",
+                    "CommitmentDiscountName",
+                    when_named
+                ),
+                of_column("focus:ChargeDescription", "ChargeDescription", when_named),
                 of_column("currency", "BillingCurrency", always),
                 of_column("billing_currency", "BillingCurrency", always),
                 ("cost_basis", Source::Basis, always),
@@ -387,6 +427,35 @@ mod tests {
             if let Source::Column(column) = label.value.source {
                 assert_eq!(kind(column), Some(Kind::String), "{}", label.name);
             }
+        }
+
+        let beside: Vec<_> = LABELS
+            .iter()
+            .filter(|label| !label.beside.is_empty())
+            .map(|label| (label.name, label.beside))
+            .collect();
+        assert_eq!(beside, [("tag:", &["tag_type:", "tag_state:"][..])]);
+        let effective = COST.name("costql:effective").expect("it is a name");
+        let found = |name: &str| {
+            let named = effective.label(name)?;
+            Some((named.label.name, named.key().to_owned(), named.name))
+        };
+        for (name, row, key) in [
+            ("tag:a:b", "tag:", "a:b"),
+            ("tag:Team", "tag:", "Team"),
+            ("tag_state:team", "tag_state:", "team"),
+            ("focus:ResourceName", "focus:ResourceName", ""),
+        ] {
+            assert_eq!(found(name), Some((row, key.to_owned(), name.to_owned())));
+        }
+        for name in [
+            "tag:",
+            "tag_state:",
+            "tag",
+            "focus:SubAccountName",
+            "focus:",
+        ] {
+            assert_eq!(found(name), None, "{name}");
         }
     }
 }

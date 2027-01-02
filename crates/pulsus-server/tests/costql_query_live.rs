@@ -17,6 +17,8 @@ mod costql_days;
 mod costql_query;
 #[path = "support/costql_single.rs"]
 mod costql_single;
+#[path = "support/costql_tags.rs"]
+mod costql_tags;
 #[path = "support/costql_whole_bills.rs"]
 mod costql_whole_bills;
 #[path = "support/live_db.rs"]
@@ -44,6 +46,7 @@ use costql_query::{
     result_of, rows_read, said_of,
 };
 use costql_single::{clickhouse_address, client, spawn, spawn_at};
+use costql_tags::{TENANTS, kinds, november, questions as questions_of_tags, questions_of_kinds};
 use costql_whole_bills::{
     asked_of_november, asked_of_revised, correction, revised, strays, without_december,
 };
@@ -220,10 +223,13 @@ async fn limits_and_refusals() {
             400,
             "bad_data",
             "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
-             billing_account, sub_account, region, service_category, cloud_service, \
+             billing_account, sub_account, sub_account_name, region, service_category, \
+             cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
              service_subcategory, host_provider, invoice_issuer, sku_id, sku_price_id, \
              commitment_discount_id, commitment_discount_status, commitment_discount_type, \
+             tag:<key>, tag_type:<key>, tag_state:<key>, focus:BillingAccountName, \
+             focus:ResourceName, focus:CommitmentDiscountName, focus:ChargeDescription, \
              currency, billing_currency, cost_basis, cost_origin, cost_kind",
         ),
         (
@@ -2458,5 +2464,68 @@ async fn from_the_file_to_the_bill() {
         let shown = costql_days::shown(&get(server.port, tenant, &november));
         assert_eq!(amounts(&shown, &[]), [], "{tenant}");
         assert_eq!(shown["cost"]["bills"], json!([]), "{tenant}");
+    }
+}
+
+// --- Tags and names ---
+
+/// What `tenant` is answered on `path`. Who has no name sends none.
+fn get_of(port: u16, tenant: &str, path: &str) -> Reply {
+    let named = [("x-scope-orgid", tenant)];
+    let headers = if tenant.is_empty() { &[][..] } else { &named };
+    get_with(port, headers, path)
+}
+
+/// T10.
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_by_tag() {
+    skip_unless_live!();
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_tags_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    for tenant in &TENANTS {
+        november()
+            .store(database.name(), &[&client], tenant.name, tenant.factor)
+            .await;
+    }
+    let port: u16 = 31_640;
+    let port_of_kinds: u16 = 31_645;
+    let server = spawn(port, &database);
+    let mut requests = Vec::new();
+    for asked in questions_of_tags() {
+        let path = path(&asked.query, asked.times);
+        let statements = if asked.query.contains("costql:invoice") {
+            3
+        } else {
+            2
+        };
+        for tenant in &TENANTS {
+            let reply = get_of(server.port, tenant.name, &path);
+            let expected = (200, asked.answer(tenant));
+            let ctx = format!("{}, {:?}", asked.query, tenant.name);
+            assert_eq!((reply.status, reply.body), expected, "{ctx}");
+            requests.push((reply.query_id, statements));
+        }
+    }
+    let first = path(FIRST_QUERY, FIRST);
+    requests.push((get(server.port, "t1", &first).query_id, 2));
+    assert_statements(&client, &requests).await;
+
+    // Every kind of value, for the same tenants in a database of its own.
+    let other = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_kinds_it")).await;
+    let other = other.with_cost_tables().await;
+    for tenant in &TENANTS {
+        kinds()
+            .store(other.name(), &[&client], tenant.name, tenant.factor)
+            .await;
+    }
+    let server = spawn(port_of_kinds, &other);
+    for asked in questions_of_kinds() {
+        for tenant in &TENANTS {
+            let reply = get_of(server.port, tenant.name, &path(&asked.query, asked.times));
+            let expected = (200, asked.answer(tenant));
+            let ctx = format!("{}, {:?}", asked.query, tenant.name);
+            assert_eq!((reply.status, reply.body), expected, "{ctx}");
+        }
     }
 }

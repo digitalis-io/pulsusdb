@@ -15,6 +15,8 @@ mod costql_cluster;
 mod costql_days;
 #[path = "support/costql_query.rs"]
 mod costql_query;
+#[path = "support/costql_tags.rs"]
+mod costql_tags;
 #[path = "support/costql_whole_bills.rs"]
 mod costql_whole_bills;
 
@@ -31,6 +33,7 @@ use costql_query::{
     DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, OF_BOTH, Times, batch, body, get, path, questions,
     rows_read, said_of,
 };
+use costql_tags::{TENANTS, by_name, by_owner, by_team, november};
 use costql_whole_bills::{
     asked_of_november, asked_of_revised, correction, revised, strays, without_december,
 };
@@ -369,5 +372,46 @@ async fn every_server_gives_the_same_bills() {
     }
     for node in [&cluster.node_a, &cluster.node_c] {
         cluster.copying("cost_publications", node, "START").await;
+    }
+}
+
+/// T12. Tags and names.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_gives_the_same_tags() {
+    if !pulsus_testkit::live_clickhouse_enabled() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live two-shard cluster");
+        return;
+    }
+    let port_a: u16 = 31_646;
+    let port_b: u16 = 31_647;
+    let port_c: u16 = 31_648;
+    let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_query_tags_c_it")).await;
+    let database = &cluster.database;
+    let clients = [&cluster.node_a.client, &cluster.node_b.client];
+    for tenant in &TENANTS[..2] {
+        november()
+            .store(database, &clients, tenant.name, tenant.factor)
+            .await;
+    }
+    copied(&cluster, LINES, &cluster.node_c).await;
+    for node in cluster.nodes() {
+        for table in ["cost_sources", "cost_manifests", "cost_publications"] {
+            copied(&cluster, table, node).await;
+        }
+    }
+    let servers = [
+        spawn(&cluster, port_a, &cluster.node_a, &[]),
+        spawn(&cluster, port_b, &cluster.node_b, &[]),
+        spawn(&cluster, port_c, &cluster.node_c, &[]),
+    ];
+    for asked in [by_team(), by_owner(), by_name()] {
+        for (i, server) in servers.iter().enumerate() {
+            for tenant in &TENANTS[..2] {
+                let reply = get(server.port, tenant.name, &path(&asked.query, asked.times));
+                let expected = (200, asked.answer(tenant));
+                let ctx = format!("{}, {}, server {i}", asked.query, tenant.name);
+                assert_eq!((reply.status, reply.body), expected, "{ctx}");
+            }
+        }
     }
 }

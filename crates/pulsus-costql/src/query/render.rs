@@ -5,8 +5,8 @@ use pulsus_model::MatchOp;
 
 use super::bills::Picked;
 use super::question::Question;
-use super::registry::{Amount, Label, Source, telling};
-use super::{Asking, BillTables};
+use super::registry::{Amount, NamedLabel, Source, telling};
+use super::{Asking, BillTables, tags};
 use crate::catalogue::{DateBasis, Span, bills_reported, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
 use crate::focus::Dataset;
@@ -15,7 +15,7 @@ const COST_POINTS: &str = "\
 WITH {is_reported} AS is_reported
 SELECT labels, groupArrayIf((point, assumeNotNull(toString(amount))), missing = 0 AND is_reported) AS points, minOrNullIf(point, missing > 0 AND is_reported) AS first_lacking
 FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount, sum(part_missing) AS missing
-      FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms
+      FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms{reads}
             SELECT [{labels}] AS labels,
                    toUInt32(if(start_ms < {first_end:Int64}, 0, intDiv(start_ms - {first_end:Int64}, {step:Int64}) + 1)) AS first_point,
                    toUInt32(least({last:Int64}, intDiv(start_ms + {range:Int64} - {first_end:Int64}, {step:Int64}))) AS last_point,
@@ -30,8 +30,8 @@ LIMIT {series_limit:UInt64}";
 
 /// How far each source of the tenant has reported.
 pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
-    let accounts = conditions(question, " AND ", |label| {
-        (label.value.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
+    let accounts = conditions(question, " AND ", |named| {
+        (named.label.value.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
     });
     let is_pattern = |operator: MatchOp| matches!(operator, MatchOp::Re | MatchOp::Nre);
     let filters = question.filters.iter().enumerate();
@@ -46,8 +46,8 @@ pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
         &accounts,
         &patterns,
     );
-    let sent = values_sent(question, |label, operator| {
-        label.value.tells == Some(Tells::Accounts) || is_pattern(operator)
+    let sent = values_sent(question, |named, operator| {
+        named.label.value.tells == Some(Tells::Accounts) || is_pattern(operator)
     });
     Statement {
         sql: statement.sql,
@@ -83,18 +83,21 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
         epoch: reported.epoch,
     };
     let batches = published_batches(&bills.catalogue(), DateBasis::Charges, &span);
+    let reads = Reads::new(question);
+    let parts = reads.parts();
+    let parts: String = parts.iter().map(|part| format!("{PART}{part}")).collect();
     let labels: Vec<String> = question
         .labels
         .iter()
-        .map(|label| expression(label, amount))
+        .map(|named| reads.value(named))
         .collect();
-    let matchers = conditions(question, LINE, |label| Some(expression(label, amount)));
-    let (starts, of_starts) = bounds(Side::Start, &reported.starts, amount);
-    let (cutoffs, of_cutoffs) = bounds(Side::Cutoff, &reported.cutoffs, amount);
+    let matchers = conditions(question, LINE, |named| Some(reads.value(named)));
+    let (starts, of_starts) = bounds(Side::Start, &reported.starts, &reads);
+    let (cutoffs, of_cutoffs) = bounds(Side::Cutoff, &reported.cutoffs, &reads);
     // The rows of a series have its labels alone.
     let in_labels = |tells: Tells| {
         let mut labels = question.labels.iter();
-        let at = labels.position(|label| label.value.tells == Some(tells));
+        let at = labels.position(|named| named.label.value.tells == Some(tells));
         format!("labels[{}]", at.map_or(0, |at| at + 1))
     };
     let (from, mut of_windows) = level_of("reported_from", &reported.windows_from, in_labels);
@@ -103,6 +106,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
     let is_reported = format!("point >= {from} AND point < {until}");
     let sql = COST_POINTS
         .replace("{is_reported}", &is_reported)
+        .replace("{reads}", &parts)
         .replace("{labels}", &labels.join(", "))
         .replace("{amount}", amount.column)
         .replace("{lines}", &format!("{}.{}", bills.database, bills.lines))
@@ -124,6 +128,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
             .chain(of_starts)
             .chain(of_cutoffs)
             .chain(named([most_series(bills)]))
+            .chain(reads.parameters())
             .chain(values_sent(question, |_, _| true))
             .collect(),
     }
@@ -153,7 +158,7 @@ const PERIOD: &str =
 
 const BILL_POINTS: &str = "\
 SELECT labels, if(missing = 0, [(toUInt64(0), assumeNotNull(toString(total)))], []) AS points, if(missing > 0, toUInt64(0), NULL) AS first_lacking
-FROM (SELECT [{labels}] AS labels, sum(toDecimal256({amount}, 12)) AS total, countIf(isNull({amount})) AS missing
+FROM ({reads}SELECT [{labels}] AS labels, sum(toDecimal256({amount}, 12)) AS total, countIf(isNull({amount})) AS missing
       FROM {lines}
       WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches})
         AND BillingPeriodStart >= {from:DateTime('UTC')} AND BillingPeriodStart < {until:DateTime('UTC')}
@@ -180,14 +185,15 @@ pub fn bill_points(
         epoch,
     };
     let batches = published_batches(&bills.catalogue(), DateBasis::Bills, &span);
-    let values: Vec<String> = labels
-        .iter()
-        .map(|label| expression(label, amount))
-        .collect();
-    let matchers = conditions(question, "\n        AND ", |label| {
-        Some(expression(label, amount))
-    });
+    let reads = Reads::new(question);
+    let parts = match reads.parts() {
+        parts if parts.is_empty() => String::new(),
+        parts => format!("WITH {}\n            ", parts.join(PART)),
+    };
+    let values: Vec<String> = labels.iter().map(|named| reads.value(named)).collect();
+    let matchers = conditions(question, "\n        AND ", |named| Some(reads.value(named)));
     let sql = BILL_POINTS
+        .replace("{reads}", &parts)
         .replace("{labels}", &values.join(", "))
         .replace("{amount}", amount.column)
         .replace("{lines}", &format!("{}.{}", bills.database, bills.lines))
@@ -200,7 +206,7 @@ pub fn bill_points(
     let times = times.map(|period| format!("({},{})", period.from, period.until));
     let has_month = labels
         .iter()
-        .any(|label| label.value.source == Source::BillMonth);
+        .any(|named| named.label.value.source == Source::BillMonth);
     let months = has_month.then(|| {
         let months = periods.iter().map(|period| format!("'{}'", period.month()));
         ("months", list(months.collect()))
@@ -211,6 +217,7 @@ pub fn bill_points(
             .chain(named([("periods", list(times.collect()))]))
             .chain(named(months))
             .chain(named([most_series(bills)]))
+            .chain(reads.parameters())
             .chain(values_sent(question, |_, _| true))
             .collect(),
     }
@@ -219,6 +226,64 @@ pub fn bill_points(
 /// One more than may be, which says that there are too many.
 fn most_series(bills: &BillTables) -> (&'static str, String) {
     ("series_limit", (bills.most_series + 1).to_string())
+}
+
+/// What stands between the parts of a `WITH`.
+const PART: &str = ",\n                 ";
+
+/// What the labels of a question, those of its filters included, make a
+/// statement read.
+struct Reads<'a> {
+    amount: &'static Amount,
+    /// Those of the tags, in the order of the parameters `tag_0` and so on.
+    keys: Vec<&'a str>,
+}
+
+impl<'a> Reads<'a> {
+    fn new(question: &'a Question) -> Reads<'a> {
+        let of_filters = question.filters.iter().map(|(named, ..)| named);
+        let all = || question.labels.iter().chain(of_filters.clone());
+        let mut keys = Vec::new();
+        for named in all() {
+            let is_tag = matches!(named.label.value.source, Source::Tag(_));
+            if is_tag && !keys.contains(&named.key()) {
+                keys.push(named.key());
+            }
+        }
+        Reads {
+            amount: question.amount,
+            keys,
+        }
+    }
+
+    /// The parts of its `WITH`, each once.
+    fn parts(&self) -> Vec<String> {
+        tags::parts(self.keys.len()).collect()
+    }
+
+    fn parameters(&self) -> impl Iterator<Item = (String, String)> {
+        let keys = self.keys.iter().enumerate();
+        keys.map(|(i, key)| (format!("tag_{i}"), (*key).to_owned()))
+    }
+
+    /// A label's value: the empty text where a line has none.
+    fn value(&self, named: &NamedLabel) -> String {
+        match named.label.value.source {
+            Source::Column(column) => format!("ifNull({column}, '')"),
+            Source::Tag(part) => {
+                let number = self.keys.iter().position(|key| *key == named.key());
+                part.expression(number.unwrap_or_default())
+            }
+            Source::BillMonth => format!(
+                "transform({PERIOD}, {{periods:Array(Tuple(UInt32, UInt32))}}, \
+                 {{months:Array(String)}}, '')"
+            ),
+            _ => format!(
+                "'{}'",
+                named.label.value.fixed(self.amount).unwrap_or_default()
+            ),
+        }
+    }
 }
 
 /// How a condition of the lines begins.
@@ -236,13 +301,18 @@ fn named(
 fn conditions(
     question: &Question,
     begins: &str,
-    value_of: impl Fn(&Label) -> Option<String>,
+    value_of: impl Fn(&NamedLabel) -> Option<String>,
 ) -> String {
     let filters = question.filters.iter().enumerate();
     filters
-        .filter_map(|(i, (label, operator, _))| {
-            let condition = condition(*operator, &value_of(label)?, i);
-            Some(format!("{begins}{condition}"))
+        .filter_map(|(i, (named, operator, _))| {
+            let value = value_of(named)?;
+            let condition = condition(*operator, &value, i);
+            let before = match named.label.value.source {
+                Source::Tag(part) => part.before_comparison(&value),
+                _ => String::new(),
+            };
+            Some(format!("{begins}{before}{condition}"))
         })
         .collect()
 }
@@ -250,7 +320,7 @@ fn conditions(
 /// The values of the filters that a statement uses.
 fn values_sent(
     question: &Question,
-    is_used: impl Fn(&Label, MatchOp) -> bool,
+    is_used: impl Fn(&NamedLabel, MatchOp) -> bool,
 ) -> Vec<(String, String)> {
     let filters = question.filters.iter().enumerate();
     filters
@@ -267,7 +337,7 @@ fn values_sent(
 
 /// One side of the figures' limits, as a condition and its parameters;
 /// nothing where no figure differs from another.
-fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(String, String)>) {
+fn bounds(side: Side, levels: &Levels<u32>, reads: &Reads<'_>) -> (String, Vec<(String, String)>) {
     let (name, compared) = match side {
         Side::Start => ("from", ">="),
         Side::Cutoff => ("until", "<"),
@@ -275,7 +345,7 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(St
     if levels.lists.iter().all(|list| list.values.is_empty()) {
         return (String::new(), Vec::new());
     }
-    let in_lines = |tells: Tells| expression(telling(tells), amount);
+    let in_lines = |tells: Tells| reads.value(&telling(tells));
     let (limit, parameters) = level_of(name, levels, in_lines);
     let condition = format!("{LINE}toUnixTimestamp(ChargePeriodStart) {compared} {limit}");
     (condition, parameters)
@@ -331,18 +401,6 @@ fn quoted(key: &[String]) -> String {
     }
 }
 
-/// A label's value in the statement: the empty text where a line has none.
-fn expression(label: &Label, amount: &Amount) -> String {
-    match label.value.source {
-        Source::Column(column) => format!("ifNull({column}, '')"),
-        Source::BillMonth => format!(
-            "transform({PERIOD}, {{periods:Array(Tuple(UInt32, UInt32))}}, \
-             {{months:Array(String)}}, '')"
-        ),
-        _ => format!("'{}'", label.value.fixed(amount).unwrap_or_default()),
-    }
-}
-
 /// That `value` passes the filter number `i`.
 fn condition(operator: MatchOp, value: &str, i: usize) -> String {
     let sent = format!("{{match_{i}:String}}");
@@ -365,6 +423,7 @@ mod tests {
     use crate::query::{Asked, BillTables, Next, compile};
 
     const PLANNED: &str = include_str!("../../tests/files/cost_points.sql");
+    const PLANNED_BY_TAG: &str = include_str!("../../tests/files/cost_points_by_tag.sql");
     const REPORTED: &str = include_str!("../../tests/files/statements.sql");
 
     fn asked(query: &str, times: Times, tables: &BillTables) -> Asked {
@@ -482,6 +541,100 @@ mod tests {
             texts(&filtered.parameters)[12..],
             [("match_0", "a"), ("match_1", "b")]
         );
+    }
+
+    /// T4 of query plan 4: what the labels of tags and names read, each part once.
+    #[test]
+    fn the_text_of_a_question_by_tag() {
+        let team = PLANNED_BY_TAG.trim_end();
+        let of_november = |query: &str, tables: &BillTables| {
+            costs(query, Times::instant(DECEMBER), tables, &as_they_came())
+        };
+        let by = |labels: &str, filters: &str| {
+            format!("sum by ({labels}) (sum_over_time(costql:effective{filters}[30d]))")
+        };
+        let by_team = of_november(&by(r#""tag:team""#, ""), &single());
+        assert_eq!(by_team.sql, team);
+        assert_eq!(texts(&by_team.parameters)[12..], [("tag_0", "team")]);
+        assert_eq!(
+            of_november(&by(r#""tag:team""#, ""), &cluster()).sql,
+            team.replace(
+                "pulsus.focus_rows_CostAndUsage",
+                "pulsus.focus_rows_CostAndUsage_dist"
+            )
+            .replace(
+                "pulsus.cost_publications",
+                "clusterAllReplicas('prod', pulsus.cost_publications)"
+            )
+        );
+
+        // A name.
+        let by_name = of_november(&by("sub_account_name", ""), &single());
+        let planned = PLANNED.trim_end();
+        assert_eq!(
+            by_name.sql,
+            planned.replace(
+                "ifNull(ServiceProviderName, '')",
+                "ifNull(SubAccountName, '')"
+            )
+        );
+        assert_eq!(by_name.parameters.len(), 12);
+
+        // Two keys, one of them in a filter and in the grouping, each read
+        // once; of a key with a quote nothing is in the text.
+        let two = r#"{"tag:team"!="pay", "tag_state:k'e\\y"!="value", "tag_type:team"="string"}"#;
+        let two = of_november(&by(r#""tag:team", "tag_state:k'e\\y""#, two), &single());
+        let read_once = |number: usize| {
+            let read = format!(
+                "JSONExtractRaw(ifNull(Tags, ''), {{tag_{number}:String}}) AS tag_{number}"
+            );
+            two.sql.matches(&read).count()
+        };
+        assert_eq!([0, 1, 2].map(read_once), [1, 1, 0]);
+        assert_eq!(two.sql.matches("JSONExtractRaw(").count(), 2);
+        assert!(!two.sql.contains("k'e"), "{}", two.sql);
+        assert!(two.sql.contains(
+            "SELECT [tag_value(tag_0), tag_type(tag_0), tag_state(tag_0), tag_state(tag_1), ifNull(BillingCurrency"
+        ));
+        assert_eq!(
+            texts(&two.parameters)[12..],
+            [
+                ("tag_0", "team"),
+                ("tag_1", r"k'e\y"),
+                ("match_0", "pay"),
+                ("match_1", "value"),
+                ("match_2", "string"),
+            ]
+        );
+
+        // A filter on a text holds for none that is untagged.
+        let text = "tag_value(tag_0)";
+        for (filter, line) in [
+            (
+                r#""tag:team"="a""#,
+                format!("{text} != '' AND {text} = {{match_0:String}}"),
+            ),
+            (
+                r#""tag:team"!="a""#,
+                format!("{text} != '' AND {text} != {{match_0:String}}"),
+            ),
+            (
+                r#""tag:team"=~"a""#,
+                format!("{text} != '' AND match({text}, {{match_0:String}})"),
+            ),
+            (
+                r#""tag:team"!~"a""#,
+                format!("{text} != '' AND NOT match({text}, {{match_0:String}})"),
+            ),
+            (
+                r#""tag_state:team"!="value""#,
+                "tag_state(tag_0) != {match_0:String}".to_owned(),
+            ),
+        ] {
+            let filtered = of_november(&by_provider(&format!("{{{filter}}}")), &single());
+            let line = format!("\n              AND {line}\n            GROUP BY");
+            assert!(filtered.sql.contains(&line), "{}", filtered.sql);
+        }
     }
 
     /// T9: how far each source has reported.
@@ -811,6 +964,22 @@ mod tests {
             ["periods", "series_limit", "match_0"],
             "{sent:?}"
         );
+
+        // By a tag.
+        let by_team = r#"sum by ("tag:team") (sum_over_time(costql:invoice[1692h]))"#;
+        let by_team = of_bills(by_team, &single());
+        let parts = PLANNED_BY_TAG
+            .split(" AS start_ms,\n                 ")
+            .nth(1);
+        let parts = parts.and_then(|rest| rest.split("\n            SELECT [").next());
+        let parts = parts.expect("the parts");
+        let without_month = [&planned[..month], &planned[after..]].concat();
+        let labels = "SELECT [tag_value(tag_0), tag_type(tag_0), tag_state(tag_0), ";
+        assert_eq!(
+            by_team.sql,
+            without_month.replace("SELECT [", &format!("WITH {parts}\n            {labels}"))
+        );
+        assert!(texts(&by_team.parameters).contains(&("tag_0", "team")));
     }
 
     /// T4: which bills there are.

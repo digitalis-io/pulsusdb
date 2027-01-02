@@ -2118,7 +2118,7 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
     ("pulsus-clickhouse/src/error.rs", 1),
     // A cost query's filter, in the lines or on the accounts of a source, and that
     // its pattern compiles; the pattern is a parameter.
-    ("pulsus-costql/src/query/render.rs", 8),
+    ("pulsus-costql/src/query/render.rs", 10),
     ("pulsus-read/src/logql/exec/settings_errors.rs", 3),
     // Issue #873: whether a line has a number such as 12.0, and whether it is
     // regular `logfmt`; both patterns are ours, not a user's.
@@ -2190,7 +2190,7 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
 
 /// The separately-asserted total, so "a file appeared" reads differently
 /// from "a file grew".
-const MATCH_RENDER_TOTAL: usize = 179;
+const MATCH_RENDER_TOTAL: usize = 181;
 
 /// Every string-literal CONTENT in a Rust source: ordinary `"…"`, raw
 /// `r"…"`/`r#"…"#`, byte `b"…"` and byte-raw. Comments are dropped.
