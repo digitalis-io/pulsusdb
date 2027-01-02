@@ -299,10 +299,11 @@ pub(crate) fn newest_in_order<'a>(
     scope: &[String],
 ) -> Option<&'a Publication> {
     let mut rows = of_account.iter();
-    rows.find(|row| row.is_of(source_id, scope) && !row.sequence.is_empty())
+    rows.find(|row| same_scope(row, source_id, scope) != SameScope::No)
 }
 
-/// What `row`, one of an account, is to a delivery of `source_id`.
+/// What `row`, one of an account, is to a delivery of `source_id`. Nothing
+/// else decides which rows the next delivery has to come after.
 pub(crate) fn same_scope(row: &Publication, source_id: &str, scope: &[String]) -> SameScope {
     match () {
         () if !row.is_of(source_id, scope) => SameScope::No,

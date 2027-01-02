@@ -358,6 +358,8 @@ pub struct BasisAsked {
 #[derive(Debug)]
 pub struct Question {
     now_ms: i64,
+    /// The months that the range picks, up to the current one.
+    picked: Vec<Month>,
     /// Those that pass the filters.
     accounts: BTreeMap<Account, Known>,
     pub bases: Vec<BasisAsked>,
@@ -413,6 +415,12 @@ impl Question {
         undelivered.sort_unstable();
         let mut question = Question {
             now_ms: times.now_ms,
+            picked: times
+                .picked
+                .iter()
+                .copied()
+                .filter(|month| *month <= times.this_month)
+                .collect(),
             accounts,
             bases: Vec::new(),
             undelivered,
@@ -488,17 +496,12 @@ impl Question {
         })
     }
 
-    /// The months of any basis that is published: those that count, and those
-    /// that are picked and are not published.
+    /// The months that are picked, and those that count on any basis that is
+    /// published.
     pub(super) fn months(&self) -> BTreeSet<Month> {
         let published = self.bases.iter().filter(|basis| basis.is_published);
-        let of_basis = |basis: &BasisAsked| {
-            let waiting = basis.waiting.iter().flat_map(|waiting| &waiting.months);
-            let waiting = waiting.flat_map(|group| group.months.clone());
-            let months: Vec<Month> = basis.months.iter().copied().chain(waiting).collect();
-            months
-        };
-        published.flat_map(of_basis).collect()
+        let months = published.flat_map(|basis| basis.months.iter().chain(&self.picked));
+        months.copied().collect()
     }
 
     /// The accounts that publish `basis`.
@@ -519,11 +522,7 @@ impl Question {
             };
         }
         let last = self.last_published(times, &name);
-        let picked = times
-            .picked
-            .iter()
-            .filter(|month| **month <= times.this_month);
-        let picked: Vec<Month> = picked.copied().collect();
+        let picked = self.picked.clone();
         let counts = |month: &&Month| last.is_some_and(|last| **month <= last);
         let mut months: Vec<Month> = picked.iter().filter(counts).copied().collect();
         let showing = last.filter(|_| months.is_empty());
