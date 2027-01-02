@@ -560,7 +560,9 @@ pub(crate) fn lattice_grid(
     width: i64,
     routes: &mut super::route::Routes<'_>,
 ) -> Option<(Lattice, LatticeGrid)> {
+    // The points of a chart stand at the query's own steps (issue #1171).
     if plan.selectors.is_empty()
+        || !plan.charts.is_empty()
         || plan.selectors.iter().any(|s| s.at_ms.is_some())
         || pulsus_promql::reads_eval_time(&plan.root)
     {

@@ -1467,6 +1467,11 @@ async fn compare_is_refused_before_it_reads() {
             "max_over_time(rate(requests[5m])[1h:1m])",
             "max_over_time() of a subquery",
         ),
+        // A window long enough to be read as a chart, without a `compare`.
+        (
+            "max_over_time(rate(requests[5m])[1d:5m])",
+            "max_over_time() of a subquery",
+        ),
         ("info(up)", "info()"),
         ("rate(requests[5m] anchored)", "rate() of an anchored range"),
         (
@@ -2825,4 +2830,121 @@ async fn compare_of_an_average() {
     }
     fixture.finish().await;
     failures.end();
+}
+
+// ------------------------------------- windows over aggregates (issue #1171)
+
+/// The stage of a window read as a chart.
+const INNER_CHART: &str = "inner_chart";
+
+/// Beside a `compare` a window is not read as a chart: the answer and the
+/// statements are those of an engine that makes none. The windows here are
+/// shorter than a day, from which on the level of 300 s is read, which this
+/// fixture does not build.
+#[tokio::test(flavor = "multi_thread")]
+async fn compare_beside_a_window() {
+    skip_unless_live!();
+    let fixture = Fixture::cases().await;
+    let instant = fixture.instant();
+    let window = "max_over_time(sum(up)[5h:5m])";
+    let query = format!("{} * on () group_left () {window}", of("requests"));
+    let mut replies = Vec::new();
+    for charts in [false, true] {
+        let engine = fixture.engine(Reads::Level, |_| ()).await;
+        let engine = match charts {
+            true => engine,
+            false => engine.without_charts(),
+        };
+        let reply = fixture.ask_as(engine, "", &query, &instant).await;
+        let sent = fixture.sent(&reply, 2).await;
+        replies.push((reply.answer, sent.told()));
+    }
+    // The window alone is read as a chart, so that its range is one of those
+    // that are.
+    let engine = fixture.engine(Reads::Level, |_| ()).await;
+    let expr = parse(window).expect("parse");
+    let alone = engine
+        .query_explained(&tenant(""), &expr, &instant)
+        .await
+        .expect("the window alone")
+        .2;
+    fixture.finish().await;
+    let [(before, sent_before), (now, sent_now)] = &replies[..] else {
+        unreachable!("two engines");
+    };
+    let told = before.as_ref().expect("an answer");
+    assert!(!told.0.is_empty(), "{told:?}");
+    assert_eq!(now.as_ref().expect("an answer"), told);
+    assert_eq!(sent_now, sent_before);
+    let charts = alone
+        .stages
+        .iter()
+        .filter(|stage| stage.name == INNER_CHART);
+    assert_eq!(charts.count(), 1, "{:?}", alone.stages);
+}
+
+/// **T7**: a window over an aggregate whose series are on both shards gives
+/// the whole sum from each server, for both tenants. Four series of 0.1 cores
+/// and 1 GB each have 0.3 and 1.5 GB for five minutes, three hours before the
+/// end; the second tenant's are twice that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_is_the_same_from_each_server() {
+    skip_unless_live!();
+    let peak = 3 * 60;
+    let mut made = Vec::new();
+    for (org, scale) in [("", 1.), ("other", 2.)] {
+        for number in 0..4 {
+            let labels = format!("s=s{number}");
+            let parts = |usual: f64, high: f64| {
+                [
+                    (0, usual * scale),
+                    (peak, high * scale),
+                    (peak + 5, usual * scale),
+                ]
+            };
+            for one in [
+                series(Kind::Counter, "cpu_total", &labels, &parts(0.1, 0.3)),
+                series(Kind::Gauge, "mem_bytes", &labels, &parts(1e9, 1.5e9)),
+            ] {
+                made.push(Made { org, ..one });
+            }
+        }
+    }
+    let fixture = Fixture::new("window", &made, 6, [None, None]).await;
+    let mut failures = Vec::new();
+    for (server, config) in nodes(&fixture.db).into_iter().enumerate() {
+        let engine = MetricsEngine::new(
+            connect(config).await,
+            Arc::clone(&fixture.cache),
+            engine_config(&fixture.db),
+        )
+        .with_rollup_levels(Arc::clone(&fixture.slot));
+        for (query, want) in [
+            ("max_over_time(sum(rate(cpu_total[5m]))[5h:5m])", 1.2),
+            ("max_over_time(sum(mem_bytes)[5h:5m])", 6e9),
+        ] {
+            for (org, scale) in [("", 1.), ("other", 2.)] {
+                let expr = parse(query).expect("parse");
+                let answer = engine
+                    .query_explained(&tenant(org), &expr, &fixture.instant())
+                    .await;
+                let (result, _, explain) = answer.expect("an answer");
+                let QueryResult::Vector(vector) = result else {
+                    panic!("{query}: {result:?}");
+                };
+                let got: Vec<f64> = vector.iter().map(|one| one.value).collect();
+                let want = want * scale;
+                let right = matches!(got[..], [got] if (got - want).abs() <= NEAR * want);
+                let stages: Vec<&str> = explain.stages.iter().map(|stage| stage.name).collect();
+                let pushed = stages.contains(&INNER_CHART) && stages.contains(&"pushed_aggregate");
+                if !right || !pushed {
+                    failures.push(format!(
+                        "server {server}, {org:?}, {query}: {got:?}, want {want}, by {stages:?}"
+                    ));
+                }
+            }
+        }
+    }
+    fixture.finish().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

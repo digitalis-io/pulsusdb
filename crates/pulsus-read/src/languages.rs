@@ -3,8 +3,6 @@
 //! is answered by that language's `answer`. A dashboard's pickers show its
 //! names, labels and values beside those of the metrics.
 
-use std::collections::BTreeSet;
-
 use futures::future::BoxFuture;
 use pulsus_costql::query::{Asking, BillTables};
 use pulsus_language::answer::Answer;

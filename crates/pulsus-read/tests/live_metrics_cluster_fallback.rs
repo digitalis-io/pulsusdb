@@ -610,6 +610,120 @@ async fn engine_returns_exact_samples_across_shards_via_the_local_product_mode_f
     drop_database(&shard1_bootstrap, db).await;
 }
 
+/// The lists of a dashboard, for a pattern on the name and hours that the
+/// label cache does not hold. Each shard has a series with a name, a label
+/// and a value that the other has not, so a list of one shard alone lacks
+/// something.
+#[tokio::test]
+async fn lists_for_a_pattern_on_the_name_answer_on_the_cluster() {
+    skip_unless_live!();
+
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_name_pattern");
+    let shard1_bootstrap = init_clustered_db(db).await;
+    let bucket = historical_bucket();
+    let of_shard = [
+        ("http_errors", r#"{"disk":"d1","job":"api"}"#, 1),
+        ("http_requests", r#"{"job":"web","rack":"r2"}"#, 2),
+    ];
+    for (cfg, (metric_name, labels, fingerprint)) in [shard1_config(db), shard2_config(db)]
+        .into_iter()
+        .zip(of_shard)
+    {
+        let shard = ChClient::new(cfg).await.expect("connect a shard");
+        let series = [(metric_name, fingerprint), ("up", fingerprint + 10)].map(
+            |(metric_name, fingerprint)| SeedSeriesRow {
+                metric_name: metric_name.to_string(),
+                fingerprint,
+                unix_milli: bucket,
+                labels: labels.to_string(),
+            },
+        );
+        shard
+            .insert_block("metric_series", &activity_rows(&series))
+            .await
+            .expect("seed a shard's series");
+        shard
+            .insert_block("metric_labels", &label_rows(&series))
+            .await
+            .expect("seed a shard's labels");
+    }
+
+    let [cache_client, engine_client] = [
+        ChClient::new(shard1_config(db)),
+        ChClient::new(shard1_config(db)),
+    ];
+    let cache = Arc::new(LabelCache::new(
+        cache_client.await.expect("connect cache client"),
+        cache_config_dist(db),
+    ));
+    cache.refresh().await.expect("refresh");
+    let engine = MetricsEngine::new(
+        engine_client.await.expect("connect engine client"),
+        cache,
+        engine_config_dist(db),
+    );
+
+    // {__name__=~"http_.*"}
+    let filters = [pulsus_read::DiscoveryFilter {
+        metric_name: None,
+        name_matchers: vec![pulsus_read::LabelMatcher {
+            key: "__name__".to_string(),
+            op: pulsus_read::MatchOp::Re,
+            value: "http_.*".to_string(),
+        }],
+        matchers: Vec::new(),
+    }];
+    let window = DataWindow {
+        start_ms: bucket,
+        end_ms: bucket,
+    };
+    let tenant = no_tenant();
+    let labels = engine.label_names(&tenant, &filters, window, None).await;
+    let names = engine.label_values(&tenant, "__name__", &filters, window, None);
+    let jobs = engine.label_values(&tenant, "job", &filters, window, None);
+    let lists = [
+        ("labels", labels),
+        ("names", names.await),
+        ("values of job", jobs.await),
+    ];
+    let got = lists.map(|(list, answer)| (list, answer.map_err(|error| error.to_string())));
+    let want = |texts: &[&str]| {
+        let texts: Vec<String> = texts.iter().map(|text| text.to_string()).collect();
+        Ok((texts, false))
+    };
+    assert_eq!(
+        got,
+        [
+            ("labels", want(&["__name__", "disk", "job", "rack"])),
+            ("names", want(&["http_errors", "http_requests"])),
+            ("values of job", want(&["api", "web"])),
+        ]
+    );
+    let series = engine.series(&tenant, &filters, window, None).await;
+    let of_labels = |labels: &[(&str, &str)]| -> Vec<(String, String)> {
+        let pairs = labels.iter();
+        pairs
+            .map(|(label, value)| (label.to_string(), value.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        series.expect("the series are listed"),
+        (
+            vec![
+                of_labels(&[("__name__", "http_errors"), ("disk", "d1"), ("job", "api")]),
+                of_labels(&[
+                    ("__name__", "http_requests"),
+                    ("job", "web"),
+                    ("rack", "r2")
+                ]),
+            ],
+            false
+        )
+    );
+
+    drop_database(&shard1_bootstrap, db).await;
+}
+
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct C1Row {
     fingerprint: u128,
@@ -942,14 +1056,8 @@ fn activity_rows(rows: &[SeedSeriesRow]) -> Vec<SeedActivityRow> {
         .collect()
 }
 
-/// The label rows go into every shard's local table. In production the
-/// view writes a series' label row on the node that writes its activity
-/// row; the activity rows here are placed by the routing wrapper's sharding
-/// key instead, so every shard is given every label set, which is the
-/// superset a shard-local read can always find its series' labels in.
-async fn seed_labels_on_every_shard(db: &str, rows: &[SeedSeriesRow]) {
-    let labels: Vec<SeedLabelRow> = rows
-        .iter()
+fn label_rows(rows: &[SeedSeriesRow]) -> Vec<SeedLabelRow> {
+    rows.iter()
         .map(|seed| SeedLabelRow {
             org_id: String::new(),
             metric_name: seed.metric_name.clone(),
@@ -958,7 +1066,16 @@ async fn seed_labels_on_every_shard(db: &str, rows: &[SeedSeriesRow]) {
             first_seen: seed.unix_milli,
             last_seen: seed.unix_milli,
         })
-        .collect();
+        .collect()
+}
+
+/// The label rows go into every shard's local table. In production the
+/// view writes a series' label row on the node that writes its activity
+/// row; the activity rows here are placed by the routing wrapper's sharding
+/// key instead, so every shard is given every label set, which is the
+/// superset a shard-local read can always find its series' labels in.
+async fn seed_labels_on_every_shard(db: &str, rows: &[SeedSeriesRow]) {
+    let labels = label_rows(rows);
     for cfg in [shard1_config(db), shard2_config(db)] {
         let shard = ChClient::new(cfg).await.expect("connect a shard");
         shard
