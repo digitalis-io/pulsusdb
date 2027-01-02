@@ -1426,8 +1426,10 @@ mod tests {
     /// every range parameter every handler might want. Extra parameters
     /// are ignored by `params::get`, so one string drives all 17 pairs.
     fn every_param(expr: &str) -> String {
-        let e = urlencode(expr);
-        format!("query={e}&match%5B%5D={e}&start=1700000000&end=1700000060&step=10&time=1700000000")
+        let encoded = urlencode(expr);
+        format!(
+            "query={encoded}&match%5B%5D={encoded}&start=1700000000&end=1700000060&step=10&time=1700000000"
+        )
     }
 
     /// Drives one `(path, method)` pair through the REAL router with the

@@ -126,14 +126,14 @@ fn json_response(body: Body) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn json_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// [`json_string`] appended to `out` (issue #795), through the same
 /// serializer.
-fn push_json_string(out: &mut Vec<u8>, s: &str) {
-    serde_json::to_writer(&mut *out, s).expect("a str always serialises");
+fn push_json_string(out: &mut Vec<u8>, text: &str) {
+    serde_json::to_writer(&mut *out, text).expect("a str always serialises");
 }
 
 fn labels_object_json(labels: &[(String, String)]) -> String {
@@ -1834,8 +1834,8 @@ mod tests {
         }
     }
 
-    fn lbl(v: &str) -> Vec<(String, String)> {
-        vec![("i".to_string(), v.to_string())]
+    fn lbl(value: &str) -> Vec<(String, String)> {
+        vec![("i".to_string(), value.to_string())]
     }
 
     /// The three results E1 truncates, labelled `c`, `a`, `b` in that order.
@@ -3040,8 +3040,8 @@ mod tests {
             bits.wrapping_mul(0x2545_F491_4F6C_DD1D)
         }
 
-        fn below(&mut self, n: u64) -> usize {
-            (self.next() % n) as usize
+        fn below(&mut self, limit: u64) -> usize {
+            (self.next() % limit) as usize
         }
     }
 
@@ -3073,9 +3073,9 @@ mod tests {
     /// patterns.
     fn prom_float_inputs() -> Vec<f64> {
         let mut values: Vec<f64> = PROM_FLOAT_NAMED.to_vec();
-        for k in -324..=308 {
-            let p: f64 = format!("1e{k}").parse().expect("a power of ten");
-            values.extend([p, p.next_up(), p.next_down()]);
+        for exponent in -324..=308 {
+            let power: f64 = format!("1e{exponent}").parse().expect("a power of ten");
+            values.extend([power, power.next_up(), power.next_down()]);
         }
         values.extend((0..=100_000).map(f64::from));
         let mut rng = XorShift::new();
@@ -3162,9 +3162,9 @@ mod tests {
     #[test]
     fn a_finite_sample_value_parses_back_to_its_bits() {
         let mut values: Vec<f64> = Vec::new();
-        for k in -324..=308 {
-            let p: f64 = format!("1e{k}").parse().expect("a power of ten");
-            values.extend([p, p.next_up(), p.next_down()]);
+        for exponent in -324..=308 {
+            let power: f64 = format!("1e{exponent}").parse().expect("a power of ten");
+            values.extend([power, power.next_up(), power.next_down()]);
         }
         for edge in [1e-5_f64, 1e16] {
             let (mut up, mut down) = (edge, edge);
@@ -3226,9 +3226,9 @@ mod tests {
     fn ordinary_sample_values_keep_todays_text() {
         let mut rng = XorShift::new();
         for _ in 0..2_500_000 {
-            let m = (rng.next() >> 11) as f64;
-            let v = if rng.next() & 1 == 0 { m } else { -m };
-            assert_eq!(sample_text(v), prom_float(v), "integer {v:e}");
+            let size = (rng.next() >> 11) as f64;
+            let value = if rng.next() & 1 == 0 { size } else { -size };
+            assert_eq!(sample_text(value), prom_float(value), "integer {value:e}");
         }
         for _ in 0..2_500_000 {
             let digits = 1 + rng.below(15) as i32;
@@ -3293,9 +3293,9 @@ mod tests {
             pairs(&[("aB", "1"), ("a_b", "2"), ("a", "3")]),
         ];
         for &name in LABEL_STRINGS {
-            for &v in LABEL_STRINGS {
-                inputs.push(pairs(&[(name, v)]));
-                inputs.push(pairs(&[("job", v), (name, "x")]));
+            for &value in LABEL_STRINGS {
+                inputs.push(pairs(&[(name, value)]));
+                inputs.push(pairs(&[("job", value), (name, "x")]));
             }
         }
         for labels in inputs {
@@ -3311,9 +3311,9 @@ mod tests {
     fn random_labels(rng: &mut XorShift) -> Vec<(String, String)> {
         (0..rng.below(5))
             .map(|_| {
-                let k = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
-                let v = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
-                (k.to_string(), v.to_string())
+                let name = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
+                let value = LABEL_STRINGS[rng.below(LABEL_STRINGS.len() as u64)];
+                (name.to_string(), value.to_string())
             })
             .collect()
     }

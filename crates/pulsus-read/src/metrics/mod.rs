@@ -613,8 +613,9 @@ mod tests {
         use super::render::tenancy::{TenantLit, sql_text, table_read};
         use crate::metrics::promql_recent::tests::alloc_meter;
         use std::fmt::Write;
-        let tenant = |v: Option<&str>| {
-            let header = v.map(|v| http::HeaderValue::from_str(v).expect("a header value"));
+        let tenant = |name: Option<&str>| {
+            let header =
+                name.map(|name| http::HeaderValue::from_str(name).expect("a header value"));
             Tenant::from_header(header.as_ref(), false).expect("a valid tenant")
         };
         let (empty, t2) = (
@@ -746,8 +747,8 @@ mod tests {
     #[test]
     fn a_tenants_sql_literal_is_its_escaped_text() {
         const VALID: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-";
-        let tenant = |v: &str| {
-            let header = http::HeaderValue::from_str(v).expect("a header value");
+        let tenant = |name: &str| {
+            let header = http::HeaderValue::from_str(name).expect("a header value");
             Tenant::from_header(Some(&header), false).expect("a valid tenant")
         };
         for character in VALID.chars() {
