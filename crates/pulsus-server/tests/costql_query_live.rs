@@ -248,7 +248,8 @@ async fn limits_and_refusals() {
     let parameters = "tenant = t1\ndataset = CostAndUsage\nepoch = 4\n\
                       from = 2026-11-01 00:00:00\nuntil = 2026-12-01 00:00:00\n\
                       first_end = 1796083200000\nstep = 1\nlast = 0\n\
-                      range = 2592000000\nseries_limit = 10001";
+                      range = 2592000000\nreported_from_other = 0\n\
+                      reported_until_other = 1\nseries_limit = 10001";
     let of_sources = format!("tenant = t1\ndataset = CostAndUsage\ndatabase = {database}");
     let of_sources =
         json!({"name": "cost_sources", "sql": sources_reported(&database), "note": of_sources});
