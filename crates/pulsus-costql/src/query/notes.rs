@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Serialize, Serializer};
 
-use super::bills::Picked;
+use super::bills::{BillState, Lack, Picked};
 use super::grid::{Grid, Reason, Window};
 use super::registry::CostName;
 use crate::catalogue::date_time;
@@ -163,13 +163,121 @@ pub fn notes(
     }
 }
 
+/// What the member holds for whole bills, in this order.
+#[derive(Serialize)]
+struct FactsOfBills<'a> {
+    attribution: &'static str,
+    complete_until: Vec<Completeness<'a>>,
+    bills: Vec<Bill<'a>>,
+}
+
+/// A bill that counts.
+#[derive(Serialize)]
+struct Bill<'a> {
+    source_id: &'a str,
+    billing_account: &'a str,
+    month: String,
+    from: Second,
+    until: Second,
+    state: BillState,
+}
+
 /// What an answer says of the whole bills that it is made of.
-pub fn of_bills(_sources: &[Source], _picked: &Picked) -> Notes {
+pub fn of_bills(sources: &[Source], picked: &Picked) -> Notes {
+    let facts = FactsOfBills {
+        attribution: "bill",
+        complete_until: sources.iter().map(completeness).collect(),
+        bills: picked
+            .bills
+            .iter()
+            .map(|bill| Bill {
+                source_id: &bill.source_id,
+                billing_account: &bill.account,
+                month: bill.period.month(),
+                from: Second(bill.period.from),
+                until: Second(bill.period.until),
+                state: bill.state,
+            })
+            .collect(),
+    };
+    // From the first beginning of a source's bills to their last end.
+    let span_of = |source: &Source| {
+        let of_source = picked.bills.iter();
+        let of_source = of_source.filter(|bill| bill.source_id == source.source_id);
+        of_source.fold((u32::MAX, 0), |(first, last), bill| {
+            (first.min(bill.period.from), last.max(bill.period.until))
+        })
+    };
+    let warnings = of_sources(sources, span_of);
     Notes {
-        facts: "{}".to_owned(),
-        warnings: Vec::new(),
-        infos: Vec::new(),
+        facts: serde_json::to_string(&facts).unwrap_or_default(),
+        warnings: warnings.chain(bills_lacking(sources, picked)).collect(),
+        infos: months_counted(picked).into_iter().collect(),
     }
+}
+
+/// Each month once, and whether one of its bills is open; `None` if no bill
+/// counts.
+fn months_counted(picked: &Picked) -> Option<String> {
+    let mut months: BTreeMap<String, bool> = BTreeMap::new();
+    for bill in &picked.bills {
+        *months.entry(bill.period.month()).or_default() |= bill.state == BillState::Open;
+    }
+    let months: Vec<String> = months
+        .into_iter()
+        .map(|(month, is_open)| if is_open { month + " (open)" } else { month })
+        .collect();
+    (!months.is_empty()).then(|| format!("whole bills counted: {}", months.join(", ")))
+}
+
+/// Why accounts lack a bill: by kind, and in each kind by source.
+fn bills_lacking(sources: &[Source], picked: &Picked) -> Vec<String> {
+    let lacking_of = |source: &Source, is_kind: fn(&Lack) -> bool| {
+        let source_id = source.source_id.clone();
+        let of_source = picked.lacking.iter();
+        of_source.filter(move |lacking| lacking.source_id == source_id && is_kind(&lacking.why))
+    };
+    let named = |source: &Source, is_kind: fn(&Lack) -> bool| -> Vec<String> {
+        let lacking = lacking_of(source, is_kind);
+        lacking.map(|lacking| lacking.account.clone()).collect()
+    };
+    let expired = sources.iter().filter_map(|source| {
+        let accounts = accounts(&named(source, |why| *why == Lack::Expired))?;
+        let (kept_from, source_id) = (Second(picked.kept_from), &source.source_id);
+        Some(format!(
+            "bills that began before {kept_from} are no longer all kept: not counted for \
+             {accounts} ({source_id})"
+        ))
+    });
+    let without = sources.iter().filter_map(|source| {
+        let accounts = accounts(&named(source, |why| *why == Lack::NoBill))?;
+        let source_id = &source.source_id;
+        Some(format!(
+            "{source_id} has no bill in this range for {accounts}"
+        ))
+    });
+    let too_little = sources.iter().filter_map(|source| {
+        let is_kind = |why: &Lack| matches!(why, Lack::TooLittle(_));
+        let of_accounts = named(source, is_kind);
+        let accounts = accounts(&of_accounts)?;
+        let bills = match of_accounts.len() {
+            1 => format!("bill of {accounts}"),
+            _ => format!("bills of {accounts},"),
+        };
+        let months: BTreeSet<&str> = lacking_of(source, is_kind)
+            .filter_map(|lacking| match &lacking.why {
+                Lack::TooLittle(months) => Some(months.iter().map(String::as_str)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let months = months.into_iter().collect::<Vec<_>>().join(", ");
+        let source_id = &source.source_id;
+        Some(format!(
+            "this range does not hold most of the {bills} for {months} ({source_id})"
+        ))
+    });
+    expired.chain(without).chain(too_little).collect()
 }
 
 /// What becomes of the windows of all series with the same limits.
@@ -229,25 +337,37 @@ fn warnings(
     amount: &CostName,
     unknown: &[Unknown<'_>],
 ) -> Vec<String> {
-    let (first, last) = grid.span();
-    type Kind = fn(&Source, &Grid, u32, u32) -> Option<String>;
-    let of_kinds: [Kind; 6] = [
+    let coarser = sources
+        .iter()
+        .filter_map(|source| coarser_than_range(source, grid));
+    of_sources(sources, |_| grid.span())
+        .chain(coarser)
+        .chain(lacking(amount, unknown))
+        .collect()
+}
+
+/// How far the sources are complete, each from the first to the last time
+/// that an answer shows of it.
+fn of_sources<'a>(
+    sources: &'a [Source],
+    span_of: impl Fn(&Source) -> (u32, u32) + 'a,
+) -> impl Iterator<Item = String> + 'a {
+    type Kind = fn(&Source, (u32, u32)) -> Option<String>;
+    let of_kinds: [Kind; 5] = [
         complete_to,
         complete_from,
         never_complete,
         not_reported,
         nothing_complete,
-        coarser_than_range,
     ];
-    let of_sources = of_kinds.iter().flat_map(|of_kind| {
-        let sources = sources.iter();
-        sources.filter_map(|source| of_kind(source, grid, first, last))
-    });
-    of_sources.chain(lacking(amount, unknown)).collect()
+    let pairs = of_kinds
+        .into_iter()
+        .flat_map(|of_kind| sources.iter().map(move |source| (of_kind, source)));
+    pairs.filter_map(move |(of_kind, source)| of_kind(source, span_of(source)))
 }
 
 /// The answer ends after the cutoff.
-fn complete_to(source: &Source, _: &Grid, _: u32, last: u32) -> Option<String> {
+fn complete_to(source: &Source, (_, last): (u32, u32)) -> Option<String> {
     let Standing::Complete {
         until,
         missing,
@@ -278,7 +398,7 @@ fn complete_to(source: &Source, _: &Grid, _: u32, last: u32) -> Option<String> {
 }
 
 /// The answer begins before the start.
-fn complete_from(source: &Source, _: &Grid, first: u32, _: u32) -> Option<String> {
+fn complete_from(source: &Source, (first, _): (u32, u32)) -> Option<String> {
     match source.standing {
         Standing::Complete { from, .. } if first < from => Some(format!(
             "{} is complete from {}; costs before that can be missing",
@@ -289,21 +409,21 @@ fn complete_from(source: &Source, _: &Grid, first: u32, _: u32) -> Option<String
     }
 }
 
-fn never_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+fn never_complete(source: &Source, _: (u32, u32)) -> Option<String> {
     (source.standing == Standing::NotByDay).then(|| {
         let source_id = &source.source_id;
         format!("{source_id} does not state up to when it is complete; its costs can be missing")
     })
 }
 
-fn not_reported(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+fn not_reported(source: &Source, _: (u32, u32)) -> Option<String> {
     (source.standing == Standing::NeverDelivered).then(|| {
         let source_id = &source.source_id;
         format!("{source_id} has not reported yet; its costs are not in this answer")
     })
 }
 
-fn nothing_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+fn nothing_complete(source: &Source, _: (u32, u32)) -> Option<String> {
     let Standing::NothingComplete { awaited, expired } = &source.standing else {
         return None;
     };
@@ -325,7 +445,7 @@ fn nothing_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String>
     })
 }
 
-fn coarser_than_range(source: &Source, grid: &Grid, _: u32, _: u32) -> Option<String> {
+fn coarser_than_range(source: &Source, grid: &Grid) -> Option<String> {
     let is_coarser = grid.range < i64::from(source.granularity.seconds()) * 1_000;
     (is_coarser && source.standing != Standing::NeverDelivered).then(|| {
         format!(

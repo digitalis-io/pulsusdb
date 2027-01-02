@@ -1,6 +1,6 @@
 //! What a cost name asked through PromQL answers: how far its sources have
-//! reported, one statement over the published lines, and exact money from
-//! its rows.
+//! reported, which whole bills a range picks if the name is for those, one
+//! statement over the published lines, and exact money from its rows.
 //!
 //! | module | its one decision |
 //! |---|---|
@@ -35,6 +35,7 @@ use pulsus_promql::parser::Expr;
 use question::Question;
 use render::Statement;
 
+use crate::catalogue::DateBasis;
 use crate::coverage::{InScope, Limits, ReportedRow, Side, Source, SourceFilter, Tells};
 use crate::errors::CostError;
 use crate::kind::CostQl;
@@ -216,7 +217,26 @@ impl Asked {
         let in_scope = InScope::new(sources, &filters, &labels);
         let epoch = rows.iter().map(|row| row.last_epoch).max();
         let epoch = epoch.unwrap_or_default();
-        Ok(Next::Ready(self.of_charges(in_scope, epoch)))
+        let kept_from = rows.iter().map(|row| row.kept_from).max();
+        let kept_from = kept_from.unwrap_or_default();
+        Ok(match question.amount.dates {
+            DateBasis::Charges => Next::Ready(self.of_charges(in_scope, epoch)),
+            DateBasis::Bills => self.of_bills(in_scope, epoch, kept_from),
+        })
+    }
+
+    /// Which bills there are is asked first, if a source has any.
+    fn of_bills(self, in_scope: InScope, epoch: u64, kept_from: u32) -> Next {
+        if !in_scope.sources().iter().any(Source::has_delivered) {
+            return Next::Ready(self.compiled(in_scope, Some(Picked::default()), None));
+        }
+        Next::Bills(BillsQuestion {
+            statement: render::bills(&self.question, &self.asking(), epoch),
+            asked: self,
+            in_scope,
+            epoch,
+            kept_from,
+        })
     }
 
     /// The question at the limits of its sources.
@@ -279,8 +299,26 @@ impl BillsQuestion {
 
     /// The question over the bills that count among `rows`, those of
     /// [`BillsQuestion::statement`].
-    pub fn compiled(self, _rows: Vec<BillRow>) -> Result<Compiled, CostError> {
-        Ok(self.asked.compiled(self.in_scope, None, None))
+    pub fn compiled(self, rows: Vec<BillRow>) -> Result<Compiled, CostError> {
+        let BillsQuestion {
+            asked,
+            in_scope,
+            epoch,
+            kept_from,
+            ..
+        } = self;
+        let end = asked.question.grid.first_end;
+        let range = Range {
+            from: end
+                .saturating_sub(asked.question.grid.range)
+                .div_euclid(1_000),
+            until: end.div_euclid(1_000),
+            now: asked.asked_at,
+        };
+        let picked = Picked::of(&rows, in_scope.sources(), &range, kept_from);
+        let statement = (!picked.bills.is_empty())
+            .then(|| render::bill_points(&asked.question, &asked.asking(), epoch, &picked));
+        Ok(asked.compiled(in_scope, Some(picked), statement))
     }
 }
 
@@ -301,7 +339,11 @@ impl Compiled {
         if self.taken.len() as u64 >= self.most_series {
             return Err(CostError::TooManySeries(self.most_series));
         }
-        let limits = self.in_scope.of_series(&labels).unwrap_or(Limits::NONE);
+        // A bill counts as a whole, or as far as it has come.
+        let limits = match self.picked {
+            Some(_) => Limits::NONE,
+            None => self.in_scope.of_series(&labels).unwrap_or(Limits::NONE),
+        };
         let grid = &self.question.grid;
         let is_reported = |number: u64| {
             let number = i64::try_from(number).unwrap_or(i64::MAX);
@@ -344,13 +386,16 @@ impl Compiled {
             facts,
             warnings,
             infos,
-        } = notes::notes(
-            self.in_scope.sources(),
-            &question.grid,
-            question.amount,
-            &told,
-            self.in_scope.of_all(),
-        );
+        } = match &self.picked {
+            Some(picked) => notes::of_bills(self.in_scope.sources(), picked),
+            None => notes::notes(
+                self.in_scope.sources(),
+                &question.grid,
+                question.amount,
+                &told,
+                self.in_scope.of_all(),
+            ),
+        };
         Answer {
             series: shown.into_iter().map(|answered| answered.series).collect(),
             facts,

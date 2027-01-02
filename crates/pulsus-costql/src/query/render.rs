@@ -1,11 +1,11 @@
-//! A question's two statements: their text and their parameters.
+//! A question's statements: their text and their parameters.
 
 use pulsus_model::MatchOp;
 
-use super::Asking;
 use super::bills::Picked;
 use super::question::Question;
 use super::registry::{CostName, Label, Source, telling};
+use super::{Asking, BillTables};
 use crate::catalogue::{DateBasis, Span, bills_reported, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
 use crate::focus::Dataset;
@@ -107,15 +107,13 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
         ("last", grid.last.to_string()),
         ("range", grid.range.to_string()),
     ];
-    // One more than may be, which says that there are too many.
-    let most = ("series_limit", (bills.most_series + 1).to_string());
     Statement {
         sql,
         parameters: named(batches.parameters)
             .chain(named(numbers))
             .chain(of_starts)
             .chain(of_cutoffs)
-            .chain(named([most]))
+            .chain(named([most_series(bills)]))
             .chain(values_sent(question, |_, _| true))
             .collect(),
     }
@@ -139,17 +137,76 @@ pub fn bills(question: &Question, asking: &Asking<'_>, epoch: u64) -> Statement 
     }
 }
 
-/// The sums of whole bills.
+/// The period of a line's bill, as `periods` holds it.
+const PERIOD: &str =
+    "(toUnixTimestamp(BillingPeriodStart), toUnixTimestamp(assumeNotNull(BillingPeriodEnd)))";
+
+const BILL_POINTS: &str = "\
+SELECT labels, [(toUInt64(0), if(missing = 0, toString(total), NULL))] AS points
+FROM (SELECT [{labels}] AS labels, sum(toDecimal256({amount}, 12)) AS total, countIf(isNull({amount})) AS missing
+      FROM {lines}
+      WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches})
+        AND BillingPeriodStart >= {from:DateTime('UTC')} AND BillingPeriodStart < {until:DateTime('UTC')}
+        AND {period} IN ({periods:Array(Tuple(UInt32, UInt32))}){matchers}
+      GROUP BY labels)
+LIMIT {series_limit:UInt64}";
+
+/// The sums of whole bills, those that are picked, in the publications up to
+/// `epoch`.
 pub fn bill_points(
-    _question: &Question,
-    _asking: &Asking<'_>,
-    _epoch: u64,
-    _picked: &Picked,
+    question: &Question,
+    asking: &Asking<'_>,
+    epoch: u64,
+    picked: &Picked,
 ) -> Statement {
+    let Question { amount, labels, .. } = question;
+    let bills = asking.tables;
+    let periods = picked.periods();
+    let span = Span {
+        tenant: asking.tenant,
+        dataset: Dataset::CostAndUsage.name(),
+        from: periods.iter().map(|period| period.from).min().unwrap_or(0),
+        until: periods.iter().map(|period| period.until).max().unwrap_or(0),
+        epoch,
+    };
+    let batches = published_batches(&bills.catalogue(), DateBasis::Bills, &span);
+    let values: Vec<String> = labels
+        .iter()
+        .map(|label| expression(label, amount))
+        .collect();
+    let matchers = conditions(question, "\n        AND ", |label| {
+        Some(expression(label, amount))
+    });
+    let sql = BILL_POINTS
+        .replace("{labels}", &values.join(", "))
+        .replace("{amount}", amount.column)
+        .replace("{lines}", &format!("{}.{}", bills.database, bills.lines))
+        .replace("{published_batches}", &batches.sql)
+        .replace("{period}", PERIOD)
+        .replace("{matchers}", &matchers);
+
+    let list = |values: Vec<String>| format!("[{}]", values.join(","));
+    let times = periods.iter();
+    let times = times.map(|period| format!("({},{})", period.from, period.until));
+    let has_month = labels.iter().any(|label| label.source == Source::BillMonth);
+    let months = has_month.then(|| {
+        let months = periods.iter().map(|period| format!("'{}'", period.month()));
+        ("months", list(months.collect()))
+    });
     Statement {
-        sql: String::new(),
-        parameters: Vec::new(),
+        sql,
+        parameters: named(batches.parameters)
+            .chain(named([("periods", list(times.collect()))]))
+            .chain(named(months))
+            .chain(named([most_series(bills)]))
+            .chain(values_sent(question, |_, _| true))
+            .collect(),
     }
+}
+
+/// One more than may be, which says that there are too many.
+fn most_series(bills: &BillTables) -> (&'static str, String) {
+    ("series_limit", (bills.most_series + 1).to_string())
 }
 
 /// How a condition of the lines begins.
@@ -258,6 +315,10 @@ fn quoted(key: &[String]) -> String {
 fn expression(label: &Label, amount: &CostName) -> String {
     match label.source {
         Source::Column(column) => format!("ifNull({column}, '')"),
+        Source::BillMonth => format!(
+            "transform({PERIOD}, {{periods:Array(Tuple(UInt32, UInt32))}}, \
+             {{months:Array(String)}}, '')"
+        ),
         _ => format!("'{}'", label.fixed(amount).unwrap_or_default()),
     }
 }

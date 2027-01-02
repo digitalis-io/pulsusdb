@@ -1,6 +1,8 @@
 //! The publication of a bill: what its row holds, whether it may follow
 //! another, and the dates by which the reports find it.
 
+use std::collections::BTreeSet;
+
 use clickhouse::Row;
 use pulsus_catalogue::claim::{CatalogueRow, KeyColumn};
 use pulsus_delivery::answer::Registered;
@@ -100,9 +102,10 @@ impl LinesOfShard for LinesHeld {
 
     fn extent(shards: &[LinesHeld]) -> Extent {
         let dates = shards.iter().map(LinesHeld::dates);
+        let bills = shards.iter().flat_map(|shard| shard.bills.iter().cloned());
         Extent {
             dates: dates.fold(Dates::NONE, Dates::widened),
-            bills: Vec::new(),
+            bills: bills.collect::<BTreeSet<_>>().into_iter().collect(),
         }
     }
 }
@@ -298,7 +301,7 @@ pub(crate) fn row(
         day_ended: says.day_ended,
         known_until: says.known_until,
         caught_up: u8::from(says.caught_up),
-        bills: Vec::new(),
+        bills: bill.extent.bills.clone(),
         arrived_at: bill.created_at,
         published_at: epoch.published_at,
         claim_id: epoch.claim_id,

@@ -1,12 +1,13 @@
 //! Which whole bills a time range picks, and what is known of each.
 //! Times are Unix seconds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clickhouse::Row;
 use serde::{Deserialize, Serialize};
 
-use crate::coverage::{Source, Standing};
+use crate::coverage::{DAY_SECONDS, Source, Standing};
+use crate::part::line::{date, days_to};
 
 /// A billing period. Its end is not part of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,19 +24,75 @@ pub struct Range {
     pub now: i64,
 }
 
+/// How much earlier than now a range may end that holds now, in seconds.
+const NOW_IS_HELD: i64 = 300;
+
 impl Period {
     /// The one place that decides which bills a range picks.
-    pub fn counts(&self, _range: &Range) -> bool {
-        false
+    pub fn counts(&self, range: &Range) -> bool {
+        self.is_mostly_in(range) || self.runs_now_in(range)
     }
 
-    /// The month that holds its middle, as `2026-11`.
+    /// The range holds more than half of it, or exactly its first half.
+    fn is_mostly_in(&self, range: &Range) -> bool {
+        let (from, until) = (i64::from(self.from), i64::from(self.until));
+        let held = range.until.min(until) - range.from.max(from);
+        let twice = 2 * held.max(0);
+        twice > until - from || (twice == until - from && range.from <= from)
+    }
+
+    /// It runs now, and the range begins on a first day, reaches into it and
+    /// holds now.
+    fn runs_now_in(&self, range: &Range) -> bool {
+        let (from, until) = (i64::from(self.from), i64::from(self.until));
+        let runs_now = from <= range.now && range.now < until;
+        let holds_now = range.from <= range.now && range.until >= range.now - NOW_IS_HELD;
+        runs_now && holds_now && range.until > from && self.begins_about(range.from)
+    }
+
+    /// Whether `time` is less than a day before or after its beginning, or
+    /// that less 1, 2, 3 … months: a month begins at another hour in each
+    /// time zone.
+    fn begins_about(&self, time: i64) -> bool {
+        let day = i64::from(DAY_SECONDS);
+        (0..)
+            .map_while(|months| self.begins_months_before(months))
+            .take_while(|begins| *begins > time - day)
+            .any(|begins| begins < time + day)
+    }
+
+    /// Its beginning less so many calendar months, on the month's last day if
+    /// that has no such day; `None` before 1970.
+    fn begins_months_before(&self, months: u32) -> Option<i64> {
+        let (year, month, day) = date(self.from / DAY_SECONDS);
+        let number = (year * 12 + month - 1).checked_sub(months)?;
+        let first_of = |number: u32| days_to((number / 12, number % 12 + 1, 1));
+        if number < 1970 * 12 {
+            return None;
+        }
+        let days = first_of(number + 1) - first_of(number);
+        let begins = (first_of(number) + day.min(days) - 1) * DAY_SECONDS;
+        Some(i64::from(begins + self.from % DAY_SECONDS))
+    }
+
+    /// The month that holds its middle, as `2026-11`: the earlier one if that
+    /// is the midnight between two.
     pub fn month(&self) -> String {
-        String::new()
+        let twice = u64::from(self.from) + u64::from(self.until);
+        let middle = u32::try_from(twice.saturating_sub(1) / 2).unwrap_or(u32::MAX);
+        let (year, month, _) = date(middle / DAY_SECONDS);
+        format!("{year:04}-{month:02}")
     }
 
-    fn state(&self, _standing: &Standing, _now: i64) -> BillState {
-        BillState::Closed
+    fn state(&self, standing: &Standing, now: i64) -> BillState {
+        match *standing {
+            Standing::Complete { until, .. } if self.until > until => BillState::Open,
+            Standing::Complete { from, .. } if self.from >= from => BillState::Closed,
+            Standing::Complete { .. } => BillState::Unknown,
+            Standing::NothingComplete { .. } => BillState::Open,
+            _ if i64::from(self.until) > now => BillState::Open,
+            _ => BillState::Unknown,
+        }
     }
 }
 
@@ -96,9 +153,56 @@ pub struct Picked {
 }
 
 impl Picked {
-    /// `sources` are those in scope, each with the accounts in scope.
-    pub fn of(_rows: &[BillRow], _sources: &[Source], _range: &Range, _kept_from: u32) -> Picked {
-        Picked::default()
+    /// `sources` are those in scope, each with the accounts in scope. Bills
+    /// of others are left out.
+    pub fn of(rows: &[BillRow], sources: &[Source], range: &Range, kept_from: u32) -> Picked {
+        let mut of_accounts: BTreeMap<(&str, &str), Vec<Period>> = BTreeMap::new();
+        for row in rows {
+            let periods = of_accounts
+                .entry((&row.source_id, &row.account))
+                .or_default();
+            periods.push(Period {
+                from: row.starts,
+                until: row.ends,
+            });
+        }
+        let mut picked = Picked {
+            kept_from,
+            ..Picked::default()
+        };
+        let delivered = sources.iter().filter(|source| source.has_delivered());
+        for source in delivered {
+            for account in &source.accounts {
+                let mut met = of_accounts
+                    .remove(&(&source.source_id, account))
+                    .unwrap_or_default();
+                met.sort_unstable();
+                let counted = met.iter().filter(|period| period.counts(range));
+                let (kept, expired): (Vec<Period>, Vec<Period>) =
+                    counted.partition(|period| period.from >= kept_from);
+                let why = if !expired.is_empty() {
+                    Some(Lack::Expired)
+                } else if !kept.is_empty() {
+                    None
+                } else if met.is_empty() {
+                    Some(Lack::NoBill)
+                } else {
+                    Some(Lack::TooLittle(met.iter().map(Period::month).collect()))
+                };
+                picked.lacking.extend(why.map(|why| Lacking {
+                    source_id: source.source_id.clone(),
+                    account: account.clone(),
+                    why,
+                }));
+                picked.bills.extend(kept.into_iter().map(|period| Counted {
+                    source_id: source.source_id.clone(),
+                    account: account.clone(),
+                    period,
+                    state: period.state(&source.standing, range.now),
+                }));
+            }
+        }
+        picked
     }
 
     /// The periods of the bills that count, each once, in order.

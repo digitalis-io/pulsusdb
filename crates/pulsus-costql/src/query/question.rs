@@ -8,7 +8,8 @@ use pulsus_promql::{
 };
 
 use super::grid::Grid;
-use super::registry::{self, CostName, LABELS, Label, Named, Shown, Source, named};
+use super::registry::{self, CostName, LABELS, Label, Named, Shown, named};
+use crate::catalogue::DateBasis;
 use crate::errors::CostError;
 
 /// What one statement answers.
@@ -46,7 +47,13 @@ impl Question {
         let filters = selector
             .matchers
             .iter()
-            .map(|matcher| Ok((of_filter(&matcher.key)?, matcher.op, matcher.value.clone())))
+            .map(|matcher| {
+                Ok((
+                    of_filter(&matcher.key, amount)?,
+                    matcher.op,
+                    matcher.value.clone(),
+                ))
+            })
             .collect::<Result<Vec<_>, CostError>>()?;
         let (grouped, without) = match kept {
             KeptLabels::Nothing => (&[][..], false),
@@ -54,7 +61,7 @@ impl Question {
             KeptLabels::AllBut(names) => (names, true),
         };
         for name in grouped {
-            check_grouping(name, without)?;
+            check_grouping(name, without, amount)?;
         }
         let is_offered = |label: &Label| {
             !without
@@ -74,8 +81,9 @@ impl Question {
     }
 }
 
-/// Every cost name of the query is known, can be answered, and is read over a
-/// range: the first of these that fails is the refusal.
+/// Every cost name of the query is known, can be answered, is read over a
+/// range, and is asked for one range if it goes by bills: the first of these
+/// that fails is the refusal.
 fn check_names(plan: &QueryPlan) -> Result<(), CostError> {
     let asked: Vec<(&String, &SelectorSpec)> = plan
         .selectors
@@ -102,6 +110,34 @@ fn check_names(plan: &QueryPlan) -> Result<(), CostError> {
                 "{name} is read over a range: sum_over_time({name}[$__range])"
             )));
         }
+    }
+    let of_bills = || {
+        let amounts = asked
+            .iter()
+            .filter_map(|(name, selector)| match named(name) {
+                Named::Cost(amount) => Some((amount, selector)),
+                _ => None,
+            });
+        amounts.filter(|(amount, _)| amount.dates == DateBasis::Bills)
+    };
+    if let Some((amount, _)) = of_bills().next()
+        && plan.params.step_ms > 0
+    {
+        return Err(CostError::NotAvailable(
+            format!("{} is not available in a chart", amount.name),
+            "; ask for one figure, or sum by (billing_month)",
+        ));
+    }
+    for (amount, selector) in of_bills() {
+        let moved = match selector {
+            _ if selector.offset_ms != 0 => "offset",
+            _ if selector.at_ms.is_some() => "@",
+            _ => continue,
+        };
+        return Err(CostError::NotAvailable(
+            format!("{moved} is not available for {}", amount.name),
+            "; the time range picks the bills",
+        ));
     }
     Ok(())
 }
@@ -137,19 +173,23 @@ fn summed(plan: &QueryPlan) -> Option<(&'static CostName, &SelectorSpec, KeptLab
         .then_some((amount, selector, kept))
 }
 
-fn of_filter(name: &str) -> Result<&'static Label, CostError> {
+fn of_filter(name: &str, amount: &CostName) -> Result<&'static Label, CostError> {
     let label = registry::label(name).ok_or_else(|| CostError::UnknownLabel(name.to_owned()))?;
-    if label.source == Source::Date {
+    if label.is_date() {
+        let picked = match amount.dates {
+            DateBasis::Charges => "charges",
+            DateBasis::Bills => "bills",
+        };
         return Err(CostError::Context(format!(
-            "the time range picks the charges; {name} cannot stand in a filter"
+            "the time range picks the {picked}; {name} cannot stand in a filter"
         )));
     }
     Ok(label)
 }
 
-fn check_grouping(name: &str, without: bool) -> Result<(), CostError> {
+fn check_grouping(name: &str, without: bool, amount: &CostName) -> Result<(), CostError> {
     let label = registry::label(name).ok_or_else(|| CostError::UnknownLabel(name.to_owned()))?;
-    if label.source == Source::Date {
+    if !label.can_group(amount) || (label.is_date() && without) {
         return Err(CostError::NotAvailable(
             format!("{name} is not available for grouping"),
             "",

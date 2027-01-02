@@ -43,6 +43,12 @@ pub static NAMES: &[CostName] = &[
         basis: "contracted",
         dates: DateBasis::Charges,
     },
+    CostName {
+        name: "costql:invoice",
+        column: "BilledCost",
+        basis: "billed",
+        dates: DateBasis::Bills,
+    },
 ];
 
 /// What follows [`PREFIX`] in the names that are not answered yet.
@@ -50,7 +56,6 @@ static LATER: &[&str] = &[
     "pricing_currency_effective",
     "consumed_quantity",
     "pricing_quantity",
-    "invoice",
     "invoice_effective",
     "invoice_list",
     "invoice_contracted",
@@ -134,10 +139,10 @@ const fn of_all_lines(name: &'static str, source: Source) -> Label {
     }
 }
 
-const fn date(name: &'static str) -> Label {
+const fn date(name: &'static str, source: Source) -> Label {
     Label {
         name,
-        source: Source::Date,
+        source,
         shown: Shown::Named,
         tells: None,
     }
@@ -180,11 +185,11 @@ pub static LABELS: &[Label] = &[
     of_all_lines("cost_basis", Source::Basis),
     of_all_lines("cost_origin", Source::Fixed("provider")),
     of_all_lines("cost_kind", Source::Fixed("money")),
-    date("billing_month"),
-    date("billing_period_start"),
-    date("charge_month"),
-    date("charge_period_start"),
-    date("charge_period_end"),
+    date("billing_month", Source::BillMonth),
+    date("billing_period_start", Source::Date),
+    date("charge_month", Source::Date),
+    date("charge_period_start", Source::Date),
+    date("charge_period_end", Source::Date),
 ];
 
 /// What a name that begins with [`PREFIX`] is.
@@ -218,6 +223,20 @@ pub fn label(name: &str) -> Option<&'static Label> {
 }
 
 impl Label {
+    /// The time range picks the dates, so that none can stand in a filter.
+    pub fn is_date(&self) -> bool {
+        matches!(self.source, Source::BillMonth | Source::Date)
+    }
+
+    /// Whether the costs of a name can be told apart by it.
+    pub fn can_group(&self, amount: &CostName) -> bool {
+        match self.source {
+            Source::BillMonth => amount.dates == DateBasis::Bills,
+            Source::Date => false,
+            _ => true,
+        }
+    }
+
     /// Amounts that differ in it are in different currencies.
     pub fn is_currency(&self) -> bool {
         self.shown == Shown::Always && matches!(self.source, Source::Column(_))
@@ -248,7 +267,7 @@ pub fn telling(tells: Tells) -> &'static Label {
 
 /// The labels, as a refusal lists them.
 pub fn label_list() -> String {
-    let labels = LABELS.iter().filter(|label| label.source != Source::Date);
+    let labels = LABELS.iter().filter(|label| !label.is_date());
     labels
         .map(|label| label.name)
         .collect::<Vec<_>>()

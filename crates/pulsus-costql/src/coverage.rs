@@ -8,10 +8,10 @@ use pulsus_re2::{compile_user_regex_anchored, re2_pattern_to_rust};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::CostError;
-use crate::part::line::date;
+use crate::part::line::{date, days_to};
 use crate::source::{Granularity, Manifest, Registration};
 
-const DAY_SECONDS: u32 = 86_400;
+pub(crate) const DAY_SECONDS: u32 = 86_400;
 
 /// The keys of a scope that have a meaning.
 pub const ACCOUNT_KEY: &str = "BillingAccountId";
@@ -142,13 +142,7 @@ fn day_of(text: &str) -> Option<u32> {
     if !(1971..=2105).contains(&asked.0) {
         return None;
     }
-    // In years that begin on 1 March, as `date` counts them.
-    let (year, month) = match asked.1 {
-        0..=2 => (asked.0 - 1, asked.1 + 9),
-        month => (asked.0, month - 3),
-    };
-    let to_year = 365 * year + year / 4 - year / 100 + year / 400;
-    let days = to_year + (153 * month + 2) / 5 + asked.2 - 719_469;
+    let days = days_to(asked);
     (date(days) == asked).then_some(days * DAY_SECONDS)
 }
 
@@ -293,6 +287,12 @@ impl Source {
             providers: manifest.and_then(Manifest::providers),
             standing: Standing::of(row, manifest.is_some_and(Manifest::by_day)),
         })
+    }
+}
+
+impl Source {
+    pub fn has_delivered(&self) -> bool {
+        self.standing != Standing::NeverDelivered
     }
 }
 
