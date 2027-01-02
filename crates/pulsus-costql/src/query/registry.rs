@@ -4,7 +4,9 @@
 use pulsus_language::error::Code;
 use pulsus_language::registry::{self, Registry, Shown, Use, label};
 
+use crate::catalogue::DateBasis;
 use crate::coverage::Tells;
+use crate::query::tags::TagPart;
 
 /// What is read for a cost name.
 #[derive(Debug, PartialEq, Eq)]
@@ -12,6 +14,8 @@ pub struct Amount {
     pub column: &'static str,
     /// What its `cost_basis` says.
     pub basis: &'static str,
+    /// What a time range picks of it.
+    pub dates: DateBasis,
 }
 
 /// Where a label's value comes from, and what it says.
@@ -26,15 +30,20 @@ pub struct Value {
 pub enum Source {
     /// A column of the lines. One without a value is the empty text.
     Column(&'static str),
+    /// This of the tag whose key the label names.
+    Tag(TagPart),
     /// The `basis` of the name that is asked.
     Basis,
     Fixed(&'static str),
-    /// A date, which the time range picks.
+    /// The month of a line's bill.
+    BillMonth,
+    /// Another date, which the time range picks.
     Date,
 }
 
 pub type Name = registry::Name<Amount, Value>;
 pub type Label = registry::Label<Value>;
+pub type NamedLabel = registry::NamedLabel<Value>;
 
 /// The names and labels that can be asked for.
 pub static COST: Registry<Amount, Value> = Registry {
@@ -56,7 +65,31 @@ const fn name(name: &'static str, here: Option<Amount>) -> Name {
 }
 
 const fn of_lines(asked: &'static str, column: &'static str, basis: &'static str) -> Name {
-    name(asked, Some(Amount { column, basis }))
+    let dates = DateBasis::Charges;
+    name(
+        asked,
+        Some(Amount {
+            column,
+            basis,
+            dates,
+        }),
+    )
+}
+
+const fn of_bills(asked: &'static str, column: &'static str, basis: &'static str) -> Name {
+    let dates = DateBasis::Bills;
+    let amount = Amount {
+        column,
+        basis,
+        dates,
+    };
+    Name {
+        chart: Some("ask for one figure, or sum by (billing_month)"),
+        moved: Some("the time range picks the bills"),
+        picked: "bills",
+        labels: LABELS_OF_BILLS,
+        ..name(asked, Some(amount))
+    }
 }
 
 /// One that this server does not answer yet.
@@ -69,10 +102,10 @@ static NAMES: &[Name] = &[
     of_lines("costql:effective", "EffectiveCost", "effective"),
     of_lines("costql:list", "ListCost", "list"),
     of_lines("costql:contracted", "ContractedCost", "contracted"),
+    of_bills("costql:invoice", "BilledCost", "billed"),
     later("costql:pricing_currency_effective"),
     later("costql:consumed_quantity"),
     later("costql:pricing_quantity"),
-    later("costql:invoice"),
     later("costql:invoice_effective"),
     later("costql:invoice_list"),
     later("costql:invoice_contracted"),
@@ -109,6 +142,11 @@ const fn of_column(name: &'static str, column: &'static str, shown: Shown) -> La
     label(name, value(Source::Column(column)), shown)
 }
 
+/// What a tag is, whose key follows the name.
+const fn of_tag(name: &'static str, part: TagPart) -> Label {
+    label(name, value(Source::Tag(part)), Shown::Named)
+}
+
 const fn of_sources(name: &'static str, column: &'static str, tells: Tells) -> Label {
     let value = Value {
         source: Source::Column(column),
@@ -131,58 +169,90 @@ const fn of_all_lines(name: &'static str, source: Source) -> Label {
     }
 }
 
-const fn date(name: &'static str) -> Label {
+const fn date(name: &'static str, source: Source) -> Label {
     Label {
         filter: Use::Never(Code::InvalidContext, "cannot stand in a filter"),
         by: Use::Later,
         without: Use::Later,
-        ..label(name, value(Source::Date), Shown::Named)
+        ..label(name, value(source), Shown::Named)
     }
 }
 
-pub static LABELS: &[Label] = &[
-    of_sources("provider", "ServiceProviderName", Tells::Providers),
-    of_sources("billing_account", "BillingAccountId", Tells::Accounts),
-    of_column("sub_account", "SubAccountId", Shown::Default),
-    of_column("region", "RegionId", Shown::Default),
-    of_column("service_category", "ServiceCategory", Shown::Default),
-    of_column("cloud_service", "ServiceName", Shown::Default),
-    of_column("charge_category", "ChargeCategory", Shown::Default),
-    of_column("resource_id", "ResourceId", Shown::Default),
-    of_column("zone", "AvailabilityZone", Shown::Named),
-    of_column("resource_type", "ResourceType", Shown::Named),
-    of_column("charge_class", "ChargeClass", Shown::Named),
-    of_column("service_subcategory", "ServiceSubcategory", Shown::Named),
-    of_column("host_provider", "HostProviderName", Shown::Named),
-    of_column("invoice_issuer", "InvoiceIssuerName", Shown::Named),
-    of_column("sku_id", "SkuId", Shown::Named),
-    of_column("sku_price_id", "SkuPriceId", Shown::Named),
-    of_column(
-        "commitment_discount_id",
-        "CommitmentDiscountId",
-        Shown::Named,
-    ),
-    of_column(
-        "commitment_discount_status",
-        "CommitmentDiscountStatus",
-        Shown::Named,
-    ),
-    of_column(
-        "commitment_discount_type",
-        "CommitmentDiscountType",
-        Shown::Named,
-    ),
-    of_currency("currency", "BillingCurrency"),
-    of_currency("billing_currency", "BillingCurrency"),
-    of_all_lines("cost_basis", Source::Basis),
-    of_all_lines("cost_origin", Source::Fixed("provider")),
-    of_all_lines("cost_kind", Source::Fixed("money")),
-    date("billing_month"),
-    date("billing_period_start"),
-    date("charge_month"),
-    date("charge_period_start"),
-    date("charge_period_end"),
-];
+/// The labels of a name that goes by the charges' dates.
+pub static LABELS: &[Label] = &labels(BILLING_MONTH);
+
+/// Those of whole bills, which can be told apart by their month.
+static LABELS_OF_BILLS: &[Label] = &labels(Label {
+    by: Use::Yes,
+    ..BILLING_MONTH
+});
+
+const BILLING_MONTH: Label = date("billing_month", Source::BillMonth);
+
+const fn labels(billing_month: Label) -> [Label; 37] {
+    [
+        of_sources("provider", "ServiceProviderName", Tells::Providers),
+        of_sources("billing_account", "BillingAccountId", Tells::Accounts),
+        of_column("sub_account", "SubAccountId", Shown::Default),
+        of_column("sub_account_name", "SubAccountName", Shown::Named),
+        of_column("region", "RegionId", Shown::Default),
+        of_column("service_category", "ServiceCategory", Shown::Default),
+        of_column("cloud_service", "ServiceName", Shown::Default),
+        of_column("charge_category", "ChargeCategory", Shown::Default),
+        of_column("resource_id", "ResourceId", Shown::Default),
+        of_column("zone", "AvailabilityZone", Shown::Named),
+        of_column("resource_type", "ResourceType", Shown::Named),
+        of_column("charge_class", "ChargeClass", Shown::Named),
+        of_column("service_subcategory", "ServiceSubcategory", Shown::Named),
+        of_column("host_provider", "HostProviderName", Shown::Named),
+        of_column("invoice_issuer", "InvoiceIssuerName", Shown::Named),
+        of_column("sku_id", "SkuId", Shown::Named),
+        of_column("sku_price_id", "SkuPriceId", Shown::Named),
+        of_column(
+            "commitment_discount_id",
+            "CommitmentDiscountId",
+            Shown::Named,
+        ),
+        of_column(
+            "commitment_discount_status",
+            "CommitmentDiscountStatus",
+            Shown::Named,
+        ),
+        of_column(
+            "commitment_discount_type",
+            "CommitmentDiscountType",
+            Shown::Named,
+        ),
+        Label {
+            beside: &["tag_type:", "tag_state:"],
+            ..of_tag("tag:", TagPart::Value)
+        },
+        of_tag("tag_type:", TagPart::Type),
+        of_tag("tag_state:", TagPart::State),
+        of_column(
+            "focus:BillingAccountName",
+            "BillingAccountName",
+            Shown::Named,
+        ),
+        of_column("focus:ResourceName", "ResourceName", Shown::Named),
+        of_column(
+            "focus:CommitmentDiscountName",
+            "CommitmentDiscountName",
+            Shown::Named,
+        ),
+        of_column("focus:ChargeDescription", "ChargeDescription", Shown::Named),
+        of_currency("currency", "BillingCurrency"),
+        of_currency("billing_currency", "BillingCurrency"),
+        of_all_lines("cost_basis", Source::Basis),
+        of_all_lines("cost_origin", Source::Fixed("provider")),
+        of_all_lines("cost_kind", Source::Fixed("money")),
+        billing_month,
+        date("billing_period_start", Source::Date),
+        date("charge_month", Source::Date),
+        date("charge_period_start", Source::Date),
+        date("charge_period_end", Source::Date),
+    ]
+}
 
 /// Amounts that differ in `label` are in different currencies.
 pub fn is_currency(label: &Label) -> bool {
@@ -196,15 +266,15 @@ impl Value {
         match self.source {
             Source::Basis => Some(amount.basis),
             Source::Fixed(text) => Some(text),
-            Source::Column(_) | Source::Date => None,
+            Source::Column(_) | Source::Tag(_) | Source::BillMonth | Source::Date => None,
         }
     }
 }
 
 /// The label whose value tells this of a source.
-pub fn telling(tells: Tells) -> &'static Label {
+pub fn telling(tells: Tells) -> NamedLabel {
     let label = LABELS.iter().find(|label| label.value.tells == Some(tells));
-    label.expect("LABELS has a row for each")
+    label.expect("LABELS has a row for each").named()
 }
 
 #[cfg(test)]
@@ -237,15 +307,17 @@ mod tests {
         let names: Vec<_> = NAMES
             .iter()
             .filter_map(|name| Some((name.name, name.here.as_ref()?)))
-            .map(|(name, amount)| (name, amount.column, amount.basis))
+            .map(|(name, amount)| (name, amount.column, amount.basis, amount.dates))
             .collect();
+        let charges = DateBasis::Charges;
         assert_eq!(
             names,
             [
-                ("costql:billed", "BilledCost", "billed"),
-                ("costql:effective", "EffectiveCost", "effective"),
-                ("costql:list", "ListCost", "list"),
-                ("costql:contracted", "ContractedCost", "contracted"),
+                ("costql:billed", "BilledCost", "billed", charges),
+                ("costql:effective", "EffectiveCost", "effective", charges),
+                ("costql:list", "ListCost", "list", charges),
+                ("costql:contracted", "ContractedCost", "contracted", charges),
+                ("costql:invoice", "BilledCost", "billed", DateBasis::Bills),
             ]
         );
         let later = NAMES.iter().filter(|name| name.here.is_none());
@@ -258,7 +330,6 @@ mod tests {
                 "pricing_currency_effective",
                 "consumed_quantity",
                 "pricing_quantity",
-                "invoice",
                 "invoice_effective",
                 "invoice_list",
                 "invoice_contracted",
@@ -297,6 +368,7 @@ mod tests {
                 of_column("provider", "ServiceProviderName", default),
                 of_column("billing_account", "BillingAccountId", default),
                 of_column("sub_account", "SubAccountId", default),
+                of_column("sub_account_name", "SubAccountName", when_named),
                 of_column("region", "RegionId", default),
                 of_column("service_category", "ServiceCategory", default),
                 of_column("cloud_service", "ServiceName", default),
@@ -321,12 +393,23 @@ mod tests {
                     "CommitmentDiscountType",
                     when_named
                 ),
+                ("tag:", Source::Tag(TagPart::Value), when_named),
+                ("tag_type:", Source::Tag(TagPart::Type), when_named),
+                ("tag_state:", Source::Tag(TagPart::State), when_named),
+                of_column("focus:BillingAccountName", "BillingAccountName", when_named),
+                of_column("focus:ResourceName", "ResourceName", when_named),
+                of_column(
+                    "focus:CommitmentDiscountName",
+                    "CommitmentDiscountName",
+                    when_named
+                ),
+                of_column("focus:ChargeDescription", "ChargeDescription", when_named),
                 of_column("currency", "BillingCurrency", always),
                 of_column("billing_currency", "BillingCurrency", always),
                 ("cost_basis", Source::Basis, always),
                 ("cost_origin", Source::Fixed("provider"), always),
                 ("cost_kind", Source::Fixed("money"), always),
-                ("billing_month", Source::Date, when_named),
+                ("billing_month", Source::BillMonth, when_named),
                 ("billing_period_start", Source::Date, when_named),
                 ("charge_month", Source::Date, when_named),
                 ("charge_period_start", Source::Date, when_named),
@@ -344,6 +427,35 @@ mod tests {
             if let Source::Column(column) = label.value.source {
                 assert_eq!(kind(column), Some(Kind::String), "{}", label.name);
             }
+        }
+
+        let beside: Vec<_> = LABELS
+            .iter()
+            .filter(|label| !label.beside.is_empty())
+            .map(|label| (label.name, label.beside))
+            .collect();
+        assert_eq!(beside, [("tag:", &["tag_type:", "tag_state:"][..])]);
+        let effective = COST.name("costql:effective").expect("it is a name");
+        let found = |name: &str| {
+            let named = effective.label(name)?;
+            Some((named.label.name, named.key().to_owned(), named.name))
+        };
+        for (name, row, key) in [
+            ("tag:a:b", "tag:", "a:b"),
+            ("tag:Team", "tag:", "Team"),
+            ("tag_state:team", "tag_state:", "team"),
+            ("focus:ResourceName", "focus:ResourceName", ""),
+        ] {
+            assert_eq!(found(name), Some((row, key.to_owned(), name.to_owned())));
+        }
+        for name in [
+            "tag:",
+            "tag_state:",
+            "tag",
+            "focus:SubAccountName",
+            "focus:",
+        ] {
+            assert_eq!(found(name), None, "{name}");
         }
     }
 }

@@ -415,7 +415,8 @@ pub async fn rows_read<const STATEMENTS: usize>(
 
 /// A series: its labels as `name=value`, separated by `;`, its currency and
 /// its points.
-pub type Expected = (&'static str, &'static str, Vec<(i64, &'static str)>);
+pub type Series<'a> = (&'a str, &'a str, Vec<(i64, &'a str)>);
+pub type Expected = Series<'static>;
 
 /// The sources of [`Ledger::fill`].
 pub const OF_BOTH: &[&str] = &[AWS, GCP];
@@ -449,7 +450,7 @@ pub fn said_of(source_ids: &[&str], query: &str) -> String {
 
 /// The body of an answer with these series of `basis`, and with what is said
 /// beside them.
-pub fn body(basis: &str, times: Times, series: &[Expected], said: &str) -> String {
+pub fn body(basis: &str, times: Times, series: &[Series<'_>], said: &str) -> String {
     let result = result_of(basis, times, series);
     format!(r#"{{"status":"success","data":{{{result}}}{said}}}"#)
 }
@@ -469,7 +470,7 @@ pub fn metric(labels: &str, currency: &str, basis: &str) -> String {
 }
 
 /// The `resultType` and the `result` of that body.
-pub fn result_of(basis: &str, times: Times, series: &[Expected]) -> String {
+pub fn result_of(basis: &str, times: Times, series: &[Series<'_>]) -> String {
     let (kind, points_are) = match times {
         Times::At(_) => ("vector", "value"),
         Times::Chart(..) => ("matrix", "values"),

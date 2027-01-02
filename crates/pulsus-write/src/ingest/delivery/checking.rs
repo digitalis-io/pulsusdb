@@ -149,6 +149,8 @@ impl<Kind: DataKind> Committed<Kind> {
     /// What it holds, for a line in the log about work that `began` then.
     pub(super) fn work(&self, began: Instant) -> Work<'_> {
         Work {
+            tenant: &self.tenant,
+            source_id: &self.attempt.import.source_id,
             import: &self.id,
             parts: self.parts.len(),
             lines: self.lines(),
@@ -169,6 +171,7 @@ impl<Kind: DataKind> Committed<Kind> {
         Kind::log(match &outcome {
             Ok(step) => Event::Checked {
                 work,
+                validate_only: self.delivery.validates.is_some(),
                 outcome: &step.outcome,
                 faults: step.faults.len()
                     + self.parts.iter().map(HeldPart::faults_total).sum::<u64>() as usize,

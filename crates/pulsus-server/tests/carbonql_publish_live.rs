@@ -22,7 +22,6 @@ mod lossy_proxy;
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::CatalogueTables;
@@ -37,7 +36,7 @@ use carbonql::{
     with_source,
 };
 use costql::{
-    PART_SHA256, Sender, Server, Statements, answer, envelope, import_of, run, texts, with,
+    Logged, PART_SHA256, Sender, Server, Statements, answer, envelope, import_of, run, texts, with,
 };
 use costql_bills::{Bill, now_ms};
 use costql_single::{clickhouse_address, client, spawn, spawn_at, tables};
@@ -86,65 +85,65 @@ fn e1(factor: i64) -> (Month, Value) {
     (month, create)
 }
 
-/// A server whose log lines go to a file, which is removed with this.
-struct Logged {
-    server: Server,
-    path: PathBuf,
+/// A server over `database` whose log is read.
+fn logged(port: u16, database: &ScopedDb) -> Logged {
+    let address = clickhouse_address();
+    let env = [
+        ("CLICKHOUSE_SERVERS", address.as_str()),
+        ("CLICKHOUSE_DB", database.name()),
+    ];
+    Logged::spawn(port, &env)
 }
 
-impl Logged {
-    fn spawn(port: u16, database: &ScopedDb) -> Logged {
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "carbonql-publish-{port}-{}.log",
-            std::process::id()
-        ));
-        let log = std::fs::File::create(&path).expect("the log");
-        let env = [
-            ("CLICKHOUSE_SERVERS", clickhouse_address()),
-            ("CLICKHOUSE_DB", database.name().to_owned()),
-        ];
-        let env = env.each_ref().map(|(name, value)| (*name, value.as_str()));
-        Logged {
-            server: Server::spawn_logging_to(port, &env, log.into()),
-            path,
-        }
-    }
-
-    /// The lines that say that `import`'s account is another source's.
-    fn of_another_source(&self, import: &str) -> Vec<String> {
-        let log = std::fs::read_to_string(&self.path).expect("the log");
-        let lines = log.lines().map(plain);
-        lines
-            .filter(|line| line.contains("another source's") && line.contains(import))
-            .collect()
-    }
-
-    /// It is said, and both sources are named. A request for the state may have
-    /// tried the publication too, and has then said it again.
-    fn assert_another_source(&self, import: &str, source_id: &str, owning_source: &str) {
-        let said = self.of_another_source(import);
-        let expected = format!(
-            "pulsusdb::carbonql_api::imports: the account of a delivery is another source's \
-             import_id={import} source_id=\"{source_id}\" owning_source=\"{owning_source}\""
-        );
-        let is_so = said.iter().all(|line| line.ends_with(&expected));
-        assert!(is_so && !said.is_empty(), "{import}: {said:#?}");
-    }
+/// The lines that say that `import`'s account is another source's.
+fn of_another_source(logged: &Logged, import: &str) -> Vec<String> {
+    let mut lines = logged.lines();
+    lines.retain(|line| line.contains("another source's") && line.contains(import));
+    lines
 }
 
-impl Drop for Logged {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
+/// It is said, and both sources are named. A request for the state may have
+/// tried the publication too, and has then said it again.
+fn assert_another_source(logged: &Logged, import: &str, source_id: &str, owning_source: &str) {
+    let said = of_another_source(logged, import);
+    let expected = format!(
+        "pulsusdb::carbonql_api::imports: the account of a delivery is another source's \
+         import_id={import} source_id=\"{source_id}\" owning_source=\"{owning_source}\""
+    );
+    let is_so = said.iter().all(|line| line.ends_with(&expected));
+    assert!(is_so && !said.is_empty(), "{import}: {said:#?}");
 }
 
-/// A line of a log without its colours.
-fn plain(line: &str) -> String {
-    let mut line = line.to_owned();
-    for code in ["\u{1b}[0m", "\u{1b}[2m", "\u{1b}[3m", "\u{1b}[33m"] {
-        line = line.replace(code, "");
-    }
-    line
+/// What is logged of `import`, which has passed its check as `tenant`'s
+/// first, and has been published as the tenant's first.
+fn assert_logged(logged: &Logged, tenant: &str, import: &str) {
+    assert_checked(
+        logged,
+        tenant,
+        import,
+        false,
+        "parts=1 lines=3 outcome=validated faults=0",
+    );
+    let sentence = "a try to publish emissions has ended";
+    assert_eq!(
+        logged.said_of(import, sentence),
+        format!(
+            "pulsus_write::ingest::carbonql::publishing: {sentence} tenant={tenant} \
+             source_id=gcp-main import_id={import} epoch=1 batches=1 lines=3 lost_epochs=0 \
+             outcome=published"
+        )
+    );
+}
+
+fn assert_checked(logged: &Logged, tenant: &str, import: &str, validate_only: bool, rest: &str) {
+    let sentence = "emissions have been checked";
+    assert_eq!(
+        logged.said_of(import, sentence),
+        format!(
+            "pulsus_write::ingest::carbonql::checking: {sentence} tenant={tenant} \
+             source_id=gcp-main import_id={import} validate_only={validate_only} {rest}"
+        )
+    );
 }
 
 /// T10's database, its two servers and what is asked of them.
@@ -235,7 +234,7 @@ async fn a_month_is_published() {
         .with_carbon_tables()
         .await;
     let client = client(&database).await;
-    let on_x = Logged::spawn(port_x, &database);
+    let on_x = logged(port_x, &database);
     let mut setting = Setting {
         on_x: &on_x,
         server_y: spawn(port_y, &database),
@@ -248,9 +247,11 @@ async fn a_month_is_published() {
     with_source(sender, "t1", "gcp-main");
     with_source(sender, "t2", "gcp-main");
     let (of_t2, create) = e1(7);
-    of_t2.publish(sender, "t2", &create);
+    let of_t2 = of_t2.publish(sender, "t2", &create);
 
     the_example(&mut setting).await;
+    assert_logged(&on_x, "t1", E1_IMPORT);
+    assert_logged(&on_x, "t2", &of_t2);
     the_example_again(&mut setting).await;
     what_may_not_follow(&mut setting).await;
     a_held_id(&mut setting).await;
@@ -351,7 +352,11 @@ async fn the_example(setting: &mut Setting<'_>) {
     assert_eq!(source["manifest"]["unit"], "billing_account");
     assert_eq!(
         source["health"],
-        json!({"import_state": "published", "last_publication_at": published_at})
+        json!({
+            "import_state": "published",
+            "import_id": E1_IMPORT,
+            "last_publication_at": published_at,
+        })
     );
 }
 
@@ -415,9 +420,7 @@ async fn what_may_not_follow(setting: &mut Setting<'_>) {
     let import = import_of(&reply, 409);
     let stands = kept_out(Some(&import), "other_source", "null");
     assert_eq!(reply.body, stands);
-    setting
-        .on_x
-        .assert_another_source(&import, "gcp-two", "gcp-main");
+    assert_another_source(setting.on_x, &import, "gcp-two", "gcp-main");
     setting.assert_totals("3", E1_TOTAL).await;
 }
 
@@ -493,6 +496,12 @@ async fn another_tenant_and_a_trial(setting: &mut Setting<'_>) {
     assert_eq!(sender.commit("t1", &faulty).status, 202);
     let shown = sender.checked("t1", &faulty);
     assert_eq!(state_of(&shown), "failed", "{}", shown.body);
+    let rest = "parts=1 lines=1 outcome=failed faults=6";
+    assert_checked(setting.on_x, "t1", &faulty, true, rest);
+    let faulty = wrong.send(sender, "t1", &wrong.delivery("faulty", E3_TIME));
+    assert_eq!(sender.commit("t1", &faulty).status, 202);
+    assert_eq!(state_of(&sender.ended("t1", &faulty)), "failed");
+    assert_checked(setting.on_x, "t1", &faulty, false, rest);
     // Without rows there is nothing that a publication would wait for.
     let empty = Month::of_lines(Vec::new());
     let of_nothing = empty.send(sender, "t1", &trial(&empty, "empty trial"));
@@ -880,7 +889,7 @@ async fn a_late_reading_is_refused() {
         .with_carbon_tables()
         .await;
     let client = client(&database).await;
-    let on_x = Logged::spawn(port_x, &database);
+    let on_x = logged(port_x, &database);
     let server_y = spawn(port_y, &database);
     let senders = [&on_x.server, &server_y].map(Server::emissions);
     let totals = totals(&client, &database);
@@ -945,8 +954,8 @@ async fn a_late_reading_is_refused() {
             month.shown(imports[1 - out], "published", None, E1_SEQUENCE),
             "{round}"
         );
-        on_x.assert_another_source(imports[out], source_id, owner);
-        assert!(on_x.of_another_source(imports[1 - out]).is_empty());
+        assert_another_source(&on_x, imports[out], source_id, owner);
+        assert!(of_another_source(&on_x, imports[1 - out]).is_empty());
         let total = totals.of("t1", &account, NOVEMBER).await;
         assert_eq!(total, E1_TOTAL, "{round}");
     }

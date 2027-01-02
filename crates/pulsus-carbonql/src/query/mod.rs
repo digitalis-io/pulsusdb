@@ -76,7 +76,11 @@ impl<'a> Asked<'a> {
             times: Times::of(range, asked.now_ms).map_err(without_value)?,
             at_ms: until_ms,
             filters,
-            columns: form.labels.iter().filter_map(|label| label.value).collect(),
+            columns: form
+                .labels
+                .iter()
+                .filter_map(|named| named.label.value)
+                .collect(),
             asking,
         })
     }
@@ -195,6 +199,7 @@ impl Said {
             series,
             facts: self.facts,
             warnings: self.warnings,
+            infos: Vec::new(),
             cut: false,
         }
     }
@@ -246,8 +251,8 @@ mod tests {
             .collect();
         match read(&to_ask(&planned, &parameters)) {
             Ok(form) => {
-                let labels: Vec<&str> = form.labels.iter().map(|label| label.name).collect();
-                labels.join(" ")
+                let labels = form.labels.into_iter().map(|label| label.name);
+                labels.collect::<Vec<String>>().join(" ")
             }
             Err(refused) => {
                 let code = refused.code;

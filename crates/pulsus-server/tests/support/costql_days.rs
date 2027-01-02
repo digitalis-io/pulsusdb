@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use pulsus_clickhouse::ChClient;
 use pulsus_costql::coverage::{reported, scope_of};
@@ -104,6 +104,30 @@ pub struct Charge {
     pub amount: i64,
     pub list: Option<i64>,
     pub contracted: Option<i64>,
+    pub resource: Option<&'static str>,
+    /// Its account and its bill, where they are not the delivery's.
+    pub on: Option<(&'static str, Invoice)>,
+    pub described: Described,
+}
+
+/// What else a line says.
+#[derive(Clone, Copy, Debug)]
+pub struct Described {
+    /// What was billed, where it is not the amount.
+    pub billed: Option<i64>,
+    /// The ID and the name.
+    pub sub_account: Option<(&'static str, &'static str)>,
+    pub resource_name: Option<&'static str>,
+    pub tags: Option<&'static str>,
+}
+
+impl Described {
+    pub const NOTHING: Described = Described {
+        billed: None,
+        sub_account: None,
+        resource_name: None,
+        tags: None,
+    };
 }
 
 /// One that costs the same at every price.
@@ -113,6 +137,9 @@ pub const fn charge(start: i64, amount: i64) -> Charge {
         amount,
         list: Some(amount),
         contracted: Some(amount),
+        resource: None,
+        on: None,
+        described: Described::NOTHING,
     }
 }
 
@@ -190,6 +217,14 @@ pub struct Books {
     pub deliveries: Vec<Delivery>,
 }
 
+/// A text, or none, in SQL.
+fn literal(text: Option<&str>) -> String {
+    match text {
+        Some(text) => format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'")),
+        None => "NULL".to_owned(),
+    }
+}
+
 fn texts(values: &[String]) -> String {
     let quoted: Vec<String> = values.iter().map(|value| format!("'{value}'")).collect();
     format!("[{}]", quoted.join(","))
@@ -250,27 +285,37 @@ impl Books {
                 "" => source.accounts[0],
                 account => account,
             };
-            let Invoice(_, billed_from, billed_until) = delivery.invoice;
+            let bill_of = |charge: &Charge| charge.on.unwrap_or((account, delivery.invoice));
             let amount = |hundredths: Option<i64>| match hundredths {
                 Some(hundredths) => {
                     let amount = hundredths * factor;
-                    format!("{}.{:02}", amount / 100, amount % 100)
+                    let sign = if amount < 0 { "-" } else { "" };
+                    let amount = amount.abs();
+                    format!("{sign}{}.{:02}", amount / 100, amount % 100)
                 }
                 None => "NULL".to_owned(),
             };
             let to = &mut lines[epoch as usize % clients.len()];
             to.extend((1..).zip(&delivery.charges).map(|(ordinal, charge)| {
+                let (account, Invoice(_, billed_from, billed_until)) = bill_of(charge);
+                let described = charge.described;
+                let (sub_account, its_name) = described.sub_account.unzip();
                 format!(
                     "('{tenant}','{}','{}',{ordinal},'{provider}','{account}','Compute Engine',\
-                     '{currency}',{},{},{},{},{},{},{billed_from},{billed_until})",
+                     '{currency}',{},{},{},{},{},{},{billed_from},{billed_until},{},{},{},{},{})",
                     source.source_id,
                     batch(epoch),
-                    amount(Some(charge.amount)),
+                    amount(described.billed.or(Some(charge.amount))),
                     amount(Some(charge.amount)),
                     amount(charge.list),
                     amount(charge.contracted),
                     charge.start,
                     charge.start + HOUR,
+                    literal(charge.resource),
+                    literal(sub_account),
+                    literal(its_name),
+                    literal(described.resource_name),
+                    literal(described.tags),
                 )
             }));
 
@@ -285,15 +330,27 @@ impl Books {
             let scope_key = key_of(&json!([source.source_id, "CostAndUsage", scope]));
             let second = |time: i64| u32::try_from(time).expect("a time that a column holds");
             let starts = || delivery.charges.iter().map(|charge| charge.start);
+            let bills: BTreeSet<(&str, u32, u32)> = delivery
+                .charges
+                .iter()
+                .map(|charge| {
+                    let (account, Invoice(_, from, until)) = bill_of(charge);
+                    (account, second(from), second(until))
+                })
+                .collect();
             let own = match (starts().min(), starts().max()) {
                 (Some(first), Some(last)) => Dates {
                     charged_from: second(first),
                     charged_until: second(last + HOUR),
-                    billed_from: second(billed_from),
-                    billed_until: second(billed_until),
+                    billed_from: bills.iter().map(|bill| bill.1).min().unwrap_or(u32::MAX),
+                    billed_until: bills.iter().map(|bill| bill.2).max().unwrap_or(0),
                 },
                 _ => Dates::NONE,
             };
+            let bills: Vec<String> = bills
+                .iter()
+                .map(|(account, from, until)| format!("('{account}',{from},{until})"))
+                .collect();
             let dates = of_scopes.entry(scope_key).or_insert(Dates::NONE);
             *dates = dates.widened(own);
             let scope_says = scope_of(&scope, &manifest, &registration).expect("accepted");
@@ -311,7 +368,7 @@ impl Books {
             };
             publications.push(format!(
                 "('{tenant}',{epoch},'{}','CostAndUsage',{},{scope_key},[],{version},'i{epoch}',1,\
-                 {},{},{},{},{},{},'{}',{},{},{},{},{}.000,{}.000,{epoch})",
+                 {},{},{},{},{},{},'{}',{},{},{},{},[{}],{}.000,{}.000,{epoch})",
                 source.source_id,
                 texts(&scope),
                 texts(&batches),
@@ -325,6 +382,7 @@ impl Books {
                 says.day_ended,
                 says.known_until,
                 u8::from(says.caught_up),
+                bills.join(","),
                 delivery.arrived_at,
                 delivery.arrived_at,
             ));
@@ -335,8 +393,8 @@ impl Books {
                     "INSERT INTO {database}.focus_rows_CostAndUsage (tenant_id, source_id, \
                      batch_id, row_ordinal, ServiceProviderName, BillingAccountId, ServiceName, \
                      BillingCurrency, BilledCost, EffectiveCost, ListCost, ContractedCost, \
-                     ChargePeriodStart, ChargePeriodEnd, BillingPeriodStart, BillingPeriodEnd) \
-                     VALUES {}",
+                     ChargePeriodStart, ChargePeriodEnd, BillingPeriodStart, BillingPeriodEnd, \
+                     ResourceId, SubAccountId, SubAccountName, ResourceName, Tags) VALUES {}",
                     some.join(",")
                 );
                 run(client, &sql).await;
@@ -347,15 +405,15 @@ impl Books {
                 "INSERT INTO {database}.cost_publications (tenant_id, epoch, source_id, dataset, \
                  scope, scope_key, sequence, mapping_version, identity, attempt, batches, \
                  row_count, charged_from, charged_until, billed_from, billed_until, \
-                 reported_account, day_begun, day_ended, known_until, caught_up, arrived_at, \
-                 published_at, claim_id) VALUES {}",
+                 reported_account, day_begun, day_ended, known_until, caught_up, bills, \
+                 arrived_at, published_at, claim_id) VALUES {}",
                 publications.join(",")
             );
             run(clients[0], &sql).await;
         }
     }
 
-    async fn store_sources(&self, database: &str, client: &ChClient, tenant: &str) {
+    pub async fn store_sources(&self, database: &str, client: &ChClient, tenant: &str) {
         let mut sources = Vec::new();
         let mut manifests = Vec::new();
         for (claim, source) in (1..).zip(&self.sources) {

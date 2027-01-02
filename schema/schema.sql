@@ -1668,6 +1668,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@each-cost     day_ended DateTime('UTC'),
 --@each-cost     known_until DateTime('UTC'),
 --@each-cost     caught_up UInt8,
+--@each-cost     bills Array(Tuple(String, DateTime('UTC'), DateTime('UTC'))),
 --@each-carbon     provider LowCardinality(String),
 --@each-carbon     billing_account_id String,
 --@each-carbon     usage_month Date,

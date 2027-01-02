@@ -43,9 +43,8 @@ struct VersionRow {
 /// Fetches the connected server's `version()` string.
 ///
 /// Public because the startup name check gates on the version before it asks
-/// which names are present: a name this build sends that arrived in a later
-/// server version is absent *because* the server is too old, and the version
-/// is the one an operator can act on (issue #603 code review round 7).
+/// which names are present: a name that arrived in a later server version is
+/// absent *because* the server is too old, and the version can be acted on.
 pub async fn server_version(client: &ChClient) -> Result<String, SchemaError> {
     let mut stream = client
         .query_stream::<VersionRow>("SELECT version() AS v", &QuerySettings::new())
@@ -1039,7 +1038,10 @@ mod tests {
         // the floor before it (issue #624, part 3d).
         for version in ["26.10.2.103", "26.8.21.10", "26.3.29.7"] {
             let err = check_version(version).unwrap_err();
-            assert!(matches!(err, SchemaError::UnsupportedVersion { .. }), "{version}");
+            assert!(
+                matches!(err, SchemaError::UnsupportedVersion { .. }),
+                "{version}"
+            );
             assert!(err.to_string().contains(version), "{version}");
         }
     }
