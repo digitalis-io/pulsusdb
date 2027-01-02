@@ -17,6 +17,7 @@
 pub mod answer;
 pub mod bill;
 pub mod catalogue;
+pub mod coverage;
 pub mod delivery;
 pub mod errors;
 pub mod fields;

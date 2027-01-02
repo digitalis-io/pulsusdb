@@ -1,0 +1,766 @@
+//! How far a source is complete, and which sources can be in a figure.
+//! Times are Unix seconds.
+
+use clickhouse::Row;
+use pulsus_model::MatchOp;
+use serde::{Deserialize, Serialize};
+
+use crate::errors::CostError;
+use crate::fields::Refusal;
+use crate::source::{Granularity, Manifest, Registration};
+
+/// The keys of a scope that have a meaning.
+pub const ACCOUNT_KEY: &str = "BillingAccountId";
+pub const DAY_KEY: &str = "ChargePeriodStart";
+/// Each of them says which bill a delivery is for.
+pub const BILL_KEYS: [&str; 2] = ["invoice_month", "BillingPeriodStart"];
+
+/// What a create's `scope` says, by the manifest's `scope_keys`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScopeOf {
+    /// Empty for every account.
+    pub account: String,
+    /// None if the source is not sent by day.
+    pub day: Option<u32>,
+}
+
+pub fn scope_of(
+    scope: &[String],
+    manifest: &Manifest,
+    registration: &Registration,
+) -> Result<ScopeOf, Refusal> {
+    let _ = (scope, manifest, registration);
+    Ok(ScopeOf {
+        account: String::new(),
+        day: None,
+    })
+}
+
+/// How far one source has reported, as the statement answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct ReportedRow {
+    pub source_id: String,
+    /// The registration's `content`.
+    pub registration: String,
+    /// The newest manifest's; empty when there is none.
+    pub manifest: String,
+    /// 0 when nothing of it is published.
+    pub last_epoch: u64,
+    /// The least that the accounts asked for know.
+    pub known_until: u32,
+    /// The first reported day, and the end of the unbroken run from there.
+    pub first_reported: u32,
+    pub reported_to: u32,
+    /// The first reported day after a gap.
+    pub next_reported: u32,
+    /// From when on the bills are all kept.
+    pub kept_from: u32,
+    /// The accounts asked for that have not caught up.
+    pub awaited: Vec<String>,
+    /// Those that know least, if others know more.
+    pub slowest: Vec<String>,
+}
+
+/// What a source's costs are, as far as they are complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    NeverDelivered,
+    NotByDay,
+    /// Its costs count as they came.
+    NothingComplete {
+        /// The accounts that have not caught up.
+        awaited: Vec<String>,
+        /// The cutoff and the first time kept, if only retention is the
+        /// cause.
+        expired: Option<(u32, u32)>,
+    },
+    Complete {
+        from: u32,
+        until: u32,
+        /// From the cutoff to the next reported day, if it stands at a gap.
+        missing: Option<(u32, u32)>,
+        /// The accounts at which it stands, if others know more.
+        held_by: Vec<String>,
+    },
+}
+
+/// Start and cutoff of a source or of a figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Limits {
+    pub from: u32,
+    pub until: u32,
+}
+
+impl Limits {
+    /// Of costs that count as they came.
+    pub const NONE: Limits = Limits {
+        from: 0,
+        until: u32::MAX,
+    };
+}
+
+impl Standing {
+    fn of(row: &ReportedRow, by_day: bool) -> Standing {
+        let _ = (row, by_day);
+        Standing::NeverDelivered
+    }
+}
+
+/// A source of the tenant, as far as a figure's completeness depends on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub source_id: String,
+    pub granularity: Granularity,
+    pub accounts: Vec<String>,
+    /// `None`: any. The empty text: lines without one.
+    pub providers: Option<Vec<String>>,
+    pub standing: Standing,
+}
+
+impl Source {
+    pub fn of(row: &ReportedRow) -> Result<Source, CostError> {
+        let registration =
+            Registration::parse(row.registration.as_bytes()).map_err(CostError::not_readable)?;
+        let manifest = match row.manifest.as_str() {
+            "" => None,
+            content => Some(Manifest::parse(content.as_bytes()).map_err(CostError::not_readable)?),
+        };
+        let manifest = manifest.as_ref();
+        Ok(Source {
+            source_id: row.source_id.clone(),
+            granularity: manifest.map_or(Granularity::Day, |manifest| manifest.granularity),
+            accounts: registration.account_scope,
+            providers: manifest.and_then(Manifest::providers),
+            standing: Standing::of(row, manifest.is_some_and(Manifest::by_day)),
+        })
+    }
+}
+
+/// What of a source a label's value depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tells {
+    Accounts,
+    Providers,
+}
+
+/// A filter on a label that tells of a source.
+pub type SourceFilter<'a> = (Tells, MatchOp, &'a str);
+
+/// The sources that can be in a query's answer.
+#[derive(Debug)]
+pub struct InScope {
+    /// By `source_id`, with the accounts and providers that pass the filters.
+    sources: Vec<Source>,
+}
+
+/// The one side of each figure's limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Start,
+    Cutoff,
+}
+
+/// By what a line is looked up, and what is found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Level<Value> {
+    pub by: Vec<Tells>,
+    /// In the order of the keys' bytes.
+    pub values: Vec<(Vec<String>, Value)>,
+}
+
+/// One side of every figure's limits: a line's is the first that is found in
+/// the lists, else `other`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Levels<Value> {
+    pub lists: Vec<Level<Value>>,
+    pub other: Value,
+}
+
+impl InScope {
+    /// `labels`: what each label of a series tells.
+    pub fn new(
+        mut sources: Vec<Source>,
+        filters: &[SourceFilter<'_>],
+        labels: &[Option<Tells>],
+    ) -> InScope {
+        let _ = (&mut sources, filters, labels);
+        InScope { sources }
+    }
+
+    pub fn sources(&self) -> &[Source] {
+        &self.sources
+    }
+
+    /// Of all figures together.
+    pub fn of_all(&self) -> Option<Limits> {
+        Some(Limits::NONE)
+    }
+
+    /// Of a series by its labels. `None`: no source in scope has delivered.
+    pub fn of_series(&self, labels: &[String]) -> Option<Limits> {
+        let _ = labels;
+        None
+    }
+
+    /// Every figure's limits, as a line is looked up.
+    pub fn figures(&self) -> Option<Levels<Limits>> {
+        Some(Levels {
+            lists: Vec::new(),
+            other: Limits::NONE,
+        })
+    }
+}
+
+impl Levels<Limits> {
+    /// Each figure's limits, some of them twice.
+    pub fn all(&self) -> impl Iterator<Item = Limits> + '_ {
+        let values = self.lists.iter().flat_map(|list| &list.values);
+        values.map(|(_, limits)| *limits).chain([self.other])
+    }
+
+    /// The one side between two times, and of a list only what differs from
+    /// what comes after it.
+    pub fn side(&self, side: Side, from: u32, until: u32) -> Levels<u32> {
+        let _ = (side, from, until);
+        Levels {
+            lists: Vec::new(),
+            other: u32::MAX,
+        }
+    }
+}
+
+/// Sources as the statement answers them, for the tests of this crate.
+#[cfg(test)]
+pub(crate) mod testing {
+    use serde_json::{Value, json};
+
+    use super::ReportedRow;
+
+    /// 1 November 2026, and the length of a day.
+    pub const NOVEMBER: u32 = 1_793_491_200;
+    pub const DAY: u32 = 86_400;
+
+    /// A day of November, and of the months after it, at this hour.
+    pub const fn day(number: u32, hour: u32) -> u32 {
+        NOVEMBER + (number - 1) * DAY + hour * 3_600
+    }
+
+    pub const BY_DAY: [&str; 3] = ["BillingAccountId", "invoice_month", "ChargePeriodStart"];
+
+    /// A source of these accounts whose manifest has these fields beside the
+    /// required ones; it has delivered nothing.
+    pub fn source(source_id: &str, accounts: &[&str], fields: Value) -> ReportedRow {
+        let registration = json!({
+            "source_id": source_id,
+            "account_scope": accounts,
+            "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 24},
+        });
+        let mut manifest = json!({
+            "mapping_version": 1,
+            "focus_version": "1.5",
+            "datasets": ["CostAndUsage"],
+            "sequence_elements": [],
+        });
+        for (name, value) in fields.as_object().into_iter().flatten() {
+            manifest[name] = value.clone();
+        }
+        ReportedRow {
+            source_id: source_id.to_owned(),
+            registration: registration.to_string(),
+            manifest: manifest.to_string(),
+            kept_from: day(1, 0) - 365 * DAY,
+            ..ReportedRow::default()
+        }
+    }
+
+    /// A source that is sent by day and is complete between two times.
+    pub fn complete(
+        source_id: &str,
+        account: &str,
+        provider: &str,
+        [from, until]: [u32; 2],
+    ) -> ReportedRow {
+        let fields = json!({"scope_keys": BY_DAY, "providers": [provider]});
+        ReportedRow {
+            last_epoch: 1,
+            known_until: until,
+            first_reported: from,
+            reported_to: until + 2 * DAY,
+            ..source(source_id, &[account], fields)
+        }
+    }
+
+    /// The four sources of 3 December: two that are complete to different
+    /// times, one that is not sent by day, and one that has sent nothing.
+    pub fn four_sources() -> Vec<ReportedRow> {
+        let hourly = |source_id, account, until, last_epoch| {
+            let fields = json!({
+                "scope_keys": BY_DAY,
+                "providers": ["Google Cloud"],
+                "time": {"granularity": "hour", "export_delay_hours": 24},
+            });
+            ReportedRow {
+                last_epoch,
+                known_until: until,
+                first_reported: day(2, 0),
+                reported_to: day(34, 0),
+                ..source(source_id, &[account], fields)
+            }
+        };
+        vec![
+            hourly("gcp-main", "A", day(32, 8), 69),
+            hourly("gcp-two", "B", day(32, 0), 60),
+            ReportedRow {
+                last_epoch: 2,
+                ..source("aws-main", &["C"], json!({"providers": ["AWS"]}))
+            },
+            source("azure-main", &["E"], json!({"providers": ["Azure"]})),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::testing::{BY_DAY, DAY, complete, day, source};
+    use super::*;
+
+    /// T2, what a scope says.
+    #[test]
+    fn what_a_scope_says() {
+        let daily = ["BillingAccountId", "invoice_month", "ChargePeriodStart"];
+        let must_be_day = "scope[2]: must be a day such as 2026-11-15";
+        let refused = |text: &str| Err(text.to_owned());
+        let said = |account: &str, day: Option<u32>| Ok((account.to_owned(), day));
+        let fifteenth = Some(day(15, 0));
+        type Case<'a> = (&'a [&'a str], &'a [&'a str], Scope);
+        type Scope = Result<(String, Option<u32>), String>;
+        let cases: [Case<'_>; 16] = [
+            (&daily, &["A", "202611", "2026-11-15"], said("A", fifteenth)),
+            (
+                &daily,
+                &["A", "202612", "2028-02-29"],
+                said("A", Some(1_835_395_200)),
+            ),
+            (
+                &daily,
+                &["A", "202612", "1971-01-01"],
+                said("A", Some(31_536_000)),
+            ),
+            (
+                &daily,
+                &["A", "202612", "2105-12-31"],
+                said("A", Some(4_291_660_800)),
+            ),
+            (
+                &["ChargePeriodStart", "BillingPeriodStart"],
+                &["2026-11-15", "2026-11-01"],
+                said("", fifteenth),
+            ),
+            // No bill among the keys, no day, and no keys.
+            (
+                &["BillingAccountId", "ChargePeriodStart"],
+                &["A", "2026-11-15"],
+                said("A", None),
+            ),
+            (
+                &["BillingAccountId", "invoice_month"],
+                &["A", "202611"],
+                said("A", None),
+            ),
+            (&[], &["A"], said("", None)),
+            (
+                &daily,
+                &["acct-9", "202611", "2026-11-15"],
+                refused("scope[0]: acct-9 is not in the source's account_scope"),
+            ),
+            (
+                &["ChargePeriodStart", "invoice_month", "BillingAccountId"],
+                &["a", "202611", "acct-9"],
+                refused("scope[2]: acct-9 is not in the source's account_scope"),
+            ),
+            (&daily, &["A", "202611", "2026-11-31"], refused(must_be_day)),
+            (&daily, &["A", "202611", "2026-1-5"], refused(must_be_day)),
+            (&daily, &["A", "202611", "1970-12-31"], refused(must_be_day)),
+            (&daily, &["A", "202611", "2106-01-01"], refused(must_be_day)),
+            (
+                &daily,
+                &["A", "202611", "2026-11-15T00:00:00Z"],
+                refused(must_be_day),
+            ),
+            (&daily, &["A", "202611", "2026-00-10"], refused(must_be_day)),
+        ];
+        for (keys, scope, expected) in cases {
+            let fields = if keys.is_empty() {
+                json!({})
+            } else {
+                json!({"scope_keys": keys})
+            };
+            let row = source("gcp-main", &["A", "B"], fields);
+            let manifest = Manifest::parse(row.manifest.as_bytes()).expect("accepted");
+            let registration = Registration::parse(row.registration.as_bytes());
+            let scope: Vec<String> = scope.iter().map(|text| (*text).to_owned()).collect();
+            let says = scope_of(&scope, &manifest, &registration.expect("accepted"));
+            let says = says.map(|scope| (scope.account, scope.day));
+            assert_eq!(
+                says.map_err(|refused| refused.to_string()),
+                expected,
+                "{scope:?}"
+            );
+        }
+    }
+
+    /// T5.
+    #[test]
+    fn the_standing_of_a_source() {
+        let row = || ReportedRow {
+            known_until: day(16, 0),
+            reported_to: day(15, 0),
+            ..complete("gcp-main", "A", "P", [day(13, 0), 0])
+        };
+        let standing = |from: u32, until: u32| Standing::Complete {
+            from,
+            until,
+            missing: None,
+            held_by: Vec::new(),
+        };
+        let nothing = |expired| Standing::NothingComplete {
+            awaited: Vec::new(),
+            expired,
+        };
+        let slow = vec!["F".to_owned()];
+        let gap = Some((day(15, 0), day(17, 0)));
+        let cases: Vec<(&str, ReportedRow, Standing)> = vec![
+            ("complete", row(), standing(day(13, 0), day(15, 0))),
+            (
+                "known before",
+                ReportedRow {
+                    known_until: day(14, 6),
+                    next_reported: day(17, 0),
+                    slowest: slow.clone(),
+                    ..row()
+                },
+                Standing::Complete {
+                    from: day(13, 0),
+                    until: day(14, 6),
+                    missing: None,
+                    held_by: slow.clone(),
+                },
+            ),
+            (
+                "known to there",
+                ReportedRow {
+                    known_until: day(15, 0),
+                    next_reported: day(17, 0),
+                    slowest: slow.clone(),
+                    ..row()
+                },
+                Standing::Complete {
+                    from: day(13, 0),
+                    until: day(15, 0),
+                    missing: gap,
+                    held_by: Vec::new(),
+                },
+            ),
+            (
+                "known after",
+                ReportedRow {
+                    next_reported: day(17, 0),
+                    slowest: slow.clone(),
+                    ..row()
+                },
+                Standing::Complete {
+                    from: day(13, 0),
+                    until: day(15, 0),
+                    missing: gap,
+                    held_by: Vec::new(),
+                },
+            ),
+            (
+                "the cutoff at the start",
+                ReportedRow {
+                    known_until: day(13, 0),
+                    ..row()
+                },
+                nothing(None),
+            ),
+            (
+                "no day",
+                ReportedRow {
+                    first_reported: 0,
+                    reported_to: 0,
+                    ..row()
+                },
+                nothing(None),
+            ),
+            (
+                "kept from before the start",
+                ReportedRow {
+                    kept_from: day(12, 0),
+                    ..row()
+                },
+                standing(day(13, 0), day(15, 0)),
+            ),
+            (
+                "kept from the start",
+                ReportedRow {
+                    kept_from: day(13, 0),
+                    ..row()
+                },
+                standing(day(13, 0), day(15, 0)),
+            ),
+            (
+                "kept from after the start",
+                ReportedRow {
+                    kept_from: day(14, 0),
+                    ..row()
+                },
+                standing(day(14, 0), day(15, 0)),
+            ),
+            (
+                "kept from the cutoff",
+                ReportedRow {
+                    kept_from: day(15, 0),
+                    ..row()
+                },
+                nothing(Some((day(15, 0), day(15, 0)))),
+            ),
+            (
+                "an account that has not caught up, with a complete day",
+                ReportedRow {
+                    awaited: slow.clone(),
+                    ..row()
+                },
+                Standing::NothingComplete {
+                    awaited: slow,
+                    expired: None,
+                },
+            ),
+            (
+                "not by day",
+                ReportedRow {
+                    manifest: source("gcp-main", &["A"], json!({})).manifest,
+                    ..row()
+                },
+                Standing::NotByDay,
+            ),
+            (
+                "no delivery",
+                ReportedRow {
+                    last_epoch: 0,
+                    ..row()
+                },
+                Standing::NeverDelivered,
+            ),
+            (
+                "no manifest and no delivery",
+                ReportedRow {
+                    last_epoch: 0,
+                    manifest: String::new(),
+                    ..row()
+                },
+                Standing::NeverDelivered,
+            ),
+        ];
+        for (name, row, expected) in cases {
+            let source = Source::of(&row).expect("it reads");
+            assert_eq!(source.standing, expected, "{name}");
+        }
+    }
+
+    const ACCOUNT: Option<Tells> = Some(Tells::Accounts);
+    const PROVIDER: Option<Tells> = Some(Tells::Providers);
+
+    fn in_scope(
+        rows: &[ReportedRow],
+        filters: &[SourceFilter<'_>],
+        labels: &[Option<Tells>],
+    ) -> InScope {
+        let sources = rows.iter().map(|row| Source::of(row).expect("it reads"));
+        InScope::new(sources.collect(), filters, labels)
+    }
+
+    /// The November days between which a series is complete.
+    fn of_series(in_scope: &InScope, labels: &[&str]) -> Option<(u32, u32)> {
+        let labels: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+        let days = |time: u32| match time {
+            0 => 0,
+            u32::MAX => u32::MAX,
+            time => (time - day(1, 0)) / DAY + 1,
+        };
+        let limits = in_scope.of_series(&labels)?;
+        Some((days(limits.from), days(limits.until)))
+    }
+
+    /// T6.
+    #[test]
+    fn which_sources_can_be_in_a_figure() {
+        const NONE: (u32, u32) = (0, u32::MAX);
+        let of_manifest = |row: ReportedRow, fields: Value| {
+            let mut manifest: Value = serde_json::from_str(&row.manifest).expect("JSON");
+            for (name, value) in fields.as_object().into_iter().flatten() {
+                manifest[name] = value.clone();
+            }
+            ReportedRow {
+                manifest: manifest.to_string(),
+                ..row
+            }
+        };
+        let x = complete("x", "A", "P", [day(2, 0), day(9, 0)]);
+        let y = complete("y", "A", "Q", [day(3, 0), day(12, 0)]);
+        let of_b = complete("of-b", "B", "P", [day(4, 0), day(15, 0)]);
+        let two = [x.clone(), y.clone()];
+        let never = source("never", &["A"], json!({"providers": ["P"]}));
+        let any = of_manifest(
+            complete("any", "A", "P", [day(1, 0), day(5, 0)]),
+            json!({"other_providers": true}),
+        );
+        let lacks = of_manifest(
+            x.clone(),
+            json!({"unsupplied": [{"column": "ServiceProviderName",
+                "rows": [[{"column": "ServiceName", "is": "null"}]]}]}),
+        );
+
+        // Neither, the account, the provider, both.
+        let plain = in_scope(&two, &[], &[None]);
+        assert_eq!(of_series(&plain, &["GBP"]), Some((2, 9)));
+        let by_account = in_scope(&two, &[], &[ACCOUNT, None]);
+        assert_eq!(of_series(&by_account, &["A", "GBP"]), Some((2, 9)));
+        let by_provider = in_scope(&two, &[], &[PROVIDER]);
+        assert_eq!(of_series(&by_provider, &["P"]), Some((2, 9)));
+        assert_eq!(of_series(&by_provider, &["Q"]), Some((3, 12)));
+        let by_both = in_scope(&two, &[], &[PROVIDER, ACCOUNT]);
+        assert_eq!(of_series(&by_both, &["P", "A"]), Some((2, 9)));
+        assert_eq!(of_series(&by_both, &["Q", "A"]), Some((3, 12)));
+
+        // A provider that no manifest names: the account still counts.
+        let three = [x.clone(), y.clone(), of_b.clone()];
+        let by_both = in_scope(&three, &[], &[ACCOUNT, PROVIDER]);
+        assert_eq!(of_series(&by_both, &["B", "R"]), Some((4, 15)));
+        assert_eq!(of_series(&by_both, &["A", "R"]), Some((2, 9)));
+        assert_eq!(of_series(&by_both, &["B", "Q"]), Some((4, 15)));
+
+        // A source that can have any, and one that can lack its provider.
+        let with_any = in_scope(&[x.clone(), y.clone(), any.clone()], &[], &[PROVIDER]);
+        assert_eq!(of_series(&with_any, &["Q"]), Some((1, 5)));
+        assert_eq!(of_series(&with_any, &["R"]), Some((1, 5)));
+        let without = in_scope(&[lacks.clone(), y.clone()], &[], &[PROVIDER]);
+        assert_eq!(of_series(&without, &[""]), Some((2, 9)));
+        assert_eq!(of_series(&without, &["Q"]), Some((3, 12)));
+
+        // The filters.
+        let scoped = |rows: &[ReportedRow], filters: &[SourceFilter<'_>]| {
+            let in_scope = in_scope(rows, filters, &[None]);
+            let sources = in_scope.sources().iter();
+            let names: Vec<String> = sources.map(|source| source.source_id.clone()).collect();
+            (names.join(" "), of_series(&in_scope, &["GBP"]))
+        };
+        let (accounts, providers) = (Tells::Accounts, Tells::Providers);
+        let both_days = Some((2, 9));
+        for (filters, expected) in [
+            (&[(providers, MatchOp::Eq, "P")][..], ("of-b x", both_days)),
+            (&[(providers, MatchOp::Neq, "P")], ("y", Some((3, 12)))),
+            (&[(providers, MatchOp::Re, "P|Q")], ("of-b x y", both_days)),
+            (&[(providers, MatchOp::Re, "P.")], ("", None)),
+            (&[(providers, MatchOp::Nre, "Q")], ("of-b x", both_days)),
+            (&[(providers, MatchOp::Eq, "")], ("", None)),
+            (&[(accounts, MatchOp::Neq, "A")], ("of-b", Some((4, 15)))),
+            (&[(accounts, MatchOp::Eq, "Z")], ("", None)),
+            // One that does not compile leaves nothing out.
+            (&[(accounts, MatchOp::Re, "a(")], ("of-b x y", both_days)),
+            (
+                &[(accounts, MatchOp::Eq, "B"), (providers, MatchOp::Eq, "P")],
+                ("of-b", Some((4, 15))),
+            ),
+        ] {
+            let (names, limits) = scoped(&three, filters);
+            assert_eq!((names.as_str(), limits), expected, "{filters:?}");
+        }
+        let not_p = [(providers, MatchOp::Neq, "P")];
+        assert_eq!(
+            scoped(&[lacks, y.clone()], &not_p),
+            ("x y".to_owned(), both_days)
+        );
+        let none = [(providers, MatchOp::Eq, "")];
+        assert_eq!(
+            scoped(&[any, y.clone()], &none),
+            ("any".to_owned(), Some((1, 5)))
+        );
+
+        // One that has sent nothing holds nothing back.
+        let with_never = [never.clone(), y.clone()];
+        assert_eq!(
+            scoped(&with_never, &[]),
+            ("never y".to_owned(), Some((3, 12)))
+        );
+        assert_eq!(scoped(&[never], &[]), ("never".to_owned(), None));
+
+        // Nor does one that is not sent by day, or has nothing complete.
+        let not_by_day = ReportedRow {
+            last_epoch: 1,
+            ..source("coarse", &["C"], json!({"providers": ["P"]}))
+        };
+        let nothing_complete = ReportedRow {
+            last_epoch: 1,
+            ..source(
+                "new",
+                &["C"],
+                json!({"providers": ["P"], "scope_keys": BY_DAY}),
+            )
+        };
+        for other in [not_by_day, nothing_complete] {
+            let name = other.source_id.clone();
+            let beside = [other.clone(), y.clone()];
+            assert_eq!(scoped(&beside, &[]).1, Some((0, 12)), "{name}");
+            assert_eq!(scoped(&[other], &[]).1, Some(NONE), "{name}");
+        }
+    }
+
+    /// T6, the lists by which a line is looked up.
+    #[test]
+    fn the_levels_of_the_figures() {
+        let rows = [
+            complete("x", "A", "P", [day(2, 0), day(9, 0)]),
+            complete("y", "A", "Q", [day(3, 0), day(12, 0)]),
+            complete("z", "B", "P", [day(4, 0), day(15, 0)]),
+        ];
+        let listed = |labels: &[Option<Tells>], side: Side, from: u32, until: u32| {
+            let figures = in_scope(&rows, &[], labels)
+                .figures()
+                .expect("they delivered");
+            let levels = figures.side(side, day(from, 0), day(until, 0));
+            let number = |time: &u32| (time - day(1, 0)) / DAY + 1;
+            let lists = levels.lists.iter().map(|list| {
+                let values = list.values.iter();
+                let values =
+                    values.map(|(key, time)| format!("{}={}", key.join("/"), number(time)));
+                values.collect::<Vec<_>>().join(" ")
+            });
+            (lists.collect::<Vec<_>>(), number(&levels.other))
+        };
+        let (start, cutoff) = (Side::Start, Side::Cutoff);
+        let (accounts, providers, both) = ([ACCOUNT], [PROVIDER], [ACCOUNT, PROVIDER]);
+        for (labels, side, expected, other) in [
+            (&[None][..], start, &[][..], 2),
+            (&[None], cutoff, &[], 9),
+            (&accounts, start, &["B=4"], 2),
+            (&accounts, cutoff, &["B=15"], 9),
+            (&providers, start, &["Q=3"], 2),
+            (&providers, cutoff, &["Q=12"], 9),
+            (&both, start, &["A/Q=3", "B=4"], 2),
+            (&both, cutoff, &["A/Q=12", "B=15"], 9),
+        ] {
+            let (lists, of_others) = listed(labels, side, 1, 30);
+            assert_eq!(lists, expected, "{labels:?} {side:?}");
+            assert_eq!(of_others, other, "{labels:?} {side:?}");
+        }
+        // Between two times at which they do not differ, and do in part.
+        assert_eq!(listed(&both, cutoff, 1, 8), (vec![String::new(); 2], 8));
+        assert_eq!(listed(&both, start, 5, 8), (vec![String::new(); 2], 5));
+        assert_eq!(
+            listed(&both, cutoff, 1, 12),
+            (vec!["A/Q=12".to_owned(), "B=12".to_owned()], 9)
+        );
+    }
+}

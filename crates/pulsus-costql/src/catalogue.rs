@@ -367,6 +367,8 @@ pub struct Span<'a> {
     pub dataset: &'a str,
     pub from: u32,
     pub until: u32,
+    /// The last publication that it reads.
+    pub epoch: u64,
 }
 
 impl Span<'_> {
@@ -381,10 +383,36 @@ impl Span<'_> {
 }
 
 /// Unix seconds as the text of a DateTime.
-fn date_time(seconds: u32) -> String {
+pub(crate) fn date_time(seconds: u32) -> String {
     let (year, month, day) = date(seconds / 86_400);
     let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+const SOURCES_REPORTED: &str = "";
+
+/// How far each source of a tenant has reported. `accounts` are conditions on
+/// `account`, which leave the other accounts out, and `patterns` are those
+/// that ClickHouse has to compile.
+pub fn sources_reported(
+    tables: &CatalogueTables,
+    tenant: &str,
+    dataset: &str,
+    accounts: &str,
+    patterns: &str,
+) -> Statement {
+    let sql = tables.render(SOURCES_REPORTED);
+    Statement {
+        tables: "cost_sources, cost_manifests, cost_publications",
+        sql: sql
+            .replace("{accounts}", accounts)
+            .replace("{patterns}", patterns),
+        parameters: vec![
+            (TENANT.parameter, tenant.to_owned()),
+            ("dataset", dataset.to_owned()),
+            ("database", tables.database.clone()),
+        ],
+    }
 }
 
 const PUBLISHED_BATCHES: &str = "\
@@ -644,6 +672,7 @@ mod tests {
             dataset: "CostAndUsage",
             from: 0,
             until: 1_796_083_200,
+            epoch: 12,
         };
         let text_of = |name: &str| {
             let mut planned = planned.iter();
@@ -678,6 +707,8 @@ mod tests {
                 }
                 let mut text = text
                     .replace("{dates}", "charged")
+                    .replace("{accounts}", " AND account != 'B'")
+                    .replace("{patterns}", " AND 2")
                     .replace("{servers}", server_count)
                     .replace("{every_server}", every_server)
                     .replace("{shard}", shard)
@@ -707,6 +738,7 @@ mod tests {
             let of_span = [
                 tenant,
                 ("dataset", "CostAndUsage"),
+                ("epoch", "12"),
                 ("from", "1970-01-01 00:00:00"),
                 ("until", "2026-12-01 00:00:00"),
             ];
@@ -798,6 +830,17 @@ mod tests {
                     "source_publications",
                     source_publications_statement(&tables, "t1"),
                     vec![tenant],
+                ),
+                (
+                    "sources_reported",
+                    sources_reported(
+                        &tables,
+                        "t1",
+                        "CostAndUsage",
+                        " AND account != 'B'",
+                        " AND 2",
+                    ),
+                    vec![tenant, ("dataset", "CostAndUsage"), ("database", "pulsus")],
                 ),
                 (
                     "published_batches",

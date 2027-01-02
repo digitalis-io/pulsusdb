@@ -1,9 +1,10 @@
 //! A query of a language that is asked through PromQL, answered by the
 //! engine.
 
-use pulsus_clickhouse::ChError;
+use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::errors::CostError;
-use pulsus_costql::query::Asking;
+use pulsus_costql::query::render::Statement;
+use pulsus_costql::query::{Asked, Asking};
 use pulsus_model::Tenant;
 use pulsus_promql::Annotations;
 use pulsus_promql::parser::Expr;
@@ -20,8 +21,7 @@ use crate::logql::{ExactAnswer, QueryResult};
 
 /// A language's statement as it is sent.
 struct LinesRead {
-    sql: String,
-    parameters: Vec<(String, String)>,
+    statement: Statement,
     most_rows_read: u64,
 }
 
@@ -38,24 +38,25 @@ impl Sendable for LinesRead {
     }
 
     fn parameters(&self) -> &[(String, String)] {
-        &self.parameters
+        &self.statement.parameters
     }
 
     fn into_sql(self) -> String {
-        self.sql
+        self.statement.sql
     }
 }
 
 /// A row of the answer: a series' labels, and its points as the numbers of
-/// their windows and their amounts.
+/// their windows and their amounts, null where a line lacks it.
 #[derive(Debug, clickhouse::Row, serde::Serialize, serde::Deserialize)]
 struct LineRow {
     labels: Vec<String>,
-    points: Vec<(u64, String)>,
+    points: Vec<(u64, Option<String>)>,
 }
 
 impl MetricsEngine {
-    /// Answers a query of `language` by one statement over the bills' lines.
+    /// Answers a query of `language`: how far its sources have reported, and
+    /// then the costs, unless none can be in the answer.
     pub(super) async fn answer_language(
         &self,
         language: &'static Language,
@@ -71,29 +72,19 @@ impl MetricsEngine {
             tables,
         };
         let parameters = &self.language_parameters;
-        let mut compiled = (language.compile)(expr, &planned.plan, parameters, &asking)?;
-        if let Some(trace) = explain {
-            trace.language(language.member, compiled.sql(), compiled.parameters());
-        }
-        let sent = self.outgoing(LinesRead {
-            sql: compiled.sql().to_owned(),
-            parameters: compiled.parameters().to_vec(),
-            most_rows_read: tables.most_rows_read,
-        });
+        let asked = (language.compile)(expr, &planned.plan, parameters, &asking)?;
+        let mut compiled = asked.compiled(&[])?;
         let budget = SampleBudget::new(self.limits().max_samples());
-        let read = self
-            .dispatch
-            .fetch_each_with(sent, |row: LineRow| {
+        if let Some(costs) = compiled.statement().cloned() {
+            if let Some(trace) = explain {
+                trace.language(language.member, &costs);
+            }
+            self.read_language(&asked, costs, |row: LineRow| {
                 let points = compiled.take(row.labels, row.points)?;
                 budget.charge(points).map_err(ReadError::QueryTooBroad)
             })
-            .await;
-        if let Err(ReadError::Clickhouse(ChError::Server { code, .. })) = &read
-            && let Some(refusal) = compiled.refusal(*code)
-        {
-            return Err(refusal.into());
+            .await?;
         }
-        read?;
         if let Some(facts) = facts {
             *facts = QueryFacts {
                 charged_samples: budget.used(),
@@ -104,8 +95,8 @@ impl MetricsEngine {
         }
         let answer = compiled.answer();
         let mut annotations = Annotations::new();
-        for info in answer.infos {
-            annotations.plain_info(info);
+        for warning in answer.warnings {
+            annotations.plain_warning(warning);
         }
         let answer = ExactAnswer {
             range: planned.kind == Kind::Range,
@@ -114,6 +105,30 @@ impl MetricsEngine {
             facts: answer.facts,
         };
         Ok((QueryResult::Exact(answer), annotations))
+    }
+
+    /// Reads a statement of a question; an error that means something to the
+    /// language is its refusal.
+    async fn read_language<Row: ChRow>(
+        &self,
+        asked: &Asked,
+        statement: Statement,
+        each: impl FnMut(Row) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let sent = self.outgoing(LinesRead {
+            statement,
+            most_rows_read: asked.most_rows_read(),
+        });
+        let read = self.dispatch.fetch_each_with(sent, each).await;
+        match &read {
+            Err(ReadError::Clickhouse(ChError::Server { code, .. })) => {
+                match asked.refusal(*code) {
+                    Some(refusal) => Err(refusal.into()),
+                    None => read,
+                }
+            }
+            _ => read,
+        }
     }
 }
 

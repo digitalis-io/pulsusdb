@@ -68,7 +68,7 @@ impl Manifest {
             mapping_version: self.mapping_version,
             sha256: self.sha256.clone(),
             focus_version: self.focus_version.name().to_owned(),
-            scope_keys: self.scope_keys,
+            scope_keys: self.scope_keys.as_ref().map(Vec::len),
             sequence_elements: self.sequence_elements,
         }
     }

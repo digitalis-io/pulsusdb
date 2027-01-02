@@ -3,13 +3,13 @@
 //! is answered by that language's `compile`.
 
 use pulsus_costql::errors::CostError;
-use pulsus_costql::query::{Asking, Compiled};
+use pulsus_costql::query::{Asked, Asking};
 use pulsus_promql::QueryPlan;
 use pulsus_promql::parser::Expr;
 
-/// The plan and the parameters sent, as one statement or a refusal.
+/// The plan and the parameters sent, as a question or a refusal.
 pub type Compile =
-    fn(&Expr, &QueryPlan, &[(String, String)], &Asking<'_>) -> Result<Compiled, CostError>;
+    fn(&Expr, &QueryPlan, &[(String, String)], &Asking<'_>) -> Result<Asked, CostError>;
 
 /// A language that is asked through PromQL: the one place its names, its
 /// parameters and its response member are told.
@@ -18,8 +18,10 @@ pub struct Language {
     pub prefix: &'static str,
     /// How its request parameters begin.
     pub parameters: &'static str,
-    /// Its member of the response, and its stage in `explain`.
+    /// Its member of the response, and the stage of its costs in `explain`.
     pub member: &'static str,
+    /// The stage before it: how far the sources have reported.
+    pub sources: &'static str,
     pub compile: Compile,
 }
 
@@ -27,6 +29,7 @@ pub static LANGUAGES: &[Language] = &[Language {
     prefix: pulsus_costql::query::registry::PREFIX,
     parameters: "cost_",
     member: "cost",
+    sources: "cost_sources",
     compile: pulsus_costql::query::compile,
 }];
 

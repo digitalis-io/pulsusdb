@@ -168,6 +168,6 @@ pub struct ExactAnswer {
     pub range: bool,
     pub series: Vec<pulsus_costql::query::Series>,
     pub language: &'static crate::languages::Language,
-    /// What the language's member of the response holds.
-    pub facts: serde_json::Value,
+    /// JSON: what the language's member of the response holds.
+    pub facts: String,
 }

@@ -335,6 +335,7 @@ fn span(tenant: &str, [from, until]: Range) -> Span<'_> {
         dataset: DATASET,
         from: seconds(from),
         until: seconds(until),
+        epoch: u64::MAX,
     }
 }
 

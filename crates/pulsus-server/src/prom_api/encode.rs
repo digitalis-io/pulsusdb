@@ -951,7 +951,10 @@ pub(crate) fn query_response_annotated(
                 "{{\"status\":\"success\",\"data\":{{\"resultType\":\"{kind}\",\"result\":["
             );
             let suffix = explain_suffix("]".to_string(), explain.as_ref());
-            let (member, facts) = (json_string(answer.language.member), answer.facts);
+            let (member, facts) = (
+                json_string(answer.language.member),
+                json_string(&answer.facts),
+            );
             let suffix = format!("{suffix}}}{annos},{member}:{facts}}}");
             json_response(stream_array(
                 prefix.into_bytes(),
@@ -1685,7 +1688,7 @@ mod tests {
         explain: Option<PlanExplain>,
     ) -> String {
         let mut annotations = pulsus_promql::Annotations::new();
-        annotations.plain_info(REPORTED);
+        annotations.plain_warning(REPORTED);
         let shape = shape(false, limit);
         let result = QueryResult::Exact(answer);
         let response =
@@ -1700,9 +1703,9 @@ mod tests {
             range,
             series,
             language: &LANGUAGES[0],
-            facts: serde_json::json!({"attribution": "charge_start"}),
+            facts: r#"{"attribution":"charge_start"}"#.to_owned(),
         };
-        let infos = format!(r#""infos":["{REPORTED}"]"#);
+        let warnings = format!(r#""warnings":["{REPORTED}"]"#);
         let cost = r#""cost":{"attribution":"charge_start"}"#;
         let vector = r#"{"status":"success","data":{"resultType":"vector","result":["#;
         let pounds = exact_series("GCP", "GBP", &[(DECEMBER, "330.01")]);
@@ -1712,7 +1715,7 @@ mod tests {
         );
 
         let body = exact_body(answer(false, vec![pounds.clone()]), None, None).await;
-        assert_eq!(body, format!("{vector}{of_pounds}]}},{infos},{cost}}}"));
+        assert_eq!(body, format!("{vector}{of_pounds}]}},{warnings},{cost}}}"));
 
         // By their labels, and the first of them at a limit of one.
         let three = || {
@@ -1733,14 +1736,11 @@ mod tests {
         );
         assert_eq!(
             body,
-            format!("{vector}{of_pounds},{of_yen},{of_dollars}]}},{infos},{cost}}}")
+            format!("{vector}{of_pounds},{of_yen},{of_dollars}]}},{warnings},{cost}}}")
         );
         let body = exact_body(answer(false, three()), Some(1), None).await;
-        let warnings = r#""warnings":["results truncated due to limit"]"#;
-        assert_eq!(
-            body,
-            format!("{vector}{of_pounds}]}},{warnings},{infos},{cost}}}")
-        );
+        let both = format!(r#""warnings":["{REPORTED}","results truncated due to limit"]"#);
+        assert_eq!(body, format!("{vector}{of_pounds}]}},{both},{cost}}}"));
 
         // A chart of two.
         let day = 86_400_000;
@@ -1761,18 +1761,55 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"status":"success","data":{{"resultType":"matrix","result":[{pounds_of}"values":[[1794355200,"130.01"],[1795219200,"200.00"]]}},{yen_of}"values":[[1793577600,"1234"]]}}]}},{infos},{cost}}}"#
+                r#"{{"status":"success","data":{{"resultType":"matrix","result":[{pounds_of}"values":[[1794355200,"130.01"],[1795219200,"200.00"]]}},{yen_of}"values":[[1793577600,"1234"]]}}]}},{warnings},{cost}}}"#
             )
         );
 
         let body = exact_body(answer(false, Vec::new()), None, None).await;
-        assert_eq!(body, format!("{vector}]}},{infos},{cost}}}"));
+        assert_eq!(body, format!("{vector}]}},{warnings},{cost}}}"));
+
+        // What is said of the sources stands as it was written.
+        let noon = DECEMBER + 2 * day + day / 2;
+        let mut of_account = exact_series("", "GBP", &[(noon, "56.00")]);
+        of_account.labels[0] = ("billing_account".to_owned(), "A".to_owned());
+        let facts = concat!(
+            r#"{"attribution":"charge_start","complete_until":["#,
+            r#"{"source_id":"gcp-main","granularity":"hour","#,
+            r#""from":"2026-11-02T00:00:00Z","until":"2026-12-02T08:00:00Z"}],"#,
+            r#""windows":[{"t":1796299200,"#,
+            r#""from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]}"#,
+        );
+        let of_four = ExactAnswer {
+            facts: facts.to_owned(),
+            ..answer(false, vec![of_account])
+        };
+        let mut annotations = pulsus_promql::Annotations::new();
+        annotations.plain_warning("data complete to 2026-12-02T08:00:00Z (gcp-main)");
+        let result = QueryResult::Exact(of_four);
+        let response =
+            query_response_annotated(result, None, noon, "up", annotations, shape(false, None));
+        assert_eq!(
+            body_string(response).await,
+            concat!(
+                r#"{"status":"success","data":{"resultType":"vector","result":["#,
+                r#"{"metric":{"billing_account":"A","billing_currency":"GBP","#,
+                r#""cost_basis":"effective","cost_kind":"money","cost_origin":"provider","#,
+                r#""currency":"GBP"},"value":[1796299200,"56.00"]}]},"#,
+                r#""warnings":["data complete to 2026-12-02T08:00:00Z (gcp-main)"],"#,
+                r#""cost":{"attribution":"charge_start","complete_until":["#,
+                r#"{"source_id":"gcp-main","granularity":"hour","#,
+                r#""from":"2026-11-02T00:00:00Z","until":"2026-12-02T08:00:00Z"}],"#,
+                r#""windows":[{"t":1796299200,"#,
+                r#""from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]}}"#,
+            )
+        );
 
         // With an explain, and of another language.
         static OTHER: Language = Language {
             prefix: "test:",
             parameters: "test_",
             member: "test",
+            sources: "test_sources",
             compile: pulsus_costql::query::compile,
         };
         let other = ExactAnswer {
@@ -1787,7 +1824,7 @@ mod tests {
         let member = r#""test":{"attribution":"charge_start"}"#;
         assert_eq!(
             body,
-            format!("{vector}{of_pounds}],\"explain\":{shown}}},{infos},{member}}}")
+            format!("{vector}{of_pounds}],\"explain\":{shown}}},{warnings},{member}}}")
         );
     }
 

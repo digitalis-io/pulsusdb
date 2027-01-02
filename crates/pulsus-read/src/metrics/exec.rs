@@ -11225,7 +11225,7 @@ pub(super) mod verdict_tests {
                 "shape: ReadShape::",
                 &["settings"][..],
             ),
-            ("language", language, "self.outgoing(", &["answer_language"]),
+            ("language", language, "self.outgoing(", &["read_language"]),
             ("language", language, "sent_settings(", &[]),
             ("language", language, ".set(", &[]),
             // The parameters are added to the list where it is made.

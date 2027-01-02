@@ -1,6 +1,8 @@
 //! What a cost name and a label of one is. Both are rows here, and no other
 //! code compares a name, a label or a provider with a text.
 
+use crate::coverage::Tells;
+
 /// What every cost name begins with.
 pub const PREFIX: &str = "costql:";
 
@@ -86,6 +88,8 @@ pub struct Label {
     pub name: &'static str,
     pub source: Source,
     pub shown: Shown,
+    /// What its value tells of the sources that can have such a line.
+    pub tells: Option<Tells>,
 }
 
 const fn of_column(name: &'static str, column: &'static str, shown: Shown) -> Label {
@@ -93,6 +97,7 @@ const fn of_column(name: &'static str, column: &'static str, shown: Shown) -> La
         name,
         source: Source::Column(column),
         shown,
+        tells: None,
     }
 }
 
@@ -101,6 +106,7 @@ const fn of_all_lines(name: &'static str, source: Source) -> Label {
         name,
         source,
         shown: Shown::Always,
+        tells: None,
     }
 }
 
@@ -109,6 +115,7 @@ const fn date(name: &'static str) -> Label {
         name,
         source: Source::Date,
         shown: Shown::Named,
+        tells: None,
     }
 }
 
@@ -209,6 +216,12 @@ pub fn name_list() -> String {
     names.join(", ")
 }
 
+/// The label whose value tells this of a source.
+pub fn telling(tells: Tells) -> &'static Label {
+    let _ = tells;
+    &LABELS[0]
+}
+
 /// The labels, as a refusal lists them.
 pub fn label_list() -> String {
     let labels = LABELS.iter().filter(|label| label.source != Source::Date);
@@ -223,6 +236,25 @@ mod tests {
     use super::*;
     use crate::focus::{Dataset, Kind, Version, column};
 
+    /// The labels whose values tell of a source.
+    #[test]
+    fn what_tells_of_a_source() {
+        let telling: Vec<_> = LABELS
+            .iter()
+            .filter_map(|label| Some((label.name, label.tells?)))
+            .collect();
+        assert_eq!(
+            telling,
+            [
+                ("provider", Tells::Providers),
+                ("billing_account", Tells::Accounts)
+            ]
+        );
+        for (name, tells) in telling {
+            assert_eq!(super::telling(tells).name, name);
+        }
+    }
+
     /// T1.
     #[test]
     fn names_and_labels() {
@@ -235,13 +267,13 @@ mod tests {
             [
                 ("costql:billed", "BilledCost", "billed"),
                 ("costql:effective", "EffectiveCost", "effective"),
+                ("costql:list", "ListCost", "list"),
+                ("costql:contracted", "ContractedCost", "contracted"),
             ]
         );
         assert_eq!(
             LATER,
             [
-                "list",
-                "contracted",
                 "pricing_currency_effective",
                 "consumed_quantity",
                 "pricing_quantity",

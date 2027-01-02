@@ -257,12 +257,6 @@ impl Annotations {
         self.add_item(AnnotationKind::Info, message.into(), Some(pos), None);
     }
 
-    /// Adds an **info** with no source position, as [`Self::plain_warning`]
-    /// adds a warning.
-    pub fn plain_info(&mut self, message: impl Into<String>) {
-        self.add_item(AnnotationKind::Info, message.into(), None, None);
-    }
-
     /// Adds one forced-monotonicity firing (an **Info**, upstream
     /// `NewHistogramQuantileForcedMonotonicityInfo`): `pos` is the
     /// emitting `histogram_quantile` call's *second argument* offset

@@ -1,4 +1,4 @@
-//! A question's statement: its text and its parameters.
+//! A question's two statements: their text and their parameters.
 
 use pulsus_model::MatchOp;
 
@@ -6,10 +6,11 @@ use super::Asking;
 use super::question::Question;
 use super::registry::{CostName, Label, Source};
 use crate::catalogue::{DateBasis, Span, published_batches};
+use crate::coverage::{Levels, Side};
 use crate::focus::Dataset;
 
 /// What is sent: no value that came with a request stands in `sql`.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
     pub sql: String,
     pub parameters: Vec<(String, String)>,
@@ -25,73 +26,131 @@ FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum
                    sum(toDecimal256({amount}, 12)) AS part_amount
             FROM {lines}
             WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches})
-              AND ChargePeriodStart >= {from:DateTime('UTC')} AND ChargePeriodStart < {until:DateTime('UTC')}{matchers}
+              AND ChargePeriodStart >= {from:DateTime('UTC')} AND ChargePeriodStart < {until:DateTime('UTC')}{matchers}{bounds}
             GROUP BY labels, first_point, last_point)
       GROUP BY labels, point)
 GROUP BY labels
 LIMIT {series_limit:UInt64}";
 
-pub fn statement(question: &Question, asking: &Asking<'_>) -> Statement {
-    let Question {
-        amount,
-        labels,
-        filters,
-        grid,
-    } = question;
+/// How far each source of the tenant has reported.
+pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
+    let _ = (question, asking);
+    Statement {
+        sql: String::new(),
+        parameters: Vec::new(),
+    }
+}
+
+/// What the second statement reads: the publications up to an epoch, and of
+/// their lines those within each figure's limits.
+#[derive(Debug)]
+pub struct Reported {
+    pub epoch: u64,
+    /// In Unix seconds, the second one not in it.
+    pub from: u32,
+    pub until: u32,
+    /// Where figures differ between them.
+    pub starts: Levels<u32>,
+    pub cutoffs: Levels<u32>,
+}
+
+/// The costs.
+pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> Statement {
+    let Question { amount, grid, .. } = question;
     let bills = asking.tables;
-    let (from, until) = grid.span();
     let span = Span {
         tenant: asking.tenant,
         dataset: Dataset::CostAndUsage.name(),
-        from,
-        until,
+        from: reported.from,
+        until: reported.until,
+        epoch: reported.epoch,
     };
     let batches = published_batches(&bills.catalogue(), DateBasis::Charges, &span);
-
-    let labels: Vec<String> = labels
+    let labels: Vec<String> = question
+        .labels
         .iter()
         .map(|label| expression(label, amount))
         .collect();
-    let matchers: String = filters
-        .iter()
-        .enumerate()
-        .map(|(i, (label, operator, _))| {
-            let condition = condition(*operator, &expression(label, amount), i);
-            format!("\n              AND {condition}")
-        })
-        .collect();
+    let matchers = conditions(question, LINE, |label| Some(expression(label, amount)));
+    let (starts, of_starts) = bounds(Side::Start, &reported.starts, amount);
+    let (cutoffs, of_cutoffs) = bounds(Side::Cutoff, &reported.cutoffs, amount);
     let sql = COST_POINTS
         .replace("{labels}", &labels.join(", "))
         .replace("{amount}", amount.column)
         .replace("{lines}", &format!("{}.{}", bills.database, bills.lines))
         .replace("{published_batches}", &batches.sql)
-        .replace("{matchers}", &matchers);
+        .replace("{matchers}", &matchers)
+        .replace("{bounds}", &(starts + &cutoffs));
 
     let numbers = [
         ("first_end", grid.first_end.to_string()),
         ("step", grid.step.to_string()),
         ("last", grid.last.to_string()),
         ("range", grid.range.to_string()),
-        // One more than may be, which says that there are too many.
-        ("series_limit", (bills.most_series + 1).to_string()),
     ];
-    let values = filters.iter().enumerate().map(|(i, (_, operator, value))| {
-        let value = match operator {
-            MatchOp::Eq | MatchOp::Neq => value.clone(),
-            MatchOp::Re | MatchOp::Nre => format!("(?-s)^(?:{value})$"),
-        };
-        (format!("match_{i}"), value)
-    });
+    // One more than may be, which says that there are too many.
+    let most = ("series_limit", (bills.most_series + 1).to_string());
     Statement {
         sql,
-        parameters: batches
-            .parameters
-            .into_iter()
-            .chain(numbers)
-            .map(|(name, value)| (name.to_owned(), value))
-            .chain(values)
+        parameters: named(batches.parameters)
+            .chain(named(numbers))
+            .chain(of_starts)
+            .chain(of_cutoffs)
+            .chain(named([most]))
+            .chain(values_sent(question, |_, _| true))
             .collect(),
     }
+}
+
+/// How a condition of the lines begins.
+const LINE: &str = "\n              AND ";
+
+fn named(
+    parameters: impl IntoIterator<Item = (&'static str, String)>,
+) -> impl Iterator<Item = (String, String)> {
+    let parameters = parameters.into_iter();
+    parameters.map(|(name, value)| (name.to_owned(), value))
+}
+
+/// The filters as conditions, each on what `value_of` says of its label;
+/// `None` leaves it out.
+fn conditions(
+    question: &Question,
+    begins: &str,
+    value_of: impl Fn(&Label) -> Option<String>,
+) -> String {
+    let filters = question.filters.iter().enumerate();
+    filters
+        .filter_map(|(i, (label, operator, _))| {
+            let condition = condition(*operator, &value_of(label)?, i);
+            Some(format!("{begins}{condition}"))
+        })
+        .collect()
+}
+
+/// The values of the filters that a statement uses.
+fn values_sent(
+    question: &Question,
+    is_used: impl Fn(&Label, MatchOp) -> bool,
+) -> Vec<(String, String)> {
+    let filters = question.filters.iter().enumerate();
+    filters
+        .filter(|(_, (label, operator, _))| is_used(label, *operator))
+        .map(|(i, (_, operator, value))| {
+            let value = match operator {
+                MatchOp::Eq | MatchOp::Neq => value.clone(),
+                MatchOp::Re | MatchOp::Nre => format!("(?-s)^(?:{value})$"),
+            };
+            (format!("match_{i}"), value)
+        })
+        .collect()
+}
+
+/// One side of the figures' limits, as a condition and its parameters;
+/// nothing where no figure differs from another.
+fn bounds(side: Side, levels: &Levels<u32>, amount: &CostName) -> (String, Vec<(String, String)>) {
+    let _ = (side, levels, amount);
+    (String::new(), Vec::new())
 }
 
 /// A label's value in the statement: the empty text where a line has none.
@@ -116,55 +175,61 @@ fn condition(operator: MatchOp, value: &str, i: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::query::BillTables;
-    use crate::query::grid::{Grid, Stamps};
-    use crate::query::registry::{LABELS, NAMES};
-    use crate::query::testing::{DAY, DECEMBER, asking, single};
+    use crate::coverage::ReportedRow;
+    use crate::coverage::testing::{complete, day, four_sources};
+    use crate::query::testing::{DAY, DECEMBER, Times, as_they_came, asking, planned, single};
+    use crate::query::{Asked, BillTables, compile};
 
-    fn labels(names: &[&str]) -> Vec<&'static Label> {
-        let named = |label: &&Label| names.contains(&label.name);
-        LABELS.iter().filter(named).collect()
+    const PLANNED: &str = include_str!("../../tests/files/cost_points.sql");
+    const REPORTED: &str = include_str!("../../tests/files/statements.sql");
+
+    fn asked(query: &str, times: Times, tables: &BillTables) -> Asked {
+        let (expr, plan) = planned(query, times);
+        compile(&expr, &plan, &[], &asking(tables)).expect("it is accepted")
     }
 
-    /// The first query of the plan, with `filters` added.
-    fn by_provider(filters: &[(&str, MatchOp, &str)]) -> Question {
-        let filters = filters.iter().map(|(name, operator, value)| {
-            let label = labels(&[name]).first().copied();
-            (label.expect("a label"), *operator, (*value).to_owned())
-        });
-        Question {
-            amount: NAMES.last().expect("there are names"),
-            labels: labels(&["provider", "currency", "billing_currency"]),
-            filters: filters.collect(),
-            grid: Grid {
-                first_end: DECEMBER,
-                step: 1,
-                last: 0,
-                range: 30 * DAY,
-                stamps: Stamps {
-                    first: DECEMBER,
-                    step: 1,
-                    last: 0,
-                    of_one_window: false,
-                },
-            },
+    /// The second statement.
+    fn costs(query: &str, times: Times, tables: &BillTables, rows: &[ReportedRow]) -> Statement {
+        let compiled = asked(query, times, tables).compiled(rows);
+        let compiled = compiled.expect("it reads");
+        compiled.statement().expect("there is one").clone()
+    }
+
+    fn texts(parameters: &[(String, String)]) -> Vec<(&str, &str)> {
+        parameters
+            .iter()
+            .map(|(name, value)| (&name[..], &value[..]))
+            .collect()
+    }
+
+    /// November's costs by provider, of the lines that pass `filters`.
+    fn by_provider(filters: &str) -> String {
+        format!("sum by (provider) (sum_over_time(costql:effective{filters}[30d]))")
+    }
+
+    fn cluster() -> BillTables {
+        BillTables {
+            cluster: Some("prod".to_owned()),
+            lines: "focus_rows_CostAndUsage_dist".to_owned(),
+            ..single()
         }
     }
 
-    const PLANNED: &str = include_str!("../../tests/files/cost_points.sql");
-
-    /// T5.
+    /// T5 of the first part.
     #[test]
     fn the_text_of_a_question() {
         let single = single();
         let planned = PLANNED.trim_end();
-        let statement_of =
-            |question: &Question, tables: &BillTables| super::statement(question, &asking(tables));
-        let plain = statement_of(&by_provider(&[]), &single);
+        let of_november = |filters: &str, tables: &BillTables| {
+            let times = Times::instant(DECEMBER);
+            costs(&by_provider(filters), times, tables, &as_they_came())
+        };
+        let plain = of_november("", &single);
         assert_eq!(plain.sql, planned);
         let parameters = [
             ("tenant", "t1"),
             ("dataset", "CostAndUsage"),
+            ("epoch", "12"),
             ("from", "2026-11-01 00:00:00"),
             ("until", "2026-12-01 00:00:00"),
             ("first_end", "1796083200000"),
@@ -172,17 +237,11 @@ mod tests {
             ("last", "0"),
             ("range", "2592000000"),
             ("series_limit", "10001"),
-        ]
-        .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        assert_eq!(plain.parameters, parameters);
+        ];
+        assert_eq!(texts(&plain.parameters), parameters);
 
-        let cluster = BillTables {
-            cluster: Some("prod".to_owned()),
-            lines: "focus_rows_CostAndUsage_dist".to_owned(),
-            ..single.clone()
-        };
         assert_eq!(
-            statement_of(&by_provider(&[]), &cluster).sql,
+            of_november("", &cluster()).sql,
             planned
                 .replace(
                     "pulsus.focus_rows_CostAndUsage",
@@ -195,67 +254,254 @@ mod tests {
         );
 
         // A filter is a line of the text; its value is a parameter.
-        let value = "a'b\\c\td?e{f";
+        let (written, value) = (r"a'b\\.c\td?e{2}f", "a'b\\.c\td?e{2}f");
+        let pattern = format!("(?-s)^(?:{value})$");
         let region = "ifNull(RegionId, '')";
         let until = "ChargePeriodStart < {until:DateTime('UTC')}\n            GROUP BY";
-        for (label, operator, line, sent) in [
+        for (filter, line, sent) in [
+            ("region=", format!("{region} = {{match_0:String}}"), value),
+            ("region!=", format!("{region} != {{match_0:String}}"), value),
             (
-                "region",
-                MatchOp::Eq,
-                format!("{region} = {{match_0:String}}"),
-                value.to_owned(),
-            ),
-            (
-                "region",
-                MatchOp::Neq,
-                format!("{region} != {{match_0:String}}"),
-                value.to_owned(),
-            ),
-            (
-                "region",
-                MatchOp::Re,
+                "region=~",
                 format!("match({region}, {{match_0:String}})"),
-                format!("(?-s)^(?:{value})$"),
+                &pattern,
             ),
             (
-                "region",
-                MatchOp::Nre,
+                "region!~",
                 format!("NOT match({region}, {{match_0:String}})"),
-                format!("(?-s)^(?:{value})$"),
+                &pattern,
             ),
+            ("cost_kind=", "'money' = {match_0:String}".to_owned(), value),
             (
-                "cost_kind",
-                MatchOp::Eq,
-                "'money' = {match_0:String}".to_owned(),
-                value.to_owned(),
-            ),
-            (
-                "cost_basis",
-                MatchOp::Neq,
+                "cost_basis!=",
                 "'effective' != {match_0:String}".to_owned(),
-                value.to_owned(),
+                value,
             ),
         ] {
-            let filtered = statement_of(&by_provider(&[(label, operator, value)]), &single);
-            let with_line = until.replace("\n", &format!("\n              AND {line}\n"));
+            let filtered = of_november(&format!("{{{filter}\"{written}\"}}"), &single);
+            let with_line = until.replace('\n', &format!("\n              AND {line}\n"));
             assert_eq!(filtered.sql, planned.replace(until, &with_line), "{line}");
-            assert_eq!(filtered.parameters[..9], parameters);
-            assert_eq!(
-                filtered.parameters[9..],
-                [("match_0".to_owned(), sent)],
-                "{line}"
-            );
+            let of_filter = texts(&filtered.parameters);
+            assert_eq!(of_filter[..10], parameters);
+            assert_eq!(of_filter[10..], [("match_0", sent)], "{line}");
         }
-        let two = [("region", MatchOp::Eq, "a"), ("zone", MatchOp::Neq, "b")];
-        let filtered = statement_of(&by_provider(&two), &single);
+        let filtered = of_november(r#"{region="a", zone!="b"}"#, &single);
         assert!(filtered.sql.contains(&format!(
             "AND {region} = {{match_0:String}}\n              \
              AND ifNull(AvailabilityZone, '') != {{match_1:String}}\n"
         )));
         assert_eq!(
-            filtered.parameters[9..],
+            texts(&filtered.parameters)[10..],
             [("match_0", "a"), ("match_1", "b")]
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
         );
+    }
+
+    /// T9: how far each source has reported.
+    #[test]
+    fn the_text_about_the_sources() {
+        let reported = REPORTED.split("-- stmt: sources_reported\n").nth(1);
+        let reported = reported.and_then(|rest| rest.split("\n\n-- stmt: ").next());
+        let reported = reported.expect("the file has it");
+        let in_plan = |accounts: &str, patterns: &str, on_all_servers: &dyn Fn(&str) -> String| {
+            let mut text = reported
+                .replace("{accounts}", accounts)
+                .replace("{patterns}", patterns);
+            for table in ["cost_sources", "cost_manifests", "cost_publications"] {
+                let reached = on_all_servers(table);
+                text = text.replace(&format!("{{all_servers:{table}}}"), &reached);
+            }
+            text
+        };
+        let here = |table: &str| format!("pulsus.{table}");
+        let everywhere = |table: &str| format!("clusterAllReplicas('prod', pulsus.{table})");
+        let sent = [
+            ("tenant", "t1"),
+            ("dataset", "CostAndUsage"),
+            ("database", "pulsus"),
+        ];
+        let compiles = |i: u32| format!(" AND ignore(match('', {{match_{i}:String}})) = 0");
+        let (text, pattern) = ("B", "(?-s)^(?:B.*)$");
+        for (tables, on_all_servers) in [
+            (single(), &here as &dyn Fn(&str) -> String),
+            (cluster(), &everywhere),
+        ] {
+            for (filters, accounts, patterns, values) in [
+                ("", "", String::new(), None),
+                (
+                    r#"{billing_account="B"}"#,
+                    " AND account = {match_0:String}",
+                    String::new(),
+                    Some(("match_0", text)),
+                ),
+                (
+                    r#"{billing_account!="B"}"#,
+                    " AND account != {match_0:String}",
+                    String::new(),
+                    Some(("match_0", text)),
+                ),
+                (
+                    r#"{billing_account=~"B.*"}"#,
+                    " AND match(account, {match_0:String})",
+                    compiles(0),
+                    Some(("match_0", pattern)),
+                ),
+                (
+                    r#"{billing_account!~"B.*"}"#,
+                    " AND NOT match(account, {match_0:String})",
+                    compiles(0),
+                    Some(("match_0", pattern)),
+                ),
+                // The number is the filter's in the second statement.
+                (
+                    r#"{provider="P", billing_account!="B"}"#,
+                    " AND account != {match_1:String}",
+                    String::new(),
+                    Some(("match_1", text)),
+                ),
+                (
+                    r#"{zone="a", region=~"B.*"}"#,
+                    "",
+                    compiles(1),
+                    Some(("match_1", pattern)),
+                ),
+            ] {
+                let asked = asked(&by_provider(filters), Times::instant(DECEMBER), &tables);
+                let statement = asked.sources();
+                let text = in_plan(accounts, &patterns, on_all_servers);
+                assert_eq!(statement.sql, text, "{filters}");
+                let expected: Vec<_> = sent.into_iter().chain(values).collect();
+                assert_eq!(texts(&statement.parameters), expected, "{filters}");
+            }
+        }
+    }
+
+    /// The costs since 30 November, asked on 3 December at 12:00.
+    fn at_noon(grouping: &str, rows: &[ReportedRow]) -> Statement {
+        let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
+        let query = format!("sum{grouping} (sum_over_time(costql:effective[84h]))");
+        costs(&query, noon, &single(), rows)
+    }
+
+    /// The lines of a statement's limits.
+    fn bounds_of(statement: &Statement) -> Vec<&str> {
+        let lines = statement.sql.lines().map(str::trim_start);
+        let begins = "AND toUnixTimestamp(ChargePeriodStart) ";
+        lines.filter_map(|line| line.strip_prefix(begins)).collect()
+    }
+
+    /// The parameters of its limits.
+    fn limits_of(statement: &Statement) -> Vec<(&str, &str)> {
+        let mut parameters = texts(&statement.parameters);
+        parameters.retain(|(name, _)| name.starts_with("from") || name.starts_with("until"));
+        parameters
+    }
+
+    /// T9: where the figures differ.
+    #[test]
+    fn the_limits_of_the_figures() {
+        let by_account = at_noon(" by (billing_account)", &four_sources());
+        assert_eq!(
+            bounds_of(&by_account),
+            [
+                "< transform(ifNull(BillingAccountId, ''), {until_keys_0:Array(String)}, \
+                 {until_values_0:Array(UInt32)}, {until_other:UInt32})"
+            ]
+        );
+        assert_eq!(
+            texts(&by_account.parameters),
+            [
+                ("tenant", "t1"),
+                ("dataset", "CostAndUsage"),
+                ("epoch", "69"),
+                ("from", "2026-11-30 00:00:00"),
+                ("until", "2026-12-03 12:00:00"),
+                ("first_end", "1796299200000"),
+                ("step", "1"),
+                ("last", "0"),
+                ("range", "302400000"),
+                ("until_keys_0", "['A','C']"),
+                ("until_values_0", "[1796198400,1796299200]"),
+                ("until_other", "1796169600"),
+                ("series_limit", "10001"),
+            ]
+        );
+
+        // One figure, and a span in which all are complete.
+        let one = at_noon("", &four_sources());
+        assert_eq!(bounds_of(&one), [""; 0]);
+        let expected = [
+            ("from", "2026-11-30 00:00:00"),
+            ("until", "2026-12-02 00:00:00"),
+        ];
+        assert_eq!(limits_of(&one), expected);
+        let query = "sum by (billing_account) (sum_over_time(costql:effective[1d]))";
+        let november = Times::instant(DECEMBER);
+        let early = costs(query, november, &single(), &four_sources());
+        assert_eq!(bounds_of(&early), [""; 0]);
+
+        // The starts alone.
+        let rows = [
+            complete("x", "A", "P", [day(29, 0), day(40, 0)]),
+            complete("y", "B", "P", [day(31, 0), day(40, 0)]),
+        ];
+        let starts = at_noon(" by (billing_account)", &rows);
+        assert_eq!(
+            bounds_of(&starts),
+            [
+                ">= transform(ifNull(BillingAccountId, ''), {from_keys_0:Array(String)}, \
+                 {from_values_0:Array(UInt32)}, {from_other:UInt32})"
+            ]
+        );
+        assert_eq!(
+            limits_of(&starts),
+            [
+                ("from", "2026-11-30 00:00:00"),
+                ("until", "2026-12-03 12:00:00"),
+                ("from_keys_0", "['B']"),
+                ("from_values_0", "[1796083200]"),
+                ("from_other", "1795996800"),
+            ]
+        );
+    }
+
+    /// T9: both sides by pairs, of the starts' two lists one empty, and a
+    /// text that has to be quoted.
+    #[test]
+    fn the_limits_of_pairs() {
+        let account = r"o'x\";
+        let rows = [
+            complete("x", account, "P", [day(30, 0), day(31, 0)]),
+            complete("y", account, "Q", [day(30, 0), day(32, 0)]),
+            complete("z", "B", "P", [day(31, 0), day(31, 1)]),
+        ];
+        let both = at_noon(" by (billing_account, provider)", &rows);
+        assert_eq!(
+            bounds_of(&both),
+            [
+                ">= transform(ifNull(BillingAccountId, ''), {from_keys_1:Array(String)}, \
+                 {from_values_1:Array(UInt32)}, {from_other:UInt32})",
+                "< transform((ifNull(BillingAccountId, ''), ifNull(ServiceProviderName, '')), \
+                 {until_keys_0:Array(Tuple(String, String))}, {until_values_0:Array(UInt32)}, \
+                 transform(ifNull(BillingAccountId, ''), {until_keys_1:Array(String)}, \
+                 {until_values_1:Array(UInt32)}, {until_other:UInt32}))",
+            ]
+        );
+        assert_eq!(
+            limits_of(&both),
+            [
+                ("from", "2026-11-30 00:00:00"),
+                ("until", "2026-12-02 00:00:00"),
+                ("from_keys_1", "['B']"),
+                ("from_values_1", "[1796083200]"),
+                ("from_other", "1795996800"),
+                ("until_keys_0", r"[('o\'x\\','Q')]"),
+                ("until_values_0", "[1796169600]"),
+                ("until_keys_1", "['B']"),
+                ("until_values_1", "[1796086800]"),
+                ("until_other", "1796083200"),
+            ]
+        );
+        let by_account = at_noon(" by (billing_account)", &rows[1..]);
+        assert!(limits_of(&by_account).contains(&("until_keys_0", r"['o\'x\\']")));
     }
 }

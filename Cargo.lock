@@ -2121,6 +2121,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-model",
  "pulsus-promql",
+ "pulsus-re2",
  "pulsus-schema",
  "serde",
  "serde_bytes",

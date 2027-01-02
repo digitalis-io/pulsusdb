@@ -4,6 +4,7 @@
 //! decides or renders is given one, so what is explained cannot change what
 //! is sent.
 
+use pulsus_costql::query::render::Statement as LanguageStatement;
 use pulsus_promql::{PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
 use super::compile::{self, PqlShape, SelectorRead, SelectorReads};
@@ -138,20 +139,15 @@ impl Trace {
         self.out.stages.len() - 1
     }
 
-    /// The statement of a language that is asked through PromQL, in the
-    /// stage named by its member of the response.
-    pub(super) fn language(
-        &mut self,
-        member: &'static str,
-        sql: &str,
-        parameters: &[(String, String)],
-    ) {
-        let parameters: Vec<String> = parameters
+    /// A statement of a language that is asked through PromQL.
+    pub(super) fn language(&mut self, stage: &'static str, statement: &LanguageStatement) {
+        let parameters: Vec<String> = statement
+            .parameters
             .iter()
             .map(|(name, value)| format!("{name} = {value}"))
             .collect();
-        self.stage(member, sql, Some(parameters.join("\n")));
-        // It is the only one.
+        let note = Some(parameters.join("\n"));
+        self.stage(stage, statement.sql.clone(), note);
         self.out.fetch_started = true;
     }
 
@@ -661,8 +657,12 @@ mod tests {
     fn a_languages_stage() {
         let parameters = [("tenant", "t1"), ("match_0", "a = b")]
             .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let statement = super::LanguageStatement {
+            sql: "SELECT 1".to_owned(),
+            parameters: parameters.to_vec(),
+        };
         let mut trace = super::Trace::new();
-        trace.language("test", "SELECT 1", &parameters);
+        trace.language("test", &statement);
         let explain = trace.finish_unsent(false, true);
         let stages: Vec<_> = explain
             .stages
@@ -740,7 +740,11 @@ mod tests {
         for (text, call, want) in [
             (exec, "trace.routed(", &["query_inner_facts"][..]),
             (exec, "trace.evaluated_raw(", &["query_inner_facts"]),
-            (language, "trace.language(", &["answer_language"]),
+            (
+                language,
+                "trace.language(",
+                &["answer_language", "answer_language"],
+            ),
             (
                 exec,
                 "trace.not_offered(",

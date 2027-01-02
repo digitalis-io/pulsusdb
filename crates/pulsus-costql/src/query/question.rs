@@ -12,7 +12,7 @@ use super::registry::{self, CostName, LABELS, Label, Named, Shown, Source, named
 use crate::errors::CostError;
 
 /// What one statement answers.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Question {
     pub amount: &'static CostName,
     /// The labels the statement groups by, in the registry's order, each
@@ -321,6 +321,18 @@ mod tests {
                 &[],
                 &[],
             ),
+            (
+                "sum(sum_over_time(costql:list[1d]))".to_owned(),
+                "costql:list",
+                &[],
+                &[],
+            ),
+            (
+                "sum(sum_over_time(costql:contracted[1d]))".to_owned(),
+                "costql:contracted",
+                &[],
+                &[],
+            ),
         ];
         for (query, name, labels, filters) in cases {
             let question = match asked(&query, &[]) {
@@ -351,7 +363,8 @@ mod tests {
     #[test]
     fn what_is_refused() {
         const UNKNOWN: &str = "UNKNOWN_COST_NAME: costql:efective is not a cost name; this server \
-                               has costql:billed, costql:effective";
+                               has costql:billed, costql:effective, costql:list, \
+                               costql:contracted";
         const UNKNOWN_LABEL: &str = "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
              billing_account, sub_account, region, service_category, cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
@@ -386,6 +399,10 @@ mod tests {
         let cases: Vec<(String, String)> = [
             ("sum_over_time(costql:efective[1d])", UNKNOWN.to_owned()),
             ("sum_over_time(costql:invoice[1d])", later("costql:invoice")),
+            (
+                "sum_over_time(costql:list_unit_price[1d])",
+                later("costql:list_unit_price"),
+            ),
             (
                 "sum_over_time(costql:capacity:cpu_cores[1d])",
                 later("costql:capacity:cpu_cores"),

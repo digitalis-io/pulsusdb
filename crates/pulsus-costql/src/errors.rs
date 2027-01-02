@@ -339,7 +339,8 @@ mod tests {
                     400,
                     "bad_data",
                     "UNKNOWN_COST_NAME: costql:a is not a cost name; this server has \
-                     costql:billed, costql:effective",
+                     costql:billed, costql:effective, costql:list, \
+                     costql:contracted",
                 ),
             ),
             (
