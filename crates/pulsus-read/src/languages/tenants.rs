@@ -60,8 +60,20 @@ pub fn spawn_tenants_loop<Reading>(
 where
     Reading: Future<Output = Result<BTreeSet<WithSource>, ChError>> + Send,
 {
-    let _ = (tenants, read, every);
-    tokio::spawn(async {})
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(every);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            match read().await {
+                Ok(with_source) => tenants.set(with_source),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "reading the tenants with a source of bills failed; keeping the last list"
+                ),
+            }
+        }
+    })
 }
 
 const SOURCE_TABLES: &str = "SELECT name FROM system.tables \
@@ -78,8 +90,14 @@ pub async fn read_tenants(
     client: &ChClient,
     database: &str,
 ) -> Result<BTreeSet<WithSource>, ChError> {
-    let _ = (client, database);
-    Ok(BTreeSet::new())
+    let attempt = move |avoid| async move {
+        client.rebind_avoiding(avoid);
+        Attempt {
+            result: with_source(client, database).await,
+            failure: client.server_failure(),
+        }
+    };
+    client.run_read_request(attempt, ChError::from).await
 }
 
 async fn with_source(client: &ChClient, database: &str) -> Result<BTreeSet<WithSource>, ChError> {

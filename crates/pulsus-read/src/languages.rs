@@ -167,8 +167,22 @@ pub fn listed(
     filters: &[DiscoveryFilter],
     languages: &[&'static Language],
 ) -> Result<Vec<&'static str>, ReadError> {
-    let _ = (filters, languages);
-    Ok(Vec::new())
+    let mut listed = Vec::new();
+    for language in languages {
+        let has = language.pickers.has;
+        for (name, _) in (language.pickers.names)() {
+            let mut is_listed = filters.is_empty();
+            for filter in filters {
+                let mut labels = filter.matchers.iter().map(|matcher| &matcher.key);
+                is_listed |= accepts(filter, name)? && labels.all(|label| has(name, label));
+            }
+            if is_listed {
+                listed.push(name);
+            }
+        }
+    }
+    listed.sort_unstable();
+    Ok(listed)
 }
 
 /// A name of a language that a filter of a request means.
@@ -181,8 +195,23 @@ pub fn picked<'a>(
     filters: &'a [DiscoveryFilter],
     languages: &[&'static Language],
 ) -> Result<Vec<Meant<'a>>, ReadError> {
-    let _ = (filters, languages);
-    Ok(Vec::new())
+    let mut picked = Vec::new();
+    for filter in filters {
+        for language in languages {
+            let prefix = language.namespace.prefix();
+            let mut names = filter.name_matchers.iter();
+            let in_text = names.any(|name| name.op == MatchOp::Re && name.value.contains(prefix));
+            if filter.metric_name.is_none() && !in_text {
+                continue;
+            }
+            for (name, _) in (language.pickers.names)() {
+                if accepts(filter, name)? {
+                    picked.push((*language, name, filter));
+                }
+            }
+        }
+    }
+    Ok(picked)
 }
 
 /// The descriptions of the metrics and of the names of `languages`, by name;
@@ -193,8 +222,23 @@ pub fn with_described(
     only: Option<&str>,
     limit: Option<usize>,
 ) -> Vec<MetricMeta> {
-    let _ = (languages, only, limit);
-    of_metrics
+    let names = languages
+        .iter()
+        .flat_map(|language| (language.pickers.names)());
+    let names = names.filter(|(name, _)| only.is_none_or(|only| only == *name));
+    let mut described = of_metrics;
+    described.extend(names.map(|(name, help)| MetricMeta {
+        name: name.to_owned(),
+        metric_type: "unknown".to_owned(),
+        help,
+        unit: String::new(),
+    }));
+    described.sort_by(|one, other| one.name.cmp(&other.name));
+    let mut by_name = described.chunk_by(|one, other| one.name == other.name);
+    let within = by_name.by_ref().take(limit.unwrap_or(usize::MAX));
+    let count = within.map(<[MetricMeta]>::len).sum();
+    described.truncate(count);
+    described
 }
 
 /// A picker's list, and whether it was cut: the entries of all reads of bills
@@ -206,8 +250,17 @@ pub fn returned<Entry: Ord>(
     cap: usize,
     limit: Option<usize>,
 ) -> (Vec<Entry>, bool) {
-    let _ = (of_bills, cap, limit);
-    (of_metrics, false)
+    let in_order = |mut entries: Vec<Entry>, most: usize| {
+        entries.sort();
+        entries.dedup();
+        let is_cut = entries.len() > most;
+        entries.truncate(most);
+        (entries, is_cut)
+    };
+    let (mut entries, is_cut) = in_order(of_bills.into_iter().flatten().collect(), cap);
+    entries.extend(of_metrics);
+    let (entries, is_cut_again) = in_order(entries, limit.unwrap_or(usize::MAX));
+    (entries, is_cut || is_cut_again)
 }
 
 #[cfg(test)]

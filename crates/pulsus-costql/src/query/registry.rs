@@ -310,7 +310,13 @@ const fn listed_time(dates: DateBasis) -> &'static str {
 
 /// The names that are answered, each with its description, in their order.
 pub fn described() -> Vec<(&'static str, String)> {
-    Vec::new()
+    let described = COST.answered().filter_map(|row| {
+        let (name, help) = (row.name, row.help);
+        let time = listed_time(row.here.as_ref()?.dates);
+        let text = format!("{help} Ask sum_over_time({name}[$__range]). {time}");
+        Some((name, text))
+    });
+    described.collect()
 }
 
 /// Amounts that differ in `label` are in different currencies.

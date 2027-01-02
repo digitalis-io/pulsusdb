@@ -60,8 +60,17 @@ impl ListRead {
     /// The rows as the picker shows them: label sets; for labels and values
     /// each set is one text.
     pub fn listed(&self, rows: &[Vec<(u8, String)>]) -> Vec<Labels> {
-        let _ = rows;
-        Vec::new()
+        let pair = |(number, text): &(u8, String)| {
+            let name = self.names.get(usize::from(*number).saturating_sub(1));
+            let name = name.cloned().unwrap_or_default();
+            (name, format!("{}{text}", self.before))
+        };
+        let listed = rows.iter().map(|row| {
+            let mut labels: Labels = row.iter().map(pair).chain(self.beside.clone()).collect();
+            labels.sort();
+            labels
+        });
+        listed.collect()
     }
 }
 
@@ -89,8 +98,8 @@ pub fn read<'a, Amount, Value>(
     picked: &'a Picked<'a>,
     registry: &Registry<Amount, Value>,
 ) -> Result<Option<Listed<'a, Amount, Value>>, LanguageError> {
-    let _ = (picked, registry);
-    Ok(None)
+    known_parameters(picked.parameters)?;
+    Ok(listed(picked, registry))
 }
 
 fn listed<'a, Amount, Value>(
@@ -124,7 +133,10 @@ fn listed<'a, Amount, Value>(
 impl Picked<'_> {
     /// The time that is listed, in Unix seconds, the second one not in it.
     pub fn span(&self) -> (u32, u32) {
-        (0, 0)
+        let until = self.until.div_euclid(1_000) + i64::from(self.until.rem_euclid(1_000) > 0);
+        let from = self.from.div_euclid(1_000).min(until - AT_LEAST);
+        let second = |second: i64| second.clamp(0, i64::from(u32::MAX)) as u32;
+        (second(from), second(until))
     }
 
     /// One more than the entries that can be in the answer, which says that
