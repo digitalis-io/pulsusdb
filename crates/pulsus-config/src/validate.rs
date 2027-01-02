@@ -1017,6 +1017,15 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     positive_u64("reader.cost_max_rows_read", cfg.reader.cost_max_rows_read)?;
+    positive_u64("reader.carbon_max_series", cfg.reader.carbon_max_series)?;
+    if cfg.reader.carbon_max_series > CARBON_MAX_SERIES_CEILING {
+        return Err(ceiling_err(
+            "reader.carbon_max_series",
+            CARBON_MAX_SERIES_CEILING,
+            1,
+            "the limit of a carbon answer's series",
+        ));
+    }
     positive_u64(
         "reader.promql_max_metric_fanout",
         cfg.reader.promql_max_metric_fanout,

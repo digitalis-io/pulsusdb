@@ -517,6 +517,9 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(value) = read("PULSUS_COST_MAX_ROWS_READ") {
         cfg.reader.cost_max_rows_read = parse_int("PULSUS_COST_MAX_ROWS_READ", &value)?;
     }
+    if let Some(value) = read("PULSUS_CARBON_MAX_SERIES") {
+        cfg.reader.carbon_max_series = parse_int("PULSUS_CARBON_MAX_SERIES", &value)?;
+    }
     if let Some(value) = read("PULSUS_PROMQL_LOOKBACK") {
         cfg.reader.promql_lookback = parse_dur("PULSUS_PROMQL_LOOKBACK", &value)?;
     }

@@ -803,7 +803,7 @@ impl Default for ReaderConfig {
             profiles_max_nodes_max: 1_048_576,
             cost_max_series: 10_000,
             cost_max_rows_read: 1_000_000_000,
-            carbon_max_series: 0,
+            carbon_max_series: 10_000,
         }
     }
 }
