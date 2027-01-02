@@ -240,6 +240,7 @@ data:
       cache_max_series: 50000
       cache_ttl: 60s
       cache_window: 24h
+      carbon_max_series: 10000
       cost_max_rows_read: 1000000000
       cost_max_series: 10000
       logql_scan_budget_bytes: 50GiB
@@ -470,7 +471,7 @@ spec:
         app.kubernetes.io/managed-by: Helm
         app.kubernetes.io/component: all
       annotations:
-        checksum/config: 97a13f0f51e2d3c44c697f3422a4cba20a2411a12227258c4302905ef6bda855
+        checksum/config: 0ffdfdb723fb431ebff75b73e8ac9a6e666eea070965a55c89b4657c447f3733
         checksum/secret: 01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b
     spec:
       serviceAccountName: pulsusdb

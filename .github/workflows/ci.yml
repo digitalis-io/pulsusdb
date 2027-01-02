@@ -1859,6 +1859,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test carbonql_cluster_live
 
+      # Issue #1147: emissions asked of each of three servers while one lacks
+      # rows or publications: the whole figure or an error, never a smaller one.
+      - name: Emissions asked on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test carbonql_query_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

@@ -463,6 +463,12 @@ mod tests {
                 row(json!(null), json!("1")),
                 &["3 amounts[0].scope not_null"],
             ),
+            // Nor is there beside one that no row may have.
+            (
+                row(json!("total"), json!("1")),
+                row(json!("2"), json!("1")),
+                &["2 amounts[0].scope one_scope"],
+            ),
         ] {
             let lines = [row(json!("1"), json!("1")), second, third];
             let file = zipped((lines.join("\n") + "\n").as_bytes());

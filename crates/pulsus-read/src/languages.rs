@@ -3,6 +3,7 @@
 //! is answered by that language's `answer`.
 
 use futures::future::BoxFuture;
+use pulsus_carbonql::query::render::CarbonTables;
 use pulsus_costql::query::BillTables;
 use pulsus_language::answer::Answer;
 use pulsus_language::form::Asked;
@@ -10,7 +11,7 @@ use pulsus_promql::QueryPlan;
 
 use crate::logql::error::ReadError;
 pub use crate::metrics::language::Reading;
-use crate::metrics::language::answer_cost;
+use crate::metrics::language::{answer_carbon, answer_cost};
 
 /// Answers a question, or says why it is refused.
 pub type AnswerIt =
@@ -28,17 +29,26 @@ pub struct Language {
     pub answer: AnswerIt,
 }
 
-pub static LANGUAGES: &[Language] = &[Language {
-    prefix: pulsus_costql::query::registry::COST.prefix,
-    parameters: "cost_",
-    member: "cost",
-    answer: |reading, asked| Box::pin(answer_cost(reading, asked)),
-}];
+pub static LANGUAGES: &[Language] = &[
+    Language {
+        prefix: pulsus_costql::query::registry::COST.prefix,
+        parameters: "cost_",
+        member: "cost",
+        answer: |reading, asked| Box::pin(answer_cost(reading, asked)),
+    },
+    Language {
+        prefix: pulsus_carbonql::query::registry::CARBON.prefix,
+        parameters: "carbon_",
+        member: "carbon",
+        answer: |reading, asked| Box::pin(answer_carbon(reading, asked)),
+    },
+];
 
 /// Where each language's tables are; `None` answers that there are none.
 #[derive(Debug, Clone, Default)]
 pub struct LanguageTables {
     pub cost: Option<BillTables>,
+    pub carbon: Option<CarbonTables>,
 }
 
 /// What a request has for a language, beside its query and its times.
@@ -50,6 +60,14 @@ pub struct LanguageRequest {
     pub most_series: Option<usize>,
     /// When the request came, in Unix milliseconds.
     pub now_ms: i64,
+}
+
+impl Language {
+    /// Those of `parameters` that are this language's.
+    pub fn own(&self, parameters: &[(String, String)]) -> Vec<(String, String)> {
+        let is_own = |(name, _): &&(String, String)| name.starts_with(self.parameters);
+        parameters.iter().filter(is_own).cloned().collect()
+    }
 }
 
 impl PartialEq for Language {
@@ -134,7 +152,13 @@ mod tests {
         ] {
             assert_eq!(prefix_of(&query), Some("costql:"), "{query}");
         }
+        let carbon = "sum_over_time(carbonql:emissions[1d])";
+        for query in [carbon.to_owned(), format!("up + {carbon}")] {
+            assert_eq!(prefix_of(&query), Some("carbonql:"), "{query}");
+        }
         for query in [
+            "emissions",
+            "x_carbonql:emissions",
             "up",
             "{__name__=~\"costql:.*\"}",
             "1 + 1",
@@ -158,5 +182,13 @@ mod tests {
             ]
         );
         assert_eq!(parameters(&[pair("query", "up")], "up # cost_x=1"), []);
+
+        // Each language is told its own.
+        let sent = parameters(&[pair("cost_x", "1"), pair("carbon_x", "2")], "up");
+        let own: Vec<Vec<(String, String)>> = LANGUAGES
+            .iter()
+            .map(|language| language.own(&sent))
+            .collect();
+        assert_eq!(own, [[pair("cost_x", "1")], [pair("carbon_x", "2")]]);
     }
 }

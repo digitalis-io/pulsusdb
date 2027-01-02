@@ -1698,6 +1698,7 @@ CREATE TABLE IF NOT EXISTS <db>.carbon_rows
     `amounts.basis` Array(LowCardinality(String)),
     `amounts.kg` Array(Decimal(38, 12)),
     `amounts.total_on` Array(Array(LowCardinality(String))),
+    shape LowCardinality(String) MATERIALIZED toJSONString((`amounts.measure`, `amounts.scope`, `amounts.basis`, `amounts.total_on`, arrayMap(kg -> kg < 0, `amounts.kg`), market_from, gas, gwp_years, method_version, calculation)),
     total_differences Map(LowCardinality(String), Decimal(38, 12)),
     amounts_sent String CODEC(ZSTD(5)),
     delivered String CODEC(ZSTD(5))
@@ -1714,5 +1715,6 @@ On a cluster `carbon_publications` is one replica set over every server, as `cos
 - `scope_key` is the first 16 bytes of the SHA-256 of the RFC 8785 array `[provider, billing_account_id]`, as a number. `sequence` is the method version as three numbers, `cloud_time` in Unix milliseconds, and the mapping version.
 - `row_id` is the first 16 bytes of the SHA-256 of the RFC 8785 array of provider, account, month and the values of the row's key, `null` where one is not given. A row of the same key has the same one in every delivery.
 - `amounts` are kilograms. `amounts.total_on` names the bases whose total over all scopes the amount is part of, so adding `amounts.kg` over it gives the total on each basis. The cloud's own total is never an amount: where it gives no scopes, or not all, the rest of it is one amount of the scope `not_split`. Where all three scopes add up to another number than the cloud's total, `total_differences` has the difference by basis.
+- `shape` is filled by ClickHouse: all that a question looks at in a row but its kilograms. Rows come in few shapes, so a question adds them up by it first.
 - `amounts_sent` and `delivered` are the fields of the line as the sender wrote them.
 - No published row is removed yet: the two settings are stated in the comment of `carbon_sources` and do nothing else.

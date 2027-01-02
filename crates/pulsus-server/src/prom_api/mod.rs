@@ -184,3 +184,7 @@ mod tests {
 // scan, as a test block running to the next brace.
 #[cfg(test)]
 mod promql_recent_tests;
+
+/// Issue #1147: what depends on the time of a request about emissions.
+#[cfg(test)]
+mod carbonql_clock_tests;
