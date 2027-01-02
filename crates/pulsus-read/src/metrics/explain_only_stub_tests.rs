@@ -7250,8 +7250,9 @@ mod split_lookup {
                             && push[0].contains(&stage.sql)
                             && note.contains("native histograms in the query: pushed again raw")
                     })
-                    || explain.stages.iter().any(|s| {
-                        s.note
+                    || explain.stages.iter().any(|stage| {
+                        stage
+                            .note
                             .as_deref()
                             .is_some_and(|n| n.contains("read again raw"))
                     })
@@ -12368,8 +12369,9 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                     let again = explain
                         .stages
                         .iter()
-                        .filter(|s| {
-                            s.note
+                        .filter(|stage| {
+                            stage
+                                .note
                                 .as_deref()
                                 .is_some_and(|n| n.contains("pushed again raw"))
                         })

@@ -323,17 +323,17 @@ fn m(key: &str, op: MatchOp, value: &str) -> LabelMatcher {
 /// absent key and a stored empty value both as `""`.
 fn satisfies(labels: &[(String, String)], matchers: &[LabelMatcher]) -> bool {
     matchers.iter().all(|mt| {
-        let v = labels
+        let value = labels
             .iter()
             .find(|(k, _)| *k == mt.key)
             .map(|(_, v)| v.as_str())
             .unwrap_or("");
         let re = || regex::Regex::new(&format!("^(?:{})$", mt.value)).expect("a test regex");
         match mt.op {
-            MatchOp::Eq => v == mt.value,
-            MatchOp::Neq => v != mt.value,
-            MatchOp::Re => re().is_match(v),
-            MatchOp::Nre => !re().is_match(v),
+            MatchOp::Eq => value == mt.value,
+            MatchOp::Neq => value != mt.value,
+            MatchOp::Re => re().is_match(value),
+            MatchOp::Nre => !re().is_match(value),
         }
     })
 }
@@ -343,9 +343,9 @@ fn expected_series(fx: &Fixture, matchers: &[LabelMatcher]) -> Vec<Vec<(String, 
         .series
         .iter()
         .filter(|g| g.in_window && satisfies(&g.labels, matchers))
-        .map(|g| {
-            let mut pairs = g.labels.clone();
-            pairs.push(("__name__".to_string(), g.metric_name.clone()));
+        .map(|series| {
+            let mut pairs = series.labels.clone();
+            pairs.push(("__name__".to_string(), series.metric_name.clone()));
             pairs.sort();
             pairs
         })
@@ -483,8 +483,9 @@ async fn v2_the_label_endpoints_answer_from_the_index() {
             .series
             .iter()
             .filter(|g| g.in_window && satisfies(&g.labels, matchers))
-            .flat_map(|g| {
-                g.labels
+            .flat_map(|series| {
+                series
+                    .labels
                     .iter()
                     .filter(|(k, _)| k == key)
                     .map(|(_, v)| v.clone())

@@ -108,7 +108,7 @@ async fn exec(client: &ChClient, sql: &str) {
 /// kind-0 rows, the histograms as kind-1 rows with one bucket holding the
 /// count, and the three descriptors as kind-3 rows.
 fn data_sql(t0: i64) -> Vec<String> {
-    let m = |minutes: i64| t0 + minutes * MINUTE_MS;
+    let at_minute = |minutes: i64| t0 + minutes * MINUTE_MS;
     let back = t0 - 2 * DAY_MS;
     let series = [
         ("tenant-q", "m_x", 42, t0, r#"{"job":"api","status":"200"}"#),
@@ -140,34 +140,34 @@ fn data_sql(t0: i64) -> Vec<String> {
         ("tenant-o", "h_y", 50, t0, r#"{"job":"db"}"#),
     ];
     let floats = [
-        ("tenant-q", "m_x", 42, m(0), 1.0),
-        ("tenant-q", "m_x", 42, m(1), 11.0),
-        ("tenant-q", "m_x", 43, m(0), 2.0),
-        ("tenant-q", "m_x", 43, m(1), 12.0),
+        ("tenant-q", "m_x", 42, at_minute(0), 1.0),
+        ("tenant-q", "m_x", 42, at_minute(1), 11.0),
+        ("tenant-q", "m_x", 43, at_minute(0), 2.0),
+        ("tenant-q", "m_x", 43, at_minute(1), 12.0),
         ("tenant-q", "m_x", 45, back, 15.0),
-        ("tenant-q", "m_x", 45, m(0), 5.0),
-        ("tenant-q", "m_x", 45, m(1), 65.0),
-        ("tenant-q", "m_x", 46, m(0), 6.0),
-        ("tenant-q", "m_x", 46, m(1), 16.0),
-        ("tenant-q", "m_w", 49, m(0), 9.0),
-        ("tenant-q", "m_w", 49, m(1), 39.0),
-        ("tenant-q", "m_x", 50, m(0), 10.0),
-        ("tenant-q", "m_x", 50, m(1), 20.0),
-        ("tenant-o", "m_x", 42, m(0), 3.0),
-        ("tenant-o", "m_x", 42, m(1), 13.0),
-        ("tenant-o", "m_x", 43, m(5), 4.0),
-        ("tenant-o", "m_x", 43, m(6), 14.0),
-        ("tenant-o", "m_o", 44, m(0), 5.0),
-        ("tenant-o", "m_y", 45, m(0), 7.0),
-        ("tenant-o", "m_z", 46, m(0), 8.0),
-        ("tenant-o", "m_x", 49, m(0), 99.0),
-        ("tenant-o", "m_x", 49, m(1), 109.0),
+        ("tenant-q", "m_x", 45, at_minute(0), 5.0),
+        ("tenant-q", "m_x", 45, at_minute(1), 65.0),
+        ("tenant-q", "m_x", 46, at_minute(0), 6.0),
+        ("tenant-q", "m_x", 46, at_minute(1), 16.0),
+        ("tenant-q", "m_w", 49, at_minute(0), 9.0),
+        ("tenant-q", "m_w", 49, at_minute(1), 39.0),
+        ("tenant-q", "m_x", 50, at_minute(0), 10.0),
+        ("tenant-q", "m_x", 50, at_minute(1), 20.0),
+        ("tenant-o", "m_x", 42, at_minute(0), 3.0),
+        ("tenant-o", "m_x", 42, at_minute(1), 13.0),
+        ("tenant-o", "m_x", 43, at_minute(5), 4.0),
+        ("tenant-o", "m_x", 43, at_minute(6), 14.0),
+        ("tenant-o", "m_o", 44, at_minute(0), 5.0),
+        ("tenant-o", "m_y", 45, at_minute(0), 7.0),
+        ("tenant-o", "m_z", 46, at_minute(0), 8.0),
+        ("tenant-o", "m_x", 49, at_minute(0), 99.0),
+        ("tenant-o", "m_x", 49, at_minute(1), 109.0),
     ];
     let hists = [
-        ("tenant-q", "h_x", 47, m(0), 10, 1.0),
-        ("tenant-q", "h_x", 47, m(1), 20, 2.0),
-        ("tenant-o", "h_x", 47, m(5), 30, 3.0),
-        ("tenant-o", "h_y", 50, m(6), 40, 4.0),
+        ("tenant-q", "h_x", 47, at_minute(0), 10, 1.0),
+        ("tenant-q", "h_x", 47, at_minute(1), 20, 2.0),
+        ("tenant-o", "h_x", 47, at_minute(5), 30, 3.0),
+        ("tenant-o", "h_y", 50, at_minute(6), 40, 4.0),
     ];
     let descriptors = [
         ("tenant-q", "m_x", "counter", "q help"),
@@ -275,10 +275,10 @@ impl Fixture {
     }
 
     fn at(&self, minutes: i64) -> MetricQueryParams {
-        let t = self.t0 + minutes * MINUTE_MS;
+        let time_ms = self.t0 + minutes * MINUTE_MS;
         MetricQueryParams {
-            start_ms: t,
-            end_ms: t,
+            start_ms: time_ms,
+            end_ms: time_ms,
             step_ms: 0,
             peer_view: None,
         }
@@ -295,37 +295,37 @@ impl Fixture {
 /// One answer, written the way the case table writes it: per series its
 /// labels, then each point as `minutes:value`, a histogram's value as
 /// `count/sum`, a step's time in minutes from `t0`.
-fn rendered(r: &QueryResult, t0: i64) -> Vec<String> {
-    fn labels(l: &[(String, String)]) -> String {
-        let mut l = l.to_vec();
-        l.sort();
-        let name = l
+fn rendered(result: &QueryResult, t0: i64) -> Vec<String> {
+    fn labels(pairs: &[(String, String)]) -> String {
+        let mut sorted_pairs = pairs.to_vec();
+        sorted_pairs.sort();
+        let name = sorted_pairs
             .iter()
             .find(|(k, _)| k == "__name__")
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
-        let rest: Vec<String> = l
+        let rest: Vec<String> = sorted_pairs
             .iter()
             .filter(|(k, _)| k != "__name__")
             .map(|(k, v)| format!("{k}=\"{v}\""))
             .collect();
         format!("{name}{{{}}}", rest.join(","))
     }
-    let minutes = |t: i64| {
-        let d = t - t0;
-        if d % MINUTE_MS == 0 {
-            format!("{}", d / MINUTE_MS)
+    let minutes = |time_ms: i64| {
+        let offset_ms = time_ms - t0;
+        if offset_ms % MINUTE_MS == 0 {
+            format!("{}", offset_ms / MINUTE_MS)
         } else {
-            format!("{}s", d / 1_000)
+            format!("{}s", offset_ms / 1_000)
         }
     };
-    fn value(v: &HistOrFloat) -> String {
-        match v {
+    fn value(value: &HistOrFloat) -> String {
+        match value {
             HistOrFloat::Float(f) => format!("{f:?}"),
             HistOrFloat::Hist(h) => format!("{}/{}", h.count, h.sum),
         }
     }
-    let mut out: Vec<String> = match r {
+    let mut out: Vec<String> = match result {
         QueryResult::Vector(v) => v
             .iter()
             .map(|s| format!("{} {:?}", labels(&s.labels), s.value))
@@ -336,24 +336,24 @@ fn rendered(r: &QueryResult, t0: i64) -> Vec<String> {
             .collect(),
         QueryResult::Matrix(m) => m
             .iter()
-            .map(|s| {
-                let pts: Vec<String> = s
+            .map(|series| {
+                let pts: Vec<String> = series
                     .points
                     .iter()
                     .map(|(t, v)| format!("{}:{v:?}", minutes(*t)))
                     .collect();
-                format!("{} {}", labels(&s.labels), pts.join(" "))
+                format!("{} {}", labels(&series.labels), pts.join(" "))
             })
             .collect(),
         QueryResult::MatrixHist(m) => m
             .iter()
-            .map(|s| {
-                let pts: Vec<String> = s
+            .map(|series| {
+                let pts: Vec<String> = series
                     .points
                     .iter()
                     .map(|(t, v)| format!("{}:{}", minutes(*t), value(v)))
                     .collect();
-                format!("{} {}", labels(&s.labels), pts.join(" "))
+                format!("{} {}", labels(&series.labels), pts.join(" "))
             })
             .collect(),
         other => panic!("unexpected result shape: {other:?}"),
@@ -362,8 +362,8 @@ fn rendered(r: &QueryResult, t0: i64) -> Vec<String> {
     out
 }
 
-fn sorted(v: &[&str]) -> Vec<String> {
-    let mut out: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+fn sorted(texts: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = texts.iter().map(|s| s.to_string()).collect();
     out.sort();
     out
 }
@@ -371,16 +371,16 @@ fn sorted(v: &[&str]) -> Vec<String> {
 async fn query(
     engine: &MetricsEngine,
     tenant: &Tenant,
-    q: &str,
-    p: &MetricQueryParams,
+    query_text: &str,
+    params: &MetricQueryParams,
     t0: i64,
 ) -> Vec<String> {
-    let expr = parse(q).expect("parse");
-    let (r, _) = engine
-        .query(tenant, &expr, p)
+    let expr = parse(query_text).expect("parse");
+    let (result, _) = engine
+        .query(tenant, &expr, params)
         .await
-        .unwrap_or_else(|e| panic!("{q} as {}: {e:?}", tenant.as_str()));
-    rendered(&r, t0)
+        .unwrap_or_else(|e| panic!("{query_text} as {}: {e:?}", tenant.as_str()));
+    rendered(&result, t0)
 }
 
 fn mt(key: &str, op: MatchOp, value: &str) -> LabelMatcher {
@@ -423,15 +423,15 @@ fn filter(which: char) -> DiscoveryFilter {
 }
 
 /// A series' label set as the case table writes it.
-fn series_text(s: &[(String, String)]) -> String {
-    let mut l = s.to_vec();
-    l.sort();
-    let name = l
+fn series_text(labels: &[(String, String)]) -> String {
+    let mut sorted_labels = labels.to_vec();
+    sorted_labels.sort();
+    let name = sorted_labels
         .iter()
         .find(|(k, _)| k == "__name__")
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
-    let rest: Vec<String> = l
+    let rest: Vec<String> = sorted_labels
         .iter()
         .filter(|(k, _)| k != "__name__")
         .map(|(k, v)| format!("{k}=\"{v}\""))
@@ -439,8 +439,8 @@ fn series_text(s: &[(String, String)]) -> String {
     format!("{name}{{{}}}", rest.join(","))
 }
 
-const A: &str = r#"{job="api", status=~"5.."}"#;
-const C: &str = r#"m_x{job="api", status=~"5.."}"#;
+const SELECTOR_A: &str = r#"{job="api", status=~"5.."}"#;
+const SELECTOR_C: &str = r#"m_x{job="api", status=~"5.."}"#;
 
 /// **T10: every read answers its own tenant.** Cases C1-C6 of the design,
 /// on an engine whose label cache is never refreshed, as each tenant.
@@ -450,13 +450,13 @@ async fn every_read_answers_its_own_tenant() {
     let fx = fixture(&pulsus_testkit::test_db("pulsus_read_it_tenants_t10")).await;
     let cache = fx.cache().await;
     let engine = fx.engine(&cache).await;
-    let (q, o) = (tenant("tenant-q"), tenant("tenant-o"));
+    let (tenant_q, tenant_o) = (tenant("tenant-q"), tenant("tenant-o"));
     let t0 = fx.t0;
 
     // C1: statement R and the two sample reads over statement 1 of A.
-    let c1 = format!("{A}[10m]");
+    let c1 = format!("{SELECTOR_A}[10m]");
     assert_eq!(
-        query(&engine, &q, &c1, &fx.at(9), t0).await,
+        query(&engine, &tenant_q, &c1, &fx.at(9), t0).await,
         sorted(&[
             r#"h_x{job="api",status="500"} 0:10/1 1:20/2"#,
             r#"m_w{job="api",status="500"} 0:9.0 1:39.0"#,
@@ -465,7 +465,7 @@ async fn every_read_answers_its_own_tenant() {
         "C1 as tenant-q"
     );
     assert_eq!(
-        query(&engine, &o, &c1, &fx.at(9), t0).await,
+        query(&engine, &tenant_o, &c1, &fx.at(9), t0).await,
         sorted(&[
             r#"h_x{job="api",status="500"} 5:30/3"#,
             r#"m_o{job="api",status="502"} 0:5.0"#,
@@ -477,14 +477,14 @@ async fn every_read_answers_its_own_tenant() {
     );
 
     // C2: the concrete-name fallback and its label hydration.
-    let c2 = format!("{C}[10m]");
+    let c2 = format!("{SELECTOR_C}[10m]");
     assert_eq!(
-        query(&engine, &q, &c2, &fx.at(9), t0).await,
+        query(&engine, &tenant_q, &c2, &fx.at(9), t0).await,
         sorted(&[r#"m_x{job="api",status="500"} 0:2.0 1:12.0"#]),
         "C2 as tenant-q"
     );
     assert_eq!(
-        query(&engine, &o, &c2, &fx.at(9), t0).await,
+        query(&engine, &tenant_o, &c2, &fx.at(9), t0).await,
         sorted(&[
             r#"m_x{job="api",status="500"} 0:3.0 1:13.0"#,
             r#"m_x{job="api",status="500",zone="o"} 5:4.0 6:14.0"#,
@@ -495,24 +495,24 @@ async fn every_read_answers_its_own_tenant() {
 
     // C3: the histogram read.
     assert_eq!(
-        query(&engine, &q, "h_x[10m]", &fx.at(9), t0).await,
+        query(&engine, &tenant_q, "h_x[10m]", &fx.at(9), t0).await,
         sorted(&[r#"h_x{job="api",status="500"} 0:10/1 1:20/2"#]),
         "C3 as tenant-q"
     );
     assert_eq!(
-        query(&engine, &o, "h_x[10m]", &fx.at(9), t0).await,
+        query(&engine, &tenant_o, "h_x[10m]", &fx.at(9), t0).await,
         sorted(&[r#"h_x{job="api",status="500"} 5:30/3"#]),
         "C3 as tenant-o"
     );
 
     // C4: /series over A, B and C.
-    let series = |t: &Tenant, which: char| {
+    let series = |tenant: &Tenant, which: char| {
         let engine = &engine;
-        let t = t.clone();
+        let tenant = tenant.clone();
         let window = fx.window();
         async move {
             let mut got: Vec<String> = engine
-                .series(&t, &[filter(which)], window, None)
+                .series(&tenant, &[filter(which)], window, None)
                 .await
                 .unwrap_or_else(|e| panic!("series {which}: {e:?}"))
                 .0
@@ -568,43 +568,43 @@ async fn every_read_answers_its_own_tenant() {
     ] {
         // `/series` answers label sets: two series of one name and one
         // label set (tenant-o's IDs 42 and 49) are one answer.
-        let unique = |v: &[&str]| {
-            let mut v = sorted(v);
+        let unique = |texts: &[&str]| {
+            let mut v = sorted(texts);
             v.dedup();
             v
         };
         assert_eq!(
-            series(&q, which).await,
+            series(&tenant_q, which).await,
             unique(&want_q),
             "C4 {which} as tenant-q"
         );
         assert_eq!(
-            series(&o, which).await,
+            series(&tenant_o, which).await,
             unique(&want_o),
             "C4 {which} as tenant-o"
         );
     }
 
     // C5: label names, the values of `zone` and of `__name__`, over A.
-    let a = [filter('A')];
-    let names = |t: Tenant| {
+    let filters = [filter('A')];
+    let names = |tenant: Tenant| {
         let engine = &engine;
-        let a = a.clone();
+        let filters = filters.clone();
         let window = fx.window();
         async move {
             (
                 engine
-                    .label_names(&t, &a, window, None)
+                    .label_names(&tenant, &filters, window, None)
                     .await
                     .expect("label names")
                     .0,
                 engine
-                    .label_values(&t, "zone", &a, window, None)
+                    .label_values(&tenant, "zone", &filters, window, None)
                     .await
                     .expect("zone values")
                     .0,
                 engine
-                    .label_values(&t, "__name__", &a, window, None)
+                    .label_values(&tenant, "__name__", &filters, window, None)
                     .await
                     .expect("name values")
                     .0,
@@ -612,7 +612,7 @@ async fn every_read_answers_its_own_tenant() {
         }
     };
     assert_eq!(
-        names(q.clone()).await,
+        names(tenant_q.clone()).await,
         (
             sorted(&["__name__", "job", "status"]),
             Vec::<String>::new(),
@@ -621,7 +621,7 @@ async fn every_read_answers_its_own_tenant() {
         "C5 as tenant-q"
     );
     assert_eq!(
-        names(o.clone()).await,
+        names(tenant_o.clone()).await,
         (
             sorted(&["__name__", "job", "status", "zone"]),
             sorted(&["o"]),
@@ -631,11 +631,11 @@ async fn every_read_answers_its_own_tenant() {
     );
 
     // C6: metadata.
-    let meta = |t: Tenant| {
+    let meta = |tenant: Tenant| {
         let engine = &engine;
         async move {
             let mut got: Vec<String> = engine
-                .metadata(&t, None, None, None)
+                .metadata(&tenant, None, None, None)
                 .await
                 .expect("metadata")
                 .into_iter()
@@ -646,12 +646,12 @@ async fn every_read_answers_its_own_tenant() {
         }
     };
     assert_eq!(
-        meta(q.clone()).await,
+        meta(tenant_q.clone()).await,
         sorted(&["m_x counter q help"]),
         "C6 as tenant-q"
     );
     assert_eq!(
-        meta(o.clone()).await,
+        meta(tenant_o.clone()).await,
         sorted(&["m_o gauge o only", "m_x counter o help"]),
         "C6 as tenant-o"
     );
@@ -697,9 +697,15 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
     skip_unless_live!();
     let fx = fixture(&pulsus_testkit::test_db("pulsus_read_it_tenants_t12")).await;
     let cache = fx.cache().await;
-    let (q, o) = (tenant("tenant-q"), tenant("tenant-o"));
-    cache.refresh_tenant(&q).await.expect("refresh tenant-q");
-    cache.refresh_tenant(&o).await.expect("refresh tenant-o");
+    let (tenant_q, tenant_o) = (tenant("tenant-q"), tenant("tenant-o"));
+    cache
+        .refresh_tenant(&tenant_q)
+        .await
+        .expect("refresh tenant-q");
+    cache
+        .refresh_tenant(&tenant_o)
+        .await
+        .expect("refresh tenant-o");
     let engine = fx.engine(&cache).await;
     let t0 = fx.t0;
 
@@ -716,12 +722,12 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
     ];
     let w1 = r#"m_x{job="api"}[10m]"#;
     assert_eq!(
-        query(&engine, &q, w1, &fx.at(9), t0).await,
+        query(&engine, &tenant_q, w1, &fx.at(9), t0).await,
         sorted(&w1_q),
         "W1 as tenant-q"
     );
     assert_eq!(
-        query(&engine, &o, w1, &fx.at(9), t0).await,
+        query(&engine, &tenant_o, w1, &fx.at(9), t0).await,
         sorted(&w1_o),
         "W1 as tenant-o"
     );
@@ -733,12 +739,12 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
     let mut w2_o = w1_o.to_vec();
     w2_o.push(r#"h_x{job="api",status="500"} 5:30/3"#);
     assert_eq!(
-        query(&engine, &q, w2, &fx.at(9), t0).await,
+        query(&engine, &tenant_q, w2, &fx.at(9), t0).await,
         sorted(&w2_q),
         "W2 as tenant-q"
     );
     assert_eq!(
-        query(&engine, &o, w2, &fx.at(9), t0).await,
+        query(&engine, &tenant_o, w2, &fx.at(9), t0).await,
         sorted(&w2_o),
         "W2 as tenant-o"
     );
@@ -753,7 +759,7 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
     };
     let marker = server_marker(&fx.admin).await;
     assert_eq!(
-        query(&engine, &q, w3, &w3_params, t0).await,
+        query(&engine, &tenant_q, w3, &w3_params, t0).await,
         sorted(&["{} 2:0.22666666666666668"]),
         "W3 as tenant-q"
     );
@@ -774,7 +780,7 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
         sample_reads[0]
     );
     assert_eq!(
-        query(&engine, &o, w3, &w3_params, t0).await,
+        query(&engine, &tenant_o, w3, &w3_params, t0).await,
         sorted(&["{} 2:0.15999999999999998 390s:0.06333333333333332"]),
         "W3 as tenant-o"
     );
@@ -788,12 +794,12 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
         peer_view: None,
     };
     assert_eq!(
-        query(&engine, &q, w4, &w4_params, t0).await,
+        query(&engine, &tenant_q, w4, &w4_params, t0).await,
         sorted(&["{} 1:3.0"]),
         "W4 as tenant-q"
     );
     assert_eq!(
-        query(&engine, &o, w4, &w4_params, t0).await,
+        query(&engine, &tenant_o, w4, &w4_params, t0).await,
         sorted(&["{} 1:2.0 7:1.0"]),
         "W4 as tenant-o"
     );
@@ -812,7 +818,7 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
             .collect()
     };
     assert_eq!(
-        groups(query(&engine, &q, w6, &w3_params, t0).await),
+        groups(query(&engine, &tenant_q, w6, &w3_params, t0).await),
         sorted(&[
             r#"{status="200"}"#,
             r#"{status="404"}"#,
@@ -828,19 +834,19 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
         .collect();
     assert_eq!(sample_reads.len(), 1, "W6 is pushed: {sample_reads:#?}");
     assert_eq!(
-        groups(query(&engine, &o, w6, &w3_params, t0).await),
+        groups(query(&engine, &tenant_o, w6, &w3_params, t0).await),
         sorted(&[r#"{status="500"}"#]),
         "W6 as tenant-o"
     );
 
     // W5: the cache's IDs, a histogram fetch.
     assert_eq!(
-        query(&engine, &q, "h_x[10m]", &fx.at(9), t0).await,
+        query(&engine, &tenant_q, "h_x[10m]", &fx.at(9), t0).await,
         sorted(&[r#"h_x{job="api",status="500"} 0:10/1 1:20/2"#]),
         "W5 as tenant-q"
     );
     assert_eq!(
-        query(&engine, &o, "h_x[10m]", &fx.at(9), t0).await,
+        query(&engine, &tenant_o, "h_x[10m]", &fx.at(9), t0).await,
         sorted(&[r#"h_x{job="api",status="500"} 5:30/3"#]),
         "W5 as tenant-o"
     );

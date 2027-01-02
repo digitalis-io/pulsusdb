@@ -357,8 +357,8 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
         .await
         .expect("run probe under query_id");
     // Drain (the probe returns metric names; we only care that it executed).
-    while let Some(r) = stream.next().await {
-        drop(r.expect("decode probe row"));
+    while let Some(row) = stream.next().await {
+        drop(row.expect("decode probe row"));
     }
     drop(stream);
     settle_query_log(&[&client], &format!("query_id = '{query_id}'"), 1).await;
@@ -372,8 +372,8 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
         .await
         .expect("query_log read");
     let mut read_rows = None;
-    while let Some(r) = log_stream.next().await {
-        read_rows = Some(r.expect("decode query_log row").read_rows);
+    while let Some(row) = log_stream.next().await {
+        read_rows = Some(row.expect("decode query_log row").read_rows);
     }
     eprintln!(
         "recorded (not gated, issue #25 for scale): degraded discovery probe read_rows={:?}",

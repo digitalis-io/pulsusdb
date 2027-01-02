@@ -269,10 +269,10 @@ pub async fn levels_attempt(
         Ok(Levels {
             levels: names
                 .into_iter()
-                .map(|r| Level {
-                    res_ms: i64::from(r.res_ms),
-                    table: format!("{}{suffix}", r.name),
-                    from_ms: r.from_ms,
+                .map(|range| Level {
+                    res_ms: i64::from(range.res_ms),
+                    table: format!("{}{suffix}", range.name),
+                    from_ms: range.from_ms,
                 })
                 .collect(),
             shards,
@@ -1595,9 +1595,9 @@ mod tests {
         Levels {
             levels: secs
                 .iter()
-                .map(|s| Level {
-                    res_ms: s * 1000,
-                    table: format!("metric_samples_{s}s"),
+                .map(|seconds| Level {
+                    res_ms: seconds * 1000,
+                    table: format!("metric_samples_{seconds}s"),
                     from_ms: 0,
                 })
                 .collect(),
@@ -1624,9 +1624,9 @@ mod tests {
             levels: pulsus_schema::DEFAULT_ROLLUP_LEVELS
                 .iter()
                 .zip(pulsus_schema::DEFAULT_ROLLUP_RANGES)
-                .map(|(&s, &from)| Level {
-                    res_ms: i64::from(s) * 1000,
-                    table: format!("metric_samples_{s}s"),
+                .map(|(&seconds, &from)| Level {
+                    res_ms: i64::from(seconds) * 1000,
+                    table: format!("metric_samples_{seconds}s"),
                     from_ms: u64::from(from) * 1000,
                 })
                 .collect(),
