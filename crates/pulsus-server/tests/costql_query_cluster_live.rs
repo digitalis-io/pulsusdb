@@ -432,6 +432,16 @@ async fn every_server_gives_the_same_tags() {
     // The pickers.
     store_beside(database, clients[0]).await;
     copied(&cluster, LINES, &cluster.node_c).await;
+    // A metric, on one shard alone.
+    for sql in [
+        "metric_series (org_id, day, fingerprint, metric_name, hours) \
+         VALUES ('t1', '2026-11-10', 1, 'up', 16777215), ('t2', '2026-11-10', 1, 'up', 16777215)",
+        "metric_labels (org_id, metric_name, fingerprint, labels) \
+         VALUES ('t1', 'up', 1, '{\"job\":\"api\"}'), ('t2', 'up', 1, '{\"job\":\"api\"}')",
+    ] {
+        run(clients[1], &format!("INSERT INTO {database}.{sql}")).await;
+    }
+    let of_both = r#"{__name__=~"costql:effective|up",job="api"}"#;
     let all_clients = cluster.nodes().map(|node| &node.client);
     let mut requests = Vec::new();
     for server in &servers {
@@ -445,7 +455,12 @@ async fn every_server_gives_the_same_tags() {
         ] {
             wait_for_source(server.port, tenant).await;
             for (route, matches, data, statements) in [
-                ("label/__name__/values", &[][..], NAMES.to_owned(), 0),
+                (
+                    "label/__name__/values",
+                    &[][..],
+                    NAMES.replace(']', r#","up"]"#),
+                    0,
+                ),
                 ("labels", &[OF_EFFECTIVE], labels_with(keys), 1),
                 (
                     "label/team/values",
@@ -464,6 +479,13 @@ async fn every_server_gives_the_same_tags() {
                     &[OF_EFFECTIVE, "costql:invoice"],
                     r#"["AWS","Google Cloud"]"#.to_owned(),
                     2,
+                ),
+                ("labels", &[of_both], labels_with(&["job"]), 1),
+                (
+                    "series",
+                    &[of_both],
+                    r#"[{"__name__":"up","job":"api"}]"#.to_owned(),
+                    1,
                 ),
             ] {
                 let path = in_november(route, matches);
