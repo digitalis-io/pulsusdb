@@ -185,9 +185,11 @@ costql_query_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=191
 # what may follow what, every fault in full, a stop at each step, and the
 # places it shares with bills.
 carbonql_publish_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test carbonql_publish_live
-# Issue #1147: what the clouds emitted, asked through PromQL; and the answers
-# that depend on the day on which they are asked.
+# Issues #1147 and #1148: what the clouds emitted, asked through PromQL; which
+# accounts are missing and why; and the answers that depend on the day on which
+# they are asked.
 carbonql_query_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test carbonql_query_live
+carbonql_reads_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test carbonql_reads_live
 carbonql_clock_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --bin pulsusdb carbonql_clock_tests
 # Every test of a suite divided into parts runs in exactly one job.
 suite_parts	pool	all		ci/checks/suite_parts.sh

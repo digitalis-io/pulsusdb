@@ -1,6 +1,7 @@
 //! The way through a part: gunzipped, a line in memory at a time, each
 //! checked, made into what is stored, and handed on.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 
@@ -47,43 +48,55 @@ pub struct Plan {
     pub stores_lines: bool,
 }
 
-/// The first and the last key of a part; two empty ones when it has a fault.
-pub type Ends = (Key, Key);
+/// A project or an account inside a billing account: its ID and its number, of
+/// which one is empty.
+pub type Project = (String, String);
+
+/// What is kept of a part: its first and its last key, and the projects that
+/// its rows name, each once and in order. All are empty when it has a fault.
+pub type Summary = (Key, Key, Vec<Project>);
+
+/// The projects of several parts, each once and in order.
+pub(crate) fn sub_accounts<'a>(parts: impl Iterator<Item = &'a Summary>) -> Vec<Project> {
+    let projects: BTreeSet<&Project> = parts.flat_map(|(_, _, projects)| projects).collect();
+    projects.into_iter().cloned().collect()
+}
 
 /// Reads a part to its end, or to where it can be read no further.
 pub fn read_part(
     file: File,
     plan: &Plan,
     sink: &mut impl LineSink,
-) -> Result<PartRead<Ends>, SinkError> {
+) -> Result<PartRead<Summary>, SinkError> {
     let mut part = Part {
         plan,
         faults: Faults::default(),
         row_count: 0,
         ends: None,
+        sub_accounts: BTreeSet::new(),
         insert: Insert::default(),
         encoded: Vec::new(),
     };
     part.read(&mut Lines::of(file), sink)?;
     Ok(PartRead {
         row_count: part.row_count,
-        summary: part
-            .ends
-            .filter(|_| part.faults.is_empty())
-            .unwrap_or_default(),
+        summary: match part.ends.filter(|_| part.faults.is_empty()) {
+            Some((first, last)) => (first, last, part.sub_accounts.into_iter().collect()),
+            None => Summary::default(),
+        },
         faults: part.faults,
     })
 }
 
-/// What is wrong between the parts of a delivery, whose `ends` are in order:
+/// What is wrong between the parts of a delivery, which are in order:
 /// each has to begin above the last row of the one before it. `names` are the
 /// fields of the key.
 pub(crate) fn between_parts(
     delivery: &Delivery<CarbonQl>,
     names: &[String],
-    ends: &[&Ends],
+    parts: &[&Summary],
 ) -> Vec<StoredFault> {
-    let pairs = ends.windows(2).zip(2..);
+    let pairs = parts.windows(2).zip(2..);
     let faults = pairs.filter_map(|(pair, part)| {
         let (column, check) = fault_after(names, &pair[0].1, &pair[1].0)?;
         let first = delivery.rows_of(part)?.first;
@@ -136,7 +149,9 @@ struct Part<'a> {
     faults: Faults,
     row_count: u64,
     /// The first key, and that of the row before.
-    ends: Option<Ends>,
+    ends: Option<(Key, Key)>,
+    /// Those that the rows name.
+    sub_accounts: BTreeSet<Project>,
     insert: Insert,
     /// The row that is being written.
     encoded: Vec<u8>,
@@ -284,7 +299,7 @@ mod tests {
         }
     }
 
-    fn read(file: &[u8], plan: &Plan) -> (PartRead<Ends>, Taken) {
+    fn read(file: &[u8], plan: &Plan) -> (PartRead<Summary>, Taken) {
         let mut taken = Taken::default();
         let read = read_part(file_of(file), plan, &mut taken);
         (read.expect("the sink takes everything"), taken)
@@ -321,6 +336,10 @@ mod tests {
             Some("europe-west1"),
         ]);
 
+        let projects: Vec<Project> = ["data", "shop"]
+            .map(|id| (id.to_owned(), String::new()))
+            .to_vec();
+
         let (head, tail) = text.as_bytes().split_at(700);
         let in_two = [zipped(head), zipped(tail)].concat();
         let without_end = zipped(text.trim_end().as_bytes());
@@ -332,7 +351,8 @@ mod tests {
             let (read, taken) = read(file, &plan_1());
             assert!(read.faults.is_empty(), "{ctx}: {:?}", read.faults);
             assert_eq!(read.row_count, 3, "{ctx}");
-            assert_eq!(read.summary, (first.clone(), last.clone()), "{ctx}");
+            let summary = (first.clone(), last.clone(), projects.clone());
+            assert_eq!(read.summary, summary, "{ctx}");
             assert_eq!(hash_of(&taken.digests), HASH_1, "{ctx}");
             assert!(taken.bytes > 0, "{ctx}");
         }
@@ -417,8 +437,8 @@ mod tests {
         let names = plan_1().row_key;
         let between = |second: &Key| {
             let parts = [
-                (first.clone(), last.clone()),
-                (second.clone(), last.clone()),
+                (first.clone(), last.clone(), Vec::new()),
+                (second.clone(), last.clone(), Vec::new()),
             ];
             between_parts(&delivery, &names, &[&parts[0], &parts[1]])
         };
@@ -431,7 +451,7 @@ mod tests {
 
         // A part with a fault has no keys to compare.
         let (faulty, _) = read(&file, &plan);
-        assert_eq!(faulty.summary, Ends::default());
+        assert_eq!(faulty.summary, Summary::default());
     }
 
     /// The scope of a row is known where its value is not.

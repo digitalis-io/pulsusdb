@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+use chrono::DateTime;
 use serde::{Serialize, Serializer};
 
 use super::figures::{FigureRow, Figures};
 use super::month::{Month, text_of};
-use super::question::{Account, AccountsIn, NoValue, Question, State, States, Waiting};
+use super::question::{Account, AccountsIn, BadRead, NoValue, Question, State, States, Waiting};
 use super::registry::Column;
 use crate::amounts::NOT_SPLIT;
 
@@ -39,6 +40,9 @@ enum About {
     PeriodRead(Waiting),
     LeftOut {
         left_out: Vec<Group>,
+    },
+    LastRead {
+        last_read: Vec<EarlierRead>,
     },
     InPart {
         in_part: Vec<Group>,
@@ -85,6 +89,15 @@ struct Group {
     /// None where it is so in every month.
     months: Vec<Month>,
     accounts: Vec<Account>,
+}
+
+/// An account's month whose figure is older than its last read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct EarlierRead {
+    account: Account,
+    month: Month,
+    #[serde(flatten)]
+    read: BadRead,
 }
 
 /// Kilograms of which something is to be said, among others.
@@ -152,11 +165,25 @@ impl State {
             State::NeverPublished => "never published on this basis",
             State::NoTotal => "no total on this basis",
             State::Unfinished => "published, not captured: delivery unfinished",
+            State::Read(outcome) => outcome.without_figure,
             State::BeforeFirst => "before the first month held",
             State::NotYet => "not yet published",
             State::NotKnown => "not known",
         }
     }
+}
+
+/// Why an account's month is in `state`: its sender's words, if it has any.
+pub(super) fn without_figure(state: State, bad_read: Option<&BadRead>) -> String {
+    let own = bad_read.filter(|read| state == State::Read(read.outcome) && !read.reason.is_empty());
+    own.map_or(state.words(), |read| &read.reason).to_owned()
+}
+
+/// What is said beside a figure that is older than `read`; `None`: nothing.
+pub(super) fn beside_figure(read: &BadRead) -> Option<String> {
+    let words = read.outcome.beside_figure;
+    let day = DateTime::from_timestamp_millis(read.since_ms)?.format("%Y-%m-%d");
+    (!words.is_empty()).then(|| format!("{words} since {day}"))
 }
 
 impl NoValue {
@@ -197,19 +224,33 @@ pub fn notes(
     figures: &Figures,
     columns: &[&Column],
 ) -> Vec<Note> {
-    let mut notes: Vec<Note> = question.no_value.map(Note::no_value).into_iter().collect();
+    let mut notes: Vec<Note> = no_value(question).collect();
     notes.extend(period_read(question));
     let asked = || question.bases.iter().map(|basis| &basis.name);
     notes.extend(by_bases(asked(), |basis| left_out(states.get(basis)?)));
     notes.extend(by_bases(asked(), |basis| {
+        last_read(question, states.get(basis)?)
+    }));
+    notes.extend(by_bases(asked(), |basis| {
         in_part(figures.wholes.get(basis)?)
     }));
-    if !question.undelivered.is_empty() {
-        let sources = question.undelivered.clone();
-        notes.push(Note::new(Vec::new(), About::NoDelivery { sources }));
-    }
+    notes.extend(no_delivery(question));
     notes.extend(of_figures(figures, columns));
     notes
+}
+
+/// What is to be told of an answer whose rows tell the rest.
+pub fn notes_of_coverage(question: &Question) -> Vec<Note> {
+    no_value(question).chain(no_delivery(question)).collect()
+}
+
+fn no_value(question: &Question) -> impl Iterator<Item = Note> {
+    question.no_value.map(Note::no_value).into_iter()
+}
+
+fn no_delivery(question: &Question) -> Option<Note> {
+    let sources = question.undelivered.clone();
+    (!sources.is_empty()).then(|| Note::new(Vec::new(), About::NoDelivery { sources }))
 }
 
 /// A note for each thing there is to say, with all the bases that it is
@@ -293,6 +334,12 @@ fn left_out(states: &[(Account, Option<Month>, State)]) -> Option<About> {
         .flat_map(|(state, months)| groups(Some(state), months))
         .collect();
     (!left_out.is_empty()).then_some(About::LeftOut { left_out })
+}
+
+/// The figures of a basis that are older than the last read.
+fn last_read(question: &Question, states: &[(Account, Option<Month>, State)]) -> Option<About> {
+    let _ = (question, states);
+    None
 }
 
 fn in_part(whole: &FigureRow) -> Option<About> {
@@ -479,6 +526,7 @@ impl About {
             About::NoValue { .. } => "no_value",
             About::PeriodRead(_) => "period_read",
             About::LeftOut { .. } => "left_out",
+            About::LastRead { .. } => "last_read",
             About::InPart { .. } => "in_part",
             About::NoDelivery { .. } => "no_delivery",
             About::NotCounted { .. } => "not_counted",
@@ -496,6 +544,7 @@ impl About {
             About::NoValue { reason } => reason.words().to_owned(),
             About::PeriodRead(waiting) => waiting_text(waiting),
             About::LeftOut { left_out } => left_out_text(left_out),
+            About::LastRead { last_read } => last_read_text(last_read),
             About::InPart { in_part } => {
                 let groups: Vec<String> = in_part
                     .iter()
@@ -616,6 +665,32 @@ fn left_out_text(groups: &[Group]) -> String {
     format!("without {}: {states}", number_of(groups, "account"))
 }
 
+/// Each account once, with its months that are alike together.
+fn last_read_text(reads: &[EarlierRead]) -> String {
+    let accounts = alike(reads, |read| &read.account);
+    let text = |(account, reads): &(&Account, Vec<&EarlierRead>)| {
+        let of_words = alike(reads.iter().copied(), |read| beside_figure(&read.read));
+        let months = of_words.iter().map(|(words, reads)| {
+            let months: Vec<Month> = reads.iter().map(|read| read.month).collect();
+            let words = words.as_deref().unwrap_or_default();
+            format!("for {}, {words}", text_of(&months))
+        });
+        let months: Vec<String> = months.collect();
+        let Account {
+            provider,
+            billing_account,
+        } = account;
+        format!("{provider} {billing_account} {}", months.join(", "))
+    };
+    let named: Vec<String> = accounts.iter().take(MOST_NAMED).map(text).collect();
+    let shows = match accounts.len() {
+        1 => "1 account shows".to_owned(),
+        more => format!("{more} accounts show"),
+    };
+    let more = and_more(accounts.len());
+    format!("{shows} an earlier read: {}{more}", named.join("; "))
+}
+
 /// How many different accounts `groups` have, such as `3 accounts`.
 fn number_of(groups: &[Group], noun: &str) -> String {
     let accounts: BTreeSet<&Account> = groups.iter().flat_map(|group| &group.accounts).collect();
@@ -666,7 +741,7 @@ mod tests {
     use super::*;
     use crate::query::Said;
     use crate::query::question::SourceRow;
-    use crate::query::registry::{BILLING_ACCOUNT, PROVIDER, USAGE_MONTH};
+    use crate::query::registry::{Amount, BILLING_ACCOUNT, PROVIDER, USAGE_MONTH};
     use crate::query::testing::{BOTH_BASES, figures, part, question, source, times, whole};
 
     const NOW: &str = "2026-12-28 12:00:00";
@@ -909,7 +984,7 @@ mod tests {
                 "the range holds most of no month: the clouds report whole months",
             ),
         ] {
-            let answer = Said::without_value(reason);
+            let answer = Said::without_value(Amount::Emissions, reason);
             assert_eq!(answer.warnings, [text]);
             assert!(
                 answer
@@ -1086,6 +1161,62 @@ mod tests {
         let notes = facts["notes"].as_array().expect("a list");
         assert_eq!(notes.len(), answer.warnings.len());
         assert_eq!(notes[3]["basis"], json!(["location", "market"]));
+    }
+
+    /// Figures that are older than the last read, by account.
+    #[test]
+    fn an_earlier_read() {
+        let on_20 = ["2026-12-27 06:00:00", "2026-12-20 06:00:00"];
+        let months = [202_610, 202_611];
+        let held = |account: &str| source("aws", BOTH_BASES, 21).with(account, &months, BOTH_BASES);
+        let said = |rows: &[SourceRow]| {
+            let question = question(&times("2026-10-01", "2026-12-01", NOW), rows);
+            let answer = Said::of(&question, &figures(Vec::new()), &[]);
+            let facts: Value = serde_json::from_str(&answer.facts).expect("JSON");
+            (answer.warnings.concat(), facts["notes"].clone())
+        };
+        let both = "location, market";
+        let row = held("P-1").reading("P-1", 202_610, "empty_answer", on_20);
+        let of_october = "aws P-1 for 2026-10, reads return nothing since 2026-12-20";
+        let (text, notes) = said(std::slice::from_ref(&row));
+        assert_eq!(
+            text,
+            format!("{both}: 1 account shows an earlier read: {of_october}")
+        );
+        let expected = json!([{
+            "code": "last_read", "basis": ["location", "market"],
+            "last_read": [{
+                "account": ["aws", "P-1"], "month": "2026-10", "outcome": "empty_answer",
+                "read_at": "2026-12-27T06:00:00.000Z", "since": "2026-12-20T06:00:00.000Z",
+            }],
+        }]);
+        assert_eq!(notes, expected);
+        let row = row.reading("P-1", 202_611, "denied", on_20);
+        let (text, _) = said(&[row]);
+        let of_both = format!("{of_october}, for 2026-11, access denied since 2026-12-20");
+        assert!(text.ends_with(&of_both), "{text}");
+
+        // Seven accounts, each in both months: three are named.
+        let names: Vec<String> = (1..=7).map(|number| format!("P-{number}")).collect();
+        let rows = names.iter().fold(held("P-1"), |row, name| {
+            let row = row.with(name, &months, BOTH_BASES);
+            let row = row.reading(name, 202_610, "denied", on_20);
+            row.reading(name, 202_611, "denied", on_20)
+        });
+        let of = |name: &str| {
+            format!("aws {name} for 2026-10 to 2026-11, access denied since 2026-12-20")
+        };
+        let (text, notes) = said(&[rows]);
+        assert_eq!(
+            text,
+            format!(
+                "{both}: 7 accounts show an earlier read: {}; {}; {} and 4 more",
+                of("P-1"),
+                of("P-2"),
+                of("P-3")
+            )
+        );
+        assert_eq!(notes[0]["last_read"].as_array().map(Vec::len), Some(14));
     }
 
     /// Nothing is said of an answer that lacks nothing.

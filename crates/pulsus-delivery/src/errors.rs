@@ -19,6 +19,8 @@ pub enum DeliveryError {
     Refused(#[from] Refusal),
     #[error("no source {0}")]
     NoSource(String),
+    #[error("{0} has no manifest")]
+    NoManifest(String),
     /// The ID is registered with other content: `source <id>`, `manifest <n>`.
     #[error("{0} is registered with other content")]
     OtherContent(String),
@@ -110,7 +112,9 @@ impl DeliveryError {
 
     pub fn answer(&self) -> ErrorAnswer {
         let (code, status, error_type) = match self {
-            DeliveryError::Tenant(_) | DeliveryError::Refused(_) => (None, 400, "bad_data"),
+            DeliveryError::Tenant(_) | DeliveryError::Refused(_) | DeliveryError::NoManifest(_) => {
+                (None, 400, "bad_data")
+            }
             DeliveryError::BodyTooLarge | DeliveryError::PartTooLarge(_) => (None, 413, "bad_data"),
             DeliveryError::NoSource(_) | DeliveryError::NoImport(_) => (None, 404, "not_found"),
             DeliveryError::OtherContent(_) | DeliveryError::OtherPart(_) => {

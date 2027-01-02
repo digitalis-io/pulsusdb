@@ -1,6 +1,8 @@
 //! Issue #1146: emissions on two shards of three servers **A**, **B** and
 //! **C**, one of which lacks their rows.
 //!
+//! And issue #1148: a record of a read that one server has not copied yet.
+//!
 //! Gated by `PULSUS_TEST_CLICKHOUSE=1`; the servers are reached the way
 //! `read_cache_cluster_live.rs` reaches them.
 
@@ -12,8 +14,10 @@ mod costql;
 mod costql_bills;
 #[path = "support/costql_cluster.rs"]
 mod costql_cluster;
+#[path = "support/costql_query.rs"]
+mod costql_query;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_clickhouse::ChClient;
@@ -25,6 +29,7 @@ use carbonql::{
 use costql::{Sender, Server, texts};
 use costql_bills::{Bill, IN_NOVEMBER, Reports, now_ms, put_step};
 use costql_cluster::{CLUSTER, Cluster, TENANT, copied};
+use costql_query::{DECEMBER, Times, get, path};
 
 const ROWS: &str = "carbon_rows";
 const ROWS_OF_ALL: &str = "carbon_rows_dist";
@@ -252,4 +257,59 @@ async fn a_bill_under_the_same_id(setting: &Setting<'_>) {
         };
         assert_eq!(reports.billed(TENANT, IN_NOVEMBER).await, "GBP 100 1");
     }
+}
+
+/// T10: C does not copy the publications for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_is_copied() {
+    skip_unless_live!();
+    const PUBLICATIONS: &str = "carbon_publications";
+    let port_a = 31_543;
+    let port_c = 31_544;
+    let database = pulsus_testkit::test_db("pulsus_carbonql_cluster_it_reads");
+    let cluster = Cluster::with_carbon_tables(database).await;
+    let [on_a, _on_c] = [(port_a, &cluster.node_a), (port_c, &cluster.node_c)]
+        .map(|(port, node)| cluster.spawn_at(port, &node.address(), &[("PULSUS_MODE", "all")]));
+    let sender = on_a.emissions();
+    for tenant in [TENANT, "t2"] {
+        with_source(sender, tenant, "gcp-main");
+    }
+    let record =
+        r#"{"scope":["GB-1","2026-11"],"outcome":"denied","read_at":"2026-12-20T06:00:00Z"}"#;
+    let send = || {
+        sender.ask(
+            TENANT,
+            "POST",
+            "/api/v1/carbon/sources/gcp-main/reads",
+            record,
+        )
+    };
+    // Of this tenant on each PulsusDB, and of the other on A.
+    let is_told = |port: u16, tenant: &str| {
+        let query = "sum by (state) (sum_over_time(carbonql:coverage[30d]))";
+        let reply = get(port, tenant, &path(query, Times::At(DECEMBER)));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        reply.body.contains(r#""state":"denied""#)
+    };
+    cluster.copying(PUBLICATIONS, &cluster.node_c, "STOP").await;
+    let began = Instant::now();
+    let reply = send();
+    let took = began.elapsed();
+    assert_eq!(reply.status, 503, "{}", reply.body);
+    let (least, most) = (Duration::from_secs(9), Duration::from_secs(20));
+    assert!(took > least && took < most, "{took:?}");
+    for (port, tenant, expected) in [
+        (port_a, TENANT, true),
+        (port_c, TENANT, true),
+        (port_a, "t2", false),
+    ] {
+        assert_eq!(is_told(port, tenant), expected, "{port}, {tenant}");
+    }
+    cluster
+        .copying(PUBLICATIONS, &cluster.node_c, "START")
+        .await;
+    copied(&cluster, PUBLICATIONS, &cluster.node_c).await;
+    let reply = send();
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(is_told(port_a, TENANT));
 }

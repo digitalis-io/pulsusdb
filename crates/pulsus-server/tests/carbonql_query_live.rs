@@ -490,7 +490,7 @@ async fn published_while_asked() {
         assert_eq!(held, kilograms(["420", "147"]), "{tenant}");
         assert_eq!(asked(tenant), kilograms(["400", "135"]), "{tenant}");
     }
-    for statement in ["read carbon_imports", SECOND] {
+    for statement in ["read carbon_publications", SECOND] {
         proxy.lay_on_every(statement, Fault::LoseInsert);
         assert_lost(&get(port, "t1", &query));
         proxy.lift(statement);
@@ -649,6 +649,7 @@ async fn names_beside_metrics() {
         ("{tenant:String}", "'t1'"),
         ("{first:Date}", "toDate('2026-11-01')"),
         ("{last:Date}", "toDate('2026-11-01')"),
+        ("{by_sub_account:Bool}", "false"),
     ]
     .iter()
     .fold(statement.to_owned(), |text, (name, value)| {

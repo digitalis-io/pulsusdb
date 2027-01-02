@@ -24,4 +24,5 @@ mod spool;
 mod store;
 
 pub use checking::{Checks, Committed};
+pub use publishing::{Decision, Try};
 pub use receive::{ArrivingPart, Destination, Intake, Limits};

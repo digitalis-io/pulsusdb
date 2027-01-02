@@ -9,6 +9,7 @@ use super::month::Month;
 use super::question::{Chosen, Times};
 use super::registry::Column;
 use crate::kind::CarbonQl;
+use crate::outcomes::ORDER_OF_READS;
 
 /// Where emissions are stored, and the most that is answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,29 +45,49 @@ pub struct Asking<'a> {
     pub tables: &'a CarbonTables,
 }
 
-/// One row a source: its newest manifest, its deliveries that count, and the
-/// imports it began. Servers that are behind do no harm, as every other one
-/// is asked too.
+/// One row a source: its newest manifest, its deliveries that count, the
+/// imports it began, the accounts of which it ever said that a read went
+/// wrong, and the last read of each account's month, where that went wrong.
+/// Servers that are behind do no harm, as every other one is asked too.
 const DELIVERIES_FOUND: &str = "\
-SELECT source_id, manifest, published, begun
+SELECT source_id, manifest, published, begun, reported, reads
 FROM (SELECT source_id, argMax(content, mapping_version) AS manifest
  FROM {all_servers:carbon_manifests} WHERE tenant_id = {tenant:String} GROUP BY source_id) AS manifests
 LEFT JOIN (
-SELECT source_id, groupArray((provider, billing_account_id, first_month, all_bases, months)) AS published
+SELECT source_id, groupArray((provider, billing_account_id, first_month, all_bases, months, named)) AS published
 FROM (SELECT any(source_id) AS source_id, provider, billing_account_id, toYYYYMM(min(usage_month)) AS first_month, groupUniqArrayArray(newest.2) AS all_bases,
-  groupArrayIf((toYYYYMM(usage_month), newest.1, newest.2), usage_month BETWEEN {first:Date} AND {last:Date}) AS months
- FROM (SELECT any(source_id) AS source_id, provider, billing_account_id, usage_month, argMax((epoch, bases), epoch) AS newest
+  groupArrayIf((toYYYYMM(usage_month), newest.1, newest.2, newest.3), usage_month BETWEEN {first:Date} AND {last:Date}) AS months,
+  arraySort(groupUniqArrayArray(newest.3)) AS named
+ FROM (SELECT any(source_id) AS source_id, provider, billing_account_id, usage_month, argMax((epoch, bases, if({by_sub_account:Bool}, sub_accounts, [])), epoch) AS newest
   FROM {all_servers:carbon_publications}
-  WHERE tenant_id = {tenant:String} AND usage_month > '1970-01-01'
+  WHERE tenant_id = {tenant:String} AND outcome != ''
   GROUP BY provider, billing_account_id, usage_month)
  GROUP BY provider, billing_account_id)
 GROUP BY source_id) AS publications USING (source_id)
 LEFT JOIN (
-WITH toUInt32(replaceOne(JSONExtractString(content, 'scope', 2), '-', '')) AS month
-SELECT source_id, groupUniqArray((JSONExtractString(content, 'scope', 1), if(month BETWEEN toYYYYMM({first:Date}) AND toYYYYMM({last:Date}), month, 0))) AS begun
-FROM {all_servers:carbon_imports}
-WHERE tenant_id = {tenant:String} AND NOT validate_only AND quarantine_reason = ''
+SELECT source_id, groupArray((account, month, read_at)) AS begun
+FROM (WITH toUInt32(replaceOne(JSONExtractString(content, 'scope', 2), '-', '')) AS named_month
+ SELECT source_id, JSONExtractString(content, 'scope', 1) AS account, if(named_month BETWEEN toYYYYMM({first:Date}) AND toYYYYMM({last:Date}), named_month, 0) AS month,
+  toUnixTimestamp64Milli(max(parseDateTime64BestEffortOrZero(JSONExtractString(content, 'read_at'), 3, 'UTC'))) AS read_at
+ FROM {all_servers:carbon_imports}
+ WHERE tenant_id = {tenant:String} AND NOT validate_only AND quarantine_reason = ''
+ GROUP BY source_id, account, month)
 GROUP BY source_id) AS imports USING (source_id)
+LEFT JOIN (
+SELECT source_id, groupUniqArray((provider, billing_account_id)) AS reported
+FROM {all_servers:carbon_publications}
+WHERE tenant_id = {tenant:String} AND outcome NOT IN ('', 'delivered', 'unchanged')
+GROUP BY source_id) AS reports USING (source_id)
+LEFT JOIN (
+SELECT last_read.6 AS source_id, groupArray((provider, billing_account_id, month, last_read.4, last_read.5, toUnixTimestamp64Milli(last_read.1), toUnixTimestamp64Milli(since))) AS reads
+FROM (SELECT provider, billing_account_id, toYYYYMM(usage_month) AS month,
+  arraySort(groupUniqArray(({order_of_reads}, outcome, reason, source_id))) AS seen,
+  seen[-1] AS last_read, seen[arrayLastIndex(one -> one.4 != last_read.4, seen) + 1].1 AS since
+ FROM {all_servers:carbon_publications}
+ WHERE tenant_id = {tenant:String} AND outcome != '' AND usage_month BETWEEN {first:Date} AND {last:Date}
+ GROUP BY provider, billing_account_id, month)
+WHERE NOT last_read.2
+GROUP BY source_id) AS records USING (source_id)
 ORDER BY source_id
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0";
 
@@ -128,15 +149,18 @@ GROUP BY whole, basis, labels
 HAVING whole = 1 OR sum(figures) > 0
 LIMIT {row_limit:UInt64}";
 
-/// Who has delivered what.
-pub fn deliveries_found(times: &Times, asking: &Asking<'_>) -> Statement {
+/// Who has delivered what, with the sub-accounts that the deliveries name if
+/// the question is `by_sub_account`.
+pub fn deliveries_found(times: &Times, by_sub_account: bool, asking: &Asking<'_>) -> Statement {
     let (first, last) = times.bounds();
+    let text = DELIVERIES_FOUND.replace("{order_of_reads}", ORDER_OF_READS);
     Statement {
-        sql: asking.tables.catalogue().render(DELIVERIES_FOUND),
+        sql: asking.tables.catalogue().render(&text),
         parameters: vec![
             ("tenant".to_owned(), asking.tenant.to_owned()),
             ("first".to_owned(), first.date()),
             ("last".to_owned(), last.date()),
+            ("by_sub_account".to_owned(), by_sub_account.to_string()),
         ],
     }
 }
@@ -245,18 +269,20 @@ mod tests {
         let (single, cluster) = (single(), cluster());
         let of = |tables| Asking { tenant, tables };
         let times = of_year();
-        let found = deliveries_found(&times, &of(&single));
+        let found = deliveries_found(&times, false, &of(&single));
         assert_eq!(found.sql, FOUND.trim_end());
         assert_eq!(
             sent(&found.parameters),
             [
                 ("tenant", tenant),
                 ("first", "2026-10-01"),
-                ("last", "2026-11-01")
+                ("last", "2026-11-01"),
+                ("by_sub_account", "false"),
             ]
         );
-        let found = deliveries_found(&times, &of(&cluster));
+        let found = deliveries_found(&times, true, &of(&cluster));
         assert_eq!(found.sql, on_cluster(FOUND.trim_end()));
+        assert_eq!(found.parameters[3].1, "true");
 
         // The epochs are 202610 and 202611, and market has the first alone.
         let row = source("gcp", BOTH_BASES, 21)

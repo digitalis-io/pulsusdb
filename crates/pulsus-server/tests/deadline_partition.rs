@@ -93,13 +93,19 @@ const PUSH_PATHS: &[&str] = &[
 ];
 
 /// The languages by which a source delivers (issues #1043, #1146): the name
-/// of each, what its paths begin with, and the file that mounts them.
-const DELIVERY_LANGUAGES: [(&str, &str, &str); 2] = [
-    ("CostQL", "/api/v1/cost", "costql_api/mod.rs"),
-    ("CarbonQL", "/api/v1/carbon", "carbonql_api.rs"),
+/// of each, what its paths begin with, the file that mounts them, and the rest
+/// of each path with a deadline that it has beside [`DELIVERY_PATHS`].
+const DELIVERY_LANGUAGES: [(&str, &str, &str, &[&str]); 2] = [
+    ("CostQL", "/api/v1/cost", "costql_api/mod.rs", &[]),
+    (
+        "CarbonQL",
+        "/api/v1/carbon",
+        "carbonql_api.rs",
+        &["/sources/{source_id}/held", "/sources/{source_id}/reads"],
+    ),
 ];
 
-/// The rest of each such path with a deadline, which answers it as the PromQL
+/// The rest of each path with a deadline that every such language has, which answers it as the PromQL
 /// paths do.
 const DELIVERY_PATHS: [&str; 6] = [
     "/sources",
@@ -114,6 +120,11 @@ const DELIVERY_PATHS: [&str; 6] = [
 /// that to arrive. It stands outside the deadline layer, whose class for it
 /// is therefore never asked.
 const DELIVERY_PATH_WITHOUT_DEADLINE: &str = "/imports/{import_id}/parts/{part}";
+
+/// The paths with a deadline of the language whose paths begin with `prefix`.
+fn with_deadline(prefix: &str, own: &[&str]) -> BTreeSet<String> {
+    of_language(prefix, &[&DELIVERY_PATHS, own].concat())
+}
 
 /// The paths `rest` of the language whose paths begin with `prefix`.
 fn of_language(prefix: &str, rest: &[&str]) -> BTreeSet<String> {
@@ -173,8 +184,8 @@ fn the_push_paths_are_exactly_the_mounted_ingest_routes() {
 /// the router inside the deadline has those with one.
 #[test]
 fn the_delivery_paths_are_exactly_the_mounted_delivery_routes() {
-    for (language, prefix, file) in DELIVERY_LANGUAGES {
-        let inside = of_language(prefix, &DELIVERY_PATHS);
+    for (language, prefix, file, own) in DELIVERY_LANGUAGES {
+        let inside = with_deadline(prefix, own);
         let outside = of_language(prefix, &[DELIVERY_PATH_WITHOUT_DEADLINE]);
         assert_eq!(mounted_in(file, "router"), inside, "{language}");
         assert_eq!(mounted_in(file, "upload_router"), outside, "{language}");
@@ -223,8 +234,8 @@ fn the_two_classes_partition_the_mounted_prefix_exactly_once() {
         }
     }
     let mut expected = set(ENVELOPE_PATHS);
-    for (_, prefix, _) in DELIVERY_LANGUAGES {
-        expected.extend(of_language(prefix, &DELIVERY_PATHS));
+    for (_, prefix, _, own) in DELIVERY_LANGUAGES {
+        expected.extend(with_deadline(prefix, own));
     }
     assert_eq!(envelope, expected);
     assert_eq!(pushed, set(&["/api/v1/write"]));

@@ -240,10 +240,13 @@ struct Places<'a, Amount: 'static, Value: 'static> {
 impl<Amount, Value> Places<'_, Amount, Value> {
     fn label(&self, name: &str) -> Result<NamedLabel<Value>, LanguageError> {
         self.name.label(name).ok_or_else(|| {
-            let (noun, labels) = (self.registry.noun, self.name.label_list());
+            let (whose, labels) = match false {
+                true => (self.name.name.to_owned(), self.name.label_list()),
+                false => (format!("a {}", self.registry.noun), self.name.label_list()),
+            };
             LanguageError::new(
                 Code::UnknownDimension,
-                format!("{name} is not a label of a {noun}; these are: {labels}"),
+                format!("{name} is not a label of {whose}; these are: {labels}"),
             )
         })
     }
@@ -394,6 +397,11 @@ mod tests {
         },
     ];
 
+    static LABELS_OF_AUTHORS: &[Label<&str>] = &[
+        label("author", "author_id", Shown::Default),
+        label("age", "age", Shown::Named),
+    ];
+
     const fn name(name: &'static str, here: Option<u8>) -> Name<u8, &'static str> {
         Name {
             name,
@@ -402,6 +410,7 @@ mod tests {
             moved: None,
             picked: "days",
             labels: LABELS,
+            has_own_labels: false,
         }
     }
 
@@ -417,6 +426,11 @@ mod tests {
                 chart: Some("ask for one day"),
                 moved: Some("the time range picks the days"),
                 ..name("noteql:letters", Some(8))
+            },
+            Name {
+                labels: LABELS_OF_AUTHORS,
+                has_own_labels: true,
+                ..name("noteql:authors", Some(9))
             },
         ],
     };
@@ -465,7 +479,7 @@ mod tests {
         let text = str::to_owned;
         let unknown = text(
             "UNKNOWN_DIMENSION: noteql:page is not a note name; this server has noteql:pages, \
-             noteql:letters",
+             noteql:letters, noteql:authors",
         );
         let without_range = text(
             "INVALID_CONTEXT: noteql:pages is read over a range: \
@@ -500,6 +514,18 @@ mod tests {
             (
                 "sum_over_time(noteql:pages{folder!=\"a\", unit=~\"b\"}[1d] offset 1d)",
                 text(r#"7: ["author_id", "folder_id", "'pages'"] ["folder Neq a", "unit Re b"]"#),
+            ),
+            // A name with labels of its own.
+            (
+                "sum by (age) (sum_over_time(noteql:authors{author!=\"a\"}[1d]))",
+                text(r#"9: ["age"] ["author Neq a"]"#),
+            ),
+            (
+                "sum by (folder) (sum_over_time(noteql:authors[1d]))",
+                text(
+                    "UNKNOWN_DIMENSION: folder is not a label of noteql:authors; these are: \
+                     author, age",
+                ),
             ),
             ("sum_over_time(noteql:page[1d])", unknown.clone()),
             ("sum_over_time(noteql:words[1d])", words.clone()),

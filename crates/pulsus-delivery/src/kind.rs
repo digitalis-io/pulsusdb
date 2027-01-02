@@ -17,6 +17,7 @@ use crate::create::{Delivery, Terms};
 use crate::fields::{Field, Object, Refusal, SentFields};
 use crate::log::Event;
 use crate::part::{LineSink, PartRead, SinkError};
+use crate::publications;
 use crate::publish::{Contender, Epoch, KeptOut, Ready};
 
 /// What every value that a kind defines can do.
@@ -62,10 +63,33 @@ pub trait EarlierPublication: Plain + Eq {
     /// What is read of each publication of a scope.
     const COLUMNS: &'static str;
 
+    /// The statement that reads the rows under one scope key, the newest
+    /// first; `{columns}` stands for [`Self::COLUMNS`]. Every publication of a
+    /// delivery is among them.
+    const OF_SCOPE: &'static str = publications::OF_SCOPE;
+
+    /// What a request looks for under the scope key beside those that
+    /// [`Self::OF_SCOPE`] always answers.
+    type Sought: Default + Send + Sync;
+
+    /// Its parameters in [`Self::OF_SCOPE`].
+    fn parameters(sought: &Self::Sought) -> Vec<(&'static str, String)>;
+
     fn of(epoch: u64, read: Self::Read) -> Self;
     fn identity(&self) -> &str;
     fn attempt(&self) -> u32;
     fn sequence(&self) -> &[u64];
+}
+
+/// What a row under an import's scope key is to the import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameScope {
+    /// A delivery of the scope that the import would become the newest of.
+    Delivery,
+    /// No delivery: a later one is compared with its sequence alone.
+    OrderOnly,
+    /// Of another scope, or nothing that a delivery is compared with.
+    No,
 }
 
 /// The lines of one part, and where they are stored.
@@ -211,13 +235,12 @@ pub trait DataKind: Plain + Copy + Eq {
         epoch: Epoch,
     ) -> Self::PublicationRow;
 
-    /// Whether `publication`, found under `import`'s scope key, is of the
-    /// scope that `import` would become the newest of.
+    /// What `publication`, found under the scope key of `delivery`, is to it.
     fn same_scope(
         publication: &Self::Publication,
         source_id: &str,
         delivery: &Delivery<Self>,
-    ) -> bool;
+    ) -> SameScope;
 
     /// The reasons of its own for which [`Self::may_publish`] refuses.
     const OWN_REFUSALS: &'static [&'static str];
@@ -258,7 +281,7 @@ pub(crate) mod tests {
     };
     use crate::import::{EXPIRED, ImportState, ImportView, Quarantine, due_to_expire, ends};
     use crate::part::{Faults, LinesTable};
-    use crate::publications::{self, NewestEpoch};
+    use crate::publications::NewestEpoch;
     use crate::publish::{Next, may_follow, next, of_scope};
     use crate::register::keeps_meaning;
     use crate::sources::NewestManifest;
@@ -380,6 +403,12 @@ pub(crate) mod tests {
         type Read = (String, u32, String, String);
 
         const COLUMNS: &'static str = "identity, attempt, topic, source_id";
+
+        type Sought = ();
+
+        fn parameters((): &()) -> Vec<(&'static str, String)> {
+            Vec::new()
+        }
 
         fn of(epoch: u64, (identity, attempt, topic, source_id): Self::Read) -> Published {
             Published {
@@ -622,8 +651,11 @@ pub(crate) mod tests {
             }
         }
 
-        fn same_scope(publication: &Published, _: &str, delivery: &Delivery<Note>) -> bool {
-            publication.topic == delivery.own
+        fn same_scope(publication: &Published, _: &str, delivery: &Delivery<Note>) -> SameScope {
+            match publication.topic == delivery.own {
+                true => SameScope::Delivery,
+                false => SameScope::No,
+            }
         }
 
         const OWN_REFUSALS: &'static [&'static str] = &["already_said"];
@@ -634,7 +666,8 @@ pub(crate) mod tests {
             import: &Contender<'_, Note>,
         ) -> Result<(), KeptOut> {
             may_follow(newest_version, None, &import.candidate())?;
-            match of_scope(earlier, import.source_id, import.delivery).first() {
+            let of_topic = of_scope(earlier, import.source_id, import.delivery);
+            match of_topic.deliveries.first() {
                 None => Ok(()),
                 Some(held) => Err(KeptOut {
                     why: Quarantine::Own("already_said"),

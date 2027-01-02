@@ -4,6 +4,22 @@
 
 use pulsus_delivery::log::{Event, Work};
 
+use crate::reading::ReadRecord;
+
+/// A record of a read was stored: of which month, and neither of which account
+/// nor why.
+pub fn recorded(tenant: &str, source_id: &str, record: &ReadRecord, epoch: Option<u64>) {
+    tracing::info!(
+        target: "pulsusdb::carbonql_api::reads",
+        %tenant,
+        source_id,
+        month = record.scope.get(1).map_or("", String::as_str),
+        outcome = record.outcome.name,
+        epoch,
+        "a read of emissions is recorded"
+    );
+}
+
 pub(crate) fn write(event: Event<'_>) {
     match event {
         Event::PartArrived {

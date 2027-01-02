@@ -1849,9 +1849,9 @@ A warning names three accounts and then how many more there are, and none where 
 | More series than `PULSUS_CARBON_MAX_SERIES` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the answer has more than 10000 series (PULSUS_CARBON_MAX_SERIES); group by fewer labels` |
 | Not every row of a delivery that counts could be read | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every row of the figures can be read now; send it again` |
 | The connection to ClickHouse breaks, also while rows arrive | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
-| The database was built without CarbonQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CarbonQL` |
+| The database was built without CarbonQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CarbonQL`. If the tables are built while PulsusDB runs, a range for which nothing has to be read, such as 10 to 20 November, keeps this answer until PulsusDB is restarted |
 
-Each query is at most two statements to ClickHouse: who has delivered what, then the figures. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
+Each query is at most two statements to ClickHouse: who has delivered what, then the figures. That is the number for one try: after a broken connection the whole request can run once more. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
 
 ## 4. Traces query API
 

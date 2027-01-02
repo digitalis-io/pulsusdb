@@ -37,7 +37,7 @@ const READ_EVERY: Duration = Duration::from_millis(50);
 #[derive(Debug, Default)]
 pub struct Checks {
     running: Mutex<HashSet<Running>>,
-    turns: Turns,
+    pub(super) turns: Turns,
 }
 
 /// One of them.

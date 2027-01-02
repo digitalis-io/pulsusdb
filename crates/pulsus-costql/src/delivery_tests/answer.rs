@@ -8,6 +8,7 @@ use pulsus_delivery::catalogue::{Import, Step};
 use pulsus_delivery::create::{ImportId, InlineManifest};
 use pulsus_delivery::errors::DeliveryError;
 use pulsus_delivery::import::{ImportState, Quarantine};
+use pulsus_delivery::publish::OfScope;
 use pulsus_delivery::register::{keeps_meaning, may_register_manifest};
 use pulsus_delivery::sources::{ManifestRow, NewestManifest};
 
@@ -795,7 +796,7 @@ fn what_a_replay_answers() {
         ),
     ] {
         let mut attempt = held(1, HASH, reason, steps);
-        attempt.publications = publications;
+        attempt.publications = publications.as_deref().map(OfScope::of_deliveries);
         assert_eq!(text(replay_import(&id, &attempt)), answer, "{case}");
     }
 }

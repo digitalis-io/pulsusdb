@@ -251,6 +251,17 @@ impl Row {
         self.cells[place].as_ref()
     }
 
+    /// The project or account it is of, by its ID, and by its number where it
+    /// has none; `None` for a row that names neither.
+    pub(crate) fn project(&self) -> Option<(String, String)> {
+        let text = |name| match self.cell(name) {
+            Some(Cell::Text(text)) => Some(text.clone()),
+            _ => None,
+        };
+        let by_id = text("sub_account_id").map(|id| (id, String::new()));
+        by_id.or_else(|| Some((String::new(), text("sub_account_number")?)))
+    }
+
     fn ends_before_it_starts(&self) -> bool {
         match (self.cell(PERIOD_START), self.cell(PERIOD_END)) {
             (Some(Cell::Day(start)), Some(Cell::Day(end))) => end <= start,

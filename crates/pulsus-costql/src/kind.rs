@@ -8,7 +8,9 @@ use pulsus_delivery::answer::Registered;
 use pulsus_delivery::catalogue::{StoredFault, Uuid};
 use pulsus_delivery::create::{Delivery, Terms, key_of};
 use pulsus_delivery::fields::{Field, Object, Refusal, SentFields};
-use pulsus_delivery::kind::{DataKind, ExpectedPart, SourceManifest, SourceRegistration};
+use pulsus_delivery::kind::{
+    DataKind, ExpectedPart, SameScope, SourceManifest, SourceRegistration,
+};
 use pulsus_delivery::log::Event;
 use pulsus_delivery::part::{LineSink, PartRead, SinkError};
 use pulsus_delivery::publish::{Contender, Epoch, KeptOut, Ready};
@@ -192,8 +194,8 @@ impl DataKind for CostQl {
     }
 
     /// The scope key names all that a bill's scope is.
-    fn same_scope(_: &Publication, _: &str, _: &Delivery<CostQl>) -> bool {
-        true
+    fn same_scope(_: &Publication, _: &str, _: &Delivery<CostQl>) -> SameScope {
+        SameScope::Delivery
     }
 
     const OWN_REFUSALS: &'static [&'static str] = &[];

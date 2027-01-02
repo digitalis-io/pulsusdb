@@ -109,13 +109,15 @@ impl Month {
         sha256_hex(&digests)
     }
 
-    /// Its create under `delivery_id`, as `GB-1`'s November at `cloud_time`.
+    /// Its create under `delivery_id`, as `GB-1`'s November at `cloud_time`,
+    /// read then, or five minutes later as the example.
     pub fn delivery(&self, delivery_id: &str, cloud_time: &str) -> Value {
         let create: Value = serde_json::from_str(example::CREATE_1).expect("JSON");
         let rows = self.lines.len() as u64;
         let own = json!({
             "delivery_id": delivery_id,
             "cloud_time": cloud_time,
+            "read_at": cloud_time.replace("T06:00:00Z", "T06:05:00Z"),
             "rows_per_part": self.per_part,
             "part_count": rows.div_ceil(self.per_part),
             "row_count": rows,
@@ -235,7 +237,7 @@ pub fn with_source(sender: Sender, tenant: &str, source_id: &str) {
 const DELIVERIES_THAT_COUNT: &str = "\
 SELECT provider, billing_account_id, usage_month, argMax((epoch, batches, row_count, bases), epoch) AS delivery
 FROM {all_servers:carbon_publications}
-WHERE tenant_id = {tenant:String} AND usage_month IN {months:Array(Date)} AND epoch <= {epoch:UInt64}
+WHERE tenant_id = {tenant:String} AND usage_month IN {months:Array(Date)} AND epoch <= {epoch:UInt64} AND outcome = 'delivered'
 GROUP BY provider, billing_account_id, usage_month
 ORDER BY provider, billing_account_id, usage_month
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0";

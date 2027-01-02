@@ -724,6 +724,8 @@ mod tests {
             "/api/v1/carbon/sources",
             "/api/v1/carbon/sources/gcp-main/manifests/1",
             "/api/v1/carbon/sources/gcp-main/imports",
+            "/api/v1/carbon/sources/gcp-main/reads",
+            "/api/v1/carbon/sources/gcp-main/held",
             "/api/v1/carbon/imports/51ab6025a1e1221ed0e407e1c2dac019-1",
             "/api/v1/carbon/imports/51ab6025a1e1221ed0e407e1c2dac019-1/commit",
             "/api/v1/carbon/imports/51ab6025a1e1221ed0e407e1c2dac019-1/replay",

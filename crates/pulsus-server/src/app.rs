@@ -1250,7 +1250,7 @@ mod tests {
             .collect();
         let expected: std::collections::BTreeSet<&str> =
             ROUTE_TEMPLATES.iter().copied().chain([UNMATCHED]).collect();
-        assert_eq!(expected.len(), 164);
+        assert_eq!(expected.len(), 166);
         assert_eq!(seen, expected, "{text}");
     }
 

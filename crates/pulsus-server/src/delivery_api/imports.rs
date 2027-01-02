@@ -350,7 +350,10 @@ impl<Kind: DataKind> Imports<Kind> {
     ) -> Result<Vec<Kind::Publication>, DeliveryError> {
         let Storage { client, tables } = &self.storage;
         let scope_key = Kind::scope_key(source_id, delivery, registered);
-        Ok(scope_publications::<Kind>(client, tables, &self.tenant, scope_key, &[]).await?)
+        let sought = Default::default();
+        let under_key =
+            scope_publications::<Kind>(client, tables, &self.tenant, scope_key, &sought, &[]);
+        Ok(under_key.await?)
     }
 
     /// Reads the publications of its scope, unless `attempt` has them or is

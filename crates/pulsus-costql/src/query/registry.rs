@@ -61,6 +61,7 @@ const fn name(name: &'static str, here: Option<Amount>) -> Name {
         moved: None,
         picked: "charges",
         labels: LABELS,
+        has_own_labels: false,
     }
 }
 

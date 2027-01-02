@@ -1609,7 +1609,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@each     row_count UInt64,
 --@each     batch_id UUID,
 --@each-cost     summary Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
---@each-carbon     summary Tuple(first_key Array(Nullable(String)), last_key Array(Nullable(String))),
+--@each-carbon     summary Tuple(first_key Array(Nullable(String)), last_key Array(Nullable(String)), sub_accounts Array(Tuple(String, String))),
 --@each     faults Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
 --@each     faults_total UInt64,
 --@each     held_at DateTime64(3, 'UTC'),
@@ -1644,7 +1644,9 @@ GROUP BY org_id, bucket, service, resource_id;
 -- Each publication of a delivery: the import whose lines count for a scope
 -- from its epoch on. The dates of a bill cover those of the scope's earlier
 -- bills too, so a report that looks for one of them finds the newest. Of
--- emissions, the newest for an account and a month counts.
+-- emissions, the newest for an account and a month counts. Their table also
+-- has what became of a sender's other reads of a month, by `outcome`: only
+-- the rows with `delivered` are publications of a delivery.
 --@each CREATE TABLE IF NOT EXISTS {{db}}.{{language}}_publications{{on_cluster}}
 --@each (
 --@each     tenant_id LowCardinality(String),
@@ -1675,6 +1677,11 @@ GROUP BY org_id, bucket, service, resource_id;
 --@each-carbon     bases Array(LowCardinality(String)),
 --@each-carbon     method_version String,
 --@each-carbon     cloud_time DateTime64(3, 'UTC'),
+--@each-carbon     outcome LowCardinality(String),
+--@each-carbon     read_at DateTime64(3, 'UTC'),
+--@each-carbon     reason String,
+--@each-carbon     content_hash String,
+--@each-carbon     sub_accounts Array(Tuple(id String, number String)),
 --@each     arrived_at DateTime64(3, 'UTC'),
 --@each     published_at DateTime64(3, 'UTC'),
 --@each     claim_id UInt128,

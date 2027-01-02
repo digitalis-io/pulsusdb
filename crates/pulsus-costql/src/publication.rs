@@ -202,6 +202,12 @@ impl EarlierPublication for Publication {
     const COLUMNS: &'static str = "identity, attempt, mapping_version, sequence, arrived_at, \
                                    charged_from, charged_until, billed_from, billed_until";
 
+    type Sought = ();
+
+    fn parameters((): &()) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+
     fn of(epoch: u64, read: Self::Read) -> Publication {
         let (identity, attempt, mapping_version, sequence, arrived_at, ..) = read;
         let (.., charged_from, charged_until, billed_from, billed_until) = read;

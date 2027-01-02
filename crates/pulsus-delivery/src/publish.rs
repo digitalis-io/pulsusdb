@@ -11,7 +11,7 @@ use crate::answer::Registered;
 use crate::catalogue::{HeldPart, Uuid};
 use crate::create::{Delivery, ImportId};
 use crate::import::Quarantine;
-use crate::kind::{DataKind, EarlierPublication, LinesOfShard};
+use crate::kind::{DataKind, EarlierPublication, LinesOfShard, SameScope};
 use crate::publications::NewestEpoch;
 
 /// Why a delivery may not become its scope's.
@@ -100,18 +100,47 @@ impl<'a, Kind: DataKind> Contender<'a, Kind> {
     }
 }
 
-/// Of the publications under one scope key those of the scope of `delivery`,
-/// in the same order.
+/// What a scope has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfScope<Publication> {
+    /// Its deliveries' publications, the newest first.
+    pub deliveries: Vec<Publication>,
+    /// The newest row by which the order of its deliveries goes.
+    pub newest: Option<Publication>,
+}
+
+impl<Publication: Clone> OfScope<Publication> {
+    /// Of deliveries alone, the newest first, for tests.
+    #[doc(hidden)]
+    pub fn of_deliveries(deliveries: &[Publication]) -> Self {
+        OfScope {
+            newest: deliveries.first().cloned(),
+            deliveries: deliveries.to_vec(),
+        }
+    }
+}
+
+/// Of the rows under one scope key, the newest first, those of the scope of
+/// `delivery`.
 pub fn of_scope<Kind: DataKind>(
-    publications: &[Kind::Publication],
+    under_key: &[Kind::Publication],
     source_id: &str,
     delivery: &Delivery<Kind>,
-) -> Vec<Kind::Publication> {
-    let publications = publications.iter();
-    publications
-        .filter(|one| Kind::same_scope(one, source_id, delivery))
-        .cloned()
-        .collect()
+) -> OfScope<Kind::Publication> {
+    let mut found = OfScope {
+        deliveries: Vec::new(),
+        newest: None,
+    };
+    for row in under_key {
+        let same_scope = Kind::same_scope(row, source_id, delivery);
+        if same_scope != SameScope::No {
+            found.newest.get_or_insert_with(|| row.clone());
+        }
+        if same_scope == SameScope::Delivery {
+            found.deliveries.push(row.clone());
+        }
+    }
+    found
 }
 
 /// What a publication of `Kind` says of where its lines lie.
@@ -212,7 +241,7 @@ pub fn next<Kind: DataKind>(
         published_at: now.max(newest.newest_published_at),
         claim_id,
     };
-    let earlier = of_scope(under_key, source_id, delivery);
+    let earlier = of_scope(under_key, source_id, delivery).deliveries;
     Next::Claim(Box::new(Kind::publication(import, source, &earlier, epoch)))
 }
 

@@ -3,6 +3,7 @@
 use pulsus_delivery::catalogue::{Import, Step, StoredFault};
 use pulsus_delivery::create::ImportId;
 use pulsus_delivery::import::{ImportState, Quarantine, due_to_expire, ends};
+use pulsus_delivery::publish::OfScope;
 
 use crate::kind::CostQl;
 use crate::publication::{Dates, Publication};
@@ -289,7 +290,7 @@ fn the_state_of_an_import() {
         (&[commit, validated], &other, "validated", "null", "null"),
     ] {
         let mut attempt = attempt("", steps);
-        attempt.publications = Some(publications.to_vec());
+        attempt.publications = Some(OfScope::of_deliveries(publications));
         assert_eq!(
             shown(&attempt, &good),
             beside_others(state, all, reason, active, none, good_sums),
@@ -306,7 +307,7 @@ fn the_state_of_an_import() {
         ("stale_sequence", &[], "null"),
     ] {
         let mut attempt = attempt(reason, &[]);
-        attempt.publications = Some(publications.to_vec());
+        attempt.publications = Some(OfScope::of_deliveries(publications));
         let text = format!("\"{reason}\"");
         assert_eq!(
             shown(&attempt, &[]),
@@ -341,7 +342,7 @@ fn the_state_of_an_import() {
         (&[][..], "null"),
         (&[publication(3, false, &[1, 2])], "[1,2]"),
     ] {
-        let conflict = ImportView::conflict(1000, publications);
+        let conflict = ImportView::conflict(1000, &OfScope::of_deliveries(publications));
         assert_eq!(
             serde_json::to_string(&conflict).expect("JSON"),
             format!(

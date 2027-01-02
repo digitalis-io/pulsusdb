@@ -562,7 +562,7 @@ impl Books<'_> {
         let named: Vec<Uuid> = batches.iter().map(|number| batch(*number)).collect();
         let (client, tables) = (self.first, &self.tables);
         let of_scope = u128::from(scope.as_bytes()[0]);
-        let before = scope_publications::<CostQl>(client, tables, tenant, of_scope, &[]).await;
+        let before = scope_publications::<CostQl>(client, tables, tenant, of_scope, &(), &[]).await;
         let before = before.expect("the scope's publications");
         let newest = newest_epoch(client, tables, tenant, of_scope, 0).await;
         let epoch = newest.expect("the newest epoch").epoch + 1;

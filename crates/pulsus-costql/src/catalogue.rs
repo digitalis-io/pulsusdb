@@ -581,7 +581,7 @@ mod tests {
                 ),
                 (
                     "scope_publications",
-                    scope_publications_statement::<CostQl>(&tables, "t1", 7),
+                    scope_publications_statement::<CostQl>(&tables, "t1", 7, &()),
                     vec![tenant, ("scope_key", "7")],
                 ),
                 (

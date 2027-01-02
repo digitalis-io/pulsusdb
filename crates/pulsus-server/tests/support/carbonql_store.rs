@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pulsus_clickhouse::ChClient;
 use serde_json::{Value, json};
@@ -59,7 +59,10 @@ pub fn on(basis: &'static [&'static str], kilograms: &'static str) -> Amount {
 
 #[derive(Clone)]
 pub struct Row {
+    /// Empty: the cloud gives no ID.
     pub sub_account: &'static str,
+    /// Empty: it gives no number.
+    pub sub_account_number: &'static str,
     pub service: Option<&'static str>,
     /// What tells it apart for its sender; `None`: its place.
     pub resource: Option<&'static str>,
@@ -71,9 +74,15 @@ pub struct Row {
     pub differences: &'static [(&'static str, &'static str)],
 }
 
+/// A text, and nothing for an empty one.
+fn text_of(text: &str) -> Option<&str> {
+    Some(text).filter(|text| !text.is_empty())
+}
+
 pub fn row(sub_account: &'static str, amounts: &[Amount]) -> Row {
     Row {
         sub_account,
+        sub_account_number: "",
         service: Some("s"),
         resource: None,
         amounts: amounts.to_vec(),
@@ -96,6 +105,21 @@ pub struct Delivery {
     pub rows: Vec<Row>,
 }
 
+/// A read that made no delivery, as its row has it.
+pub struct Read {
+    pub source_id: &'static str,
+    pub provider: &'static str,
+    pub account: &'static str,
+    pub month: &'static str,
+    pub outcome: &'static str,
+    /// Such as `2026-12-20 06:00:00`.
+    pub read_at: &'static str,
+    pub reason: &'static str,
+}
+
+/// When a delivery was read, if it is not said.
+const DELIVERED_AT: &str = "2026-12-16 06:00:00";
+
 impl Delivery {
     /// Its rows as their sender has them, each amount `factor` times as
     /// large. The key of a row is its `resource_id`.
@@ -113,7 +137,9 @@ impl Delivery {
             let resource = row.resource.map_or(format!("r{place}"), str::to_owned);
             json!({
                 "provider": self.provider, "billing_account_id": self.account,
-                "sub_account_id": row.sub_account, "cloud_service": row.service,
+                "sub_account_id": text_of(row.sub_account),
+                "sub_account_number": text_of(row.sub_account_number),
+                "cloud_service": row.service,
                 "resource_id": resource, "place_level": "not_given",
                 "period_start": format!("{}-01", self.month),
                 "period_end": format!("{}-02", self.month),
@@ -127,7 +153,7 @@ impl Delivery {
 
     /// `None`: the cloud names none.
     pub fn version(&self) -> Option<&str> {
-        Some(self.method_version).filter(|version| !version.is_empty())
+        text_of(self.method_version)
     }
 }
 
@@ -208,9 +234,10 @@ impl Store {
         self.insert("carbon_manifests", of);
     }
 
-    /// Begins an import, which publishes nothing.
-    pub fn begin(&mut self, source_id: &str, account: &str, month: &str) {
-        let content = json!({"scope": [account, month]}).to_string();
+    /// Begins an import, which publishes nothing, and was read at `read_at`.
+    pub fn begin(&mut self, source_id: &str, account: &str, month: &str, read_at: &str) {
+        let read_at = format!("{}Z", read_at.replace(' ', "T"));
+        let content = json!({"scope": [account, month], "read_at": read_at}).to_string();
         let of = |tenant: &str, _| {
             vec![json!({
                 "tenant_id": tenant, "identity": format!("{source_id}{account}{month}"),
@@ -224,6 +251,11 @@ impl Store {
 
     /// Publishes a delivery, with each row in a batch of its own.
     pub fn publish(&mut self, delivery: &Delivery) {
+        self.publish_read(delivery, DELIVERED_AT);
+    }
+
+    /// The same for one that was read at `read_at`.
+    pub fn publish_read(&mut self, delivery: &Delivery, read_at: &str) {
         self.epoch += 1;
         let epoch = self.epoch;
         let Delivery {
@@ -235,12 +267,25 @@ impl Store {
             method_version,
             rows,
         } = delivery;
-        self.begin(source_id, account, month);
+        self.begin(source_id, account, month, read_at);
         let batch = |place: usize| format!("00000000-0000-4000-8000-{epoch:08x}{place:04x}");
         let batches: Vec<String> = (0..rows.len()).map(batch).collect();
         for (place, row) in rows.iter().enumerate() {
             self.store(delivery, row, &batch(place));
         }
+        let named = rows.iter().filter_map(|row| {
+            let number = match row.sub_account {
+                "" => row.sub_account_number,
+                _ => "",
+            };
+            let is_named = !(row.sub_account.is_empty() && number.is_empty());
+            is_named.then_some([row.sub_account, number])
+        });
+        let sub_accounts: BTreeSet<[&str; 2]> = named.collect();
+        let sub_accounts: Vec<Value> = sub_accounts
+            .into_iter()
+            .map(|[id, number]| json!({"id": id, "number": number}))
+            .collect();
         let of = |tenant: &str, _| {
             let publication = json!({
                 "tenant_id": tenant, "epoch": epoch, "source_id": source_id,
@@ -249,11 +294,45 @@ impl Store {
                 "attempt": 1, "batches": batches, "row_count": rows.len(), "provider": provider,
                 "billing_account_id": account, "usage_month": format!("{month}-01"),
                 "bases": bases, "method_version": method_version,
+                "outcome": "delivered", "read_at": read_at, "sub_accounts": sub_accounts,
                 "cloud_time": "2026-12-15 00:00:00", "arrived_at": "2026-12-20 00:00:00",
                 "published_at": "2026-12-20 00:00:00", "claim_id": "1",
             });
             // As two servers hold it, of which each is asked.
             vec![publication.clone(), publication]
+        };
+        self.insert("carbon_publications", of);
+    }
+
+    /// Records a read. An `unchanged` has the sequence that is next.
+    pub fn record(&mut self, read: &Read) {
+        self.epoch += 1;
+        let epoch = self.epoch;
+        let sequence = if read.outcome == "unchanged" {
+            vec![epoch]
+        } else {
+            Vec::new()
+        };
+        let Read {
+            source_id,
+            provider,
+            account,
+            month,
+            outcome,
+            read_at,
+            reason,
+        } = read;
+        let of = |tenant: &str, _| {
+            vec![json!({
+                "tenant_id": tenant, "epoch": epoch, "source_id": source_id,
+                "scope": [account, month], "scope_key": epoch.to_string(), "sequence": sequence,
+                "mapping_version": 0, "identity": "", "attempt": 0, "batches": [],
+                "row_count": 0, "provider": provider, "billing_account_id": account,
+                "usage_month": format!("{month}-01"), "bases": [], "method_version": "",
+                "cloud_time": "1970-01-01 00:00:00", "outcome": outcome, "read_at": read_at,
+                "reason": reason, "arrived_at": "2026-12-20 00:00:00",
+                "published_at": "2026-12-20 00:00:00", "claim_id": "1",
+            })]
         };
         self.insert("carbon_publications", of);
     }
@@ -274,7 +353,9 @@ impl Store {
             vec![json!({
                 "tenant_id": tenant, "usage_month": format!("{}-01", delivery.month),
                 "batch_id": batch, "row_id": "0123456789abcdef", "provider": delivery.provider,
-                "billing_account_id": delivery.account, "sub_account_id": row.sub_account,
+                "billing_account_id": delivery.account,
+                "sub_account_id": text_of(row.sub_account),
+                "sub_account_number": text_of(row.sub_account_number),
                 "cloud_service": row.service, "place_level": "not_given",
                 "period_start": format!("{}-01", delivery.month), "period_end": end,
                 "method_version": delivery.version(), "gas": row.gas, "gwp_years": row.gwp_years,

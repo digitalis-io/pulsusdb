@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::catalogue::{Attempt, HeldPart, Step, StoredFault, summaries};
 use crate::create::{Delivery, ImportId};
 use crate::kind::{DataKind, EarlierPublication};
-use crate::publish::{is_of, of_scope};
+use crate::publish::{OfScope, is_of, of_scope};
 
 /// How long the lines of a checked import may take to reach every server.
 const LOAD_FOR_MS: i64 = 10 * 60 * 1000;
@@ -276,14 +276,15 @@ impl<Kind: DataKind> ImportView<Kind> {
         });
         let of_steps = || attempt.steps.iter().flat_map(|step| &step.faults);
         let is_shown_whole = attempt.is_checked() && !parts.iter().any(HeldPart::is_faulty);
-        let publications = attempt.publications.as_deref().unwrap_or_default();
         ImportView {
             import_id: Some(id.to_string()),
             state: name,
             rows_per_part: delivery.rows_per_part,
             parts_held: parts.iter().map(|held| held.part).collect(),
             reason,
-            active_sequence: active_sequence::<Kind>(publications).filter(|_| state.is_by_scope()),
+            active_sequence: (attempt.publications.as_ref())
+                .and_then(active_sequence)
+                .filter(|_| state.is_by_scope()),
             failures: of_parts
                 .chain(of_steps().map(|fault| Failure::of(None, fault)))
                 .collect(),
@@ -295,15 +296,15 @@ impl<Kind: DataKind> ImportView<Kind> {
     }
 
     /// The answer to another delivery under a held ID: it is no import.
-    /// `publications` are those of the scope that it names.
-    pub fn conflict(rows_per_part: u64, publications: &[Kind::Publication]) -> Self {
+    /// `scope` is the one that it names.
+    pub fn conflict(rows_per_part: u64, scope: &OfScope<Kind::Publication>) -> Self {
         ImportView {
             import_id: None,
             state: "quarantined",
             rows_per_part,
             parts_held: Vec::new(),
             reason: Some(Quarantine::SequenceConflict.reason()),
-            active_sequence: active_sequence::<Kind>(publications),
+            active_sequence: active_sequence(scope),
             failures: Vec::new(),
             failures_total: 0,
             replay_eligible: false,
@@ -312,9 +313,9 @@ impl<Kind: DataKind> ImportView<Kind> {
     }
 }
 
-/// The sequence of a scope's newest publication, the first of these.
-fn active_sequence<Kind: DataKind>(publications: &[Kind::Publication]) -> Option<Vec<u64>> {
-    let newest = publications.first()?;
+/// The sequence that is in force in a scope.
+fn active_sequence(scope: &OfScope<impl EarlierPublication>) -> Option<Vec<u64>> {
+    let newest = scope.newest.as_ref()?;
     Some(newest.sequence().to_vec())
 }
 
@@ -336,7 +337,7 @@ impl<Kind: DataKind> Attempt<Kind> {
 
     /// Where its publication stands, if it has one.
     fn place(&self) -> Option<Place> {
-        let mut publications = self.publications.iter().flatten();
+        let mut publications = self.publications.as_ref()?.deliveries.iter();
         let newer = publications.position(|one| is_of(one, &self.identity, self.attempt))?;
         Some(match newer {
             0 => Place::Newest,

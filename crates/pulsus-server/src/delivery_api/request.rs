@@ -30,13 +30,13 @@ const MAX_BODY_BYTES: usize = 1 << 20;
 /// login, `X-Pulsus-Explain: only`, the tenant, a path that is not UTF-8.
 /// Its body is not touched.
 pub(crate) struct Caller {
-    pub(super) tenant: Tenant,
+    pub(crate) tenant: Tenant,
     path: Vec<(String, String)>,
 }
 
 impl Caller {
     /// The path's segment `name`; empty when the route has none of it.
-    pub(super) fn path(&self, name: &str) -> &str {
+    pub(crate) fn path(&self, name: &str) -> &str {
         self.path
             .iter()
             .find(|(segment, _)| segment == name)
@@ -82,13 +82,13 @@ impl FromRequestParts<AppState> for Caller {
 /// A caller with a JSON body of at most 1 MiB, whose size is asked before
 /// what the path names.
 pub(crate) struct JsonRequest {
-    pub(super) caller: Caller,
-    pub(super) body: Bytes,
+    pub(crate) caller: Caller,
+    pub(crate) body: Bytes,
 }
 
 impl JsonRequest {
     /// The body as it was sent: JSON, so UTF-8.
-    pub(super) fn content(&self) -> String {
+    pub(crate) fn content(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 }
@@ -108,7 +108,7 @@ impl FromRequest<AppState> for JsonRequest {
 }
 
 /// Unix milliseconds.
-pub(super) fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)
@@ -122,7 +122,7 @@ pub(crate) struct Storage {
 }
 
 /// The one way from a request to ClickHouse: a client bound to one server.
-pub(super) async fn storage<Kind: DataKind>(state: &AppState) -> Result<Storage, DeliveryError> {
+pub(crate) async fn storage<Kind: DataKind>(state: &AppState) -> Result<Storage, DeliveryError> {
     let pool = state.pool.read().await.clone();
     let pool = pool.ok_or(DeliveryError::NotReady)?;
     let storage = storage_over::<Kind>(pool, &state.config, request_id::current());

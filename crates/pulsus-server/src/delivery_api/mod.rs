@@ -3,7 +3,7 @@
 //! kind a path is for is named where it is mounted.
 
 pub(crate) mod imports;
-mod request;
+pub(crate) mod request;
 pub(crate) mod sources;
 
 pub(crate) use request::{Storage, http_status, storage_over};

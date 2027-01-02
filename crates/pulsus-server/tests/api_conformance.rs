@@ -870,7 +870,10 @@ fn valid_request(spec: &RouteSpec, method: Method) -> manifest::Req {
         return req;
     }
     if let Surface::DeliveryApi(_) = spec.surface {
-        if method != Method::Get {
+        // Where a path is also sent to, its base request is the body.
+        if spec.methods == [Method::Get] {
+            req.query = spec.base_query.to_string();
+        } else if method != Method::Get {
             req.content_type = Some("application/json");
             req.body = spec.base_query.as_bytes().to_vec();
         }

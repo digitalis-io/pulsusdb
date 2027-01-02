@@ -7,9 +7,11 @@ use std::time::Duration;
 use pulsus_catalogue::claim::{CatalogueTables, Statement};
 use pulsus_delivery::answer::Registered;
 use pulsus_delivery::catalogue::{StoredFault, Uuid};
-use pulsus_delivery::create::{Delivery, Terms, key_of};
+use pulsus_delivery::create::{Delivery, Terms};
 use pulsus_delivery::fields::{Field, Object, Refusal, SentFields};
-use pulsus_delivery::kind::{DataKind, ExpectedPart, SourceManifest, SourceRegistration};
+use pulsus_delivery::kind::{
+    DataKind, ExpectedPart, SameScope, SourceManifest, SourceRegistration,
+};
 use pulsus_delivery::log::Event;
 use pulsus_delivery::part::{LineSink, PartRead, SinkError};
 use pulsus_delivery::publish::{Contender, Epoch, KeptOut, Ready};
@@ -18,8 +20,8 @@ use serde_json::{Value, json};
 use crate::encode::{ROWS_TABLE, row_columns};
 use crate::log;
 use crate::manifest::{Manifest, Registration};
-use crate::publication::{self, OTHER_SOURCE, Publication, PublicationRow, RowsHeld};
-use crate::reader::{Ends, Plan, between_parts, read_part};
+use crate::publication::{self, OTHER_SOURCE, Publication, PublicationRow, RowsHeld, scope_key_of};
+use crate::reader::{Plan, Summary, between_parts, read_part};
 use crate::terms::{self, EmissionTerms, account, month_name};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +123,7 @@ impl DataKind for CarbonQl {
     }
 
     type Plan = Plan;
-    type Summary = Ends;
+    type Summary = Summary;
 
     fn plan(part: ExpectedPart, delivery: &Delivery<CarbonQl>, manifest: Manifest) -> Plan {
         Plan {
@@ -144,26 +146,26 @@ impl DataKind for CarbonQl {
         file: File,
         plan: &Plan,
         sink: &mut impl LineSink,
-    ) -> Result<PartRead<Ends>, SinkError> {
+    ) -> Result<PartRead<Summary>, SinkError> {
         read_part(file, plan, sink)
     }
 
     fn verdict(
         delivery: &Delivery<CarbonQl>,
         registered: &[String],
-        ends: &[&Ends],
+        parts: &[&Summary],
     ) -> Vec<StoredFault> {
-        between_parts(delivery, registered.get(1..).unwrap_or_default(), ends)
+        between_parts(delivery, registered.get(1..).unwrap_or_default(), parts)
     }
 
     type Shown = ();
 
-    fn shown(_: Option<&[&Ends]>) {}
+    fn shown(_: Option<&[&Summary]>) {}
 
     /// Of the account, not of its month: who has the account is asked of all
     /// its publications.
     fn scope_key(_: &str, delivery: &Delivery<CarbonQl>, registered: &[String]) -> u128 {
-        key_of(&json!([registered.first(), account(delivery)]))
+        scope_key_of(registered.first(), account(delivery))
     }
 
     type Held = RowsHeld;
@@ -194,8 +196,8 @@ impl DataKind for CarbonQl {
         publication: &Publication,
         source_id: &str,
         delivery: &Delivery<CarbonQl>,
-    ) -> bool {
-        publication.source_id == source_id && publication.scope == delivery.scope
+    ) -> SameScope {
+        publication::same_scope(publication, source_id, &delivery.scope)
     }
 
     const OWN_REFUSALS: &'static [&'static str] = &[OTHER_SOURCE];

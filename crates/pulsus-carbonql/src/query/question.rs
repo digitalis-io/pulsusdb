@@ -4,16 +4,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, SecondsFormat};
 use clickhouse::Row;
 use pulsus_language::error::{Code, LanguageError};
 use pulsus_language::matches::ValueTest;
 use pulsus_language::period::{Range, mostly_held};
-use pulsus_model::LabelMatcher;
-use serde::{Deserialize, Serialize};
+use pulsus_model::{LabelMatcher, MatchOp};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::month::{DAY_MS, Month};
-use super::registry::{BASIS, BILLING_ACCOUNT, KIND, PROVIDER, REPORTED_GROSS};
+use super::registry::{
+    BASIS, BILLING_ACCOUNT, KIND, PROVIDER, REASON, REPORTED_GROSS, STATE, SUB_ACCOUNT,
+    project_label,
+};
 use crate::manifest::Manifest;
+use crate::outcomes::Outcome;
+use crate::reader::Project;
 
 /// A range that ends less than this before now reaches the present.
 const PRESENT_MS: i64 = 5 * 60_000;
@@ -52,9 +58,17 @@ pub struct UnreadPattern {
     pub error: pulsus_re2::RegexCompileError,
 }
 
+#[derive(Debug)]
+struct Filter {
+    label: String,
+    test: ValueTest,
+    /// The one value that passes, if it is written out.
+    is: Option<String>,
+}
+
 /// The filters of a question.
 #[derive(Debug, Default)]
-pub struct Filters(Vec<(String, ValueTest)>);
+pub struct Filters(Vec<Filter>);
 
 impl Filters {
     /// An error when one is a pattern that cannot be read.
@@ -65,19 +79,39 @@ impl Filters {
                 pattern: matcher.value.clone(),
                 error,
             })?;
-            Ok((matcher.key.clone(), test))
+            Ok(Filter {
+                label: matcher.key.clone(),
+                test,
+                is: (matcher.op == MatchOp::Eq).then(|| matcher.value.clone()),
+            })
         });
         tests.collect::<Result<_, _>>().map(Filters)
     }
 
-    fn keep(&self, label: &str, value: Option<&str>) -> bool {
-        let of_label = self.0.iter().filter(|(name, _)| name == label);
-        of_label.into_iter().all(|(_, test)| test.passes(value))
+    fn of(&self, label: &str) -> impl Iterator<Item = &Filter> {
+        self.0.iter().filter(move |filter| filter.label == label)
+    }
+
+    pub(super) fn keep(&self, label: &str, value: Option<&str>) -> bool {
+        self.of(label).all(|filter| filter.test.passes(value))
+    }
+
+    /// The value that a filter on `label` writes out, if all others on it let
+    /// it pass.
+    pub(super) fn written_out(&self, label: &str) -> Option<&str> {
+        let value = self.of(label).find_map(|filter| filter.is.as_deref())?;
+        (!value.is_empty() && self.keep(label, Some(value))).then_some(value)
     }
 
     fn keep_account(&self, provider: &str, billing_account: Option<&str>) -> bool {
         self.keep(PROVIDER.label, Some(provider))
             && self.keep(BILLING_ACCOUNT.label, billing_account)
+    }
+
+    /// Whether they keep a source of which nothing but its provider is known.
+    fn keep_source(&self, provider: &str) -> bool {
+        let unknown = [SUB_ACCOUNT, STATE, REASON];
+        self.keep_account(provider, None) && unknown.iter().all(|label| self.keep(label, None))
     }
 }
 
@@ -149,23 +183,69 @@ impl Times {
 
 // --- What has been delivered ---
 
-/// The month's number, the epoch and the bases of a delivery.
-type DeliveredMonth = (u32, u64, Vec<String>);
+/// The month's number, the epoch, the bases and the sub-accounts of a
+/// delivery.
+type DeliveredMonth = (u32, u64, Vec<String>, Vec<Project>);
 
 /// The provider, the account, its first month, the bases of all its deliveries
-/// that count, and those of the months asked for.
-type PublishedBy = (String, String, u32, Vec<String>, Vec<DeliveredMonth>);
+/// that count, those of the months asked for, and the sub-accounts of all.
+type PublishedBy = (
+    String,
+    String,
+    u32,
+    Vec<String>,
+    Vec<DeliveredMonth>,
+    Vec<Project>,
+);
 
-/// A source as `deliveries_found` gives it.
+/// The provider, the account, the month, the outcome, the sender's reason,
+/// when it was read, and when that outcome was first read since another one.
+type ReadOf = (String, String, u32, String, String, i64, i64);
+
+/// A source as `deliveries_found` gives it. Times are in Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Row, Serialize, Deserialize)]
 pub struct SourceRow {
     pub source_id: String,
     /// The newest.
     pub manifest: String,
     pub published: Vec<PublishedBy>,
-    /// The account and the month of each import that was begun; 0 for a month
-    /// that was not asked for.
-    pub begun: Vec<(String, u32)>,
+    /// The account and the month of each import that was begun, and when the
+    /// newest was read; 0 for a month that was not asked for.
+    pub begun: Vec<(String, u32, i64)>,
+    /// The accounts of which it ever said that a read went wrong.
+    pub reported: Vec<(String, String)>,
+    /// The last read of each account's month, where it went wrong.
+    pub reads: Vec<ReadOf>,
+}
+
+/// A delivery that counts.
+#[derive(Debug)]
+struct Delivered {
+    epoch: u64,
+    bases: Vec<String>,
+    /// As their label has them.
+    sub_accounts: Vec<String>,
+}
+
+/// The last read of an account's month, which went wrong. Times are in Unix
+/// milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BadRead {
+    pub outcome: &'static Outcome,
+    /// The sender's; empty: none.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(rename = "read_at", serialize_with = "as_time")]
+    pub read_at_ms: i64,
+    /// The first read with this outcome since the last one with another.
+    #[serde(rename = "since", serialize_with = "as_time")]
+    pub since_ms: i64,
+}
+
+/// Such as `2026-12-20T06:00:00.000Z`.
+fn as_time<Writer: Serializer>(time_ms: &i64, writer: Writer) -> Result<Writer::Ok, Writer::Error> {
+    let time = DateTime::from_timestamp_millis(*time_ms).unwrap_or_default();
+    writer.collect_str(&time.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 /// What is known of an account.
@@ -175,29 +255,55 @@ struct Known {
     bases: BTreeSet<String>,
     published_by_day: i64,
     first_month: Option<Month>,
-    /// The epoch and the bases of the delivery that counts.
-    delivered: BTreeMap<Month, (u64, Vec<String>)>,
-    begun: BTreeSet<Month>,
+    /// The delivery that counts.
+    delivered: BTreeMap<Month, Delivered>,
+    /// Those that its deliveries name, of whatever month.
+    sub_accounts: BTreeSet<String>,
+    /// When the newest import was read.
+    begun: BTreeMap<Month, i64>,
+    bad_reads: BTreeMap<Month, BadRead>,
 }
 
 /// The state of an account's month on a basis, in the order in which they are
 /// told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum State {
     Held,
     NeverPublished,
     NoTotal,
     Unfinished,
+    /// What its last read came to.
+    Read(&'static Outcome),
     BeforeFirst,
     NotYet,
     NotKnown,
 }
 
-/// What the deliveries alone say.
+impl State {
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Held => "held",
+            State::NeverPublished => "never_published",
+            State::NoTotal => "no_total",
+            State::Unfinished => "unfinished",
+            State::Read(outcome) => outcome.name,
+            State::BeforeFirst => "before_first",
+            State::NotYet => "not_yet",
+            State::NotKnown => "not_known",
+        }
+    }
+}
+
+impl Serialize for State {
+    fn serialize<Writer: Serializer>(&self, writer: Writer) -> Result<Writer::Ok, Writer::Error> {
+        writer.serialize_str(self.name())
+    }
+}
+
+/// What the deliveries and the reads say, before rows are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Found {
-    /// The epoch of one that names the basis. Not a state yet.
+pub(super) enum Found {
+    /// The epoch of the one that counts.
     Delivery(u64),
     Not(State),
 }
@@ -284,7 +390,7 @@ impl Question {
     ) -> Result<Question, LanguageError> {
         let (mut accounts, mut undelivered) = known(rows)?;
         let has_no_account = accounts.is_empty();
-        undelivered.retain(|(provider, _)| filters.keep_account(provider, None));
+        undelivered.retain(|(provider, _)| filters.keep_source(provider));
         accounts.retain(|account, _| {
             filters.keep_account(&account.provider, Some(&account.billing_account))
         });
@@ -317,27 +423,82 @@ impl Question {
         Ok(question)
     }
 
-    /// What is known of `account`'s `month` on `basis`, before its rows are
-    /// read.
-    fn found(&self, account: &Account, month: Month, basis: &str) -> Found {
+    /// The state of `account`'s `month`, whatever the basis: the first that
+    /// fits. Nothing else decides it.
+    pub(super) fn month_of(&self, account: &Account, month: Month) -> Found {
         let Some(known) = self.accounts.get(account) else {
             return Found::Not(State::NotKnown);
         };
-        let delivered = known.delivered.get(&month);
-        if let Some((epoch, bases)) = delivered
-            && bases.iter().any(|name| name == basis)
-        {
-            return Found::Delivery(*epoch);
+        if let Some(delivered) = known.delivered.get(&month) {
+            return Found::Delivery(delivered.epoch);
         }
-        let due_ms = month.range().until_ms + known.published_by_day * DAY_MS;
-        Found::Not(match () {
-            () if !known.bases.contains(basis) => State::NeverPublished,
-            () if delivered.is_some() => State::NoTotal,
-            () if known.begun.contains(&month) => State::Unfinished,
-            () if known.first_month.is_some_and(|first| month < first) => State::BeforeFirst,
-            () if self.now_ms < due_ms => State::NotYet,
-            () => State::NotKnown,
+        let is_due = self.now_ms >= month.range().until_ms + known.published_by_day * DAY_MS;
+        let bad_read: Option<&BadRead> = None;
+        let is_unfinished = known.begun.get(&month).is_some_and(|begun_ms| {
+            // A failure that was read after it says more.
+            bad_read.is_none_or(|read| read.read_at_ms < *begun_ms)
+        });
+        let told = bad_read.filter(|read| is_due || read.outcome.is_told_at_once);
+        Found::Not(match told {
+            _ if is_unfinished => State::Unfinished,
+            Some(read) => State::Read(read.outcome),
+            None if known.first_month.is_some_and(|first| month < first) => State::BeforeFirst,
+            None if !is_due => State::NotYet,
+            None => State::NotKnown,
         })
+    }
+
+    /// [`Question::month_of`] for a basis, which a delivery may not name.
+    fn found(&self, account: &Account, month: Month, basis: &str) -> Found {
+        let known = self.accounts.get(account);
+        if known.is_some_and(|known| !known.bases.contains(basis)) {
+            return Found::Not(State::NeverPublished);
+        }
+        let delivered = known.and_then(|known| known.delivered.get(&month));
+        let lacks_it = |delivered: &Delivered| !delivered.bases.iter().any(|name| name == basis);
+        match delivered.is_some_and(lacks_it) {
+            true => Found::Not(State::NoTotal),
+            false => self.month_of(account, month),
+        }
+    }
+
+    pub(super) fn accounts(&self) -> impl Iterator<Item = &Account> {
+        self.accounts.keys()
+    }
+
+    /// The last read of `account`'s `month`, if it went wrong.
+    pub(super) fn bad_read(&self, account: &Account, month: Month) -> Option<&BadRead> {
+        self.accounts.get(account)?.bad_reads.get(&month)
+    }
+
+    /// The sub-accounts that `account`'s deliveries name, of whatever month.
+    pub(super) fn sub_accounts(&self, account: &Account) -> impl Iterator<Item = &String> {
+        let known = self.accounts.get(account).into_iter();
+        known.flat_map(|known| &known.sub_accounts)
+    }
+
+    /// Whether the delivery that counts for `account`'s `month` has a row of
+    /// `sub_account`.
+    pub(super) fn is_named(&self, account: &Account, month: Month, sub_account: &str) -> bool {
+        let known = self.accounts.get(account);
+        let delivered = known.and_then(|known| known.delivered.get(&month));
+        delivered.is_some_and(|delivered| {
+            let mut names = delivered.sub_accounts.iter();
+            names.any(|name| name == sub_account)
+        })
+    }
+
+    /// The months of any basis that is published: those that count, and those
+    /// that are picked and are not published.
+    pub(super) fn months(&self) -> BTreeSet<Month> {
+        let published = self.bases.iter().filter(|basis| basis.is_published);
+        let of_basis = |basis: &BasisAsked| {
+            let waiting = basis.waiting.iter().flat_map(|waiting| &waiting.months);
+            let waiting = waiting.flat_map(|group| group.months.clone());
+            let months: Vec<Month> = basis.months.iter().copied().chain(waiting).collect();
+            months
+        };
+        published.flat_map(of_basis).collect()
     }
 
     /// The accounts that publish `basis`.
@@ -501,7 +662,8 @@ impl Question {
 }
 
 type Accounts = BTreeMap<Account, Known>;
-/// The provider and the ID of each source that began no import.
+/// The provider and the ID of each source that began no import and said
+/// nothing of a read.
 type Undelivered = Vec<(String, String)>;
 
 impl Known {
@@ -512,9 +674,15 @@ impl Known {
             published_by_day: i64::from(manifest.published_by_day),
             first_month: None,
             delivered: BTreeMap::new(),
-            begun: BTreeSet::new(),
+            sub_accounts: BTreeSet::new(),
+            begun: BTreeMap::new(),
+            bad_reads: BTreeMap::new(),
         }
     }
+}
+
+fn labels_of(sub_accounts: &[Project]) -> impl Iterator<Item = String> {
+    sub_accounts.iter().map(project_label)
 }
 
 /// What `rows` say of each account.
@@ -532,34 +700,68 @@ fn known(rows: &[SourceRow]) -> Result<(Accounts, Undelivered), LanguageError> {
     }
     let mut accounts = Accounts::new();
     for (manifest, row) in &sources {
-        for (provider, account, first_month, bases, months) in &row.published {
+        for (provider, account, first_month, bases, months, sub_accounts) in &row.published {
             let account = Account::from((provider.clone(), account.clone()));
             let known = accounts
                 .entry(account)
                 .or_insert_with(|| Known::of(manifest));
             known.bases.extend(bases.iter().cloned());
             known.first_month = Some(Month::numbered(*first_month));
-            let months = months
-                .iter()
-                .map(|(month, epoch, bases)| (Month::numbered(*month), (*epoch, bases.clone())));
+            known.sub_accounts.extend(labels_of(sub_accounts));
+            let months = months.iter().map(|(month, epoch, bases, sub_accounts)| {
+                let delivered = Delivered {
+                    epoch: *epoch,
+                    bases: bases.clone(),
+                    sub_accounts: labels_of(sub_accounts).collect(),
+                };
+                (Month::numbered(*month), delivered)
+            });
             known.delivered.extend(months);
         }
     }
-    // An account is the source's that published it.
+    // An account is the source's that published it, or else began an import of
+    // it, or else said something of a read.
     for (manifest, row) in &sources {
-        for (account, month) in &row.begun {
+        for (account, month, read_at_ms) in &row.begun {
             let account = Account::from((manifest.provider.clone(), account.clone()));
             let known = accounts
                 .entry(account)
                 .or_insert_with(|| Known::of(manifest));
             if *month != 0 {
-                known.begun.insert(Month::numbered(*month));
+                let newest = known.begun.entry(Month::numbered(*month));
+                let newest = newest.or_insert(*read_at_ms);
+                *newest = (*newest).max(*read_at_ms);
+            }
+        }
+    }
+    for (manifest, row) in &sources {
+        for account in &row.reported {
+            let account = Account::from(account.clone());
+            accounts
+                .entry(account)
+                .or_insert_with(|| Known::of(manifest));
+        }
+        for (provider, account, month, outcome, reason, read_at_ms, since_ms) in &row.reads {
+            let account = Account::from((provider.clone(), account.clone()));
+            let known = accounts
+                .entry(account)
+                .or_insert_with(|| Known::of(manifest));
+            if let Some(outcome) = Outcome::named(outcome) {
+                let read = BadRead {
+                    outcome,
+                    reason: reason.clone(),
+                    read_at_ms: *read_at_ms,
+                    since_ms: *since_ms,
+                };
+                known.bad_reads.insert(Month::numbered(*month), read);
             }
         }
     }
     let undelivered = sources
         .into_iter()
-        .filter(|(_, row)| row.published.is_empty() && row.begun.is_empty())
+        .filter(|(_, row)| {
+            row.published.is_empty() && row.begun.is_empty() && row.reported.is_empty()
+        })
         .map(|(manifest, row)| (manifest.provider, row.source_id.clone()));
     Ok((accounts, undelivered.collect()))
 }
@@ -573,7 +775,7 @@ mod tests {
     use crate::query::figures::Figures;
     use crate::query::month::text_of;
     use crate::query::notes::{period_read, texts};
-    use crate::query::testing::{BOTH_BASES, filters, ms, question, source, times};
+    use crate::query::testing::{BOTH_BASES, asked, filters, ms, question, source, times};
 
     const NOW: &str = "2026-12-28 12:00:00";
     const SIX_MONTHS: [u32; 6] = [202_606, 202_607, 202_608, 202_609, 202_610, 202_611];
@@ -877,6 +1079,237 @@ mod tests {
         };
         assert_eq!(of("location"), [State::Held, State::Held]);
         assert_eq!(of("market"), [State::NoTotal, State::Held]);
+    }
+
+    /// The state and the reason of each account's month, as
+    /// `carbonql:coverage` tells them on `now` of the 30 days before `until`.
+    fn told(until: &str, now: &str, rows: &[SourceRow]) -> Vec<[String; 4]> {
+        let query = "sum_over_time(carbonql:coverage[30d])";
+        let answer = asked(query, [until, now], 100, rows).expect("an answer");
+        let series = answer.series.iter().map(|one| {
+            ["billing_account", "months", "state", "reason"].map(|label| {
+                let found = one.labels.iter().find(|(name, _)| name == label);
+                found.map_or_else(String::new, |(_, value)| value.clone())
+            })
+        });
+        series.collect()
+    }
+
+    /// T4.
+    #[test]
+    fn each_outcome_once() {
+        let read = ["2026-12-20 06:00:00", "2026-12-10 06:00:00"];
+        let november = |now: &str, row: SourceRow| {
+            let [[_, _, state, reason]] = told("2026-12-01", now, &[row])
+                .try_into()
+                .expect("one account");
+            (state, reason)
+        };
+        let not_yet = "not yet published";
+        let whole = "not known: the export does not hold the whole account";
+        let in_export = "not in the customer's export";
+        for (outcome, without, before, beside) in [
+            (
+                "denied",
+                "access denied",
+                None,
+                "access denied since 2026-12-10",
+            ),
+            (
+                "read_failed",
+                "published, not captured",
+                None,
+                "could not be read since 2026-12-10",
+            ),
+            ("not_whole", whole, None, "no whole export since 2026-12-10"),
+            (
+                "not_listed",
+                "not known: the sign-in does not see it",
+                None,
+                "not seen by the sign-in since 2026-12-10",
+            ),
+            (
+                "not_in_export",
+                in_export,
+                None,
+                "not in the customer's export since 2026-12-10",
+            ),
+            ("gone", "no longer offered by the cloud", None, ""),
+            (
+                "empty_answer",
+                "not known: the last read returned nothing",
+                Some(not_yet),
+                "reads return nothing since 2026-12-10",
+            ),
+            (
+                "not_yet_published",
+                "due, but not yet published",
+                Some(not_yet),
+                "read as not yet published since 2026-12-10",
+            ),
+        ] {
+            let pair = |state: &str, reason: &str| (state.to_owned(), reason.to_owned());
+            let missing = || {
+                let row = source("gcp", BOTH_BASES, 21).with("G", &[202_610], BOTH_BASES);
+                row.reading("G", 202_611, outcome, read)
+            };
+            let held = || missing().with("G", &[202_611], BOTH_BASES);
+            let (on_the_day, after) = ("2026-12-21 23:59:59", "2026-12-22");
+            assert_eq!(november(after, missing()), pair(outcome, without));
+            let expected = before.map_or(pair(outcome, without), |reason| pair("not_yet", reason));
+            assert_eq!(november(on_the_day, missing()), expected, "{outcome}");
+            for now in [on_the_day, after] {
+                assert_eq!(november(now, held()), pair("whole", beside), "{outcome}");
+            }
+
+            // The same words beside the emissions.
+            let range = times("2026-11-01", "2026-12-01", after);
+            let warnings = |row| {
+                let question = question(&range, &[row]);
+                Said::of(&question, &Figures::default(), &[]).warnings
+            };
+            let both = "location, market";
+            let text = format!("{both}: without 1 account: {without} for 2026-11 (gcp G)");
+            assert_eq!(warnings(missing()), [text]);
+            let text =
+                format!("{both}: 1 account shows an earlier read: gcp G for 2026-11, {beside}");
+            let expected: &[String] = if beside.is_empty() { &[] } else { &[text] };
+            assert_eq!(warnings(held()), expected);
+        }
+    }
+
+    /// T5: which of several things that are known is the state. Which read is
+    /// the last is said by ClickHouse, and tested there.
+    #[test]
+    fn the_last_read_speaks() {
+        let gcp = || source("gcp", BOTH_BASES, 21);
+        let to_october = || gcp().with("G", &[202_610], BOTH_BASES);
+        let on_20 = ["2026-12-20 06:00:00"; 2];
+        let state = |month: u32, now: &str, rows: &[SourceRow]| {
+            let question = question(&times("2026-11-01", "2026-12-01", now), rows);
+            let (account, _) = question.accounts.first_key_value().expect("an account");
+            match question.month_of(account, Month::numbered(month)) {
+                Found::Delivery(_) => "whole",
+                Found::Not(state) => state.name(),
+            }
+        };
+        let (before, over) = ("2026-12-21", "2026-12-22");
+        let begun = |row: SourceRow, read_at| row.beginning_at("G", 202_611, read_at);
+        let denied = || to_october().reading("G", 202_611, "denied", on_20);
+        let to_november = || gcp().with("G", &[202_611], BOTH_BASES);
+        for (now, row, expected) in [
+            (over, begun(to_november(), "2026-12-21"), "whole"),
+            (over, begun(denied(), "2026-12-20 05:59:59"), "denied"),
+            (over, begun(denied(), "2026-12-20 06:00:00"), "denied"),
+            (over, begun(denied(), "2026-12-20 06:00:01"), "unfinished"),
+            (
+                over,
+                begun(
+                    gcp().with("G", &[202_612], BOTH_BASES),
+                    "2026-12-20 06:00:00",
+                ),
+                "unfinished",
+            ),
+            (
+                before,
+                begun(to_october(), "2026-12-20 06:00:00"),
+                "unfinished",
+            ),
+            (before, denied(), "denied"),
+            (
+                over,
+                gcp()
+                    .with("G", &[202_612], BOTH_BASES)
+                    .reading("G", 202_611, "denied", on_20),
+                "denied",
+            ),
+            (
+                before,
+                gcp().with("G", &[202_612], BOTH_BASES),
+                "before_first",
+            ),
+            (before, to_october(), "not_yet"),
+            (over, to_october(), "not_known"),
+            // Known from a record alone, also from an old one.
+            (over, gcp().reading("G", 202_611, "gone", on_20), "gone"),
+            (
+                over,
+                gcp().reading("G", 202_501, "denied", on_20),
+                "not_known",
+            ),
+        ] {
+            let ctx = format!("{now}: {row:?}");
+            assert_eq!(state(202_611, now, &[row]), expected, "{ctx}");
+        }
+
+        // What was read goes before what other months let conclude.
+        let of_june = gcp().with("G", &[202_606], BOTH_BASES).reading(
+            "G",
+            202_605,
+            "empty_answer",
+            ["2026-07-01"; 2],
+        );
+        let of_june = [of_june];
+        assert_eq!(state(202_605, over, &of_june), "empty_answer");
+        assert_eq!(state(202_604, over, &of_june), "before_first");
+        assert_eq!(state(202_606, over, &of_june), "whole");
+
+        // For a basis.
+        let location: &[&str] = &["location"];
+        let of_basis = |row: SourceRow| {
+            let question = question(&times("2026-11-01", "2026-12-01", over), &[row]);
+            let (account, _) = question.accounts.first_key_value().expect("an account");
+            question.found(account, Month::numbered(202_611), "market")
+        };
+        let only = || source("gcp", location, 21).with("G", &[202_611], location);
+        let named_before = || only().with("G", &[202_610], BOTH_BASES);
+        let without_it = source("gcp", location, 21).reading("G", 202_611, "denied", on_20);
+        let of_denied = Outcome::named("denied").expect("an outcome");
+        for (row, expected) in [
+            (to_november(), Found::Delivery(202_611)),
+            (named_before(), Found::Not(State::NoTotal)),
+            (only(), Found::Not(State::NeverPublished)),
+            (without_it, Found::Not(State::NeverPublished)),
+            (denied(), Found::Not(State::Read(of_denied))),
+        ] {
+            assert_eq!(of_basis(row.clone()), expected, "{row:?}");
+        }
+
+        // One account from two sources has one state.
+        let mut one = gcp().reading("G", 202_611, "denied", on_20);
+        one.source_id = "gcp-one".to_owned();
+        one.reads.clear();
+        let two = [one, to_november()];
+        let range = times("2026-11-01", "2026-12-01", over);
+        assert_eq!(question(&range, &two).accounts.len(), 1);
+        assert_eq!(question(&range, &two).undelivered, [""; 0]);
+        assert_eq!(state(202_611, over, &two), "whole");
+    }
+
+    /// The rest of T5: a cloud that could not be read holds no month back.
+    #[test]
+    fn who_was_read_holds_nothing_back() {
+        let at = |now: &str, rows: &[SourceRow]| {
+            let question = question(&times("2026-11-10", now, now), rows);
+            period(&question).0[0].clone()
+        };
+        let p = || source("p", BOTH_BASES, 10).with("P", &[202_610, 202_611], BOTH_BASES);
+        let other =
+            |provider: &str| source(provider, BOTH_BASES, 21).with("A", &[202_610], BOTH_BASES);
+        let read = |provider: &str, outcome: &str| {
+            other(provider).reading("A", 202_611, outcome, ["2026-12-09"; 2])
+        };
+        let (before, over) = ("2026-12-10", "2026-12-22");
+        let november = "location: 2026-11";
+        let october = "location: 2026-10";
+        assert_eq!(
+            at(before, &[p(), read("q", "denied"), read("r", "denied")]),
+            november
+        );
+        assert_eq!(at(over, &[p(), read("q", "not_yet_published")]), november);
+        assert_eq!(at(before, &[p(), read("q", "not_yet_published")]), october);
+        assert_eq!(at(before, &[p(), other("q")]), october);
+        assert_eq!(at(before, &[p(), read("q", "denied")]), november);
     }
 
     /// The rest of T3: whose month is waited for, and who is told of.
