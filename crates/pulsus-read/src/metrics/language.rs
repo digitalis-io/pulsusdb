@@ -10,7 +10,7 @@ use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
 use pulsus_costql::errors::not_built;
 use pulsus_language::answer::Answer;
-use pulsus_language::error::LanguageError;
+use pulsus_language::error::{Code, LanguageError};
 use pulsus_language::form::Asked;
 use pulsus_language::statement::Statement;
 use pulsus_model::Tenant;
@@ -112,13 +112,27 @@ impl<'a> Reading<'a> {
             self.budget.charge(points).map_err(ReadError::QueryTooBroad)
         };
         let read = self.engine.dispatch.fetch_each_with(outgoing, each).await;
-        match &read {
-            Err(ReadError::Clickhouse(ChError::Server { code, .. })) => {
-                (sent.refusal)(*code).map_or(read, |refusal| Err(refusal.into()))
-            }
-            _ => read,
-        }
+        let refusal = match &read {
+            Err(ReadError::Clickhouse(failure)) => refused(failure, sent.refusal),
+            _ => None,
+        };
+        refusal.map_or(read, |refusal| Err(refusal.into()))
     }
+}
+
+/// What a failure of ClickHouse means to a language: what it says of the code
+/// itself, and else that the server cannot be read now if that is what failed.
+fn refused(
+    failure: &ChError,
+    of_language: &(dyn Fn(i32) -> Option<LanguageError> + Sync),
+) -> Option<LanguageError> {
+    let own = match failure {
+        ChError::Server { code, .. } => of_language(*code),
+        _ => None,
+    };
+    let is_lost = own.is_none() && failure.is_server_failure();
+    let lost = || LanguageError::new(Code::SourceUnavailable, format!("{failure}; send it again"));
+    own.or_else(|| is_lost.then(lost))
 }
 
 /// A row of the costs: a series' labels, its points as the numbers of their
@@ -270,7 +284,6 @@ mod tests {
     use std::sync::Arc;
 
     use pulsus_carbonql::query::render::CarbonTables;
-    use pulsus_language::error::Code;
     use pulsus_recent::promql::{PromqlStore, StoreConfig};
 
     use super::*;
