@@ -112,7 +112,7 @@ FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batch
       FROM {all_servers:{language}_publications}
       WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
         AND {dates}_from < {until:DateTime('UTC')} AND {dates}_until > {from:DateTime('UTC')}
-      GROUP BY scope_key)
+      GROUP BY {scope})
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0";
 
 /// The batches of each scope's newest bill, of the bills that can have a line
@@ -121,7 +121,9 @@ pub fn published_batches(tables: &CatalogueTables, basis: DateBasis, span: &Span
     let sql = tables.render(PUBLISHED_BATCHES);
     Statement {
         tables: tables.table(publications::TABLE),
-        sql: sql.replace("{dates}", basis.columns()),
+        sql: sql
+            .replace("{dates}", basis.columns())
+            .replace("{scope}", SCOPE),
         parameters: span.parameters(),
     }
 }

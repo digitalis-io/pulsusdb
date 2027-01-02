@@ -120,7 +120,12 @@ fn by_sign<Kind: DataKind>() -> impl Iterator<Item = (Sign, ImportState)> {
 
 /// The outcomes of a step after which an import never counts.
 pub fn ends<Kind: DataKind>() -> Vec<&'static str> {
-    Vec::new()
+    let over = by_sign::<Kind>().filter(|(_, state)| state.is_over());
+    let outcomes = over.filter_map(|(sign, _)| match sign {
+        Sign::Step(_, outcome) | Sign::Last(outcome) => Some(outcome),
+        Sign::Publication(_) => None,
+    });
+    outcomes.collect()
 }
 
 impl ImportState {
@@ -173,6 +178,24 @@ impl ImportState {
             self,
             ImportState::Expired | ImportState::QuarantinedAtCreate(_)
         )
+    }
+
+    /// Whether it can never become one that counts, so that nobody needs the
+    /// lines. Of a published one, its publications tell.
+    fn is_over(self) -> bool {
+        match self {
+            ImportState::FailedChecks
+            | ImportState::Expired
+            | ImportState::QuarantinedAtCreate(_)
+            | ImportState::Quarantined(_) => true,
+            // A failed load can be replayed.
+            ImportState::Receiving
+            | ImportState::Committed
+            | ImportState::Validated
+            | ImportState::FailedLoad
+            | ImportState::Published
+            | ImportState::Superseded => false,
+        }
     }
 
     /// Whether the scope's newest publication has decided it, and is shown.

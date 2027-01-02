@@ -1,6 +1,8 @@
 //! The claimed rows of an import, the statements over them, and when what
 //! they answered is complete.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use clickhouse::Row;
 use futures::StreamExt;
 use pulsus_catalogue::claim::{
@@ -246,18 +248,20 @@ impl DigestRow {
     pub const TABLE: &'static str = "import_digests";
 }
 
-/// A batch of its own: a random UUID, never [`NO_BATCH`].
+/// A batch of its own, whose ID says that its try begins now. It is never
+/// [`NO_BATCH`].
 pub fn new_batch_id() -> Result<Uuid, ClaimError> {
-    let random = claim::new_claim_id()?;
-    // The version and the variant RFC 9562 gives a random UUID.
-    let upper = (random >> 64) as u64 & !(0xF << 12) | 4 << 12;
-    let lower = random as u64 & !(0b11 << 62) | 0b10 << 62;
-    Ok((upper, lower))
+    let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+    batch_id_at(since_1970.unwrap_or_default().as_millis() as u64)
 }
 
-/// A batch whose try began at `began_at`, in Unix milliseconds.
-pub fn batch_id_at(_began_at: u64) -> Result<Uuid, ClaimError> {
-    new_batch_id()
+/// RFC 9562's UUID of version 7: 48 bits of `began_at`, in Unix milliseconds,
+/// and 74 random ones.
+fn batch_id_at(began_at: u64) -> Result<Uuid, ClaimError> {
+    let random = claim::new_claim_id()?;
+    let upper = began_at << 16 | 7 << 12 | (random >> 64) as u64 & 0xFFF;
+    let lower = random as u64 & !(0b11 << 62) | 0b10 << 62;
+    Ok((upper, lower))
 }
 
 /// The key of a part's row.
