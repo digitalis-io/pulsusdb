@@ -921,8 +921,8 @@ mod tests {
         let app = Router::new()
             .route(
                 "/api/v1/query",
-                get(|Query(q): Query<HashMap<String, String>>| async move {
-                    StatusCode::from_u16(q["s"].parse().unwrap()).unwrap()
+                get(|Query(asked): Query<HashMap<String, String>>| async move {
+                    StatusCode::from_u16(asked["s"].parse().unwrap()).unwrap()
                 }),
             )
             .layer(RequestMetricsLayer::new(metrics));

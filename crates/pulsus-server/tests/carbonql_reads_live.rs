@@ -262,21 +262,21 @@ async fn what_is_missing() {
     register(sender, "t1", "a", "aws", of_both);
     register(sender, "t1", "z", "azure", &["market"]);
     register(sender, "t2", "g", "gcp", of_both);
-    let [g, a, z] = ["g", "a", "z"].map(|source_id| desk("t1", source_id));
-    deliver(g, &google_november(), 1);
-    deliver(z, &azure_november(), 1);
+    let [google, amazon, azure] = ["g", "a", "z"].map(|source_id| desk("t1", source_id));
+    deliver(google, &google_november(), 1);
+    deliver(azure, &azure_november(), 1);
 
     let mut sent = Statements::default();
     let failed = json!({
         "scope": ["P-1", "2026-11"], "outcome": "read_failed", "read_at": on(18),
         "reason": "file 2 of 3 could not be read",
     });
-    let reply = sent.of(a.record(&failed), 201, 6, "a record");
+    let reply = sent.of(amazon.record(&failed), 201, 6, "a record");
     assert_recorded(&reply, 201, "null");
-    let reply = sent.of(a.record(&failed), 200, 3, "its repeat");
+    let reply = sent.of(amazon.record(&failed), 200, 3, "its repeat");
     assert_recorded(&reply, 200, "null");
     assert_recorded(
-        &z.reports(["Z-2", "2026-11"], "denied", &on(20)),
+        &azure.reports(["Z-2", "2026-11"], "denied", &on(20)),
         201,
         "null",
     );
@@ -327,7 +327,7 @@ async fn what_is_missing() {
 
     // Question 3.
     for day in [20, 27] {
-        let reply = z.reports(["Z-1", "2026-11"], "denied", &on(day));
+        let reply = azure.reports(["Z-1", "2026-11"], "denied", &on(day));
         assert_recorded(&reply, 201, "[0,0,0,1797400800000,1]");
     }
     let of_azure =
@@ -351,8 +351,8 @@ async fn what_is_missing() {
     };
     let of_111 = row("111", &[both("60")]);
     let october = vec![of_111.clone(), row("222", &[both("40")])];
-    deliver(a, &payer("2026-10", october), 1);
-    deliver(a, &payer("2026-11", vec![of_111]), 1);
+    deliver(amazon, &payer("2026-10", october), 1);
+    deliver(amazon, &payer("2026-11", vec![of_111]), 1);
     let asked = |sub_account: &str| {
         let filters = format!(r#"billing_account="P-5", sub_account="{sub_account}""#);
         labels("t1", &of_missing(&filters))
@@ -372,14 +372,14 @@ async fn what_is_missing() {
         rows: vec![gone],
         ..google_november()
     };
-    deliver(g, &of_gone, 1);
+    deliver(google, &of_gone, 1);
     let by_project = r#"sum by (billing_account, sub_account, state) (sum_over_time(carbonql:coverage{billing_account="GB-7"}[30d]))"#;
     assert_eq!(
         labels("t1", &path(by_project, Times::At(DECEMBER))),
         ["GB-7|(id gone, number 802583874831)|whole|"]
     );
 
-    the_list_of_sources(g);
+    the_list_of_sources(google);
     sent.assert_sent(&client, database.name()).await;
     assert_statements(&client, &requests).await;
 }

@@ -15,8 +15,8 @@ use super::costql::{run, with};
 /// How much more the second tenant has.
 pub const MORE: i128 = 7;
 pub const LM: &[&str] = &["location", "market"];
-pub const L: &[&str] = &["location"];
-pub const M: &[&str] = &["market"];
+pub const LOCATION: &[&str] = &["location"];
+pub const MARKET: &[&str] = &["market"];
 
 /// The second tenant's name.
 pub fn more_of(tenant: &str) -> String {

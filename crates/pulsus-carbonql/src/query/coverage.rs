@@ -282,16 +282,19 @@ mod tests {
         };
         let of_g = "billing_account=G, months=2026-11, provider=gcp";
         let of_h = "billing_account=H, months=2026-11, provider=gcp";
-        let (g, h) = (
+        let (whole, lacking) = (
             format!("{of_g}, state=whole"),
             format!("{of_h}, {not_known}"),
         );
         for (query, expected) in [
-            ("COVERAGE", format!("{g}: 1\n{h}: 1")),
-            (r#"COVERAGE{state="whole"}"#, format!("{g}: 1")),
-            (r#"COVERAGE{state!~"whole|no_row"}"#, format!("{h}: 1")),
-            (r#"COVERAGE{reason!=""}"#, format!("{h}: 1")),
-            (r#"COVERAGE{reason=""}"#, format!("{g}: 1")),
+            ("COVERAGE", format!("{whole}: 1\n{lacking}: 1")),
+            (r#"COVERAGE{state="whole"}"#, format!("{whole}: 1")),
+            (
+                r#"COVERAGE{state!~"whole|no_row"}"#,
+                format!("{lacking}: 1"),
+            ),
+            (r#"COVERAGE{reason!=""}"#, format!("{lacking}: 1")),
+            (r#"COVERAGE{reason=""}"#, format!("{whole}: 1")),
             (
                 "sum by (state) (COVERAGE)",
                 "months=2026-11, state=not_known: 1\nmonths=2026-11, state=whole: 1".to_owned(),
@@ -316,13 +319,13 @@ mod tests {
             ),
             (
                 r#"COVERAGE{sub_account="shop"}"#,
-                format!("{g}, sub_account=shop: 1"),
+                format!("{whole}, sub_account=shop: 1"),
             ),
             (
                 r#"COVERAGE{sub_account!="shop"}"#,
-                format!("{g}, sub_account={gone}: 1\n{h}: 1"),
+                format!("{whole}, sub_account={gone}: 1\n{lacking}: 1"),
             ),
-            (r#"COVERAGE{sub_account=""}"#, format!("{h}: 1")),
+            (r#"COVERAGE{sub_account=""}"#, format!("{lacking}: 1")),
             // Nobody names 333, so every account is asked about it.
             (
                 r#"COVERAGE{sub_account="333"}"#,

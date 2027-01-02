@@ -6,7 +6,9 @@
 
 use serde_json::{Value, json};
 
-use super::carbonql_store::{Amount, Delivery, L, LM, M, Read, Row, Store, both, on, row, times};
+use super::carbonql_store::{
+    Amount, Delivery, LM, LOCATION, MARKET, Read, Row, Store, both, on, row, times,
+};
 use super::costql::Reply;
 use super::costql_query::{Times, path};
 
@@ -136,7 +138,7 @@ const fn delivery_on(
 const GOOGLE: Delivery = delivery("g", "gcp", "G");
 const AMAZON: Delivery = delivery("a", "aws", "P");
 const ORACLE: Delivery = delivery("o", "oci", "O");
-const AZURE: Delivery = delivery_on(M, "z", "azure", "Z");
+const AZURE: Delivery = delivery_on(MARKET, "z", "azure", "Z");
 
 impl Delivery {
     fn of(&self, month: &str, rows: Vec<Row>) -> Delivery {
@@ -174,7 +176,7 @@ fn single(kilograms: &'static str) -> Vec<Row> {
 
 /// A row of `kilograms` that Azure's portal calls market-based.
 fn by_portal(kilograms: &'static str) -> Vec<Row> {
-    let label = row("x", &[on(M, kilograms)]);
+    let label = row("x", &[on(MARKET, kilograms)]);
     vec![Row {
         market_from: "label",
         ..label
@@ -188,10 +190,10 @@ pub fn scopes(
 ) -> Vec<Amount> {
     vec![
         both(first),
-        on(L, second),
-        on(M, second_market),
-        Amount("3", "location", third, L),
-        Amount("3", "market", third_market, M),
+        on(LOCATION, second),
+        on(MARKET, second_market),
+        Amount("3", "location", third, LOCATION),
+        Amount("3", "market", third_market, MARKET),
     ]
 }
 
@@ -228,12 +230,12 @@ pub fn amazon_november() -> Delivery {
 /// November of `Z-1`: 20, market-based by the portal's label.
 pub fn azure_november() -> Delivery {
     let amounts = [
-        Amount("1", "both", "0.5", M),
-        on(M, "4.5"),
-        Amount("3", "market", "10", M),
-        Amount("1", "both", "0", M),
-        on(M, "1"),
-        Amount("3", "market", "4", M),
+        Amount("1", "both", "0.5", MARKET),
+        on(MARKET, "4.5"),
+        Amount("3", "market", "10", MARKET),
+        Amount("1", "both", "0", MARKET),
+        on(MARKET, "1"),
+        Amount("3", "market", "4", MARKET),
     ];
     let rows = amounts.map(|amount| Row {
         market_from: "label",
@@ -391,7 +393,7 @@ fn three_clouds(store: &mut Store) -> Vec<Case> {
     store.source("i", "imported", LM, 19, 1);
     let not_stated = row("x", &[Amount("1", "not_stated", "5", &[])]);
     store.publish(&delivery("i", "imported", "F").of("2026-11", vec![not_stated]));
-    store.of("B1").source("z", "azure", M, 19, 1);
+    store.of("B1").source("z", "azure", MARKET, 19, 1);
     store.publish(&azure_november());
 
     const AZURE: &str = r#"provider="azure""#;
@@ -443,19 +445,28 @@ fn bases_of_deliveries(store: &mut Store) -> Vec<Case> {
     store.of("B7").source("g", "gcp", LM, 19, 1);
     store.publish(&GOOGLE.of(
         "2022-12",
-        vec![row("x", &[on(L, "100"), Amount("1", "both", "0", L)])],
+        vec![row(
+            "x",
+            &[on(LOCATION, "100"), Amount("1", "both", "0", LOCATION)],
+        )],
     ));
-    store.publish(&GOOGLE.of("2023-01", vec![row("x", &[on(L, "100"), on(M, "40")])]));
+    store.publish(&GOOGLE.of(
+        "2023-01",
+        vec![row("x", &[on(LOCATION, "100"), on(MARKET, "40")])],
+    ));
 
     // Oracle's support is market-based only, and nothing.
     store.of("B6").source("o", "oci", LM, 19, 1);
-    let computing = row("r", &[both("0"), on(L, "3"), on(M, "1")]);
-    store.publish(&ORACLE.of("2026-11", vec![computing, row("sp", &[on(M, "0")])]));
+    let computing = row("r", &[both("0"), on(LOCATION, "3"), on(MARKET, "1")]);
+    store.publish(&ORACLE.of("2026-11", vec![computing, row("sp", &[on(MARKET, "0")])]));
 
     const HOURLY: &[&str] = &["market_hourly"];
     const THREE: &[&str] = &["location", "market", "market_hourly"];
     store.of("B9").source("g", "gcp", THREE, 19, 1);
-    let of_three = vec![row("x", &[on(L, "100"), on(M, "30"), on(HOURLY, "55")])];
+    let of_three = vec![row(
+        "x",
+        &[on(LOCATION, "100"), on(MARKET, "30"), on(HOURLY, "55")],
+    )];
     store.publish(&Delivery {
         bases: THREE,
         ..GOOGLE.of("2026-11", of_three)
@@ -471,11 +482,11 @@ fn bases_of_deliveries(store: &mut Store) -> Vec<Case> {
     let unnamed = "00000000-0000-4000-8000-0000000000ff";
     let of_nobody = AMAZON.with_account("P-1").of("2026-11", Vec::new());
     for kilograms in ["110", "40"] {
-        store.store(&of_nobody, &row("x", &[on(L, kilograms)]), unnamed);
+        store.store(&of_nobody, &row("x", &[on(LOCATION, kilograms)]), unnamed);
     }
 
     // A month in which an account emitted nothing.
-    store.of("nothing").source("z", "azure", M, 19, 1);
+    store.of("nothing").source("z", "azure", MARKET, 19, 1);
     store.publish(&AZURE.with_account("Z-1").of("2026-11", Vec::new()));
 
     let month = "2026-11";
@@ -551,14 +562,14 @@ fn horizons_and_gases(store: &mut Store) -> Vec<Case> {
     };
     store.of("short").source("g", "gcp", LM, 19, 1);
     let mut rows = single("10");
-    rows.push(short("7", M));
+    rows.push(short("7", MARKET));
     store.publish(&GOOGLE.of("2026-11", rows));
 
     // Beside one that lacks a basis, which it does not make up for.
     store.of("short-part").source("g", "gcp", LM, 19, 1);
     let rows = vec![
         row("a", &[both("10")]),
-        row("b", &[on(M, "4")]),
+        row("b", &[on(MARKET, "4")]),
         short("7", LM),
     ];
     store.publish(&GOOGLE.of("2026-11", rows));
@@ -631,7 +642,7 @@ fn horizons_and_gases(store: &mut Store) -> Vec<Case> {
 /// Totals of the cloud's own that differ from its scopes', and three numbers
 /// that no binary fraction holds, in two orders.
 fn differing_totals(store: &mut Store) -> Vec<Case> {
-    let amounts = [both("1"), on(M, "10"), Amount("3", "both", "9", LM)];
+    let amounts = [both("1"), on(MARKET, "10"), Amount("3", "both", "9", LM)];
     let with_total = |differences| Row {
         differences,
         ..row("x", &amounts)
@@ -678,7 +689,7 @@ fn differing_totals(store: &mut Store) -> Vec<Case> {
 
 fn whole_years(store: &mut Store) -> Vec<Case> {
     store.of("T13").source("g", "gcp", LM, 19, 1);
-    store.source("z", "azure", M, 19, 1);
+    store.source("z", "azure", MARKET, 19, 1);
     for month in months(2025, 1..=12) {
         store.publish(&GOOGLE.of(&month, single("100")));
     }
@@ -792,13 +803,13 @@ fn of_scopes(
     vec![row("x", &amounts)]
 }
 
-const CLOUD_P: Delivery = delivery_on(L, "p", "p", "P");
-const CLOUD_Q: Delivery = delivery_on(L, "q", "q", "Q");
+const CLOUD_P: Delivery = delivery_on(LOCATION, "p", "p", "P");
+const CLOUD_Q: Delivery = delivery_on(LOCATION, "q", "q", "Q");
 
 fn publish_p(store: &mut Store) {
-    store.source("p", "p", L, 19, 1);
-    store.publish(&CLOUD_P.of("2026-09", of_scopes(L, "100", None)));
-    store.publish(&CLOUD_P.of("2026-10", of_scopes(L, "110", None)));
+    store.source("p", "p", LOCATION, 19, 1);
+    store.publish(&CLOUD_P.of("2026-09", of_scopes(LOCATION, "100", None)));
+    store.publish(&CLOUD_P.of("2026-10", of_scopes(LOCATION, "110", None)));
 }
 
 /// The four questions of the grid: `q` in October, both, both in two months,
@@ -808,13 +819,13 @@ fn grid(
     [of_q, october, two_months]: [&'static str; 3],
     [alone, of_both, since_september, by_cloud]: [&[&'static str]; 4],
 ) -> Vec<Case> {
-    const P: &[(&str, &str)] = &[("provider", "p")];
-    const Q: &[(&str, &str)] = &[("provider", "q")];
+    const BY_P: &[(&str, &str)] = &[("provider", "p")];
+    const BY_Q: &[(&str, &str)] = &[("provider", "q")];
     let month = "2026-10";
     let shown = |kilograms, months| vec![("location", kilograms, months, &[][..])];
     let is_held = !of_q.is_empty();
-    let mut clouds = vec![("location", "110", month, P)];
-    clouds.extend(is_held.then_some(("location", of_q, month, Q)));
+    let mut clouds = vec![("location", "110", month, BY_P)];
+    clouds.extend(is_held.then_some(("location", of_q, month, BY_Q)));
     let of_q = if is_held {
         shown(of_q, month)
     } else {
@@ -858,8 +869,8 @@ fn two_clouds(store: &mut Store) -> Vec<Case> {
             "X9" => ("-2", None),
             _ => ("60", None),
         };
-        let basis = if tenant == "X2" { M } else { L };
-        store.source("q", "q", if tenant == "X2" { M } else { LM }, 19, 1);
+        let basis = if tenant == "X2" { MARKET } else { LOCATION };
+        store.source("q", "q", if tenant == "X2" { MARKET } else { LM }, 19, 1);
         let of_q = Delivery {
             bases: basis,
             ..CLOUD_Q
@@ -1009,7 +1020,7 @@ fn accounts_in_a_payer(store: &mut Store) -> Vec<Case> {
 
 /// Z4, Z5 and R6.
 fn clouds_that_refuse(store: &mut Store) -> Vec<Case> {
-    store.of("Z5").source("z", "azure", M, 19, 1);
+    store.of("Z5").source("z", "azure", MARKET, 19, 1);
     store.publish(&azure_november());
     for account in ["Z-2", "333"] {
         store.record(&Read {
@@ -1069,16 +1080,16 @@ fn clouds_that_refuse(store: &mut Store) -> Vec<Case> {
 
 /// X3, a month before the first, a tie, two sources and an old record.
 fn reads_of_q(store: &mut Store) -> Vec<Case> {
-    let q = |month, kilograms| CLOUD_Q.of(month, of_scopes(L, kilograms, None));
+    let of_cloud_q = |month, kilograms| CLOUD_Q.of(month, of_scopes(LOCATION, kilograms, None));
     for (tenant, outcome) in [("X3", "denied"), ("X3-failed", "read_failed")] {
         publish_p(store.of(tenant));
         store.source("q", "q", LM, 19, 1);
-        store.publish(&q("2026-09", "50"));
+        store.publish(&of_cloud_q("2026-09", "50"));
         store.record(&Read { outcome, ..DENIED });
     }
 
     store.of("T13-May").source("q", "q", LM, 19, 1);
-    store.publish(&q("2026-06", "50"));
+    store.publish(&of_cloud_q("2026-06", "50"));
     store.record(&Read {
         outcome: "empty_answer",
         month: "2026-05",
@@ -1086,7 +1097,7 @@ fn reads_of_q(store: &mut Store) -> Vec<Case> {
     });
 
     store.of("tie").source("q", "q", LM, 19, 1);
-    store.publish_read(&q("2026-10", "50"), DENIED.read_at);
+    store.publish_read(&of_cloud_q("2026-10", "50"), DENIED.read_at);
     store.record(&DENIED);
 
     store.of("two-sources").source("q-one", "q", LM, 19, 1);
@@ -1097,7 +1108,7 @@ fn reads_of_q(store: &mut Store) -> Vec<Case> {
     });
     let of_two = Delivery {
         source_id: "q-two",
-        ..q("2026-10", "50")
+        ..of_cloud_q("2026-10", "50")
     };
     store.publish_read(&of_two, "2026-12-21 06:00:00");
 
@@ -1296,7 +1307,7 @@ pub fn of_a_day(store: &mut Store) -> Vec<Asked> {
     // Question 3: a year of three clouds.
     store.of("year").source("g", "gcp", LM, 21, 1);
     store.source("a", "aws", LM, 21, 1);
-    store.source("z", "azure", M, 19, 1);
+    store.source("z", "azure", MARKET, 19, 1);
     store.publish(&google_november());
     store.publish(&amazon_november());
     store.publish(&azure_november());
@@ -1312,7 +1323,7 @@ pub fn of_a_day(store: &mut Store) -> Vec<Asked> {
     }
 
     store.of("T6").source("g", "gcp", LM, 16, 1);
-    store.source("z", "azure", M, 19, 1);
+    store.source("z", "azure", MARKET, 19, 1);
     for month in months(2026, 1..=12) {
         store.publish(&GOOGLE.of(&month, single("100")));
     }
@@ -1322,7 +1333,7 @@ pub fn of_a_day(store: &mut Store) -> Vec<Asked> {
 
     publish_p(store.of("X1"));
     store.source("q", "q", LM, 19, 1);
-    store.publish(&CLOUD_Q.of("2026-09", of_scopes(L, "50", None)));
+    store.publish(&CLOUD_Q.of("2026-09", of_scopes(LOCATION, "50", None)));
 
     store.of("two-reasons").source("p", "p", LM, 10, 1);
     store.source("q", "q", LM, 21, 1);
@@ -1340,7 +1351,7 @@ pub fn of_a_day(store: &mut Store) -> Vec<Asked> {
     // X3h: Q's October is refused before its publishing day.
     publish_p(store.of("X3h"));
     store.source("q", "q", LM, 19, 1);
-    store.publish(&CLOUD_Q.of("2026-09", of_scopes(L, "50", None)));
+    store.publish(&CLOUD_Q.of("2026-09", of_scopes(LOCATION, "50", None)));
     store.record(&Read {
         read_at: "2026-11-05 06:00:00",
         ..DENIED

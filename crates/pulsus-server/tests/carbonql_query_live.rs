@@ -35,7 +35,7 @@ use carbonql_cases::{
     Case, amazon_november, azure_november, google_november, larger, of_one_account, of_past_months,
     scopes,
 };
-use carbonql_store::{Delivery, L, LM, M, MORE, Row, Store, more_of, on, row};
+use carbonql_store::{Delivery, LM, LOCATION, MARKET, MORE, Row, Store, more_of, on, row};
 use costql::{Reply, Sender, Server, call, envelope, import_of, texts, with};
 use costql_query::{
     DECEMBER, NOVEMBER, Times, assert_statements, encoded, get, get_with, path, post,
@@ -146,7 +146,11 @@ fn publish(sender: Sender, tenant: &str, delivery: &Delivery, factor: i128, day:
 /// The year of question 3, as its senders send it, and what does not count:
 /// a November that is corrected, a validation and an import refused as stale.
 fn send_a_year(sender: Sender, tenant: &str, factor: i128) {
-    for (source, bases) in [(["g", "gcp"], LM), (["a", "aws"], LM), (["z", "azure"], M)] {
+    for (source, bases) in [
+        (["g", "gcp"], LM),
+        (["a", "aws"], LM),
+        (["z", "azure"], MARKET),
+    ] {
         register(sender, tenant, source, bases, 1);
     }
     let of_month = |delivery: &Delivery, month: u32, kilograms| {
@@ -410,7 +414,10 @@ fn two_rows_of_one_resource(sender: Sender) {
         resource: Some("r"),
         ..row("x", amounts)
     };
-    let apart = of_one(vec![amounts(&[on(L, "3")]), amounts(&[on(M, "1")])]);
+    let apart = of_one(vec![
+        amounts(&[on(LOCATION, "3")]),
+        amounts(&[on(MARKET, "1")]),
+    ]);
     let joined = of_one(vec![amounts(&scopes(["0", "3", "1", "0", "0"]))]);
     for (tenant, factor) in TENANTS {
         register(sender, tenant, ["o", "oci"], LM, 1);
@@ -469,7 +476,11 @@ async fn published_while_asked() {
         values.collect()
     };
     for (tenant, factor) in TENANTS {
-        for (source, bases) in [(["g", "gcp"], LM), (["a", "aws"], LM), (["z", "azure"], M)] {
+        for (source, bases) in [
+            (["g", "gcp"], LM),
+            (["a", "aws"], LM),
+            (["z", "azure"], MARKET),
+        ] {
             register(sender, tenant, source, bases, 1);
         }
         for delivery in [&google, &amazon_november(), &azure_november()] {
@@ -552,7 +563,11 @@ async fn names_beside_metrics() {
     let client = client(&database).await;
     let server = spawn_with(port, &database, &[("PULSUS_CACHE_TTL", "1s")]);
     let sender = server.emissions();
-    for (source, bases) in [(["g", "gcp"], LM), (["a", "aws"], LM), (["z", "azure"], M)] {
+    for (source, bases) in [
+        (["g", "gcp"], LM),
+        (["a", "aws"], LM),
+        (["z", "azure"], MARKET),
+    ] {
         register(sender, "t1", source, bases, 1);
     }
     for delivery in [google_november(), amazon_november(), azure_november()] {

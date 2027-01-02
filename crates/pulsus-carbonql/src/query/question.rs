@@ -1293,7 +1293,7 @@ mod tests {
             let question = question(&times("2026-11-10", now, now), rows);
             period(&question).0[0].clone()
         };
-        let p = || source("p", BOTH_BASES, 10).with("P", &[202_610, 202_611], BOTH_BASES);
+        let published = || source("p", BOTH_BASES, 10).with("P", &[202_610, 202_611], BOTH_BASES);
         let other =
             |provider: &str| source(provider, BOTH_BASES, 21).with("A", &[202_610], BOTH_BASES);
         let read = |provider: &str, outcome: &str| {
@@ -1303,13 +1303,22 @@ mod tests {
         let november = "location: 2026-11";
         let october = "location: 2026-10";
         assert_eq!(
-            at(before, &[p(), read("q", "denied"), read("r", "denied")]),
+            at(
+                before,
+                &[published(), read("q", "denied"), read("r", "denied")]
+            ),
             november
         );
-        assert_eq!(at(over, &[p(), read("q", "not_yet_published")]), november);
-        assert_eq!(at(before, &[p(), read("q", "not_yet_published")]), october);
-        assert_eq!(at(before, &[p(), other("q")]), october);
-        assert_eq!(at(before, &[p(), read("q", "denied")]), november);
+        assert_eq!(
+            at(over, &[published(), read("q", "not_yet_published")]),
+            november
+        );
+        assert_eq!(
+            at(before, &[published(), read("q", "not_yet_published")]),
+            october
+        );
+        assert_eq!(at(before, &[published(), other("q")]), october);
+        assert_eq!(at(before, &[published(), read("q", "denied")]), november);
     }
 
     /// The rest of T3: whose month is waited for, and who is told of.
