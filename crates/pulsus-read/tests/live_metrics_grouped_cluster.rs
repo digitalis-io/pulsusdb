@@ -251,7 +251,7 @@ type Answer = Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>;
 
 fn answer_of(result: QueryResult) -> Answer {
     let mut out: Answer = match result {
-        QueryResult::Matrix(m) => m
+        QueryResult::Matrix(matrix) => matrix
             .into_iter()
             .map(|series| {
                 (
