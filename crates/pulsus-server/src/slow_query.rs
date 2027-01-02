@@ -227,11 +227,11 @@ impl Meter {
         let record = self.0.clone();
         move |item, out| match &record {
             None => render(item, out),
-            Some(r) => {
+            Some(kept) => {
                 let started = Instant::now();
                 render(item, out);
-                r.add_encode(started.elapsed());
-                r.add_answer(1, points(item) as u64);
+                kept.add_encode(started.elapsed());
+                kept.add_answer(1, points(item) as u64);
             }
         }
     }
@@ -251,11 +251,11 @@ impl Meter {
         let record = self.0.clone();
         move |item| match &record {
             None => render(item),
-            Some(r) => {
+            Some(kept) => {
                 let started = Instant::now();
                 let out = render(item);
-                r.add_encode(started.elapsed());
-                r.add_answer(1, points(item) as u64);
+                kept.add_encode(started.elapsed());
+                kept.add_answer(1, points(item) as u64);
                 out
             }
         }
@@ -321,8 +321,8 @@ impl HttpBody for SlowBody {
             seen.record.add_poll(false, started.elapsed());
         }
         let frame = std::task::ready!(polled);
-        if let Some(Ok(f)) = &frame
-            && let Some(data) = f.data_ref()
+        if let Some(Ok(sent)) = &frame
+            && let Some(data) = sent.data_ref()
         {
             *this.bytes += data.len() as u64;
         }
@@ -482,8 +482,8 @@ fn duration_text(ms: i64) -> String {
     }
 }
 
-fn decision_text(d: Option<Decision>) -> String {
-    match d {
+fn decision_text(decision: Option<Decision>) -> String {
+    match decision {
         None => "-".to_string(),
         Some(Decision {
             outcome,
@@ -671,8 +671,11 @@ fn redact(query: &str) -> String {
         let next = rest.find(['"', '\'', '`']);
         // Outside a literal, a Digest parameter list runs to the end of its
         // line, across any quotes in it.
-        if let Some(c) = DIGEST.captures(&rest[..next.unwrap_or(rest.len())]) {
-            let (whole, word) = (c.get(0).expect("a match"), c.get(1).expect("the word"));
+        if let Some(found) = DIGEST.captures(&rest[..next.unwrap_or(rest.len())]) {
+            let (whole, word) = (
+                found.get(0).expect("a match"),
+                found.get(1).expect("the word"),
+            );
             out.push_str(&mask(&rest[..whole.start()]));
             out.push_str(word.as_str());
             out.push_str("<redacted>");
@@ -725,17 +728,17 @@ fn compared_label<'a>(text: &'a str, literal_before: &'a str) -> Option<&'a str>
 /// The length of the string literal `from` starts, its closing quote
 /// included, and whether it is closed; all of `from` when it is not.
 fn literal_end(from: &str) -> (usize, bool) {
-    let b = from.as_bytes();
-    let quote = b[0];
+    let bytes = from.as_bytes();
+    let quote = bytes[0];
     let mut i = 1;
-    while i < b.len() {
-        match b[i] {
+    while i < bytes.len() {
+        match bytes[i] {
             b'\\' if quote != b'`' => i += 2,
             c if c == quote => return (i + 1, true),
             _ => i += 1,
         }
     }
-    (b.len(), false)
+    (bytes.len(), false)
 }
 
 /// `text` with [`RULES`] and [`CARD`] applied.
@@ -748,12 +751,15 @@ fn mask(text: &str) -> String {
     }
     if CARD.is_match(&out) {
         out = CARD
-            .replace_all(&out, |c: &regex::Captures<'_>| {
-                let digits: Vec<u32> = c[0].chars().filter_map(|ch| ch.to_digit(10)).collect();
+            .replace_all(&out, |candidate: &regex::Captures<'_>| {
+                let digits: Vec<u32> = candidate[0]
+                    .chars()
+                    .filter_map(|ch| ch.to_digit(10))
+                    .collect();
                 if luhn(&digits) {
                     "<redacted>".to_string()
                 } else {
-                    c[0].to_string()
+                    candidate[0].to_string()
                 }
             })
             .into_owned();
@@ -767,12 +773,12 @@ fn luhn(digits: &[u32]) -> bool {
         .iter()
         .rev()
         .enumerate()
-        .map(|(i, &d)| {
+        .map(|(i, &digit)| {
             if i % 2 == 1 {
-                let x = d * 2;
+                let x = digit * 2;
                 if x > 9 { x - 9 } else { x }
             } else {
-                d
+                digit
             }
         })
         .sum();
@@ -788,8 +794,8 @@ fn escaped_field(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(MAX_QUERY_BYTES) + 2);
     out.push('"');
     let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let escaped: std::borrow::Cow<'_, str> = match c {
+    while let Some(character) = chars.next() {
+        let escaped: std::borrow::Cow<'_, str> = match character {
             '"' => "\\\"".into(),
             '\\' => "\\\\".into(),
             '\n' => "\\n".into(),
@@ -901,10 +907,10 @@ impl<B: HttpBody> HttpBody for ClockedBody<B> {
         let this = self.project();
         match this.record {
             None => this.inner.poll_frame(cx),
-            Some(r) => {
+            Some(record) => {
                 let started = Instant::now();
                 let polled = this.inner.poll_frame(cx);
-                r.add_poll(true, started.elapsed());
+                record.add_poll(true, started.elapsed());
                 polled
             }
         }
@@ -987,27 +993,27 @@ mod tests {
     /// its closing quote, with `\"` and `\\` unescaped.
     fn fields(line: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        let b = line.as_bytes();
+        let bytes = line.as_bytes();
         let mut i = 0;
-        while i < b.len() {
+        while i < bytes.len() {
             let Some(eq) = line[i..].find('=') else { break };
             let key_start = line[..i + eq].rfind(' ').map_or(0, |s| s + 1);
             let key = line[key_start..i + eq].to_string();
             let mut j = i + eq + 1;
             let mut value: Vec<u8> = Vec::new();
-            if b.get(j) == Some(&b'"') {
+            if bytes.get(j) == Some(&b'"') {
                 j += 1;
-                while j < b.len() && b[j] != b'"' {
-                    if b[j] == b'\\' && j + 1 < b.len() {
+                while j < bytes.len() && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
                         j += 1;
                     }
-                    value.push(b[j]);
+                    value.push(bytes[j]);
                     j += 1;
                 }
                 j += 1;
             } else {
-                while j < b.len() && b[j] != b' ' {
-                    value.push(b[j]);
+                while j < bytes.len() && bytes[j] != b' ' {
+                    value.push(bytes[j]);
                     j += 1;
                 }
             }
@@ -1087,16 +1093,19 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        let f = fields(&lines[0]);
-        assert_eq!(f.get("route").map(String::as_str), Some("/api/v1/query"));
-        assert_eq!(f.get("tenant").map(String::as_str), Some("team-a"));
-        assert_eq!(f.get("status").map(String::as_str), Some("503"));
-        assert_eq!(f.get("query").map(String::as_str), Some("up"));
-        assert_eq!(f.get("query_id"), Some(&id));
-        assert_eq!(f.get("ch_statements").map(String::as_str), Some("0"));
-        assert_eq!(f.get("response_bytes"), Some(&len.to_string()));
-        assert!(f.contains_key("total_ms"), "{f:?}");
-        assert!(f.contains_key("cause"), "{f:?}");
+        let logged = fields(&lines[0]);
+        assert_eq!(
+            logged.get("route").map(String::as_str),
+            Some("/api/v1/query")
+        );
+        assert_eq!(logged.get("tenant").map(String::as_str), Some("team-a"));
+        assert_eq!(logged.get("status").map(String::as_str), Some("503"));
+        assert_eq!(logged.get("query").map(String::as_str), Some("up"));
+        assert_eq!(logged.get("query_id"), Some(&id));
+        assert_eq!(logged.get("ch_statements").map(String::as_str), Some("0"));
+        assert_eq!(logged.get("response_bytes"), Some(&len.to_string()));
+        assert!(logged.contains_key("total_ms"), "{logged:?}");
+        assert!(logged.contains_key("cause"), "{logged:?}");
     }
 
     /// A form POST's query, range and step are on the line: the handler
@@ -1115,14 +1124,14 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        let f = fields(&lines[0]);
+        let logged = fields(&lines[0]);
         assert_eq!(
-            f.get("route").map(String::as_str),
+            logged.get("route").map(String::as_str),
             Some("/api/v1/query_range")
         );
-        assert_eq!(f.get("query").map(String::as_str), Some("rate(x[5m])"));
-        assert_eq!(f.get("range").map(String::as_str), Some("6h"));
-        assert_eq!(f.get("step").map(String::as_str), Some("15s"));
+        assert_eq!(logged.get("query").map(String::as_str), Some("rate(x[5m])"));
+        assert_eq!(logged.get("range").map(String::as_str), Some("6h"));
+        assert_eq!(logged.get("step").map(String::as_str), Some("15s"));
     }
 
     /// Below the threshold, and with the log off, nothing is written; the
@@ -1159,22 +1168,22 @@ mod tests {
             QUERY_ROUTES.windows(2).all(|w| w[0] < w[1]),
             "in byte order, for the binary search"
         );
-        for r in QUERY_ROUTES {
+        for route in QUERY_ROUTES {
             assert!(
-                crate::request_metrics::ROUTE_TEMPLATES.contains(r),
-                "{r} is not a mounted template"
+                crate::request_metrics::ROUTE_TEMPLATES.contains(route),
+                "{route} is not a mounted template"
             );
         }
     }
 
-    /// `s` percent-encoded for a URL.
-    fn enc(s: &str) -> String {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    (b as char).to_string()
+    /// `text` percent-encoded for a URL.
+    fn enc(text: &str) -> String {
+        text.bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                    (byte as char).to_string()
                 } else {
-                    format!("%{b:02X}")
+                    format!("%{byte:02X}")
                 }
             })
             .collect()
@@ -1695,10 +1704,10 @@ mod tests {
             + 2;
         let rest = &line[start..];
         if let Some(body) = rest.strip_prefix('"') {
-            let b = body.as_bytes();
+            let bytes = body.as_bytes();
             let mut i = 0;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' {
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' {
                     i += 1;
                 }
                 i += 1;
@@ -1757,16 +1766,21 @@ mod tests {
         drop(body);
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        let f = fields(&lines[0]);
-        let ms = |k: &str| -> u64 {
-            f.get(k)
-                .unwrap_or_else(|| panic!("{k}: {f:?}"))
+        let logged = fields(&lines[0]);
+        let ms = |name: &str| -> u64 {
+            logged
+                .get(name)
+                .unwrap_or_else(|| panic!("{name}: {logged:?}"))
                 .parse()
                 .unwrap()
         };
-        assert!(ms("client_ms") >= 250, "{f:?}");
-        assert!(ms("encode_ms") < 100, "{f:?}");
-        assert_eq!(f.get("cause").map(String::as_str), Some("client"), "{f:?}");
+        assert!(ms("client_ms") >= 250, "{logged:?}");
+        assert!(ms("encode_ms") < 100, "{logged:?}");
+        assert_eq!(
+            logged.get("cause").map(String::as_str),
+            Some("client"),
+            "{logged:?}"
+        );
     }
 
     /// Issue #956 review r2: a successful empty answer logs zero series
@@ -1854,16 +1868,21 @@ mod tests {
         to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        let f = fields(&lines[0]);
-        let ms = |k: &str| -> u64 {
-            f.get(k)
-                .unwrap_or_else(|| panic!("{k}: {f:?}"))
+        let logged = fields(&lines[0]);
+        let ms = |name: &str| -> u64 {
+            logged
+                .get(name)
+                .unwrap_or_else(|| panic!("{name}: {logged:?}"))
                 .parse()
                 .unwrap()
         };
-        assert!(ms("encode_ms") >= 10, "compression is encoding: {f:?}");
-        assert!(ms("client_ms") < ms("encode_ms"), "{f:?}");
-        assert_ne!(f.get("cause").map(String::as_str), Some("client"), "{f:?}");
+        assert!(ms("encode_ms") >= 10, "compression is encoding: {logged:?}");
+        assert!(ms("client_ms") < ms("encode_ms"), "{logged:?}");
+        assert_ne!(
+            logged.get("cause").map(String::as_str),
+            Some("client"),
+            "{logged:?}"
+        );
     }
 
     /// The cause is the largest part; the unmeasured rest is `other`.
