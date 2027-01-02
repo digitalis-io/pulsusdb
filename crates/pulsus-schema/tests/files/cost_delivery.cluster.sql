@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS pulsus.cost_publications ON CLUSTER 'prod'
     day_ended DateTime('UTC'),
     known_until DateTime('UTC'),
     caught_up UInt8,
+    bills Array(Tuple(String, DateTime('UTC'), DateTime('UTC'))),
     arrived_at DateTime64(3, 'UTC'),
     published_at DateTime64(3, 'UTC'),
     claim_id UInt128,

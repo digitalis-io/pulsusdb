@@ -16,6 +16,7 @@ pub struct Answer {
     pub facts: String,
     /// What the response says beside the series.
     pub warnings: Vec<String>,
+    pub infos: Vec<String>,
     /// Whether `limit` has left series out.
     pub cut: bool,
 }

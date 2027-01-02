@@ -88,7 +88,6 @@ pub(super) async fn publish<Kind: DataKind>(
         .unwrap_or_else(|failure| Some(failure.to_string()));
     Kind::log(Event::PublishTried {
         work: import.work(began),
-        tenant: &import.tenant,
         epoch: this_try.epoch,
         lost_epochs: this_try.lost_epochs,
         outcome: outcome.as_deref(),
@@ -151,7 +150,7 @@ async fn try_to_publish<Kind: DataKind>(
             });
             record(client, tables, import, kept_out.why.reason()).await
         }
-        Claimed::Not(_) => in_words("published before"),
+        Claimed::Not(_) => in_words("already_published"),
     }
 }
 
@@ -254,7 +253,7 @@ async fn record<Kind: DataKind>(
 
 #[cfg(test)]
 mod tests {
-    use pulsus_costql::publication::Dates;
+    use pulsus_costql::publication::{Dates, Extent};
     use tokio::task::JoinSet;
 
     use super::super::checking::tests::committed;
@@ -276,6 +275,7 @@ mod tests {
             ("charged_until", "UInt32"),
             ("billed_from", "UInt32"),
             ("billed_until", "UInt32"),
+            ("bills", "Array(Tuple(String, UInt32, UInt32))"),
         ])
         .text("1")
         .number(2)
@@ -283,15 +283,24 @@ mod tests {
         for date in [10_u32, 20, 30, 40] {
             rows = rows.bytes(&date.to_le_bytes());
         }
-        Scripted::Rows(rows.compressed())
+        // One bill, of account A.
+        let bill = [
+            &[1_u8, 1, b'A'][..],
+            &30_u32.to_le_bytes(),
+            &40_u32.to_le_bytes(),
+        ];
+        Scripted::Rows(rows.bytes(&bill.concat()).compressed())
     }
 
-    fn of_both_lines() -> Dates {
-        Dates {
-            charged_from: 10,
-            charged_until: 20,
-            billed_from: 30,
-            billed_until: 40,
+    fn of_both_lines() -> Extent {
+        Extent {
+            dates: Dates {
+                charged_from: 10,
+                charged_until: 20,
+                billed_from: 30,
+                billed_until: 40,
+            },
+            bills: vec![("A".to_owned(), 30, 40)],
         }
     }
 

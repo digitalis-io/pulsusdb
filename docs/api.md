@@ -1621,6 +1621,7 @@ Each answer says up to when its costs are complete. On 3 December at 12:00, a pa
 | `costql:effective` | `EffectiveCost` |
 | `costql:list` | `ListCost` |
 | `costql:contracted` | `ContractedCost` |
+| `costql:invoice` | `BilledCost`, of whole bills (below) |
 
 A provider may leave out the list and the contracted cost. A point whose window has a charge without the amount asked for is not shown, and a warning says so.
 
@@ -1649,22 +1650,101 @@ A provider may leave out the list and the contracted cost. A point whose window 
 
 A window that is complete and has no charges has no point, and is not listed. The warnings say the same in words: `data complete to 2026-12-02T08:00:00Z (gcp-main)`, or `azure-main has not reported yet; its costs are not in this answer`. A source that has stopped holds every total that it can be in at its cutoff; a filter leaves it out, as `{billing_account!="B"}`.
 
+**Whole bills.** `costql:billed` adds up charges by their date; `costql:invoice` adds up whole bills, and the time range says which. What is on November's bills? An instant query for 1 December 00:00 UTC, with `$__range` 30 days:
+
+```promql
+sum by (billing_account) (sum_over_time(costql:invoice[$__range]))
+```
+
+| `billing_account` | Value |
+|---|---|
+| `A` | GBP `342.00` |
+| `C` | USD `30.50` |
+
+`costql:billed` gives GBP `360.00` for A. The bill also has a charge of 2 on 1 December at 03:00, when Google's month still ran, and a credit of 20 for October. `sum by (billing_month) (sum_over_time(costql:invoice[$__range]))` from 1 October to now gives each month's bills side by side.
+
+A bill is a billing account and a billing period. It counts as a whole, or as far as it has come:
+
+- if the range holds more than half of its period, or exactly its first half; or
+- if it runs now, and the range begins on the first day of its month or of an earlier one, reaches into the bill and ends at most 5 minutes before now, or later.
+
+| Range, asked on 10 December at 12:00 | Bills |
+|---|---|
+| November, in any time zone | November's |
+| 10 to 20 November; the last 7 days | none |
+| This month | December's so far |
+| This quarter | October's to December's so far |
+| The last 30 days | November's, of which it holds 20.5 days |
+
+Every published line of a counted bill counts, also after the cutoff. A request does not say its time zone, so for some hours around the turn of a month "this month" can lack the new bill, or have the old one too; the answer names the months that it counted. For bills that run from one month's middle to the next's, pick a range from the bill's first day to now.
+
+| Member of `cost` | |
+|---|---|
+| `attribution` | `bill` |
+| `complete_until` | As above |
+| `bills` | Each counted bill: `source_id`, `billing_account`, `month`, `from`, `until` and `state`. The filters on `provider` and `billing_account` apply to it, other filters do not. `[]` if none counts |
+
+`month`, and the label `billing_month`, are the month that holds the middle of the period: 20 November to 20 December is `2026-12`.
+
+| `state` | |
+|---|---|
+| `open` | Days of the bill are still to come. For a source that is not sent by day: its period is not over |
+| `closed` | Every day of it has been reported. The provider can still correct it |
+| `unknown` | The source does not say whether all of it was sent |
+
+An info names the months, as `whole bills counted: 2026-10, 2026-11, 2026-12 (open)`. For an account whose bill does not count, a warning says why: `aws-main has no bill in this range for account D`, `this range does not hold most of the bill of account D for 2026-12 (aws-main)`, or `bills that began before 2025-01-01T00:00:00Z are no longer all kept: not counted for account A (gcp-main)`.
+
 **The labels.** A filter (`=`, `!=`, `=~`, `!~`), `sum by` and `sum without` take these. A label without a value is absent from the series, and a filter sees it as the empty text.
 
 | In an answer | Labels |
 |---|---|
 | Without `sum by` | `provider`, `billing_account`, `sub_account`, `region`, `service_category`, `cloud_service`, `charge_category`, `resource_id` |
-| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type` |
+| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type`, `sub_account_name`, `"focus:BillingAccountName"`, `"focus:ResourceName"`, `"focus:CommitmentDiscountName"`, `"focus:ChargeDescription"`, `"tag:<key>"`, `"tag_type:<key>"`, `"tag_state:<key>"` |
+| When `sum by` names it, for `costql:invoice` only | `billing_month` |
 | Always | `currency`, `billing_currency`, `cost_basis`, `cost_origin`, `cost_kind` |
+
+**Tags.** What does each team spend? `"tag:<key>"` is the text of a tag. The key is written exactly as the cloud delivers it: `Team` and `team` are two tags. A label with a `:` stands in quotes:
+
+```promql
+sum by ("tag:team") (sum_over_time(costql:effective[$__range]))
+```
+
+| `tag:team` | `tag_state:team` | Value |
+|---|---|---|
+| `pay` | `value` | GBP `180.00` |
+| `data` | `value` | GBP `120.00` |
+| `data` | `value` | USD `30.50` |
+| `(untagged)` | `absent` | GBP `20.00` |
+| `(untagged)` | `empty` | GBP `5.00` |
+| `(untagged)` | `unknown` | GBP `60.00` |
+
+Untagged amounts stand in lines of their own, so the lines add up to the bill. `"tag:<key>"` brings `"tag_type:<key>"` and `"tag_state:<key>"` with it, and `sum without` takes all three away; either of the two can also be named alone.
+
+| The bill has for the key `team` | `tag_state:team` | `tag_type:team` | `tag:team` in an answer |
+|---|---|---|---|
+| `"pay"` | `value` | `string` | `pay` |
+| `true`; `4` | `value` | `bool`; `number` | `true`; `4` |
+| `{"a":1}`; `["a"]` | `value` | `object`; `array` | no such label |
+| `""` | `empty` | | `(untagged)` |
+| `null` | `null` | | `(untagged)` |
+| Other tags only | `absent` | | `(untagged)` |
+| No tags column, or a null in it | `unknown` | | `(untagged)` |
+
+- A filter on `"tag:<key>"` matches only charges whose tag has a text. So `{"tag:env"!="prod"}` leaves the untagged out, and `{"tag:env"=""}` matches nothing.
+- `{"tag_state:team"!="value"}` asks for the untagged alone.
+- An answer without an `(untagged)` line in a currency has no untagged amount for the filters, the cost name and the time asked. PulsusDB makes no such line up. An amount that cannot be given is in `cost.unknown`. The warnings name the gaps that PulsusDB knows of; without one, a charge can still be missing.
+- A tag and a name are shown as the bill has them. Keep people's names and addresses out of tags, and decide who may open the dashboards.
 
 **What is answered.** `sum_over_time` of a cost name over a range, by itself or in one `sum`, `sum by` or `sum without`. Everything else is refused, never answered in part:
 
 | Asked | HTTP | `errorType` | `error` |
 |---|---|---|---|
-| `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective, costql:list, costql:contracted` |
+| `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective, costql:list, costql:contracted, costql:invoice` |
 | `sum by (service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: service is not a label of a cost name; these are: …` |
 | `costql:effective` without a range | `400` | `bad_data` | `INVALID_CONTEXT: costql:effective is read over a range: sum_over_time(costql:effective[$__range])` |
-| A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter` |
+| A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter`; of `costql:invoice`, `… picks the bills; …` |
+| `costql:invoice` on `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: costql:invoice is not available over time on this server yet; ask for one figure, or sum by (billing_month)` |
+| `costql:invoice` with `offset` or `@` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: offset is not available for costql:invoice on this server yet; the time range picks the bills` |
 | A request parameter that begins with `cost_` | `400` | `bad_data` | `INVALID_CONTEXT: cost_fill_policy is not a parameter of this server` |
 | Another function, operator or aggregation: `topk(1, …)`, `… * 2` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: topk is not available for cost names on this server yet; …` |
 | `sum without (currency) (…)` | `422` | `execution` | `CURRENCY_MISMATCH: sum without (currency) would add different currencies` |
@@ -1676,7 +1756,7 @@ A window that is complete and has no charges has no point, and is not listed. Th
 
 If a database server goes away while it is sending its rows, the answer can be a `500` `internal` in place of that `503`; it is never a part of the cost.
 
-The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. With `X-Pulsus-Explain` they are the stages `cost_sources` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
+The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. One of `costql:invoice` is at most three, with the bills that meet the range between them. With `X-Pulsus-Explain` they are the stages `cost_sources`, `cost_bills` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
 
 ## 4. Traces query API
 
@@ -2822,10 +2902,10 @@ After the loss of a ClickHouse server these routes can for a time answer from an
               "registered_at": "2026-11-16T09:00:00.000Z",
               "mapping_versions": [1, 2],
               "manifest": {"mapping_version": 2, "focus_version": "1.5", "datasets": ["CostAndUsage"], "sequence_elements": ["export_time_us"]},
-              "health": {"import_state": "published", "last_publication_at": "2026-11-16T09:04:11.512Z"}}]}
+              "health": {"import_state": "published", "import_id": "96706d82b78edc3e371f0c0057581a63-1", "last_publication_at": "2026-11-16T09:04:11.512Z"}}]}
 ```
 
-The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.7), `none` without one; a validation does not count, nor does a create that left no import. It is `published` also where a later publication has replaced that import. `last_publication_at` is when the source last had a bill published, `null` before the first.
+The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.7), `none` without one; a validation does not count, nor does a create that left no import. It is `published` also where a later publication has replaced that import. `import_id` is the ID of that newest import, `null` without one. `last_publication_at` is when the source last had a bill published, `null` before the first.
 
 ### 11.3 `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`
 
@@ -3065,6 +3145,80 @@ A part is refused in this order, after the first three rows above:
 
 After a commit, a part that is held is answered as before: `200` with the same SHA-256, `409` with another. A commit is also `409` `conflict` while parts are missing (§11.6). A replay of an import whose load never failed is `409` `conflict`, `VERSION_CONFLICT: import 40c8…-1 is validated; only a failed load can be replayed`, with its state.
 
+### 11.10 Has every bill arrived?
+
+Tenant `t1` has three sources that are sent by day, with 24 hours of export delay. The agent sends once a day. It is 2 January 2027, 09:22.
+
+**Up to when is everything here?** Any cost query says it (§3.9):
+
+```
+GET /api/v1/query?query=sum(sum_over_time(costql:effective[1d]))
+```
+
+```json
+{"warnings": ["data complete to 2027-01-01T00:00:00Z (aws-main)",
+              "azure-main has not reported yet; its costs are not in this answer",
+              "gcp-main has not caught up yet; its costs can be missing; still waiting for account A"],
+ "cost": {"complete_until": [
+   {"source_id": "aws-main", "granularity": "day", "from": "2026-12-29T00:00:00Z", "until": "2027-01-01T00:00:00Z"},
+   {"source_id": "azure-main", "granularity": "day", "from": null, "until": null},
+   {"source_id": "gcp-main", "granularity": "day", "from": null, "until": null}]}}
+```
+
+This is the part of the answer to look at; the amounts of that day are not complete yet.
+
+| `until` | Means |
+|---|---|
+| No older than the agent's schedule allows | In time. Here 72 hours: 24 until the day is over, 24 of export delay, 24 until the agent runs again |
+| Older | Late. The warning can name accounts |
+| `null` | The source never delivered, has nothing complete yet, or is not sent by day. The warning says which |
+
+**Which bill failed, and why?** The list of sources names the import, and the import has the faults:
+
+```
+GET /api/v1/cost/sources
+GET /api/v1/cost/imports/96706d82b78edc3e371f0c0057581a63-1
+```
+
+```json
+{"source_id": "gcp-main", "health": {"import_state": "failed", "import_id": "96706d82b78edc3e371f0c0057581a63-1", "last_publication_at": "2027-01-02T09:22:03.649Z"}}
+{"state": "failed", "reason": "checks", "failures": [{"part": 1, "row_ordinal": 0, "column": "", "check": "format"}]}
+```
+
+Both answers are cut short here. This file was no Parquet file; §11.5 has each `check`. The list shows the newest import alone: a failed bill of account A is not seen there once the bill of account B has come.
+
+**Tell me when one fails.** Collect PulsusDB's log into PulsusDB, as the `service_name` `pulsusdb`, and make this the rule of an alert, in LogQL:
+
+```logql
+sum by (tenant, source_id, import_id) (count_over_time({service_name="pulsusdb"} |= "a bill has been checked" | logfmt | outcome="failed" | validate_only="false" [1d]))
+```
+
+Any figure means that the bill has failed. It does not count bills: two requests at the same moment can both check one. A good bill that did not reach every server has a line `a try to publish a bill has ended` with `outcome="load_failed"`. An import that was never committed and has expired is in no line; its own answer says `expired`.
+
+**Tell me when a source goes quiet.** Published within the last 7 days, and not within the last 26 hours:
+
+```logql
+sum by (tenant, source_id) (count_over_time({service_name="pulsusdb"} |= "a try to publish a bill has ended" | logfmt | outcome="published" [7d]))
+unless
+sum by (tenant, source_id) (count_over_time({service_name="pulsusdb"} |= "a try to publish a bill has ended" | logfmt | outcome="published" [26h]))
+```
+
+A source that is quiet for more than 7 days is no longer in it. `last_publication_at` in the list of sources shows it.
+
+**Are the agent's requests refused?** `/metrics` counts every route and status since the program started:
+
+```
+pulsus_http_requests_total{route="/api/v1/cost/sources/{source_id}/imports",status="409"} 1
+```
+
+| `route` | `status` | Means |
+|---|---|---|
+| `…/sources/{source_id}/imports` | `409` | Read `reason` in the answer; §11.4 has each |
+| `…/parts/{part}` | `503` | Not confirmed; the agent sends the same part again |
+| Any | `401` | The agent's login |
+
+`/metrics` is read without a login, so it names no tenant and no source, and has no count of failed bills.
+
 ---
 
 ## 12. Carbon API (CarbonQL)
@@ -3082,7 +3236,7 @@ GET  /api/v1/carbon/imports/{import_id}                              see how it 
 POST /api/v1/carbon/imports/{import_id}/replay                       try again to publish it
 ```
 
-They need CarbonQL's tables: set `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). All that §11 says of modes, tenants, bodies, repeats, errors and their order holds here too, with `CarbonQL` for `CostQL`; below is what differs.
+They need CarbonQL's tables: set `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). All that §11 says of modes, tenants, bodies, repeats, errors and their order holds here too, with `CarbonQL` for `CostQL`; below is what differs. §11.10 says how to see which source is late and which import failed; for emissions the lines of the log are `emissions have been checked` and `a try to publish emissions has ended`, and no query has `cost.complete_until`.
 
 **Example.** Google's account `GB-1` for November 2026, as Google had it on 16 December at 06:00 UTC. The source is registered once, with its manifest:
 

@@ -208,6 +208,7 @@ impl Source {
 #[derive(Serialize)]
 struct Health {
     import_state: &'static str,
+    import_id: Option<String>,
     last_publication_at: Option<String>,
 }
 
@@ -219,6 +220,7 @@ impl Health {
     ) -> Self {
         Health {
             import_state: newest.map_or("none", |import| import.state::<Kind>(published).name()),
+            import_id: newest.map(|import| import.import_id().to_string()),
             last_publication_at: published.map(|published| rfc3339(published.last_publication_at)),
         }
     }

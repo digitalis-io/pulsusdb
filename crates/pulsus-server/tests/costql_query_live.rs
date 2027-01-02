@@ -17,6 +17,10 @@ mod costql_days;
 mod costql_query;
 #[path = "support/costql_single.rs"]
 mod costql_single;
+#[path = "support/costql_tags.rs"]
+mod costql_tags;
+#[path = "support/costql_whole_bills.rs"]
+mod costql_whole_bills;
 #[path = "support/live_db.rs"]
 mod live_db;
 #[path = "support/lossy_proxy.rs"]
@@ -31,7 +35,7 @@ use serde_json::{Value, json};
 
 use costql::bill_lines::BillLines;
 use costql::{BY_DAY, Reply, Server, call, envelope, manifest_path, run, texts, with};
-use costql_bills::{Bill, pounds, state_of};
+use costql_bills::{Bill, IN_THE_FILE, pounds, state_of, two_months};
 use costql_days::{
     Books, HOUR, Invoice, OF_DECEMBER, OF_NOVEMBER, SEPTEMBER, Source, amounts, charge,
     complete_until, day, four_sources, manifest_of, sent, shown, warnings, written,
@@ -42,6 +46,10 @@ use costql_query::{
     result_of, rows_read, said_of,
 };
 use costql_single::{clickhouse_address, client, spawn, spawn_at};
+use costql_tags::{TENANTS, kinds, november, questions as questions_of_tags, questions_of_kinds};
+use costql_whole_bills::{
+    asked_of_november, asked_of_revised, correction, revised, strays, without_december,
+};
 use live_db::ScopedDb;
 use lossy_proxy::{Fault, LossyProxy};
 
@@ -193,7 +201,7 @@ async fn limits_and_refusals() {
             400,
             "bad_data",
             "UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has \
-             costql:billed, costql:effective, costql:list, costql:contracted",
+             costql:billed, costql:effective, costql:list, costql:contracted, costql:invoice",
         ),
         (
             path("costql:effective", FIRST),
@@ -215,10 +223,13 @@ async fn limits_and_refusals() {
             400,
             "bad_data",
             "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
-             billing_account, sub_account, region, service_category, cloud_service, \
+             billing_account, sub_account, sub_account_name, region, service_category, \
+             cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
              service_subcategory, host_provider, invoice_issuer, sku_id, sku_price_id, \
              commitment_discount_id, commitment_discount_status, commitment_discount_type, \
+             tag:<key>, tag_type:<key>, tag_state:<key>, focus:BillingAccountName, \
+             focus:ResourceName, focus:CommitmentDiscountName, focus:ChargeDescription, \
              currency, billing_currency, cost_basis, cost_origin, cost_kind",
         ),
         (
@@ -352,6 +363,18 @@ async fn limits_and_refusals() {
         }
     }
 
+    // The same for the bills in a range, when more of them have come since
+    // the first statement.
+    let taken = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_taken_it")).await;
+    let enough = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_enough_it")).await;
+    let fewer = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_fewer_it")).await;
+    let (reply, rows) = bills_come_meanwhile(port, taken, None).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let (reply, _) = bills_come_meanwhile(port, enough, Some(rows)).await;
+    assert_eq!(reply.status, 200, "{rows}: {}", reply.body);
+    let (reply, _) = bills_come_meanwhile(port, fewer, Some(rows - 1)).await;
+    assert_refused(&reply, 422, "execution", &too_many_rows(rows - 1));
+
     let all_labels = path("sum_over_time(costql:effective[30d])", FIRST);
     let fixed = "sum by (provider) (sum_over_time(costql:effective{provider=\"GCP\"}[30d] @ \
                  1796083200))";
@@ -408,6 +431,54 @@ async fn limits_and_refusals() {
     );
     assert_statements(&client, &[(refused.query_id, 1)]).await;
     assert_eq!(get(server.port, "t1", &path("up", FIRST)).status, 200);
+}
+
+/// Asks for bills of which none counts, in `database`, which is new, and
+/// stores 1,000 publications before the second statement: the answer, and the
+/// rows that this statement has read if there is no `limit`.
+async fn bills_come_meanwhile(port: u16, database: ScopedDb, limit: Option<u64>) -> (Reply, u64) {
+    const BILLS: &str = "read bills_reported";
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    let books = without_december();
+    books.store_sources(database.name(), &client, "t1").await;
+    books
+        .store_deliveries(database.name(), &[&client], "t1", 1, 2_001)
+        .await;
+    let proxy = LossyProxy::before(clickhouse_address());
+    let address = proxy.address.to_string();
+    let limit_text = limit.unwrap_or(1_000_000_000).to_string();
+    let env = [
+        ("CLICKHOUSE_SERVERS", address.as_str()),
+        ("CLICKHOUSE_DB", database.name()),
+        ("PULSUS_COST_MAX_ROWS_READ", limit_text.as_str()),
+    ];
+    let server = Server::spawn(port, &env);
+    let query = "sum(sum_over_time(costql:invoice[10d]))";
+    let path = path(query, Times::At(day(20)));
+    proxy.lay(BILLS, Fault::Delay);
+    let reply = std::thread::scope(|scope| {
+        let asked = scope.spawn(|| get(server.port, "t1", &path));
+        proxy.wait_arrived(BILLS);
+        let sql = format!(
+            "INSERT INTO {database}.cost_publications \
+             SELECT newest.* REPLACE(number + 1 AS epoch, toUInt128(number + 1) AS scope_key, \
+             number + 1 AS claim_id) \
+             FROM (SELECT * FROM {database}.cost_publications WHERE epoch = (\
+             SELECT max(epoch) FROM {database}.cost_publications)) AS newest \
+             CROSS JOIN numbers(1000) AS numbers"
+        );
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| runtime.block_on(run(&client, &sql)));
+        proxy.let_go(BILLS);
+        asked.join().expect("an answer")
+    });
+    if limit.is_some() {
+        return (reply, 0);
+    }
+    let [of_sources, of_bills] = rows_read(&client, &reply.query_id).await;
+    assert!(of_bills > of_sources, "{of_bills}, {of_sources}");
+    (reply, of_bills)
 }
 
 /// A remote write of `costql:effective{job="a"}` and `up`, each with a
@@ -2178,5 +2249,283 @@ async fn a_first_load() {
         send(1);
         let limits = between(today - 4 * DAY, today - DAY);
         assert_eq!(state(), (all(limits), 0), "{tenant}");
+    }
+}
+
+// --- Whole bills ---
+
+/// T8.
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_bills() {
+    skip_unless_live!();
+    /// What the first question is answered for these amounts of A and C.
+    fn answer(pounds: &str, dollars: &str) -> String {
+        let series = |account: &str, currency: &str, amount: &str| {
+            format!(
+                r#"{{"metric":{{"billing_account":"{account}","billing_currency":"{currency}","cost_basis":"billed","cost_kind":"money","cost_origin":"provider","currency":"{currency}"}},"value":[1796083200,"{amount}"]}}"#
+            )
+        };
+        [
+            r#"{"status":"success","data":{"resultType":"vector","result":["#,
+            &series("A", "GBP", pounds),
+            ",",
+            &series("C", "USD", dollars),
+            r#"]},"warnings":["aws-main does not state up to when it is complete; its costs can be missing","aws-main has no bill in this range for account D"],"infos":["whole bills counted: 2026-11"],"cost":{"attribution":"bill","complete_until":[{"source_id":"aws-main","granularity":"day","from":null,"until":null},{"source_id":"gcp-main","granularity":"hour","from":"2026-09-01T00:00:00Z","until":"2026-12-09T08:00:00Z"}],"bills":[{"source_id":"aws-main","billing_account":"C","month":"2026-11","from":"2026-11-01T00:00:00Z","until":"2026-12-01T00:00:00Z","state":"unknown"},{"source_id":"gcp-main","billing_account":"A","month":"2026-11","from":"2026-11-01T07:00:00Z","until":"2026-12-01T08:00:00Z","state":"closed"}]}}"#,
+        ]
+        .concat()
+    }
+    let port: u16 = 31_650;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_bills_it")).await;
+    let database = database.with_cost_tables_of(1_200).await;
+    let client = client(&database).await;
+    for (tenant, factor) in [("t1", 1), ("t2", 7)] {
+        without_december()
+            .store(database.name(), &[&client], tenant, factor)
+            .await;
+    }
+    for ((tenant, factor), books) in [("e1", 1), ("e2", 7)].into_iter().zip(revised()) {
+        books
+            .store(database.name(), &[&client], tenant, factor)
+            .await;
+        for sql in strays(database.name(), tenant) {
+            run(&client, &sql).await;
+        }
+    }
+    let server = spawn(port, &database);
+
+    let mut requests = Vec::new();
+    let november = path(
+        "sum by (billing_account) (sum_over_time(costql:invoice[30d]))",
+        FIRST,
+    );
+    for (tenant, pounds, dollars) in [("t1", "342.00", "30.50"), ("t2", "2394.00", "213.50")] {
+        for reply in [
+            get(server.port, tenant, &november),
+            post(server.port, tenant, &november),
+        ] {
+            let expected = (200, answer(pounds, dollars));
+            assert_eq!((reply.status, reply.body), expected, "{tenant}");
+            requests.push((reply.query_id, 3));
+        }
+    }
+    for (tenant, factor, asked) in [
+        ("t1", 1, asked_of_november()),
+        ("t2", 7, asked_of_november()),
+        ("e1", 1, asked_of_revised(false)),
+        ("e2", 7, asked_of_revised(true)),
+    ] {
+        for asked in asked {
+            let request = asked.assert_answered(server.port, tenant, factor);
+            requests.push((request, asked.statements));
+        }
+    }
+    let nobody = get(server.port, "without-bills", &november);
+    let nothing = r#"{"status":"success","data":{"resultType":"vector","result":[]},"cost":{"attribution":"bill","complete_until":[],"bills":[]}}"#;
+    assert_eq!((nobody.status, nobody.body.as_str()), (200, nothing));
+    requests.push((nobody.query_id, 1));
+
+    // What was used in November is another question.
+    let billed = "sum by (billing_account) (sum_over_time(costql:billed[30d]))";
+    let billed = get(server.port, "t1", &path(billed, FIRST));
+    let used = [("A", "360.00"), ("C", "30.50")]
+        .map(|(account, amount)| (account.to_owned(), amount.to_owned()));
+    assert_eq!(amounts(&shown(&billed), &["billing_account"]), used);
+    requests.push((billed.query_id, 2));
+    assert_statements(&client, &requests).await;
+
+    // A bill that is corrected.
+    for (tenant, factor, pounds, dollars) in
+        [("t1", 1, "337.00", "30.50"), ("t2", 7, "2359.00", "213.50")]
+    {
+        correction()
+            .store_deliveries(database.name(), &[&client], tenant, factor, 200)
+            .await;
+        let reply = get(server.port, tenant, &november);
+        assert_eq!(reply.body, answer(pounds, dollars), "{tenant}");
+    }
+}
+
+/// T9. By the present time, a bill that began ten days ago and the one before
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bill_that_runs_now() {
+    skip_unless_live!();
+    let port: u16 = 31_651;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_running_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    let (today, now) = now(&client).await;
+    let began = today - 10 * DAY;
+    let older = Invoice("older", began - 31 * DAY, began);
+    let newer = Invoice("newer", began, began + 30 * DAY);
+    let of_bill = |invoice: Invoice, amount: i64| {
+        let file = sent("aws-main", "", invoice.1).of(invoice);
+        file.with(vec![charge(invoice.1 + 12 * HOUR, amount)])
+    };
+    let books = Books {
+        sources: vec![Source::with("aws-main", &["C"], json!({}))],
+        deliveries: vec![of_bill(older, 3_050), of_bill(newer, 925)],
+    };
+    for (tenant, factor) in [("t1", 1), ("t2", 7)] {
+        books
+            .store(database.name(), &[&client], tenant, factor)
+            .await;
+    }
+    let server = spawn(port, &database);
+    for (tenant, of_newer, of_older) in [("t1", "9.25", "30.50"), ("t2", "64.75", "213.50")] {
+        let ask = |from: i64, until: i64| {
+            let query = format!("sum(sum_over_time(costql:invoice[{}s]))", until - from);
+            shown(&get(server.port, tenant, &path(&query, Times::At(until))))
+        };
+        let alone = |amount: &str| vec![(String::new(), amount.to_owned())];
+        let of_bills = |shown: &Value| -> Vec<(Value, Value)> {
+            let bills = shown["cost"]["bills"].as_array().expect("the bills");
+            let bills = bills.iter();
+            bills
+                .map(|bill| (bill["from"].clone(), bill["state"].clone()))
+                .collect()
+        };
+        let bill = |from: i64, state: &str| vec![(json!(written(from)), json!(state))];
+
+        let so_far = ask(began, now);
+        assert_eq!(amounts(&so_far, &[]), alone(of_newer), "{so_far}");
+        assert_eq!(of_bills(&so_far), bill(began, "open"));
+        let said = so_far["infos"][0].as_str().expect("an info");
+        assert!(said.ends_with(" (open)"), "{said}");
+
+        let earlier = ask(began, now - 11 * 60);
+        assert_eq!(amounts(&earlier, &[]), [], "{earlier}");
+        assert_eq!(of_bills(&earlier), []);
+        let said = warnings(&earlier);
+        let too_little = "this range does not hold most of the bill of account C for ";
+        assert!(said[1].starts_with(too_little), "{said:?}");
+
+        let before = ask(older.1, older.2);
+        assert_eq!(amounts(&before, &[]), alone(of_older), "{before}");
+        assert_eq!(of_bills(&before), bill(older.1, "unknown"));
+    }
+}
+
+/// T10. A file with bills of two months and two accounts.
+#[tokio::test(flavor = "multi_thread")]
+async fn from_the_file_to_the_bill() {
+    skip_unless_live!();
+    let port: u16 = 31_652;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_file_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    let server = spawn(port, &database);
+    let november = path(
+        "sum by (billing_account) (sum_over_time(costql:invoice[30d]))",
+        FIRST,
+    );
+    for (tenant, costs, expected) in [
+        ("t1", ["10", "20", "30"], ["20.00", "30.00"]),
+        ("t2", ["70", "140", "210"], ["140.00", "210.00"]),
+    ] {
+        let sender = Sender {
+            server: &server,
+            tenant,
+            amount: "",
+        };
+        let revised = json!({"sequence_elements": ["revision"]});
+        sender.register(&Source::with("aws-main", &["C", "D"], revised));
+        let publish = |bill: &Bill, name: &str, revision: u64| {
+            let create = bill.delivery(name, &[revision]);
+            let create = with(&create, json!({"scope": ["a file"]}));
+            let import = bill.send_of(&server, tenant, "aws-main", &create);
+            assert_eq!(server.commit(tenant, &import).status, 202);
+            let ended = server.ended(tenant, &import);
+            assert_eq!(state_of(&ended), "published", "{}", ended.body);
+        };
+        let named = || async {
+            let sql = format!(
+                "SELECT toString(bills) AS s FROM cost_publications \
+                 WHERE tenant_id = '{tenant}' ORDER BY epoch DESC LIMIT 1"
+            );
+            texts(&client, &sql).await.concat()
+        };
+
+        let bill = Bill::of(&two_months(&costs));
+        publish(&bill, "first", 1);
+        assert_eq!(named().await, IN_THE_FILE, "{tenant}");
+        let headers = [("x-scope-orgid", tenant), ("x-pulsus-explain", "1")];
+        let shown = shown(&get_with(server.port, &headers, &november));
+        let expected = [("C", expected[0]), ("D", expected[1])]
+            .map(|(account, amount)| (account.to_owned(), amount.to_owned()));
+        assert_eq!(amounts(&shown, &["billing_account"]), expected, "{tenant}");
+        let stages = shown["data"]["explain"]["stages"].as_array();
+        let stages: Vec<&Value> = stages.expect("the stages").iter().collect();
+        let names: Vec<&Value> = stages.iter().map(|stage| &stage["name"]).collect();
+        assert_eq!(names, ["cost_sources", "cost_bills", "cost"]);
+
+        publish(&Bill::empty(), "second", 2);
+        assert_eq!(named().await, "[]", "{tenant}");
+        let shown = costql_days::shown(&get(server.port, tenant, &november));
+        assert_eq!(amounts(&shown, &[]), [], "{tenant}");
+        assert_eq!(shown["cost"]["bills"], json!([]), "{tenant}");
+    }
+}
+
+// --- Tags and names ---
+
+/// What `tenant` is answered on `path`. Who has no name sends none.
+fn get_of(port: u16, tenant: &str, path: &str) -> Reply {
+    let named = [("x-scope-orgid", tenant)];
+    let headers = if tenant.is_empty() { &[][..] } else { &named };
+    get_with(port, headers, path)
+}
+
+/// T10.
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_by_tag() {
+    skip_unless_live!();
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_tags_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    for tenant in &TENANTS {
+        november()
+            .store(database.name(), &[&client], tenant.name, tenant.factor)
+            .await;
+    }
+    let port: u16 = 31_640;
+    let port_of_kinds: u16 = 31_645;
+    let server = spawn(port, &database);
+    let mut requests = Vec::new();
+    for asked in questions_of_tags() {
+        let path = path(&asked.query, asked.times);
+        let statements = if asked.query.contains("costql:invoice") {
+            3
+        } else {
+            2
+        };
+        for tenant in &TENANTS {
+            let reply = get_of(server.port, tenant.name, &path);
+            let expected = (200, asked.answer(tenant));
+            let ctx = format!("{}, {:?}", asked.query, tenant.name);
+            assert_eq!((reply.status, reply.body), expected, "{ctx}");
+            requests.push((reply.query_id, statements));
+        }
+    }
+    let first = path(FIRST_QUERY, FIRST);
+    requests.push((get(server.port, "t1", &first).query_id, 2));
+    assert_statements(&client, &requests).await;
+
+    // Every kind of value, for the same tenants in a database of its own.
+    let other = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_kinds_it")).await;
+    let other = other.with_cost_tables().await;
+    for tenant in &TENANTS {
+        kinds()
+            .store(other.name(), &[&client], tenant.name, tenant.factor)
+            .await;
+    }
+    let server = spawn(port_of_kinds, &other);
+    for asked in questions_of_kinds() {
+        for tenant in &TENANTS {
+            let reply = get_of(server.port, tenant.name, &path(&asked.query, asked.times));
+            let expected = (200, asked.answer(tenant));
+            let ctx = format!("{}, {:?}", asked.query, tenant.name);
+            assert_eq!((reply.status, reply.body), expected, "{ctx}");
+        }
     }
 }

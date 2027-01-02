@@ -71,6 +71,17 @@ pub(crate) fn date(days: u32) -> (u32, u32, u32) {
     (year + days / 146_097 * 400 + next, month, day)
 }
 
+/// How many days after 1 January 1970 a date of that year or a later one is:
+/// the inverse of [`date`].
+pub(crate) fn days_to((year, month, day): (u32, u32, u32)) -> u32 {
+    let (year, month) = match month {
+        0..=2 => (year - 1, month + 9),
+        month => (year, month - 3),
+    };
+    let to_year = 365 * year + year / 4 - year / 100 + year / 400;
+    to_year + (153 * month + 2) / 5 + day - 719_469
+}
+
 pub fn digest(line: &str) -> [u8; 32] {
     Sha256::digest(line.as_bytes()).into()
 }
