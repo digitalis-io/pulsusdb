@@ -74,7 +74,7 @@ async fn a_source_and_its_manifests() {
     );
     let repeated_key = ("idempotency-key", "one-key");
 
-    let empty = counted(list(&[t3]), 200, 2, "a tenant without sources");
+    let empty = counted(list(&[t3]), 200, 3, "a tenant without sources");
     assert_eq!(empty.body, r#"{"sources":[]}"#);
 
     // Two sources of t1, one of t2 and one without a tenant.
@@ -202,7 +202,7 @@ async fn a_source_and_its_manifests() {
         (&[], format!("{{{},{without}}}", answer_of(&of_default))),
     ] {
         let ctx = format!("the list of {headers:?}");
-        let reply = counted(list(headers), 200, 2, &ctx);
+        let reply = counted(list(headers), 200, 3, &ctx);
         assert_eq!(reply.body, format!(r#"{{"sources":[{listed}]}}"#), "{ctx}");
     }
 

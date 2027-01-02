@@ -45,7 +45,7 @@
 #availability_zone: null          # this node's AZ; pool prefers clickhouse.servers whose zone matches
 #az_detect: off                   # off | aws | gcp | azure | auto (detect zone from cloud metadata)
 #read_spread: all                 # all | zone (zone: read requests go to this node's zone first, as writes do)
-#peers: []                        # PULSUS_PEERS: name=host:port entries, the same list on every server
+#peers: []                        # PULSUS_PEERS: name=host:port entries; the lists need not match across servers
 #peer_self: null                  # PULSUS_PEER_SELF: this server's name in peers
 #peer_listen: null                # PULSUS_PEER_LISTEN: unset, this server's peers entry
 #peer_tls_ca_file: null           # PULSUS_PEER_TLS_CA_FILE: the CA other servers' certificates chain to

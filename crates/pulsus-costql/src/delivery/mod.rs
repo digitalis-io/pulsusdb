@@ -9,6 +9,8 @@
 //! | this one | what a create may say, and which import it names |
 //! | [`import`] | an import's state, when it expires, and how it is shown |
 //! | [`answer`] | what a create, a part and a commit are answered |
+//! | [`publish`] | which bill of a scope counts, and what its publication holds |
+//! | [`publications`] | the claimed rows of the publications, and the statements over them |
 //! | [`verdict`] | what is wrong with a delivery as a whole |
 //! | [`totals`] | how sums are added up, stored and shown |
 //! | [`catalogue`] | the claimed rows of an import, the statements over them, and when rows that were read are complete |
@@ -16,6 +18,8 @@
 pub mod answer;
 pub mod catalogue;
 pub mod import;
+pub mod publications;
+pub mod publish;
 pub mod totals;
 pub mod verdict;
 
@@ -179,11 +183,13 @@ impl Delivery {
                 ])
             }
         };
-        // Texts alone: they always have a canonical form.
-        let canonical = canonical_json(names.to_string().as_bytes()).unwrap_or_default();
-        let mut identity = sha256_hex(&canonical);
-        identity.truncate(IDENTITY_DIGITS);
-        identity
+        digits_of(&names)
+    }
+
+    /// Its scope among all of the tenant's, as the publications are found by.
+    pub fn scope_key(&self, source_id: &str) -> u128 {
+        let names = json!([source_id, self.dataset, self.scope]);
+        u128::from_str_radix(&digits_of(&names), 16).unwrap_or_default()
     }
 
     /// The lines of part `part`; `None` when the delivery has no such part.
@@ -212,6 +218,15 @@ pub struct PartRows {
 }
 
 const IDENTITY_DIGITS: usize = 32;
+
+/// The first 32 hex digits of the SHA-256 of these texts' canonical form.
+fn digits_of(names: &Value) -> String {
+    // Texts alone: they always have a canonical form.
+    let canonical = canonical_json(names.to_string().as_bytes()).unwrap_or_default();
+    let mut digits = sha256_hex(&canonical);
+    digits.truncate(IDENTITY_DIGITS);
+    digits
+}
 
 /// An import's ID: its identity, `-`, and the attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -678,6 +693,23 @@ mod tests {
                 None
             ]
         );
+    }
+
+    /// T12: what a scope is found by. The literal was computed outside this
+    /// code.
+    #[test]
+    fn a_scope_has_one_key() {
+        let key = |changes: Value, source_id: &str| {
+            let sent = delivery(&with(changes)).expect("accepted");
+            sent.scope_key(source_id)
+        };
+        let expected = 105639482568733504545427921701440075494;
+        assert_eq!(key(json!({}), "gcp-main"), expected);
+        let other = json!({"delivery_id": "other", "sequence": [2]});
+        assert_eq!(key(other, "gcp-main"), expected);
+        assert_ne!(key(json!({}), "gcp-two"), expected);
+        let joined = json!({"scope": ["A", "202611", "2026-11-16"]});
+        assert_ne!(key(joined, "gcp-main"), expected);
     }
 
     /// T2. The three literals were computed outside this code.

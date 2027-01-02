@@ -1,6 +1,6 @@
 //! The cost API (issue #1043, docs/api.md): a bill source and its manifests
-//! are registered and listed, and a bill arrives in parts, is committed and
-//! checked. Mounted where the writer is.
+//! are registered and listed, and a bill arrives in parts, is committed,
+//! checked and published. Mounted where the writer is.
 //!
 //! Every handler takes a [`request::CostCaller`] or the
 //! [`request::CostRequest`] it is part of, which is where the login is asked
@@ -40,6 +40,10 @@ pub(crate) fn router() -> Router<AppState> {
             "/api/v1/cost/imports/{import_id}/commit",
             post(imports::commit),
         )
+        .route(
+            "/api/v1/cost/imports/{import_id}/replay",
+            post(imports::replay),
+        )
         .layer(Extension(Arc::new(Checks::default())))
 }
 
@@ -68,6 +72,7 @@ mod tests {
     const IMPORT: &str = "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1";
     const PART: &str = "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1/parts/1";
     const COMMIT: &str = "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1/commit";
+    const REPLAY: &str = "/api/v1/cost/imports/40c89f1246805bcf90c313cc3fb2e958-1/replay";
     const PART_SHA256: &str = "x-pulsus-part-sha256";
     const SHA256: &str = "d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e";
     /// `alice:hunter2`.
@@ -139,6 +144,7 @@ mod tests {
             ("POST", PART, "PUT"),
             ("POST", IMPORT, "GET,HEAD"),
             ("GET", COMMIT, "POST"),
+            ("GET", REPLAY, "POST"),
         ] {
             let answer = ask(method, path, &[], String::new()).await;
             let ctx = format!("{method} {path}");
@@ -159,6 +165,8 @@ mod tests {
             ("GET", IMPORT, &[]),
             ("POST", COMMIT, &[]),
             ("POST", COMMIT, &[explain_only]),
+            ("POST", REPLAY, &[]),
+            ("POST", REPLAY, &[explain_only]),
             ("GET", "/api/v1/cost/nothing", &[]),
         ] {
             let answer = ask(method, path, headers, String::new()).await;
@@ -301,6 +309,31 @@ mod tests {
                 400,
                 tenant_error.clone(),
             ),
+            // A replay: as a commit.
+            (
+                "POST",
+                REPLAY,
+                &[LOGIN, explain_only, ("x-scope-orgid", "")],
+                padded((1 << 20) + 1),
+                400,
+                explained("/api/v1/cost/imports/{import_id}/replay"),
+            ),
+            (
+                "POST",
+                REPLAY,
+                &twice,
+                padded((1 << 20) + 1),
+                400,
+                tenant_error.clone(),
+            ),
+            (
+                "POST",
+                "/api/v1/cost/imports/%FF/replay",
+                &[LOGIN],
+                String::new(),
+                400,
+                envelope("path: must be UTF-8"),
+            ),
             (
                 "POST",
                 "/api/v1/cost/imports/%FF/commit",
@@ -377,8 +410,13 @@ mod tests {
         let answer = ask("POST", SOURCES, &[LOGIN], padded(1 << 20)).await;
         assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
 
-        // And so it is for a `GET`, a commit and a part whose header is good.
-        for (method, path) in [("GET", IMPORT), ("POST", COMMIT), ("PUT", PART)] {
+        // And so it is for a `GET`, a commit, a replay and a part whose header is good.
+        for (method, path) in [
+            ("GET", IMPORT),
+            ("POST", COMMIT),
+            ("POST", REPLAY),
+            ("PUT", PART),
+        ] {
             let headers = [LOGIN, (PART_SHA256, SHA256)];
             let answer = ask(method, path, &headers, String::new()).await;
             assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{path}");

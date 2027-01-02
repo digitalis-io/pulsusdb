@@ -10,7 +10,8 @@ use pulsus_catalogue::claim::{
 use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
-use super::import::{COMMIT_STEP, COMMITTED, EXPIRED, ImportState};
+use super::import::{COMMIT_STEP, COMMITTED, EXPIRED, ImportState, Place};
+use super::publications::{Publication, SourcePublication};
 use super::totals::TotalsRow;
 use super::{ImportId, are_all_parts};
 
@@ -270,9 +271,12 @@ fn import_token(tenant: &str, identity: &str, attempt: u32) -> String {
 /// One attempt of an identity, and its steps by number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt {
+    pub identity: String,
     pub attempt: u32,
     pub import: Import,
     pub steps: Vec<Step>,
+    /// Every publication of its scope, the newest first, once they are read.
+    pub publications: Option<Vec<Publication>>,
 }
 
 /// One step that was taken.
@@ -281,6 +285,8 @@ pub struct Step {
     pub number: u32,
     pub outcome: String,
     pub faults: Vec<StoredFault>,
+    /// Unix milliseconds.
+    pub taken_at: i64,
 }
 
 /// What a create left of an import.
@@ -299,6 +305,7 @@ impl Attempt {
     /// The attempt that a claimed import row is.
     pub fn created(row: ImportRow) -> Attempt {
         Attempt {
+            identity: row.identity,
             attempt: row.attempt,
             import: Import {
                 source_id: row.source_id,
@@ -309,6 +316,7 @@ impl Attempt {
                 created_at: row.created_at,
             },
             steps: Vec::new(),
+            publications: None,
         }
     }
 }
@@ -366,24 +374,28 @@ impl Attempt {
 /// What a create left, as [`IMPORT_ATTEMPTS`] answers it.
 type ImportRead = (String, String, String, String, Vec<String>, i64);
 
+/// A step's number, outcome, faults and time, as it answers them.
+type StepRead = (u32, String, Vec<StoredFault>, i64);
+
 #[derive(Debug, Row, Serialize, Deserialize)]
 struct AttemptRead {
     attempt: u32,
     import: ImportRead,
     import_claims: u64,
     import_holders: u64,
-    steps: Vec<(u32, String, Vec<StoredFault>)>,
+    steps: Vec<StepRead>,
     steps_claims: u64,
     steps_holders: u64,
     servers: u64,
 }
 
 impl AttemptRead {
-    fn attempt(self) -> Attempt {
+    fn attempt_of(self, identity: &str) -> Attempt {
         let (source_id, content_hash, content, quarantine_reason, account_scope, created_at) =
             self.import;
         let steps = self.steps.into_iter();
         Attempt {
+            identity: identity.to_owned(),
             attempt: self.attempt,
             import: Import {
                 source_id,
@@ -394,12 +406,14 @@ impl AttemptRead {
                 created_at,
             },
             steps: steps
-                .map(|(number, outcome, faults)| Step {
+                .map(|(number, outcome, faults, taken_at)| Step {
                     number,
                     outcome,
                     faults,
+                    taken_at,
                 })
                 .collect(),
+            publications: None,
         }
     }
 }
@@ -429,8 +443,8 @@ FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, 
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt) AS imports
-LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
-           FROM (SELECT attempt, step_number, any(outcome) AS outcome, any(failures) AS faults,
+LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults, recorded_at))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
+           FROM (SELECT attempt, step_number, any(outcome) AS outcome, any(failures) AS faults, any(happened_at) AS recorded_at,
                         uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                  FROM {all_servers:cost_import_steps}
                  WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt, step_number)
@@ -464,12 +478,13 @@ pub async fn import_attempts(
     let are_complete = |attempts: &[AttemptRead]| {
         attempts.iter().all(|read| {
             let steps = read.steps.iter();
-            let steps = steps.map(|(number, outcome, _)| (*number, outcome.as_str()));
+            let steps = steps.map(|(number, outcome, ..)| (*number, outcome.as_str()));
             complete(commits(steps), Parts::NotRead)
         })
     };
     let attempts = confirmed_when(client, tables, &statement, are_complete).await?;
-    Ok(attempts.into_iter().map(AttemptRead::attempt).collect())
+    let attempts = attempts.into_iter();
+    Ok(attempts.map(|read| read.attempt_of(identity)).collect())
 }
 
 /// Claims the next step of an import. The one that stands, this one or
@@ -480,16 +495,16 @@ pub async fn take_step(
     tenant: &str,
     identity: &str,
     attempt: &mut Attempt,
-    step: Step,
+    (number, outcome, faults): (u32, &str, Vec<StoredFault>),
     now: i64,
 ) -> Result<Step, ClaimError> {
     let row = StepRow {
         tenant_id: tenant.to_owned(),
         identity: identity.to_owned(),
         attempt: attempt.attempt,
-        step_number: step.number,
-        outcome: step.outcome,
-        failures: step.faults,
+        step_number: number,
+        outcome: outcome.to_owned(),
+        failures: faults,
         happened_at: now,
         claim_id: claim::new_claim_id()?,
     };
@@ -498,6 +513,7 @@ pub async fn take_step(
         number: row.step_number,
         outcome: row.outcome,
         faults: row.failures,
+        taken_at: row.happened_at,
     };
     attempt.steps.push(step.clone());
     Ok(step)
@@ -516,11 +532,7 @@ pub async fn expire_if_due(
     if !attempt.is_due_to_expire(now) {
         return Ok(());
     }
-    let step = Step {
-        number: COMMIT_STEP,
-        outcome: EXPIRED.to_owned(),
-        faults: Vec::new(),
-    };
+    let step = (COMMIT_STEP, EXPIRED, Vec::new());
     take_step(client, tables, tenant, identity, attempt, step, now).await?;
     Ok(())
 }
@@ -551,6 +563,15 @@ impl HeldPart {
             claims: 1,
             holders: 1,
             servers: 1,
+        }
+    }
+
+    /// A part without a fault that the one server there is holds.
+    #[cfg(test)]
+    pub(super) fn with_lines(part: u64, row_count: u64, batch_id: Uuid) -> HeldPart {
+        HeldPart {
+            held: (row_count, batch_id, Vec::new(), Vec::new(), 0),
+            ..HeldPart::confirmed(part, Vec::new(), Vec::new(), 0)
         }
     }
 
@@ -695,6 +716,12 @@ pub async fn part_digests(
     Ok(())
 }
 
+/// Which import is a source's newest, for a `WITH`: `place` is that of
+/// [`NewestImport`]. A validation is none.
+pub(super) const NEWEST: &str = "\
+newest AS (SELECT source_id, max((created_at, identity, attempt)) AS place
+                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)";
+
 /// The newest production import of one source.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct NewestImport {
@@ -712,9 +739,18 @@ pub struct NewestImport {
 }
 
 impl NewestImport {
-    pub fn state(&self) -> ImportState {
+    /// Its state. `published` is what its source has published; an import
+    /// named there is shown as published, also when a later bill of its scope
+    /// has replaced it.
+    pub fn state(&self, published: Option<&SourcePublication>) -> ImportState {
+        let (_, identity, attempt) = &self.place;
+        let is_own = |published: &&SourcePublication| {
+            let (of_import, its_attempt) = &published.published_import;
+            (of_import, its_attempt) == (identity, attempt)
+        };
         let steps: Vec<(u32, &str)> = self.steps().collect();
-        ImportState::of(&self.quarantine_reason, &steps)
+        let place = published.filter(is_own).map(|_| Place::Newest);
+        ImportState::of(&self.quarantine_reason, &steps, place)
     }
 
     fn steps(&self) -> impl Iterator<Item = (u32, &str)> + Clone {
@@ -744,18 +780,17 @@ impl Counted for NewestImport {
 }
 
 const NEWEST_IMPORTS: &str = "\
-WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
-                FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
+WITH {newest}
 SELECT source_id, place, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
 FROM (SELECT source_id, identity, attempt, (any(created_at), identity, attempt) AS place, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
-      WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+      WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)
       GROUP BY source_id, identity, attempt) AS imports
 LEFT JOIN (SELECT identity, attempt, arraySort(groupArray((step_number, outcome))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
            FROM (SELECT identity, attempt, step_number, any(outcome) AS outcome, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                  FROM {all_servers:cost_import_steps}
-                 WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+                 WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)
                  GROUP BY identity, attempt, step_number)
            GROUP BY identity, attempt) AS step_rows
     USING (identity, attempt)
@@ -764,7 +799,7 @@ ORDER BY source_id";
 pub(crate) fn newest_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
     Statement {
         tables: "cost_imports, cost_import_steps",
-        sql: tables.render(NEWEST_IMPORTS),
+        sql: tables.render(&NEWEST_IMPORTS.replace("{newest}", NEWEST)),
         parameters: vec![(TENANT.parameter, tenant.to_owned())],
     }
 }
@@ -806,7 +841,7 @@ mod tests {
             steps_holders: steps.iter().map(holders).min().unwrap_or(0) as u64,
             steps: steps
                 .into_iter()
-                .map(|number| (number, String::new(), Vec::new()))
+                .map(|number| (number, String::new(), Vec::new(), 0))
                 .collect(),
             servers: count,
         }]

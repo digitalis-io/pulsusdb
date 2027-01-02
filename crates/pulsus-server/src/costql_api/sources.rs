@@ -12,7 +12,8 @@ use serde::Serialize;
 use pulsus_catalogue::claim::{self, CatalogueTables, Standing};
 use pulsus_costql::answer::{self, Registered};
 use pulsus_costql::catalogue::{self, ListedSource, ManifestRow, SourceRow};
-use pulsus_costql::delivery::catalogue::newest_imports;
+use pulsus_costql::delivery::catalogue::{NewestImport, newest_imports};
+use pulsus_costql::delivery::publications::{SourcePublication, source_publications};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBER_RULE};
 use pulsus_costql::source::{Manifest, Registration, SOURCE_ID_RULE};
@@ -51,16 +52,27 @@ pub(super) async fn list(
     let Storage { client, tables } = storage(&state).await?;
     let tenant = caller.tenant.as_str();
     let listed = catalogue::list_sources(&client, &tables, tenant).await?;
-    let newest: HashMap<String, &'static str> = newest_imports(&client, &tables, tenant)
+    // The publications before the imports: one that is created in between is
+    // then another than the one that they name.
+    let published: HashMap<String, SourcePublication> =
+        source_publications(&client, &tables, tenant)
+            .await?
+            .into_iter()
+            .map(|published| (published.source_id.clone(), published))
+            .collect();
+    let newest: HashMap<String, NewestImport> = newest_imports(&client, &tables, tenant)
         .await?
         .into_iter()
-        .map(|import| (import.source_id.clone(), import.state().name()))
+        .map(|import| (import.source_id.clone(), import))
         .collect();
     let sources = listed
         .into_iter()
         .map(|source| {
-            let import_state = newest.get(&source.source_id).copied();
-            Source::read(source, import_state)
+            let health = Health::read(
+                newest.get(&source.source_id),
+                published.get(&source.source_id),
+            );
+            Source::read(source, health)
         })
         .collect::<Result<Vec<Source>, CostError>>()?;
     Ok(Json(Sources { sources }).into_response())
@@ -147,12 +159,9 @@ impl RegisteredSource {
     fn read(content: &str, registered_at: i64) -> Result<Self, CostError> {
         let registration =
             Registration::parse(content.as_bytes()).map_err(CostError::not_readable)?;
-        let registered_at = chrono::DateTime::from_timestamp_millis(registered_at)
-            .unwrap_or_default()
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         Ok(RegisteredSource {
             registration: registration.fields,
-            registered_at,
+            registered_at: rfc3339(registered_at),
         })
     }
 }
@@ -178,8 +187,7 @@ struct Source {
 }
 
 impl Source {
-    /// `import_state` is its newest import's, when it has one.
-    fn read(listed: ListedSource, import_state: Option<&'static str>) -> Result<Self, CostError> {
+    fn read(listed: ListedSource, health: Health) -> Result<Self, CostError> {
         let (content, registered_at) = listed.standing;
         let manifest = match listed.newest_manifest.as_str() {
             "" => None,
@@ -193,17 +201,31 @@ impl Source {
             registered: RegisteredSource::read(&content, registered_at)?,
             mapping_versions: listed.mapping_versions,
             manifest,
-            health: Health {
-                import_state: import_state.unwrap_or("none"),
-                last_publication_at: None,
-            },
+            health,
         })
     }
 }
 
-/// How a source's deliveries fare. Nothing can be published yet.
+/// How a source's deliveries fare.
 #[derive(Serialize)]
 struct Health {
     import_state: &'static str,
     last_publication_at: Option<String>,
+}
+
+impl Health {
+    /// From its newest import and its last publication, where it has them.
+    fn read(newest: Option<&NewestImport>, published: Option<&SourcePublication>) -> Self {
+        Health {
+            import_state: newest.map_or("none", |import| import.state(published).name()),
+            last_publication_at: published.map(|published| rfc3339(published.last_publication_at)),
+        }
+    }
+}
+
+/// A time in Unix milliseconds, as an answer writes it.
+fn rfc3339(milliseconds: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(milliseconds)
+        .unwrap_or_default()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }

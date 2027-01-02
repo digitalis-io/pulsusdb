@@ -365,7 +365,7 @@ async fn a_server_lost_before_it_copied() {
     )
     .await;
     assert!(
-        matches!(claimed, Err(ClaimError::NotOnEveryServer)),
+        matches!(claimed, Err(ClaimError::TakenUnseen)),
         "7a, A out of reach: {claimed:?}"
     );
     assert_eq!(
@@ -533,7 +533,7 @@ async fn a_server_back_before_it_copied() {
     )
     .await;
     assert!(
-        matches!(refused, Err(ClaimError::NotOnEveryServer)),
+        matches!(refused, Err(ClaimError::TakenUnseen)),
         "manifest 2 on B: {refused:?}"
     );
     assert_eq!(

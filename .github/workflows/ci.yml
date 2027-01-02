@@ -1830,6 +1830,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test costql_commit_cluster_live
 
+      # Issue #1043: a bill is published once every server has its lines, and
+      # counts everywhere at once, also while a server lacks the publication.
+      - name: The publication of a bill on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test costql_publish_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

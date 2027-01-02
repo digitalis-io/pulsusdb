@@ -4,7 +4,8 @@
 //! A request has a name by which a fault finds it: an insert that claims a
 //! row has its key without the tenant, the end of its deduplication token
 //! `<tenant>/<key>`; any other insert has its table's name; and a read has
-//! `read `, and the last of the cost tables it names.
+//! `read `, and the last of the cost tables it names, or one of
+//! [`NAMED_READS`].
 //!
 //! Each connection carries one request: the proxy asks ClickHouse to close
 //! after its answer, so the end of an answer is the end of the stream.
@@ -255,6 +256,13 @@ fn take(reader: &mut impl BufRead, size: usize, bytes: &mut Vec<u8>) -> Option<(
     reader.read_exact(&mut bytes[start..]).ok()
 }
 
+/// Reads that go by a name of their own, and what only they say.
+const NAMED_READS: [(&str, &str); 3] = [
+    ("newest_epoch", " AS newest_published_at"),
+    ("scope_publications", "scope_key = "),
+    ("lines_held", " AS charge_start"),
+];
+
 /// The name by which a fault finds the request: see the module's text.
 fn name_of(request: &Request) -> Option<String> {
     let mut line = request.line.replace('+', " ");
@@ -272,6 +280,10 @@ fn name_of(request: &Request) -> Option<String> {
     let statement = String::from_utf8_lossy(&request.bytes);
     if !statement.contains("SELECT ") {
         return None;
+    }
+    let named = |(_, says): &&(&str, &str)| statement.contains(says);
+    if let Some((name, _)) = NAMED_READS.iter().find(named) {
+        return Some(format!("read {name}"));
     }
     let (_, table) = statement.rsplit_once(".cost_")?;
     let table = table.split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_');

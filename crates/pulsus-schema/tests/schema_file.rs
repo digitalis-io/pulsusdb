@@ -186,7 +186,7 @@ fn every_replication_path_names_the_table_of_its_own_create() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 44, "every replicated table's path was checked");
+    assert_eq!(checked, 45, "every replicated table's path was checked");
 }
 
 /// The splitter the script relies on: a statement ends at a line whose last
@@ -1066,8 +1066,8 @@ fn the_wrapper_sentences_name_every_table_without_a_routing_sibling() {
     let no_wrapper = tables_without_a_wrapper();
     assert_eq!(
         no_wrapper.len(),
-        19,
-        "the label values, `service_edges`, fifteen cluster-wide ones and the \
+        20,
+        "the label values, `service_edges`, sixteen cluster-wide ones and the \
          two rollup stages: {no_wrapper:?}"
     );
     let all = tables();
@@ -1478,6 +1478,7 @@ fn the_citing_clustering_passages_name_the_section_holding_the_list() {
         14 => "fourteen",
         15 => "fifteen",
         19 => "nineteen",
+        20 => "twenty",
         n => panic!("spell {n} out here before the count can be cited"),
     };
     let cites = |name: &str, line: &str, before: &str, after: &str| {
@@ -1774,7 +1775,7 @@ fn no_insert_triggered_view_reads_a_table_another_view_writes() {
     }
 }
 
-/// **The cluster-wide replica set is exactly these fifteen tables.** A data
+/// **The cluster-wide replica set is exactly these sixteen tables.** A data
 /// table given an `/all/` path would make every shard a replica of one
 /// table and silently collapse the cluster to one shard's worth of data.
 #[test]
@@ -1793,6 +1794,7 @@ fn the_cluster_wide_replica_set_is_exactly_the_catalog_tables() {
             "cost_import_steps",
             "cost_imports",
             "cost_manifests",
+            "cost_publications",
             "cost_sources",
             "metric_metadata",
             "profile_locations",
@@ -7162,6 +7164,7 @@ fn cost_tables_need_both_settings() {
             ("cost_import_steps", Some(DAYS)),
             ("cost_import_parts", Some(DAYS)),
             ("cost_import_digests", None),
+            ("cost_publications", Some(DAYS)),
             ("focus_rows_CostAndUsage", None),
         ];
         if mode == SchemaMode::Cluster {
@@ -7193,7 +7196,7 @@ fn cost_tables_need_both_settings() {
                 "{mode:?}: {statement}"
             );
         }
-        let lines = added[6];
+        let lines = added[7];
         assert!(
             lines.contains("TTL addMonths(toStartOfMonth(BillingPeriodStart), 24 + 1)"),
             "{mode:?}: {lines}"
@@ -7237,10 +7240,10 @@ fn cost_tables_need_both_settings() {
         ..clustered()
     };
     let text = rendered(&clustered_with_policy);
-    assert_eq!(text.matches("/clickhouse/tables/all/").count(), 15);
+    assert_eq!(text.matches("/clickhouse/tables/all/").count(), 16);
     assert_eq!(
         text.matches("storage_policy = 'hot_cold'").count(),
-        46,
+        47,
         "every table carries the storage policy"
     );
 }

@@ -26,6 +26,9 @@ pub enum CostError {
     Quarantined { import: String },
     #[error("import {import} has expired; create it again")]
     Expired { import: String },
+    /// A replay of an import whose load has not failed.
+    #[error("import {import} is {state}; only a failed load can be replayed")]
+    NotReplayable { import: String, state: &'static str },
     #[error("part {0} is held with another SHA-256")]
     OtherPart(u64),
     /// Of the parts that a commit misses, `numbers` are the first ones.
@@ -91,7 +94,8 @@ impl CostError {
             CostError::PartsMissing { .. } => (None, 409, "conflict"),
             CostError::BelowNewest { .. }
             | CostError::Quarantined { .. }
-            | CostError::Expired { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
+            | CostError::Expired { .. }
+            | CostError::NotReplayable { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
             CostError::NotBuilt
             | CostError::NotReady
             | CostError::NotNow(_)
@@ -194,6 +198,18 @@ mod tests {
                     409,
                     "conflict",
                     "VERSION_CONFLICT: import 40c8-1 has expired; create it again",
+                ),
+            ),
+            (
+                CostError::NotReplayable {
+                    import: "40c8-1".to_owned(),
+                    state: "published",
+                },
+                (
+                    409,
+                    "conflict",
+                    "VERSION_CONFLICT: import 40c8-1 is published; only a failed load can be \
+                     replayed",
                 ),
             ),
             (

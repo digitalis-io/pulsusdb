@@ -32,7 +32,7 @@ use pulsus_costql::delivery::catalogue::{
     ImportRow, NO_BATCH, PartRow, StepRow, import_attempts, new_batch_id, newest_imports, part_key,
     parts_held,
 };
-use pulsus_costql::delivery::import::ImportState;
+use pulsus_costql::delivery::import::{ImportState, Quarantine};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::focus::Version;
 use pulsus_costql::part::encode::line_columns;
@@ -51,6 +51,8 @@ use costql_single::{
 };
 use live_db::ScopedDb;
 use lossy_proxy::{Fault, LossyProxy};
+
+const STALE: ImportState = ImportState::QuarantinedAtCreate(Quarantine::StaleSequence);
 
 macro_rules! skip_unless_live {
     () => {
@@ -151,7 +153,7 @@ async fn a_delivery_arrives() {
     let of_t1 = delivery(DELIVERY, PUSH5, 5, 1_000_000);
     let of_t2 = delivery(DELIVERY, OTHER5, 5, 1_000_000);
     for (tenant, body, import) in [("t1", &of_t1, OF_T1), ("t2", &of_t2, OF_T2)] {
-        let created = sent.of(server.create(tenant, body), 201, 5, "a new create");
+        let created = sent.of(server.create(tenant, body), 201, 6, "a new create");
         assert_eq!(
             created.body,
             view(Some(import), "receiving", 1_000_000, &[], None)
@@ -248,7 +250,7 @@ async fn a_delivery_arrives() {
     let padded = with(&of_t1, json!({"delivery_id": " ".repeat(1 << 20)}));
     assert_eq!(server.create("t1", &padded).status, 413);
 
-    let listed = sent.of(server.sources("t2"), 200, 2, "the list");
+    let listed = sent.of(server.sources("t2"), 200, 3, "the list");
     assert!(listed.body.contains(r#""import_state":"receiving""#));
     sent.assert_sent(&client, database.name()).await;
 
@@ -382,7 +384,7 @@ async fn each_statement_gives_each_tenant_its_own(client: &ChClient, tables: &Ca
         let newest = newest_imports(client, tables, tenant).await;
         let newest = newest.expect("the newest imports");
         assert_eq!(newest.len(), 1, "{tenant}");
-        assert_eq!(newest[0].state(), ImportState::Quarantined);
+        assert_eq!(newest[0].state(None), STALE);
 
         let mut key = part_key(tenant, &id, 1);
         let part = standing::<PartRow>(client, tables, &key).await;

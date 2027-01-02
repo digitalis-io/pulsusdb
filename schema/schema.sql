@@ -28,7 +28,7 @@
 -- A REPLICATION PATH NAMES ITS OWN TABLE. The paths are written out rather
 -- than derived, so a wrong one is a per-table error. Twenty-four tables, and
 -- one per rollup level, take `/clickhouse/tables/{shard}/`, and nine, with
--- CostQL's two, take `/clickhouse/tables/all/` (docs/architecture.md §3).
+-- CostQL's seven sixteen, take `/clickhouse/tables/all/` (docs/architecture.md §3).
 -- `tests/schema_file.rs` holds the relation.
 --
 -- A STATEMENT ENDS AT A LINE ENDING IN A SEMICOLON, and no other character
@@ -1628,6 +1628,42 @@ GROUP BY org_id, bucket, service, resource_id;
 --@cost SETTINGS
 --@cost     ttl_only_drop_parts = 1, old_parts_lifetime = 60, index_granularity = 8192{{storage_policy_local}};
 --
+-- Each publication of a bill: the import whose lines count for a scope from
+-- its epoch on. The dates cover those of the scope's earlier bills too, so a
+-- report that looks for one of them finds the newest.
+--@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_publications{{on_cluster}}
+--@cost (
+--@cost     tenant_id LowCardinality(String),
+--@cost     epoch UInt64,
+--@cost     source_id String,
+--@cost     dataset LowCardinality(String),
+--@cost     scope Array(String),
+--@cost     scope_key UInt128,
+--@cost     sequence Array(UInt64),
+--@cost     mapping_version UInt64,
+--@cost     identity String,
+--@cost     attempt UInt32,
+--@cost     batches Array(UUID),
+--@cost     row_count UInt64,
+--@cost     charged_from DateTime('UTC'),
+--@cost     charged_until DateTime('UTC'),
+--@cost     billed_from DateTime('UTC'),
+--@cost     billed_until DateTime('UTC'),
+--@cost     arrived_at DateTime64(3, 'UTC'),
+--@cost     published_at DateTime64(3, 'UTC'),
+--@cost     claim_id UInt128,
+--@cost     INDEX by_scope scope_key TYPE bloom_filter GRANULARITY 1,
+--@cost     INDEX by_charges (charged_from, charged_until) TYPE minmax GRANULARITY 1,
+--@cost     INDEX by_bills (billed_from, billed_until) TYPE minmax GRANULARITY 1
+--@cost )
+--@cost --@single  ENGINE = MergeTree
+--@cost --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.cost_publications', '{replica}')
+--@cost ORDER BY (tenant_id, epoch)
+--@cost SETTINGS
+--@cost --@single      non_replicated_deduplication_window = 1000000,
+--@cost --@cluster     replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 2592000,
+--@cost     old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192{{storage_policy_local}};
+
 -- The lines of the bills: the 69 columns of FOCUS 1.5's Cost and Usage, in
 -- byte order of their names. An insert holds lines of one shard alone.
 --@cost CREATE TABLE IF NOT EXISTS {{db}}.focus_rows_CostAndUsage{{on_cluster}}

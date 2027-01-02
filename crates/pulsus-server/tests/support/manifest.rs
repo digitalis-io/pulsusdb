@@ -2219,6 +2219,17 @@ static MANIFEST: &[RouteSpec] = &[
         base_query: "",
         cases: &[],
     },
+    RouteSpec {
+        path: "/api/v1/cost/imports/{import_id}/replay",
+        methods: &[Method::Post],
+        surface: Surface::CostApi,
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
+        cases: &[],
+    },
     // Issue #817: the reference's `/ingest`, served for pprof bodies, at its
     // native path. Success is `200` with an empty body.
     RouteSpec {
