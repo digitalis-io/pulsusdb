@@ -254,7 +254,8 @@ async fn make_steps_old(client: &ChClient) {
 #[tokio::test(flavor = "multi_thread")]
 async fn beside_a_publication() {
     skip_unless_live!();
-    let (port_x, port_y) = (31_286, 31_287);
+    let port_x = 31_286;
+    let port_y = 31_287;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_removal_it_beside"))
         .await
         .with_cost_tables()
@@ -434,7 +435,9 @@ async fn removals_sent(client: &ChClient, database: &ScopedDb) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_removes_by_itself() {
     skip_unless_live!();
-    let (port_all, port_writer, port_reader) = (31_288, 31_289, 31_299);
+    let port_all = 31_288;
+    let port_writer = 31_289;
+    let port_reader = 31_299;
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_removal_it_server"))
         .await
         .with_cost_tables()
@@ -535,53 +538,61 @@ async fn a_server_removes_by_itself() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_kept_days_of_the_database() {
     skip_unless_live!();
-    for (name, kept_days, other_days, left) in [
-        ("pulsus_costql_removal_it_30", 30, 90, &[2][..]),
-        ("pulsus_costql_removal_it_90", 90, 30, &[1, 2]),
-    ] {
-        let database = ScopedDb::fresh(pulsus_testkit::test_db(name))
-            .await
-            .with_cost_tables_keeping(kept_days)
-            .await;
-        let client = client(&database).await;
-        let tables = tables(&database);
-        let old = old_bills(&client, &database, NOON);
-        for tenant in ["t1", "t2"] {
-            for (number, published) in [(1, 200.0), (2, 60.0)] {
-                let rows = Rows::Bill {
-                    epoch: number,
-                    scope_key: 1,
-                    published: days(published),
-                    import: Import {
-                        created: days(published),
-                        steps: &[],
-                    },
-                };
-                let began = days(published);
-                let bill = Stored {
-                    tenant,
-                    number,
-                    began,
-                    rows,
-                    salt: 0,
-                };
-                old.put(&bill).await;
-            }
-        }
-        removed_at(&client, &tables, NOON, ALL).await;
-        let expected = of_tenants(&[("t1", left), ("t2", left)]);
-        assert_eq!(old.left().await, expected, "{kept_days} days");
+    let thirty = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_removal_it_30")).await;
+    let thirty = thirty.with_cost_tables_keeping(30).await;
+    replaced_60_days_ago(&thirty, 30, &[2]).await;
+    build_anew(&thirty, 90).await;
+    let ninety = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_removal_it_90")).await;
+    let ninety = ninety.with_cost_tables_keeping(90).await;
+    replaced_60_days_ago(&ninety, 90, &[1, 2]).await;
+    build_anew(&ninety, 30).await;
+}
 
-        build_with_script(&database, other_days);
-        let comment = format!(
-            "SELECT comment AS s FROM system.tables \
-             WHERE database = '{database}' AND name = 'cost_sources'"
-        );
-        let comment = costql::texts(&client, &comment).await.concat();
-        let stated = format!("cost_revision_retention_days={other_days}");
-        assert!(comment.ends_with(&stated), "{comment}");
-        assert_eq!(old.left().await, BTreeMap::new());
+/// Of two bills of each tenant, the second 60 days old, `left` stay.
+async fn replaced_60_days_ago(database: &ScopedDb, kept_days: u32, left: &[u64]) {
+    let client = client(database).await;
+    let tables = tables(database);
+    let old = old_bills(&client, database, NOON);
+    for tenant in ["t1", "t2"] {
+        for (number, published) in [(1, 200.0), (2, 60.0)] {
+            let rows = Rows::Bill {
+                epoch: number,
+                scope_key: 1,
+                published: days(published),
+                import: Import {
+                    created: days(published),
+                    steps: &[],
+                },
+            };
+            let began = days(published);
+            let bill = Stored {
+                tenant,
+                number,
+                began,
+                rows,
+                salt: 0,
+            };
+            old.put(&bill).await;
+        }
     }
+    removed_at(&client, &tables, NOON, ALL).await;
+    let expected = of_tenants(&[("t1", left), ("t2", left)]);
+    assert_eq!(old.left().await, expected, "{kept_days} days");
+}
+
+/// With other kept days the script states them, and no bill is there.
+async fn build_anew(database: &ScopedDb, other_days: u32) {
+    let client = client(database).await;
+    build_with_script(database, other_days);
+    let comment = format!(
+        "SELECT comment AS s FROM system.tables \
+         WHERE database = '{database}' AND name = 'cost_sources'"
+    );
+    let comment = costql::texts(&client, &comment).await.concat();
+    let stated = format!("cost_revision_retention_days={other_days}");
+    assert!(comment.ends_with(&stated), "{comment}");
+    let old = old_bills(&client, database, NOON);
+    assert_eq!(old.left().await, BTreeMap::new());
 }
 
 /// `schema/schema.sh` over the database that is there.

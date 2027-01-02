@@ -52,6 +52,8 @@ const INJECTED_SETTINGS: &[&str] = &[
     "deduplicate_insert",
     "distinct_overflow_mode",
     "distributed_aggregation_memory_efficient",
+    // Issue #1043: how long a removal waits for every server to take it.
+    "distributed_ddl_task_timeout",
     "distributed_foreground_insert",
     // #603 follow-up: the answer pins (`QuerySettings::answer_pins`).
     "distributed_group_by_no_merge",
