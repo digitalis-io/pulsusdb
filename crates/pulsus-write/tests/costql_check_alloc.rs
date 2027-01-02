@@ -19,12 +19,11 @@ use std::time::Duration;
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_clickhouse::{ChClient, QuerySettings};
 use pulsus_costql::bill;
-use pulsus_costql::delivery::ImportId;
-use pulsus_costql::delivery::catalogue::{
-    ImportRow, PartRow, StepRow, import_attempts, parts_held,
-};
-use pulsus_costql::delivery::import::ImportState;
-use pulsus_write::ingest::costql::{Checks, Committed};
+use pulsus_costql::kind::CostQl;
+use pulsus_delivery::catalogue::{ImportRow, PartRow, StepRow, import_attempts, parts_held};
+use pulsus_delivery::create::ImportId;
+use pulsus_delivery::import::ImportState;
+use pulsus_write::ingest::delivery::{Checks, Committed};
 use tokio::time::Instant;
 
 use costql_alloc::{MIB, build, connect, count_from_here, drop_database, peak_beyond, run};
@@ -40,7 +39,7 @@ async fn commit(
     tables: &CatalogueTables,
     (parts, per_part): (u64, u64),
     content_hash: &str,
-) -> Committed {
+) -> Committed<CostQl> {
     let content = serde_json::json!({
         "delivery_id": format!("of-{parts}"),
         "dataset": "CostAndUsage",
@@ -79,7 +78,7 @@ async fn commit(
         content,
         quarantine_reason: String::new(),
         validate_only: false,
-        account_scope: vec!["A".to_owned()],
+        registered: vec!["A".to_owned()],
         created_at: 1_794_819_600_000,
         claim_id: 1,
     };
@@ -96,7 +95,7 @@ async fn commit(
     put!("cost_imports", import);
     put!("cost_import_steps", step);
     for part in 1..=parts {
-        let row = PartRow {
+        let row = PartRow::<CostQl> {
             tenant_id: TENANT.to_owned(),
             identity: id.identity.clone(),
             attempt: 1,
@@ -105,7 +104,7 @@ async fn commit(
             bytes: 1,
             row_count: per_part,
             batch_id: (parts, part),
-            totals: Vec::new(),
+            summary: Vec::new(),
             faults: Vec::new(),
             faults_total: 0,
             held_at: 1_794_819_600_000,
@@ -123,7 +122,7 @@ async fn commit(
         );
         run(client, &digests).await;
     }
-    let attempts = import_attempts(client, tables, TENANT, &id.identity).await;
+    let attempts = import_attempts::<CostQl>(client, tables, TENANT, &id.identity).await;
     let attempt = attempts.expect("the attempts").pop().expect("the import");
     let held = parts_held(client, tables, TENANT, &id, &attempt, parts).await;
     Committed {
@@ -137,7 +136,7 @@ async fn commit(
 
 /// The most that is allocated while the bill is checked, beyond what was
 /// before it.
-async fn peak_of(client: &ChClient, tables: &CatalogueTables, import: Committed) -> usize {
+async fn peak_of(client: &ChClient, tables: &CatalogueTables, import: Committed<CostQl>) -> usize {
     let of_check = connect(&tables.database).await;
     let (identity, lines) = (import.id.identity.clone(), import.delivery.row_count);
     let began = Instant::now();
@@ -145,7 +144,7 @@ async fn peak_of(client: &ChClient, tables: &CatalogueTables, import: Committed)
     Arc::new(Checks::default()).carry_on(of_check, tables.clone(), import);
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let attempts = import_attempts(client, tables, TENANT, &identity).await;
+        let attempts = import_attempts::<CostQl>(client, tables, TENANT, &identity).await;
         let state = attempts.expect("the attempts")[0].state();
         if state != ImportState::Committed {
             assert_eq!(state, ImportState::Validated, "{lines} lines");

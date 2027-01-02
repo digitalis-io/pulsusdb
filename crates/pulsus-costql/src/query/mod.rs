@@ -18,12 +18,15 @@ pub mod render;
 pub(crate) mod testing;
 
 use pulsus_catalogue::claim::CatalogueTables;
+use pulsus_delivery::errors::UNKNOWN_TABLE;
+use pulsus_delivery::kind::DataKind;
 use pulsus_promql::QueryPlan;
 use pulsus_promql::parser::Expr;
 use question::Question;
 use render::Statement;
 
-use crate::errors::{CostError, UNKNOWN_TABLE};
+use crate::errors::CostError;
+use crate::kind::CostQl;
 
 /// ClickHouse's error of `max_rows_to_read`.
 const TOO_MANY_ROWS: i32 = 158;
@@ -70,6 +73,7 @@ impl BillTables {
     fn catalogue(&self) -> CatalogueTables {
         CatalogueTables {
             database: self.database.clone(),
+            language: CostQl::LANGUAGE,
             cluster: self.cluster.clone(),
             insert_quorum: 0,
             log_comment: None,

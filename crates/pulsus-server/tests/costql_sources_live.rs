@@ -15,8 +15,8 @@ mod live_db;
 use futures::StreamExt;
 use pulsus_catalogue::claim::{self as catalogue, CatalogueTables, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::SourceRow;
 use pulsus_costql::source::Registration;
+use pulsus_delivery::sources::SourceRow;
 
 use costql::{
     Reply, SOURCES, Server, Statements, call, manifest, manifest_path, run, source, stored,
@@ -267,6 +267,7 @@ async fn a_key_has_one_row_for_good() {
     let client = client(&database).await;
     let tables = CatalogueTables {
         database: database.name().to_owned(),
+        language: "cost",
         cluster: None,
         insert_quorum: 0,
         log_comment: None,

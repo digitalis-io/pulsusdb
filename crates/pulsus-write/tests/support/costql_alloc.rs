@@ -91,6 +91,7 @@ pub async fn build(database: &str) -> (ChClient, CatalogueTables) {
         .expect("build the schema");
     let tables = CatalogueTables {
         database: database.to_owned(),
+        language: "cost",
         cluster: None,
         insert_quorum: 0,
         log_comment: None,

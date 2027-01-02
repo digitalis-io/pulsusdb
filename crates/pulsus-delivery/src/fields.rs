@@ -28,7 +28,8 @@ impl Refusal {
 
 pub const WHOLE_NUMBER_RULE: &str = "must be a whole number from 0 to 9007199254740991";
 
-pub(crate) type Object = Map<String, Value>;
+/// The fields of a body.
+pub type Object = Map<String, Value>;
 
 /// The fields of a body that were sent, in the order the interface lists
 /// them; serialised, a JSON object in that order.
@@ -42,65 +43,67 @@ impl Serialize for SentFields {
 }
 
 /// Where a value stands: its path in the body, and the whole body's fields.
-pub(crate) struct Place<'a> {
-    pub(crate) path: String,
-    pub(crate) body: &'a Object,
+pub struct Place<'a> {
+    pub path: String,
+    pub body: &'a Object,
 }
 
 impl<'a> Place<'a> {
     /// A field of this object, or an element of this list.
-    pub(crate) fn inner(&self, path: String) -> Place<'a> {
+    pub fn inner(&self, path: String) -> Place<'a> {
         Place {
             path,
             body: self.body,
         }
     }
 
-    pub(crate) fn refuse<T>(&self, must: impl Into<String>) -> Result<T, Refusal> {
+    pub fn refuse<T>(&self, must: impl Into<String>) -> Result<T, Refusal> {
         Err(Refusal::new(&self.path, must))
     }
 }
 
-pub(crate) type Check = fn(&Value, &Place<'_>) -> Result<(), Refusal>;
+/// Whether a value is one that its field takes.
+pub type Check = fn(&Value, &Place<'_>) -> Result<(), Refusal>;
 
 /// What is done with a field that is sent.
-pub(crate) enum Rule {
+pub enum Rule {
     Required(Check),
     Optional(Check),
     Refused(&'static str),
 }
 
-pub(crate) struct Field {
+/// One field of a list.
+pub struct Field {
     name: &'static str,
     rule: Rule,
 }
 
-pub(crate) const fn required(name: &'static str, check: Check) -> Field {
+pub const fn required(name: &'static str, check: Check) -> Field {
     Field {
         name,
         rule: Rule::Required(check),
     }
 }
 
-pub(crate) const fn optional(name: &'static str, check: Check) -> Field {
+pub const fn optional(name: &'static str, check: Check) -> Field {
     Field {
         name,
         rule: Rule::Optional(check),
     }
 }
 
-pub(crate) const fn refused(name: &'static str, why: &'static str) -> Field {
+pub const fn refused(name: &'static str, why: &'static str) -> Field {
     Field {
         name,
         rule: Rule::Refused(why),
     }
 }
 
-pub(crate) const NOT_YET: &str = "not accepted yet";
+pub const NOT_YET: &str = "not accepted yet";
 
 /// Holds `object` against its list of fields; `at` is the object's own path,
 /// empty for a whole body.
-pub(crate) fn check_fields(
+pub fn check_fields(
     fields: &[Field],
     object: &Object,
     at: &str,
@@ -137,7 +140,7 @@ pub(crate) fn check_fields(
 }
 
 /// The fields that were sent, in the order of the object's list.
-pub(crate) fn in_order(fields: &[Field], object: &Object) -> SentFields {
+pub fn in_order(fields: &[Field], object: &Object) -> SentFields {
     let sent = fields
         .iter()
         .filter_map(|field| Some((field.name, object.get(field.name)?.clone())))
@@ -146,7 +149,7 @@ pub(crate) fn in_order(fields: &[Field], object: &Object) -> SentFields {
 }
 
 /// A body that passed its list of fields, and its content's SHA-256.
-pub(crate) fn checked_body(fields: &[Field], body: &[u8]) -> Result<(Object, String), Refusal> {
+pub fn checked_body(fields: &[Field], body: &[u8]) -> Result<(Object, String), Refusal> {
     let canonical = canonical_json(body).map_err(|reason| {
         let field = match &reason {
             NotCanonical::NotJson(_) => "body",
@@ -161,7 +164,7 @@ pub(crate) fn checked_body(fields: &[Field], body: &[u8]) -> Result<(Object, Str
     Ok((object, sha256_hex(&canonical)))
 }
 
-pub(crate) fn text_of(object: &Object, name: &str) -> String {
+pub fn text_of(object: &Object, name: &str) -> String {
     object
         .get(name)
         .and_then(Value::as_str)
@@ -170,7 +173,7 @@ pub(crate) fn text_of(object: &Object, name: &str) -> String {
 }
 
 /// The items of a list of texts.
-pub(crate) fn list_of_texts(value: &Value) -> Option<Vec<String>> {
+pub fn list_of_texts(value: &Value) -> Option<Vec<String>> {
     value
         .as_array()?
         .iter()
@@ -179,11 +182,11 @@ pub(crate) fn list_of_texts(value: &Value) -> Option<Vec<String>> {
 }
 
 /// The texts of a list that has passed its check; none when it was not sent.
-pub(crate) fn texts_of(object: &Object, name: &str) -> Vec<String> {
+pub fn texts_of(object: &Object, name: &str) -> Vec<String> {
     object.get(name).and_then(list_of_texts).unwrap_or_default()
 }
 
-pub(crate) fn true_or_false(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+pub fn true_or_false(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value {
         Value::Bool(_) => Ok(()),
         _ => place.refuse("must be true or false"),
@@ -191,7 +194,7 @@ pub(crate) fn true_or_false(value: &Value, place: &Place<'_>) -> Result<(), Refu
 }
 
 /// A whole number that every JSON reader holds exactly.
-pub(crate) fn whole_number(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+pub fn whole_number(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     match value.as_u64() {
         Some(version) if version <= MAX_WHOLE_NUMBER => Ok(()),
         _ => place.refuse(WHOLE_NUMBER_RULE),

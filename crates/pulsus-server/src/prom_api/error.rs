@@ -27,7 +27,7 @@ use pulsus_promql::PromqlError;
 use pulsus_read::ReadError;
 
 use super::params::ParamError;
-use crate::costql_api::http_status;
+use crate::delivery_api::http_status;
 
 /// Every failure mode a `/api/v1` handler can return, converted to the
 /// documented error envelope by [`IntoResponse`].

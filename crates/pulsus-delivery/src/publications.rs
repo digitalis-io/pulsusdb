@@ -1,85 +1,34 @@
 //! The publications: a claimed row for each epoch of a tenant, and the
-//! statements over them.
+//! statements over them. What else a row has is its kind's.
 
 use clickhouse::Row;
 use pulsus_catalogue::claim::{
-    CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
-    confirmed, confirmed_when,
+    CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT, confirmed,
+    confirmed_when,
 };
 use pulsus_clickhouse::{ChClient, ChError};
 use serde::{Deserialize, Serialize};
 
-use super::catalogue::{NEWEST, Uuid};
-use super::publish::Dates;
+use crate::catalogue::NEWEST;
+use crate::kind::{DataKind, EarlierPublication};
 
-/// One publication, as `cost_publications` holds it: the whole bill of a
-/// scope from its epoch on.
-#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
-pub struct PublicationRow {
-    pub tenant_id: String,
-    pub epoch: u64,
-    pub source_id: String,
-    pub dataset: String,
-    pub scope: Vec<String>,
-    pub scope_key: u128,
-    pub sequence: Vec<u64>,
-    pub mapping_version: u64,
-    /// The import's.
-    pub identity: String,
-    pub attempt: u32,
-    /// Those of all its parts, in their order.
-    pub batches: Vec<Uuid>,
-    pub row_count: u64,
-    /// The four dates of [`Dates`], widened by those of the scope's
-    /// publications before it.
-    pub charged_from: u32,
-    pub charged_until: u32,
-    pub billed_from: u32,
-    pub billed_until: u32,
-    /// When the import was created, in Unix milliseconds.
-    pub arrived_at: i64,
-    /// Unix milliseconds; never before that of an earlier epoch.
-    pub published_at: i64,
-    pub claim_id: u128,
-}
+/// The table of a kind's publications, without what its language begins the
+/// name with.
+pub const TABLE: &str = "publications";
 
-impl CatalogueRow for PublicationRow {
-    type Standing = (String, u32, Vec<u64>, i64);
+/// The key of a publication's row.
+pub const KEY: &[KeyColumn] = &[
+    TENANT,
+    KeyColumn {
+        column: "epoch",
+        parameter: "epoch",
+        kind: "UInt64",
+    },
+];
 
-    const TABLE: &'static str = "cost_publications";
-    const KEY: &'static [KeyColumn] = &[
-        TENANT,
-        KeyColumn {
-            column: "epoch",
-            parameter: "epoch",
-            kind: "UInt64",
-        },
-    ];
-    const STANDING: &'static str = "identity, attempt, sequence, published_at";
-
-    fn key_values(&self) -> Vec<String> {
-        vec![self.tenant_id.clone(), self.epoch.to_string()]
-    }
-
-    fn claim_id(&self) -> u128 {
-        self.claim_id
-    }
-
-    fn with_standing(self, standing: Self::Standing, claim_id: u128) -> Self {
-        let (identity, attempt, sequence, published_at) = standing;
-        PublicationRow {
-            identity,
-            attempt,
-            sequence,
-            published_at,
-            claim_id,
-            ..self
-        }
-    }
-
-    fn token(&self) -> String {
-        format!("{}/epoch/{}", self.tenant_id, self.epoch)
-    }
+/// What names the key of a publication's row in its insert.
+pub fn token(tenant: &str, epoch: u64) -> String {
+    format!("{tenant}/epoch/{epoch}")
 }
 
 /// The newest epoch of a tenant, and those of one of its scopes.
@@ -97,9 +46,14 @@ pub struct NewestEpoch {
 }
 
 impl NewestEpoch {
-    /// An epoch that the one server there is holds.
-    #[cfg(test)]
-    pub(super) fn confirmed(epoch: u64, newest_published_at: i64) -> NewestEpoch {
+    /// The one that a publication takes now.
+    pub fn next(&self) -> u64 {
+        self.epoch + 1
+    }
+
+    /// An epoch that the one server there is holds, for tests.
+    #[doc(hidden)]
+    pub fn confirmed(epoch: u64, newest_published_at: i64) -> NewestEpoch {
         NewestEpoch {
             epoch,
             newest_published_at,
@@ -133,17 +87,17 @@ SELECT max(newest) AS epoch, max(latest) AS newest_published_at, arrayReverseSor
        toUInt64(multiIf(epoch = 0, 0, max(held) > epoch, 2, 1)) AS claims, countEqual(groupArray(held), epoch) AS holders, {servers} AS servers
 FROM (SELECT hostName() AS host, max(epoch) AS newest, max(published_at) AS latest, count() AS held,
              groupArrayIf(epoch, scope_key = {scope_key:UInt128}) AS of_scope
-      FROM {all_servers:cost_publications}
+      FROM {all_servers:{language}_publications}
       WHERE tenant_id = {tenant:String}
       GROUP BY host)";
 
-pub(crate) fn newest_epoch_statement(
+pub fn newest_epoch_statement(
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
 ) -> Statement {
     Statement {
-        tables: PublicationRow::TABLE,
+        tables: tables.table(TABLE),
         sql: tables.render(NEWEST_EPOCH),
         parameters: vec![
             (TENANT.parameter, tenant.to_owned()),
@@ -169,62 +123,18 @@ pub async fn newest_epoch(
     })
 }
 
-/// One publication of a scope: what the next one is compared with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Publication {
-    pub epoch: u64,
-    pub identity: String,
-    pub attempt: u32,
-    pub mapping_version: u64,
-    pub sequence: Vec<u64>,
-    /// When its import was created, in Unix milliseconds.
-    pub arrived_at: i64,
-    pub dates: Dates,
-}
-
-impl Publication {
-    /// Whether it is that of this import.
-    pub fn is_of(&self, identity: &str, attempt: u32) -> bool {
-        self.identity == identity && self.attempt == attempt
-    }
-}
-
-/// What [`SCOPE_PUBLICATIONS`] answers of a publication: its import's
-/// identity and attempt, its manifest's version, its sequence, its arrival and
-/// its four dates.
-type PublicationRead = (String, u32, u64, Vec<u64>, i64, u32, u32, u32, u32);
-
 #[derive(Debug, Row, Serialize, Deserialize)]
-struct ScopePublication {
+#[serde(bound = "")]
+struct ScopePublication<Kind: DataKind> {
     epoch: u64,
-    publication: PublicationRead,
+    /// The kind's columns, as one value.
+    publication: <Kind::Publication as EarlierPublication>::Read,
     claims: u64,
     holders: u64,
     servers: u64,
 }
 
-impl ScopePublication {
-    fn publication(self) -> Publication {
-        let (identity, attempt, mapping_version, sequence, arrived_at, ..) = self.publication;
-        let (.., charged_from, charged_until, billed_from, billed_until) = self.publication;
-        Publication {
-            epoch: self.epoch,
-            identity,
-            attempt,
-            mapping_version,
-            sequence,
-            arrived_at,
-            dates: Dates {
-                charged_from,
-                charged_until,
-                billed_from,
-                billed_until,
-            },
-        }
-    }
-}
-
-impl Counted for ScopePublication {
+impl<Kind: DataKind> Counted for ScopePublication<Kind> {
     fn rows(&self) -> impl Iterator<Item = Copies> {
         [Copies::new(self.claims, self.holders)].into_iter()
     }
@@ -239,21 +149,21 @@ impl Counted for ScopePublication {
 }
 
 const SCOPE_PUBLICATIONS: &str = "\
-SELECT epoch, any((identity, attempt, mapping_version, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
+SELECT epoch, any(({columns})) AS publication,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
-FROM {all_servers:cost_publications}
+FROM {all_servers:{language}_publications}
 WHERE tenant_id = {tenant:String} AND scope_key = {scope_key:UInt128}
 GROUP BY epoch
 ORDER BY epoch DESC";
 
-pub(crate) fn scope_publications_statement(
+pub fn scope_publications_statement<Kind: DataKind>(
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
 ) -> Statement {
     Statement {
-        tables: PublicationRow::TABLE,
-        sql: tables.render(SCOPE_PUBLICATIONS),
+        tables: tables.table(TABLE),
+        sql: tables.render(&SCOPE_PUBLICATIONS.replace("{columns}", Kind::Publication::COLUMNS)),
         parameters: vec![
             (TENANT.parameter, tenant.to_owned()),
             ("scope_key", scope_key.to_string()),
@@ -261,23 +171,25 @@ pub(crate) fn scope_publications_statement(
     }
 }
 
-/// Every publication of one scope, the newest first. Read again until it
+/// Every publication under one scope key, the newest first. Read again until it
 /// shows each epoch of `seen`, which are known to be the scope's.
-pub async fn scope_publications(
+pub async fn scope_publications<Kind: DataKind>(
     client: &ChClient,
     tables: &CatalogueTables,
     tenant: &str,
     scope_key: u128,
     seen: &[u64],
-) -> Result<Vec<Publication>, ClaimError> {
-    let statement = scope_publications_statement(tables, tenant, scope_key);
-    let shows_them = |publications: &[ScopePublication]| {
+) -> Result<Vec<Kind::Publication>, ClaimError> {
+    let statement = scope_publications_statement::<Kind>(tables, tenant, scope_key);
+    let shows_them = |publications: &[ScopePublication<Kind>]| {
         let shows = |epoch: &u64| publications.iter().any(|shown| shown.epoch == *epoch);
         seen.iter().all(shows)
     };
     let publications = confirmed_when(client, tables, &statement, shows_them).await?;
     let publications = publications.into_iter();
-    Ok(publications.map(ScopePublication::publication).collect())
+    Ok(publications
+        .map(|read| Kind::Publication::of(read.epoch, read.publication))
+        .collect())
 }
 
 /// The last publication of one source.
@@ -287,7 +199,7 @@ pub struct SourcePublication {
     last_epoch: u64,
     /// Unix milliseconds.
     pub last_publication_at: i64,
-    /// The source's newest import, as [`super::catalogue::NewestImport`] has
+    /// The source's newest import, as [`crate::catalogue::NewestImport`] has
     /// it.
     place: (i64, String, u32),
     /// The epoch of that import's publication; 0 when it has none.
@@ -322,14 +234,14 @@ impl Counted for SourcePublication {
 
 const SOURCE_PUBLICATIONS: &str = "\
 WITH {newest},
-     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
+     last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:{language}_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
 SELECT source_id, last_epoch, last_publication_at, place, published_epoch, published_import, publication_claims, publication_holders, {servers} AS servers
 FROM (SELECT source_id, max(epoch) AS last_epoch, max(published) AS last_publication_at,
              maxIf(epoch, is_newest) AS published_epoch, anyIf(import, is_newest) AS published_import,
              max(claims) AS publication_claims, min(holders) AS publication_holders
       FROM (SELECT source_id, epoch, any(published_at) AS published, any((identity, attempt)) AS import, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
                    max((identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)) AS is_newest
-            FROM {all_servers:cost_publications}
+            FROM {all_servers:{language}_publications}
             WHERE tenant_id = {tenant:String}
               AND (epoch GLOBAL IN (SELECT last_epoch FROM last) OR (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest))
             GROUP BY source_id, epoch)
@@ -337,9 +249,9 @@ FROM (SELECT source_id, max(epoch) AS last_epoch, max(published) AS last_publica
 LEFT JOIN newest USING (source_id)
 ORDER BY source_id";
 
-pub(crate) fn source_publications_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
+pub fn source_publications_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
     Statement {
-        tables: "cost_imports, cost_publications",
+        tables: tables.render("{language}_imports, {language}_publications"),
         sql: tables.render(&SOURCE_PUBLICATIONS.replace("{newest}", NEWEST)),
         parameters: vec![(TENANT.parameter, tenant.to_owned())],
     }
@@ -360,6 +272,7 @@ mod tests {
     use pulsus_catalogue::claim::Readings;
 
     use super::*;
+    use crate::kind::tests::Note;
 
     /// Whether `later` is told after `first`, which one server of three held
     /// that then went away.
@@ -409,7 +322,7 @@ mod tests {
         }
         assert!(!is_told(newest(1, 1, 3), vec![]), "no epoch");
 
-        let of_scope = |epoch, holders, servers| ScopePublication {
+        let of_scope = |epoch, holders, servers| ScopePublication::<Note> {
             epoch,
             publication: Default::default(),
             claims: 1,

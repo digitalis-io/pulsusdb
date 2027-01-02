@@ -1,60 +1,16 @@
-//! Which bill of a scope counts: whether one may follow another, when its
-//! lines are all there, and what its publication holds.
-
-use std::cmp::Ordering;
+//! The publication of a bill: what its row holds, whether it may follow
+//! another, and the dates by which the reports find it.
 
 use clickhouse::Row;
+use pulsus_catalogue::claim::{CatalogueRow, KeyColumn};
+use pulsus_delivery::catalogue::{HeldPart, Uuid};
+use pulsus_delivery::import::Quarantine;
+use pulsus_delivery::kind::{DataKind, EarlierPublication, LinesOfShard};
+use pulsus_delivery::publications;
+use pulsus_delivery::publish::{Candidate, Epoch, Ready, may_follow};
 use serde::{Deserialize, Serialize};
 
-use super::catalogue::HeldPart;
-use super::import::Quarantine;
-use super::publications::{NewestEpoch, Publication, PublicationRow};
-use super::{Delivery, ImportId};
-
-/// What the order of a scope's bills is decided by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Candidate<'a> {
-    pub mapping_version: u64,
-    /// Empty when its manifest has no `sequence_elements`.
-    pub sequence: &'a [u64],
-    /// Unix milliseconds.
-    pub created_at: i64,
-    pub identity: &'a str,
-    pub attempt: u32,
-}
-
-/// Whether a bill may take the place of `active`, the newest that its scope
-/// has. `newest_version` is the source's newest manifest as far as the read
-/// shows, and that of `active` is known to be there too.
-pub fn may_publish(
-    newest_version: Option<u64>,
-    active: Option<&Publication>,
-    import: &Candidate<'_>,
-) -> Result<(), Quarantine> {
-    let newest_version = newest_version.max(active.map(|active| active.mapping_version));
-    if newest_version.is_some_and(|newest| import.mapping_version < newest) {
-        return Err(Quarantine::StaleSequence);
-    }
-    let Some(active) = active else {
-        return Ok(());
-    };
-    let order = match (import.sequence, active.sequence.as_slice()) {
-        // No sequence is declared: the order in which the creates came.
-        ([], []) => (import.created_at, import.identity, import.attempt).cmp(&(
-            active.arrived_at,
-            &active.identity,
-            active.attempt,
-        )),
-        (sent, active) if sent.len() == active.len() => sent.cmp(active),
-        // Only a newer manifest gives a sequence another length.
-        _ => Ordering::Greater,
-    };
-    match order {
-        Ordering::Less => Err(Quarantine::StaleSequence),
-        Ordering::Equal => Err(Quarantine::SequenceConflict),
-        Ordering::Greater => Ok(()),
-    }
-}
+use crate::kind::CostQl;
 
 /// The first and the last time of a bill's charges, and of its billing
 /// periods, in Unix seconds. An end is not part of its period.
@@ -111,80 +67,177 @@ impl LinesHeld {
     }
 }
 
-/// The dates of a bill of `row_count` lines, once every server that answered
-/// has all of them that its shard should have.
-pub fn ready(shards: &[LinesHeld], row_count: u64) -> Option<Dates> {
-    let are_even = shards.iter().all(|shard| shard.fewest == shard.most);
-    let held: u64 = shards.iter().map(|shard| shard.most).sum();
-    let dates = shards.iter().map(LinesHeld::dates);
-    (are_even && held == row_count).then(|| dates.fold(Dates::NONE, Dates::widened))
+impl LinesOfShard for LinesHeld {
+    type Extent = Dates;
+
+    fn fewest(&self) -> u64 {
+        self.fewest
+    }
+
+    fn most(&self) -> u64 {
+        self.most
+    }
+
+    fn extent(shards: &[LinesHeld]) -> Dates {
+        let dates = shards.iter().map(LinesHeld::dates);
+        dates.fold(Dates::NONE, Dates::widened)
+    }
 }
 
-/// A checked bill whose lines are all there.
-#[derive(Debug, Clone, Copy)]
-pub struct ReadyBill<'a> {
-    pub tenant: &'a str,
-    pub source_id: &'a str,
-    pub id: &'a ImportId,
-    /// Unix milliseconds.
-    pub created_at: i64,
-    pub delivery: &'a Delivery,
-    /// All of them, by number.
-    pub parts: &'a [HeldPart],
-    /// Those of its own lines.
+/// One publication, as `cost_publications` holds it: the whole bill of a
+/// scope from its epoch on.
+#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
+pub struct PublicationRow {
+    pub tenant_id: String,
+    pub epoch: u64,
+    pub source_id: String,
+    pub dataset: String,
+    pub scope: Vec<String>,
+    pub scope_key: u128,
+    pub sequence: Vec<u64>,
+    pub mapping_version: u64,
+    /// The import's.
+    pub identity: String,
+    pub attempt: u32,
+    /// Those of all its parts, in their order.
+    pub batches: Vec<Uuid>,
+    pub row_count: u64,
+    /// The four dates of [`Dates`], widened by those of the scope's
+    /// publications before it.
+    pub charged_from: u32,
+    pub charged_until: u32,
+    pub billed_from: u32,
+    pub billed_until: u32,
+    /// When the import was created, in Unix milliseconds.
+    pub arrived_at: i64,
+    /// Unix milliseconds; never before that of an earlier epoch.
+    pub published_at: i64,
+    pub claim_id: u128,
+}
+
+impl CatalogueRow for PublicationRow {
+    type Standing = (String, u32, Vec<u64>, i64);
+
+    const TABLE: &'static str = publications::TABLE;
+    const KEY: &'static [KeyColumn] = publications::KEY;
+    const STANDING: &'static str = "identity, attempt, sequence, published_at";
+
+    fn key_values(&self) -> Vec<String> {
+        vec![self.tenant_id.clone(), self.epoch.to_string()]
+    }
+
+    fn claim_id(&self) -> u128 {
+        self.claim_id
+    }
+
+    fn with_standing(self, standing: Self::Standing, claim_id: u128) -> Self {
+        let (identity, attempt, sequence, published_at) = standing;
+        PublicationRow {
+            identity,
+            attempt,
+            sequence,
+            published_at,
+            claim_id,
+            ..self
+        }
+    }
+
+    fn token(&self) -> String {
+        publications::token(&self.tenant_id, self.epoch)
+    }
+}
+
+/// One publication of a scope: what the next one is compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publication {
+    pub epoch: u64,
+    pub identity: String,
+    pub attempt: u32,
+    pub mapping_version: u64,
+    pub sequence: Vec<u64>,
+    /// When its import was created, in Unix milliseconds.
+    pub arrived_at: i64,
     pub dates: Dates,
 }
 
-/// What a try to publish does next.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Next {
-    /// The import has its publication already.
-    Done,
-    Refused(Quarantine),
-    /// This row is to be claimed.
-    Claim(Box<PublicationRow>),
+impl EarlierPublication for Publication {
+    /// Its import's identity and attempt, its manifest's version, its
+    /// sequence, its arrival and its four dates.
+    type Read = (String, u32, u64, Vec<u64>, i64, u32, u32, u32, u32);
+
+    const COLUMNS: &'static str = "identity, attempt, mapping_version, sequence, arrived_at, \
+                                   charged_from, charged_until, billed_from, billed_until";
+
+    fn of(epoch: u64, read: Self::Read) -> Publication {
+        let (identity, attempt, mapping_version, sequence, arrived_at, ..) = read;
+        let (.., charged_from, charged_until, billed_from, billed_until) = read;
+        Publication {
+            epoch,
+            identity,
+            attempt,
+            mapping_version,
+            sequence,
+            arrived_at,
+            dates: Dates {
+                charged_from,
+                charged_until,
+                billed_from,
+                billed_until,
+            },
+        }
+    }
+
+    fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    fn sequence(&self) -> &[u64] {
+        &self.sequence
+    }
 }
 
-/// `newest` is the tenant's newest epoch, read before the other two: `scope`,
-/// every publication of the bill's scope, the newest first, and the source's
-/// newest manifest. `now` is in Unix milliseconds.
-pub fn next(
-    newest: &NewestEpoch,
-    scope: &[Publication],
+/// Whether a bill may take the place of `active`, the newest that its scope
+/// has.
+pub(crate) fn may_publish(
     newest_version: Option<u64>,
-    bill: &ReadyBill<'_>,
-    now: i64,
-    claim_id: u128,
-) -> Next {
-    let ReadyBill { id, delivery, .. } = *bill;
-    let (identity, attempt) = (&id.identity, id.attempt);
-    if scope.iter().any(|one| one.is_of(identity, attempt)) {
-        return Next::Done;
-    }
-    let active = scope.first();
-    let candidate = Candidate {
-        mapping_version: delivery.mapping_version,
-        sequence: &delivery.sequence,
-        created_at: bill.created_at,
-        identity,
-        attempt,
-    };
-    if let Err(why) = may_publish(newest_version, active, &candidate) {
-        return Next::Refused(why);
-    }
-    let before = scope.iter().map(|publication| publication.dates);
-    let dates = before.fold(bill.dates, Dates::widened);
-    Next::Claim(Box::new(PublicationRow {
+    active: Option<&Publication>,
+    import: &Candidate<'_>,
+) -> Result<(), Quarantine> {
+    let active = active.map(|active| Candidate {
+        mapping_version: active.mapping_version,
+        sequence: &active.sequence,
+        created_at: active.arrived_at,
+        identity: &active.identity,
+        attempt: active.attempt,
+    });
+    may_follow(newest_version, active.as_ref(), import)
+}
+
+/// The row of `bill`, whose dates are widened by those of `earlier`, the
+/// publications of its scope.
+pub(crate) fn row(
+    bill: &Ready<'_, CostQl>,
+    earlier: &[Publication],
+    epoch: Epoch,
+) -> PublicationRow {
+    let delivery = bill.delivery;
+    let before = earlier.iter().map(|publication| publication.dates);
+    let dates = before.fold(*bill.extent, Dates::widened);
+    PublicationRow {
         tenant_id: bill.tenant.to_owned(),
-        epoch: newest.epoch + 1,
+        epoch: epoch.number,
         source_id: bill.source_id.to_owned(),
-        dataset: delivery.dataset.clone(),
+        dataset: delivery.own.dataset.clone(),
         scope: delivery.scope.clone(),
-        scope_key: delivery.scope_key(bill.source_id),
+        scope_key: CostQl::scope_key(bill.source_id, delivery, bill.registered),
         sequence: delivery.sequence.clone(),
         mapping_version: delivery.mapping_version,
-        identity: identity.clone(),
-        attempt,
+        identity: bill.id.identity.clone(),
+        attempt: bill.id.attempt,
         batches: bill.parts.iter().map(HeldPart::batch_id).collect(),
         row_count: bill.parts.iter().map(HeldPart::row_count).sum(),
         charged_from: dates.charged_from,
@@ -192,15 +245,21 @@ pub fn next(
         billed_from: dates.billed_from,
         billed_until: dates.billed_until,
         arrived_at: bill.created_at,
-        published_at: now.max(newest.newest_published_at),
-        claim_id,
-    }))
+        published_at: epoch.published_at,
+        claim_id: epoch.claim_id,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::catalogue::Uuid;
+    use pulsus_delivery::answer::Registered;
+    use pulsus_delivery::create::{Delivery, ImportId};
+    use pulsus_delivery::publications::NewestEpoch;
+    use pulsus_delivery::publish::{Next, next, ready};
+
     use super::*;
+
+    type HeldPart = pulsus_delivery::catalogue::HeldPart<CostQl>;
 
     const ACTIVE: &str = "40c89f1246805bcf90c313cc3fb2e958";
     const LATER: &str = "887ff0a44532cd7d975aaec567820c35";
@@ -299,7 +358,7 @@ mod tests {
     }
 
     /// The row that `next` would claim.
-    fn claimed(found: Next) -> PublicationRow {
+    fn claimed(found: Next<CostQl>) -> PublicationRow {
         match found {
             Next::Claim(row) => *row,
             other => panic!("{other:?}"),
@@ -320,20 +379,46 @@ mod tests {
         let parts: Vec<HeldPart> = (1..)
             .zip([2, 2, 1])
             .zip(batches)
-            .map(|((part, row_count), batch_id)| HeldPart::with_lines(part, row_count, batch_id))
+            .map(|((part, row_count), batch_id)| {
+                let held = HeldPart::confirmed(part, Vec::new(), Vec::new(), 0);
+                held.with_lines(row_count, batch_id)
+            })
             .collect();
-        let bill = |dates| ReadyBill {
-            tenant: "t1",
-            source_id: "gcp-main",
+        let source = |newest| Registered {
+            registration: None,
+            newest: Some(newest),
+            named: None,
+        };
+        let (at_first, at_second) = (source(1), source(2));
+        /// What does not differ between the bills.
+        struct Same<'a> {
+            id: &'a ImportId,
+            delivery: &'a Delivery<CostQl>,
+            parts: &'a [HeldPart],
+        }
+        impl<'a> Same<'a> {
+            fn with(&self, extent: &'a Dates) -> Ready<'a, CostQl> {
+                Ready {
+                    tenant: "t1",
+                    source_id: "gcp-main",
+                    id: self.id,
+                    created_at: 1_794_819_000_000,
+                    delivery: self.delivery,
+                    registered: &[],
+                    parts: self.parts,
+                    extent,
+                }
+            }
+        }
+        let same = Same {
             id: &id,
-            created_at: 1_794_819_000_000,
             delivery: &delivery,
             parts: &parts,
-            dates,
         };
         let eleven = NewestEpoch::confirmed(11, NOW - 1);
-        let next_to =
-            |scope: &[Publication], dates| next(&eleven, scope, Some(1), &bill(dates), NOW, 77);
+        let next_to = |scope: &[Publication], dates: Dates| {
+            next(&eleven, scope, &at_first, &same.with(&dates), NOW, 77)
+        };
 
         let row = claimed(next_to(&[], of_november()));
         assert_eq!(
@@ -344,7 +429,7 @@ mod tests {
                 source_id: "gcp-main".to_owned(),
                 dataset: "CostAndUsage".to_owned(),
                 scope: vec!["A".to_owned(), "202611".to_owned()],
-                scope_key: delivery.scope_key("gcp-main"),
+                scope_key: CostQl::scope_key("gcp-main", &delivery, &[]),
                 sequence: vec![1, 6],
                 mapping_version: 1,
                 identity: LATER.to_owned(),
@@ -363,10 +448,17 @@ mod tests {
 
         // The tenant's first; and after one whose server's clock is ahead.
         let none = NewestEpoch::confirmed(0, 0);
-        let first = claimed(next(&none, &[], Some(1), &bill(of_november()), NOW, 77));
+        let first = claimed(next(
+            &none,
+            &[],
+            &at_first,
+            &same.with(&of_november()),
+            NOW,
+            77,
+        ));
         assert_eq!((first.epoch, first.published_at), (1, NOW));
         let ahead = NewestEpoch::confirmed(11, NOW + 5);
-        let after = next(&ahead, &[], Some(1), &bill(of_november()), NOW, 77);
+        let after = next(&ahead, &[], &at_first, &same.with(&of_november()), NOW, 77);
         assert_eq!(claimed(after).published_at, NOW + 5);
 
         // Its own publication, the newest of the scope and not.
@@ -381,11 +473,18 @@ mod tests {
         own.sequence = vec![1, 7];
         assert_eq!(
             next_to(&[own], of_november()),
-            Next::Refused(Quarantine::StaleSequence)
+            Next::Refused(Quarantine::StaleSequence.into())
         );
         assert_eq!(
-            next(&eleven, &[], Some(2), &bill(of_november()), NOW, 77),
-            Next::Refused(Quarantine::StaleSequence)
+            next(
+                &eleven,
+                &[],
+                &at_second,
+                &same.with(&of_november()),
+                NOW,
+                77
+            ),
+            Next::Refused(Quarantine::StaleSequence.into())
         );
 
         // The dates: November's, then those of December's first days.
@@ -445,7 +544,7 @@ mod tests {
             let found = ready(&on(counts), row_count);
             assert_eq!(found.is_some(), is_ready, "{counts:?} of {row_count}");
         }
-        assert_eq!(ready(&[], 0), Some(Dates::NONE));
+        assert_eq!(ready::<LinesHeld>(&[], 0), Some(Dates::NONE));
 
         let without = shard("1", [0, 0], Dates::NONE);
         let with = shard("2", [3, 3], of_november());

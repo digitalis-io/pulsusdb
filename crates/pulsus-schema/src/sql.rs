@@ -35,11 +35,58 @@ const COLD_PROFILES: &str = "--@cold-profiles";
 /// included: kept when the context has the two cost settings.
 const COST: &str = "--@cost ";
 
+/// The languages that have deliveries (issue #1146), by the names their
+/// tables and their markers begin with.
+const LANGUAGES: [&str; 1] = ["cost"];
+
+/// A line of the tables that each of [`LANGUAGES`] has, and what such a line
+/// begins with when one language alone has it: its name follows, and a space.
+const EACH: &str = "--@each ";
+const EACH_OF: &str = "--@each-";
+
+/// A line of the block of [`EACH`], with the one language that has it, if
+/// not all have.
+fn language_marked(line: &str) -> Option<(Option<&str>, &str)> {
+    if let Some(rest) = line.strip_prefix(EACH) {
+        return Some((None, rest));
+    }
+    let (language, rest) = line.strip_prefix(EACH_OF)?.split_once(' ')?;
+    Some((Some(language), rest))
+}
+
+/// `sql` with each run of the lines of [`EACH`] once for each language, under
+/// the language's own marker.
+fn expand_languages(sql: &str, languages: &[&str]) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut block: Vec<(Option<&str>, &str)> = Vec::new();
+    // The line after the last ends its run.
+    for line in sql.lines().map(Some).chain([None]) {
+        if let Some(marked) = line.and_then(language_marked) {
+            block.push(marked);
+            continue;
+        }
+        for language in languages {
+            for (of, rest) in &block {
+                if of.is_none_or(|of| of == *language) {
+                    let rest = rest.replace("{{language}}", language);
+                    out.push_str(&format!("--@{language} {rest}\n"));
+                }
+            }
+        }
+        block.clear();
+        if let Some(line) = line {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// The file with its level block expanded for the context's rollup levels
-/// (issue #18), the other variant's lines dropped, this variant's markers
+/// (issue #18), the tables of deliveries expanded for each language, the other variant's lines dropped, this variant's markers
 /// stripped, comments removed and every `{{token}}` resolved.
 ///
-/// `schema.sh` does exactly this with an `awk` step, a few `sed`
+/// `schema.sh` does exactly this with two `awk` steps, a few `sed`
 /// expressions and the same token list, and the two outputs are the same
 /// bytes;
 /// `the_script_renders_exactly_what_this_crate_renders` holds the two
@@ -60,6 +107,7 @@ pub fn rendered(ctx: &RenderCtx) -> String {
             &moves,
         ),
     );
+    let expanded = expand_languages(&expanded, &LANGUAGES);
     let mut out = String::with_capacity(expanded.len());
     'lines: for line in expanded.lines() {
         let line = match (line.strip_prefix(COST), ctx.cost) {
@@ -105,12 +153,12 @@ pub fn rendered(ctx: &RenderCtx) -> String {
 }
 
 /// `schema/schema.sql` with its level block expanded for `levels` (issue
-/// #18), before any other step: what a test reads to see the level tables
-/// under their names. The switch points and the counter bucket count are
+/// #18) and the tables of deliveries for each language, before any other step:
+/// what a test reads to see these tables under their names. The switch points and the counter bucket count are
 /// the defaults.
 #[doc(hidden)]
 pub fn expand_levels_for_tests(levels: &[u32]) -> String {
-    render::expand_levels(
+    let expanded = render::expand_levels(
         SCHEMA_SQL,
         (
             levels,
@@ -119,7 +167,20 @@ pub fn expand_levels_for_tests(levels: &[u32]) -> String {
             &[],
             &[],
         ),
-    )
+    );
+    expand_languages(&expanded, &LANGUAGES)
+}
+
+/// The lines of the tables of deliveries as `language` would have them, each
+/// under its marker, as if there were no other.
+#[doc(hidden)]
+pub fn delivery_lines_for_tests(language: &str) -> Vec<String> {
+    let block = SCHEMA_SQL
+        .lines()
+        .filter(|line| language_marked(line).is_some());
+    let block: Vec<&str> = block.collect();
+    let expanded = expand_languages(&block.join("\n"), &[language]);
+    expanded.lines().map(str::to_owned).collect()
 }
 
 /// `line` with `marker` and the spaces after it removed, or `None` when the
@@ -247,19 +308,29 @@ mod tests {
         assert_eq!(marked("ENGINE = x", SINGLE), None);
     }
 
-    /// Only the two mode markers, CostQL's marker (issue #1043), the five
+    /// Only the two mode markers, CostQL's marker (issue #1043), the markers of
+    /// what each language has (issue #1146), the five
     /// level markers (issue #18; issue #743 part B added `--@level-cold `) and the four cold markers (issue
     /// #743 part A; issue #813 added `--@cold-profiles`) may prefix a line
     /// with `--@`: another would reach the server as text. The level block carries one `--@level-cold ` line.
     #[test]
     fn the_file_carries_no_marker_but_the_modes_the_cost_the_level_and_the_cold_markers() {
         let mut cost_lines = 0;
+        let mut each_lines = 0;
         let mut level_lines = 0;
         let mut level_cold_lines = 0;
         let mut cold_lines = [0usize; 4];
         for line in SCHEMA_SQL.lines() {
             cost_lines += usize::from(line.starts_with(COST));
             let line = line.strip_prefix(COST).unwrap_or(line);
+            let line = match language_marked(line) {
+                Some((of, rest)) => {
+                    each_lines += 1;
+                    assert!(of.is_none_or(|of| LANGUAGES.contains(&of)), "{line}");
+                    rest
+                }
+                None => line,
+            };
             if !line.starts_with("--@") {
                 continue;
             }
@@ -288,6 +359,7 @@ mod tests {
             );
         }
         assert!(cost_lines > 0, "the file carries CostQL's tables");
+        assert!(each_lines > 0, "the file carries the tables of deliveries");
         assert!(level_lines > 0, "the file carries the level block");
         assert_eq!(
             level_cold_lines, 1,

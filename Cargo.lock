@@ -2115,13 +2115,31 @@ dependencies = [
  "arrow-schema",
  "bytes",
  "clickhouse",
- "futures",
  "parquet",
  "pulsus-catalogue",
  "pulsus-clickhouse",
+ "pulsus-config",
+ "pulsus-delivery",
  "pulsus-model",
  "pulsus-promql",
  "pulsus-schema",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "pulsus-delivery"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "clickhouse",
+ "futures",
+ "pulsus-catalogue",
+ "pulsus-clickhouse",
+ "pulsus-model",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -2357,6 +2375,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-costql",
+ "pulsus-delivery",
  "pulsus-logql",
  "pulsus-meter",
  "pulsus-model",
@@ -2437,6 +2456,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-costql",
+ "pulsus-delivery",
  "pulsus-model",
  "pulsus-profiles-wire",
  "pulsus-promql",

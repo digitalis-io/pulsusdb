@@ -1,5 +1,7 @@
-//! A part of a bill on its way from the request to ClickHouse, and the check
-//! and the publication of the whole bill once it is committed (docs/architecture.md §3.7).
+//! A part of a delivery on its way from the request to ClickHouse, and the
+//! check and the publication of the whole once it is committed
+//! (docs/architecture.md §3.7). What is delivered, its kind knows alone
+//! ([`pulsus_delivery::kind::DataKind`]).
 //!
 //! | module | its one decision |
 //! |---|---|
@@ -7,8 +9,8 @@
 //! | `spool` | how a body becomes a file |
 //! | [`receive`] | the way of one part, from its first byte to its row |
 //! | `store` | the inserts of its lines, beside the thread that reads them |
-//! | [`checking`] | when a committed bill is checked, and how many at a time |
-//! | `publishing` | the way of a checked bill to its publication |
+//! | [`checking`] | when a committed delivery is checked, and how many at a time |
+//! | `publishing` | the way of a checked delivery to its publication |
 
 pub mod checking;
 pub mod places;

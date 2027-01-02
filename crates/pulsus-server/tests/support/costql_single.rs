@@ -48,6 +48,7 @@ pub async fn client(database: &ScopedDb) -> ChClient {
 pub fn tables(database: &ScopedDb) -> CatalogueTables {
     CatalogueTables {
         database: database.name().to_owned(),
+        language: "cost",
         cluster: None,
         insert_quorum: 0,
         log_comment: None,

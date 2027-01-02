@@ -597,8 +597,37 @@ expand_levels() {
     END { flush() }'
 }
 
+# The languages that have deliveries (issue #1146): each run of `--@each` lines
+# of schema.sql, once per language under the language's own marker.
+# `pulsus_schema`'s `expand_languages` does the same.
+expand_languages() {
+    awk -v languages="cost" '
+    function flush(   i, j, at, line) {
+        for (i = 1; i <= n && nb > 0; i++) {
+            for (j = 1; j <= nb; j++) {
+                if (of[j] != "" && of[j] != name[i]) continue
+                line = bl[j]
+                while ((at = index(line, "{{language}}")) > 0)
+                    line = substr(line, 1, at - 1) name[i] substr(line, at + 12)
+                print "--@" name[i] " " line
+            }
+        }
+        nb = 0
+    }
+    BEGIN { n = split(languages, name, " ") }
+    /^--@each(-[a-z]+)? / {
+        at = index($0, " ")
+        nb++
+        of[nb] = substr($0, 9, at - 9)
+        bl[nb] = substr($0, at + 1)
+        next
+    }
+    { flush(); print }
+    END { flush() }'
+}
+
 render() {
-    expand_levels < "$sql" | sed -e "$cost_lines" -e "/^--@$other /d" -e "s/^--@$mode *//" \
+    expand_levels < "$sql" | expand_languages | sed -e "$cost_lines" -e "/^--@$other /d" -e "s/^--@$mode *//" \
         -e "$cold_metrics" -e "$cold_logs" -e "$cold_traces" -e "$cold_profiles" -e "/^--/d" |
         sed -e "s|{{db}}|$db|g" \
             -e "s|{{on_cluster}}|$on_cluster|g" \

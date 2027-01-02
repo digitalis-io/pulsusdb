@@ -1,286 +1,14 @@
-//! The cost tables whose every row is claimed, and the statements over them.
-//! How a row is claimed and read is `pulsus_catalogue::claim`'s.
+//! The statements over the lines of bills, and over the publications by which
+//! a report picks them.
 
-use std::time::Instant;
+use pulsus_catalogue::claim::{CatalogueTables, Statement, TENANT};
 
-use clickhouse::Row;
-use pulsus_catalogue::claim::{
-    CatalogueRow, CatalogueTables, ClaimError, Copies, Counted, KeyColumn, Statement, TENANT,
-    confirmed, read_once,
-};
-use pulsus_clickhouse::{ChClient, ChError};
-use serde::{Deserialize, Serialize};
+use pulsus_delivery::catalogue::{Uuid, uuid_text};
+use pulsus_delivery::publications;
+use pulsus_delivery::sources::SOURCE;
 
-use crate::delivery::catalogue::{Uuid, uuid_text};
-use crate::delivery::publications::PublicationRow;
-use crate::delivery::publish::LinesHeld;
 use crate::part::encode::LINE_TABLE;
 use crate::part::line::date;
-
-const SOURCE: KeyColumn = KeyColumn {
-    column: "source_id",
-    parameter: "source_id",
-    kind: "String",
-};
-
-const MAPPING_VERSION: KeyColumn = KeyColumn {
-    column: "mapping_version",
-    parameter: "mapping_version",
-    kind: "UInt64",
-};
-
-/// What stands of a registration: its `sha256`, `content` and `registered_at`.
-type Registered = (String, String, i64);
-
-/// A source's registration, as `cost_sources` holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
-pub struct SourceRow {
-    pub tenant_id: String,
-    pub source_id: String,
-    /// Of the content's canonical form.
-    pub sha256: String,
-    /// The body as it was sent.
-    pub content: String,
-    /// Unix milliseconds.
-    pub registered_at: i64,
-    pub claim_id: u128,
-}
-
-impl CatalogueRow for SourceRow {
-    type Standing = Registered;
-
-    const TABLE: &'static str = "cost_sources";
-    const STANDING: &'static str = "sha256, content, registered_at";
-    const KEY: &'static [KeyColumn] = &[TENANT, SOURCE];
-
-    fn key_values(&self) -> Vec<String> {
-        vec![self.tenant_id.clone(), self.source_id.clone()]
-    }
-
-    fn claim_id(&self) -> u128 {
-        self.claim_id
-    }
-
-    fn with_standing(self, standing: Registered, claim_id: u128) -> Self {
-        let (sha256, content, registered_at) = standing;
-        SourceRow {
-            sha256,
-            content,
-            registered_at,
-            claim_id,
-            ..self
-        }
-    }
-}
-
-/// One version of a source's manifest, as `cost_manifests` holds it.
-#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
-pub struct ManifestRow {
-    pub tenant_id: String,
-    pub source_id: String,
-    pub mapping_version: u64,
-    /// Of the content's canonical form.
-    pub sha256: String,
-    /// The body as it was sent.
-    pub content: String,
-    /// Unix milliseconds.
-    pub registered_at: i64,
-    pub claim_id: u128,
-}
-
-impl CatalogueRow for ManifestRow {
-    type Standing = Registered;
-
-    const TABLE: &'static str = "cost_manifests";
-    const STANDING: &'static str = "sha256, content, registered_at";
-    const KEY: &'static [KeyColumn] = &[TENANT, SOURCE, MAPPING_VERSION];
-
-    fn key_values(&self) -> Vec<String> {
-        vec![
-            self.tenant_id.clone(),
-            self.source_id.clone(),
-            self.mapping_version.to_string(),
-        ]
-    }
-
-    fn claim_id(&self) -> u128 {
-        self.claim_id
-    }
-
-    fn with_standing(self, standing: Registered, claim_id: u128) -> Self {
-        let (sha256, content, registered_at) = standing;
-        ManifestRow {
-            sha256,
-            content,
-            registered_at,
-            claim_id,
-            ..self
-        }
-    }
-}
-
-/// A source, the newest of its manifests, and the one that was asked for.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Row, Serialize, Deserialize)]
-pub struct NewestManifest {
-    /// The source's `content`; empty when there is no such source.
-    pub(crate) registration: String,
-    pub(crate) source_claims: u64,
-    pub(crate) source_holders: u64,
-    /// How many versions are registered.
-    pub(crate) versions: u64,
-    /// 0 when there is none.
-    pub(crate) newest: u64,
-    /// 1 when the version asked for is.
-    pub(crate) registered: u8,
-    /// Its `content`; empty when it is not registered.
-    pub(crate) manifest: String,
-    pub(crate) manifest_claims: u64,
-    pub(crate) manifest_holders: u64,
-    pub(crate) servers: u64,
-}
-
-impl NewestManifest {
-    /// The `content` of the source's registration.
-    pub fn registration(&self) -> Option<&str> {
-        (self.source_claims > 0).then_some(self.registration.as_str())
-    }
-
-    /// The `content` of the version asked for.
-    pub fn named_manifest(&self) -> Option<&str> {
-        (self.registered > 0).then_some(self.manifest.as_str())
-    }
-
-    pub fn newest_version(&self) -> Option<u64> {
-        (self.versions > 0).then_some(self.newest)
-    }
-}
-
-impl Counted for NewestManifest {
-    fn rows(&self) -> impl Iterator<Item = Copies> {
-        [
-            Copies::new(self.source_claims, self.source_holders),
-            Copies::new(self.manifest_claims, self.manifest_holders),
-        ]
-        .into_iter()
-    }
-
-    fn servers(&self) -> u64 {
-        self.servers
-    }
-
-    fn covers(&self, earlier: &Self) -> bool {
-        self.source_claims >= earlier.source_claims
-            && self.versions >= earlier.versions
-            && self.newest >= earlier.newest
-            && self.registered >= earlier.registered
-    }
-}
-
-const MANIFEST_NEWEST: &str = "\
-SELECT registration, source_claims, source_holders, versions, newest, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
-FROM (SELECT any(content) AS registration, uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
-      FROM {all_servers:cost_sources} WHERE tenant_id = {tenant:String} AND source_id = {source_id:String}) AS source
-CROSS JOIN (SELECT count() AS versions, max(mapping_version) AS newest, countIf(mapping_version = {mapping_version:UInt64}) > 0 AS registered,
-                   anyIf(content, mapping_version = {mapping_version:UInt64}) AS manifest, max(claims) AS manifest_claims, min(holders) AS manifest_holders
-            FROM (SELECT mapping_version, any(content) AS content, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
-                  FROM {all_servers:cost_manifests}
-                  WHERE tenant_id = {tenant:String} AND source_id = {source_id:String} GROUP BY mapping_version)) AS manifests";
-
-fn newest_manifest_statement(
-    tables: &CatalogueTables,
-    tenant: &str,
-    source_id: &str,
-    mapping_version: u64,
-) -> Statement {
-    Statement {
-        tables: "cost_sources, cost_manifests",
-        sql: tables.render(MANIFEST_NEWEST),
-        parameters: vec![
-            (TENANT.parameter, tenant.to_owned()),
-            (SOURCE.parameter, source_id.to_owned()),
-            (MAPPING_VERSION.parameter, mapping_version.to_string()),
-        ],
-    }
-}
-
-pub async fn newest_manifest(
-    client: &ChClient,
-    tables: &CatalogueTables,
-    tenant: &str,
-    source_id: &str,
-    mapping_version: u64,
-) -> Result<NewestManifest, ClaimError> {
-    let statement = newest_manifest_statement(tables, tenant, source_id, mapping_version);
-    let answers = confirmed(client, tables, &statement).await?;
-    answers.into_iter().next().ok_or_else(|| {
-        ClaimError::Server(ChError::Decode("the statement answered no row".to_owned()))
-    })
-}
-
-/// One source of a tenant, with its manifests.
-#[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
-pub struct ListedSource {
-    pub source_id: String,
-    /// The registration's `content` and `registered_at`.
-    pub standing: (String, i64),
-    source_claims: u64,
-    source_holders: u64,
-    pub mapping_versions: Vec<u64>,
-    /// The newest manifest's `content`; empty when there is none.
-    pub newest_manifest: String,
-    manifest_claims: u64,
-    manifest_holders: u64,
-    servers: u64,
-}
-
-impl Counted for ListedSource {
-    fn rows(&self) -> impl Iterator<Item = Copies> {
-        [
-            Copies::new(self.source_claims, self.source_holders),
-            Copies::new(self.manifest_claims, self.manifest_holders),
-        ]
-        .into_iter()
-    }
-
-    fn servers(&self) -> u64 {
-        self.servers
-    }
-
-    fn covers(&self, earlier: &Self) -> bool {
-        let mut versions = earlier.mapping_versions.iter();
-        self.source_id == earlier.source_id
-            && versions.all(|version| self.mapping_versions.contains(version))
-    }
-}
-
-const SOURCE_LIST: &str = "\
-SELECT source_id, standing, source_claims, source_holders, mapping_versions, newest_manifest, manifest_claims, manifest_holders, {servers} AS servers
-FROM (SELECT source_id, any((content, registered_at)) AS standing, uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
-      FROM {all_servers:cost_sources} WHERE tenant_id = {tenant:String} GROUP BY source_id) AS sources
-LEFT JOIN (SELECT source_id, arraySort(groupArray(mapping_version)) AS mapping_versions, argMax(content, mapping_version) AS newest_manifest,
-                  max(claims) AS manifest_claims, min(holders) AS manifest_holders
-           FROM (SELECT source_id, mapping_version, any(content) AS content, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
-                 FROM {all_servers:cost_manifests} WHERE tenant_id = {tenant:String} GROUP BY source_id, mapping_version)
-           GROUP BY source_id) AS versions
-    USING (source_id)
-ORDER BY source_id";
-
-fn source_list_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
-    Statement {
-        tables: "cost_sources, cost_manifests",
-        sql: tables.render(SOURCE_LIST),
-        parameters: vec![(TENANT.parameter, tenant.to_owned())],
-    }
-}
-
-/// The tenant's sources, by `source_id`.
-pub async fn list_sources(
-    client: &ChClient,
-    tables: &CatalogueTables,
-    tenant: &str,
-) -> Result<Vec<ListedSource>, ClaimError> {
-    confirmed(client, tables, &source_list_statement(tables, tenant)).await
-}
 
 const LINES_HELD: &str = "\
 SELECT shard, min(held) AS fewest, max(held) AS most, min(first_charge) AS charged_from, max(last_charge) AS charged_until,
@@ -303,7 +31,9 @@ FROM (SELECT shard, host, sum(line_count) AS held, min(charge_start) AS first_ch
 GROUP BY shard
 ORDER BY shard";
 
-fn lines_held_statement(
+/// By shard, how many lines of these batches its servers have
+/// ([`crate::publication::LinesHeld`]).
+pub(crate) fn lines_held_statement(
     tables: &CatalogueTables,
     tenant: &str,
     source_id: &str,
@@ -313,7 +43,7 @@ fn lines_held_statement(
         .iter()
         .map(|batch| format!("'{}'", uuid_text(*batch)));
     Statement {
-        tables: LINE_TABLE,
+        tables: LINE_TABLE.to_owned(),
         sql: tables.render(LINES_HELD),
         parameters: vec![
             (TENANT.parameter, tenant.to_owned()),
@@ -324,20 +54,6 @@ fn lines_held_statement(
             ),
         ],
     }
-}
-
-/// By shard, how many lines of these batches its servers have. `None` when
-/// no answer came in time.
-pub async fn lines_held(
-    client: &ChClient,
-    tables: &CatalogueTables,
-    tenant: &str,
-    source_id: &str,
-    batches: &[Uuid],
-    deadline: Instant,
-) -> Result<Option<Vec<LinesHeld>>, ClaimError> {
-    let statement = lines_held_statement(tables, tenant, source_id, batches);
-    read_once(client, tables, &statement, deadline).await
 }
 
 /// The dates by which a report picks the bills it reads.
@@ -390,7 +106,7 @@ fn date_time(seconds: u32) -> String {
 const PUBLISHED_BATCHES: &str = "\
 SELECT source_id, arrayJoin(newest_batches) AS batch_id
 FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
-      FROM {all_servers:cost_publications}
+      FROM {all_servers:{language}_publications}
       WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
         AND {dates}_from < {until:DateTime('UTC')} AND {dates}_until > {from:DateTime('UTC')}
       GROUP BY scope_key)
@@ -401,7 +117,7 @@ SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries 
 pub fn published_batches(tables: &CatalogueTables, basis: DateBasis, span: &Span<'_>) -> Statement {
     let sql = tables.render(PUBLISHED_BATCHES);
     Statement {
-        tables: PublicationRow::TABLE,
+        tables: tables.table(publications::TABLE),
         sql: sql.replace("{dates}", basis.columns()),
         parameters: span.parameters(),
     }
@@ -454,19 +170,23 @@ fn report(
 #[cfg(test)]
 mod tests {
     use clickhouse::Row as _;
-    use pulsus_catalogue::claim::{Readings, standing_statement};
+    use pulsus_catalogue::claim::{CatalogueRow as _, standing_statement};
 
     use super::*;
-    use crate::delivery::ImportId;
-    use crate::delivery::catalogue::{
+    use crate::kind::CostQl;
+    use crate::part::encode::line_columns;
+    use crate::publication::PublicationRow;
+    use pulsus_delivery::catalogue::{
         DigestRow, ImportRow, PartRow, StepRow, attempts_statement, digests_statement,
         newest_statement, parts_statement,
     };
-    use crate::delivery::publications::{
-        PublicationRow, newest_epoch_statement, scope_publications_statement,
-        source_publications_statement,
+    use pulsus_delivery::create::ImportId;
+    use pulsus_delivery::publications::{
+        newest_epoch_statement, scope_publications_statement, source_publications_statement,
     };
-    use crate::part::encode::line_columns;
+    use pulsus_delivery::sources::{
+        ManifestRow, SourceRow, newest_manifest_statement, source_list_statement,
+    };
 
     type Parameters = Vec<(&'static str, &'static str)>;
 
@@ -516,46 +236,6 @@ mod tests {
             .collect()
     }
 
-    /// A source and its manifests, as the one of three servers that had all
-    /// of them answered before it went away.
-    #[test]
-    fn a_manifest_that_was_seen_is_not_forgotten() {
-        let newest = |versions: &[u64], holders, servers| NewestManifest {
-            registration: String::new(),
-            source_claims: 1,
-            source_holders: servers,
-            versions: versions.len() as u64,
-            newest: versions.iter().copied().max().unwrap_or(0),
-            registered: u8::from(versions.contains(&2)),
-            manifest: String::new(),
-            manifest_claims: 1,
-            manifest_holders: holders,
-            servers,
-        };
-        let listed = |versions: &[u64], holders, servers| ListedSource {
-            source_id: "gcp-main".to_owned(),
-            standing: (String::new(), 0),
-            source_claims: 1,
-            source_holders: servers,
-            mapping_versions: versions.to_vec(),
-            newest_manifest: String::new(),
-            manifest_claims: 1,
-            manifest_holders: holders,
-            servers,
-        };
-        for (later, is_told) in [(&[1][..], false), (&[1, 2], true), (&[1, 2, 3], true)] {
-            let mut readings = Readings::new(2);
-            assert_eq!(readings.take(vec![newest(&[1, 2], 1, 3)], |_| true), None);
-            let told = readings.take(vec![newest(later, 2, 2)], |_| true);
-            assert_eq!(told.is_some(), is_told, "newest of {later:?}");
-
-            let mut readings = Readings::new(2);
-            assert_eq!(readings.take(vec![listed(&[1, 2], 1, 3)], |_| true), None);
-            let told = readings.take(vec![listed(later, 2, 2)], |_| true);
-            assert_eq!(told.is_some(), is_told, "list of {later:?}");
-        }
-    }
-
     /// T10: the statements of `tests/files/statements.sql`, for one server
     /// and for a cluster.
     #[test]
@@ -566,6 +246,7 @@ mod tests {
             .collect();
         let single = CatalogueTables {
             database: "pulsus".to_owned(),
+            language: "cost",
             cluster: None,
             insert_quorum: 0,
             log_comment: None,
@@ -587,7 +268,7 @@ mod tests {
             content: "{}".to_owned(),
             quarantine_reason: String::new(),
             validate_only: false,
-            account_scope: Vec::new(),
+            registered: Vec::new(),
             created_at: 1,
             claim_id: 2,
         };
@@ -601,7 +282,7 @@ mod tests {
             happened_at: 1,
             claim_id: 2,
         };
-        let part = PartRow {
+        let part = PartRow::<CostQl> {
             tenant_id: "t1".to_owned(),
             identity: id.identity.clone(),
             attempt: 1,
@@ -610,7 +291,7 @@ mod tests {
             bytes: 1,
             row_count: 1,
             batch_id: (1, 2),
-            totals: Vec::new(),
+            summary: Vec::new(),
             faults: Vec::new(),
             faults_total: 0,
             held_at: 1,
@@ -753,7 +434,7 @@ mod tests {
                 ),
                 (
                     "part_standing",
-                    standing_statement::<PartRow>(&tables, &part.key_values()),
+                    standing_statement::<PartRow<CostQl>>(&tables, &part.key_values()),
                     vec![tenant, identity, attempt, ("part", "1")],
                 ),
                 (
@@ -773,7 +454,7 @@ mod tests {
                 ),
                 (
                     "scope_publications",
-                    scope_publications_statement(&tables, "t1", 7),
+                    scope_publications_statement::<CostQl>(&tables, "t1", 7),
                     vec![tenant, ("scope_key", "7")],
                 ),
                 (
@@ -843,7 +524,7 @@ mod tests {
             (ManifestRow::COLUMN_NAMES, "cost_manifests"),
             (ImportRow::COLUMN_NAMES, "cost_imports"),
             (StepRow::COLUMN_NAMES, "cost_import_steps"),
-            (PartRow::COLUMN_NAMES, "cost_import_parts"),
+            (PartRow::<CostQl>::COLUMN_NAMES, "cost_import_parts"),
             (DigestRow::COLUMN_NAMES, "cost_import_digests"),
             (PublicationRow::COLUMN_NAMES, "cost_publications"),
             (line_columns().as_slice(), LINE_TABLE),

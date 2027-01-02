@@ -12,7 +12,7 @@ WHERE tenant_id = {tenant:String} AND source_id = {source_id:String} AND mapping
 
 -- stmt: import_attempts
 SELECT attempt, import, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
-FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, account_scope, created_at)) AS import,
+FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, registered, created_at)) AS import,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt) AS imports
@@ -26,7 +26,7 @@ LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults, r
 ORDER BY attempt
 
 -- stmt: parts_held
-SELECT part, any((row_count, batch_id, totals, faults, faults_total)) AS held,
+SELECT part, any((row_count, batch_id, summary, faults, faults_total)) AS held,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:cost_import_parts}
 WHERE tenant_id = {tenant:String} AND identity = {identity:String} AND attempt = {attempt:UInt32}
@@ -41,10 +41,11 @@ ORDER BY first_row
 SETTINGS max_threads = 1, max_block_size = 1
 
 -- stmt: manifest_newest
-SELECT registration, source_claims, source_holders, versions, newest, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
+SELECT registration, source_claims, source_holders, versions, newest, newest_content, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
 FROM (SELECT any(content) AS registration, uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
       FROM {all_servers:cost_sources} WHERE tenant_id = {tenant:String} AND source_id = {source_id:String}) AS source
-CROSS JOIN (SELECT count() AS versions, max(mapping_version) AS newest, countIf(mapping_version = {mapping_version:UInt64}) > 0 AS registered,
+CROSS JOIN (SELECT count() AS versions, max(mapping_version) AS newest, argMax(content, mapping_version) AS newest_content,
+                   countIf(mapping_version = {mapping_version:UInt64}) > 0 AS registered,
                    anyIf(content, mapping_version = {mapping_version:UInt64}) AS manifest, max(claims) AS manifest_claims, min(holders) AS manifest_holders
             FROM (SELECT mapping_version, any(content) AS content, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                   FROM {all_servers:cost_manifests}

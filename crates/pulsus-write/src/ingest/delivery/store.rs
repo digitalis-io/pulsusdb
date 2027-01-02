@@ -19,10 +19,11 @@ use axum::body::Bytes;
 use futures::Stream;
 use pulsus_catalogue::claim::ClaimError;
 use pulsus_clickhouse::{BrokenOff, ChClient, ChError, QuerySettings};
-use pulsus_costql::delivery::catalogue::DigestRow;
-use pulsus_costql::errors::CostError;
-use pulsus_costql::part::encode::line_columns;
-use pulsus_costql::part::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
+use pulsus_delivery::catalogue::{DigestRow, Uuid};
+use pulsus_delivery::create::Delivery;
+use pulsus_delivery::errors::DeliveryError;
+use pulsus_delivery::kind::{DataKind, ExpectedPart};
+use pulsus_delivery::part::{LineSink, LinesTable, PartRead, SinkError};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use super::places::Place;
@@ -45,28 +46,34 @@ struct Digests {
 /// Reads the part and stores its lines and their digests. Its turn is given
 /// back when the last insert has ended and the thread has closed the file,
 /// and the room on the disk as soon as the file is closed.
-pub(super) async fn store_lines(
+pub(super) async fn store_lines<Kind: DataKind>(
     to: &Destination,
-    plan: Plan,
+    part: ExpectedPart,
+    delivery: &Delivery<Kind>,
+    manifest: Kind::Manifest,
     kept: Kept,
     turn: OwnedSemaphorePermit,
-) -> Result<(PartSummary, Place), CostError> {
+) -> Result<(PartRead<Kind::Summary>, Place), DeliveryError> {
     let (answer, answered) = oneshot::channel();
     let inserts = Inserts {
         client: Arc::clone(&to.client),
-        table: to.line_table.clone(),
-        tenant: plan.tenant.clone(),
-        batch_id: plan.batch_id,
+        lines: to.lines.clone(),
+        digests: to.tables.table(DigestRow::TABLE),
+        tenant: part.tenant.clone(),
+        batch_id: part.batch_id,
         settings: insert_settings(to.tables.settings()),
     };
+    let plan = Kind::plan(part, delivery, manifest);
     tokio::spawn(async move {
         let _turn = turn;
-        inserts.run(plan, kept, answer).await;
+        inserts.run::<Kind>(plan, kept, answer).await;
     });
     match answered.await {
         Ok(read) => read,
         // The task has panicked.
-        Err(_) => Err(CostError::NotNow("the part could not be read".to_owned())),
+        Err(_) => Err(DeliveryError::NotNow(
+            "the part could not be read".to_owned(),
+        )),
     }
 }
 
@@ -83,7 +90,10 @@ fn insert_settings(every_statement: QuerySettings) -> QuerySettings {
 
 /// The next piece; `None` when the thread has no more, or the request has
 /// ended.
-async fn next_piece(pieces: &mut mpsc::Receiver<Piece>, answer: &mut Answer) -> Option<Piece> {
+async fn next_piece<Summary>(
+    pieces: &mut mpsc::Receiver<Piece>,
+    answer: &mut Answer<Summary>,
+) -> Option<Piece> {
     tokio::select! {
         biased;
         () = answer.closed() => None,
@@ -93,21 +103,28 @@ async fn next_piece(pieces: &mut mpsc::Receiver<Piece>, answer: &mut Answer) -> 
 
 struct Inserts {
     client: Arc<ChClient>,
-    table: String,
+    lines: LinesTable,
+    /// The table of their digests.
+    digests: String,
     tenant: String,
-    batch_id: (u64, u64),
+    batch_id: Uuid,
     settings: QuerySettings,
 }
 
-type Answer = oneshot::Sender<Result<(PartSummary, Place), CostError>>;
+type Answer<Summary> = oneshot::Sender<Result<(PartRead<Summary>, Place), DeliveryError>>;
 
 impl Inserts {
-    async fn run(self, plan: Plan, kept: Kept, mut answer: Answer) {
+    async fn run<Kind: DataKind>(
+        self,
+        plan: Kind::Plan,
+        kept: Kept,
+        mut answer: Answer<Kind::Summary>,
+    ) {
         // The place is given back after the last insert, the room before.
         let Kept { file, room, place } = kept;
         let (sink, mut pieces) = mpsc::channel(1);
         let reader = tokio::task::spawn_blocking(move || {
-            let read = read_part(file, &plan, &mut Pieces(sink));
+            let read = Kind::read_part(file, &plan, &mut Pieces(sink));
             drop(room);
             read
         });
@@ -117,16 +134,18 @@ impl Inserts {
         let read = reader.await;
         let _ = answer.send(match (stored, read) {
             (Err(failure), _) => Err(ClaimError::from(failure).into()),
-            (Ok(()), Ok(Ok(summary))) => Ok((summary, place)),
-            (Ok(()), _) => Err(CostError::NotNow("the part could not be read".to_owned())),
+            (Ok(()), Ok(Ok(read))) => Ok((read, place)),
+            (Ok(()), _) => Err(DeliveryError::NotNow(
+                "the part could not be read".to_owned(),
+            )),
         });
     }
 
     /// Until the thread has no more, or the request has ended.
-    async fn store(
+    async fn store<Summary>(
         &self,
         pieces: &mut mpsc::Receiver<Piece>,
-        answer: &mut Answer,
+        answer: &mut Answer<Summary>,
     ) -> Result<(), ChError> {
         while let Some(piece) = next_piece(pieces, answer).await {
             let ended = match piece {
@@ -146,7 +165,7 @@ impl Inserts {
                     arrived_at: now().as_secs() as u32,
                 };
                 self.client
-                    .insert_block_with(DigestRow::TABLE, &[row], &self.settings)
+                    .insert_block_with(&self.digests, &[row], &self.settings)
                     .await?;
             }
         }
@@ -165,7 +184,12 @@ impl Inserts {
             ended: None,
         };
         self.client
-            .insert_row_binary(&self.table, &line_columns(), &mut insert, &self.settings)
+            .insert_row_binary(
+                &self.lines.name,
+                &self.lines.columns,
+                &mut insert,
+                &self.settings,
+            )
             .await?;
         Ok(insert.ended)
     }
@@ -255,7 +279,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_that_ends_is_noticed_at_once() {
         let (_sink, mut pieces) = mpsc::channel(1);
-        let (mut answer, answered) = oneshot::channel();
+        let (mut answer, answered): (Answer<()>, _) = oneshot::channel();
         drop(answered);
         let next = next_piece(&mut pieces, &mut answer);
         let next = tokio::time::timeout(Duration::from_secs(1), next).await;

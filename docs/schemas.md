@@ -1277,7 +1277,7 @@ The schemas are accepted only with benchmark evidence, produced by the M-milesto
 
 ## 10. Bill sources (CostQL)
 
-Built only when `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` are both set ([configuration.md §7](configuration.md)); in `schema/schema.sql` their lines carry the marker `--@cost `. The single-node form:
+Built only when `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` are both set ([configuration.md §7](configuration.md)); in `schema/schema.sql` the lines of `focus_rows_CostAndUsage` carry the marker `--@cost `. The other seven tables are those of every language that has deliveries: they stand there once, marked `--@each `, and come out under the name of each language; what only bills have is marked `--@each-cost `. The single-node form:
 
 ```sql
 CREATE TABLE IF NOT EXISTS <db>.cost_sources
@@ -1331,7 +1331,7 @@ CREATE TABLE IF NOT EXISTS <db>.cost_imports
     content String CODEC(ZSTD(3)),
     quarantine_reason LowCardinality(String),
     validate_only Bool,
-    account_scope Array(String),
+    registered Array(String),
     created_at DateTime64(3, 'UTC'),
     claim_id UInt128
 )
@@ -1368,7 +1368,7 @@ CREATE TABLE IF NOT EXISTS <db>.cost_import_parts
     bytes UInt64,
     row_count UInt64,
     batch_id UUID,
-    totals Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
+    summary Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
     faults Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
     faults_total UInt64,
     held_at DateTime64(3, 'UTC'),
@@ -1517,9 +1517,9 @@ On a cluster the line table is a table of each shard, with a Distributed wrapper
 
 - An import is one attempt at a delivery. `identity` is the first 32 hex digits of the SHA-256 of the RFC 8785 array `["production", tenant, source_id, delivery_id]`; a validation's array names what it validates instead. The import's ID is `<identity>-<attempt>`.
 - `cost_imports`, `cost_import_steps`, `cost_import_parts` and `cost_publications` are claimed like the two tables above, with the tokens `<tenant>/<import>`, `<tenant>/<import>/step/<step_number>`, `<tenant>/<import>/part/<part>` and `<tenant>/epoch/<epoch>`. A token is kept 30 days, on a single server the last 1,000,000 of them: it is needed only by an insert whose request read "no row" before the row was there.
-- `quarantine_reason` is empty for an import that takes parts. `account_scope` is that of the source's registration: every line of the import names one of these billing accounts.
+- `quarantine_reason` is empty for an import that takes parts. `registered` is what is kept of the source, the `account_scope` of its registration: every line of the import names one of these billing accounts.
 - Step 1 is the commit, `committed`, or the end of an import that waited 60 days, `expired`. Step 2 is the verdict of the check, `validated` or `failed`, and its `failures` are those of the delivery as a whole; those of a line or a file stay with its part. From step 3 on are what became of its publication: `stale_sequence` or `sequence_conflict` when another bill stands in its way; `load_failed` when its lines were not found on every server within 10 minutes, and after that `replayed` for each `replay`. No step says that it is published.
-- A part's row says what the part is and what is wrong with it. `totals` are the sums of `BilledCost` and `EffectiveCost` by `BillingCurrency`. A part with a fault has no totals and the all-zero `batch_id`, which no line has; `faults` holds the first 1,000, `faults_total` counts all.
+- A part's row says what the part is and what is wrong with it. `summary` has the sums of `BilledCost` and `EffectiveCost` by `BillingCurrency`. A part with a fault has no sums and the all-zero `batch_id`, which no line has; `faults` holds the first 1,000, `faults_total` counts all.
 - `digests` holds 32 bytes a line, those of one insert, `first_row` being the `row_ordinal` of the first. A check reads them from one server, which may not have copied all of them yet: they count when they follow one another without a gap to the part's last line. A delivery's content hash is the SHA-256 of all its digests in order.
 - A line is in the table as soon as it has arrived, and counts only when its `batch_id` is named. `extensions` holds the columns whose name begins `x_`, and `ProviderName` and `PublisherName` of the FOCUS versions that have them. `ListCost` and `ContractedCost` are NULL where the manifest's `unsupplied` says that the delivered value is none. `resource_key` is `ResourceId`, or an RFC 8785 array with what it is unique within.
 - A publication is the whole bill of a scope from its `epoch` on: each tenant's epochs are 1, 2, 3 and so on, and the newest of a scope is its bill. `batches` names the batches of all its parts, so its lines count together or not at all; a bill without lines has none. `scope_key` is the first 16 bytes of the SHA-256 of the RFC 8785 array `[source_id, dataset, scope]`, as a number. `arrived_at` is the import's `created_at`. `published_at` never falls from one epoch to the next.

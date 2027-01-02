@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 
 use super::cell::Value;
 use super::columns::{Goes, Target, stored_at};
-use crate::delivery::totals::{PLACES, Totals, write_amount};
 use crate::focus::{self, Dataset};
 use crate::source::{Condition, Operand, ResourceId, RowClass, Test, Unknown};
+use crate::totals::{PLACES, Totals, write_amount};
 
 /// The values of one line, one for each [`Target`].
 pub type Delivered<'a> = [Option<Value<'a>>];

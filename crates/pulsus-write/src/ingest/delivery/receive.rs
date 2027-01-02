@@ -7,18 +7,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::{Body, HttpBody};
 use pulsus_catalogue::claim::{self, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_config::{COST_PART_MAX_BYTES, COST_READERS, Config};
-use pulsus_costql::bill;
-use pulsus_costql::catalogue::newest_manifest;
-use pulsus_costql::delivery::answer::{ReceivePart, receive_part};
-use pulsus_costql::delivery::catalogue::{
-    Attempt, NO_BATCH, PartRow, Uuid, part_standing, uuid_text,
-};
-use pulsus_costql::delivery::{Delivery, ImportId, PartRows};
-use pulsus_costql::errors::CostError;
-use pulsus_costql::part::encode::LINE_TABLE;
-use pulsus_costql::part::reader::{PartSummary, Plan};
-use pulsus_costql::source::Manifest;
+use pulsus_config::{COST_READERS, Config};
+use pulsus_delivery::answer::{ReceivePart, receive_part, stored_manifest};
+use pulsus_delivery::catalogue::{Attempt, NO_BATCH, PartRow, Uuid, part_standing, uuid_text};
+use pulsus_delivery::create::{Delivery, ImportId, PartRows};
+use pulsus_delivery::errors::DeliveryError;
+use pulsus_delivery::kind::{DataKind, ExpectedPart};
+use pulsus_delivery::log::Event;
+use pulsus_delivery::part::{LinesTable, PartRead};
+use pulsus_delivery::sources::newest_manifest;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
@@ -32,6 +29,7 @@ const SPOOL_DIRECTORY: &str = "./spool/costql";
 /// What bounds one part.
 #[derive(Debug, Clone)]
 pub struct Limits {
+    /// Beside the most that the part's kind takes.
     pub bytes: u64,
     /// The longest time without a byte of the body.
     pub silence: Duration,
@@ -44,7 +42,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            bytes: COST_PART_MAX_BYTES,
+            bytes: u64::MAX,
             silence: Duration::from_secs(60),
             arrival: Duration::from_secs(60 * 60),
             storing: Duration::from_secs(110),
@@ -65,13 +63,12 @@ pub struct Intake {
 pub struct Destination {
     pub client: Arc<ChClient>,
     pub tables: CatalogueTables,
-    /// The line table under which a cluster's every shard is reached.
-    pub line_table: String,
+    pub lines: LinesTable,
 }
 
 impl Destination {
     /// `dist_suffix` is given on a cluster.
-    pub fn new(
+    pub fn new<Kind: DataKind>(
         client: ChClient,
         tables: CatalogueTables,
         dist_suffix: Option<&str>,
@@ -79,18 +76,18 @@ impl Destination {
         Destination {
             client: Arc::new(client),
             tables,
-            line_table: format!("{LINE_TABLE}{}", dist_suffix.unwrap_or_default()),
+            lines: LinesTable::of::<Kind>(dist_suffix),
         }
     }
 }
 
 /// A part that may come.
-pub struct ArrivingPart {
+pub struct ArrivingPart<Kind: DataKind> {
     pub tenant: String,
     pub id: ImportId,
     /// The import it is for, as it stood when its request began.
-    pub attempt: Attempt,
-    pub delivery: Delivery,
+    pub attempt: Attempt<Kind>,
+    pub delivery: Delivery<Kind>,
     pub part: u64,
     pub rows: PartRows,
     /// The SHA-256 its sender gives.
@@ -124,22 +121,26 @@ impl Intake {
     }
 
     /// Takes a part in. `Ok`: it is held, now or already.
-    pub async fn receive(
+    pub async fn receive<Kind: DataKind>(
         &self,
         to: &Destination,
-        sent: ArrivingPart,
+        sent: ArrivingPart<Kind>,
         body: Body,
-    ) -> Result<(), CostError> {
+    ) -> Result<(), DeliveryError> {
         let spooled = self.arrive(&sent, body).await?;
         let stored_by = (spooled.answer_by, NOT_STORED);
         in_time(stored_by, self.store(to, sent, spooled)).await?
     }
 
-    async fn arrive(&self, sent: &ArrivingPart, body: Body) -> Result<Spooled, CostError> {
-        let most_bytes = self.limits.bytes;
+    async fn arrive<Kind: DataKind>(
+        &self,
+        sent: &ArrivingPart<Kind>,
+        body: Body,
+    ) -> Result<Spooled, DeliveryError> {
+        let most_bytes = self.limits.bytes.min(Kind::MOST_PART_BYTES);
         let bytes = body.size_hint().exact().unwrap_or(most_bytes);
         if bytes > most_bytes {
-            return Err(CostError::PartTooLarge(most_bytes));
+            return Err(DeliveryError::PartTooLarge(most_bytes));
         }
         let taken = self.places.take(&sent.tenant, bytes)?;
         let name = format!("{:032x}", claim::new_claim_id()?);
@@ -149,15 +150,15 @@ impl Intake {
             whole_by: sent.began + self.limits.arrival,
             storing: self.limits.storing,
         };
-        spool(&self.directory, &name, body, taken, &arrival).await
+        spool::<Kind>(&self.directory, &name, body, taken, &arrival).await
     }
 
-    async fn store(
+    async fn store<Kind: DataKind>(
         &self,
         to: &Destination,
-        sent: ArrivingPart,
+        sent: ArrivingPart<Kind>,
         spooled: Spooled,
-    ) -> Result<(), CostError> {
+    ) -> Result<(), DeliveryError> {
         let stands =
             |held: Option<&str>| receive_part(sent.part, &sent.sha256, &spooled.sha256, held);
         // A body that is not as it was sent is no part, held or not.
@@ -169,15 +170,11 @@ impl Intake {
             return Ok(());
         }
         let manifest = manifest_of(to, &sent).await?;
-        let plan = Plan {
+        let part = ExpectedPart {
             tenant: sent.tenant.clone(),
             source_id: sent.attempt.import.source_id.clone(),
             batch_id: sent.batch_id,
-            focus_version: manifest.focus_version,
-            unsupplied: manifest.unsupplied,
-            resource_id: manifest.resource_id,
-            conditions: manifest.conditions,
-            account_scope: sent.attempt.import.account_scope.clone(),
+            registered: sent.attempt.import.registered.clone(),
             first_row: sent.rows.first,
             row_count: sent.rows.count,
             stores_lines: sent.delivery.validates.is_none(),
@@ -189,22 +186,22 @@ impl Intake {
             ..
         } = spooled;
         let Ok(turn) = Arc::clone(&self.readers).acquire_owned().await else {
-            return Err(CostError::NotReady);
+            return Err(DeliveryError::NotReady);
         };
         let began = Instant::now();
         // The tenant has its place until the part's row stands.
-        let (read, _place) = store_lines(to, plan, kept, turn).await?;
-        let row = part_row(&sent, sha256, bytes, &read)?;
-        tracing::info!(
-            import = %sent.id,
-            part = sent.part,
-            batch = %uuid_text(row.batch_id),
-            lines = row.row_count,
+        let (read, _place) =
+            store_lines::<Kind>(to, part, &sent.delivery, manifest, kept, turn).await?;
+        let row = part_row(&sent, sha256, bytes, read)?;
+        Kind::log(Event::PartArrived {
+            import: &sent.id,
+            part: sent.part,
+            batch: &uuid_text(row.batch_id),
+            lines: row.row_count,
             bytes,
-            took_ms = began.elapsed().as_millis() as u64,
-            faults = row.faults_total,
-            "a part of a bill has arrived"
-        );
+            took_ms: began.elapsed().as_millis() as u64,
+            faults: row.faults_total,
+        });
         let (Standing::Ours(row) | Standing::Theirs(row)) =
             claim::claim(&to.client, &to.tables, row).await?;
         receive_part(sent.part, &sent.sha256, &sent.sha256, Some(&row.sha256)).map(drop)
@@ -212,9 +209,12 @@ impl Intake {
 }
 
 /// The manifest the part's lines are read by: a validation brings its own.
-async fn manifest_of(to: &Destination, sent: &ArrivingPart) -> Result<Manifest, CostError> {
+async fn manifest_of<Kind: DataKind>(
+    to: &Destination,
+    sent: &ArrivingPart<Kind>,
+) -> Result<Kind::Manifest, DeliveryError> {
     if let Some(inline) = &sent.delivery.validates {
-        return bill::stored_manifest(&inline.content);
+        return Ok(inline.manifest.clone());
     }
     let version = sent.delivery.mapping_version;
     let newest = newest_manifest(
@@ -226,18 +226,18 @@ async fn manifest_of(to: &Destination, sent: &ArrivingPart) -> Result<Manifest, 
     )
     .await?;
     match newest.named_manifest() {
-        Some(content) => bill::stored_manifest(content),
+        Some(content) => Ok(stored_manifest::<Kind>(content)?),
         // It was there at the import's create, and a manifest stands for good.
         None => Err(ClaimError::NotOnEveryServer.into()),
     }
 }
 
-fn part_row(
-    sent: &ArrivingPart,
+fn part_row<Kind: DataKind>(
+    sent: &ArrivingPart<Kind>,
     sha256: String,
     bytes: u64,
-    read: &PartSummary,
-) -> Result<PartRow, CostError> {
+    read: PartRead<Kind::Summary>,
+) -> Result<PartRow<Kind>, DeliveryError> {
     Ok(PartRow {
         tenant_id: sent.tenant.clone(),
         identity: sent.id.identity.clone(),
@@ -250,7 +250,7 @@ fn part_row(
             true => sent.batch_id,
             false => NO_BATCH,
         },
-        totals: read.totals.rows(),
+        summary: read.summary,
         faults: read.faults.rows(),
         faults_total: read.faults.total,
         held_at: now().as_millis() as i64,
@@ -268,13 +268,15 @@ pub(super) fn now() -> Duration {
 #[cfg(test)]
 mod tests {
     use axum::body::Bytes;
-    use pulsus_costql::delivery::catalogue::Import;
+    use pulsus_costql::bill;
+    use pulsus_costql::kind::CostQl;
+    use pulsus_delivery::catalogue::Import;
 
     use super::*;
 
     const BUSY: Duration = Duration::from_millis(1500);
 
-    fn part_of(tenant: &str) -> ArrivingPart {
+    fn part_of(tenant: &str) -> ArrivingPart<CostQl> {
         let delivery = serde_json::json!({
             "delivery_id": "slow",
             "dataset": "CostAndUsage",
@@ -303,7 +305,7 @@ mod tests {
                     content_hash: delivery.content_hash.clone(),
                     content: String::new(),
                     quarantine_reason: String::new(),
-                    account_scope: vec!["A".to_owned()],
+                    registered: vec!["A".to_owned()],
                     created_at: 0,
                 },
                 steps: Vec::new(),

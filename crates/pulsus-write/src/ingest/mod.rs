@@ -4,8 +4,8 @@
 //! admission — no batching, flush scheduling, or ClickHouse writes live on
 //! this side (architect plan, "out of scope").
 
-pub mod costql;
 pub mod decompress;
+pub mod delivery;
 pub mod http;
 pub mod metrics;
 pub mod profiles;
