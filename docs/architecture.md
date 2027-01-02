@@ -226,6 +226,8 @@ What this section says of bills and of the `cost_` tables holds for emissions an
 
 **Deliveries are one piece of code for every kind of data** (`crates/pulsus-delivery`, `crates/pulsus-write/src/ingest/delivery`, `crates/pulsus-server/src/delivery_api`), and it asks nowhere which kind it has. What a kind decides is the trait `DataKind` in `crates/pulsus-delivery/src/kind.rs`: its tables' names, its fields, its limits, what a later manifest has to keep, how a part is read, what is wrong with a whole delivery, which one may follow another, and the words of its log. There are two kinds: bills (`crates/pulsus-costql/src/kind.rs`) and emissions (`crates/pulsus-carbonql/src/kind.rs`).
 
+**Who has bills is read beside the requests.** A dashboard's pickers show cost names to a tenant that has registered a source, and nobody else pays for the question: each server that answers queries reads the tenants of `cost_sources` every 60 s, as it reads the rollup levels, and keeps the last list when a read fails (`crates/pulsus-read/src/languages/tenants.rs`). A query for costs does not use the list.
+
 **A bill arrives in parts.** Its create claims a row in `cost_imports`; each part then goes this way, never more than about a thousand lines in memory:
 
 ```text

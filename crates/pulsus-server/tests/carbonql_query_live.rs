@@ -563,9 +563,14 @@ async fn names_beside_metrics() {
         ("x-scope-orgid", "t1"),
         ("content-type", "application/x-protobuf"),
     ];
-    let metrics = [("emissions", 5.0), ("carbonql:emissions", 7.0), ("up", 6.0)];
-    let body = pushed(now * 1000, &metrics);
-    let reply = call(port, "POST", "/api/v1/write", &headers, body);
+    let push = |metrics: &[(&str, f64)]| {
+        let body = pushed(now * 1000, metrics);
+        call(port, "POST", "/api/v1/write", &headers, body)
+    };
+    let reply = push(&[("carbonql:emissions", 7.0)]);
+    let error = "metric name carbonql:emissions is reserved for carbon names";
+    assert_eq!((reply.status, reply.body.trim_end()), (400, error));
+    let reply = push(&[("emissions", 5.0), ("up", 6.0)]);
     assert!(reply.status < 300, "{}: {}", reply.status, reply.body);
 
     // Metrics are answered as before, whatever the request says of carbon.

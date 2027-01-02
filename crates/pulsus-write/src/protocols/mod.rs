@@ -20,5 +20,6 @@ pub mod profile_push;
 pub mod profileql_legacy;
 pub mod prom_metric_name;
 pub mod remote_write;
+mod reserved_name;
 pub mod service_name;
 pub mod zipkin;

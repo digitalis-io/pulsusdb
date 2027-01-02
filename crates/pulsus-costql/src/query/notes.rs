@@ -7,7 +7,9 @@ use serde::{Serialize, Serializer};
 
 use super::bills::{BillState, Lack, Picked};
 use super::grid::{Grid, Reason, Window};
-use super::registry::Amount;
+use super::question::Question;
+use super::registry::{Amount, NamedLabel, Source as Of};
+use super::tags::{TagPart, UNTAGGED};
 use crate::catalogue::date_time;
 use crate::coverage::{Limits, Source, Standing};
 
@@ -167,6 +169,31 @@ pub fn notes(
         warnings,
         infos: Vec::new(),
     }
+}
+
+/// For each plain label of a question, in the order of the query: that the
+/// rows of its statement have no value for it.
+pub fn read_as_tags<'a>(
+    question: &Question,
+    rows: impl Iterator<Item = &'a [String]> + Clone,
+) -> Vec<String> {
+    let is_plain = |named: &&NamedLabel| named.label.value.source == Of::Tag(TagPart::Plain);
+    let grouped = question.labels.iter().zip(0..);
+    let grouped = grouped.map(|(named, at): (_, usize)| (named, Some(at)));
+    let filtered = question.filters.iter().map(|(named, ..)| (named, None));
+    let mut names = BTreeSet::new();
+    let without = grouped.chain(filtered).filter(|(named, at)| {
+        is_plain(named)
+            && names.insert(&named.name)
+            && rows.clone().all(|row| {
+                at.and_then(|at| row.get(at))
+                    .is_some_and(|value| value == UNTAGGED)
+            })
+    });
+    let told = without.map(|(NamedLabel { name, .. }, _)| {
+        format!("{name} is read as a tag; this answer has no value for it other than {UNTAGGED}")
+    });
+    told.collect()
 }
 
 /// What the member holds for whole bills, in this order.
@@ -491,6 +518,8 @@ fn lacking(amount: &Amount, unknown: &[Unknown<'_>]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use pulsus_language::period;
+
     use super::*;
     use crate::coverage::ReportedRow;
     use crate::coverage::testing::{complete, day, four_sources, source};
@@ -754,9 +783,9 @@ mod tests {
 
     /// What is said of the bills between two times.
     fn of_range(rows: &[ReportedRow], bills: &[BillRow], [from, until]: [u32; 2]) -> Notes {
+        let [from_ms, until_ms] = [from, until].map(|time| i64::from(time) * 1_000);
         let range = Range {
-            from: from.into(),
-            until: until.into(),
+            asked: period::Range { from_ms, until_ms },
             now: ON_THE_TENTH.into(),
         };
         let meets = |bill: &&BillRow| bill.starts < until && bill.ends > from;

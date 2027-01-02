@@ -38,6 +38,7 @@ use std::future::Future;
 
 use futures::future::{join, join_all};
 use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings, request_memory};
+use pulsus_language::lists;
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, NativeHistogram, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
@@ -71,7 +72,9 @@ use super::shape::{
     Reading, Shape, StagedNode, StagedNodes,
 };
 use super::stage::Stage;
-use crate::languages::{LanguageRequest, LanguageTables};
+use crate::languages::{
+    LanguageRequest, LanguageTables, Tenants, listed, returned, with_described,
+};
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
     HistMatrixSeries, HistOrFloat, HistVectorSample, MatrixSeries, QueryResult, VectorSample,
@@ -722,6 +725,8 @@ pub struct MetricsEngine {
     pub(super) language_tables: std::sync::Arc<LanguageTables>,
     /// What the request has for it.
     pub(super) sent_to_language: LanguageRequest,
+    /// Who can ask the languages.
+    pub(super) language_tenants: std::sync::Arc<Tenants>,
 }
 
 pub use super::explain::{MEMORY_ENTRY, STOPPED_ENTRY};
@@ -883,11 +888,19 @@ impl MetricsEngine {
             notes: std::sync::Mutex::new(Vec::new()),
             language_tables: std::sync::Arc::default(),
             sent_to_language: LanguageRequest::default(),
+            language_tenants: std::sync::Arc::default(),
         }
     }
 
     pub fn with_language_tables(mut self, tables: LanguageTables) -> Self {
         self.language_tables = std::sync::Arc::new(tables);
+        self
+    }
+
+    /// Who can ask the languages that are asked through PromQL; nobody, unless
+    /// this is set.
+    pub fn with_language_tenants(mut self, tenants: std::sync::Arc<Tenants>) -> Self {
+        self.language_tenants = tenants;
         self
     }
 
@@ -3878,13 +3891,20 @@ impl MetricsEngine {
     /// absent `metric_name` from every filter, or a metric whose series
     /// carry no labels at all: Prometheus's `/labels` always advertises
     /// `__name__` as a known label name.
+    ///
+    /// Beside them stand the labels of the cost names that `filters` mean.
+    /// No more than `limit` are returned, with whether there are more.
     pub async fn label_names(
         &self,
         tenant: &Tenant,
         filters: &[DiscoveryFilter],
         window: DataWindow,
-    ) -> Result<Vec<String>, ReadError> {
-        let (keys, series) = self.label_discovery(tenant, None, filters, window).await?;
+        limit: Option<usize>,
+    ) -> Result<(Vec<String>, bool), ReadError> {
+        let lists = self.lists(tenant, filters, lists::Wanted::Labels, window, limit)?;
+        let stored = self.label_discovery(tenant, None, filters, window);
+        let (stored, lists) = join(stored, self.read_lists(&lists)).await;
+        let ((keys, series), mut lists) = (stored?, lists?);
         let mut names: std::collections::BTreeSet<String> = keys.into_iter().collect();
         names.insert("__name__".to_string());
         for (_, labels) in &series {
@@ -3892,7 +3912,9 @@ impl MetricsEngine {
                 names.insert(label.to_string());
             }
         }
-        Ok(names.into_iter().collect())
+        names.extend(lists.own.iter().map(|label| label.to_string()));
+        let names = names.into_iter().collect();
+        Ok(returned(lists.texts(), None, names, lists.cap, limit))
     }
 
     /// Issue #472. `label_values("__name__", …)`: the distinct metric names
@@ -3980,26 +4002,36 @@ impl MetricsEngine {
     /// (docs/api.md §3.3) — through [`Self::discovery_metric_names`]'s
     /// narrow projection (issue #472), never by reading every series' label
     /// blob and discarding it.
+    ///
+    /// The cost names and their values stand beside them. No more than
+    /// `limit` are returned, with whether there are more.
     pub async fn label_values(
         &self,
         tenant: &Tenant,
         name: &str,
         filters: &[DiscoveryFilter],
         window: DataWindow,
-    ) -> Result<Vec<String>, ReadError> {
+        limit: Option<usize>,
+    ) -> Result<(Vec<String>, bool), ReadError> {
         if name == "__name__" {
-            return self.discovery_metric_names(tenant, filters, window).await;
+            let names = listed(filters, &self.language_tenants.languages_of(tenant))?;
+            let mut stored = self.discovery_metric_names(tenant, filters, window).await?;
+            stored.extend(names.into_iter().map(str::to_owned));
+            return Ok(returned(Vec::new(), None, stored, 0, limit));
         }
-        let (found, series) = self
-            .label_discovery(tenant, Some(name), filters, window)
-            .await?;
+        let lists = self.lists(tenant, filters, lists::Wanted::Values(name), window, limit)?;
+        let stored = self.label_discovery(tenant, Some(name), filters, window);
+        let (stored, lists) = join(stored, self.read_lists(&lists)).await;
+        let ((found, series), mut lists) = (stored?, lists?);
         let mut values: std::collections::BTreeSet<String> = found.into_iter().collect();
         for (_, labels) in &series {
             if let Some(value) = labels.get(name) {
                 values.insert(value.to_string());
             }
         }
-        Ok(values.into_iter().collect())
+        let values = values.into_iter().collect();
+        let alone = lists.alone.map(str::to_owned);
+        Ok(returned(lists.texts(), alone, values, lists.cap, limit))
     }
 
     /// `GET|POST /api/v1/series` (issue #32): every matching series' full
@@ -4007,14 +4039,21 @@ impl MetricsEngine {
     /// §3.3), sorted deterministically. `filters` must be non-empty —
     /// enforced by the caller (`pulsus-server`'s param parsing, `match[]`
     /// required), not re-validated here.
+    ///
+    /// Groups of charges stand beside them, for the cost names that `filters`
+    /// mean. No more than `limit` are returned, with whether there are more.
     pub async fn series(
         &self,
         tenant: &Tenant,
         filters: &[DiscoveryFilter],
         window: DataWindow,
-    ) -> Result<Vec<Vec<(String, String)>>, ReadError> {
-        let series = self.discovery_series(tenant, filters, window).await?;
-        let mut out: Vec<Vec<(String, String)>> = series
+        limit: Option<usize>,
+    ) -> Result<(Vec<Vec<(String, String)>>, bool), ReadError> {
+        let lists = self.lists(tenant, filters, lists::Wanted::Series, window, limit)?;
+        let stored = self.discovery_series(tenant, filters, window);
+        let (stored, lists) = join(stored, self.read_lists(&lists)).await;
+        let (series, lists) = (stored?, lists?);
+        let series: Vec<Vec<(String, String)>> = series
             .into_iter()
             .map(|(metric_name, labels)| {
                 let mut pairs: Vec<(String, String)> = labels
@@ -4026,9 +4065,7 @@ impl MetricsEngine {
                 pairs
             })
             .collect();
-        out.sort();
-        out.dedup();
-        Ok(out)
+        Ok(returned(lists.entries, None, series, lists.cap, limit))
     }
 
     /// `GET|POST /api/v1/query_exemplars` (issue #501 part 2): the stored
@@ -4156,7 +4193,8 @@ impl MetricsEngine {
     /// `GET /api/v1/metadata` (issues #32 and #500): every distinct
     /// descriptor of each name, in name, type, help, unit order; the names
     /// are the base family names the writer stored (docs/schemas.md §2.1's
-    /// writer contract — never stripped/derived here).
+    /// writer contract — never stripped/derived here). The cost names stand
+    /// among them, and `limit` counts both.
     pub async fn metadata(
         &self,
         tenant: &Tenant,
@@ -4164,8 +4202,9 @@ impl MetricsEngine {
         limit: Option<usize>,
         limit_per_metric: Option<i64>,
     ) -> Result<Vec<MetricMeta>, ReadError> {
+        let languages = self.language_tenants.languages_of(tenant);
         if metric.and_then(crate::languages::of_name).is_some() {
-            return Ok(Vec::new());
+            return Ok(with_described(Vec::new(), &languages, metric, limit));
         }
         let sql = super::sql::metadata_query(
             tenant,
@@ -4175,7 +4214,7 @@ impl MetricsEngine {
             limit_per_metric,
         );
         let rows: Vec<MetricMetaRow> = self.fetch_text(sql).await?;
-        Ok(rows
+        let stored = rows
             .into_iter()
             .map(|row| MetricMeta {
                 name: row.metric_name,
@@ -4183,7 +4222,8 @@ impl MetricsEngine {
                 help: row.help,
                 unit: row.unit,
             })
-            .collect())
+            .collect();
+        Ok(with_described(stored, &languages, metric, limit))
     }
 
     /// `GET /api/v1/status/tsdb` (issue #32; code-review round-1 fix):
@@ -10184,9 +10224,9 @@ mod limits_tests {
 
     /// `MetricsEngine`'s size on the base (5395d7e3's product code, 96a4aea1)
     /// and on step 5.1's head (a8c56fd9): 752 bytes on both. Since then the
-    /// languages' tables, a pointer, and what a request has for a language:
-    /// 56 bytes.
-    const ENGINE_BYTES: usize = 808;
+    /// languages' tables, a pointer, what a request has for a language, and
+    /// the list of tenants, a pointer: 64 bytes.
+    const ENGINE_BYTES: usize = 816;
 
     /// **T5-9**: the view adds nothing to the engine, which is built per
     /// request.

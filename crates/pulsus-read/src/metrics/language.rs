@@ -8,12 +8,12 @@ use pulsus_carbonql::query::question::{Filters, SourceRow, UnreadPattern};
 use pulsus_carbonql::query::render::Asking;
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
-use pulsus_costql::errors::not_built;
 use pulsus_costql::query::bills::BillRow;
 use pulsus_costql::query::{BillTables, Next};
 use pulsus_language::answer::Answer;
 use pulsus_language::error::{Code, LanguageError};
 use pulsus_language::form::Asked;
+use pulsus_language::lists::{Labels, ListRead, Picked, Wanted};
 use pulsus_language::statement::Statement;
 use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
@@ -24,9 +24,11 @@ use super::exec::{
     MetricsEngine, QueryFacts, ReadMix, ReadSettings, ReadShape, SampleBudget, Sendable,
 };
 use super::explain::Trace;
+use super::matcher::{DataWindow, DiscoveryFilter};
 use super::promql_recent::Kind;
 use super::re2_authority::InvalidRegex;
-use crate::languages::{Language, LanguageTables};
+use super::series::name_accepts;
+use crate::languages::{Language, LanguageTables, picked};
 use crate::logql::error::ReadError;
 use crate::logql::{ExactAnswer, QueryResult};
 
@@ -62,6 +64,8 @@ pub(crate) struct Sent<'a> {
     /// Its name in `explain`.
     pub(crate) stage: &'static str,
     pub(crate) statement: &'a Statement,
+    /// Whether its rows decide what is sent next.
+    pub(crate) leads: bool,
     /// `None`: there is no limit of its own.
     pub(crate) most_rows_read: Option<u64>,
     /// What an error of ClickHouse means to the language, by its code;
@@ -103,8 +107,9 @@ impl<'a> Reading<'a> {
                 trace.language(sent.stage, sent.statement);
             }
         }
-        // The language alone knows whether it sends another after these rows.
-        self.engine.lead();
+        if sent.leads {
+            self.engine.lead();
+        }
         let outgoing = self.engine.outgoing(LinesRead {
             statement: sent.statement.clone(),
             most_rows_read: sent.most_rows_read,
@@ -156,6 +161,7 @@ fn of_cost<'a>(
     Sent {
         stage,
         statement,
+        leads: true,
         most_rows_read: Some(tables.most_rows_read),
         refusal,
     }
@@ -168,7 +174,7 @@ pub(crate) async fn answer_cost(
     reading: &Reading<'_>,
     asked: &Asked<'_>,
 ) -> Result<Answer, ReadError> {
-    let tables = reading.tables().cost.as_ref().ok_or_else(not_built)?;
+    let tables = reading.tables().bills()?;
     let question = pulsus_costql::query::compile(asked, tables)?;
     let refusal = |code| tables.refusal(code);
     let mut rows: Vec<ReportedRow> = Vec::new();
@@ -239,6 +245,7 @@ pub(crate) async fn answer_carbon(
     let sent = |stage, statement| Sent {
         stage,
         statement,
+        leads: true,
         most_rows_read: None,
         refusal: &figures::refusal,
     };
@@ -266,7 +273,128 @@ pub(crate) async fn answer_carbon(
     Ok(compiled.answer(Some(rows), asked.most_series)?)
 }
 
+/// Whether `filter` lets a series with this name pass, its labels aside.
+pub(crate) fn accepts(filter: &DiscoveryFilter, name: &str) -> Result<bool, ReadError> {
+    let only = filter.metric_name.as_deref();
+    Ok(only.is_none_or(|only| only == name) && name_accepts(name, &filter.name_matchers)?)
+}
+
+/// The lists of the languages' names that a request for a picker means,
+/// before anything is read.
+#[derive(Debug, Default)]
+pub(super) struct Lists {
+    /// The lists by the statement that reads them.
+    by_statement: Vec<(&'static Language, Statement, Vec<ListRead>)>,
+}
+
+/// What they gave.
+#[derive(Debug, Default)]
+pub(super) struct ListsRead {
+    pub(super) entries: Vec<Vec<Labels>>,
+    /// How many entries may be in the answer.
+    pub(super) cap: usize,
+    /// The labels that the names have whatever is stored.
+    pub(super) own: Vec<&'static str>,
+    /// The text that is no value if there is no other.
+    pub(super) alone: Option<&'static str>,
+}
+
+impl ListsRead {
+    /// The entries, each of which is one text.
+    pub(super) fn texts(&mut self) -> Vec<Vec<String>> {
+        let entries = std::mem::take(&mut self.entries);
+        let text = |labels: Labels| labels.into_iter().map(|(_, text)| text);
+        let texts = entries.into_iter();
+        texts
+            .map(|read| read.into_iter().flat_map(text).collect())
+            .collect()
+    }
+}
+
+/// A row of a list: what its labels hold, by their numbers.
+#[derive(Debug, clickhouse::Row, serde::Serialize, serde::Deserialize)]
+struct ListRow {
+    entry: Vec<(u8, String)>,
+}
+
 impl MetricsEngine {
+    /// What `filters` ask of the languages that `tenant` can ask, or why it
+    /// is refused.
+    pub(super) fn lists(
+        &self,
+        tenant: &Tenant,
+        filters: &[DiscoveryFilter],
+        wanted: Wanted<'_>,
+        window: DataWindow,
+        limit: Option<usize>,
+    ) -> Result<Lists, ReadError> {
+        let mut lists = Lists::default();
+        let languages = self.language_tenants.languages_of(tenant);
+        for (language, name, filter) in picked(filters, &languages)? {
+            let parameters = language.own(&self.sent_to_language.parameters);
+            let asked = Picked {
+                name,
+                filters: &filter.matchers,
+                wanted,
+                from: window.start_ms,
+                until: window.end_ms,
+                at_most: limit,
+                parameters: &parameters,
+            };
+            let list = language.pickers.list;
+            let Some(read) = list(&asked, tenant.as_str(), &self.language_tables)? else {
+                continue;
+            };
+            let mut sent = lists.by_statement.iter_mut();
+            match sent.find(|(_, statement, _)| *statement == read.statement) {
+                Some((_, _, reads)) => reads.push(read),
+                None => {
+                    let statement = read.statement.clone();
+                    lists.by_statement.push((language, statement, vec![read]));
+                }
+            }
+        }
+        Ok(lists)
+    }
+
+    /// Sends each statement of `lists`, all at once.
+    pub(super) async fn read_lists(&self, lists: &Lists) -> Result<ListsRead, ReadError> {
+        let reading = Reading::new(self, None);
+        let reads = lists.by_statement.iter();
+        let reads = reads.map(|(language, statement, reads)| {
+            let most_rows_read = reads.iter().map(|read| read.most_rows_read).min();
+            let reading = &reading;
+            async move {
+                let refusal = |code| (language.pickers.refusal)(reading.tables(), code);
+                let sent = Sent {
+                    stage: "lists",
+                    statement,
+                    leads: false,
+                    most_rows_read,
+                    refusal: &refusal,
+                };
+                let mut rows = Vec::new();
+                let take = |row: ListRow| {
+                    rows.push(row.entry);
+                    Ok(0)
+                };
+                reading.each(sent, take).await?;
+                Ok::<_, ReadError>(rows)
+            }
+        });
+        let rows = futures::future::try_join_all(reads).await?;
+        let mut read = ListsRead::default();
+        for ((_, _, lists), rows) in lists.by_statement.iter().zip(&rows) {
+            for list in lists {
+                read.entries.push(list.listed(rows));
+                read.cap = read.cap.max(list.most_entries);
+                read.own.extend(&list.own);
+                read.alone = read.alone.or(list.alone);
+            }
+        }
+        Ok(read)
+    }
+
     /// Answers a query of `language`.
     pub(super) async fn answer_language(
         &self,
@@ -395,6 +523,7 @@ mod tests {
             let sent = Sent {
                 stage,
                 statement: &statement,
+                leads: true,
                 most_rows_read: None,
                 refusal: &too_late,
             };

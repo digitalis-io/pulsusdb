@@ -164,26 +164,32 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
             results.push(($what, outcome, run));
         }};
     }
-    call!("label_names", only.label_names(&tenant, &[], window));
+    call!("label_names", only.label_names(&tenant, &[], window, None));
     call!(
         "label_values job",
-        only.label_values(&tenant, "job", &[], window)
+        only.label_values(&tenant, "job", &[], window, None)
     );
     call!(
         "label_values __name__",
-        only.label_values(&tenant, "__name__", &[], window)
+        only.label_values(&tenant, "__name__", &[], window, None)
     );
-    call!("series m{job=x}", only.series(&tenant, &job_x, window));
-    call!("series by name", only.series(&tenant, &by_name, window));
+    call!(
+        "series m{job=x}",
+        only.series(&tenant, &job_x, window, None)
+    );
+    call!(
+        "series by name",
+        only.series(&tenant, &by_name, window, None)
+    );
     call!("metadata", only.metadata(&tenant, None, None, None));
     call!("exemplars", only.exemplars(&tenant, &matchers, window));
     call!(
         "series two direct",
-        only.series(&tenant, &two_direct, window)
+        only.series(&tenant, &two_direct, window, None)
     );
     call!(
         "series direct and probe",
-        only.series(&tenant, &direct_and_probe, window)
+        only.series(&tenant, &direct_and_probe, window, None)
     );
     let want: [(usize, bool, bool); 9] = [
         (1, false, false),
@@ -335,17 +341,19 @@ async fn names_under_the_same_matchers_are_one_statement() {
     for (selectors, want) in cases {
         let want: Vec<String> = want.iter().map(|asked| asked.join(" AND ")).collect();
         let _ = only
-            .series(&tenant, &match_filters(selectors), window)
+            .series(&tenant, &match_filters(selectors), window, None)
             .await;
         let run = only.take_explain_only();
         assert_eq!(conditions_asked(&run), want, "/series {selectors:?}");
     }
     let asked = match_filters(&["a", "b", "c"]);
     let want = ["metric_name IN ('a', 'b', 'c')"];
-    let _ = only.label_names(&tenant, &asked, window).await;
+    let _ = only.label_names(&tenant, &asked, window, None).await;
     let run = only.take_explain_only();
     assert_eq!(conditions_asked(&run), want, "/labels");
-    let _ = only.label_values(&tenant, "job", &asked, window).await;
+    let _ = only
+        .label_values(&tenant, "job", &asked, window, None)
+        .await;
     let run = only.take_explain_only();
     assert_eq!(conditions_asked(&run), want, "the values of job");
 }
@@ -7242,8 +7250,9 @@ mod split_lookup {
                             && push[0].contains(&stage.sql)
                             && note.contains("native histograms in the query: pushed again raw")
                     })
-                    || explain.stages.iter().any(|s| {
-                        s.note
+                    || explain.stages.iter().any(|stage| {
+                        stage
+                            .note
                             .as_deref()
                             .is_some_and(|n| n.contains("read again raw"))
                     })
@@ -12360,8 +12369,9 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                     let again = explain
                         .stages
                         .iter()
-                        .filter(|s| {
-                            s.note
+                        .filter(|stage| {
+                            stage
+                                .note
                                 .as_deref()
                                 .is_some_and(|n| n.contains("pushed again raw"))
                         })
@@ -13873,19 +13883,20 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                         let engine = engine_as(&server, &cache_server, &case, clustered).await;
                         let from = server.recorded().len();
                         let run = async |engine: &MetricsEngine| match name {
-                            "label_names" => {
-                                engine.label_names(&tenant, &of, window).await.map(|_| ())
-                            }
+                            "label_names" => engine
+                                .label_names(&tenant, &of, window, None)
+                                .await
+                                .map(|_| ()),
                             "label_values job" => engine
-                                .label_values(&tenant, "job", &of, window)
+                                .label_values(&tenant, "job", &of, window, None)
                                 .await
                                 .map(|_| ()),
                             "label_values __name__" => engine
-                                .label_values(&tenant, "__name__", &of, window)
+                                .label_values(&tenant, "__name__", &of, window, None)
                                 .await
                                 .map(|_| ()),
                             name if name.starts_with("series") => {
-                                engine.series(&tenant, &of, window).await.map(|_| ())
+                                engine.series(&tenant, &of, window, None).await.map(|_| ())
                             }
                             "metadata" => {
                                 engine.metadata(&tenant, None, None, None).await.map(|_| ())

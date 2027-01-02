@@ -2194,6 +2194,7 @@ dependencies = [
  "pulsus-model",
  "pulsus-promql",
  "pulsus-re2",
+ "regex",
 ]
 
 [[package]]

@@ -20,8 +20,8 @@ pub struct Period {
 /// What a request asks about, and when it is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
-    pub from: i64,
-    pub until: i64,
+    pub asked: period::Range,
+    /// In Unix seconds.
     pub now: i64,
 }
 
@@ -36,21 +36,22 @@ impl Period {
 
     /// The range holds more than half of it, or exactly its first half.
     fn is_mostly_in(&self, range: &Range) -> bool {
-        let in_milliseconds = |from: i64, until: i64| period::Range {
-            from_ms: from * 1_000,
-            until_ms: until * 1_000,
+        let period = period::Range {
+            from_ms: i64::from(self.from) * 1_000,
+            until_ms: i64::from(self.until) * 1_000,
         };
-        let period = in_milliseconds(self.from.into(), self.until.into());
-        mostly_held(period, &in_milliseconds(range.from, range.until))
+        mostly_held(period, &range.asked)
     }
 
     /// It runs now, and the range begins on a first day, reaches into it and
     /// holds now.
     fn runs_now_in(&self, range: &Range) -> bool {
         let (from, until) = (i64::from(self.from), i64::from(self.until));
+        let [asked_from, asked_until] =
+            [range.asked.from_ms, range.asked.until_ms].map(|time| time.div_euclid(1_000));
         let runs_now = from <= range.now && range.now < until;
-        let holds_now = range.from <= range.now && range.until >= range.now - NOW_IS_HELD;
-        runs_now && holds_now && range.until > from && self.begins_about(range.from)
+        let holds_now = asked_from <= range.now && asked_until >= range.now - NOW_IS_HELD;
+        runs_now && holds_now && asked_until > from && self.begins_about(asked_from)
     }
 
     /// Whether `time` is less than a day before or after its beginning, or
@@ -232,9 +233,16 @@ mod tests {
         }
     }
 
+    /// Times in Unix seconds.
+    fn range(from: i64, until: i64, now: i64) -> Range {
+        let [from_ms, until_ms] = [from, until].map(|time| time * 1_000);
+        let asked = period::Range { from_ms, until_ms };
+        Range { asked, now }
+    }
+
     /// The bills that count from `from` to `until`, in Unix seconds.
     fn counted(bills: &[(&str, Period)], from: i64, until: i64, now: i64) -> String {
-        let range = Range { from, until, now };
+        let range = range(from, until, now);
         let counted = bills.iter().filter(|(_, period)| period.counts(&range));
         counted.map(|(name, _)| *name).collect::<Vec<_>>().join(" ")
     }
@@ -556,7 +564,7 @@ mod tests {
         let begins = i64::from(december.from);
         let tenth = i64::from(at("2026-12-10 12:00"));
         let counts = |period: Period, from: i64, until: i64, now: i64| {
-            period.counts(&Range { from, until, now })
+            period.counts(&range(from, until, now))
         };
         for (from, until, now, expected) in [
             // From a first day, or not.
@@ -579,6 +587,14 @@ mod tests {
             let found = counts(december, from, until, now);
             assert_eq!(found, expected, "{from} to {until} at {now}");
         }
+
+        // Half of it, but for its first half second.
+        let november = period("2026-11-01 00:00", "2026-12-01 00:00");
+        let mut half = range(begins - 30 * DAY, begins - 15 * DAY, tenth);
+        assert!(november.counts(&half));
+        half.asked.from_ms += 500;
+        half.asked.until_ms += 500;
+        assert!(!november.counts(&half));
 
         // It runs no longer at its end.
         let of_a_day = period("2026-12-01 00:00", "2026-12-02 00:00");

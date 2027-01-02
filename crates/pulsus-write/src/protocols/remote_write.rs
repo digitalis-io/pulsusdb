@@ -52,6 +52,7 @@ use crate::ingest::metrics::{
     ExemplarPoint, HistogramPoint, MetricMetadata, MetricPoint, ParsedMetrics, SeriesRef,
 };
 use crate::protocols::otlp_prescan::MAX_DECODED_BYTES;
+use crate::protocols::reserved_name::refuse_reserved;
 
 /// `prompb.WriteRequest` (RW-1.0): `timeseries` at tag 1, `metadata` at tag
 /// 3 (tag 2 is reserved on the wire for a Cortex-specific source marker,
@@ -306,14 +307,16 @@ struct BoundedWriteRequest {
 /// `Histogram` struct itself plus its decoded `BucketSpan`s and 8-byte bucket
 /// elements — `size_of`-derived, no magic numbers, exactly what the decoder
 /// materializes.
-fn decoded_histogram_bytes(h: &Histogram) -> usize {
+fn decoded_histogram_bytes(histogram: &Histogram) -> usize {
     std::mem::size_of::<Histogram>()
         .saturating_add(
-            h.span_count()
+            histogram
+                .span_count()
                 .saturating_mul(std::mem::size_of::<BucketSpan>()),
         )
         .saturating_add(
-            h.bucket_element_count()
+            histogram
+                .bucket_element_count()
                 .saturating_mul(std::mem::size_of::<u64>()),
         )
 }
@@ -380,11 +383,12 @@ impl BoundedWriteRequest {
             }
             seed.total_samples = seed.total_samples.saturating_add(ts.samples.len());
             seed.total_histograms = seed.total_histograms.saturating_add(ts.histograms.len());
-            for h in &ts.histograms {
-                seed.total_hist_spans = seed.total_hist_spans.saturating_add(h.span_count());
+            for histogram in &ts.histograms {
+                seed.total_hist_spans =
+                    seed.total_hist_spans.saturating_add(histogram.span_count());
                 seed.total_hist_buckets = seed
                     .total_hist_buckets
-                    .saturating_add(h.bucket_element_count());
+                    .saturating_add(histogram.bucket_element_count());
             }
         }
         // The decoded-byte estimate is re-summed with the same shared function
@@ -441,13 +445,13 @@ impl BoundedWriteRequest {
             total_hist_buckets: self.total_hist_buckets,
             decoded_bytes: self.decoded_bytes,
         };
-        prost::encoding::merge_loop(&mut scratch, buf, ctx, |s, buf, ctx| {
+        prost::encoding::merge_loop(&mut scratch, buf, ctx, |decoding, buf, ctx| {
             let (tag, wire_type) = prost::encoding::decode_key(buf)?;
             match tag {
                 3u32 => {
-                    if s.ts.exemplars.len() > MAX_EXEMPLARS_PER_SERIES
-                        || s.total_labels > MAX_TOTAL_LABELS_PER_REQUEST
-                        || s.decoded_bytes > MAX_DECODED_BYTES
+                    if decoding.ts.exemplars.len() > MAX_EXEMPLARS_PER_SERIES
+                        || decoding.total_labels > MAX_TOTAL_LABELS_PER_REQUEST
+                        || decoding.decoded_bytes > MAX_DECODED_BYTES
                     {
                         // Cap reached: drain this exemplar unmaterialized,
                         // wire-type-checked like every other drain arm.
@@ -459,26 +463,28 @@ impl BoundedWriteRequest {
                     } else {
                         prost::encoding::message::merge_repeated(
                             wire_type,
-                            &mut s.ts.exemplars,
+                            &mut decoding.ts.exemplars,
                             buf,
                             ctx,
                         )?;
                         // Charge the just-merged exemplar at once; its own
                         // labels are capped by `Exemplar::merge_field`.
-                        if let Some(ex) = s.ts.exemplars.last() {
-                            s.total_labels = s.total_labels.saturating_add(ex.labels.len());
-                            s.decoded_bytes =
-                                s.decoded_bytes.saturating_add(decoded_exemplar_bytes(ex));
+                        if let Some(ex) = decoding.ts.exemplars.last() {
+                            decoding.total_labels =
+                                decoding.total_labels.saturating_add(ex.labels.len());
+                            decoding.decoded_bytes = decoding
+                                .decoded_bytes
+                                .saturating_add(decoded_exemplar_bytes(ex));
                         }
                         Ok(())
                     }
                 }
                 4u32 => {
-                    if s.ts.histograms.len() > MAX_HISTOGRAMS_PER_SERIES
-                        || s.total_histograms > MAX_TOTAL_HISTOGRAMS_PER_REQUEST
-                        || s.total_hist_spans > MAX_TOTAL_HIST_SPANS_PER_REQUEST
-                        || s.total_hist_buckets > MAX_TOTAL_HIST_BUCKETS_PER_REQUEST
-                        || s.decoded_bytes > MAX_DECODED_BYTES
+                    if decoding.ts.histograms.len() > MAX_HISTOGRAMS_PER_SERIES
+                        || decoding.total_histograms > MAX_TOTAL_HISTOGRAMS_PER_REQUEST
+                        || decoding.total_hist_spans > MAX_TOTAL_HIST_SPANS_PER_REQUEST
+                        || decoding.total_hist_buckets > MAX_TOTAL_HIST_BUCKETS_PER_REQUEST
+                        || decoding.decoded_bytes > MAX_DECODED_BYTES
                     {
                         // Cap reached (per-series count OR a request-wide
                         // aggregate): drain this histogram WITHOUT
@@ -494,7 +500,7 @@ impl BoundedWriteRequest {
                     } else {
                         prost::encoding::message::merge_repeated(
                             wire_type,
-                            &mut s.ts.histograms,
+                            &mut decoding.ts.histograms,
                             buf,
                             ctx,
                         )?;
@@ -505,19 +511,22 @@ impl BoundedWriteRequest {
                         // per-field caps. The byte estimate (issue #127) is
                         // charged at the same site with the same bounded
                         // over-step.
-                        if let Some(h) = s.ts.histograms.last() {
-                            s.total_histograms = s.total_histograms.saturating_add(1);
-                            s.total_hist_spans = s.total_hist_spans.saturating_add(h.span_count());
-                            s.total_hist_buckets = s
+                        if let Some(histogram) = decoding.ts.histograms.last() {
+                            decoding.total_histograms = decoding.total_histograms.saturating_add(1);
+                            decoding.total_hist_spans = decoding
+                                .total_hist_spans
+                                .saturating_add(histogram.span_count());
+                            decoding.total_hist_buckets = decoding
                                 .total_hist_buckets
-                                .saturating_add(h.bucket_element_count());
-                            s.decoded_bytes =
-                                s.decoded_bytes.saturating_add(decoded_histogram_bytes(h));
+                                .saturating_add(histogram.bucket_element_count());
+                            decoding.decoded_bytes = decoding
+                                .decoded_bytes
+                                .saturating_add(decoded_histogram_bytes(histogram));
                         }
                         Ok(())
                     }
                 }
-                _ => s.ts.merge_field(tag, wire_type, buf, ctx),
+                _ => decoding.ts.merge_field(tag, wire_type, buf, ctx),
             }
         })?;
         self.total_labels = scratch.total_labels;
@@ -1094,15 +1103,15 @@ impl prost::Message for Histogram {
             // oneof `count` (tags 1|2): every occurrence of either tag
             // overwrites the whole Option — last occurrence wins.
             1u32 => {
-                let mut v = 0u64;
-                prost::encoding::uint64::merge(wire_type, &mut v, buf, ctx)?;
-                self.count = Some(HistogramCount::Int(v));
+                let mut count = 0u64;
+                prost::encoding::uint64::merge(wire_type, &mut count, buf, ctx)?;
+                self.count = Some(HistogramCount::Int(count));
                 Ok(())
             }
             2u32 => {
-                let mut v = 0f64;
-                prost::encoding::double::merge(wire_type, &mut v, buf, ctx)?;
-                self.count = Some(HistogramCount::Float(v));
+                let mut count = 0f64;
+                prost::encoding::double::merge(wire_type, &mut count, buf, ctx)?;
+                self.count = Some(HistogramCount::Float(count));
                 Ok(())
             }
             3u32 => prost::encoding::double::merge(wire_type, &mut self.sum, buf, ctx),
@@ -1110,15 +1119,15 @@ impl prost::Message for Histogram {
             5u32 => prost::encoding::double::merge(wire_type, &mut self.zero_threshold, buf, ctx),
             // oneof `zero_count` (tags 6|7), same last-wins rule.
             6u32 => {
-                let mut v = 0u64;
-                prost::encoding::uint64::merge(wire_type, &mut v, buf, ctx)?;
-                self.zero_count = Some(HistogramCount::Int(v));
+                let mut count = 0u64;
+                prost::encoding::uint64::merge(wire_type, &mut count, buf, ctx)?;
+                self.zero_count = Some(HistogramCount::Int(count));
                 Ok(())
             }
             7u32 => {
-                let mut v = 0f64;
-                prost::encoding::double::merge(wire_type, &mut v, buf, ctx)?;
-                self.zero_count = Some(HistogramCount::Float(v));
+                let mut count = 0f64;
+                prost::encoding::double::merge(wire_type, &mut count, buf, ctx)?;
+                self.zero_count = Some(HistogramCount::Float(count));
                 Ok(())
             }
             8u32 => {
@@ -1454,9 +1463,9 @@ fn lowercase_hex_id<const N: usize>(value: &str) -> Option<[u8; N]> {
     if digits.len() != 2 * N {
         return None;
     }
-    let nibble = |d: u8| match d {
-        b'0'..=b'9' => Some(d - b'0'),
-        b'a'..=b'f' => Some(d - b'a' + 10),
+    let nibble = |digit: u8| match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
         _ => None,
     };
     let mut id = [0u8; N];
@@ -1534,8 +1543,11 @@ fn validate_bounds(req: &WriteRequest) -> Result<(), LogsIngestError> {
                 actual: ts.histograms.len(),
             });
         }
-        for h in &ts.histograms {
-            let max_side_spans = h.negative_spans.len().max(h.positive_spans.len());
+        for histogram in &ts.histograms {
+            let max_side_spans = histogram
+                .negative_spans
+                .len()
+                .max(histogram.positive_spans.len());
             if max_side_spans > MAX_SPANS_PER_HISTOGRAM_SIDE {
                 return Err(LogsIngestError::OversizeMessage {
                     field: "histogram spans",
@@ -1543,13 +1555,13 @@ fn validate_bounds(req: &WriteRequest) -> Result<(), LogsIngestError> {
                     actual: max_side_spans,
                 });
             }
-            let max_bucket_field = h
+            let max_bucket_field = histogram
                 .negative_deltas
                 .len()
-                .max(h.negative_counts.len())
-                .max(h.positive_deltas.len())
-                .max(h.positive_counts.len())
-                .max(h.custom_values.len());
+                .max(histogram.negative_counts.len())
+                .max(histogram.positive_deltas.len())
+                .max(histogram.positive_counts.len())
+                .max(histogram.custom_values.len());
             if max_bucket_field > MAX_BUCKETS_PER_HISTOGRAM_SIDE {
                 return Err(LogsIngestError::OversizeMessage {
                     field: "histogram buckets",
@@ -1557,8 +1569,9 @@ fn validate_bounds(req: &WriteRequest) -> Result<(), LogsIngestError> {
                     actual: max_bucket_field,
                 });
             }
-            total_hist_spans = total_hist_spans.saturating_add(h.span_count());
-            total_hist_buckets = total_hist_buckets.saturating_add(h.bucket_element_count());
+            total_hist_spans = total_hist_spans.saturating_add(histogram.span_count());
+            total_hist_buckets =
+                total_hist_buckets.saturating_add(histogram.bucket_element_count());
         }
         if ts.exemplars.len() > MAX_EXEMPLARS_PER_SERIES {
             return Err(LogsIngestError::OversizeMessage {
@@ -1642,8 +1655,8 @@ fn validate_bounds(req: &WriteRequest) -> Result<(), LogsIngestError> {
 /// out-of-range value (outside the eight defined `prompb.MetricType`
 /// values) degrades to `"unknown"` rather than a decode error — a forward-
 /// compatible unknown type on the wire must not fail the whole request.
-fn metric_type_name(t: i32) -> &'static str {
-    match t {
+fn metric_type_name(metric_type: i32) -> &'static str {
+    match metric_type {
         1 => "counter",
         2 => "gauge",
         3 => "histogram",
@@ -1662,8 +1675,8 @@ fn metric_type_name(t: i32) -> &'static str {
 /// resharding, and the read side re-detects counter resets; only the
 /// series-level GAUGE property is safe to persist. Out-of-range values →
 /// `Unknown` (forward-compatible, mirrors [`metric_type_name`]).
-fn reset_hint_to_counter_reset_hint(v: i32) -> CounterResetHint {
-    match v {
+fn reset_hint_to_counter_reset_hint(reset_hint: i32) -> CounterResetHint {
+    match reset_hint {
         3 => CounterResetHint::Gauge,
         _ => CounterResetHint::Unknown,
     }
@@ -1719,6 +1732,7 @@ pub fn parse(req: &WriteRequest, now_ns: i64) -> Result<ParsedMetrics, LogsInges
     // there is simply no suffix to strip here).
     let mut seen: HashSet<(&str, &str, &str, &str)> = HashSet::new();
     for meta in &req.metadata {
+        refuse_reserved(&meta.metric_family_name)?;
         // Charge the metadata row BEFORE building it (issue #62).
         charge_budget(
             &mut expanded_bytes,
@@ -1765,10 +1779,10 @@ fn parse_time_series(
     // string lengths plus a fixed [`LABEL_ROW_OVERHEAD`] per label, so a
     // near-empty-label fan-out trips [`MAX_EXPANDED_BYTES`] before any
     // `(String, String)`/label-set materialization (issue #115, finding #62).
-    let label_charge = ts.labels.iter().fold(SERIES_ROW_OVERHEAD, |acc, l| {
+    let label_charge = ts.labels.iter().fold(SERIES_ROW_OVERHEAD, |acc, label| {
         acc.saturating_add(LABEL_ROW_OVERHEAD)
-            .saturating_add(l.name.len())
-            .saturating_add(l.value.len())
+            .saturating_add(label.name.len())
+            .saturating_add(label.value.len())
     });
     charge_budget(expanded_bytes, label_charge)?;
 
@@ -1813,6 +1827,7 @@ fn parse_time_series(
         }
         return Ok(());
     };
+    refuse_reserved(name)?;
     let metric_name: Arc<str> = Arc::from(name);
 
     let labels = LabelSet::from_verbatim(rest);
@@ -1875,7 +1890,7 @@ fn parse_time_series(
         });
     }
 
-    for h in &ts.histograms {
+    for sent in &ts.histograms {
         // Charge this histogram's expanded output BEFORE materializing
         // anything (issue #62): the fixed row floor plus a per-element floor
         // for every span/delta/count/custom_value array the verbatim copy
@@ -1883,8 +1898,8 @@ fn parse_time_series(
         // `NativeHistogram` is built (mirrors `otlp_metrics`' native-path
         // charge shape).
         let hist_charge = HIST_ROW_OVERHEAD.saturating_add(
-            h.span_count()
-                .saturating_add(h.bucket_element_count())
+            sent.span_count()
+                .saturating_add(sent.bucket_element_count())
                 .saturating_mul(HIST_ELEMENT_BYTES),
         );
         charge_budget(expanded_bytes, hist_charge)?;
@@ -1895,10 +1910,10 @@ fn parse_time_series(
         // lossily converted. Classification keys off the actually-decoded
         // oneof case (plan v2 finding 2): a reordered float-then-int oneof
         // decodes as `Int` and is accepted.
-        let float_flavor = matches!(h.count, Some(HistogramCount::Float(_)))
-            || matches!(h.zero_count, Some(HistogramCount::Float(_)))
-            || !h.positive_counts.is_empty()
-            || !h.negative_counts.is_empty();
+        let float_flavor = matches!(sent.count, Some(HistogramCount::Float(_)))
+            || matches!(sent.zero_count, Some(HistogramCount::Float(_)))
+            || !sent.positive_counts.is_empty()
+            || !sent.negative_counts.is_empty();
         if float_flavor {
             out.rejected += 1;
             if out.rejected_message.is_none() {
@@ -1914,13 +1929,13 @@ fn parse_time_series(
         // Same `Date`-range gate as float samples above (issues #126/#137):
         // per-histogram timestamps are independent of `Sample.timestamp`;
         // out-of-range drops are per-point, never a whole-request error.
-        if Date::start_of_day_utc_ms_datetime_safe(h.timestamp).is_none() {
+        if Date::start_of_day_utc_ms_datetime_safe(sent.timestamp).is_none() {
             out.rejected += 1;
             if out.rejected_message.is_none() {
                 out.rejected_message = Some(format!(
                     "histogram timestamp {}ms is outside the supported storage time range \
                      (1970-01-01 to 2106-02-06 UTC)",
-                    h.timestamp
+                    sent.timestamp
                 ));
             }
             continue;
@@ -1931,13 +1946,13 @@ fn parse_time_series(
         // any transformation here would be a bug — no bucket math, unlike
         // the OTLP exponential path.
         let histogram = NativeHistogram {
-            counter_reset_hint: reset_hint_to_counter_reset_hint(h.reset_hint),
-            schema: h.schema,
-            zero_threshold: h.zero_threshold,
-            zero_count: histogram_count_int(h.zero_count),
-            count: histogram_count_int(h.count),
-            sum: h.sum,
-            positive_spans: h
+            counter_reset_hint: reset_hint_to_counter_reset_hint(sent.reset_hint),
+            schema: sent.schema,
+            zero_threshold: sent.zero_threshold,
+            zero_count: histogram_count_int(sent.zero_count),
+            count: histogram_count_int(sent.count),
+            sum: sent.sum,
+            positive_spans: sent
                 .positive_spans
                 .iter()
                 .map(|s| Span {
@@ -1945,7 +1960,7 @@ fn parse_time_series(
                     length: s.length,
                 })
                 .collect(),
-            negative_spans: h
+            negative_spans: sent
                 .negative_spans
                 .iter()
                 .map(|s| Span {
@@ -1953,9 +1968,9 @@ fn parse_time_series(
                     length: s.length,
                 })
                 .collect(),
-            positive_buckets: h.positive_deltas.clone(),
-            negative_buckets: h.negative_deltas.clone(),
-            custom_values: h.custom_values.clone(),
+            positive_buckets: sent.positive_deltas.clone(),
+            negative_buckets: sent.negative_deltas.clone(),
+            custom_values: sent.custom_values.clone(),
         };
 
         // A3 `validate()` at the seam (mirrors `otlp_metrics`' native path):
@@ -1974,7 +1989,7 @@ fn parse_time_series(
         out.hist_samples.push(HistogramPoint {
             metric_name: Arc::clone(&metric_name),
             fingerprint,
-            unix_milli: h.timestamp,
+            unix_milli: sent.timestamp,
             histogram,
         });
     }
@@ -2559,6 +2574,32 @@ mod tests {
         }
     }
 
+    /// T6 of query plan 5.
+    #[test]
+    fn a_reserved_name_refuses_the_request() {
+        let refusal = "metric name costql:legacy is reserved for cost names";
+        let named = |name: &str| TimeSeries {
+            labels: vec![label("__name__", name)],
+            samples: vec![sample(1.0, 1)],
+            histograms: vec![],
+            exemplars: vec![],
+        };
+        let mut by_series = request_with_one_series();
+        by_series.timeseries.push(named("costql:legacy"));
+        let mut by_description = request_with_one_series();
+        let mut described = by_description.metadata[0].clone();
+        described.metric_family_name = "costql:legacy".to_string();
+        by_description.metadata.push(described);
+        for sent in [by_series, by_description] {
+            let refused = parse(&sent, 0).expect_err("it is refused");
+            assert_eq!(refused.to_string(), refusal);
+        }
+        let mut other = request_with_one_series();
+        other.timeseries.push(named("costql.legacy"));
+        let stored = parse(&other, 0).expect("it is stored");
+        assert_eq!(&*stored.samples[1].metric_name, "costql.legacy");
+    }
+
     #[test]
     fn merge_of_malformed_bytes_retains_pre_existing_state() {
         // Issue #115 lesson 2: a failed raw `merge` must NOT drop the caller's
@@ -2980,9 +3021,9 @@ mod tests {
         ] {
             let replaced: String = name
                 .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '_' {
-                        c
+                .map(|character| {
+                    if character.is_ascii_alphanumeric() || character == '_' {
+                        character
                     } else {
                         '_'
                     }
@@ -3370,30 +3411,30 @@ mod tests {
         let point = &out.hist_samples[0];
         assert_eq!(&*point.metric_name, "latency");
         assert_eq!(point.unix_milli, 1_700_000_000_000);
-        let h = &point.histogram;
-        assert_eq!(h.counter_reset_hint, CounterResetHint::Gauge);
-        assert_eq!(h.schema, 0);
-        assert_eq!(h.zero_threshold.to_bits(), 0.001f64.to_bits());
-        assert_eq!(h.zero_count, 1);
-        assert_eq!(h.count, 6);
-        assert_eq!(h.sum.to_bits(), 10.5f64.to_bits());
+        let histogram = &point.histogram;
+        assert_eq!(histogram.counter_reset_hint, CounterResetHint::Gauge);
+        assert_eq!(histogram.schema, 0);
+        assert_eq!(histogram.zero_threshold.to_bits(), 0.001f64.to_bits());
+        assert_eq!(histogram.zero_count, 1);
+        assert_eq!(histogram.count, 6);
+        assert_eq!(histogram.sum.to_bits(), 10.5f64.to_bits());
         assert_eq!(
-            h.positive_spans,
+            histogram.positive_spans,
             vec![pulsus_model::Span {
                 offset: 1,
                 length: 3
             }]
         );
         assert_eq!(
-            h.negative_spans,
+            histogram.negative_spans,
             vec![pulsus_model::Span {
                 offset: 0,
                 length: 1
             }]
         );
-        assert_eq!(h.positive_buckets, vec![1, -1, 2]);
-        assert_eq!(h.negative_buckets, vec![2]);
-        assert!(h.custom_values.is_empty());
+        assert_eq!(histogram.positive_buckets, vec![1, -1, 2]);
+        assert_eq!(histogram.negative_buckets, vec![2]);
+        assert!(histogram.custom_values.is_empty());
 
         // A histograms-only series (no float samples) still registers its
         // SeriesRef, with `__name__` excluded and the fingerprint
@@ -3575,10 +3616,10 @@ mod tests {
         let req = one_hist_series(vec![nhcb]);
         let out = parse(&req, 0).expect("within the expansion budget");
         assert_eq!(out.rejected, 0);
-        let h = &out.hist_samples[0].histogram;
-        assert_eq!(h.schema, -53);
-        assert_eq!(h.custom_values, vec![5.0, 10.0]);
-        assert_eq!(h.counter_reset_hint, CounterResetHint::Gauge);
+        let histogram = &out.hist_samples[0].histogram;
+        assert_eq!(histogram.schema, -53);
+        assert_eq!(histogram.custom_values, vec![5.0, 10.0]);
+        assert_eq!(histogram.counter_reset_hint, CounterResetHint::Gauge);
     }
 
     // Wire round-trip through the hand-written encode/decode, including the
@@ -3645,14 +3686,14 @@ mod tests {
         let body = field_ld(1, &ts_payload);
 
         let decoded = decode(&body).expect("reordered oneof still decodes");
-        let h = &decoded.timeseries[0].histograms[0];
+        let histogram = &decoded.timeseries[0].histograms[0];
         assert_eq!(
-            h.count,
+            histogram.count,
             Some(HistogramCount::Int(6)),
             "the LAST count oneof occurrence (int) must win"
         );
         assert_eq!(
-            h.zero_count,
+            histogram.zero_count,
             Some(HistogramCount::Int(1)),
             "the LAST zero_count oneof occurrence (int) must win"
         );
@@ -4397,8 +4438,8 @@ mod tests {
     /// characters, not bytes, and the ids as their label text.
     #[test]
     fn the_128_character_rule_drops_the_exemplar() {
-        let e = |n: usize| "é".repeat(n);
-        let (e64, e65, e87, e88) = (e(64), e(65), e(87), e(88));
+        let accented = |n: usize| "é".repeat(n);
+        let (e64, e65, e87, e88) = (accented(64), accented(65), accented(87), accented(88));
         assert_eq!(
             kept_exemplars(&[("trace_id", TRACE_HEX), ("span_id", SPAN_HEX), ("k", &e64)]),
             1,
@@ -4416,11 +4457,11 @@ mod tests {
     /// **P4: a label with an empty value is dropped before the count.**
     #[test]
     fn an_empty_valued_label_is_dropped_before_the_count() {
-        let x = "x".repeat(127);
-        let ex = one_parsed_exemplar(&[("a", ""), ("k", &x)]);
+        let long_value = "x".repeat(127);
+        let ex = one_parsed_exemplar(&[("a", ""), ("k", &long_value)]);
         assert_eq!(
             ex.labels.iter().collect::<Vec<_>>(),
-            vec![("k", x.as_str())]
+            vec![("k", long_value.as_str())]
         );
     }
 
@@ -4548,12 +4589,13 @@ mod tests {
         assert_eq!(
             out.exemplars
                 .iter()
-                .map(|e| (
-                    e.labels
+                .map(|exemplar| (
+                    exemplar
+                        .labels
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect::<Vec<_>>(),
-                    e.value.to_bits()
+                    exemplar.value.to_bits()
                 ))
                 .collect::<Vec<_>>(),
             vec![

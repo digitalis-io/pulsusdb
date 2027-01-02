@@ -2676,9 +2676,10 @@ async fn discovery_endpoints_honor_the_query_window_and_include_name() {
     }];
 
     let series = engine
-        .series(&no_tenant(), &filters, window)
+        .series(&no_tenant(), &filters, window, None)
         .await
-        .expect("series");
+        .expect("series")
+        .0;
     assert_eq!(
         series.len(),
         1,
@@ -2688,22 +2689,25 @@ async fn discovery_endpoints_honor_the_query_window_and_include_name() {
     assert!(series[0].contains(&("job".to_string(), "api".to_string())));
 
     let names = engine
-        .label_names(&no_tenant(), &filters, window)
+        .label_names(&no_tenant(), &filters, window, None)
         .await
-        .expect("label_names");
+        .expect("label_names")
+        .0;
     assert!(names.contains(&"__name__".to_string()));
     assert!(names.contains(&"job".to_string()));
 
     let values = engine
-        .label_values(&no_tenant(), "job", &filters, window)
+        .label_values(&no_tenant(), "job", &filters, window, None)
         .await
-        .expect("label_values");
+        .expect("label_values")
+        .0;
     assert_eq!(values, vec!["api".to_string()]);
 
     let name_values = engine
-        .label_values(&no_tenant(), "__name__", &filters, window)
+        .label_values(&no_tenant(), "__name__", &filters, window, None)
         .await
-        .expect("label_values(__name__)");
+        .expect("label_values(__name__)")
+        .0;
     assert_eq!(name_values, vec!["up".to_string()]);
 
     // Widening the window to cover both buckets recovers the older series
@@ -2714,9 +2718,10 @@ async fn discovery_endpoints_honor_the_query_window_and_include_name() {
         end_ms: recent_bucket,
     };
     let wide_series = engine
-        .series(&no_tenant(), &filters, wide_window)
+        .series(&no_tenant(), &filters, wide_window, None)
         .await
-        .expect("series (wide window)");
+        .expect("series (wide window)")
+        .0;
     assert_eq!(wide_series.len(), 2);
 
     drop_database(&bootstrap, db).await;
@@ -2894,21 +2899,21 @@ async fn an_re2_rejected_matcher_regex_is_a_client_rejection_not_a_server_error(
 
     expect_rejection(
         engine
-            .series(&no_tenant(), &filters, window)
+            .series(&no_tenant(), &filters, window, None)
             .await
             .expect_err("series"),
         "series",
     );
     expect_rejection(
         engine
-            .label_names(&no_tenant(), &filters, window)
+            .label_names(&no_tenant(), &filters, window, None)
             .await
             .expect_err("label_names"),
         "label_names",
     );
     expect_rejection(
         engine
-            .label_values(&no_tenant(), "job", &filters, window)
+            .label_values(&no_tenant(), "job", &filters, window, None)
             .await
             .expect_err("label_values"),
         "label_values",
@@ -2946,9 +2951,10 @@ async fn an_re2_rejected_matcher_regex_is_a_client_rejection_not_a_server_error(
         matchers: c_matchers,
     }];
     let control = engine
-        .series(&no_tenant(), &control_filters, window)
+        .series(&no_tenant(), &control_filters, window, None)
         .await
-        .expect("an RE2-valid pattern must still be answered, not rejected");
+        .expect("an RE2-valid pattern must still be answered, not rejected")
+        .0;
     assert!(
         control.is_empty(),
         "`a{{bbb}}c` matches no seeded job, but the query must SUCCEED: {control:?}"
@@ -3203,17 +3209,19 @@ async fn label_names_with_no_filters_covers_every_metric_in_window() {
     };
 
     let names = engine
-        .label_names(&no_tenant(), &[], window)
+        .label_names(&no_tenant(), &[], window, None)
         .await
-        .expect("label_names (unfiltered)");
+        .expect("label_names (unfiltered)")
+        .0;
     assert!(names.contains(&"__name__".to_string()));
     assert!(names.contains(&"job".to_string()));
     assert!(names.contains(&"status".to_string()));
 
     let metric_names = engine
-        .label_values(&no_tenant(), "__name__", &[], window)
+        .label_values(&no_tenant(), "__name__", &[], window, None)
         .await
-        .expect("label_values(__name__) (unfiltered)");
+        .expect("label_values(__name__) (unfiltered)")
+        .0;
     assert_eq!(
         metric_names,
         vec!["http_requests_total".to_string(), "up".to_string()]
@@ -3287,9 +3295,10 @@ async fn series_applies_regex_matchers() {
     }];
 
     let series = engine
-        .series(&no_tenant(), &filters, window)
+        .series(&no_tenant(), &filters, window, None)
         .await
-        .expect("series");
+        .expect("series")
+        .0;
     assert_eq!(series.len(), 1);
     assert!(series[0].contains(&("status".to_string(), "500".to_string())));
 
@@ -3371,9 +3380,10 @@ async fn series_with_a_matcher_only_filter_matches_across_metric_names() {
     }];
 
     let series = engine
-        .series(&no_tenant(), &filters, window)
+        .series(&no_tenant(), &filters, window, None)
         .await
-        .expect("series");
+        .expect("series")
+        .0;
     let names: Vec<&str> = series
         .iter()
         .map(|pairs| {
@@ -4193,7 +4203,7 @@ async fn a_nameless_selector_with_an_uncompilable_matcher_is_bad_data_not_execut
         end_ms: recent_bucket,
     };
     expect_bad_data(
-        engine.series(&no_tenant(), &filters, window).await,
+        engine.series(&no_tenant(), &filters, window, None).await,
         "series",
     );
 
@@ -4694,13 +4704,15 @@ async fn label_values_name_equals_the_wide_discovery_paths_name_set() {
     let mut answers: Vec<Vec<String>> = Vec::new();
     for (what, filters) in &cases {
         let narrow = engine
-            .label_values(&no_tenant(), "__name__", filters, window)
+            .label_values(&no_tenant(), "__name__", filters, window, None)
             .await
-            .unwrap_or_else(|e| panic!("label_values(__name__) for {what}: {e}"));
+            .unwrap_or_else(|e| panic!("label_values(__name__) for {what}: {e}"))
+            .0;
         let wide_series = engine
-            .series(&no_tenant(), filters, window)
+            .series(&no_tenant(), filters, window, None)
             .await
-            .unwrap_or_else(|e| panic!("series for {what}: {e}"));
+            .unwrap_or_else(|e| panic!("series for {what}: {e}"))
+            .0;
         let mut wide: Vec<String> = wide_series
             .iter()
             .filter_map(|pairs| {

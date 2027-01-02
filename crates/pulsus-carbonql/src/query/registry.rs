@@ -3,6 +3,7 @@
 
 use pulsus_language::error::Code;
 use pulsus_language::registry::{self, Registry, Shown, Use, label};
+use pulsus_model::Namespace;
 
 /// A label, and what a statement reads it from.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub type Label = registry::Label<Value>;
 
 /// The names and labels that can be asked for.
 pub static CARBON: Registry<(), Value> = Registry {
-    prefix: "carbonql:",
+    prefix: Namespace::Carbon.prefix(),
     noun: "carbon name",
     unknown: Code::UnknownCarbonName,
     names: &[
@@ -55,6 +56,7 @@ const fn name(name: &'static str, here: Option<()>) -> Name {
         chart: Some("ask for it with an instant query"),
         moved: Some("the time range picks the months"),
         picked: "months",
+        help: "",
         labels: LABELS,
     }
 }

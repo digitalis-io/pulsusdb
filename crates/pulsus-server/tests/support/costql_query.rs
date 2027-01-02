@@ -387,6 +387,18 @@ pub async fn assert_statements(client: &ChClient, requests: &[(String, usize)]) 
     }
 }
 
+/// The texts of the statements that the request `query_id` has sent, sorted,
+/// with `db` for the database and `0` for each number, since times are among
+/// them; they are in the log already.
+pub async fn statements_of(client: &ChClient, database: &str, query_id: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT replaceRegexpAll(replaceAll(query, '{database}', 'db'), '[0-9]+', '0') AS s FROM system.query_log \
+         WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{query_id}' \
+         ORDER BY s"
+    );
+    texts(client, &sql).await
+}
+
 /// The rows that each statement of the request `query_id` has read, which are
 /// to be `statements`, in the order in which they were sent.
 pub async fn rows_read<const STATEMENTS: usize>(

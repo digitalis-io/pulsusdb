@@ -1,6 +1,10 @@
 //! What a language's names and labels are: rows that it gives, and the
 //! questions that [`crate::form`] asks of them.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::error::Code;
 
 /// The names of a language. `Amount` is what it reads for a name, `Value`
@@ -29,6 +33,8 @@ pub struct Name<Amount: 'static, Value: 'static> {
     pub moved: Option<&'static str>,
     /// What the time range picks, as in "charges".
     pub picked: &'static str,
+    /// What it is, in one sentence.
+    pub help: &'static str,
     pub labels: &'static [Label<Value>],
 }
 
@@ -53,8 +59,11 @@ pub enum Use {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Label<Value: 'static> {
-    /// With a colon at its end, the beginning of labels: a key follows.
+    /// With a colon at its end, the beginning of labels: a key follows. The
+    /// empty text begins every plain label that has no row of its own.
     pub name: &'static str,
+    /// How a refusal tells of it, after the names of the others.
+    pub told: Option<&'static str>,
     pub value: Value,
     pub shown: Shown,
     /// In a filter, in `sum by`, and in `sum without`.
@@ -76,6 +85,7 @@ pub struct NamedLabel<Value: 'static> {
 pub const fn label<Value>(name: &'static str, value: Value, shown: Shown) -> Label<Value> {
     Label {
         name,
+        told: None,
         value,
         shown,
         filter: Use::Yes,
@@ -85,14 +95,25 @@ pub const fn label<Value>(name: &'static str, value: Value, shown: Shown) -> Lab
     }
 }
 
+/// The pattern of a plain label, which a metric could have too.
+pub const PLAIN: &str = "^[a-z][a-z0-9_]*$";
+
+/// Whether `label` has the form of [`PLAIN`].
+pub fn is_plain(label: &str) -> bool {
+    static IS_PLAIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(PLAIN).expect("the pattern is valid"));
+    IS_PLAIN.is_match(label)
+}
+
 impl<Value> Label<Value> {
     pub(crate) fn is_beginning(&self) -> bool {
-        self.name.ends_with(':')
+        self.name.is_empty() || self.name.ends_with(':')
     }
 
     /// Whether a query means it by `name`. A beginning alone is no label.
     fn is_named(&self, name: &str) -> bool {
         match name.strip_prefix(self.name) {
+            Some(key) if self.name.is_empty() => is_plain(key),
             Some(key) => key.is_empty() != self.is_beginning(),
             None => false,
         }
@@ -146,7 +167,9 @@ impl<Amount, Value> Registry<Amount, Value> {
 
 impl<Amount, Value> Name<Amount, Value> {
     pub fn label(&self, name: &str) -> Option<NamedLabel<Value>> {
-        let label = self.labels.iter().find(|label| label.is_named(name))?;
+        let named = self.labels.iter().filter(|label| label.is_named(name));
+        // The empty beginning counts only where no other row does.
+        let label = named.min_by_key(|label| label.name.is_empty())?;
         Some(NamedLabel {
             label,
             name: name.to_owned(),
@@ -166,6 +189,10 @@ impl<Amount, Value> Name<Amount, Value> {
     /// Its labels, as a refusal lists them.
     pub(crate) fn label_list(&self) -> String {
         let here = self.labels.iter().filter(|label| label.by != Use::Later);
-        here.map(Label::listed).collect::<Vec<_>>().join(", ")
+        let (told, named): (Vec<_>, Vec<_>) = here.partition(|label| label.told.is_some());
+        let named: Vec<String> = named.into_iter().map(Label::listed).collect();
+        let told = told.iter().filter_map(|label| label.told);
+        let told: String = told.map(|told| format!(" and {told}")).collect();
+        named.join(", ") + &told
     }
 }

@@ -73,6 +73,8 @@ mod tests {
         const OF_TEAM: [&str; 3] = ["tag:team", "tag_type:team", "tag_state:team"];
         let with_team = [&DEFAULTS[..], &OF_TEAM].concat();
         let of_pay = "sum_over_time(costql:effective{\"tag:team\"=\"pay\"}[1d])";
+        let with_plain = [&DEFAULTS[..], &["team"]].concat();
+        let of_plain = "sum_over_time(costql:effective{team!=\"x\"}[1d])";
         let cases: Vec<(String, &str, &[&str], &[&str])> = vec![
             (summed.to_owned(), effective, &DEFAULTS, &[]),
             (
@@ -199,6 +201,25 @@ mod tests {
                 &[],
                 &["tag:team = pay"],
             ),
+            (
+                format!("sum by (team, provider) ({summed})"),
+                effective,
+                &["provider", "team"],
+                &[],
+            ),
+            (
+                format!("sum by (team, \"tag:team\") ({summed})"),
+                effective,
+                &["tag:team", "tag_type:team", "tag_state:team", "team"],
+                &[],
+            ),
+            (of_plain.to_owned(), effective, &with_plain, &["team != x"]),
+            (
+                format!("sum without (team) ({of_plain})"),
+                effective,
+                &DEFAULTS,
+                &["team != x"],
+            ),
         ];
         for (query, name, labels, filters) in cases {
             let question = match asked(&query, &[]) {
@@ -240,14 +261,15 @@ mod tests {
         const UNKNOWN: &str = "UNKNOWN_COST_NAME: costql:efective is not a cost name; this server \
                                has costql:billed, costql:effective, costql:list, \
                                costql:contracted, costql:invoice";
-        const UNKNOWN_LABEL: &str = "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
+        const UNKNOWN_LABEL: &str = "UNKNOWN_DIMENSION: Service is not a label of a cost name; these are: provider, \
              billing_account, sub_account, sub_account_name, region, service_category, cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
              service_subcategory, host_provider, invoice_issuer, sku_id, sku_price_id, \
              commitment_discount_id, commitment_discount_status, commitment_discount_type, \
              tag:<key>, tag_type:<key>, tag_state:<key>, focus:BillingAccountName, \
              focus:ResourceName, focus:CommitmentDiscountName, focus:ChargeDescription, \
-             currency, billing_currency, cost_basis, cost_origin, cost_kind";
+             currency, billing_currency, cost_basis, cost_origin, cost_kind \
+             and each tag by its key in small letters, such as team or cost_center";
         const PARAMETER: &str =
             "INVALID_CONTEXT: cost_fill_policy is not a parameter of this server";
         const DATE_FILTER: &str = "INVALID_CONTEXT: the time range picks the charges; \
@@ -356,17 +378,21 @@ mod tests {
                     .to_owned(),
             ),
             (
-                "sum_over_time(costql:effective{service=\"a\"}[1d])",
+                "sum_over_time(costql:effective{Service=\"a\"}[1d])",
                 UNKNOWN_LABEL.to_owned(),
             ),
-            ("sum by (service) (SUMMED)", UNKNOWN_LABEL.to_owned()),
+            ("sum by (Service) (SUMMED)", UNKNOWN_LABEL.to_owned()),
             (
                 "sum by (\"alloc_tag:x\") (SUMMED)",
-                UNKNOWN_LABEL.replace("service is", "alloc_tag:x is"),
+                UNKNOWN_LABEL.replace("Service is", "alloc_tag:x is"),
+            ),
+            (
+                "sum without (_x) (SUMMED)",
+                UNKNOWN_LABEL.replace("Service is", "_x is"),
             ),
             (
                 "sum by (\"tag:\") (SUMMED)",
-                UNKNOWN_LABEL.replace("service is", "tag: is"),
+                UNKNOWN_LABEL.replace("Service is", "tag: is"),
             ),
             ("sum without (currency) (SUMMED)", currency("currency")),
             (
@@ -378,7 +404,7 @@ mod tests {
             ("sum without (cost_kind) (SUMMED)", unit("cost_kind")),
             // Which refusal comes first.
             (
-                "sum_over_time(costql:efective{service=\"a\"}[1d])",
+                "sum_over_time(costql:efective{Service=\"a\"}[1d])",
                 UNKNOWN.to_owned(),
             ),
             (
@@ -395,13 +421,13 @@ mod tests {
                 "sum_over_time(costql:invoice{billing_month=\"a\"}[1d] @ 1796083200)",
                 moved("@"),
             ),
-            ("rate(costql:effective{service=\"a\"}[1d])", form("rate")),
+            ("rate(costql:effective{Service=\"a\"}[1d])", form("rate")),
             (
                 "sum without (currency) (sum_over_time(costql:effective{billing_month=\"a\"}[1d]))",
                 DATE_FILTER.to_owned(),
             ),
             (
-                "sum_over_time(costql:effective{service=\"a\", billing_month=\"a\"}[1d])",
+                "sum_over_time(costql:effective{Service=\"a\", billing_month=\"a\"}[1d])",
                 UNKNOWN_LABEL.to_owned(),
             ),
         ]

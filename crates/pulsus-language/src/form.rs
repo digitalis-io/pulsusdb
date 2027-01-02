@@ -48,12 +48,7 @@ pub fn read<'a, Amount, Value>(
     asked: &Asked<'a>,
     registry: &Registry<Amount, Value>,
 ) -> Result<Form<'a, Amount, Value>, LanguageError> {
-    if let Some((name, _)) = asked.parameters.first() {
-        return Err(LanguageError::new(
-            Code::InvalidContext,
-            format!("{name} is not a parameter of this server"),
-        ));
-    }
+    known_parameters(asked.parameters)?;
     check_names(asked.plan, registry)?;
     let (name, amount, selector, kept) = summed(asked.plan, registry).ok_or_else(|| {
         let noun = registry.noun;
@@ -81,6 +76,36 @@ pub fn read<'a, Amount, Value>(
         .iter()
         .map(|label| places.of_grouping(label, without))
         .collect::<Result<Vec<_>, _>>()?;
+    let labels = kept_labels(name, kept, &grouped, &filters);
+    Ok(Form {
+        labels,
+        name,
+        amount,
+        selector,
+        filters,
+    })
+}
+
+/// Refuses a parameter of a language: no query and no list takes one.
+pub fn known_parameters(parameters: &[(String, String)]) -> Result<(), LanguageError> {
+    let Some((name, _)) = parameters.first() else {
+        return Ok(());
+    };
+    Err(LanguageError::new(
+        Code::InvalidContext,
+        format!("{name} is not a parameter of this server"),
+    ))
+}
+
+/// The labels of a series when `kept` names those that `grouped` has, in the
+/// registry's order, each once; of one beginning, in the order in which the
+/// query names them.
+pub(crate) fn kept_labels<Amount, Value>(
+    name: &Name<Amount, Value>,
+    kept: KeptLabels<'_>,
+    grouped: &[NamedLabel<Value>],
+    filters: &[Filter<Value>],
+) -> Vec<NamedLabel<Value>> {
     let with_beside = |named: &NamedLabel<Value>| name.with_beside(named).collect::<Vec<_>>();
     let grouped: Vec<_> = grouped.iter().flat_map(with_beside).collect();
     let filtered = filters.iter().map(|(named, ..)| named);
@@ -114,13 +139,7 @@ pub fn read<'a, Amount, Value>(
             }
         }
     }
-    Ok(Form {
-        labels,
-        name,
-        amount,
-        selector,
-        filters,
-    })
+    labels
 }
 
 fn not_available(what: &str, place: &str, beside: &str) -> LanguageError {
@@ -401,6 +420,7 @@ mod tests {
             chart: None,
             moved: None,
             picked: "days",
+            help: "",
             labels: LABELS,
         }
     }

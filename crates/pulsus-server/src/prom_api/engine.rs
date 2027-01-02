@@ -132,6 +132,7 @@ fn metrics_engine(
     .with_consistency(chconfig::consistency_from(config))?;
     let engine = MetricsEngine::new(client, label_cache, chconfig::metrics_config_from(config))
         .with_eval_gate(eval_gate)
+        .with_language_tenants(Arc::clone(&rollup_levels.language_tenants))
         .with_rollup_levels(rollup_levels)
         .with_language_tables(chconfig::language_tables_from(config));
     Ok(if explain_only {

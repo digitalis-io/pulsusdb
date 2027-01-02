@@ -78,6 +78,7 @@ use crate::protocols::otlp_exp_histogram::to_native_histogram;
 use crate::protocols::prom_metric_name::{
     IDENTIFYING_RESOURCE_ATTRS, LabelNamer, MetricKind, MetricNamer, UnitNamer, job_and_instance,
 };
+use crate::protocols::reserved_name::refuse_reserved;
 
 /// The per-request cap on [`parse`]'s **estimated expanded output bytes**
 /// (see the module doc's "Expansion budget" section). Own constant, same
@@ -104,12 +105,12 @@ const SAMPLE_ROW_OVERHEAD: usize = 64;
 /// `(name, type, help, unit)`.
 type SeenDescriptor = (Arc<str>, String, String, String);
 
-fn seen_descriptor(m: &MetricMetadata) -> SeenDescriptor {
+fn seen_descriptor(metadata: &MetricMetadata) -> SeenDescriptor {
     (
-        Arc::clone(&m.metric_name),
-        m.metric_type.clone(),
-        m.help.clone(),
-        m.unit.clone(),
+        Arc::clone(&metadata.metric_name),
+        metadata.metric_type.clone(),
+        metadata.help.clone(),
+        metadata.unit.clone(),
     )
 }
 
@@ -169,7 +170,7 @@ const BASE64_EXPANSION_FACTOR: usize = 2;
 /// Byte cap on any untrusted wire-derived string embedded in a rejection
 /// message via [`diag_snippet`] — mirrors
 /// `otlp_traces::DIAG_SNIPPET_MAX_BYTES`.
-const DIAG_SNIPPET_MAX_BYTES: usize = 128;
+pub(super) const DIAG_SNIPPET_MAX_BYTES: usize = 128;
 
 /// Truncates untrusted wire-derived text for embedding in a rejection
 /// message (issue #62): reject-path message construction happens BEFORE any
@@ -180,15 +181,19 @@ const DIAG_SNIPPET_MAX_BYTES: usize = 128;
 /// diagnostics ONLY — never the success-path `{name}_bucket`/`_count`/`_sum`
 /// output-name construction, whose bytes are fingerprint/identity critical.
 /// Mirrors `otlp_traces::diag_snippet`.
-fn diag_snippet(s: &str, max: usize) -> Cow<'_, str> {
-    if s.len() <= max {
-        return Cow::Borrowed(s);
+pub(super) fn diag_snippet(text: &str, max: usize) -> Cow<'_, str> {
+    if text.len() <= max {
+        return Cow::Borrowed(text);
     }
     let mut end = max;
-    while !s.is_char_boundary(end) {
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    Cow::Owned(format!("{}…[{} bytes truncated]", &s[..end], s.len() - end))
+    Cow::Owned(format!(
+        "{}…[{} bytes truncated]",
+        &text[..end],
+        text.len() - end
+    ))
 }
 
 /// One attribute's budget charge: its wire length, multiplied up to the
@@ -620,6 +625,7 @@ fn parse_metric(
             .map_err(LogsIngestError::InvalidMetricName)?
             .as_str(),
     );
+    refuse_reserved(&name)?;
 
     let metric_type = match data {
         metric::Data::Gauge(_) => "gauge",
@@ -1689,8 +1695,8 @@ fn scale_factor(scale: i32) -> f64 {
 /// on overflow/underflow — so an overflowing `k + 1` folds directly to the
 /// same `+Inf` outcome a legitimate coarse-scale overflow already produces
 /// (this fn's caller's non-finite fold), rather than panicking.
-fn exponential_upper_bound(k: i64, scale: i32) -> f64 {
-    match k.checked_add(1) {
+fn exponential_upper_bound(index: i64, scale: i32) -> f64 {
+    match index.checked_add(1) {
         Some(k_plus_one) => 2f64.powf(k_plus_one as f64 * scale_factor(scale)),
         None => f64::INFINITY,
     }
@@ -2111,8 +2117,9 @@ fn any_value_to_json(value: &Value) -> serde_json::Value {
             array
                 .values
                 .iter()
-                .map(|v| {
-                    v.value
+                .map(|value| {
+                    value
+                        .value
                         .as_ref()
                         .map(any_value_to_json)
                         .unwrap_or(serde_json::Value::Null)
@@ -2148,17 +2155,17 @@ fn base64_encode(input: &[u8]) -> String {
         let b0 = chunk[0];
         let b1 = chunk.get(1).copied();
         let b2 = chunk.get(2).copied();
-        let n =
+        let bits =
             (u32::from(b0) << 16) | (u32::from(b1.unwrap_or(0)) << 8) | u32::from(b2.unwrap_or(0));
-        out.push(CHARS[((n >> 18) & 0x3F) as usize] as char);
-        out.push(CHARS[((n >> 12) & 0x3F) as usize] as char);
+        out.push(CHARS[((bits >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((bits >> 12) & 0x3F) as usize] as char);
         out.push(if b1.is_some() {
-            CHARS[((n >> 6) & 0x3F) as usize] as char
+            CHARS[((bits >> 6) & 0x3F) as usize] as char
         } else {
             '='
         });
         out.push(if b2.is_some() {
-            CHARS[(n & 0x3F) as usize] as char
+            CHARS[(bits & 0x3F) as usize] as char
         } else {
             '='
         });
@@ -2408,6 +2415,54 @@ mod tests {
         assert_eq!(&*out.metadata[0].metric_name, "cpu_usage");
         assert_eq!(out.metadata[0].metric_type, "gauge");
         assert_eq!(out.metadata[0].updated_ns, 0);
+    }
+
+    /// T6 of query plan 5.
+    #[test]
+    fn a_reserved_name_refuses_the_request() {
+        let point = || number_dp(1_700_000_000_000_000_000, 1.0, vec![]);
+        let parsed = |metrics: Vec<Metric>| {
+            let sent = request(vec![ResourceMetrics {
+                resource: None,
+                scope_metrics: vec![scope_metrics(metrics)],
+                schema_url: String::new(),
+            }]);
+            parse(&sent, 0)
+        };
+        let with = |data: metric::Data| Metric {
+            data: Some(data),
+            ..gauge_metric("costql:legacy", point())
+        };
+        let histogram = metric::Data::Histogram(Histogram {
+            data_points: vec![],
+            aggregation_temporality: 2,
+        });
+        let described = metric::Data::Gauge(Gauge {
+            data_points: vec![],
+        });
+        for refused in [
+            gauge_metric("costql:legacy", point()),
+            with(histogram),
+            with(described),
+        ] {
+            let refused = parsed(vec![gauge_metric("up", point()), refused]);
+            let message = refused.expect_err("it is refused").to_string();
+            assert_eq!(
+                message,
+                "metric name costql:legacy is reserved for cost names"
+            );
+        }
+        let long = format!("costql:{}", "x".repeat(993));
+        let refused = parsed(vec![gauge_metric(&long, point())]);
+        let message = refused.expect_err("it is refused").to_string();
+        let start = &long[..DIAG_SNIPPET_MAX_BYTES];
+        let expected =
+            format!("metric name {start}…[872 bytes truncated] is reserved for cost names");
+        assert_eq!(message, expected);
+
+        let stored = parsed(vec![gauge_metric("costql.legacy", point())]);
+        let stored = stored.expect("it is stored");
+        assert_eq!(&*stored.samples[0].metric_name, "costql_legacy");
     }
 
     #[test]
@@ -2777,10 +2832,10 @@ mod tests {
             .collect();
         assert_eq!(buckets.len(), 3);
 
-        let le = |s: &MetricPoint| {
+        let le = |sample: &MetricPoint| {
             out.series
                 .iter()
-                .find(|r| r.fingerprint == s.fingerprint)
+                .find(|r| r.fingerprint == sample.fingerprint)
                 .unwrap()
                 .labels
                 .get("le")
@@ -2927,10 +2982,10 @@ mod tests {
             .samples
             .iter()
             .filter(|s| &*s.metric_name == "size_bucket")
-            .find(|s| {
-                out.series
-                    .iter()
-                    .any(|r| r.fingerprint == s.fingerprint && r.labels.get("le") == Some("+Inf"))
+            .find(|sample| {
+                out.series.iter().any(|r| {
+                    r.fingerprint == sample.fingerprint && r.labels.get("le") == Some("+Inf")
+                })
             })
             .expect("a +Inf bucket is always present");
         assert_eq!(inf_sample.value, 4.0);
@@ -3081,12 +3136,12 @@ mod tests {
         }
 
         fn next_u64(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
+            let mut state = self.0;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            self.0 = state;
+            state
         }
     }
 
@@ -3105,9 +3160,9 @@ mod tests {
             let offset = extremes[(rng.next_u64() as usize) % extremes.len()];
             let index = (rng.next_u64() % 1_000_003) as usize;
 
-            let k = bucket_index(offset, index);
-            let _ = exponential_upper_bound(k, scale);
-            let _ = exponential_lower_bound_negated(k, scale);
+            let bucket = bucket_index(offset, index);
+            let _ = exponential_upper_bound(bucket, scale);
+            let _ = exponential_lower_bound_negated(bucket, scale);
             let _ = scale_factor(scale);
         }
         // Reaching here (no panic across 2000 pseudo-random combinations
@@ -3157,20 +3212,20 @@ mod tests {
         assert_eq!(out.samples.len(), 4); // 2 quantiles + sum + count
         assert_eq!(out.metadata[0].metric_type, "summary");
 
-        let q = |name_quantile: &str| {
+        let quantile_sample = |name_quantile: &str| {
             out.samples
                 .iter()
-                .find(|s| {
-                    &*s.metric_name == "req_duration"
+                .find(|sample| {
+                    &*sample.metric_name == "req_duration"
                         && out.series.iter().any(|r| {
-                            r.fingerprint == s.fingerprint
+                            r.fingerprint == sample.fingerprint
                                 && r.labels.get("quantile") == Some(name_quantile)
                         })
                 })
                 .unwrap()
         };
-        assert_eq!(q("0.5").value, 1.5);
-        assert_eq!(q("0.99").value, 2.5);
+        assert_eq!(quantile_sample("0.5").value, 1.5);
+        assert_eq!(quantile_sample("0.99").value, 2.5);
 
         let sum = out
             .samples
@@ -3233,8 +3288,8 @@ mod tests {
     /// and "B", keep both descriptions.
     #[test]
     fn two_resources_keep_both_descriptions() {
-        let described = |description: &str, t: u64| {
-            let mut metric = gauge_metric("m", number_dp(t, 1.0, vec![]));
+        let described = |description: &str, time_ns: u64| {
+            let mut metric = gauge_metric("m", number_dp(time_ns, 1.0, vec![]));
             metric.description = description.to_string();
             ResourceMetrics {
                 resource: None,
@@ -3332,12 +3387,12 @@ mod tests {
     /// identity labels survive.
     #[test]
     fn many_promoted_labels_deleted_by_empty_collisions_resolve_correctly() {
-        const N: usize = 500;
-        let mut attributes = Vec::with_capacity(N * 2);
-        for i in 0..N {
+        const ATTRIBUTE_COUNT: usize = 500;
+        let mut attributes = Vec::with_capacity(ATTRIBUTE_COUNT * 2);
+        for i in 0..ATTRIBUTE_COUNT {
             attributes.push(kv(&format!("a.{i:06}"), Value::StringValue("v".into())));
         }
-        for i in 0..N {
+        for i in 0..ATTRIBUTE_COUNT {
             attributes.push(kv(&format!("a_{i:06}"), Value::StringValue(String::new())));
         }
         let req = request(vec![ResourceMetrics {
@@ -3413,12 +3468,12 @@ mod tests {
         let mut names: Vec<&str> = out.series.iter().map(|s| &*s.metric_name).collect();
         names.sort_unstable();
         assert_eq!(names, vec!["g", "h", "target_info"], "{:?}", out.series);
-        for s in &out.series {
+        for series in &out.series {
             assert_eq!(
-                s.fingerprint,
-                pulsus_model::series_fingerprint(&s.metric_name, &s.labels),
+                series.fingerprint,
+                pulsus_model::series_fingerprint(&series.metric_name, &series.labels),
                 "{}",
-                s.metric_name
+                series.metric_name
             );
         }
         let ids: std::collections::BTreeSet<_> = out.series.iter().map(|s| s.fingerprint).collect();
@@ -3708,8 +3763,9 @@ mod tests {
             out.series
                 .iter()
                 .filter(|s| &*s.metric_name == "target_info")
-                .map(|s| {
-                    s.labels
+                .map(|series| {
+                    series
+                        .labels
                         .iter()
                         .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect()
@@ -4222,18 +4278,18 @@ mod tests {
             hist_settings(ExpHistogramMode::Native),
         )
         .expect("within budget");
-        let h = parsed.hist_samples[0].clone();
+        let hist_sample = parsed.hist_samples[0].clone();
         let float = MetricPoint {
-            metric_name: Arc::clone(&h.metric_name),
-            fingerprint: h.fingerprint,
-            unix_milli: h.unix_milli,
+            metric_name: Arc::clone(&hist_sample.metric_name),
+            fingerprint: hist_sample.fingerprint,
+            unix_milli: hist_sample.unix_milli,
             value: 1.0,
         };
 
         // (a) With headroom: the float is dropped and the key set is charged.
         let mut out = ParsedMetrics {
             samples: vec![float.clone()],
-            hist_samples: vec![h.clone()],
+            hist_samples: vec![hist_sample.clone()],
             ..Default::default()
         };
         let mut bytes = 0usize;
@@ -4249,7 +4305,7 @@ mod tests {
         // proving the native dedup allocation is now accounted.
         let mut out = ParsedMetrics {
             samples: vec![float],
-            hist_samples: vec![h],
+            hist_samples: vec![hist_sample],
             ..Default::default()
         };
         let mut bytes = MAX_EXPANDED_BYTES;
@@ -4278,10 +4334,10 @@ mod tests {
         let out =
             super::parse(&req, 0, hist_settings(ExpHistogramMode::Native)).expect("within budget");
         assert_eq!(out.hist_samples.len(), 1);
-        let h = &out.hist_samples[0].histogram;
-        assert_eq!(h.count, 0, "stale marker carries no observations");
-        assert_eq!(h.sum.to_bits(), STALE_NAN_BITS);
-        assert!(h.positive_spans.is_empty());
+        let histogram = &out.hist_samples[0].histogram;
+        assert_eq!(histogram.count, 0, "stale marker carries no observations");
+        assert_eq!(histogram.sum.to_bits(), STALE_NAN_BITS);
+        assert!(histogram.positive_spans.is_empty());
     }
 
     /// Every other point kind in the shape the collector's scrape receiver
@@ -4289,7 +4345,7 @@ mod tests {
     /// the kind allows none). Each sample it produces is a stale marker.
     #[test]
     fn every_point_kind_in_the_collectors_stale_shape_is_stored_as_markers() {
-        const T: u64 = 1_700_000_000_000_000_000;
+        const TIME_NS: u64 = 1_700_000_000_000_000_000;
         let stale = DataPointFlags::NoRecordedValueMask as u32;
         // `(metric_name, le or quantile or "")` of every sample, sorted,
         // after asserting each one is the stale marker.
@@ -4298,24 +4354,24 @@ mod tests {
             let mut names: Vec<(String, String)> = out
                 .samples
                 .iter()
-                .map(|s| {
+                .map(|sample| {
                     assert_eq!(
-                        s.value.to_bits(),
+                        sample.value.to_bits(),
                         STALE_NAN_BITS,
                         "{} is not the stale marker",
-                        s.metric_name
+                        sample.metric_name
                     );
                     let labels = &out
                         .series
                         .iter()
-                        .find(|r| r.fingerprint == s.fingerprint)
+                        .find(|r| r.fingerprint == sample.fingerprint)
                         .expect("every sample registers its series")
                         .labels;
                     let extra = labels
                         .get("le")
                         .or_else(|| labels.get("quantile"))
                         .unwrap_or("");
-                    (s.metric_name.to_string(), extra.to_string())
+                    (sample.metric_name.to_string(), extra.to_string())
                 })
                 .collect();
             names.sort();
@@ -4331,7 +4387,7 @@ mod tests {
         // Classic histogram: every bucket count 0, count and sum unset.
         let hist = HistogramDataPoint {
             flags: stale,
-            ..histogram_dp(T, 0, None, vec![0, 0, 0], vec![0.1, 1.0])
+            ..histogram_dp(TIME_NS, 0, None, vec![0, 0, 0], vec![0.1, 1.0])
         };
         let req = one_metric_request(
             None,
@@ -4351,7 +4407,7 @@ mod tests {
         // Summary: sum and count 0, each quantile present with value 0.
         let summary = SummaryDataPoint {
             flags: stale,
-            ..summary_dp(T, 0, 0.0, vec![(0.5, 0.0), (0.99, 0.0)])
+            ..summary_dp(TIME_NS, 0, 0.0, vec![(0.5, 0.0), (0.99, 0.0)])
         };
         let metric = Metric {
             name: "s".to_string(),
@@ -4370,7 +4426,7 @@ mod tests {
 
         // Exponential histogram: count 0, sum unset, no buckets.
         let exp = ExponentialHistogramDataPoint {
-            time_unix_nano: T,
+            time_unix_nano: TIME_NS,
             count: 0,
             sum: None,
             flags: stale,
@@ -4548,28 +4604,28 @@ mod tests {
         };
         let (sum, gauge) = (sample(10.0), sample(20.0));
 
-        let e = &out.exemplars[0];
-        assert_eq!(e.metric_name, sum.metric_name);
-        assert_eq!(e.fingerprint, sum.fingerprint);
-        assert_eq!(e.unix_milli, 1_700_000_000_000 - 1_000);
-        assert_eq!(e.value, 0.5);
-        assert_eq!(e.trace_id.to_vec(), trace_bytes());
-        assert_eq!(e.span_id.to_vec(), span_bytes());
+        let exemplar = &out.exemplars[0];
+        assert_eq!(exemplar.metric_name, sum.metric_name);
+        assert_eq!(exemplar.fingerprint, sum.fingerprint);
+        assert_eq!(exemplar.unix_milli, 1_700_000_000_000 - 1_000);
+        assert_eq!(exemplar.value, 0.5);
+        assert_eq!(exemplar.trace_id.to_vec(), trace_bytes());
+        assert_eq!(exemplar.span_id.to_vec(), span_bytes());
         assert_eq!(
-            e.labels,
+            exemplar.labels,
             LabelSet::from_verbatim([("user".to_string(), "alice".to_string())])
         );
-        assert!(!e.histogram);
+        assert!(!exemplar.histogram);
 
-        let e = &out.exemplars[1];
-        assert_eq!(e.metric_name, gauge.metric_name);
-        assert_eq!(e.fingerprint, gauge.fingerprint);
-        assert_eq!(e.unix_milli, 1_700_000_000_000);
-        assert_eq!(e.value, 3.0);
-        assert_eq!(e.trace_id, [0; 16]);
-        assert_eq!(e.span_id, [0; 8]);
-        assert!(e.labels.is_empty());
-        assert!(!e.histogram);
+        let exemplar = &out.exemplars[1];
+        assert_eq!(exemplar.metric_name, gauge.metric_name);
+        assert_eq!(exemplar.fingerprint, gauge.fingerprint);
+        assert_eq!(exemplar.unix_milli, 1_700_000_000_000);
+        assert_eq!(exemplar.value, 3.0);
+        assert_eq!(exemplar.trace_id, [0; 16]);
+        assert_eq!(exemplar.span_id, [0; 8]);
+        assert!(exemplar.labels.is_empty());
+        assert!(!exemplar.histogram);
     }
 
     /// **O2: a Histogram exemplar goes to the first bucket whose bound its
@@ -4621,22 +4677,22 @@ mod tests {
         let classic = super::parse(&req, 0, hist_settings(ExpHistogramMode::Classic))
             .expect("within the expansion budget");
         assert_eq!(classic.exemplars.len(), 1);
-        let e = &classic.exemplars[0];
-        assert_eq!(&*e.metric_name, "request_size_bucket");
+        let exemplar = &classic.exemplars[0];
+        assert_eq!(&*exemplar.metric_name, "request_size_bucket");
         assert_eq!(
-            e.fingerprint,
+            exemplar.fingerprint,
             bucket_fp(&classic, "request_size_bucket", "4")
         );
-        assert!(!e.histogram);
+        assert!(!exemplar.histogram);
 
         let native = super::parse(&req, 0, hist_settings(ExpHistogramMode::Native))
             .expect("within the expansion budget");
         assert_eq!(native.exemplars.len(), 1);
-        let e = &native.exemplars[0];
-        assert_eq!(e.metric_name, native.hist_samples[0].metric_name);
-        assert_eq!(e.fingerprint, native.hist_samples[0].fingerprint);
-        assert!(e.histogram);
-        assert_eq!(e.value, 3.0);
+        let exemplar = &native.exemplars[0];
+        assert_eq!(exemplar.metric_name, native.hist_samples[0].metric_name);
+        assert_eq!(exemplar.fingerprint, native.hist_samples[0].fingerprint);
+        assert!(exemplar.histogram);
+        assert_eq!(exemplar.value, 3.0);
 
         let dual = super::parse(&req, 0, hist_settings(ExpHistogramMode::Dual))
             .expect("within the expansion budget");
@@ -4751,23 +4807,26 @@ mod tests {
         assert!(out.hist_samples.is_empty());
         assert!(!out.samples.is_empty(), "the classic form is stored");
         assert_eq!(out.exemplars.len(), 1, "{:?}", out.exemplars);
-        let e = &out.exemplars[0];
-        assert!(!e.histogram, "no exemplar for the rejected native form");
-        assert_eq!(&*e.metric_name, "request_size_bucket");
+        let exemplar = &out.exemplars[0];
+        assert!(
+            !exemplar.histogram,
+            "no exemplar for the rejected native form"
+        );
+        assert_eq!(&*exemplar.metric_name, "request_size_bucket");
         // The first stored bound 3.0 does not exceed.
         let first_bound = out
             .series
             .iter()
             .filter(|r| &*r.metric_name == "request_size_bucket")
-            .filter_map(|r| {
-                let le = r.labels.get("le")?;
+            .filter_map(|series| {
+                let le = series.labels.get("le")?;
                 let bound: f64 = le.parse().ok()?;
-                (bound >= 3.0).then_some((bound, r.fingerprint))
+                (bound >= 3.0).then_some((bound, series.fingerprint))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .expect("a bucket at or above 3.0");
-        assert_eq!(e.fingerprint, first_bound.1);
-        assert_ne!(le_of(&out, e).as_deref(), Some("+Inf"));
+        assert_eq!(exemplar.fingerprint, first_bound.1);
+        assert_ne!(le_of(&out, exemplar).as_deref(), Some("+Inf"));
     }
 
     /// **O7: an attribute named for an id yields to the id**: dropped when

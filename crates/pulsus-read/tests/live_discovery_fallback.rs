@@ -274,13 +274,15 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
     let cold = cold_engine(db, 1_000).await;
 
     let warm_series = warm
-        .series(&no_tenant(), &filters, window)
+        .series(&no_tenant(), &filters, window, None)
         .await
-        .expect("warm series");
+        .expect("warm series")
+        .0;
     let cold_series = cold
-        .series(&no_tenant(), &filters, window)
+        .series(&no_tenant(), &filters, window, None)
         .await
-        .expect("cold series");
+        .expect("cold series")
+        .0;
     assert_eq!(
         warm_series, cold_series,
         "degraded /series must equal the warm path byte-for-byte"
@@ -295,25 +297,29 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
     );
 
     let warm_names = warm
-        .label_names(&no_tenant(), &filters, window)
+        .label_names(&no_tenant(), &filters, window, None)
         .await
-        .expect("warm label_names");
+        .expect("warm label_names")
+        .0;
     let cold_names = cold
-        .label_names(&no_tenant(), &filters, window)
+        .label_names(&no_tenant(), &filters, window, None)
         .await
-        .expect("cold label_names");
+        .expect("cold label_names")
+        .0;
     assert_eq!(warm_names, cold_names, "degraded /labels must equal warm");
     assert!(cold_names.contains(&"__name__".to_string()));
     assert!(cold_names.contains(&"job".to_string()));
 
     let warm_metric_values = warm
-        .label_values(&no_tenant(), "__name__", &filters, window)
+        .label_values(&no_tenant(), "__name__", &filters, window, None)
         .await
-        .expect("warm label_values(__name__)");
+        .expect("warm label_values(__name__)")
+        .0;
     let cold_metric_values = cold
-        .label_values(&no_tenant(), "__name__", &filters, window)
+        .label_values(&no_tenant(), "__name__", &filters, window, None)
         .await
-        .expect("cold label_values(__name__)");
+        .expect("cold label_values(__name__)")
+        .0;
     assert_eq!(
         warm_metric_values, cold_metric_values,
         "degraded /label/__name__/values must equal warm"
@@ -351,8 +357,8 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
         .await
         .expect("run probe under query_id");
     // Drain (the probe returns metric names; we only care that it executed).
-    while let Some(r) = stream.next().await {
-        drop(r.expect("decode probe row"));
+    while let Some(row) = stream.next().await {
+        drop(row.expect("decode probe row"));
     }
     drop(stream);
     settle_query_log(&[&client], &format!("query_id = '{query_id}'"), 1).await;
@@ -366,8 +372,8 @@ async fn degraded_regex_name_discovery_matches_the_warm_path_byte_for_byte() {
         .await
         .expect("query_log read");
     let mut read_rows = None;
-    while let Some(r) = log_stream.next().await {
-        read_rows = Some(r.expect("decode query_log row").read_rows);
+    while let Some(row) = log_stream.next().await {
+        read_rows = Some(row.expect("decode query_log row").read_rows);
     }
     eprintln!(
         "recorded (not gated, issue #25 for scale): degraded discovery probe read_rows={:?}",
@@ -432,7 +438,7 @@ async fn degraded_regex_name_discovery_over_the_fanout_cap_is_query_too_broad() 
 
     let cold = cold_engine(db, 2).await;
     let err = cold
-        .series(&no_tenant(), &filters, window)
+        .series(&no_tenant(), &filters, window, None)
         .await
         .expect_err("3 names over a cap of 2 must be rejected");
     match err {

@@ -219,6 +219,7 @@ Content-Type: application/grpc
 - **Which faults are whole-request, and which are per-point.** A fault in the request's **shape or naming** is whole-request: `400` with `google.rpc.Status.code = 3`, and nothing from the request is stored. A fault in **one data point's data** is per-point: the rest of the request is handled as if that point were absent, and its success answer carries `partial_success.rejected_data_points` and `error_message` — `200` once the rest is stored or, to an asynchronous push, `202` before it is.
 
   The two are not the same kind of thing. A naming fault changes **series identity** — there is nothing to partially accept, because the series the request describes is not a series we can name. A bad data point is genuinely per-point: the rest of the request is well-formed and independently valid. Collapsing them into one model would mean either discarding good data because one point was bad, or accepting a request whose series identity is wrong. Prometheus v3.13.0 has one model rather than two — it rolls the whole request back on any error — so both halves are ledgered, as `otlp-request-atomic-faults` and `otlp-delta-partial-success`.
+  **A metric name that begins with `costql:` is such a naming fault.** These names belong to what something costs (§3.9): `400`, `metric name costql:legacy is reserved for cost names`, and nothing of the request is stored. The name that counts is the one that would be stored, so `costql.legacy` is accepted and stored as `costql_legacy`. So it is with `carbonql:` (§3.10), whose names are `reserved for carbon names`.
 - **`POST /v1/traces` bounds the bytes one request may expand into, at a fixed 256 MiB.** It is not configurable and it is not `PULSUS_INGEST_QUEUE_BYTES`, which is the separate queue bound that still applies after admission. What it counts, and when, is [configuration.md §5](configuration.md): every attribute once where it is stored, and every span with what it copies, each charged before it is built. A breach is the whole-request `400` with `google.rpc.Status.code = 3` described above; the alternate ingest receiver shares the same bound but not the same envelope (§8.2).
 
   **A second whole-request `400` on this route is the stored JSON path count** (issue #586). A span attribute's value is stored as a `JSON` column, whose binary wire form admits at most `100000` paths in one value — the server's own `format_binary_max_object_size` default, which this build pins. A span whose span attributes, scope attributes, or any event's or link's attributes would carry more than that many stored paths is refused at **decode**, with `google.rpc.Status.code = 3`, naming the count and the limit. It is refused there rather than at admission because the insert would otherwise fail after the block had been sent, leaving the caller an uncertain ending for a push that could never have succeeded. The Zipkin receiver cannot reach it: that receiver refuses above `65536` tags per span and a Zipkin tag's value is a string, so its path count cannot exceed its tag count.
@@ -300,6 +301,8 @@ Content-Type: application/x-protobuf, Content-Encoding: snappy
 ```
 
 `prompb.WriteRequest`. Supported as a first-class alternative for metrics because the OTel Collector's `prometheusremotewrite` exporter is a common metrics pipeline. `__name__` becomes `metric_name`; remaining labels are fingerprinted (xxhash64, sorted `k\xffv\xff` serialization). Stale markers (NaN `0x7FF0000000000002`) stored verbatim. A sample whose timestamp resolves to a UTC day outside the supported storage time range (before 1970-01-01 or after 2106-02-06, same cutoff and 32-bit-`DateTime` delete-TTL rationale as OTLP metrics above; docs/schemas.md §2.1, issue #137) is dropped and counted in `rejected_total`, not surfaced in the response body; the server's log names it (§1.4). Success: `204`, or `202` to an asynchronous push.
+
+**A metric name that begins with `costql:` is refused**, of a series or of a description: `400`, `metric name costql:legacy is reserved for cost names` (§3.9), and nothing of the request is stored. So it is with `carbonql:` (§3.10). A sender does not send it again.
 
 **Measured `Content-Type` difference (issue #385, accepted as-is).** The reference answers **415** `expected application/x-protobuf as the first (media) part, got application/json` when a request's `Content-Type` is not protobuf (measured on `prom/prometheus:v3.13.0`); PulsusDB does not consult `Content-Type` on this endpoint at all and answers **400** once the unconditional snappy decode fails. Prometheus's own sender cannot reach that case — it always sets `Content-Type: application/x-protobuf` (`storage/remote/client.go:274` @ v3.13.0), captured on the wire on every request of a live send run. Other remote-write senders (the OTel Collector's `prometheusremotewrite` exporter, Grafana Alloy, vmagent) were not checked, so this is **not** a claim that no sender emits it.
 
@@ -1338,6 +1341,8 @@ GET|POST /api/v1/query_exemplars           ?query=&start=&end=
 
 **`limit` on the three discovery endpoints** (`/labels`, `/label/{name}/values`, `/series`): absent, empty and `0` all mean *no limit*; a negative value is `400 bad_data` with `invalid parameter "limit": limit must be non-negative`; a non-integer or out-of-range value is `400 bad_data` with `invalid parameter "limit": cannot parse "<raw>" to an integer` (our own wording — the reference emits its runtime's integer-parse text there, which we deliberately do not reproduce; the status and `errorType` are identical). When the limit actually cuts the result the response carries `"warnings":["results truncated due to limit"]` as a **top-level sibling of `data`**, and when it does not there is no `warnings` key at all. Truncation is applied last, to the already-sorted, already-deduplicated result — it is a **response-size** cap, never a scan bound (`PULSUS_PROMQL_MAX_METRIC_FANOUT` and `PULSUS_PROMQL_MAX_CACHE_SCAN` remain the scan bounds).
 
+**Cost names stand beside the metrics** for a tenant that has a source of bills, in all four answers and under the same `limit`; §3.9 says which, and for what time.
+
 **No `start`/`end` means all time** on `/labels`, `/label/{name}/values` and `/series`, as on the reference (issue #499): an absent or empty bound is the reference's own minimum or maximum time, bounded in practice by retention. A regex or negated `__name__` selector with no range is outside the label cache's window, so it takes the two-statement probe route.
 
 **`/query_exemplars`** validates as the reference does (issue #499): `start` and `end` as on discovery, `end` before `start` is `400 bad_data` `end timestamp must not be before start timestamp`, and `query` must parse (an empty one is `no expression found in input`). It answers from the exemplars `metric_exemplars` holds (§1.1, §1.2): every exemplar with `start ≤ time ≤ end` on a series any selector of `query` matches, as `/series` matches `match[]`, series sorted by their labels and exemplars by time; a stored repeat once. A `query` with no selector answers `{"status":"success"}` with no `data`, as the reference does. **The answer is bounded at 100,000 exemplars**: past it, the window is cut into equal epoch-aligned slices and each slice keeps its highest-valued exemplar over every matching series, the earliest of equal values. The slice width is set from the window by the client's own rounding: it is the greatest common divisor of the client's rounded intervals (1, 10, 20, 50, 100, 200 and 500 ms, 1, 2, 5, 10, 15, 20 and 30 s, 1, 2, 5, 10, 15, 20 and 30 min, 1, 2, 3, 6, 12 and 24 h, 1 week, 30 days, 1 year) from the one the client gives the window divided by 22,000 upwards, taking the next interval up while the window would hold more than 99,998 slices. That gives, for a window of at most 99.998 s, 1 ms; at most 770 s, 10 ms; 1,650 s (27.5 min), 50 ms; 7,700 s (2 h 8 min 20 s), 100 ms; 16,500 s (4 h 35 min), 500 ms; 77,000 s (21 h 23 min 20 s), 1 s; 385,000 s (4 days 10 h 56 min 40 s), 5 s; 550,000 s (6 days 8 h 46 min 40 s), 10 s; 990,000 s (11 days 11 h), 30 s; 4,620,000 s (53 days 11 h 20 min), 1 min; 23,100,000 s (267 days 8 h 40 min), 5 min; 33,000,000 s (381 days 22 h 40 min), 10 min; 59,400,000 s (687 days 12 h), 30 min; 198,000,000 s (2,291 days 16 h), 1 h; 356,400,000 s (4,125 days), 3 h; 712,800,000 s (8,250 days), 6 h; 1,900,800,000 s (22,000 days), 12 h; and 8,639,913,599.999 s (1 ms under 99,999 days), 1 day. Longer windows follow the same rule. With no `start` or no `end`, the window is that of the matching stored exemplars. A panel step that is a multiple of the width keeps each step's highest marker; another can lose it to a neighbouring step. The client's own steps are multiples: its rounded intervals, times any resolution factor. A minimum step set on the panel or data source is a multiple when the width divides it — every one of 1, 5, 10, 15, 30, 60, 120, 300 and 600 s is, on every window it is used for that was checked. With the minimum step set to `$__rate_interval`, the step is the larger of a rounded interval plus the scrape interval and four scrape intervals, a multiple on windows up to 21.4 h at a 1 s scrape interval, 4.46 days at 5 s or 15 s, 6.37 days at 10 s, 11.5 days at 30 s and 53.5 days at 60 s. A step's lower markers can differ from those the full set gives, because the client measures their spread over what it receives. At its default capacity the reference keeps only the 100,000 exemplars it ingested most recently, across all series (issue #501). **The answer is also bounded in bytes**, as the trace search's is (§4.2): a ceiling on each statement's result and a 256 MiB retention budget in the engine; past either it is `422 execution`, `exemplar answer exceeds the 268435456-byte budget — narrow the selector or the time range`.
@@ -1699,7 +1704,7 @@ An info names the months, as `whole bills counted: 2026-10, 2026-11, 2026-12 (op
 | In an answer | Labels |
 |---|---|
 | Without `sum by` | `provider`, `billing_account`, `sub_account`, `region`, `service_category`, `cloud_service`, `charge_category`, `resource_id` |
-| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type`, `sub_account_name`, `"focus:BillingAccountName"`, `"focus:ResourceName"`, `"focus:CommitmentDiscountName"`, `"focus:ChargeDescription"`, `"tag:<key>"`, `"tag_type:<key>"`, `"tag_state:<key>"` |
+| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type`, `sub_account_name`, `"focus:BillingAccountName"`, `"focus:ResourceName"`, `"focus:CommitmentDiscountName"`, `"focus:ChargeDescription"`, `"tag:<key>"`, `"tag_type:<key>"`, `"tag_state:<key>"`, and each tag by its plain label, as `team` |
 | When `sum by` names it, for `costql:invoice` only | `billing_month` |
 | Always | `currency`, `billing_currency`, `cost_basis`, `cost_origin`, `cost_kind` |
 
@@ -1718,7 +1723,7 @@ sum by ("tag:team") (sum_over_time(costql:effective[$__range]))
 | `(untagged)` | `empty` | GBP `5.00` |
 | `(untagged)` | `unknown` | GBP `60.00` |
 
-Untagged amounts stand in lines of their own, so the lines add up to the bill. `"tag:<key>"` brings `"tag_type:<key>"` and `"tag_state:<key>"` with it, and `sum without` takes all three away; either of the two can also be named alone.
+Untagged amounts stand in lines of their own, so every charge is in one of the lines. Each line is rounded by itself: what is shown can add up to a cent or so more or less than the bill. `"tag:<key>"` brings `"tag_type:<key>"` and `"tag_state:<key>"` with it, and `sum without` takes all three away; either of the two can also be named alone.
 
 | The bill has for the key `team` | `tag_state:team` | `tag_type:team` | `tag:team` in an answer |
 |---|---|---|---|
@@ -1735,12 +1740,42 @@ Untagged amounts stand in lines of their own, so the lines add up to the bill. `
 - An answer without an `(untagged)` line in a currency has no untagged amount for the filters, the cost name and the time asked. PulsusDB makes no such line up. An amount that cannot be given is in `cost.unknown`. The warnings name the gaps that PulsusDB knows of; without one, a charge can still be missing.
 - A tag and a name are shown as the bill has them. Keep people's names and addresses out of tags, and decide who may open the dashboards.
 
+**Tags as plain labels.** A dashboard has one filter for all its panels: `team="data"`. Metrics carry the label `team`, and a cost has it too, from the tag of that key:
+
+```promql
+sum by (team) (sum_over_time(costql:effective[$__range]))
+```
+
+| `team` | Value |
+|---|---|
+| `(untagged)` | GBP `85.00` |
+| `data` | GBP `120.00` |
+| `data` | USD `30.50` |
+| `pay` | GBP `180.00` |
+
+The plain label of a tag is its key in small letters, with `_` for every other character, as keys with dots and dashes become labels when metrics come over OTLP:
+
+| Key in the bill | Plain label |
+|---|---|
+| `team`, `Team`, `TEAM` | `team` |
+| `cost-center`, `Cost Center`, `cost_center` | `cost_center` |
+| `CostCenter` | `costcenter` |
+| `app.kubernetes.io/name` | `app_kubernetes_io_name` |
+| `Region`, `billing_month` | None: a label of a cost name comes first. `"tag:Region"` |
+| `123456789/env`, `_x` | None: it would not begin with a letter. `"tag:123456789/env"` |
+| A key with a letter such as `é` | None. `"tag:équipe"` |
+
+- **Each charge has a value.** One without a text has `(untagged)`: no tag, an empty one, a null, an object or a list, or a bill without tags. `"tag_state:team"` tells these apart.
+- **If a charge has several such keys**, the first by its bytes that has a text counts: `Team` before `team`.
+- **A filter holds as for a metric.** `{team!="pay"}` keeps the untagged, which `{"tag:team"!="pay"}` leaves out. `{team="(untagged)"}` asks for them alone. `{team=""}` matches nothing.
+- **A mistyped label is read as a tag**, since only the bills know which tags there are. `sum by (regoin) (…)` gives one line for each currency, `(untagged)`, and an info says `regoin is read as a tag; this answer has no value for it other than (untagged)`. `{job="api"}`, from a filter for the metrics beside it, gives an empty answer with the same info. The info tells of this answer: another filter can be why.
+
 **What is answered.** `sum_over_time` of a cost name over a range, by itself or in one `sum`, `sum by` or `sum without`. Everything else is refused, never answered in part:
 
 | Asked | HTTP | `errorType` | `error` |
 |---|---|---|---|
 | `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective, costql:list, costql:contracted, costql:invoice` |
-| `sum by (service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: service is not a label of a cost name; these are: …` |
+| `sum by (Service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: Service is not a label of a cost name; these are: … and each tag by its key in small letters, such as team or cost_center` |
 | `costql:effective` without a range | `400` | `bad_data` | `INVALID_CONTEXT: costql:effective is read over a range: sum_over_time(costql:effective[$__range])` |
 | A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter`; of `costql:invoice`, `… picks the bills; …` |
 | `costql:invoice` on `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: costql:invoice is not available over time on this server yet; ask for one figure, or sum by (billing_month)` |
@@ -1757,7 +1792,26 @@ Untagged amounts stand in lines of their own, so the lines add up to the bill. `
 
 A cost of which not everything could be read is never answered in part.
 
-The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. One of `costql:invoice` is at most three, with the bills that meet the range between them. With `X-Pulsus-Explain` they are the stages `cost_sources`, `cost_bills` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
+The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. One of `costql:invoice` is at most three, with the bills that meet the range between them. With `X-Pulsus-Explain` they are the stages `cost_sources`, `cost_bills` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Nobody can push a metric whose name begins with `costql:` (§1.1, §1.2).
+
+**What a dashboard lists.** For a tenant that has registered a source, the routes of §3.3 show the five cost names, their labels, the tags in use and their values. A new tenant's names appear within about a minute of its first source; a query works at once.
+
+| A dashboard asks | It is shown |
+|---|---|
+| `/label/__name__/values` | The cost names beside the metrics. With filters on labels, those names that have all of these labels, and any plain label can be a tag; no bill is read, so such a name can have no such charge |
+| `/labels?match[]={__name__="costql:effective"}` | Every label that the name can be grouped by, whether or not a charge has a value for it, and each tag once: by its plain label, or as `tag:<key>` if it has none. Where a tag has a plain label, `tag:<key>` is not listed and has values; so have `tag_type:<key>` and `tag_state:<key>` |
+| `/label/U__tag_3a_team/values` with the same `match[]` | The values of the charges that pass the filters. What a cost answers for a charge without the tag, `(untagged)`, is not listed; a tag whose own text is `(untagged)` is |
+| `/label/team/values` with the same `match[]` | The same, and `(untagged)` if a charge has no value for it. If no list of the request found another value, `(untagged)` is left out |
+| `/series?match[]=costql:effective` | The groups of charges that `costql:effective` has without `sum by` |
+| `/metadata` | What each name is, and how to ask it |
+
+- **A pattern means a cost name if it has the text `costql:`**, as `{__name__=~"costql:effective|up"}`; only in the list of names does it need no such text. So `{__name__=~".+"}` on `/labels` reads no bill.
+- **The time.** A list looks at the range, and at least at the 31 days before its end: bills come a day late, and a dashboard often shows the last hours. So what it offers can have no cost in the time shown. For `costql:invoice` it is the charges of every bill whose period meets that time. Without `start` and `end` all bills are read.
+- **A filter for the metrics beside it**, as `job="api"`, is read as a tag: as a rule it finds no charge, and is no error. Nor is a date in a filter, or a label that a cost name cannot have, as `Job`: these read no bill.
+- **How many.** More than `PULSUS_COST_MAX_SERIES` entries of the bills are cut, then `limit` cuts the whole; either gives the warning of §3.3, which a dashboard may not show. Type a part of a value to find the others.
+- **A request parameter that begins with `cost_`** is refused where a list reads bills, as in a query.
+- **Errors** are those of a query. A list says nothing of how far a source has reported: a value that is missing can still come with a later bill.
+- Each list is one statement to ClickHouse for a cost name, and names whose statements are the same share one.
 
 ### 3.10 What the clouds emitted: `carbonql:`
 
@@ -1859,7 +1913,7 @@ A warning names three accounts and then how many more there are, and none where 
 | The connection to ClickHouse breaks, also while rows arrive | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 | The database was built without CarbonQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CarbonQL` |
 
-Each query is at most two statements to ClickHouse: who has delivered what, then the figures. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
+Each query is at most two statements to ClickHouse: who has delivered what, then the figures. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). Nobody can push a metric whose name begins with `carbonql:` (§1.1, §1.2).
 
 ## 4. Traces query API
 
@@ -3289,7 +3343,7 @@ GET /api/v1/cost/imports/96706d82b78edc3e371f0c0057581a63-1
 {"state": "failed", "reason": "checks", "failures": [{"part": 1, "row_ordinal": 0, "column": "", "check": "format"}]}
 ```
 
-Both answers are cut short here. This file was no Parquet file; §11.5 has each `check`. The list shows the newest import alone: a failed bill of account A is not seen there once the bill of account B has come.
+Both answers are cut short here. This file was no Parquet file; §11.5 has each `check`. The list shows the newest import alone: a failed one is not seen there once a later import has come, be it the same bill, sent again and published, or the bill of another account.
 
 **Tell me when one fails.** Collect PulsusDB's log into PulsusDB, as the `service_name` `pulsusdb`, and make this the rule of an alert, in LogQL:
 
@@ -3297,7 +3351,7 @@ Both answers are cut short here. This file was no Parquet file; §11.5 has each 
 sum by (tenant, source_id, import_id) (count_over_time({service_name="pulsusdb"} |= "a bill has been checked" | logfmt | outcome="failed" | validate_only="false" [1d]))
 ```
 
-Any figure means that the bill has failed. It does not count bills: two requests at the same moment can both check one. A good bill that did not reach every server has a line `a try to publish a bill has ended` with `outcome="load_failed"`. An import that was never committed and has expired is in no line; its own answer says `expired`.
+Any figure means that the bill has failed. It does not count bills: two requests at the same moment can both check one. A good bill that did not reach every server has a line `a try to publish a bill has ended` with `outcome="load_failed"`. Of the log lines, only `a bill has been checked` has `validate_only`; this one and `the check of a bill ended without a verdict` have the other three fields. An import that was never committed and has expired is in no line; its own answer says `expired`.
 
 **Tell me when a source goes quiet.** Published within the last 7 days, and not within the last 26 hours:
 
