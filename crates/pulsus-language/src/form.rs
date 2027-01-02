@@ -10,7 +10,7 @@ use pulsus_promql::{
 };
 
 use crate::error::{Code, LanguageError};
-use crate::registry::{Label, Name, NamedLabel, Registry, Shown, Use};
+use crate::registry::{Name, NamedLabel, Registry, Shown, Use};
 
 /// What a request asks a language.
 #[derive(Debug, Clone, Copy)]
@@ -77,23 +77,45 @@ pub fn read<'a, Amount, Value>(
         KeptLabels::Only(names) => (names, false),
         KeptLabels::AllBut(names) => (names, true),
     };
-    for label in grouped {
-        places.check_grouping(label, without)?;
+    let grouped = grouped
+        .iter()
+        .map(|label| places.of_grouping(label, without))
+        .collect::<Result<Vec<_>, _>>()?;
+    let with_beside = |named: &NamedLabel<Value>| name.with_beside(named).collect::<Vec<_>>();
+    let grouped: Vec<_> = grouped.iter().flat_map(with_beside).collect();
+    let filtered = filters.iter().map(|(named, ..)| named);
+    let filtered: Vec<_> = filtered.flat_map(with_beside).collect();
+    let is_in = |labels: &[NamedLabel<Value>], named: &NamedLabel<Value>| {
+        labels.iter().any(|label| label.name == named.name)
+    };
+    let is_kept = |named: &NamedLabel<Value>| match kept {
+        _ if named.label.shown == Shown::Always => true,
+        KeptLabels::Nothing => false,
+        KeptLabels::Only(_) => is_in(&grouped, named),
+        KeptLabels::AllBut(_) => {
+            let is_offered = named.label.shown == Shown::Default || is_in(&filtered, named);
+            is_offered && !is_in(&grouped, named)
+        }
+    };
+    let mut labels: Vec<NamedLabel<Value>> = Vec::new();
+    for label in name.labels {
+        // A beginning stands for each label of it that the query names.
+        let of_row = match label.is_beginning() {
+            false => vec![label.named()],
+            true => {
+                let named = grouped.iter().chain(&filtered);
+                let of_row = named.filter(|named| named.label.name == label.name);
+                of_row.cloned().collect()
+            }
+        };
+        for named in of_row {
+            if is_kept(&named) && !is_in(&labels, &named) {
+                labels.push(named);
+            }
+        }
     }
-    let is_offered = |label: &Label<Value>| {
-        let mut filtered = filters.iter().map(|(filtered, ..)| &filtered.name);
-        !without || label.shown == Shown::Default || filtered.any(|name| name == label.name)
-    };
-    let is_kept = |label: &&Label<Value>| {
-        label.shown == Shown::Always || (kept.keeps(label.name) && is_offered(label))
-    };
     Ok(Form {
-        labels: name
-            .labels
-            .iter()
-            .filter(is_kept)
-            .map(Label::named)
-            .collect(),
+        labels,
         name,
         amount,
         selector,
@@ -250,14 +272,14 @@ impl<Amount, Value> Places<'_, Amount, Value> {
         }
     }
 
-    fn check_grouping(&self, name: &str, without: bool) -> Result<(), LanguageError> {
+    fn of_grouping(&self, name: &str, without: bool) -> Result<NamedLabel<Value>, LanguageError> {
         let named = self.label(name)?;
         let (operator, place) = match without {
             true => ("without", named.label.without),
             false => ("by", named.label.by),
         };
         match place {
-            Use::Yes => Ok(()),
+            Use::Yes => Ok(named),
             Use::Later => Err(self.later(&named)),
             Use::Never(code, why) => Err(LanguageError::new(
                 code,
@@ -340,7 +362,7 @@ mod tests {
     use pulsus_promql::plan::{DEFAULT_LOOKBACK_MS, PlanParams};
 
     use super::*;
-    use crate::registry::label;
+    use crate::registry::{Label, label};
 
     static LABELS: &[Label<&str>] = &[
         label("author", "author_id", Shown::Default),

@@ -27,8 +27,8 @@
 --
 -- A REPLICATION PATH NAMES ITS OWN TABLE. The paths are written out rather
 -- than derived, so a wrong one is a per-table error. Twenty-four tables, and
--- one per rollup level, take `/clickhouse/tables/{shard}/`, and nine, with
--- CostQL's seven sixteen, take `/clickhouse/tables/all/` (docs/architecture.md §3).
+-- one per rollup level, take `/clickhouse/tables/{shard}/`, and ten, with
+-- CostQL's seven seventeen, take `/clickhouse/tables/all/` (docs/architecture.md §3).
 -- `tests/schema_file.rs` holds the relation.
 --
 -- A STATEMENT ENDS AT A LINE ENDING IN A SEMICOLON, and no other character
@@ -1486,6 +1486,23 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level SETTINGS max_threads = 2, max_memory_usage = 4294967296, max_execution_time = 50,
 --@level --@cluster          skip_unavailable_shards = 0,
 --@level          max_insert_threads = 1, max_insert_block_size = 100000000, min_insert_block_size_rows = 100000000, min_insert_block_size_bytes = 10000000000;
+
+-- THE MASKING SECRETS. One for each tenant, for every language: with it a
+-- query puts a token in place of each mail address and phone number. It is
+-- claimed once, by the first source that the tenant registers, and then it
+-- stands for good, or each person would become a second one; so this table
+-- has no TTL, and its deduplication window outlives every row.
+CREATE TABLE IF NOT EXISTS {{db}}.masking_secrets{{on_cluster}}
+(
+    tenant_id LowCardinality(String),
+    secret String,
+    claim_id UInt128
+)
+--@single  ENGINE = MergeTree
+--@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/all/{{db}}.masking_secrets', '{replica}')
+ORDER BY tenant_id
+--@single  SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192, non_replicated_deduplication_window = 2000000000{{storage_policy_local}};
+--@cluster SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192, replicated_deduplication_window = 2000000000, replicated_deduplication_window_seconds = 3153600000{{storage_policy_local}};
 
 -- COSTQL AND CARBONQL (issues #1043, #1146). A line prefixed `--@cost `
 -- belongs to CostQL's tables: kept, the marker and the one space after it

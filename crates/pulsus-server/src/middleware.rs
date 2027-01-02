@@ -21,9 +21,18 @@ use pulsus_config::Config;
 use crate::serve::ServeError;
 
 /// Request/response tracing span for every route it wraps (applied
-/// globally in `app::build_router`, including 404s).
-pub(crate) fn trace_layer() -> TraceLayer<SharedClassifier<ServerErrorsAsFailures>> {
-    TraceLayer::new_for_http()
+/// globally in `app::build_router`, including 404s). Of the address it has
+/// the path alone: a query can hold what nobody else may read.
+pub(crate) fn trace_layer()
+-> TraceLayer<SharedClassifier<ServerErrorsAsFailures>, fn(&Request<Body>) -> tracing::Span> {
+    TraceLayer::new_for_http().make_span_with(|request| {
+        tracing::debug_span!(
+            "request",
+            method = %request.method(),
+            path = %request.uri().path(),
+            version = ?request.version(),
+        )
+    })
 }
 
 /// Gzip response level (issue #795): level 7 of 9, on the `zlib-rs` backend.

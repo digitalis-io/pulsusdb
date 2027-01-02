@@ -1,10 +1,28 @@
 //! Which columns of a bill can hold personal data.
 
 use super::registry::{COST, Source, Value};
+use super::tags::{self, TagPart};
 
 /// Each text of these is masked, whatever reads it; those that no label
 /// reads yet stand here too.
-pub const MASKED: &[&str] = &[];
+pub const MASKED: &[&str] = &[
+    "AllocatedMethodId",
+    "AllocatedResourceName",
+    "AllocatedTags",
+    "BillingAccountName",
+    "CapacityReservationId",
+    "ChargeDescription",
+    "CommitmentDiscountName",
+    "CredentialId",
+    "InvoiceDetailId",
+    "InvoiceId",
+    "PrincipalId",
+    "PublisherName",
+    "RequesterDetails",
+    "ResourceName",
+    "SubAccountName",
+    "Tags",
+];
 
 pub fn is_masked(column: &str) -> bool {
     MASKED.contains(&column)
@@ -14,6 +32,7 @@ pub fn is_masked(column: &str) -> bool {
 pub fn hides(label: &str) -> bool {
     COST.hides(label, |value: &Value| match value.source {
         Source::Column(column) => is_masked(column),
+        Source::Tag(TagPart::Value) => is_masked(tags::COLUMN),
         _ => false,
     })
 }

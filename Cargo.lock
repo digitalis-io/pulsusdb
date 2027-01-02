@@ -2116,6 +2116,7 @@ name = "pulsus-config"
 version = "0.0.0"
 dependencies = [
  "chrono-tz",
+ "pulsus-model",
  "regex",
  "serde",
  "serde_norway",

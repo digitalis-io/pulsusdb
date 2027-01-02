@@ -12,19 +12,38 @@ pub const NO_SECRET: i32 = 395;
 pub struct ShownTenants(pub Vec<String>);
 
 impl ShownTenants {
-    pub fn has(&self, _tenant: &str) -> bool {
-        false
+    /// Whether `tenant` is one. `*` is every tenant.
+    pub fn has(&self, tenant: &str) -> bool {
+        self.0.iter().any(|shown| shown == "*" || shown == tenant)
     }
 }
 
-/// The part of a statement that gives it the function `mask`.
-pub fn mask(_database: &str) -> String {
-    String::new()
+/// A mail address, or a phone number with its `+`, as a text of SQL.
+const PERSONAL: &str = concat!(
+    r"'(?:[A-Za-z0-9._%+\'-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)",
+    r"|(?:\\+[0-9](?:[ .()-]{0,2}[0-9]){7,14}(?:@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)?)'"
+);
+
+/// A text without `@` and `+` has nothing that matches. No row is an error:
+/// without a secret a token could be made by anyone.
+const MASK: &str = "\
+(SELECT substring(any(secret), 1 + throwIf(count() = 0, 'no masking secret')) FROM {database}.masking_secrets WHERE tenant_id = {tenant:String}) AS masking_secret,
+                 text -> if(position(text, '@') = 0 AND position(text, '+') = 0, text, arrayStringConcat(arrayMap(
+                     (before, found) -> concat(before, if(found = '', '', concat('[masked:', substring(hex(SHA256(concat(masking_secret, found))), 1, 16), ']'))),
+                     splitByRegexp({personal}, text), arrayPushBack(extractAll(text, concat('(', {personal}, ')')), '')))) AS mask";
+
+/// The part of a statement over `database` that gives it the function
+/// `mask`: of a text, with a token in place of each thing that is personal.
+/// The statement has the parameter `tenant`.
+pub fn mask(database: &str) -> String {
+    MASK.replace("{database}", database)
+        .replace("{personal}", PERSONAL)
 }
 
 /// The server that is asked does not have the tenant's secret.
 pub fn no_secret() -> LanguageError {
-    LanguageError::new(Code::SourceUnavailable, "")
+    let text = "the masking secret cannot be read now; send it again";
+    LanguageError::new(Code::SourceUnavailable, text)
 }
 
 #[cfg(test)]

@@ -56,6 +56,7 @@ use axum::http::{HeaderValue, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 use pulsus_clickhouse::request_record::{self, Decision, Notes, RequestRecord};
+use pulsus_read::languages;
 
 use crate::app::AppState;
 
@@ -659,12 +660,13 @@ static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| {
 ///
 /// The query is read as text and string literals (`"…"` and `'…'` with
 /// backslash escapes, `` `…` `` raw, an unclosed one running to the end).
-/// A literal right after a [`NAMED`] comparison is replaced whole by
-/// `"<redacted>"`. Every other literal's content, and the text between
+/// A literal right after a [`NAMED`] comparison, or compared with a label
+/// whose values a language hides, is replaced whole by `"<redacted>"`. Every other literal's content, and the text between
 /// literals, is masked by [`RULES`] and [`CARD`].
 fn redact(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
     let mut rest = query;
+    let mut literal_before = "";
     loop {
         let next = rest.find(['"', '\'', '`']);
         // Outside a literal, a Digest parameter list runs to the end of its
@@ -684,11 +686,13 @@ fn redact(query: &str) -> String {
         let (text, from) = rest.split_at(start);
         let (end, closed) = literal_end(from);
         out.push_str(&mask(text));
-        if NAMED.is_match(text) {
+        let inner = &from[1..if closed { end - 1 } else { end }];
+        let is_hidden = compared_label(text, literal_before).is_some_and(languages::hide);
+        literal_before = inner;
+        if is_hidden || NAMED.is_match(text) {
             out.push_str("\"<redacted>\"");
         } else {
             let quote = &from[..1];
-            let inner = &from[1..if closed { end - 1 } else { end }];
             out.push_str(quote);
             out.push_str(&mask(inner));
             if closed {
@@ -699,6 +703,23 @@ fn redact(query: &str) -> String {
     }
     out.push_str(&mask(rest));
     out
+}
+
+/// The label that a literal is compared with, when a comparison stands
+/// before it: `text` is what is between this literal and `literal_before`,
+/// which is the label if it is quoted.
+fn compared_label<'a>(text: &'a str, literal_before: &'a str) -> Option<&'a str> {
+    let text = text.trim_end();
+    let mut operators = ["=~", "!~", "!=", "="].into_iter();
+    let before = operators.find_map(|operator| text.strip_suffix(operator))?;
+    let before = before.trim_end();
+    let of_label = |letter: char| letter.is_ascii_alphanumeric() || letter == '_';
+    let label = &before[before.trim_end_matches(of_label).len()..];
+    match label {
+        "" if before.is_empty() => Some(literal_before),
+        "" => None,
+        label => Some(label),
+    }
 }
 
 /// The length of the string literal `from` starts, its closing quote

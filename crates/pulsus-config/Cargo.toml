@@ -13,6 +13,7 @@ publish = false
 # as `pulsus-read`, which consumes the resolved zone — the two must agree on
 # the bundled tzdata for a configured name to resolve identically.
 chrono-tz = "0.10"
+pulsus-model = { path = "../pulsus-model" }
 serde.workspace = true
 serde_norway.workspace = true
 thiserror.workspace = true

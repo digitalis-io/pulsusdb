@@ -17,6 +17,7 @@ use pulsus_delivery::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBE
 use pulsus_delivery::kind::{DataKind, SourceManifest, SourceRegistration};
 use pulsus_delivery::publications::{SourcePublication, source_publications};
 use pulsus_delivery::register::{self, Registered};
+use pulsus_delivery::secrets::claim_secret;
 use pulsus_delivery::sources::{self, ListedSource, ManifestRow, SOURCE_ID_RULE, SourceRow};
 
 use crate::app::AppState;
@@ -38,6 +39,8 @@ pub(crate) async fn register<Kind: DataKind>(
         claim_id: claim::new_claim_id()?,
     };
     let Storage { client, tables } = storage::<Kind>(&state).await?;
+    // A tenant with a source has the secret that masks its data.
+    claim_secret(&client, &tables, &sent.tenant_id).await?;
     let standing = claim::claim(&client, &tables, sent.clone()).await?;
     let registered = register::register_source(&sent, &standing)?;
     let (Standing::Ours(row) | Standing::Theirs(row)) = standing;

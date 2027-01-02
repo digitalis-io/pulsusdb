@@ -66,7 +66,7 @@ pub struct Label<Value: 'static> {
 }
 
 /// A label as a query names it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NamedLabel<Value: 'static> {
     pub label: &'static Label<Value>,
     pub name: String,
@@ -86,11 +86,38 @@ pub const fn label<Value>(name: &'static str, value: Value, shown: Shown) -> Lab
 }
 
 impl<Value> Label<Value> {
+    pub(crate) fn is_beginning(&self) -> bool {
+        self.name.ends_with(':')
+    }
+
+    /// Whether a query means it by `name`. A beginning alone is no label.
+    fn is_named(&self, name: &str) -> bool {
+        match name.strip_prefix(self.name) {
+            Some(key) => key.is_empty() != self.is_beginning(),
+            None => false,
+        }
+    }
+
+    /// As a refusal lists it.
+    fn listed(&self) -> String {
+        let key = if self.is_beginning() { "<key>" } else { "" };
+        format!("{}{key}", self.name)
+    }
+
     /// By the name of its row, for one that is not a beginning.
     pub fn named(&'static self) -> NamedLabel<Value> {
         NamedLabel {
             label: self,
             name: self.name.to_owned(),
+        }
+    }
+}
+
+impl<Value> Clone for NamedLabel<Value> {
+    fn clone(&self) -> Self {
+        NamedLabel {
+            label: self.label,
+            name: self.name.clone(),
         }
     }
 }
@@ -111,8 +138,9 @@ impl<Amount, Value> Registry<Amount, Value> {
     }
 
     /// Whether `label` names one of these labels whose value `is_hidden`.
-    pub fn hides(&self, _label: &str, _is_hidden: impl Fn(&Value) -> bool) -> bool {
-        false
+    pub fn hides(&self, label: &str, is_hidden: impl Fn(&Value) -> bool) -> bool {
+        let named = self.names.iter().find_map(|name| name.label(label));
+        named.is_some_and(|named| is_hidden(&named.label.value))
     }
 
     /// The names that are answered, as a refusal lists them.
@@ -124,13 +152,26 @@ impl<Amount, Value> Registry<Amount, Value> {
 
 impl<Amount, Value> Name<Amount, Value> {
     pub fn label(&self, name: &str) -> Option<NamedLabel<Value>> {
-        let label = self.labels.iter().find(|label| label.name == name)?;
-        Some(label.named())
+        let label = self.labels.iter().find(|label| label.is_named(name))?;
+        Some(NamedLabel {
+            label,
+            name: name.to_owned(),
+        })
+    }
+
+    /// `named`, and the labels that come along with it.
+    pub(crate) fn with_beside(
+        &self,
+        named: &NamedLabel<Value>,
+    ) -> impl Iterator<Item = NamedLabel<Value>> {
+        let beside = named.label.beside.iter();
+        let beside = beside.filter_map(|begins| self.label(&format!("{begins}{}", named.key())));
+        std::iter::once(named.clone()).chain(beside)
     }
 
     /// Its labels, as a refusal lists them.
     pub(crate) fn label_list(&self) -> String {
         let here = self.labels.iter().filter(|label| label.by != Use::Later);
-        here.map(|label| label.name).collect::<Vec<_>>().join(", ")
+        here.map(Label::listed).collect::<Vec<_>>().join(", ")
     }
 }

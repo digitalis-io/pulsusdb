@@ -2,7 +2,8 @@
 //! `masking_secrets` holds it: claimed once, and then it never changes.
 
 use clickhouse::Row;
-use pulsus_catalogue::claim::{CatalogueRow, ClaimError, KeyColumn, TENANT};
+use pulsus_catalogue::claim::{self, CatalogueRow, CatalogueTables, ClaimError, KeyColumn, TENANT};
+use pulsus_clickhouse::ChClient;
 use serde::{Deserialize, Serialize};
 
 /// It is no `Debug`, so that no log can have the secret.
@@ -35,16 +36,42 @@ impl CatalogueRow for SecretRow {
             ..self
         }
     }
+
+    /// One for all languages: a person has the same token in each.
+    fn table(_: &CatalogueTables) -> String {
+        Self::TABLE.to_owned()
+    }
+
+    /// A tenant can have no name, and an empty token keeps nothing apart.
+    fn token(&self) -> String {
+        format!("masking_secret/{}", self.tenant_id)
+    }
 }
 
-/// A secret for a tenant that has none.
+/// A secret for a tenant that has none: 32 random bytes, as hex digits.
 pub fn new_secret() -> Result<String, ClaimError> {
-    Ok(String::new())
+    let half = claim::new_claim_id;
+    Ok(format!("{:032x}{:032x}", half()?, half()?))
+}
+
+/// Gives `tenant` a secret unless it has one.
+pub async fn claim_secret(
+    client: &ChClient,
+    tables: &CatalogueTables,
+    tenant: &str,
+) -> Result<(), ClaimError> {
+    let row = SecretRow {
+        tenant_id: tenant.to_owned(),
+        secret: new_secret()?,
+        claim_id: claim::new_claim_id()?,
+    };
+    claim::claim(client, tables, row).await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use pulsus_catalogue::claim::{CatalogueTables, standing_statement};
+    use pulsus_catalogue::claim::standing_statement;
 
     use super::*;
 

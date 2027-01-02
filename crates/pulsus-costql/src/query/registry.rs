@@ -6,7 +6,7 @@ use pulsus_language::registry::{self, Registry, Shown, Use, label};
 
 use crate::catalogue::DateBasis;
 use crate::coverage::Tells;
-use crate::query::tags::TagPart;
+use crate::query::tags::{self, TagPart};
 
 /// What is read for a cost name.
 #[derive(Debug, PartialEq, Eq)]
@@ -142,6 +142,11 @@ const fn of_column(name: &'static str, column: &'static str, shown: Shown) -> La
     label(name, value(Source::Column(column)), shown)
 }
 
+/// What a tag is, whose key follows the name.
+const fn of_tag(name: &'static str, part: TagPart) -> Label {
+    label(name, value(Source::Tag(part)), Shown::Named)
+}
+
 const fn of_sources(name: &'static str, column: &'static str, tells: Tells) -> Label {
     let value = Value {
         source: Source::Column(column),
@@ -184,11 +189,12 @@ static LABELS_OF_BILLS: &[Label] = &labels(Label {
 
 const BILLING_MONTH: Label = date("billing_month", Source::BillMonth);
 
-const fn labels(billing_month: Label) -> [Label; 29] {
+const fn labels(billing_month: Label) -> [Label; 37] {
     [
         of_sources("provider", "ServiceProviderName", Tells::Providers),
         of_sources("billing_account", "BillingAccountId", Tells::Accounts),
         of_column("sub_account", "SubAccountId", Shown::Default),
+        of_column("sub_account_name", "SubAccountName", Shown::Named),
         of_column("region", "RegionId", Shown::Default),
         of_column("service_category", "ServiceCategory", Shown::Default),
         of_column("cloud_service", "ServiceName", Shown::Default),
@@ -217,6 +223,24 @@ const fn labels(billing_month: Label) -> [Label; 29] {
             "CommitmentDiscountType",
             Shown::Named,
         ),
+        Label {
+            beside: &["tag_type:", "tag_state:"],
+            ..of_tag("tag:", TagPart::Value)
+        },
+        of_tag("tag_type:", TagPart::Type),
+        of_tag("tag_state:", TagPart::State),
+        of_column(
+            "focus:BillingAccountName",
+            "BillingAccountName",
+            Shown::Named,
+        ),
+        of_column("focus:ResourceName", "ResourceName", Shown::Named),
+        of_column(
+            "focus:CommitmentDiscountName",
+            "CommitmentDiscountName",
+            Shown::Named,
+        ),
+        of_column("focus:ChargeDescription", "ChargeDescription", Shown::Named),
         of_currency("currency", "BillingCurrency"),
         of_currency("billing_currency", "BillingCurrency"),
         of_all_lines("cost_basis", Source::Basis),
@@ -233,6 +257,17 @@ const fn labels(billing_month: Label) -> [Label; 29] {
 /// Amounts that differ in `label` are in different currencies.
 pub fn is_currency(label: &Label) -> bool {
     matches!(label.without, Use::Never(Code::CurrencyMismatch, _))
+}
+
+impl Source {
+    /// The column that it reads, if it is the one of a label alone.
+    pub fn column(self) -> Option<&'static str> {
+        match self {
+            Source::Column(column) => Some(column),
+            Source::Tag(_) => Some(tags::COLUMN),
+            Source::Basis | Source::Fixed(_) | Source::BillMonth | Source::Date => None,
+        }
+    }
 }
 
 impl Value {

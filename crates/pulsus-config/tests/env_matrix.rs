@@ -854,6 +854,7 @@ const NO_LITERAL_DEFAULT: &[(&str, &str)] = &[
     ("PULSUS_PEER_LISTEN", "this server's `PULSUS_PEERS` entry"),
     ("PULSUS_PEER_SELF", "unset"),
     ("PULSUS_PEER_TLS_CA_FILE", "unset"),
+    ("PULSUS_SHOW_PERSONAL_DATA", "empty"),
     ("PULSUS_STORAGE_POLICY", "unset"),
     ("PULSUS_TLS_CERT", "unset"),
     ("PULSUS_TLS_KEY", "unset"),

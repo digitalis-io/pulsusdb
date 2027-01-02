@@ -159,6 +159,12 @@ pub trait CatalogueRow: ChRow {
     /// The row that stands under this row's key.
     fn with_standing(self, standing: Self::Standing, claim_id: u128) -> Self;
 
+    /// Its table's whole name: the same in every language for one that is not
+    /// a language's own.
+    fn table(tables: &CatalogueTables) -> String {
+        tables.table(Self::TABLE)
+    }
+
     /// What names the key in an insert's deduplication token. No value of a
     /// key can hold a `/`.
     fn token(&self) -> String {
@@ -239,7 +245,7 @@ pub async fn store<Row: CatalogueRow>(
         .set("deduplicate_insert", "enable")
         .set("insert_deduplication_token", row.token());
     let rows = [row];
-    let table = tables.table(Row::TABLE);
+    let table = Row::table(tables);
     let insert = client.insert_block_with(&table, &rows, &settings);
     let is_accepted = match tokio::time::timeout(WAIT, insert).await {
         Ok(Ok(())) => true,
@@ -348,7 +354,7 @@ pub fn standing_statement<Row: CatalogueRow>(
     tables: &CatalogueTables,
     key: &[String],
 ) -> Statement {
-    let table = tables.table(Row::TABLE);
+    let table = Row::table(tables);
     let named = Row::KEY
         .iter()
         .map(|key| format!("{} = {{{}:{}}}", key.column, key.parameter, key.kind))

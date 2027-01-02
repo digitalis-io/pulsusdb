@@ -36,9 +36,10 @@ use pulsus_delivery::kind::DataKind;
 use pulsus_language::answer::{Answer, Series};
 use pulsus_language::error::{LanguageError, is_not_readable};
 use pulsus_language::form;
-use pulsus_language::privacy::ShownTenants;
+use pulsus_language::privacy::{NO_SECRET, ShownTenants, no_secret};
 use pulsus_language::statement::Statement;
 use question::Question;
+use tags::TagPart;
 
 use crate::catalogue::DateBasis;
 use crate::coverage::{InScope, Limits, ReportedRow, Side, Source, SourceFilter, Tells};
@@ -84,12 +85,18 @@ impl BillTables {
         }
     }
 
+    /// Whether this tenant's personal data is shown as it was delivered.
+    fn shows(&self, tenant: &str) -> bool {
+        self.shown_tenants.has(tenant)
+    }
+
     /// What an error of ClickHouse means for any statement of a query; `None`
     /// for one that every query is answered alike.
     pub fn refusal(&self, code: i32) -> Option<LanguageError> {
         match code {
             UNKNOWN_TABLE => Some(not_built()),
             TOO_MANY_ROWS => Some(too_many_rows(self.most_rows_read)),
+            NO_SECRET => Some(no_secret()),
             _ if is_not_readable(code) => Some(not_readable()),
             _ => None,
         }
@@ -410,6 +417,14 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
     let currency = of_lines()
         .find(|(named, _)| registry::is_currency(named.label))
         .map_or("", |(_, value)| value);
+    // One that the query leaves out is that of a tag with a text.
+    let state_of = |key: &str| {
+        let is_it = |named: &registry::NamedLabel| {
+            named.label.value.source == registry::Source::Tag(TagPart::State) && named.key() == key
+        };
+        let found = of_lines().find(|(named, _)| is_it(named));
+        found.map_or("value", |(_, state)| state)
+    };
     let stamps = &question.grid.stamps;
     points.sort_unstable_by_key(|(number, _)| *number);
     let first_lacking = first_lacking.and_then(|number| stamps.of_window(number).next());
@@ -424,7 +439,13 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
         .iter()
         .filter_map(|label| Some((label.name, label.value.fixed(question.amount)?)));
     let mut shown: Vec<(String, String)> = of_lines()
-        .map(|(named, value)| (&named.name[..], value.as_str()))
+        .map(|(named, value)| {
+            let value = match named.label.value.source {
+                registry::Source::Tag(TagPart::Value) => tags::shown(value, state_of(named.key())),
+                _ => value,
+            };
+            (&named.name[..], value)
+        })
         .chain(fixed)
         .filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| (name.to_owned(), value.to_owned()))

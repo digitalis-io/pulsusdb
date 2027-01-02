@@ -95,11 +95,11 @@ fn the_single_node_render_is_the_whole_inventory_with_every_token_resolved() {
 #[test]
 fn the_clustered_render_adds_the_wrappers_and_keeps_the_server_macros() {
     let stmts = rendered_statements(&clustered());
-    assert_eq!(stmts.len(), 100, "statement count");
+    assert_eq!(stmts.len(), 101, "statement count");
     assert_eq!(
         starting_with(&stmts, "CREATE TABLE"),
-        65,
-        "39 tables + 26 wrappers"
+        66,
+        "40 tables + 26 wrappers"
     );
     assert_eq!(starting_with(&stmts, "CREATE MATERIALIZED VIEW"), 34);
 
@@ -110,23 +110,23 @@ fn the_clustered_render_adds_the_wrappers_and_keeps_the_server_macros() {
     );
     assert_eq!(
         text.matches("ON CLUSTER 'prod'").count(),
-        100,
+        101,
         "every statement carries ON CLUSTER"
     );
 
     // `{shard}` and `{replica}` are the server's own macros and must arrive
-    // literally. 28 tables take a per-shard replica set and 9 take the
-    // cluster-wide one, so 37 paths name `{replica}` and 28 name `{shard}`.
+    // literally. 28 tables take a per-shard replica set and 10 take the
+    // cluster-wide one, so 38 paths name `{replica}` and 28 name `{shard}`.
     // The four default rollup levels are four of the per-shard replica sets.
     assert_eq!(
         text.matches("{shard}").count(),
         28,
         "per-shard replica sets"
     );
-    assert_eq!(text.matches("{replica}").count(), 37, "replicated tables");
+    assert_eq!(text.matches("{replica}").count(), 38, "replicated tables");
     assert_eq!(
         text.matches("/clickhouse/tables/all/").count(),
-        9,
+        10,
         "cluster-wide replica sets"
     );
     assert!(
@@ -188,7 +188,7 @@ fn every_replication_path_names_the_table_of_its_own_create() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 53, "every replicated table's path was checked");
+    assert_eq!(checked, 54, "every replicated table's path was checked");
 }
 
 /// The splitter the script relies on: a statement ends at a line whose last
@@ -422,7 +422,7 @@ fn the_storage_policy_renders_into_every_table_and_no_wrapper_or_view() {
             );
         }
     }
-    assert_eq!(on_tables, 39);
+    assert_eq!(on_tables, 40);
 
     assert!(
         !rendered(&clustered()).contains("storage_policy"),
@@ -1084,8 +1084,8 @@ fn the_wrapper_sentences_name_every_table_without_a_routing_sibling() {
     let no_wrapper = tables_without_a_wrapper();
     assert_eq!(
         no_wrapper.len(),
-        27,
-        "the label values, `service_edges`, 23 cluster-wide ones and the \
+        28,
+        "the label values, `service_edges`, 24 cluster-wide ones and the \
          two rollup stages: {no_wrapper:?}"
     );
     let all = tables();
@@ -1497,7 +1497,7 @@ fn the_citing_clustering_passages_name_the_section_holding_the_list() {
         15 => "fifteen",
         19 => "nineteen",
         20 => "twenty",
-        27 => "twenty-seven",
+        28 => "twenty-eight",
         n => panic!("spell {n} out here before the count can be cited"),
     };
     let cites = |name: &str, line: &str, before: &str, after: &str| {
@@ -2940,6 +2940,7 @@ const EXPIRY: &[(&str, Option<&str>, bool, Option<u32>)] = &[
         true,
         None,
     ),
+    ("masking_secrets", None, false, None),
     ("profile_settings", None, false, None),
     (
         "profile_stacks",
@@ -4028,21 +4029,22 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // which gives the first rollup level its last-sample rows, and with
     // issue #913 part 3, which gives `metric_samples` 2,048-row granules,
     // and with issue #913 part 4, which puts `if(kind = 2,
-    // intDiv(received_ms, 60000), 0)` in `metric_landing`'s key.
+    // intDiv(received_ms, 60000), 0)` in `metric_landing`'s key, and with
+    // the table `masking_secrets`.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "e61a2f0812622379889f3687f3320512f01fe34221119bd5fe672fa00e3a2b9d",
+            "67358be1952ac947a7e3acbeb669fdc7571c03d3b0d737b56d94e56e47bec6e8",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "e68d135c45414078b09f1d34cb7b4a1af539a4ddc250b5791ced5ed4f7432492",
+            "e99b5218a4f5fe652c7eab2e59ce3d2b1bd030157b2ee6b6393a70aba4bd6bdc",
         ),
         (
             "clustered with a storage policy",
@@ -4052,7 +4054,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "ef00e8e0fe6f56fe7abd372a751de7a6e555e5dc4304eadb876f159df3c55f12",
+            "3c37693bcba3e743da1bba7073d2113eb49e7bac2fe2b399bdce7f098f8fdaef",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {
@@ -4310,11 +4312,12 @@ const TRACES_FAMILY: [&str; 5] = [
     "service_edges",
 ];
 const PROFILES_FAMILY: [&str; 2] = ["profile_samples", "profile_entries"];
-/// The twenty-two tables that never move (docs/configuration.md §7).
-const NEVER_MOVE: [&str; 22] = [
+/// The twenty-three tables that never move (docs/configuration.md §7).
+const NEVER_MOVE: [&str; 23] = [
     "log_landing",
     "log_streams",
     "log_streams_idx",
+    "masking_secrets",
     "metric_labels",
     "metric_label_index",
     "metric_label_values",
@@ -4356,7 +4359,7 @@ fn move_line(table: &str, days: u32) -> String {
 /// `storage_policy = 'tiered'`.
 fn assert_tiering(what: &str, ctx: &RenderCtx, moving: &[(&str, u32)]) {
     let tables = local_tables(ctx);
-    assert_eq!(tables.len(), 39, "{what}: thirty-nine tables");
+    assert_eq!(tables.len(), 40, "{what}: forty tables");
     for name in NEVER_MOVE {
         assert!(tables.contains_key(name), "{what}: {name} is rendered");
     }
@@ -7337,9 +7340,7 @@ claim_id UInt128
 )
 ENGINE = {engine}
 ORDER BY tenant_id
-SETTINGS
-{window}
-old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192;";
+SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, index_granularity = 8192, {window};";
     let trimmed = |statement: &str| {
         let lines: Vec<&str> = statement.lines().map(str::trim).collect();
         lines.join("\n")
@@ -7349,14 +7350,14 @@ old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_comp
             single(),
             "",
             "MergeTree",
-            "non_replicated_deduplication_window = 2000000000,",
+            "non_replicated_deduplication_window = 2000000000",
         ),
         (
             clustered(),
             " ON CLUSTER 'prod'",
             "ReplicatedMergeTree('/clickhouse/tables/all/pulsus.masking_secrets', '{replica}')",
             "replicated_deduplication_window = 2000000000, \
-             replicated_deduplication_window_seconds = 3153600000,",
+             replicated_deduplication_window_seconds = 3153600000",
         ),
     ] {
         let expected = TABLE
@@ -7494,10 +7495,10 @@ fn cost_tables_need_both_settings() {
         ..clustered()
     };
     let text = rendered(&clustered_with_policy);
-    assert_eq!(text.matches("/clickhouse/tables/all/").count(), 16);
+    assert_eq!(text.matches("/clickhouse/tables/all/").count(), 17);
     assert_eq!(
         text.matches("storage_policy = 'hot_cold'").count(),
-        47,
+        48,
         "every table carries the storage policy"
     );
 }

@@ -1014,6 +1014,15 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
         ));
     }
     positive_u64("reader.cost_max_rows_read", cfg.reader.cost_max_rows_read)?;
+    for tenant in &cfg.reader.show_personal_data {
+        if tenant != "*" && !pulsus_model::is_identifier(tenant.as_bytes()) {
+            return Err(value_err(
+                "reader.show_personal_data",
+                &format!("entry {tenant:?}"),
+                "tenants, each 1 to 150 letters, digits, '_', '.' or '-', or * for every one",
+            ));
+        }
+    }
     positive_u64(
         "reader.promql_max_metric_fanout",
         cfg.reader.promql_max_metric_fanout,
