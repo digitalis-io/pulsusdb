@@ -18,9 +18,8 @@ mod live_db;
 #[path = "support/lossy_proxy.rs"]
 mod lossy_proxy;
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pulsus_clickhouse::ChClient;
 use pulsus_costql::focus::Version;
@@ -28,8 +27,8 @@ use serde_json::{Value, json};
 
 use costql::bill_lines::{BillLines, CHARGED, DECEMBER, Written};
 use costql::{
-    AGENT_ELEMENTS, Server, Statements, call, envelope, import_of, manifest, manifest_path, run,
-    source, texts, view, with, with_active,
+    AGENT_ELEMENTS, Logged, Server, Statements, call, envelope, import_of, manifest, manifest_path,
+    run, source, texts, view, with, with_active,
 };
 use costql_bills::{
     Bill, Books, DAY, IN_DECEMBER, IN_NOVEMBER, OCTOBER, Reports, at, epochs_of, now_ms, pounds,
@@ -116,7 +115,7 @@ async fn a_bill_is_published() {
         server.with_sequence(tenant, "gcp-main", REVISION);
     }
     server.with_sequence("t1", "gcp-two", REVISION);
-    let none = json!({"import_state": "none", "last_publication_at": null});
+    let none = json!({"import_state": "none", "import_id": null, "last_publication_at": null});
     assert_eq!(health(&server, "t1", "gcp-main"), none);
 
     let other_scope = Bill::of_pounds(&["1000"]);
@@ -130,7 +129,7 @@ async fn a_bill_is_published() {
     assert_eq!(state_of(&server.ended("t1", &import)), "published");
     let of_two = health(&server, "t1", "gcp-two");
     let of_t2 = Bill::of_pounds(&["7"]);
-    of_t2.publish(&server, "t2", &of_t2.delivery("revision-1", &[1]));
+    let import_of_t2 = of_t2.publish(&server, "t2", &of_t2.delivery("revision-1", &[1]));
 
     let all_are = async |ctx: &str, expected: [[String; 2]; 3]| {
         assert_eq!(reports.by_month(port, "t1").await, expected, "{ctx}");
@@ -169,7 +168,8 @@ async fn a_bill_is_published() {
         sent.of(server.sources("t1"), 200, 3, "the list");
         let at = last_published_at(&client, "t1", "gcp-main").await;
         let health = health(&server, "t1", "gcp-main");
-        let expected = json!({"import_state": "published", "last_publication_at": at});
+        let expected =
+            json!({"import_state": "published", "import_id": import, "last_publication_at": at});
         assert_eq!(health, expected);
         assert_eq!(at.len(), 24, "{at}");
         all_are(&active, november(total)).await;
@@ -274,6 +274,29 @@ async fn a_bill_is_published() {
         all_are(&format!("revision {revision}"), expected).await;
     }
     sent.assert_sent(&client, database.name()).await;
+
+    // Which bill has failed, also once another was only checked.
+    let at = last_published_at(&client, "t1", "gcp-main").await;
+    let of_version_2 = json!({"mapping_version": 2});
+    let body = with(&first.delivery("cut-short", &[9]), of_version_2);
+    let failed = cut_short(&first).send(&server, "t1", &body);
+    assert_eq!(server.commit("t1", &failed).status, 202);
+    assert_eq!(state_of(&server.ended("t1", &failed)), "failed");
+    let listed = health(&server, "t1", "gcp-main");
+    let expected =
+        json!({"import_state": "failed", "import_id": failed, "last_publication_at": at});
+    assert_eq!(listed, expected);
+    let named = listed["import_id"].as_str().expect("an import's ID");
+    let shown: Value = serde_json::from_str(&server.import("t1", named).body).expect("JSON");
+    let fault = json!({"part": 1, "row_ordinal": 0, "column": "", "check": "format"});
+    assert_eq!(shown["failures"], json!([fault]));
+    let body = with(&first.delivery("a-trial", &[10]), only_checked(2));
+    let trial = first.send(&server, "t1", &body);
+    assert_eq!(server.commit("t1", &trial).status, 202);
+    assert_eq!(state_of(&server.checked("t1", &trial)), "validated");
+    assert_eq!(health(&server, "t1", "gcp-main"), expected);
+    let of_t2 = health(&server, "t2", "gcp-main");
+    assert_eq!(of_t2["import_id"], json!(import_of_t2));
 }
 
 /// The manifests of the cost agent's form: the version, a time, a count.
@@ -765,15 +788,6 @@ async fn a_publication_is_cut_off() {
     assert_eq!(reports.billed("t2", IN_NOVEMBER).await, "GBP 7 1");
 }
 
-/// A line of a log without its colours.
-fn plain(line: &str) -> String {
-    let mut line = line.to_owned();
-    for code in ["\u{1b}[0m", "\u{1b}[2m", "\u{1b}[3m", "\u{1b}[32m"] {
-        line = line.replace(code, "");
-    }
-    line
-}
-
 /// T9. X stands behind the proxy, Y does not.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_bills_at_once() {
@@ -786,25 +800,23 @@ async fn two_bills_at_once() {
         .await;
     let client = client(&database).await;
     let proxy = LossyProxy::before(clickhouse_address());
-    let log_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("costql-publish-{}.log", std::process::id()));
-    let log = std::fs::File::create(&log_path).expect("the log");
-    let address = proxy.address.to_string();
-    let server_x = Server::spawn_logging_to(
-        port_x,
-        &[
-            ("CLICKHOUSE_SERVERS", address.as_str()),
+    let (address, direct) = (proxy.address.to_string(), clickhouse_address());
+    let logged = |port, address: &str| {
+        let env = [
+            ("CLICKHOUSE_SERVERS", address),
             ("CLICKHOUSE_DB", database.name()),
-        ],
-        log.into(),
-    );
-    let server_y = spawn(port_y, &database);
+        ];
+        Logged::spawn(port, &env)
+    };
+    let on_x = logged(port_x, &address);
+    let on_y = logged(port_y, &direct);
+    let (server_x, server_y) = (&on_x.server, &on_y.server);
     let reports = reports(&client, &database);
     for tenant in ["t1", "t2"] {
         server_y.with_sequence(tenant, "gcp-main", REVISION);
     }
     let of_t2 = Bill::of_pounds(&["7"]);
-    of_t2.publish(&server_y, "t2", &of_t2.delivery("E4-1", &[1]));
+    of_t2.publish(server_y, "t2", &of_t2.delivery("E4-1", &[1]));
     let hundred = Bill::of_pounds(&["100"]);
     let ninety = Bill::of_pounds(&["90"]);
     let of_scope = |bill: &Bill, scope: &str, revision: u64| {
@@ -815,8 +827,8 @@ async fn two_bills_at_once() {
     let epochs = async || epochs_of(&client, database.name(), "t1").await;
 
     // E4, and what is still taken of the one that is refused.
-    let first = hundred.send(&server_y, "t1", &of_scope(&hundred, "E4", 1));
-    ninety.publish(&server_y, "t1", &of_scope(&ninety, "E4", 2));
+    let first = hundred.send(server_y, "t1", &of_scope(&hundred, "E4", 1));
+    ninety.publish(server_y, "t1", &of_scope(&ninety, "E4", 2));
     assert_eq!(server_y.commit("t1", &first).status, 202);
     let refused = hundred.shown(&first, "quarantined", STALE, "[2]");
     assert_eq!(server_y.ended("t1", &first).body, refused);
@@ -832,9 +844,9 @@ async fn two_bills_at_once() {
     // E5.
     for round in 1..=20 {
         let scope = format!("E5-{round}");
-        let one = hundred.send(&server_y, "t1", &of_scope(&hundred, &scope, 1));
-        let two = ninety.send(&server_y, "t1", &of_scope(&ninety, &scope, 2));
-        let mut commits = [(&server_x, &one), (&server_y, &two)];
+        let one = hundred.send(server_y, "t1", &of_scope(&hundred, &scope, 1));
+        let two = ninety.send(server_y, "t1", &of_scope(&ninety, &scope, 2));
+        let mut commits = [(server_x, &one), (server_y, &two)];
         if round % 2 == 0 {
             commits.reverse();
         }
@@ -860,16 +872,16 @@ async fn two_bills_at_once() {
         &of_scope(&hundred, "E6a", 2),
         json!({"delivery_id": "E6a-other"}),
     );
-    let other = hundred.send(&server_y, "t1", &as_high);
-    ninety.publish(&server_y, "t1", &of_scope(&ninety, "E6a", 2));
+    let other = hundred.send(server_y, "t1", &as_high);
+    ninety.publish(server_y, "t1", &of_scope(&ninety, "E6a", 2));
     assert_eq!(server_y.commit("t1", &other).status, 202);
     let refused = hundred.shown(&other, "quarantined", CONFLICT, "[2]");
     assert_eq!(server_y.ended("t1", &other).body, refused);
 
     // Revision 2 comes after X's read of the epoch, and after its decision.
     for held in ["the scope's read", "the claim"] {
-        let one = hundred.send(&server_y, "t1", &of_scope(&hundred, held, 1));
-        let two = ninety.send(&server_y, "t1", &of_scope(&ninety, held, 2));
+        let one = hundred.send(server_y, "t1", &of_scope(&hundred, held, 1));
+        let two = ninety.send(server_y, "t1", &of_scope(&ninety, held, 2));
         let name = match held {
             "the claim" => format!("epoch/{}", epochs().await.len() + 1),
             _ => SCOPE.to_owned(),
@@ -890,14 +902,11 @@ async fn two_bills_at_once() {
     let thirty: Vec<String> = (1..=30)
         .map(|number| {
             let scope = format!("thirty-{number}");
-            ninety.send(&server_y, "t1", &of_scope(&ninety, &scope, 1))
+            ninety.send(server_y, "t1", &of_scope(&ninety, &scope, 1))
         })
         .collect();
     std::thread::scope(|scope| {
-        for (import, server) in thirty
-            .iter()
-            .zip([&server_x, &server_y].into_iter().cycle())
-        {
+        for (import, server) in thirty.iter().zip([server_x, server_y].into_iter().cycle()) {
             scope.spawn(move || {
                 assert_eq!(server.commit("t1", import).status, 202);
                 assert_eq!(state_of(&server.ended("t1", import)), "published");
@@ -914,17 +923,9 @@ async fn two_bills_at_once() {
         assert_eq!(times.count(), 1, "{import}");
     }
 
-    without_a_sequence(&server_y, &client, &database, &reports).await;
-    the_log_line_of_a_try(
-        [&server_x, &server_y],
-        &proxy,
-        &log_path,
-        &client,
-        &database,
-    )
-    .await;
+    without_a_sequence(server_y, &client, &database, &reports).await;
     assert_eq!(reports.billed("t2", IN_NOVEMBER).await, "GBP 7 1");
-    std::fs::remove_file(&log_path).expect("the log is removed");
+    the_log_line_of_a_try([&on_x, &on_y], &proxy, &client, &database).await;
 }
 
 /// Of a source whose manifest names no sequence: A is created before B.
@@ -970,56 +971,101 @@ async fn without_a_sequence(
     assert_eq!(pounds(&after), pounds(&before) + 90);
 }
 
-/// X loses an epoch to a bill of another scope, and takes the next.
+/// For each of two tenants the lines of a bill that loses an epoch to a bill
+/// of another scope and takes the next, of one that two servers publish, and
+/// of two that fail their check.
 async fn the_log_line_of_a_try(
-    [server_x, server_y]: [&Server; 2],
+    [on_x, on_y]: [&Logged; 2],
     proxy: &LossyProxy,
-    log_path: &std::path::Path,
     client: &ChClient,
     database: &ScopedDb,
 ) {
-    let bill = Bill::of_pounds(&["7319.42"]);
-    let body = with(&bill.delivery("logged", &[1]), json!({"scope": ["logged"]}));
-    let import = bill.send(server_y, "t1", &body);
-    let other = Bill::of_pounds(&["1"]);
-    let epoch = epochs_of(client, database.name(), "t1").await.len() + 1;
-    let insert = format!("epoch/{epoch}");
-    proxy.lay(&insert, Fault::Delay);
-    assert_eq!(server_x.commit("t1", &import).status, 202);
-    proxy.wait_arrived(&insert);
-    let body = with(
-        &other.delivery("in-between", &[1]),
-        json!({"scope": ["between"]}),
-    );
-    other.publish(server_y, "t1", &body);
-    proxy.let_go(&insert);
-    wait_for_publication(client, "t1", &import).await;
+    const CHECKED: &str = "a bill has been checked";
+    const TRIED: &str = "a try to publish a bill has ended";
+    let (server_x, server_y) = (&on_x.server, &on_y.server);
+    for tenant in ["t1", "t2"] {
+        let checked = |logged: &Logged, import: &str, validate_only: bool, outcome: &str| {
+            assert_eq!(
+                logged.said_of(import, CHECKED),
+                format!(
+                    "pulsus_write::ingest::costql::checking: {CHECKED} tenant={tenant} \
+                     source_id=gcp-main import_id={import} validate_only={validate_only} parts=1 \
+                     lines=1 outcome={outcome}"
+                )
+            );
+        };
+        let tried = |logged: &Logged, import: &str, epoch: usize, lost: u64, outcome: &str| {
+            assert_eq!(
+                logged.said_of(import, TRIED),
+                format!(
+                    "pulsus_write::ingest::costql::publishing: {TRIED} tenant={tenant} \
+                     source_id=gcp-main import_id={import} epoch={epoch} batches=1 lines=1 \
+                     lost_epochs={lost} outcome={outcome}"
+                )
+            );
+        };
+        // X reaches for the next epoch and is held there.
+        let bill = Bill::of_pounds(&["7319.42"]);
+        let held_at = async |name: &str| {
+            let body = with(&bill.delivery(name, &[1]), json!({"scope": [name]}));
+            let import = bill.send(server_y, tenant, &body);
+            let epoch = epochs_of(client, database.name(), tenant).await.len() + 1;
+            let insert = format!("epoch/{epoch}");
+            proxy.lay(&insert, Fault::Delay);
+            assert_eq!(server_x.commit(tenant, &import).status, 202);
+            proxy.wait_arrived(&insert);
+            (import, epoch, insert)
+        };
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let line = loop {
-        let log = std::fs::read_to_string(log_path).expect("the log");
-        assert!(!log.contains("7319"), "an amount is logged");
-        let mut lines = log.lines().map(plain);
-        let of_try = |line: &String| line.contains(&import) && line.contains("lost_epochs");
-        if let Some(line) = lines.find(of_try) {
-            break line;
-        }
-        assert!(Instant::now() < deadline, "no line of the try");
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let (_, said) = line.split_once("INFO ").expect("its level");
-    let (before, after) = said.split_once("milliseconds=").expect("the time it took");
-    let (took, after) = after.split_once(' ').expect("what follows");
-    assert!(took.parse::<u64>().is_ok(), "{took}");
-    assert_eq!(
-        format!("{before}{after}"),
-        format!(
-            "pulsus_write::ingest::costql::publishing: a try to publish a bill has ended \
-             tenant=t1 import_id={import} epoch={} batches=1 lines=1 lost_epochs=1 \
-             outcome=published",
-            epoch + 1
-        )
-    );
+        let (import, epoch, insert) = held_at("logged").await;
+        let other = Bill::of_pounds(&["1"]);
+        let body = with(
+            &other.delivery("in-between", &[1]),
+            json!({"scope": ["between"]}),
+        );
+        other.publish(server_y, tenant, &body);
+        proxy.let_go(&insert);
+        wait_for_publication(client, tenant, &import).await;
+        checked(on_x, &import, false, "validated faults=0");
+        tried(on_x, &import, epoch + 1, 1, "published");
+
+        let (import, epoch, insert) = held_at("of-both").await;
+        assert_eq!(server_y.commit(tenant, &import).status, 202);
+        wait_for_publication(client, tenant, &import).await;
+        proxy.let_go(&insert);
+        tried(on_y, &import, epoch, 0, "published");
+        tried(on_x, &import, epoch, 1, "already_published");
+
+        let cut_short = |name: &str, others: Value| {
+            let body = with(&bill.delivery(name, &[2]), others);
+            let import = cut_short(&bill).send(server_x, tenant, &body);
+            assert_eq!(server_x.commit(tenant, &import).status, 202);
+            assert_eq!(state_of(&server_x.ended(tenant, &import)), "failed");
+            import
+        };
+        let import = cut_short("cut-short", json!({"scope": ["logged"]}));
+        checked(on_x, &import, false, "failed faults=1");
+        let import = cut_short("cut-short", only_checked(1));
+        checked(on_x, &import, true, "failed faults=1");
+    }
+    for logged in [on_x, on_y] {
+        let lines = logged.lines();
+        assert!(!lines.iter().any(|line| line.contains("7319")), "an amount");
+    }
+}
+
+/// `bill`, its one file cut short.
+fn cut_short(bill: &Bill) -> Bill {
+    let mut bill = bill.clone();
+    let half = bill.files[0].len() / 2;
+    bill.files[0].truncate(half);
+    bill
+}
+
+/// What makes a delivery of this mapping version one that is only checked.
+fn only_checked(version: u64) -> Value {
+    let manifest: Value = serde_json::from_str(&manifest(version, REVISION)).expect("JSON");
+    json!({"validate_only": true, "mapping_version": version, "manifest": manifest})
 }
 
 /// T10.
