@@ -984,19 +984,20 @@ async fn the_log_line_of_a_try(
     const TRIED: &str = "a try to publish a bill has ended";
     let (server_x, server_y) = (&on_x.server, &on_y.server);
     for tenant in ["t1", "t2"] {
-        let checked = |logged: &Logged, import: &str, validate_only: bool, rest: &str| {
+        let checked = |logged: &Logged, import: &str, validate_only: bool, lines: u64, outcome| {
+            let faults = u64::from(outcome == "failed");
             assert_eq!(
-                logged.said_of(import, CHECKED),
+                logged.said_of(import, CHECKED, outcome),
                 format!(
                     "pulsus_write::ingest::costql::checking: {CHECKED} tenant={tenant} \
                      source_id=gcp-main import_id={import} validate_only={validate_only} parts=1 \
-                     {rest}"
+                     lines={lines} outcome={outcome} faults={faults}"
                 )
             );
         };
         let tried = |logged: &Logged, import: &str, epoch: usize, lost: u64, outcome: &str| {
             assert_eq!(
-                logged.said_of(import, TRIED),
+                logged.said_of(import, TRIED, outcome),
                 format!(
                     "pulsus_write::ingest::costql::publishing: {TRIED} tenant={tenant} \
                      source_id=gcp-main import_id={import} epoch={epoch} batches=1 lines=1 \
@@ -1026,7 +1027,7 @@ async fn the_log_line_of_a_try(
         other.publish(server_y, tenant, &body);
         proxy.let_go(&insert);
         wait_for_publication(client, tenant, &import).await;
-        checked(on_x, &import, false, "lines=1 outcome=validated faults=0");
+        checked(on_x, &import, false, 1, "validated");
         tried(on_x, &import, epoch + 1, 1, "published");
 
         let (import, epoch, insert) = held_at("of-both").await;
@@ -1044,9 +1045,9 @@ async fn the_log_line_of_a_try(
             import
         };
         let import = cut_short("cut-short", json!({"scope": ["logged"]}));
-        checked(on_x, &import, false, "lines=0 outcome=failed faults=1");
+        checked(on_x, &import, false, 0, "failed");
         let import = cut_short("cut-short", only_checked(1));
-        checked(on_x, &import, true, "lines=0 outcome=failed faults=1");
+        checked(on_x, &import, true, 0, "failed");
     }
     // No amount is logged.
     for logged in [on_x, on_y] {

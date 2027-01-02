@@ -386,18 +386,28 @@ impl Logged {
         log.lines().map(plain).collect()
     }
 
-    /// What is said with `sentence` of `import`, after the level and without
-    /// the time that the work took. Waits for it, for 10 s. Two requests can
-    /// check the same import, and then say the same.
-    pub fn said_of(&self, import: &str, sentence: &str) -> String {
+    /// What is said with `sentence` of `import` where it ended in `outcome`,
+    /// after the level and without the time that the work took. Waits for it,
+    /// for 10 s. Two requests can check the same import, and then say the
+    /// same; a second try to publish it ends in another outcome.
+    pub fn said_of(&self, import: &str, sentence: &str, outcome: &str) -> String {
+        let outcome = format!("outcome={outcome}");
+        let is_of_it = |line: &String| {
+            line.contains(sentence)
+                && line.contains(import)
+                && line.split(' ').any(|word| word == outcome)
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut lines = loop {
             let mut lines = self.lines();
-            lines.retain(|line| line.contains(sentence) && line.contains(import));
+            lines.retain(is_of_it);
             if !lines.is_empty() {
                 break lines;
             }
-            assert!(Instant::now() < deadline, "{import}: no line {sentence}");
+            assert!(
+                Instant::now() < deadline,
+                "{import}: no line {sentence}, {outcome}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
         for line in &mut lines {
