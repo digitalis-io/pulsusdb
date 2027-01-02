@@ -1791,7 +1791,7 @@ The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is n
 |---|---|
 | `/label/__name__/values` | The cost names beside the metrics. With filters on labels, those names that have all of these labels, and any plain label can be a tag; no bill is read, so such a name can have no such charge |
 | `/labels?match[]={__name__="costql:effective"}` | Every label that the name can be grouped by, whether or not a charge has a value for it, and each tag once: by its plain label, or as `tag:<key>` if it has none. Where a tag has a plain label, `tag:<key>` is not listed and has values; so have `tag_type:<key>` and `tag_state:<key>` |
-| `/label/U__tag_3a_team/values` with the same `match[]` | The values of the charges that pass the filters. `(untagged)` is not one: it stands for a charge without the tag |
+| `/label/U__tag_3a_team/values` with the same `match[]` | The values of the charges that pass the filters. What a cost answers for a charge without the tag, `(untagged)`, is not listed; a tag whose own text is `(untagged)` is |
 | `/label/team/values` with the same `match[]` | The same, and `(untagged)` if a charge has no value for it. If no list of the request found another value, `(untagged)` is left out |
 | `/series?match[]=costql:effective` | The groups of charges that `costql:effective` has without `sum by` |
 | `/metadata` | What each name is, and how to ask it |
