@@ -1613,6 +1613,7 @@ Each answer says up to when its costs are complete. On 3 December at 12:00, a pa
 | `costql:effective` | `EffectiveCost` |
 | `costql:list` | `ListCost` |
 | `costql:contracted` | `ContractedCost` |
+| `costql:invoice` | `BilledCost`, of whole bills (below) |
 
 A provider may leave out the list and the contracted cost. A point whose window has a charge without the amount asked for is not shown, and a warning says so.
 
@@ -1641,22 +1642,69 @@ A provider may leave out the list and the contracted cost. A point whose window 
 
 A window that is complete and has no charges has no point, and is not listed. The warnings say the same in words: `data complete to 2026-12-02T08:00:00Z (gcp-main)`, or `azure-main has not reported yet; its costs are not in this answer`. A source that has stopped holds every total that it can be in at its cutoff; a filter leaves it out, as `{billing_account!="B"}`.
 
+**Whole bills.** `costql:billed` adds up charges by their date; `costql:invoice` adds up whole bills, and the time range says which. What is on November's bills? An instant query for 1 December 00:00 UTC, with `$__range` 30 days:
+
+```promql
+sum by (billing_account) (sum_over_time(costql:invoice[$__range]))
+```
+
+| `billing_account` | Value |
+|---|---|
+| `A` | GBP `342.00` |
+| `C` | USD `30.50` |
+
+`costql:billed` gives GBP `360.00` for A. The bill also has a charge of 2 on 1 December at 03:00, when Google's month still ran, and a credit of 20 for October. `sum by (billing_month) (sum_over_time(costql:invoice[$__range]))` from 1 October to now gives each month's bills side by side.
+
+A bill is a billing account and a billing period. It counts as a whole, or as far as it has come:
+
+- if the range holds more than half of its period, or exactly its first half; or
+- if it runs now, and the range begins on the first day of its month or of an earlier one, reaches into the bill and ends at most 5 minutes before now, or later.
+
+| Range, asked on 10 December at 12:00 | Bills |
+|---|---|
+| November, in any time zone | November's |
+| 10 to 20 November; the last 7 days | none |
+| This month | December's so far |
+| This quarter | October's to December's so far |
+| The last 30 days | November's, of which it holds 20.5 days |
+
+Every published line of a counted bill counts, also after the cutoff. A request does not say its time zone, so for some hours around the turn of a month "this month" can lack the new bill, or have the old one too; the answer names the months that it counted. For bills that run from one month's middle to the next's, pick a range from the bill's first day to now.
+
+| Member of `cost` | |
+|---|---|
+| `attribution` | `bill` |
+| `complete_until` | As above |
+| `bills` | Each counted bill: `source_id`, `billing_account`, `month`, `from`, `until` and `state`. The filters on `provider` and `billing_account` apply to it, other filters do not. `[]` if none counts |
+
+`month`, and the label `billing_month`, are the month that holds the middle of the period: 20 November to 20 December is `2026-12`.
+
+| `state` | |
+|---|---|
+| `open` | Days of the bill are still to come. For a source that is not sent by day: its period is not over |
+| `closed` | Every day of it has been reported. The provider can still correct it |
+| `unknown` | The source does not say whether all of it was sent |
+
+An info names the months, as `whole bills counted: 2026-10, 2026-11, 2026-12 (open)`. For an account whose bill does not count, a warning says why: `aws-main has no bill in this range for account D`, `this range does not hold most of the bill of account D for 2026-12 (aws-main)`, or `bills that began before 2025-01-01T00:00:00Z are no longer all kept: not counted for account A (gcp-main)`.
+
 **The labels.** A filter (`=`, `!=`, `=~`, `!~`), `sum by` and `sum without` take these. A label without a value is absent from the series, and a filter sees it as the empty text.
 
 | In an answer | Labels |
 |---|---|
 | Without `sum by` | `provider`, `billing_account`, `sub_account`, `region`, `service_category`, `cloud_service`, `charge_category`, `resource_id` |
 | When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type` |
+| When `sum by` names it, for `costql:invoice` only | `billing_month` |
 | Always | `currency`, `billing_currency`, `cost_basis`, `cost_origin`, `cost_kind` |
 
 **What is answered.** `sum_over_time` of a cost name over a range, by itself or in one `sum`, `sum by` or `sum without`. Everything else is refused, never answered in part:
 
 | Asked | HTTP | `errorType` | `error` |
 |---|---|---|---|
-| `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective, costql:list, costql:contracted` |
+| `sum_over_time(costql:efective[1d])` | `400` | `bad_data` | `UNKNOWN_COST_NAME: costql:efective is not a cost name; this server has costql:billed, costql:effective, costql:list, costql:contracted, costql:invoice` |
 | `sum by (service) (…)`, or a filter on it | `400` | `bad_data` | `UNKNOWN_DIMENSION: service is not a label of a cost name; these are: …` |
 | `costql:effective` without a range | `400` | `bad_data` | `INVALID_CONTEXT: costql:effective is read over a range: sum_over_time(costql:effective[$__range])` |
-| A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter` |
+| A filter on a date, as `billing_month="2026-11"` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the charges; billing_month cannot stand in a filter`; of `costql:invoice`, `… picks the bills; …` |
+| `costql:invoice` on `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: costql:invoice is not available over time on this server yet; ask for one figure, or sum by (billing_month)` |
+| `costql:invoice` with `offset` or `@` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: offset is not available for costql:invoice on this server yet; the time range picks the bills` |
 | A request parameter that begins with `cost_` | `400` | `bad_data` | `INVALID_CONTEXT: cost_fill_policy is not a parameter of this server` |
 | Another function, operator or aggregation: `topk(1, …)`, `… * 2` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: topk is not available for cost names on this server yet; …` |
 | `sum without (currency) (…)` | `422` | `execution` | `CURRENCY_MISMATCH: sum without (currency) would add different currencies` |
@@ -1668,7 +1716,7 @@ A window that is complete and has no charges has no point, and is not listed. Th
 
 If a database server goes away while it is sending its rows, the answer can be a `500` `internal` in place of that `503`; it is never a part of the cost.
 
-The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. With `X-Pulsus-Explain` they are the stages `cost_sources` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
+The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. One of `costql:invoice` is at most three, with the bills that meet the range between them. With `X-Pulsus-Explain` they are the stages `cost_sources`, `cost_bills` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
 
 ## 4. Traces query API
 

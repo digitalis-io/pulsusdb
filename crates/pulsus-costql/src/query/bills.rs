@@ -30,7 +30,9 @@ const NOW_IS_HELD: i64 = 300;
 
 impl Period {
     /// The one place that decides which bills a range picks.
-    pub fn counts(&self, range: &Range) -> bool { false }
+    pub fn counts(&self, range: &Range) -> bool {
+        self.is_mostly_in(range) || self.runs_now_in(range)
+    }
 
     /// The range holds more than half of it, or exactly its first half.
     fn is_mostly_in(&self, range: &Range) -> bool {
@@ -78,9 +80,23 @@ impl Period {
 
     /// The month that holds its middle, as `2026-11`: the earlier one if that
     /// is the midnight between two.
-    pub fn month(&self) -> String { String::new() }
+    pub fn month(&self) -> String {
+        let twice = u64::from(self.from) + u64::from(self.until);
+        let middle = u32::try_from(twice.saturating_sub(1) / 2).unwrap_or(u32::MAX);
+        let (year, month, _) = date(middle / DAY_SECONDS);
+        format!("{year:04}-{month:02}")
+    }
 
-    fn state(&self, standing: &Standing, now: i64) -> BillState { BillState::Closed }
+    fn state(&self, standing: &Standing, now: i64) -> BillState {
+        match *standing {
+            Standing::Complete { until, .. } if self.until > until => BillState::Open,
+            Standing::Complete { from, .. } if self.from >= from => BillState::Closed,
+            Standing::Complete { .. } => BillState::Unknown,
+            Standing::NothingComplete { .. } => BillState::Open,
+            _ if i64::from(self.until) > now => BillState::Open,
+            _ => BillState::Unknown,
+        }
+    }
 }
 
 /// Whether more charges can still come on a bill.
@@ -142,7 +158,55 @@ pub struct Picked {
 impl Picked {
     /// `sources` are those in scope, each with the accounts in scope. Bills
     /// of others are left out.
-    pub fn of(rows: &[BillRow], sources: &[Source], range: &Range, kept_from: u32) -> Picked { Picked::default() }
+    pub fn of(rows: &[BillRow], sources: &[Source], range: &Range, kept_from: u32) -> Picked {
+        let mut of_accounts: BTreeMap<(&str, &str), Vec<Period>> = BTreeMap::new();
+        for row in rows {
+            let periods = of_accounts
+                .entry((&row.source_id, &row.account))
+                .or_default();
+            periods.push(Period {
+                from: row.starts,
+                until: row.ends,
+            });
+        }
+        let mut picked = Picked {
+            kept_from,
+            ..Picked::default()
+        };
+        let delivered = sources.iter().filter(|source| source.has_delivered());
+        for source in delivered {
+            for account in &source.accounts {
+                let mut met = of_accounts
+                    .remove(&(&source.source_id, account))
+                    .unwrap_or_default();
+                met.sort_unstable();
+                let counted = met.iter().filter(|period| period.counts(range));
+                let (kept, expired): (Vec<Period>, Vec<Period>) =
+                    counted.partition(|period| period.from >= kept_from);
+                let why = if !expired.is_empty() {
+                    Some(Lack::Expired)
+                } else if !kept.is_empty() {
+                    None
+                } else if met.is_empty() {
+                    Some(Lack::NoBill)
+                } else {
+                    Some(Lack::TooLittle(met.iter().map(Period::month).collect()))
+                };
+                picked.lacking.extend(why.map(|why| Lacking {
+                    source_id: source.source_id.clone(),
+                    account: account.clone(),
+                    why,
+                }));
+                picked.bills.extend(kept.into_iter().map(|period| Counted {
+                    source_id: source.source_id.clone(),
+                    account: account.clone(),
+                    period,
+                    state: period.state(&source.standing, range.now),
+                }));
+            }
+        }
+        picked
+    }
 
     /// The periods of the bills that count, each once, in order.
     pub fn periods(&self) -> BTreeSet<Period> {

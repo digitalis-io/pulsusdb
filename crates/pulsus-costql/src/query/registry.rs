@@ -80,6 +80,8 @@ const fn of_bills(asked: &'static str, column: &'static str, basis: &'static str
         dates,
     };
     Name {
+        chart: Some("ask for one figure, or sum by (billing_month)"),
+        moved: Some("the time range picks the bills"),
         picked: "bills",
         labels: LABELS_OF_BILLS,
         ..name(asked, Some(amount))

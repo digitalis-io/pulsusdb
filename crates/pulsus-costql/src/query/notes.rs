@@ -189,7 +189,38 @@ struct Bill<'a> {
 }
 
 /// What an answer says of the whole bills that it is made of.
-pub fn of_bills(sources: &[Source], picked: &Picked) -> Notes { Notes { facts: String::from("{}"), warnings: Vec::new(), infos: Vec::new() } }
+pub fn of_bills(sources: &[Source], picked: &Picked) -> Notes {
+    let facts = FactsOfBills {
+        attribution: "bill",
+        complete_until: sources.iter().map(completeness).collect(),
+        bills: picked
+            .bills
+            .iter()
+            .map(|bill| Bill {
+                source_id: &bill.source_id,
+                billing_account: &bill.account,
+                month: bill.period.month(),
+                from: Second(bill.period.from),
+                until: Second(bill.period.until),
+                state: bill.state,
+            })
+            .collect(),
+    };
+    // From the first beginning of a source's bills to their last end.
+    let span_of = |source: &Source| {
+        let of_source = picked.bills.iter();
+        let of_source = of_source.filter(|bill| bill.source_id == source.source_id);
+        of_source.fold((u32::MAX, 0), |(first, last), bill| {
+            (first.min(bill.period.from), last.max(bill.period.until))
+        })
+    };
+    let warnings = of_sources(sources, span_of);
+    Notes {
+        facts: serde_json::to_string(&facts).unwrap_or_default(),
+        warnings: warnings.chain(bills_lacking(sources, picked)).collect(),
+        infos: months_counted(picked).into_iter().collect(),
+    }
+}
 
 /// Each month once, and whether one of its bills is open; `None` if no bill
 /// counts.
