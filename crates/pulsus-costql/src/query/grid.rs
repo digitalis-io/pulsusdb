@@ -98,6 +98,31 @@ impl Grid {
         })
     }
 
+    /// The numbers of the windows that are shown where they have charges,
+    /// the second one not among them.
+    pub fn reported(&self, limits: Limits) -> (u32, u32) {
+        let windows = 0..u32::try_from(self.last + 1).unwrap_or(u32::MAX);
+        if !self.rolling {
+            return (windows.start, windows.end);
+        }
+        let first = |is_it: &dyn Fn((u32, u32)) -> bool| {
+            let (mut low, mut high) = (windows.start, windows.end);
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if is_it(self.seconds(i64::from(middle))) {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            low
+        };
+        (
+            first(&|(from, _)| from >= limits.from),
+            first(&|(_, until)| until > limits.until),
+        )
+    }
+
     pub fn window(&self, number: i64, limits: Limits) -> Window {
         let (from, until) = self.seconds(number);
         if limits.from <= from && until <= limits.until {
@@ -300,9 +325,20 @@ mod tests {
         let windows = |range: &str, times: Times, limits: Limits| -> Vec<Window> {
             let (_, plan) = planned(&format!("sum_over_time(costql:effective{range})"), times);
             let grid = Grid::new(&plan.selectors[0], &plan.params);
-            (0..=grid.last)
-                .map(|number| grid.window(number, limits))
-                .collect()
+            let (first, until) = grid.reported(limits);
+            let window = |number| {
+                let window = grid.window(number, limits);
+                // The statement leaves no other window out.
+                if grid.rolling {
+                    let is_reported = i64::from(first) <= number && number < i64::from(until);
+                    let has_point = !matches!(window, Window::Unreported(_));
+                    assert_eq!(is_reported, has_point, "{range}, {number}");
+                } else {
+                    assert_eq!((first, i64::from(until)), (0, grid.last + 1));
+                }
+                window
+            };
+            (0..=grid.last).map(window).collect()
         };
         let of_last = |from: i64| Window::Shortened((from / SECOND) as u32, UNTIL);
         let of_first = |until: i64| Window::Shortened(FROM, (until / SECOND) as u32);

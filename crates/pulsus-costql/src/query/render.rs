@@ -11,7 +11,8 @@ use crate::coverage::{Levels, Side, Tells};
 use crate::focus::Dataset;
 
 const COST_POINTS: &str = "\
-SELECT labels, groupArray((point, if(missing = 0, toString(amount), NULL))) AS points
+WITH {is_reported} AS is_reported
+SELECT labels, groupArrayIf((point, assumeNotNull(toString(amount))), missing = 0 AND is_reported) AS points, minOrNullIf(point, missing > 0 AND is_reported) AS first_lacking
 FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount, sum(part_missing) AS missing
       FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms
             SELECT [{labels}] AS labels,
@@ -64,6 +65,9 @@ pub struct Reported {
     /// Where figures differ between them.
     pub starts: Levels<u32>,
     pub cutoffs: Levels<u32>,
+    /// The windows that each figure shows, the second one not among them.
+    pub windows_from: Levels<u32>,
+    pub windows_until: Levels<u32>,
 }
 
 /// The costs.
@@ -86,7 +90,18 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
     let matchers = conditions(question, LINE, |label| Some(expression(label, amount)));
     let (starts, of_starts) = bounds(Side::Start, &reported.starts, amount);
     let (cutoffs, of_cutoffs) = bounds(Side::Cutoff, &reported.cutoffs, amount);
+    // The rows of a series have its labels alone.
+    let in_labels = |tells: Tells| {
+        let mut labels = question.labels.iter();
+        let at = labels.position(|label| label.value.tells == Some(tells));
+        format!("labels[{}]", at.map_or(0, |at| at + 1))
+    };
+    let (from, mut of_windows) = level_of("reported_from", &reported.windows_from, in_labels);
+    let (until, of_until) = level_of("reported_until", &reported.windows_until, in_labels);
+    of_windows.extend(of_until);
+    let is_reported = format!("point >= {from} AND point < {until}");
     let sql = COST_POINTS
+        .replace("{is_reported}", &is_reported)
         .replace("{labels}", &labels.join(", "))
         .replace("{amount}", amount.column)
         .replace("{lines}", &format!("{}.{}", bills.database, bills.lines))
@@ -106,6 +121,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
         sql,
         parameters: named(batches.parameters)
             .chain(named(numbers))
+            .chain(of_windows)
             .chain(of_starts)
             .chain(of_cutoffs)
             .chain(named([most]))
@@ -168,6 +184,19 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(St
     if levels.lists.iter().all(|list| list.values.is_empty()) {
         return (String::new(), Vec::new());
     }
+    let in_lines = |tells: Tells| expression(telling(tells), amount);
+    let (limit, parameters) = level_of(name, levels, in_lines);
+    let condition = format!("{LINE}toUnixTimestamp(ChargePeriodStart) {compared} {limit}");
+    (condition, parameters)
+}
+
+/// The number that `levels` gives for the figure of a row, and its
+/// parameters. `column`: where the row has what a list goes by.
+fn level_of(
+    name: &str,
+    levels: &Levels<u32>,
+    column: impl Fn(Tells) -> String,
+) -> (String, Vec<(String, String)>) {
     let mut limit = format!("{{{name}_other:UInt32}}");
     let mut parameters = Vec::new();
     let lists = levels.lists.iter().enumerate();
@@ -175,11 +204,7 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(St
         if list.values.is_empty() {
             continue;
         }
-        let columns: Vec<String> = list
-            .by
-            .iter()
-            .map(|tells| expression(telling(*tells), amount))
-            .collect();
+        let columns: Vec<String> = list.by.iter().map(|tells| column(*tells)).collect();
         let (key, kind) = match columns.as_slice() {
             [column] => (column.clone(), "String"),
             _ => (format!("({})", columns.join(", ")), "Tuple(String, String)"),
@@ -200,8 +225,7 @@ fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(St
         parameters.push((format!("{name}_values_{i}"), times));
     }
     parameters.push((format!("{name}_other"), levels.other.to_string()));
-    let condition = format!("{LINE}toUnixTimestamp(ChargePeriodStart) {compared} {limit}");
-    (condition, parameters)
+    (limit, parameters)
 }
 
 /// A key of a list as the text of an array's element.
@@ -299,6 +323,8 @@ mod tests {
             ("step", "1"),
             ("last", "0"),
             ("range", "2592000000"),
+            ("reported_from_other", "0"),
+            ("reported_until_other", "1"),
             ("series_limit", "10001"),
         ];
         assert_eq!(texts(&plain.parameters), parameters);
@@ -345,8 +371,8 @@ mod tests {
             let with_line = until.replace('\n', &format!("\n              AND {line}\n"));
             assert_eq!(filtered.sql, planned.replace(until, &with_line), "{line}");
             let of_filter = texts(&filtered.parameters);
-            assert_eq!(of_filter[..10], parameters);
-            assert_eq!(of_filter[10..], [("match_0", sent)], "{line}");
+            assert_eq!(of_filter[..12], parameters);
+            assert_eq!(of_filter[12..], [("match_0", sent)], "{line}");
         }
         let filtered = of_november(r#"{region="a", zone!="b"}"#, &single);
         assert!(filtered.sql.contains(&format!(
@@ -354,7 +380,7 @@ mod tests {
              AND ifNull(AvailabilityZone, '') != {{match_1:String}}\n"
         )));
         assert_eq!(
-            texts(&filtered.parameters)[10..],
+            texts(&filtered.parameters)[12..],
             [("match_0", "a"), ("match_1", "b")]
         );
     }
@@ -482,6 +508,8 @@ mod tests {
                 ("step", "1"),
                 ("last", "0"),
                 ("range", "302400000"),
+                ("reported_from_other", "0"),
+                ("reported_until_other", "1"),
                 ("until_keys_0", "['A','C']"),
                 ("until_values_0", "[1796198400,1796299200]"),
                 ("until_other", "1796169600"),
@@ -525,6 +553,51 @@ mod tests {
                 ("from_other", "1795996800"),
             ]
         );
+    }
+
+    /// A chart whose windows overlap shows the whole ones alone, which each
+    /// account has up to its own cutoff.
+    #[test]
+    fn the_windows_that_are_reported() {
+        let hour = DAY / 24;
+        let chart = Times::chart(DECEMBER, DECEMBER + 5 * DAY, 4 * hour);
+        let of_range = |range: &str| {
+            let query = format!("sum by (billing_account) (sum_over_time(costql:list[{range}]))");
+            costs(&query, chart, &single(), &four_sources())
+        };
+        let reported = |statement: &Statement| -> (String, Vec<(String, String)>) {
+            let first_line = statement.sql.lines().next().unwrap_or_default();
+            let parameters = statement.parameters.iter();
+            let of_windows = parameters.filter(|(name, _)| name.starts_with("reported"));
+            (first_line.to_owned(), of_windows.cloned().collect())
+        };
+        let owned = |sent: &[(&str, &str)]| -> Vec<(String, String)> {
+            let sent = sent.iter();
+            sent.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        // A is complete to 2 December 08:00, B to 00:00, C's count as they
+        // came.
+        let until = "transform(labels[1], {reported_until_keys_0:Array(String)}, \
+                     {reported_until_values_0:Array(UInt32)}, {reported_until_other:UInt32})";
+        assert_eq!(
+            reported(&of_range("2d")),
+            (
+                format!(
+                    "WITH point >= {{reported_from_other:UInt32}} AND point < {until} AS is_reported"
+                ),
+                owned(&[
+                    ("reported_from_other", "0"),
+                    ("reported_until_keys_0", "['A','C']"),
+                    ("reported_until_values_0", "[9,31]"),
+                    ("reported_until_other", "7"),
+                ])
+            )
+        );
+        // Where they do not overlap, one that is not whole is shown in part.
+        let apart = of_range("4h");
+        let all = owned(&[("reported_from_other", "0"), ("reported_until_other", "31")]);
+        assert_eq!(reported(&apart).1, all);
     }
 
     /// T9: both sides by pairs, of the starts' two lists one empty, and a

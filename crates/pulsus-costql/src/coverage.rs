@@ -503,16 +503,20 @@ impl Levels<Limits> {
         values.map(|(_, limits)| *limits).chain([self.other])
     }
 
-    /// The one side between two times, and of a list only what differs from
-    /// what comes after it.
+    /// The one side between two times.
     pub fn side(&self, side: Side, from: u32, until: u32) -> Levels<u32> {
-        let value = |limits: &Limits| {
+        self.each(|limits| {
             let time = match side {
                 Side::Start => limits.from,
                 Side::Cutoff => limits.until,
             };
             time.max(from).min(until)
-        };
+        })
+    }
+
+    /// What `value` says of each, and of a list only what differs from what
+    /// comes after it.
+    pub fn each(&self, value: impl Fn(&Limits) -> u32) -> Levels<u32> {
         let after = |place: usize, key: &[String]| {
             let found = self.lists[place + 1..].iter().find_map(|list| {
                 let values = &list.values;

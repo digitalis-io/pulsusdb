@@ -1668,7 +1668,7 @@ A window that is complete and has no charges has no point, and is not listed. Th
 
 If a database server goes away while it is sending its rows, the answer can be a `500` `internal` in place of that `503`; it is never a part of the cost.
 
-The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. With `X-Pulsus-Explain` they are the stages `cost_sources` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
+The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. With `X-Pulsus-Explain` they are the stages `cost_sources` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
 
 ## 4. Traces query API
 

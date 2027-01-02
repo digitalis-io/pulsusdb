@@ -117,12 +117,14 @@ impl<'a> Reading<'a> {
     }
 }
 
-/// A row of the costs: a series' labels, and its points as the numbers of
-/// their windows and their amounts, null where a line lacks it.
+/// A row of the costs: a series' labels, its points as the numbers of their
+/// windows and their amounts, and the first window in which a line lacks the
+/// amount.
 #[derive(Debug, clickhouse::Row, serde::Serialize, serde::Deserialize)]
 struct LineRow {
     labels: Vec<String>,
-    points: Vec<(u64, Option<String>)>,
+    points: Vec<(u64, String)>,
+    first_lacking: Option<u64>,
 }
 
 /// What something costs: how far its sources have reported, and then the
@@ -152,7 +154,7 @@ pub(crate) async fn answer_cost(
     if let Some(costs) = compiled.statement().cloned() {
         reading
             .each(sent("cost", &costs), |row: LineRow| {
-                Ok(compiled.take(row.labels, row.points)?)
+                Ok(compiled.take(row.labels, row.points, row.first_lacking)?)
             })
             .await?;
     }
