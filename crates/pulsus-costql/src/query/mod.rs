@@ -33,8 +33,8 @@ use pulsus_delivery::errors::UNKNOWN_TABLE;
 use pulsus_delivery::kind::DataKind;
 use pulsus_language::answer::{Answer, Series};
 use pulsus_language::error::{LanguageError, is_not_readable};
-use pulsus_language::form;
 use pulsus_language::statement::Statement;
+use pulsus_language::{form, period};
 use question::Question;
 use tags::TagPart;
 
@@ -281,10 +281,10 @@ impl BillsQuestion {
         } = self;
         let end = asked.question.grid.first_end;
         let range = Range {
-            from: end
-                .saturating_sub(asked.question.grid.range)
-                .div_euclid(1_000),
-            until: end.div_euclid(1_000),
+            asked: period::Range {
+                from_ms: end.saturating_sub(asked.question.grid.range),
+                until_ms: end,
+            },
             now: asked.asked_at,
         };
         let picked = Picked::of(&rows, in_scope.sources(), &range, kept_from);

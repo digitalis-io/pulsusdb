@@ -491,6 +491,8 @@ fn lacking(amount: &Amount, unknown: &[Unknown<'_>]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use pulsus_language::period;
+
     use super::*;
     use crate::coverage::ReportedRow;
     use crate::coverage::testing::{complete, day, four_sources, source};
@@ -754,9 +756,9 @@ mod tests {
 
     /// What is said of the bills between two times.
     fn of_range(rows: &[ReportedRow], bills: &[BillRow], [from, until]: [u32; 2]) -> Notes {
+        let [from_ms, until_ms] = [from, until].map(|time| i64::from(time) * 1_000);
         let range = Range {
-            from: from.into(),
-            until: until.into(),
+            asked: period::Range { from_ms, until_ms },
             now: ON_THE_TENTH.into(),
         };
         let meets = |bill: &&BillRow| bill.starts < until && bill.ends > from;

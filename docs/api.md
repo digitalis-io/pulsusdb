@@ -1710,7 +1710,7 @@ sum by ("tag:team") (sum_over_time(costql:effective[$__range]))
 | `(untagged)` | `empty` | GBP `5.00` |
 | `(untagged)` | `unknown` | GBP `60.00` |
 
-Untagged amounts stand in lines of their own, so the lines add up to the bill. `"tag:<key>"` brings `"tag_type:<key>"` and `"tag_state:<key>"` with it, and `sum without` takes all three away; either of the two can also be named alone.
+Untagged amounts stand in lines of their own, so every charge is in one of the lines. Each line is rounded by itself: what is shown can add up to a cent or so more or less than the bill. `"tag:<key>"` brings `"tag_type:<key>"` and `"tag_state:<key>"` with it, and `sum without` takes all three away; either of the two can also be named alone.
 
 | The bill has for the key `team` | `tag_state:team` | `tag_type:team` | `tag:team` in an answer |
 |---|---|---|---|
@@ -3177,7 +3177,7 @@ GET /api/v1/cost/imports/96706d82b78edc3e371f0c0057581a63-1
 {"state": "failed", "reason": "checks", "failures": [{"part": 1, "row_ordinal": 0, "column": "", "check": "format"}]}
 ```
 
-Both answers are cut short here. This file was no Parquet file; §11.5 has each `check`. The list shows the newest import alone: a failed bill of account A is not seen there once the bill of account B has come.
+Both answers are cut short here. This file was no Parquet file; §11.5 has each `check`. The list shows the newest import alone: a failed one is not seen there once a later import has come, be it the same bill, sent again and published, or the bill of another account.
 
 **Tell me when one fails.** Collect PulsusDB's log into PulsusDB, as the `service_name` `pulsusdb`, and make this the rule of an alert, in LogQL:
 
@@ -3185,7 +3185,7 @@ Both answers are cut short here. This file was no Parquet file; §11.5 has each 
 sum by (tenant, source_id, import_id) (count_over_time({service_name="pulsusdb"} |= "a bill has been checked" | logfmt | outcome="failed" | validate_only="false" [1d]))
 ```
 
-Any figure means that the bill has failed. It does not count bills: two requests at the same moment can both check one. A good bill that did not reach every server has a line `a try to publish a bill has ended` with `outcome="load_failed"`. An import that was never committed and has expired is in no line; its own answer says `expired`.
+Any figure means that the bill has failed. It does not count bills: two requests at the same moment can both check one. A good bill that did not reach every server has a line `a try to publish a bill has ended` with `outcome="load_failed"`. Of the log lines, only `a bill has been checked` has `validate_only`; this one and `the check of a bill ended without a verdict` have the other three fields. An import that was never committed and has expired is in no line; its own answer says `expired`.
 
 **Tell me when a source goes quiet.** Published within the last 7 days, and not within the last 26 hours:
 
