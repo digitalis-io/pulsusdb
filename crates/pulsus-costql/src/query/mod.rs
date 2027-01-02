@@ -826,7 +826,7 @@ mod tests {
                 ("billing_currency", currency),
             ];
             let mut series = series(&labels, &[(DECEMBER, amount)]);
-            series.labels[3].1 = "billed".to_owned();
+            series.labels[2].1 = "billed".to_owned();
             series
         };
         assert_eq!(

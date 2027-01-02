@@ -501,7 +501,7 @@ mod tests {
                 "2026-12-01 00:00",
                 "2027-01-01 00:00",
                 december_tenth,
-                "",
+                "newer",
             ),
             (
                 "this month",

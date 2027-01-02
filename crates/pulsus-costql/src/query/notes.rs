@@ -813,7 +813,7 @@ mod tests {
             bill("aws-main", "C", [day(39, 0), day(62, 0)]),
         ];
         let of_aws = &two_sources()[1..];
-        let notes = of_range(of_aws, &of_c, [day(31, 0), ON_THE_TENTH]);
+        let notes = of_range(of_aws, &of_c, [day(31, 0), day(62, 0)]);
         assert_eq!(notes.infos, ["whole bills counted: 2026-12 (open)"]);
 
         // None counts: November as New York has it, and an hour.
