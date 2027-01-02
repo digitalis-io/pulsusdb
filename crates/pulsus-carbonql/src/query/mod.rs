@@ -267,6 +267,7 @@ mod tests {
             cluster: None,
             rows: "carbon_rows".to_owned(),
             most_series: 10,
+            are_missing: false,
         };
         let asking = Asking {
             tenant: "t1",

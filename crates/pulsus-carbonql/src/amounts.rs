@@ -612,6 +612,40 @@ mod tests {
                 &["not_split not_stated 5 []"],
             ),
             (
+                "scope 1 and a total without a stated basis",
+                sent(&[["1", "not_stated", "2"], ["total", "not_stated", "10"]]),
+                &["1 not_stated 2 []", "not_split not_stated 8 []"],
+            ),
+            (
+                "the same beside a total on location",
+                sent(&[
+                    ["1", "both", "1"],
+                    ["total", "location", "9"],
+                    ["2", "not_stated", "4"],
+                    ["total", "not_stated", "10"],
+                ]),
+                &[
+                    "1 both 1 [location]",
+                    "2 not_stated 4 []",
+                    "not_split location 8 [location]",
+                    "not_split not_stated 6 []",
+                ],
+            ),
+            (
+                "all scopes and a total without a stated basis",
+                sent(&[
+                    ["1", "not_stated", "2"],
+                    ["2", "not_stated", "3"],
+                    ["3", "not_stated", "5"],
+                    ["total", "not_stated", "10"],
+                ]),
+                &[
+                    "1 not_stated 2 []",
+                    "2 not_stated 3 []",
+                    "3 not_stated 5 []",
+                ],
+            ),
+            (
                 "tCO2 alone",
                 in_unit(&[["total", "location", "0.002"]], "tCO2"),
                 &["not_split location 2 [location]"],

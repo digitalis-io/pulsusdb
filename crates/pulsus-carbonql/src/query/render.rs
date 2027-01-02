@@ -20,6 +20,9 @@ pub struct CarbonTables {
     pub rows: String,
     /// `PULSUS_CARBON_MAX_SERIES`.
     pub most_series: u64,
+    /// Whether the database had none of the tables when the server started. A
+    /// question that sends a statement is told so by its answer.
+    pub are_missing: bool,
 }
 
 impl CarbonTables {
@@ -201,6 +204,7 @@ mod tests {
             cluster: None,
             rows: "carbon_rows".to_owned(),
             most_series: 10_000,
+            are_missing: false,
         }
     }
 

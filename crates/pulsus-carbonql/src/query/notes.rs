@@ -964,6 +964,95 @@ mod tests {
         );
     }
 
+    /// Who is waited for stands in the note, if it is everyone too. The text
+    /// leaves them out then, and is told once.
+    #[test]
+    fn everyone_is_waited_for() {
+        let of = |provider: &str, bases, account: &str| {
+            let row = source(provider, bases, 10).with(account, &[202_609], bases);
+            row.beginning(account, 202_611)
+        };
+        let rows = [of("aws", BOTH_BASES, "P"), of("gcp", BOTH_BASES, "G")];
+        let said = |rows: &[SourceRow]| {
+            let question = question(&times("2026-11-01", "2026-12-01", "2026-12-01"), rows);
+            let answer = Said::of(&question, &figures(Vec::new()), &[]);
+            let facts: Value = serde_json::from_str(&answer.facts).expect("JSON");
+            (answer.warnings, facts["notes"].clone())
+        };
+        let waited_for = |basis: Value, accounts: Value| {
+            json!({"code": "period_read", "basis": basis, "showing": "2026-09",
+            "no_figures": false,
+            "months": [
+                {"months": ["2026-10"], "states": [
+                    {"state": "not_known", "accounts": accounts}]},
+                {"months": ["2026-11"], "states": [
+                    {"state": "unfinished", "accounts": accounts}]},
+                {"months": ["2026-12"], "states": [
+                    {"state": "not_yet", "accounts": accounts}]},
+            ]})
+        };
+        let text = "2026-10: not known; 2026-11: published, not captured: delivery unfinished; \
+                    2026-12: not yet published; showing 2026-09, the last published";
+        let both = json!([["aws", "P"], ["gcp", "G"]]);
+        let notes = json!([waited_for(json!(["location", "market"]), both.clone())]);
+        assert_eq!(said(&rows), (one(text), notes));
+
+        // Another account on one of the bases.
+        let [aws, gcp] = rows;
+        let notes = json!([
+            waited_for(json!(["location"]), both),
+            waited_for(
+                json!(["market"]),
+                json!([["aws", "P"], ["azure", "Z"], ["gcp", "G"]])
+            ),
+        ]);
+        let rows = [aws, of("azure", &["market"], "Z"), gcp];
+        let (warnings, found) = said(&rows);
+        let never = "location: without 1 account: never published on this basis (azure Z)";
+        assert_eq!(warnings, [text, never]);
+        assert_eq!(found[0], notes[0]);
+        assert_eq!(found[1], notes[1]);
+    }
+
+    /// What is true of the figures on both bases is told once.
+    #[test]
+    fn the_same_on_both_bases() {
+        let row = source("aws", BOTH_BASES, 21).with("P", &NOVEMBER, BOTH_BASES);
+        let question = question(&times("2026-11-01", "2026-12-01", NOW), &[row]);
+        let of_basis = |basis: &str, labelled: &str| FigureRow {
+            negatives: 1,
+            negative_providers: one("aws"),
+            over_20_years_kg: "9".to_owned(),
+            labelled_co2_kg: labelled.to_owned(),
+            co2_providers: one("aws"),
+            provider_scopes: [("aws", "1"), ("gcp", "2")]
+                .map(|(cloud, scope)| (cloud.to_owned(), scope.to_owned(), String::new()))
+                .to_vec(),
+            ..whole(basis, "8", &NOVEMBER)
+        };
+        let figures = Figures {
+            total_differences: pairs(&[("location", "2"), ("market", "2")]),
+            ..figures(vec![of_basis("location", "3"), of_basis("market", "4")])
+        };
+        let answer = Said::of(&question, &figures, &[]);
+        assert_eq!(
+            answer.warnings,
+            [
+                "location, market: without 9 kg with a 20-year horizon",
+                "location, market: the clouds' own totals differ from their scopes by 2 kg; the \
+                 scopes are counted",
+                "location, market: as each cloud reports it: aws scope 1; gcp scope 2",
+                "location, market: holds negative figures (aws)",
+                "location: 3 kg are labelled CO2 (aws)",
+                "market: 4 kg are labelled CO2 (aws)",
+            ]
+        );
+        let facts: Value = serde_json::from_str(&answer.facts).expect("JSON");
+        let notes = facts["notes"].as_array().expect("a list");
+        assert_eq!(notes.len(), answer.warnings.len());
+        assert_eq!(notes[3]["basis"], json!(["location", "market"]));
+    }
+
     /// Nothing is said of an answer that lacks nothing.
     #[test]
     fn a_whole_answer_has_no_note() {

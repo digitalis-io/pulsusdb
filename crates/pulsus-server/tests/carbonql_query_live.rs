@@ -490,6 +490,43 @@ async fn published_while_asked() {
         assert_eq!(held, kilograms(["420", "147"]), "{tenant}");
         assert_eq!(asked(tenant), kilograms(["400", "135"]), "{tenant}");
     }
+    for statement in ["read carbon_imports", SECOND] {
+        proxy.lay_on_every(statement, Fault::LoseInsert);
+        assert_lost(&get(port, "t1", &query));
+        proxy.lift(statement);
+    }
+}
+
+/// Every question is refused alike, also one for which nothing has to be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_without_the_tables() {
+    skip_unless_live!();
+    let port: u16 = 31_380;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_carbonql_unbuilt_it")).await;
+    let _server = spawn(port, &database);
+    let within = "sum(sum_over_time(carbonql:emissions[10d]))";
+    for path in [
+        path(NOVEMBER_ASKED, AT),
+        path(within, Times::At(NOVEMBER + 19 * 86_400)),
+    ] {
+        let reply = get(port, "t1", &path);
+        let error = "SOURCE_UNAVAILABLE: this database was built without CarbonQL";
+        let expected = (503, envelope("unavailable", error));
+        assert_eq!((reply.status, reply.body), expected, "{path}");
+    }
+}
+
+/// The answer when the connection to ClickHouse broke.
+fn assert_lost(reply: &Reply) {
+    let body: Value = serde_json::from_str(&reply.body).expect("JSON");
+    let error = body["error"].as_str().unwrap_or_default();
+    let says_so = error.starts_with("SOURCE_UNAVAILABLE: ") && error.ends_with("; send it again");
+    assert_eq!(
+        (reply.status, &body["errorType"], says_so),
+        (503, &json!("unavailable"), true),
+        "{}",
+        reply.body
+    );
 }
 
 /// Asks until `path` is answered with `expected`: a push is not there at once.

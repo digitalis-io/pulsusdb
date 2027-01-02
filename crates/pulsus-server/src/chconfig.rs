@@ -459,6 +459,7 @@ fn carbon_tables_from(config: &Config) -> CarbonTables {
         cluster: config.cluster.clone(),
         rows: of_all_shards(config, CarbonQl::ROWS_TABLE),
         most_series: config.reader.carbon_max_series,
+        are_missing: false,
     }
 }
 

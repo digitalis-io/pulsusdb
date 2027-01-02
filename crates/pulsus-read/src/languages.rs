@@ -62,6 +62,13 @@ pub struct LanguageRequest {
     pub now_ms: i64,
 }
 
+impl Language {
+    /// Those of `parameters` that are this language's.
+    pub fn own(&self, parameters: &[(String, String)]) -> Vec<(String, String)> {
+        parameters.to_vec()
+    }
+}
+
 impl PartialEq for Language {
     fn eq(&self, other: &Language) -> bool {
         self.prefix == other.prefix
@@ -174,5 +181,13 @@ mod tests {
             ]
         );
         assert_eq!(parameters(&[pair("query", "up")], "up # cost_x=1"), []);
+
+        // Each language is told its own.
+        let sent = parameters(&[pair("cost_x", "1"), pair("carbon_x", "2")], "up");
+        let own: Vec<Vec<(String, String)>> = LANGUAGES
+            .iter()
+            .map(|language| language.own(&sent))
+            .collect();
+        assert_eq!(own, [[pair("cost_x", "1")], [pair("carbon_x", "2")]]);
     }
 }

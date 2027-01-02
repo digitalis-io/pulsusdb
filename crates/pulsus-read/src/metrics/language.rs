@@ -269,10 +269,12 @@ impl MetricsEngine {
 mod tests {
     use std::sync::Arc;
 
+    use pulsus_carbonql::query::render::CarbonTables;
     use pulsus_language::error::Code;
     use pulsus_recent::promql::{PromqlStore, StoreConfig};
 
     use super::*;
+    use crate::languages::LanguageRequest;
     use crate::logql::TooBroadReason;
     use crate::logql::explain::PlanExplain;
 
@@ -431,7 +433,7 @@ mod tests {
         assert_eq!(server.requests().len(), 1);
 
         // An error of the server that means something to the language.
-        for (code, is_refusal) in [(TOO_LATE, true), (60, false)] {
+        for (code, is_refusal) in [(TOO_LATE, true), (60, false), (210, true)] {
             let server = StubServer::start(Mode::Code(code));
             let engine = engine_over(&server).await;
             let asked = three(&Reading::new(&engine, None), |_| Ok(0)).await;
@@ -444,5 +446,67 @@ mod tests {
             };
             assert_eq!(found, is_refusal, "{code}: {asked:?}");
         }
+    }
+
+    /// What a question of emissions over ten days of November is answered
+    /// when nothing may be sent.
+    async fn refused_at_once(filter: &str, are_missing: bool) -> ReadError {
+        let server = StubServer::start(Mode::Code(210));
+        let cache = LabelCache::new(stub_client(&[&server]).await, cache_config());
+        let client = stub_client(&[&server]).await;
+        let tables = LanguageTables {
+            cost: None,
+            carbon: Some(CarbonTables {
+                database: "d".to_owned(),
+                cluster: None,
+                rows: "carbon_rows".to_owned(),
+                most_series: 10,
+                are_missing,
+            }),
+        };
+        let until_ms = 1_795_132_800_000;
+        let engine = MetricsEngine::new(client, Arc::new(cache), metrics_config())
+            .with_language_tables(tables)
+            .with_language_request(LanguageRequest {
+                now_ms: until_ms + 86_400_000,
+                ..LanguageRequest::default()
+            });
+        let query = format!("sum_over_time(carbonql:emissions{{{filter}}}[10d])");
+        let expr = pulsus_promql::parse(&query).expect("it parses");
+        let params = MetricQueryParams {
+            start_ms: until_ms,
+            end_ms: until_ms,
+            step_ms: 0,
+            peer_view: None,
+        };
+        let tenant = Tenant::from_header(None, false).expect("no header is the empty tenant");
+        let asked = engine.query(&tenant, &expr, &params).await;
+        assert_eq!(server.requests(), [""; 0]);
+        asked.expect_err("it is refused")
+    }
+
+    /// The same refusal as a question that sends a statement gets.
+    #[tokio::test]
+    async fn missing_tables_are_told_when_nothing_is_read() {
+        let refused = refused_at_once("", true).await;
+        assert!(
+            matches!(&refused, ReadError::Language(found) if *found == figures::not_built()),
+            "{refused:?}"
+        );
+    }
+
+    /// The memory for a pattern is checked before it is compiled, and a
+    /// refusal quotes the pattern as it was written.
+    #[tokio::test]
+    async fn a_pattern_is_compiled_within_its_bound() {
+        // Its program is small, and what it is made from is not.
+        let pattern = format!("(?i){}", r"[\p{L}\P{L}]".repeat(400));
+        let filter = format!("provider=~{pattern:?}");
+        let refused = refused_at_once(&filter, false).await;
+        let ReadError::Promql(PromqlError::InvalidRegexMatcher { detail }) = &refused else {
+            panic!("{refused:?}");
+        };
+        let begins = format!("^(?:{pattern})$, error: expression too large: ");
+        assert!(detail.starts_with(&begins), "{detail:.100}");
     }
 }

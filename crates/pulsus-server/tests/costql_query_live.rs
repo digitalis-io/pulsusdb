@@ -2006,6 +2006,24 @@ async fn one_state_of_the_bills() {
         assert_eq!(held, before, "{tenant}");
         assert_eq!(pounds_of(tenant), after, "{tenant}");
     }
+    // The connection breaks during either statement.
+    for after in [0, 1] {
+        proxy.lay_after(SECOND, after, Fault::LoseInsert);
+        assert_lost(&get(port, "t1", &path));
+    }
+}
+
+/// The answer when the connection to ClickHouse broke.
+fn assert_lost(reply: &Reply) {
+    let body: Value = serde_json::from_str(&reply.body).expect("JSON");
+    let error = body["error"].as_str().unwrap_or_default();
+    let says_so = error.starts_with("SOURCE_UNAVAILABLE: ") && error.ends_with("; send it again");
+    assert_eq!(
+        (reply.status, &body["errorType"], says_so),
+        (503, &json!("unavailable"), true),
+        "{}",
+        reply.body
+    );
 }
 
 /// T20. Bills are kept for two months.

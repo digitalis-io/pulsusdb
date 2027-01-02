@@ -587,8 +587,7 @@ fn horizons_and_gases(store: &mut Store) -> Vec<Case> {
             &[("location", "10", month, &[]), ("market", "14", month, &[])],
             &[
                 in_part,
-                "location: without {7} kg with a 20-year horizon",
-                "market: without {7} kg with a 20-year horizon",
+                "location, market: without {7} kg with a 20-year horizon",
             ],
         ),
         case(
@@ -737,14 +736,8 @@ fn what_rows_hold(store: &mut Store) -> Vec<Case> {
     }
 
     let month = "2026-11";
-    let negative = [
-        "location: holds negative figures (aws)",
-        "market: holds negative figures (aws)",
-    ];
-    let of_account = [
-        "location: holds negative figures (aws); P",
-        "market: holds negative figures (aws); P",
-    ];
+    let negative = ["location, market: holds negative figures (aws)"];
+    let of_account = ["location, market: holds negative figures (aws); P"];
     const OF_P: &[(&str, &str)] = &[("billing_account", "P")];
     const OF_R: &[(&str, &str)] = &[("billing_account", "R")];
     let by_account = [
