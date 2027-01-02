@@ -1,5 +1,7 @@
 //! Why a request is refused, and how that is answered.
 
+use std::fmt::Display;
+
 use pulsus_catalogue::claim::ClaimError;
 use pulsus_clickhouse::ChError;
 
@@ -58,7 +60,7 @@ pub enum DeliveryError {
 }
 
 /// The name ClickHouse gives a table that does not exist (`UNKNOWN_TABLE`).
-const UNKNOWN_TABLE: i32 = 60;
+pub const UNKNOWN_TABLE: i32 = 60;
 
 impl From<ClaimError> for DeliveryError {
     fn from(failure: ClaimError) -> Self {
@@ -80,6 +82,16 @@ pub struct ErrorAnswer {
     pub code: Option<&'static str>,
     pub status: u16,
     pub error_type: &'static str,
+}
+
+impl ErrorAnswer {
+    /// The text a client reads for `refusal`, which is answered like this.
+    pub fn text(self, refusal: &impl Display) -> String {
+        match self.code {
+            Some(code) => format!("{code}: {refusal}"),
+            None => refusal.to_string(),
+        }
+    }
 }
 
 impl DeliveryError {
@@ -132,9 +144,6 @@ impl DeliveryError {
 
     /// The text a client reads.
     pub fn text(&self) -> String {
-        match self.answer().code {
-            Some(code) => format!("{code}: {self}"),
-            None => self.to_string(),
-        }
+        self.answer().text(self)
     }
 }

@@ -14,14 +14,18 @@
 //! | [`publication`] | what a bill's publication holds, and which bill may follow another |
 //! | [`catalogue`] | the statements over the lines, and which of them a report reads |
 //! | `log` | the lines that a bill writes to the log |
+//! | [`query`] | what a cost name asked through PromQL answers |
+//! | [`errors`] | why a cost query is refused, and how that is answered |
 
 pub mod bill;
 pub mod catalogue;
+pub mod errors;
 pub mod focus;
 pub mod kind;
 mod log;
 pub mod part;
 pub mod publication;
+pub mod query;
 pub mod source;
 pub mod totals;
 

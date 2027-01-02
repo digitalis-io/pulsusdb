@@ -609,6 +609,7 @@ impl MetricsEngine {
         self.fetch_lookup_each::<super::rows::NodeSeriesRow>(stmt, |row| {
             let labels = row.key.iter().map(|(k, v)| (k.as_str(), v.as_str()));
             table.meet(&row.metric_name, row.fingerprint, labels);
+            Ok(())
         })
         .await?;
         Ok(table.finish())

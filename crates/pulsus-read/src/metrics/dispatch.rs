@@ -335,7 +335,12 @@ mod leaf {
             read: T,
             list: impl FnOnce(ReadSettings) -> QuerySettings,
         ) -> Self {
-            let settings = list(read.settings());
+            let settings = read
+                .parameters()
+                .iter()
+                .fold(list(read.settings()), |settings, (name, value)| {
+                    settings.parameter(name, value)
+                });
             Outgoing { read, settings }
         }
     }
@@ -451,26 +456,26 @@ mod leaf {
             sent: Outgoing<impl Sendable>,
         ) -> Result<Vec<R>, ReadError> {
             let mut out = Vec::new();
-            self.fetch_each_with(sent, |row| out.push(row)).await?;
+            self.fetch_each_with(sent, |row| {
+                out.push(row);
+                Ok(())
+            })
+            .await?;
             Ok(out)
         }
 
         /// [`Self::fetch_rows_with`], each row given to `each` as it is
-        /// decoded and none kept.
+        /// decoded and none kept. An error of `each` ends the read.
         pub(crate) async fn fetch_each_with<R: ChRow>(
             &self,
             sent: Outgoing<impl Sendable>,
-            mut each: impl FnMut(R),
+            each: impl FnMut(R) -> Result<(), ReadError>,
         ) -> Result<(), ReadError> {
             let Outgoing { read, settings } = sent;
             let stream = self
                 .stream::<R, _>(read.into_sql(), settings, clickhouse::query::NoTables)
                 .await?;
-            drain_each(stream, self.read_max_memory_bytes, |row| {
-                each(row);
-                Ok(())
-            })
-            .await
+            drain_each(stream, self.read_max_memory_bytes, each).await
         }
 
         /// Issue #989 step 5.1: one charged statement, each row handed to

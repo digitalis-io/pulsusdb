@@ -157,4 +157,17 @@ pub enum QueryResult {
     /// M7-A5b-i: a range-query result carrying at least one histogram-
     /// valued point (metrics-only).
     MatrixHist(Vec<HistMatrixSeries>),
+    /// What a language asked through PromQL answers: amounts as texts.
+    Exact(ExactAnswer),
+}
+
+/// An answer whose values are exact and never floats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExactAnswer {
+    /// Whether a range was asked for, and not one time.
+    pub range: bool,
+    pub series: Vec<pulsus_costql::query::Series>,
+    pub language: &'static crate::languages::Language,
+    /// What the language's member of the response holds.
+    pub facts: serde_json::Value,
 }

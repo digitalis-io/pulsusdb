@@ -2121,10 +2121,12 @@ dependencies = [
  "pulsus-config",
  "pulsus-delivery",
  "pulsus-model",
+ "pulsus-promql",
  "pulsus-schema",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror 2.0.18",
  "tracing",
 ]
 
@@ -2258,6 +2260,7 @@ dependencies = [
  "prost",
  "pulsus-clickhouse",
  "pulsus-config",
+ "pulsus-costql",
  "pulsus-logql",
  "pulsus-meter",
  "pulsus-model",

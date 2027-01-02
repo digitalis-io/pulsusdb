@@ -60,7 +60,8 @@ async fn engine_for(
         options.explain_only,
     )
     .map(crate::request_id::tag)
-    .map_err(|_| ApiError::Unavailable)?;
+    .map_err(|_| ApiError::Unavailable)?
+    .with_language_parameters(options.language_parameters);
     let engine = match options.lookback_ms {
         Some(ms) => engine.with_lookback_ms(ms),
         None => engine,
@@ -90,6 +91,8 @@ pub(super) struct EngineOptions {
     /// Issue #914: `X-Pulsus-Explain: only`: the engine withholds every
     /// statement and reads the label cache without registering anything.
     pub(super) explain_only: bool,
+    /// The parameters of the request that are a language's.
+    pub(super) language_parameters: Vec<(String, String)>,
 }
 
 impl From<Option<i64>> for EngineOptions {
@@ -100,6 +103,7 @@ impl From<Option<i64>> for EngineOptions {
             recent: false,
             expiry_ms: None,
             explain_only: false,
+            language_parameters: Vec::new(),
         }
     }
 }
@@ -127,7 +131,8 @@ fn metrics_engine(
     .with_consistency(chconfig::consistency_from(config))?;
     let engine = MetricsEngine::new(client, label_cache, chconfig::metrics_config_from(config))
         .with_eval_gate(eval_gate)
-        .with_rollup_levels(rollup_levels);
+        .with_rollup_levels(rollup_levels)
+        .with_bill_tables(chconfig::bill_tables_from(config));
     Ok(if explain_only {
         engine.explain_only()
     } else {

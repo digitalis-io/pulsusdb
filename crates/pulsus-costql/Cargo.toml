@@ -10,6 +10,9 @@ publish = false
 pulsus-catalogue = { path = "../pulsus-catalogue" }
 pulsus-config = { path = "../pulsus-config" }
 pulsus-delivery = { path = "../pulsus-delivery" }
+pulsus-model = { path = "../pulsus-model" }
+# A cost name is asked through PromQL: its plan's types.
+pulsus-promql = { path = "../pulsus-promql" }
 # `#[derive(Row)]` expands to paths rooted at `clickhouse::`.
 clickhouse.workspace = true
 # A part of a bill is a Parquet file. Its columns are plain or compressed
@@ -22,9 +25,9 @@ bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
-pulsus-model = { path = "../pulsus-model" }
 pulsus-schema = { path = "../pulsus-schema" }

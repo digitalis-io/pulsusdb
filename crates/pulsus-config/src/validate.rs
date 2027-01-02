@@ -496,6 +496,10 @@ pub const PROMQL_MAX_CACHE_SCAN_CEILING: u64 = 200_000_000;
 /// of 100_000.
 pub const PROMQL_MAX_INFO_SERIES_CEILING: u64 = 100_000_000;
 
+/// `reader.cost_max_series`: each series of an answer is held until the
+/// answer is sent.
+pub const COST_MAX_SERIES_CEILING: u64 = 1_000_000;
+
 /// `reader.logql_scan_budget_bytes` — the per-query byte scan budget
 /// (`max_bytes_to_read`, and the paging loop's `spent >= budget`
 /// termination). A huge budget defeats the guard before any realistic
@@ -996,6 +1000,16 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
             "the per-query evaluation sample budget",
         ));
     }
+    positive_u64("reader.cost_max_series", cfg.reader.cost_max_series)?;
+    if cfg.reader.cost_max_series > COST_MAX_SERIES_CEILING {
+        return Err(ceiling_err(
+            "reader.cost_max_series",
+            COST_MAX_SERIES_CEILING,
+            1,
+            "the limit of a cost answer's series",
+        ));
+    }
+    positive_u64("reader.cost_max_rows_read", cfg.reader.cost_max_rows_read)?;
     positive_u64(
         "reader.promql_max_metric_fanout",
         cfg.reader.promql_max_metric_fanout,
@@ -2119,6 +2133,16 @@ mod tests {
             |c, v| c.reader.promql_max_samples = v,
             u64::MAX,
             PROMQL_MAX_SAMPLES_CEILING,
+        );
+    }
+
+    #[test]
+    fn cost_max_series_is_at_most_a_million() {
+        assert_ceiling_boundary(
+            "reader.cost_max_series",
+            |config, series| config.reader.cost_max_series = series,
+            u64::MAX,
+            COST_MAX_SERIES_CEILING,
         );
     }
 

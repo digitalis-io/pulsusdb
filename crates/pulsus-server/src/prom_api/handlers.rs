@@ -186,7 +186,7 @@ pub(super) async fn query_impl(
         Some(v) => Some(params::parse_timeout(v)?),
         None => None,
     };
-    let (lookback_ms, opts) = query_options(&pairs, headers)?;
+    let (lookback_ms, opts) = query_options(&pairs, query, headers)?;
     let query_params = MetricQueryParams {
         start_ms: at_ms,
         end_ms: at_ms,
@@ -310,7 +310,7 @@ pub(super) async fn query_range_impl(
         Some(v) => Some(params::parse_timeout(v)?),
         None => None,
     };
-    let (lookback_ms, opts) = query_options(&pairs, headers)?;
+    let (lookback_ms, opts) = query_options(&pairs, query, headers)?;
     // Issue #948: one membership view for the whole request, its copy and
     // its tails included.
     let query_params = MetricQueryParams {
@@ -372,18 +372,22 @@ fn request_view(state: &AppState) -> Option<std::sync::Arc<pulsus_recent::member
 
 /// How a `query`/`query_range` answer is asked for beyond its expression
 /// and range (issue #499).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ResponseOptions {
     explain: ExplainMode,
     limit: Option<usize>,
     stats_requested: bool,
+    /// What is sent to a language that is asked through PromQL.
+    language_parameters: Vec<(String, String)>,
 }
 
 /// The parameters `query` and `query_range` share beyond their range
 /// (issue #499): `lookback_delta`, `limit` and `stats`, all parsed before
-/// any engine work, so an invalid value is a `400 bad_data`.
+/// any engine work, so an invalid value is a `400 bad_data`; and those of a
+/// language, which alone knows whether they are valid.
 fn query_options(
     pairs: &[(String, String)],
+    query: &str,
     headers: &HeaderMap,
 ) -> Result<(Option<i64>, ResponseOptions), ParamError> {
     let lookback_ms = params::parse_lookback_delta(params::nonempty(pairs, "lookback_delta"))?;
@@ -394,6 +398,7 @@ fn query_options(
             explain: crate::middleware::explain_mode(headers),
             limit,
             stats_requested: params::nonempty(pairs, "stats").is_some(),
+            language_parameters: pulsus_read::languages::parameters(pairs, query),
         },
     ))
 }
@@ -432,6 +437,7 @@ async fn run_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
+        language_parameters: opts.language_parameters,
     };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
@@ -510,10 +516,10 @@ fn with_recent_header(
     let outcome = outcome.or_else(|| {
         (!recent && evaluated && reads_a_selector(expr)).then_some(pulsus_read::Outcome::Request)
     });
-    if let Some(o) = outcome {
+    if let Some(outcome) = outcome {
         res.headers_mut().insert(
             axum::http::HeaderName::from_static("x-pulsus-recent"),
-            axum::http::HeaderValue::from_static(o.label()),
+            axum::http::HeaderValue::from_static(outcome.label()),
         );
     }
     res
@@ -549,11 +555,11 @@ fn with_read_cache_headers(
         axum::http::HeaderValue::from_static(header.as_str()),
     );
     if let Some(ms) = through_ms.filter(|_| header != read_cache::Header::Bypass)
-        && let Ok(v) = axum::http::HeaderValue::from_str(&ms.to_string())
+        && let Ok(value) = axum::http::HeaderValue::from_str(&ms.to_string())
     {
         headers.insert(
             axum::http::HeaderName::from_static("x-pulsus-read-cache-through"),
-            v,
+            value,
         );
     }
     res
@@ -571,12 +577,12 @@ fn range_request<'a>(
     whole: &WholeRequest,
     access: Access,
 ) -> Result<read_cache::RangeRequest<'a>, ApiError> {
-    let p = whole.params();
+    let params = whole.params();
     let facts = whole.facts()?;
     let key = read_cache::CacheKey::new(
         tenant.clone(),
         query,
-        p,
+        params,
         engine.lookback_ms(),
         whole.resolution_ms(),
     )
@@ -585,7 +591,7 @@ fn range_request<'a>(
     Ok(read_cache::RangeRequest {
         key,
         query,
-        params: p.clone(),
+        params: params.clone(),
         facts,
         retention_floor_ms: state
             .retention_days()
@@ -608,24 +614,25 @@ async fn run_explain_only(
     tenant: &Tenant,
     expr: &Expr,
     query: &str,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     opts: ResponseOptions,
     expiry_ms: i64,
 ) -> Result<Response, ApiError> {
-    let range = p.step_ms > 0;
+    let range = params.step_ms > 0;
     let engine_options = EngineOptions {
         lookback_ms,
         recent: false,
         expiry_ms: Some(expiry_ms),
         explain_only: true,
+        language_parameters: opts.language_parameters,
     };
     let stats = opts.stats_requested;
     let cache = state.read_cache.get().cloned().filter(|_| range);
     let (answer, read_cache_label) = with_engine(state, engine_options, |engine| {
         let cache = cache.clone();
         async move {
-            let whole = engine.compile_whole(expr, p);
-            let mut eval_p = p.clone();
+            let whole = engine.compile_whole(expr, params);
+            let mut eval_p = params.clone();
             let mut label = None;
             let mut peer_miss = false;
             if let Some(cache) = cache {
@@ -655,7 +662,7 @@ async fn run_explain_only(
                         return Ok((empty, label));
                     }
                     read_cache::RangePreview::Hit { tail } => eval_p = tail,
-                    read_cache::RangePreview::Miss => peer_miss = cache.may_ask_peers(p),
+                    read_cache::RangePreview::Miss => peer_miss = cache.may_ask_peers(params),
                     read_cache::RangePreview::Bypass(_) => {}
                 }
             }
@@ -694,7 +701,7 @@ async fn run_range_query(
     tenant: &Tenant,
     expr: &Expr,
     query: &str,
-    p: &MetricQueryParams,
+    params: &MetricQueryParams,
     opts: ResponseOptions,
     at_ms: i64,
     expiry_ms: i64,
@@ -703,19 +710,20 @@ async fn run_range_query(
     let cache = match cache {
         Some(c) if opts.explain == ExplainMode::Off => c,
         other => {
-            if let Some(c) = other {
-                c.record_bypass(read_cache::BypassReason::Explain);
+            if let Some(cache) = other {
+                cache.record_bypass(read_cache::BypassReason::Explain);
             }
+            let recent = opts.explain == ExplainMode::Off && !opts.stats_requested;
             let res = run_query(
                 state,
                 lookback_ms,
                 tenant,
                 expr,
                 query,
-                p,
+                params,
                 opts,
                 at_ms,
-                opts.explain == ExplainMode::Off && !opts.stats_requested,
+                recent,
                 expiry_ms,
             )
             .await?;
@@ -735,12 +743,13 @@ async fn run_range_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
+        language_parameters: opts.language_parameters,
     };
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
         async move {
             engine.set_query_text(query);
-            let whole = engine.compile_whole(expr, p);
+            let whole = engine.compile_whole(expr, params);
             let req = range_request(state, &engine, &cache, tenant, query, &whole, Access::Serve)?;
             let answer =
                 read_cache::answer_range_on(&cache, &engine, tenant, expr, &whole, req).await?;
@@ -1138,8 +1147,9 @@ pub(crate) async fn status_runtimeinfo(State(state): State<AppState>) -> Respons
     let rollup_levels = state
         .rollup_levels
         .get()
-        .map(|l| {
-            l.levels
+        .map(|levels| {
+            levels
+                .levels
                 .iter()
                 .map(|level| pulsus_read::metrics::rollup::duration_text(level.res_ms))
                 .collect()
@@ -1395,14 +1405,14 @@ mod tests {
     /// Percent-encodes every byte outside the unreserved set — `+` and
     /// space included, because a `+` in a form value decodes to a space
     /// and would silently change the query.
-    fn urlencode(s: &str) -> String {
-        let mut out = String::with_capacity(s.len() * 3);
-        for b in s.bytes() {
-            match b {
+    fn urlencode(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() * 3);
+        for byte in text.bytes() {
+            match byte {
                 b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(b as char)
+                    out.push(byte as char)
                 }
-                _ => out.push_str(&format!("%{b:02X}")),
+                _ => out.push_str(&format!("%{byte:02X}")),
             }
         }
         out
@@ -1595,18 +1605,18 @@ mod tests {
         let paren = |levels: usize| format!("{}1{}", "(".repeat(levels), ")".repeat(levels));
         let unary = |ops: usize| format!("{}1", "- ".repeat(ops));
         let sum_chain = |terms: usize| {
-            let mut q = "sum(m0)".to_string();
+            let mut query = "sum(m0)".to_string();
             for i in 1..terms {
-                q.push_str(&format!(" + sum(m{i})"));
+                query.push_str(&format!(" + sum(m{i})"));
             }
-            q
+            query
         };
         let or_chain = |terms: usize| {
-            let mut q = r#"up{i="0"}"#.to_string();
+            let mut query = r#"up{i="0"}"#.to_string();
             for i in 1..terms {
-                q.push_str(&format!(r#" or up{{i="{i}"}}"#));
+                query.push_str(&format!(r#" or up{{i="{i}"}}"#));
             }
-            q
+            query
         };
         let label_replace = |levels: usize| {
             format!(
@@ -2255,9 +2265,9 @@ mod tests {
         let levels = |secs: &[i64]| Levels {
             levels: secs
                 .iter()
-                .map(|s| Level {
-                    res_ms: s * 1000,
-                    table: format!("metric_samples_{s}s"),
+                .map(|seconds| Level {
+                    res_ms: seconds * 1000,
+                    table: format!("metric_samples_{seconds}s"),
                     from_ms: 0,
                 })
                 .collect(),

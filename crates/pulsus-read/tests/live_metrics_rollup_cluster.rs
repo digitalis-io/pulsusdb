@@ -4047,6 +4047,7 @@ fn cc_series(result: &QueryResult, params: &MetricQueryParams) -> (&'static str,
         QueryResult::Scalar(v) => ("scalar", vec![format!("0:{}", cc_bits(*v))]),
         QueryResult::String(s) => ("string", vec![format!("0:{s:?}")]),
         QueryResult::Streams { .. } => ("streams", vec!["a log result".to_string()]),
+        QueryResult::Exact(_) => ("exact", vec!["a result of another language".to_string()]),
     }
 }
 

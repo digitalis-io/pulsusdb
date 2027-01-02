@@ -142,8 +142,8 @@ pub(super) async fn storage<Kind: DataKind>(state: &AppState) -> Result<Storage,
     })
 }
 
-/// A status `pulsus_delivery` decided on.
-pub(super) fn http_status(status: u16) -> StatusCode {
+/// A status that an [`pulsus_delivery::errors::ErrorAnswer`] has.
+pub(crate) fn http_status(status: u16) -> StatusCode {
     StatusCode::from_u16(status).expect("only HTTP statuses are decided on")
 }
 

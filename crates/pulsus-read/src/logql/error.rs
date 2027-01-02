@@ -715,6 +715,10 @@ pub enum ReadError {
     #[error("internal error: {0}")]
     Contract(crate::metrics::render::check::Breach),
 
+    /// What CostQL refuses, answered as it says.
+    #[error("{}", .0.text())]
+    Cost(#[from] pulsus_costql::errors::CostError),
+
     /// Issue M6-09: a metric query whose log range carries a pipeline
     /// stage beyond plain line filters (a parser, label filter,
     /// `line_format`, `label_format`, or `unwrap`). Executing the pipeline
@@ -841,9 +845,9 @@ pub enum ReadError {
 }
 
 impl From<super::pipeline::PipelineError> for ReadError {
-    fn from(e: super::pipeline::PipelineError) -> Self {
+    fn from(error: super::pipeline::PipelineError) -> Self {
         ReadError::PipelineInvalid {
-            reason: e.to_string(),
+            reason: error.to_string(),
         }
     }
 }
@@ -858,10 +862,10 @@ mod tests {
     #[test]
     fn pipeline_invalid_display_is_the_bare_reason_byte_exact() {
         let reason = "count min sketches are only supported on instant queries";
-        let e = ReadError::PipelineInvalid {
+        let error = ReadError::PipelineInvalid {
             reason: reason.to_string(),
         };
-        assert_eq!(e.to_string(), reason);
+        assert_eq!(error.to_string(), reason);
     }
 
     #[test]

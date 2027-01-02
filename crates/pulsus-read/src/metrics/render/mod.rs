@@ -2735,7 +2735,7 @@ mod tests {
             .map(|at| &inner[at..at + inner[at..].find("} = front;").unwrap_or(0)])
             .unwrap_or_default();
         if !destructure.lines().any(|l| l.trim() == "tenant,")
-            || !inner.contains("self.compile(grid, tenant, planned?)")
+            || !inner.contains("self.compile(grid, tenant, planned)")
         {
             failures.push(
                 "(e) `query_inner_facts` does not pass the `Front`'s tenant to `compile`"
@@ -2887,6 +2887,8 @@ mod tests {
             ("explain.rs", "route_note"),
             // Step 9c: a read hands over the text it holds, or lends it.
             ("exec.rs", "into_sql"),
+            // A language's own statement.
+            ("language.rs", "into_sql"),
             ("exec.rs", "sql"),
             // Step 9b-2: a selector's name, borrowed.
             ("exec.rs", "read_name"),

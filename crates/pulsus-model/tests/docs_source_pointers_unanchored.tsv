@@ -828,7 +828,7 @@ docs/query-lowering.md	traces/compile.rs:192	not_in_this_repository
 docs/query-lowering.md	traces/compile.rs:197	not_in_this_repository
 docs/query-lowering.md	traces_search_plan_parts.rs:55-61	not_in_this_repository
 docs/query-to-sql.md	canonical_labels.rs:131-163	no_name_the_target_file_holds
-docs/query-to-sql.md	client_agg.rs:2207	no_name_the_target_file_holds
+docs/query-to-sql.md	client_agg.rs:2214	no_name_the_target_file_holds
 docs/query-to-sql.md	crates/pulsus-config/src/model.rs:698	pinned_to_another_version
 docs/query-to-sql.md	crates/pulsus-logql/src/ast.rs:237	no_name_the_target_file_holds
 docs/query-to-sql.md	crates/pulsus-logql/src/ast.rs:242	no_name_the_target_file_holds
@@ -836,7 +836,7 @@ docs/query-to-sql.md	crates/pulsus-logql/src/ast.rs:248	no_name_the_target_file_
 docs/query-to-sql.md	crates/pulsus-logql/src/ast.rs:251	no_name_the_target_file_holds
 docs/query-to-sql.md	crates/pulsus-read/src/canonical_labels.rs:131-163	no_name_the_target_file_holds
 docs/query-to-sql.md	crates/pulsus-read/src/logql/compile.rs:672	no_name_the_target_file_holds
-docs/query-to-sql.md	crates/pulsus-read/src/logql/error.rs:755-758	no_name_the_target_file_holds
+docs/query-to-sql.md	crates/pulsus-read/src/logql/error.rs:759-762	no_name_the_target_file_holds
 docs/query-to-sql.md	crates/pulsus-read/src/logql/ip.rs:197	no_name_the_target_file_holds
 docs/query-to-sql.md	crates/pulsus-read/src/logql/labels.rs:328	no_name_the_target_file_holds
 docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1643	no_name_the_target_file_holds
@@ -908,8 +908,8 @@ docs/query-to-sql.md	filter.rs:76-79	not_in_this_repository
 docs/query-to-sql.md	filter.rs:973	not_in_this_repository
 docs/query-to-sql.md	fmt.go:32	pinned_to_another_version
 docs/query-to-sql.md	labels.rs:328	ambiguous_basename
-docs/query-to-sql.md	logql/charge.rs:1326	no_name_the_target_file_holds
-docs/query-to-sql.md	logql/error.rs:748-754	no_name_the_target_file_holds
+docs/query-to-sql.md	logql/charge.rs:1329	no_name_the_target_file_holds
+docs/query-to-sql.md	logql/error.rs:752-758	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/exec/metric.rs:344	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/exec/metric.rs:591	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/exec/metric_routes.rs:422	no_name_the_target_file_holds
