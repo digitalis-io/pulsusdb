@@ -89,13 +89,15 @@ impl<'l> Routes<'l> {
 }
 
 /// Request-grid path, one selector of a `kind` request: its arm, and its
-/// range rounded in place (D6) when it is a counter that misses.
+/// range rounded in place (D6) when it is a counter that misses, unless it
+/// is read as it is written.
 pub(super) fn select(
     routes: &mut Routes<'_>,
     sel: &mut SelectorSpec,
     params: &PlanParams,
     kind: Kind,
     res: i64,
+    as_written: bool,
 ) -> Arm {
     if !rollup::eligible(sel) {
         return Arm::Raw;
@@ -103,7 +105,7 @@ pub(super) fn select(
     if let Some(route) = routes.route_once(sel, params, res) {
         return Arm::Level(route);
     }
-    if let Some(r2) = counter_rounding(routes, sel, params, kind, res) {
+    if !as_written && let Some(r2) = counter_rounding(routes, sel, params, kind, res) {
         // Set whether or not it then routes, as before.
         sel.range_ms = Some(r2);
         return routes
@@ -147,9 +149,13 @@ pub(super) fn decide(
     let levels = planned.levels.as_ref();
     let mut routes = levels.map(|lv| Routes::new(lv));
     // Issue #18: a range query whose range selects a level, and whose
-    // selectors that level serves at its bucket ends, is read at them.
+    // selectors that level serves at its bucket ends, is read at them. An
+    // inner chart keeps its moments and its ranges: a peak must not be lost
+    // in a wider mean (issue #1171).
     let lattice = match (levels, planned.width, routes.as_mut()) {
-        (Some(lv), Some(width), Some(routes)) if planned.kind == Kind::Range => {
+        (Some(lv), Some(width), Some(routes))
+            if planned.kind == Kind::Range =>
+        {
             rollup::lattice_grid(plan, grid, lv, width, routes).map(|(l, g)| (Arc::clone(lv), l, g))
         }
         _ => None,
@@ -188,7 +194,7 @@ pub(super) fn decide(
             for sel in &mut plan.selectors {
                 let arm = match (&routing, routes.as_mut()) {
                     (Some((_, res)), Some(routes)) => {
-                        select(routes, sel, &params, planned.kind, *res)
+                        select(routes, sel, &params, planned.kind, *res, false)
                     }
                     _ => Arm::Raw,
                 };
@@ -294,4 +300,150 @@ fn read_mix(arms: &HashMap<SelectorId, Arm>) -> (ReadMix, usize) {
         _ => ReadMix::Mixed,
     };
     (mix, routed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::compiled::MemoryMode;
+    use crate::metrics::exec::MetricsEngine;
+    use crate::metrics::exec::instant_routing_tests::defaults;
+    use crate::metrics::labels::LabelCache;
+    use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+    use crate::metrics::read_cache_stub_tests::metrics_config;
+    use crate::metrics::rollup::LevelSlot;
+    use crate::metrics::stub_server::{Mode, StubServer};
+
+    /// 2025-12-06 00:00 UTC, on every level's grid.
+    const MIDNIGHT: i64 = 1_764_979_200_000;
+    const SECOND: i64 = 1_000;
+    const MINUTE: i64 = 60 * SECOND;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+
+    /// An engine with the default levels, which sends nothing here.
+    async fn engine() -> MetricsEngine {
+        let server = StubServer::start(Mode::Code(60));
+        let slot = LevelSlot::new();
+        slot.set((*defaults()).clone());
+        let cache = LabelCache::new(stub_client(&[&server]).await, cache_config());
+        MetricsEngine::new(
+            stub_client(&[&server]).await,
+            Arc::new(cache),
+            metrics_config(),
+        )
+        .with_rollup_levels(Arc::new(slot))
+    }
+
+    /// For each selector of `query` over `grid`: the width of the level it is
+    /// read from and the range it is read with, `inside` a window or as the
+    /// whole query.
+    fn read_as(
+        engine: &MetricsEngine,
+        query: &str,
+        grid: &MetricQueryParams,
+        inside: bool,
+    ) -> Vec<(Option<i64>, Option<i64>)> {
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let whole = engine.compile_whole(&expr, grid);
+        let front = engine.compile_front(&tenant, &expr, &whole, grid, MemoryMode::Off);
+        let planned = front.planned.expect("plans");
+        let planned = if inside {
+            let chart = pulsus_promql::InnerChart {
+                expr: expr.clone(),
+                start_ms: grid.start_ms,
+                end_ms: grid.end_ms,
+                step_ms: grid.step_ms,
+            };
+            engine.plan_chart(&chart, grid, planned.levels.as_ref())
+        } else {
+            engine.with_charts(&expr, grid, planned)
+        };
+        let compiled = engine.compile(grid, &tenant, planned.expect("plans"));
+        let width = |arm: &Arm| match arm {
+            Arm::Level(level) => Some(level.res_ms),
+            Arm::Raw => None,
+        };
+        let selectors = compiled.plan.selectors.iter();
+        selectors
+            .map(|sel| (width(&compiled.route.arms[&sel.id]), sel.range_ms))
+            .collect()
+    }
+
+    /// **T2** (issue #1171, W1, W2, W6): an inner chart reads the widest level
+    /// that its own range, offset and step fit, and its range stays as it is
+    /// written; what stands beside a window is read as it was.
+    #[tokio::test]
+    async fn an_inner_chart_is_read_as_written() {
+        let engine = engine().await;
+        let days = |step_ms: i64| MetricQueryParams {
+            start_ms: MIDNIGHT - 30 * DAY,
+            end_ms: MIDNIGHT,
+            step_ms,
+            peer_view: None,
+        };
+        // (query, step, as an inner chart, as a chart of its own)
+        for (query, step_ms, inside, alone) in [
+            (
+                "rate(x[5m])",
+                5 * MINUTE,
+                (Some(MINUTE), 5 * MINUTE),
+                (Some(2 * HOUR), 2 * HOUR),
+            ),
+            (
+                "rate(x[1h])",
+                HOUR,
+                (Some(12 * MINUTE), HOUR),
+                (Some(2 * HOUR), 2 * HOUR),
+            ),
+            (
+                "rate(x[5m])",
+                15 * SECOND,
+                (None, 5 * MINUTE),
+                (Some(2 * HOUR), 2 * HOUR),
+            ),
+            (
+                "rate(x[5m] offset 1s)",
+                5 * MINUTE,
+                (None, 5 * MINUTE),
+                (None, 5 * MINUTE),
+            ),
+            (
+                "rate(x[7m])",
+                7 * MINUTE,
+                (Some(MINUTE), 7 * MINUTE),
+                (Some(2 * HOUR), 2 * HOUR),
+            ),
+        ] {
+            for (is_inside, (width, range_ms)) in [(true, inside), (false, alone)] {
+                assert_eq!(
+                    read_as(&engine, query, &days(step_ms), is_inside),
+                    [(width, Some(range_ms))],
+                    "{query} by {step_ms}, inside: {is_inside}"
+                );
+            }
+        }
+        let gauge = read_as(&engine, "m", &days(2 * HOUR), true);
+        assert_eq!(gauge, [(Some(2 * HOUR), None)], "a gauge");
+        // The window's own selector, which has no range, still counts for the
+        // level of an instant query: none.
+        let now = MetricQueryParams {
+            start_ms: MIDNIGHT,
+            end_ms: MIDNIGHT,
+            step_ms: 0,
+            peer_view: None,
+        };
+        let beside = "rate(x[4h]) / max_over_time(m[1d:5m])";
+        assert_eq!(
+            read_as(&engine, beside, &now, false),
+            [(None, Some(4 * HOUR))],
+            "{beside}"
+        );
+        assert_eq!(
+            read_as(&engine, "rate(x[4h])", &now, false),
+            [(Some(MINUTE), Some(4 * HOUR))],
+            "with no window beside it"
+        );
+    }
 }

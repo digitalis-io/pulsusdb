@@ -36,10 +36,11 @@ pub use limits::{MAX_EXPR_DEPTH, MAX_EXPR_OPERATORS};
 pub use math::KahanSum;
 pub use parser::{parse, parse_metric_selector};
 pub use plan::{
-    AggOp, BinOp, DEFAULT_LOOKBACK_MS, FillValues, Group, Grouping, KeptLabels, Matching, MathFn,
-    OverTimeFn, OverTimeParamFn, PlanExpr, PlanParams, QueryPlan, RangeFn, RollupUse, ScalarFn,
-    SelectorFill, SelectorId, SelectorSpec, SetOp, exemplar_selectors, metric_selector, pair_keeps,
-    pair_name, plan, reads_eval_time, result_has, series_selector,
+    AggOp, BinOp, ChartWindow, DEFAULT_LOOKBACK_MS, FillValues, Group, Grouping, InnerChart,
+    KeptLabels, Matching, MathFn, OverTimeFn, OverTimeParamFn, PlanExpr, PlanParams, QueryPlan,
+    RangeFn, RollupUse, ScalarFn, SelectorFill, SelectorId, SelectorSpec, SetOp,
+    exemplar_selectors, metric_selector, pair_keeps, pair_name, plan, plan_with_charts,
+    reads_eval_time, result_has, series_selector,
 };
 pub use re2_syntax::re2_pattern_to_rust;
 pub use value::{

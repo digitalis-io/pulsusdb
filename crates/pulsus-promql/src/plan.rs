@@ -56,6 +56,18 @@ pub struct PlanParams {
     pub experimental_functions: bool,
 }
 
+impl PlanParams {
+    /// The last step that is drawn; an instant query's one time.
+    fn last_step_ms(&self) -> i64 {
+        if self.step_ms > 0 {
+            let steps = (self.end_ms - self.start_ms).div_euclid(self.step_ms);
+            self.start_ms + steps * self.step_ms
+        } else {
+            self.end_ms
+        }
+    }
+}
+
 /// The PromQL default staleness lookback (5 minutes), milliseconds.
 pub const DEFAULT_LOOKBACK_MS: i64 = 300_000;
 
@@ -300,13 +312,7 @@ impl SelectorSpec {
         let hi = match self.fetch.at_ms {
             Some(_) => fetch_hi,
             None => {
-                let last = if params.step_ms > 0 {
-                    params.start_ms
-                        + (params.end_ms - params.start_ms).div_euclid(params.step_ms)
-                            * params.step_ms
-                } else {
-                    params.end_ms
-                };
+                let last = params.last_step_ms();
                 let upper_extra = if self.smoothed { params.lookback_ms } else { 0 };
                 last - self.fetch.total_offset_ms + upper_extra
             }
@@ -330,6 +336,29 @@ impl SelectorSpec {
 pub enum RangeSource {
     Selector(SelectorId),
     Subquery(Box<SubqueryPlan>),
+    /// Issue #1171: a subquery whose inner expression is read as a chart.
+    Chart(ChartWindow),
+}
+
+/// Issue #1171: the window `[range:step] (offset o)? (@ t)?` over the points
+/// of one of the plan's [`QueryPlan::charts`]; `chart` is its index there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChartWindow {
+    pub chart: usize,
+    pub range_ms: i64,
+    pub step_ms: i64,
+    pub offset_ms: i64,
+    pub at_ms: Option<i64>,
+}
+
+/// Issue #1171: what stands inside a window, as a range query of its own:
+/// `expr` at every moment that the window needs, for all the query's steps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InnerChart {
+    pub expr: Expr,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub step_ms: i64,
 }
 
 /// A planned subquery `inner[range:step] (offset o)? (@ t)?` — only ever
@@ -1205,6 +1234,16 @@ pub struct QueryPlan {
     /// matching or `label_replace` work from step to step. Evaluation picks
     /// its evaluator from this before anything else runs.
     pub match_nodes: bool,
+    /// Issue #1171: the charts that the query's [`RangeSource::Chart`]s read,
+    /// in the order of the query, equal ones once. Empty in a plan of
+    /// [`plan`].
+    pub charts: Vec<InnerChart>,
+    /// Issue #1171: [`plan_with_charts`] gives this query a chart.
+    pub can_chart: bool,
+    /// Issue #1171: this is the plan of an [`InnerChart`], set by who plans
+    /// it. It is read as it is written, and its series keep the names that
+    /// the end of a query takes away.
+    pub inner: bool,
 }
 
 // Issue #33 architect adjudication (superseding #31's ratified zero-
@@ -1264,13 +1303,57 @@ struct Planner {
     uses_duration_expr: std::cell::Cell<bool>,
     /// Issue #964 part 3a: [`QueryPlan::match_nodes`] before the range test.
     match_nodes: bool,
+    /// [`PlanParams::last_step_ms`].
+    last_step_ms: i64,
+    charts: Charts,
+    /// Issue #1171: what was walked means the whole request's times, which a
+    /// chart of its own would take for its own: `start()`, `end()`, `range()`
+    /// or `step()`, behind an `@` or in a duration too. A `Cell` because the
+    /// fields are resolved through `&Planner`.
+    request_time: std::cell::Cell<bool>,
+}
+
+/// Issue #1171: what the planner knows of the query's charts.
+#[derive(Default)]
+struct Charts {
+    /// Whether windows get theirs ([`plan_with_charts`]).
+    wanted: bool,
+    made: Vec<InnerChart>,
+    /// Whether a window was found that has one, wanted or not.
+    possible: bool,
+    /// Whether the query has a `compare()`.
+    compares: bool,
 }
 
 impl Planner {
-    /// Issue #778: records that `expr` is a duration expression, if it is one.
+    fn new(params: &PlanParams, with_charts: bool) -> Self {
+        Planner {
+            selectors: Vec::new(),
+            experimental: params.experimental_functions,
+            start_ms: params.start_ms,
+            end_ms: params.end_ms,
+            step_ms: params.step_ms,
+            ctx: SubqueryCtx::default(),
+            subquery_depth: 0,
+            uses_duration_expr: std::cell::Cell::new(false),
+            match_nodes: false,
+            last_step_ms: params.last_step_ms(),
+            charts: Charts {
+                wanted: with_charts,
+                ..Charts::default()
+            },
+            request_time: std::cell::Cell::new(false),
+        }
+    }
+
+    /// Issue #778: records that `expr` is a duration expression, if it is one,
+    /// and (issue #1171) whether it is worked out from the request.
     fn note_duration_expr(&self, expr: &Option<DurationExpr>) {
-        if expr.is_some() {
+        if let Some(duration) = expr {
             self.uses_duration_expr.set(true);
+            if reads_the_request(duration) {
+                self.request_time.set(true);
+            }
         }
     }
 
@@ -1380,8 +1463,14 @@ impl Planner {
     /// `SystemTime` error's own duration (upstream permits negative `@`).
     fn resolve_at(&self, at: &Option<parser::AtModifier>) -> Option<i64> {
         at.as_ref().map(|modifier| match modifier {
-            parser::AtModifier::Start => self.start_ms,
-            parser::AtModifier::End => self.end_ms,
+            parser::AtModifier::Start => {
+                self.request_time.set(true);
+                self.start_ms
+            }
+            parser::AtModifier::End => {
+                self.request_time.set(true);
+                self.end_ms
+            }
             parser::AtModifier::At(st) => match st.duration_since(std::time::UNIX_EPOCH) {
                 Ok(d) => d.as_millis() as i64,
                 Err(e) => -(e.duration().as_millis() as i64),
@@ -1390,8 +1479,24 @@ impl Planner {
     }
 }
 
+/// [`plan`], with what stands inside a window of three hours or more read as
+/// a chart of its own ([`QueryPlan::charts`], issue #1171).
+pub fn plan_with_charts(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
+    let planned = plan_with(expr, params, true)?;
+    // What refuses a `compare()` over or in a window does so before anything
+    // is read: such a query has no chart anywhere.
+    if planned.can_chart || planned.charts.is_empty() {
+        return Ok(planned);
+    }
+    plan(expr, params)
+}
+
 /// Plans `expr` into a [`QueryPlan`] against `params`.
 pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
+    plan_with(expr, params, false)
+}
+
+fn plan_with(expr: &Expr, params: PlanParams, with_charts: bool) -> Result<QueryPlan, PromqlError> {
     // Issue #86 (M6-08d): a TOP-LEVEL string literal is a valid instant
     // query (`"Foo"` → `resultType:"string"`; the vendored
     // `literals.test` `expect string` cases). Lifted here — before
@@ -1416,6 +1521,9 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
                 params,
                 uses_duration_expr: false,
                 match_nodes: false,
+                charts: Vec::new(),
+                can_chart: false,
+                inner: false,
             });
         }
         // Issue #154 (owner-approved): a TOP-LEVEL matrix selector of an
@@ -1429,17 +1537,7 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
         if let Expr::MatrixSelector(ms) = stripped
             && params.step_ms == 0
         {
-            let mut planner = Planner {
-                selectors: Vec::new(),
-                experimental: params.experimental_functions,
-                start_ms: params.start_ms,
-                end_ms: params.end_ms,
-                step_ms: params.step_ms,
-                ctx: SubqueryCtx::default(),
-                subquery_depth: 0,
-                uses_duration_expr: std::cell::Cell::new(false),
-                match_nodes: false,
-            };
+            let mut planner = Planner::new(&params, false);
             // Directly through the matrix-selector planner — the
             // identical `SelectorSpec` fetch/pushdown as `rate()`'s
             // argument (the experimental gate inside still fires
@@ -1471,24 +1569,23 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
                 params,
                 uses_duration_expr,
                 match_nodes: false,
+                charts: Vec::new(),
+                can_chart: false,
+                inner: false,
             });
         }
     }
 
-    let mut planner = Planner {
-        selectors: Vec::new(),
-        experimental: params.experimental_functions,
-        start_ms: params.start_ms,
-        end_ms: params.end_ms,
-        step_ms: params.step_ms,
-        ctx: SubqueryCtx::default(),
-        subquery_depth: 0,
-        uses_duration_expr: std::cell::Cell::new(false),
-        match_nodes: false,
-    };
+    let mut planner = Planner::new(&params, with_charts);
     let root = plan_expr(&mut planner, expr)?;
     let uses_duration_expr = planner.uses_duration_expr.get();
     let match_nodes = planner.match_nodes && params.step_ms > 0;
+    let Charts {
+        made: charts,
+        possible,
+        compares,
+        ..
+    } = planner.charts;
     let mut selectors = planner.selectors;
     detect_histogram_stats(&root, &mut selectors);
     assign_rollup_use(&root, &mut selectors);
@@ -1498,6 +1595,9 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
         params,
         uses_duration_expr,
         match_nodes,
+        charts,
+        can_chart: possible && !compares,
+        inner: false,
     })
 }
 
@@ -1531,6 +1631,8 @@ fn detect_histogram_stats(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
             // the buckets. We need the buckets for correct counter reset
             // detection." (`engine.go:4670-4675`).
             RangeSource::Subquery(sq) => walk(&sq.inner, in_accessor, true, selectors),
+            // Its selectors are its own plan's.
+            RangeSource::Chart(_) => {}
         }
     }
 
@@ -2079,6 +2181,25 @@ fn duration_out_of_range(secs: f64) -> bool {
     !(-MAX_SECS..=MAX_SECS).contains(&secs)
 }
 
+/// Whether `expr` has a `step()` or a `range()` in it.
+fn reads_the_request(expr: &DurationExpr) -> bool {
+    match expr {
+        DurationExpr::Number(_) => false,
+        DurationExpr::Step | DurationExpr::Range => true,
+        DurationExpr::Pos(inner) | DurationExpr::Neg(inner) | DurationExpr::Wrapped(inner) => {
+            reads_the_request(inner)
+        }
+        DurationExpr::Add(left, right)
+        | DurationExpr::Sub(left, right)
+        | DurationExpr::Mul(left, right)
+        | DurationExpr::Div(left, right)
+        | DurationExpr::Mod(left, right)
+        | DurationExpr::Pow(left, right)
+        | DurationExpr::MinOf(left, right)
+        | DurationExpr::MaxOf(left, right) => reads_the_request(left) || reads_the_request(right),
+    }
+}
+
 /// Upstream `durations.go::evaluateDurationExpr`, on this crate's
 /// [`DurationExpr`] shape: recursive float-seconds evaluation.
 /// Division/modulo by a *computed* zero errors here (the literal-zero
@@ -2297,7 +2418,7 @@ fn plan_range_source(
             check_extended_allow_list(planner, name, id)?;
             Ok(RangeSource::Selector(id))
         }
-        Expr::Subquery(sq) => Ok(RangeSource::Subquery(Box::new(plan_subquery(planner, sq)?))),
+        Expr::Subquery(sq) => plan_subquery(planner, sq),
         _ => Err(unsupported(format!(
             "{name}() over an expression other than a range-vector selector or subquery"
         ))),
@@ -2345,7 +2466,10 @@ fn resolve_subquery_fields(
 /// range/offset stack onto it), so every inner selector's [`FetchExtent`]
 /// covers the whole union grid in **one** fetch. Nesting is capped at
 /// [`MAX_SUBQUERY_DEPTH`] (the #56 stack-safety convention).
-fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<SubqueryPlan, PromqlError> {
+///
+/// Issue #1171: where the inner expression is a chart ([`inner_chart`]), its
+/// selectors are that chart's plan's and are taken out of this one.
+fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<RangeSource, PromqlError> {
     if planner.subquery_depth >= MAX_SUBQUERY_DEPTH {
         return Err(unsupported(format!(
             "subquery nesting deeper than {MAX_SUBQUERY_DEPTH} levels"
@@ -2369,23 +2493,156 @@ fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<SubqueryPla
         },
     };
     planner.subquery_depth += 1;
+    let before = (planner.selectors.len(), planner.match_nodes);
+    let request_time = planner.request_time.take();
     let inner = plan_expr(planner, &sq.expr);
     planner.subquery_depth -= 1;
     planner.ctx = saved;
+    let inner = Box::new(inner?);
 
-    Ok(SubqueryPlan {
-        inner: Box::new(inner?),
+    let window = SubqueryPlan {
+        inner,
         range_ms,
         step_ms,
         offset_ms: offset,
         at_ms,
+    };
+    let chart = inner_chart(planner, sq, &window, before.0);
+    planner
+        .request_time
+        .set(planner.request_time.get() || request_time);
+    Ok(match chart {
+        Some(chart) => {
+            planner.selectors.truncate(before.0);
+            planner.match_nodes = before.1;
+            RangeSource::Chart(chart)
+        }
+        None => RangeSource::Subquery(Box::new(window)),
     })
+}
+
+/// An inner chart whose first and last moment are less than this apart is no
+/// chart: its samples are read, as ever.
+const LEAST_CHART_MS: i64 = 10_800_000;
+
+/// Issue #1171, the one place that decides it: the chart that `window`, just
+/// planned, is read from, if charts are wanted and it has one. `selectors` is
+/// how many there were before it. Out of [`plan_subquery`] for the reason of
+/// [`resolve_subquery_fields`].
+#[inline(never)]
+fn inner_chart(
+    planner: &mut Planner,
+    sq: &SubqueryExpr,
+    window: &SubqueryPlan,
+    selectors: usize,
+) -> Option<ChartWindow> {
+    let &SubqueryPlan {
+        range_ms,
+        step_ms,
+        offset_ms,
+        at_ms,
+        ..
+    } = window;
+    let (from_ms, to_ms) = match at_ms {
+        Some(at_ms) => (at_ms, at_ms),
+        None => (planner.start_ms, planner.last_step_ms),
+    };
+    let moments = window_moments(from_ms, to_ms, range_ms, offset_ms, step_ms);
+    let reads_a_metric = planner.selectors.len() > selectors;
+    let without_gaps = from_ms == to_ms || planner.step_ms <= range_ms;
+    let is_a_chart = planner.subquery_depth == 0
+        && reads_a_metric
+        && without_gaps
+        && !planner.request_time.get()
+        && moments.last_ms - moments.first_ms >= LEAST_CHART_MS
+        // To come: no window has a chart yet.
+        && false;
+    planner.charts.possible |= is_a_chart;
+    if !(is_a_chart && planner.charts.wanted) {
+        return None;
+    }
+    let wanted = InnerChart {
+        expr: (*sq.expr).clone(),
+        start_ms: moments.first_ms,
+        end_ms: moments.last_ms,
+        step_ms,
+    };
+    let made = &mut planner.charts.made;
+    let chart = made
+        .iter()
+        .position(|chart| *chart == wanted)
+        .unwrap_or(made.len());
+    if chart == made.len() {
+        made.push(wanted);
+    }
+    Some(ChartWindow {
+        chart,
+        range_ms,
+        step_ms,
+        offset_ms,
+        at_ms,
+    })
+}
+
+/// The moments at which a window's inner expression is worked out, for every
+/// step that looks through the window: the multiples of its step after
+/// `after_ms` and up to `until_ms`.
+pub(crate) struct WindowMoments {
+    pub(crate) after_ms: i64,
+    pub(crate) until_ms: i64,
+    /// The first of them and the last; the first is the later one where there
+    /// are none.
+    pub(crate) first_ms: i64,
+    pub(crate) last_ms: i64,
+}
+
+/// The moments of a window of `range_ms` and `step_ms`, `offset_ms` back,
+/// seen from every step between `from_ms` and `to_ms`.
+pub(crate) fn window_moments(
+    from_ms: i64,
+    to_ms: i64,
+    range_ms: i64,
+    offset_ms: i64,
+    step_ms: i64,
+) -> WindowMoments {
+    let (after_ms, until_ms) = (from_ms - offset_ms - range_ms, to_ms - offset_ms);
+    let first_ms = subquery_grid_start(after_ms, step_ms);
+    WindowMoments {
+        after_ms,
+        until_ms,
+        first_ms,
+        last_ms: until_ms - (until_ms - first_ms).rem_euclid(step_ms),
+    }
+}
+
+/// The first inner-grid timestamp for a subquery window `(mint, maxt]`:
+/// the smallest multiple of `step` STRICTLY GREATER than `mint` — the
+/// epoch-anchored ascending grid (upstream `runSubquery`: `subqStart :=
+/// step * floor(mint/step)`, corrected up one step on the boundary).
+///
+/// NOTE (issue #83 plan v2 Δ1): the vendored `at_modifier.test:159`
+/// inline comment ("inner subquery: at 905=…, at 915=…") mis-states this
+/// grid — the compiled engine at the pinned SHA emits `{900s, 910s}` for
+/// that case (epoch-anchored), and the asserted aggregate (360)
+/// coincidentally matches both. Do not re-derive an end-anchored grid
+/// from that comment; `proof/m6_08a_at_subquery.test`'s
+/// `sum_over_time(vector(time())[10s:3s] @ 25) = 63` golden fails any
+/// end-anchored port (which would yield 66).
+pub(crate) fn subquery_grid_start(mint: i64, step: i64) -> i64 {
+    debug_assert!(step > 0, "plan_subquery rejects non-positive steps");
+    let floored = (mint / step) * step;
+    if floored <= mint {
+        floored + step
+    } else {
+        floored
+    }
 }
 
 /// A `compare()` (issue #873). Apart from [`plan_call`], whose frame every
 /// nested call takes again.
 #[inline(never)]
 fn plan_compare(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError> {
+    planner.charts.compares = true;
     let [first, second] = call.args.args.as_slice() else {
         return Err(unsupported("compare() with != 2 arguments"));
     };
@@ -2888,6 +3145,7 @@ fn plan_call(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError
             // for synthesized Calls, matching every other arm's style.
             return Err(unsupported(format!("{name}() with != 0 arguments")));
         }
+        planner.request_time.set(true);
         let secs = match name {
             "start" => planner.start_ms as f64 / 1000.0,
             "end" => planner.end_ms as f64 / 1000.0,
@@ -3903,6 +4161,7 @@ fn range_source_invariant(source: &RangeSource, selectors: &[SelectorSpec]) -> b
     match source {
         RangeSource::Selector(id) => selectors[*id].at_ms.is_some(),
         RangeSource::Subquery(sq) => sq.at_ms.is_some(),
+        RangeSource::Chart(window) => window.at_ms.is_some(),
     }
 }
 
@@ -7583,5 +7842,223 @@ mod tests {
                 "{query}"
             );
         }
+    }
+    // --- issue #1171: what stands inside a window is a chart ---
+
+    /// 2025-12-06 06:00 UTC.
+    const WHOLE_HOUR: i64 = 1_765_000_800_000;
+    const A_MINUTE: i64 = 60_000;
+    const AN_HOUR: i64 = 60 * A_MINUTE;
+    const A_DAY: i64 = 24 * AN_HOUR;
+
+    fn asked(start_ms: i64, end_ms: i64, step_ms: i64) -> PlanParams {
+        PlanParams {
+            start_ms,
+            end_ms,
+            step_ms,
+            lookback_ms: DEFAULT_LOOKBACK_MS,
+            experimental_functions: true,
+        }
+    }
+
+    /// The charts of `query`: expression, first and last moment after
+    /// [`WHOLE_HOUR`], and step. Who asks for none gets none, and is told that
+    /// there are some.
+    fn charts_of(query: &str, params: PlanParams) -> Vec<(String, i64, i64, i64)> {
+        let expr = parse(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        let with = plan_with_charts(&expr, params).unwrap_or_else(|e| panic!("{query}: {e}"));
+        let without = plan(&expr, params).unwrap();
+        assert_eq!(without.charts, [], "{query}: not asked for");
+        for planned in [&with, &without] {
+            assert_eq!(planned.can_chart, !with.charts.is_empty(), "{query}");
+        }
+        with.charts
+            .iter()
+            .map(|chart| {
+                (
+                    chart.expr.to_string(),
+                    chart.start_ms - WHOLE_HOUR,
+                    chart.end_ms - WHOLE_HOUR,
+                    chart.step_ms,
+                )
+            })
+            .collect()
+    }
+
+    /// **T1** (issue #1171): what stands inside a window is a chart over the
+    /// moments that the window's steps need, where it is three hours long.
+    #[test]
+    fn a_window_has_its_chart() {
+        let at = asked(WHOLE_HOUR, WHOLE_HOUR, 0);
+        let hourly = |from: i64, to: i64| asked(WHOLE_HOUR + from, WHOLE_HOUR + to, AN_HOUR);
+        let five = 5 * A_MINUTE;
+        let sum = "sum(rate(x[5m]))";
+        for (query, params, first, last, step) in [
+            // A start that is itself a moment is not in the window.
+            (
+                format!("max_over_time({sum}[30d:5m])"),
+                at,
+                five - 30 * A_DAY,
+                0,
+                five,
+            ),
+            (
+                format!("max_over_time({sum}[1d:5m] offset 1h)"),
+                at,
+                five - 25 * AN_HOUR,
+                -AN_HOUR,
+                five,
+            ),
+            (
+                format!("max_over_time({sum}[1d:5m] @ 1764914400)"),
+                hourly(-AN_HOUR, 0),
+                five - 2 * A_DAY,
+                -A_DAY,
+                five,
+            ),
+            // 1,764,914,760 s and 1,765,000,440 s: multiples of 420.
+            (
+                format!("max_over_time({sum}[1d:7m])"),
+                at,
+                6 * A_MINUTE - A_DAY,
+                -6 * A_MINUTE,
+                7 * A_MINUTE,
+            ),
+            // One for all the steps, to the last that is drawn.
+            (
+                format!("max_over_time({sum}[1h:1m])"),
+                asked(WHOLE_HOUR - 6 * AN_HOUR, WHOLE_HOUR, A_MINUTE),
+                A_MINUTE - 7 * AN_HOUR,
+                0,
+                A_MINUTE,
+            ),
+            (
+                format!("max_over_time({sum}[2h:5m])"),
+                hourly(-3 * AN_HOUR, AN_HOUR / 2),
+                five - 5 * AN_HOUR,
+                0,
+                five,
+            ),
+            // Three hours from the first to the last.
+            (
+                format!("max_over_time({sum}[185m:5m])"),
+                at,
+                -3 * AN_HOUR,
+                0,
+                five,
+            ),
+            // The steps as far apart as the window is long.
+            (
+                format!("max_over_time({sum}[1h:5m])"),
+                hourly(-3 * AN_HOUR, 0),
+                five - 4 * AN_HOUR,
+                0,
+                five,
+            ),
+            // Behind the window the request's times are fine.
+            (
+                format!("max_over_time({sum}[1d:5m] @ end())"),
+                hourly(-AN_HOUR, 0),
+                five - A_DAY,
+                0,
+                five,
+            ),
+            (
+                format!("max_over_time({sum}[range() * 4:5m])"),
+                hourly(-AN_HOUR, 0),
+                five - 5 * AN_HOUR,
+                0,
+                five,
+            ),
+        ] {
+            let want = vec![(sum.to_string(), first, last, step)];
+            assert_eq!(charts_of(&query, params), want, "{query}");
+        }
+    }
+
+    /// **T1**: what stays as it was.
+    #[test]
+    fn a_window_has_no_chart() {
+        let at = asked(WHOLE_HOUR, WHOLE_HOUR, 0);
+        let by = |step_ms: i64, back_ms: i64| asked(WHOLE_HOUR - back_ms, WHOLE_HOUR, step_ms);
+        for (query, params) in [
+            // 2 h 55 min from the first moment to the last.
+            ("max_over_time(sum(x)[3h:5m])", at),
+            (
+                "max_over_time(sum(x)[1h:5m])",
+                asked(WHOLE_HOUR - 2 * AN_HOUR, WHOLE_HOUR + 5 * A_MINUTE, AN_HOUR),
+            ),
+            ("max_over_time(sum(x @ start())[1d:5m])", at),
+            ("max_over_time(sum(x @ end())[1d:5m])", at),
+            (
+                "max_over_time(sum(rate(x[range() / 24]))[1d:5m])",
+                by(AN_HOUR, A_DAY),
+            ),
+            (
+                "max_over_time(sum(x offset step())[1d:5m])",
+                by(AN_HOUR, A_DAY),
+            ),
+            ("max_over_time((sum(x) + start())[1d:5m])", at),
+            ("max_over_time((sum(x) + end())[1d:5m])", at),
+            ("max_over_time((sum(x) + range())[1d:5m])", at),
+            ("max_over_time((sum(x) + step())[1d:5m])", at),
+            // Of a window in a window, behind the inner one.
+            (
+                "max_over_time(avg_over_time(sum(x)[1h:5m] @ end())[1d:1h])",
+                at,
+            ),
+            ("max_over_time(sum(x)[5m:1m])", by(AN_HOUR, A_DAY)),
+            ("max_over_time(vector(1)[1d:5m])", at),
+            ("max_over_time(vector(1)[1d:5m]) + sum(x)", at),
+            (
+                "compare(x, x offset 1h) + on () max_over_time(sum(x)[1d:5m])",
+                at,
+            ),
+            ("compare(max_over_time(sum(x)[1d:5m]), x)", at),
+            ("sum(rate(x[1d]))", at),
+        ] {
+            assert_eq!(charts_of(query, params), [], "{query}");
+        }
+    }
+
+    /// **T1**: an equal window is the same chart; each window names its own;
+    /// and the selectors inside are not the plan's, those beside are.
+    #[test]
+    fn windows_share_a_chart_and_keep_their_selectors() {
+        let at = asked(WHOLE_HOUR, WHOLE_HOUR, 0);
+        let windows_of = |query: &str| {
+            let planned = plan_with_charts(&parse(query).unwrap(), at).unwrap();
+            let mut windows = Vec::new();
+            fn walk(expr: &PlanExpr, windows: &mut Vec<usize>) {
+                if let PlanExpr::OverTime {
+                    source: RangeSource::Chart(window),
+                    ..
+                } = expr
+                {
+                    windows.push(window.chart);
+                }
+                for_each_child(expr, &mut |child| walk(child, windows));
+            }
+            walk(&planned.root, &mut windows);
+            let names: Vec<_> = planned
+                .selectors
+                .iter()
+                .map(|sel| (sel.id, sel.metric_name.clone().unwrap()))
+                .collect();
+            (planned.charts.len(), windows, names)
+        };
+        let none: Vec<(usize, String)> = Vec::new();
+        assert_eq!(
+            windows_of("max_over_time(sum(x)[1d:5m]) - min_over_time(sum(x)[1d:5m])"),
+            (1, vec![0, 0], none.clone())
+        );
+        assert_eq!(
+            windows_of("max_over_time(sum(x)[1d:5m]) - min_over_time(sum(x)[1d:1m])"),
+            (2, vec![0, 1], none)
+        );
+        assert_eq!(
+            windows_of("sum(a) / max_over_time(sum(x)[1d:5m]) + sum(b)"),
+            (1, vec![0], vec![(0, "a".to_string()), (1, "b".to_string())])
+        );
     }
 }

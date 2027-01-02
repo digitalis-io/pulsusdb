@@ -337,6 +337,56 @@ pub struct SeriesData {
     tail_pushed: HashMap<usize, PushedNode>,
     /// Issue #18 part 2b: the time the second read's steps start.
     tail_from_ms: Option<i64>,
+    /// Issue #1171: the points of the plan's charts
+    /// ([`crate::plan::QueryPlan::charts`]), in their order.
+    charts: Vec<MaterializedSubquery>,
+}
+
+/// A chart's point as a sample that a window looks at.
+fn inner_sample(point: Point) -> Sample {
+    let Point { t_ms, v, mut h } = point;
+    forget_reset(&mut h);
+    Sample { t_ms, v, h }
+}
+
+/// Issue #125 — the pin's `evalSubquery` hint rule (`engine.go:2036-2043`):
+/// NotCounterReset AND CounterReset hints on subquery output samples are
+/// reset to Unknown, "because we might otherwise miss a counter reset
+/// happening in samples not returned by the subquery, or we might
+/// over-detect counter resets if the sample with a counter reset is returned
+/// multiple times". Gauge and Unknown pass through.
+pub(crate) fn forget_reset(histogram: &mut Option<Box<FloatHistogram>>) {
+    use pulsus_model::CounterResetHint::{CounterReset, NotCounterReset, Unknown};
+    if let Some(histogram) = histogram
+        && matches!(histogram.counter_reset_hint, NotCounterReset | CounterReset)
+    {
+        histogram.counter_reset_hint = Unknown;
+    }
+}
+
+/// One materialized subquery: its inner expression at every moment of its
+/// grid, worked out here once for the query or read as a chart, grouped per
+/// series. Samples are ascending; series are in the order of their names,
+/// then of their labels.
+#[derive(Debug, Clone)]
+pub(crate) struct MaterializedSubquery {
+    pub(crate) series: Vec<MaterializedSeries>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MaterializedSeries {
+    pub(crate) labels: Labels,
+    pub(crate) metric_name: Option<String>,
+    /// The inner expression's delayed name-removal verdict, latched at
+    /// the identity's first inner-grid step exactly like the outer range
+    /// accumulator (issue #86 plan v2 Δ1) — upstream materializes a
+    /// subquery through the same `rangeEval` seriess accumulation, and
+    /// the consuming range function ORs it in
+    /// (`seriesDropName = dropName || inputDropName`, engine.go:2281):
+    /// `last_over_time(abs(m)[10m:])` must drop the name the inner `abs`
+    /// marked.
+    pub(crate) drop_name: bool,
+    pub(crate) samples: Vec<Sample>,
 }
 
 impl SeriesData {
@@ -352,6 +402,29 @@ impl SeriesData {
     /// from the database rather than evaluated here.
     pub fn insert_pushed(&mut self, self_pos: usize, node: PushedNode) {
         self.pushed.insert(self_pos, node);
+    }
+
+    /// Issue #1171: the next chart of the plan, with the points it gave.
+    pub fn push_chart(&mut self, series: Vec<RangeSeries>) {
+        let mut series: Vec<MaterializedSeries> = series
+            .into_iter()
+            .map(|one_series| MaterializedSeries {
+                labels: one_series.labels,
+                metric_name: one_series.metric_name,
+                drop_name: one_series.drop_name,
+                samples: one_series.points.into_iter().map(inner_sample).collect(),
+            })
+            .collect();
+        series.sort_by(|one, other| {
+            (&one.metric_name, &one.labels).cmp(&(&other.metric_name, &other.labels))
+        });
+        self.charts.push(MaterializedSubquery { series });
+    }
+
+    /// Issue #1171: the points of the plan's chart `index`. Who evaluates a
+    /// plan with charts has read each of them.
+    pub(crate) fn chart(&self, index: usize) -> &MaterializedSubquery {
+        &self.charts[index]
     }
 
     /// Whether the database answered any `Aggregate` node: its answer stands

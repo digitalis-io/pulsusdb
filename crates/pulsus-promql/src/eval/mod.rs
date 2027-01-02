@@ -44,11 +44,12 @@ use crate::annotations::Annotations;
 use crate::error::PromqlError;
 use crate::plan::{
     AggOp, HistogramAccessorFn, MathFn, OverTimeFn, OverTimeParamFn, PlanExpr, QueryPlan,
-    RangeSource, ScalarFn, SelectorId, SelectorSpec, SubqueryPlan,
+    RangeSource, ScalarFn, SelectorId, SelectorSpec, SubqueryPlan, WindowMoments,
+    subquery_grid_start, window_moments,
 };
 use crate::value::{
-    FetchedSeries, InstantSample, Labels, Point, PushedNode, QueryValue, RangeSeries, Sample,
-    SeriesData,
+    FetchedSeries, InstantSample, Labels, MaterializedSeries, MaterializedSubquery, Point,
+    PushedNode, QueryValue, RangeSeries, Sample, SeriesData, forget_reset,
 };
 
 /// The evaluator's view over the fetched data (issue #125): a selector
@@ -726,10 +727,7 @@ fn evaluate_with<N: Nodes>(
         let out = selector_range(&plan.selectors[*id], data, params, &caches.cancel)?;
         flush_ratio_warnings(&caches);
         counts.step_invariant_evals = caches.step_invariant_evals.get();
-        let value = finalize_metadata_labels(
-            QueryValue::Matrix(out),
-            &mut counts.finalize_matrix_merge_passes,
-        )?;
+        let value = range_answer(plan, out, &mut counts)?;
         return Ok((value, counts, caches.annotations.take()));
     }
 
@@ -743,10 +741,7 @@ fn evaluate_with<N: Nodes>(
         counts.series_first_roots += 1;
         flush_ratio_warnings(&caches);
         counts.step_invariant_evals = caches.step_invariant_evals.get();
-        let value = finalize_metadata_labels(
-            QueryValue::Matrix(out),
-            &mut counts.finalize_matrix_merge_passes,
-        )?;
+        let value = range_answer(plan, out, &mut counts)?;
         return Ok((value, counts, caches.annotations.take()));
     }
 
@@ -966,11 +961,23 @@ fn evaluate_with<N: Nodes>(
     // internal determinism when two full identities share their non-name
     // labels.
     out.sort_by(|a, b| (&a.labels, &a.metric_name).cmp(&(&b.labels, &b.metric_name)));
-    let value = finalize_metadata_labels(
-        QueryValue::Matrix(out),
-        &mut counts.finalize_matrix_merge_passes,
-    )?;
+    let value = range_answer(plan, out, &mut counts)?;
     Ok((value, counts, caches.annotations.take()))
+}
+
+/// A range query's series as they are answered. Those of an inner chart
+/// (issue #1171) are a window's points yet, and keep the names that are taken
+/// away at the end of a query.
+fn range_answer(
+    plan: &QueryPlan,
+    series: Vec<RangeSeries>,
+    counts: &mut EvalCounts,
+) -> Result<QueryValue, PromqlError> {
+    let value = QueryValue::Matrix(series);
+    if plan.inner {
+        return Ok(value);
+    }
+    finalize_metadata_labels(value, &mut counts.finalize_matrix_merge_passes)
 }
 
 /// Issue #130 Δ2: the once-per-query `limit_ratio` cap-warning emission —
@@ -1171,30 +1178,6 @@ fn finalize_metadata_labels(
 // ---------------------------------------------------------------------------
 // Subquery materialization (issue #83)
 // ---------------------------------------------------------------------------
-
-/// One materialized subquery: its inner expression evaluated exactly once
-/// per query over the epoch-anchored union grid, grouped per series.
-/// Samples are ascending by construction (the grid is walked ascending).
-#[derive(Debug, Clone)]
-struct MaterializedSubquery {
-    series: Vec<MaterializedSeries>,
-}
-
-#[derive(Debug, Clone)]
-struct MaterializedSeries {
-    labels: Labels,
-    metric_name: Option<String>,
-    /// The inner expression's delayed name-removal verdict, latched at
-    /// the identity's first inner-grid step exactly like the outer range
-    /// accumulator (issue #86 plan v2 Δ1) — upstream materializes a
-    /// subquery through the same `rangeEval` seriess accumulation, and
-    /// the consuming range function ORs it in
-    /// (`seriesDropName = dropName || inputDropName`, engine.go:2281):
-    /// `last_over_time(abs(m)[10m:])` must drop the name the inner `abs`
-    /// marked.
-    drop_name: bool,
-    samples: Vec<Sample>,
-}
 
 /// Materialized subqueries keyed by the [`SubqueryPlan`] node's address —
 /// the plan tree is borrowed immutably for the whole evaluation, so node
@@ -1545,29 +1528,6 @@ impl Iterator for GridPoints<'_> {
             }
             GridPoints::Sparse(it) => it.next().copied(),
         }
-    }
-}
-
-/// The first inner-grid timestamp for a subquery window `(mint, maxt]`:
-/// the smallest multiple of `step` STRICTLY GREATER than `mint` — the
-/// epoch-anchored ascending grid (upstream `runSubquery`: `subqStart :=
-/// step * floor(mint/step)`, corrected up one step on the boundary).
-///
-/// NOTE (issue #83 plan v2 Δ1): the vendored `at_modifier.test:159`
-/// inline comment ("inner subquery: at 905=…, at 915=…") mis-states this
-/// grid — the compiled engine at the pinned SHA emits `{900s, 910s}` for
-/// that case (epoch-anchored), and the asserted aggregate (360)
-/// coincidentally matches both. Do not re-derive an end-anchored grid
-/// from that comment; `proof/m6_08a_at_subquery.test`'s
-/// `sum_over_time(vector(time())[10s:3s] @ 25) = 63` golden fails any
-/// end-anchored port (which would yield 66).
-fn subquery_grid_start(mint: i64, step: i64) -> i64 {
-    debug_assert!(step > 0, "plan_subquery rejects non-positive steps");
-    let floored = (mint / step) * step;
-    if floored <= mint {
-        floored + step
-    } else {
-        floored
     }
 }
 
@@ -2044,7 +2004,7 @@ fn prepare_source<N: Nodes>(
     nodes: N,
 ) -> Result<(), PromqlError> {
     match source {
-        RangeSource::Selector(_) => Ok(()),
+        RangeSource::Selector(_) | RangeSource::Chart(_) => Ok(()),
         RangeSource::Subquery(sq) => prepare_subquery(
             sq,
             selectors,
@@ -2132,24 +2092,7 @@ fn materialize_inner<N: Nodes, M: Nodes>(
                     caches.cancel.check()?;
                     for sample in vector.by_ref().take(SERIES_AN_ASK) {
                         let mut histogram = sample.h;
-                        // Issue #125 — the pin's `evalSubquery` hint rule
-                        // (`engine.go:2036-2043`): NotCounterReset AND
-                        // CounterReset hints on subquery output samples
-                        // are reset to Unknown, "because we might
-                        // otherwise miss a counter reset happening in
-                        // samples not returned by the subquery, or we
-                        // might over-detect counter resets if the sample
-                        // with a counter reset is returned multiple
-                        // times". Gauge and Unknown pass through.
-                        if let Some(hist) = histogram.as_mut()
-                            && matches!(
-                                hist.counter_reset_hint,
-                                pulsus_model::CounterResetHint::NotCounterReset
-                                    | pulsus_model::CounterResetHint::CounterReset
-                            )
-                        {
-                            hist.counter_reset_hint = pulsus_model::CounterResetHint::Unknown;
-                        }
+                        forget_reset(&mut histogram);
                         acc.entry((sample.metric_name, sample.labels))
                             .or_insert_with(|| (sample.drop_name, Vec::new()))
                             .1
@@ -2211,9 +2154,18 @@ fn prepare_subquery<N: Nodes>(
         Some(at) => (at, at),
         None => envelope.span(),
     };
-    let maxt_max = anchor_max - sq.offset_ms;
-    let mint_min = anchor_min - sq.offset_ms - sq.range_ms;
-    let grid_start = subquery_grid_start(mint_min, sq.step_ms);
+    let WindowMoments {
+        after_ms: mint_min,
+        until_ms: maxt_max,
+        first_ms: grid_start,
+        last_ms: grid_last,
+    } = window_moments(
+        anchor_min,
+        anchor_max,
+        sq.range_ms,
+        sq.offset_ms,
+        sq.step_ms,
+    );
 
     // Series identity → (first-step-latched drop_name, grid samples),
     // BTreeMap for deterministic order. The latch mirrors the outer range
@@ -2249,7 +2201,6 @@ fn prepare_subquery<N: Nodes>(
         // own grid is this one (dense envelope, or the pruned live set —
         // nested subqueries AND any nested info() nodes are evaluated on
         // it, so pruning compounds inside-out).
-        let grid_last = maxt_max - (maxt_max - grid_start).rem_euclid(sq.step_ms);
         let inner_envelope = Horizon {
             start_ms: grid_start,
             end_ms: grid_last,
@@ -2518,7 +2469,8 @@ fn pushed_vector(
 /// beneath a subquery inner makes every enclosing subquery capable too).
 fn range_source_may_annotate(source: &RangeSource) -> bool {
     match source {
-        RangeSource::Selector(_) => false,
+        // A chart's own annotations come with its points.
+        RangeSource::Selector(_) | RangeSource::Chart(_) => false,
         RangeSource::Subquery(sq) => expr_may_annotate(&sq.inner),
     }
 }
@@ -3121,42 +3073,12 @@ fn windowed_range_source(
                 // exact same tree `eval_step` walks and always inserts an
                 // entry (empty grids included) before stepping begins.
                 .expect("prepare_subqueries materializes every subquery before stepping");
-            let eff_t = sq.at_ms.unwrap_or(t_ms) - sq.offset_ms;
-            let lower_excl = eff_t - sq.range_ms;
-            // Slice this step's (mint, maxt] window from the shared
-            // materialized grid — never re-evaluate the inner expression.
-            // Materialized values are computed, never stale-marked, so a
-            // plain slice (no stale filter) is exact.
-            let mut series = Vec::with_capacity(materialized.series.len());
-            for inner_series in &materialized.series {
-                cancel.check()?;
-                let start = inner_series
-                    .samples
-                    .partition_point(|p| p.t_ms <= lower_excl);
-                let end = inner_series.samples.partition_point(|p| p.t_ms <= eff_t);
-                series.push(WindowedSeries {
-                    labels: inner_series.labels.clone(),
-                    metric_name: inner_series.metric_name.clone(),
-                    drop_name: inner_series.drop_name,
-                    samples: inner_series.samples[start..end].to_vec(),
-                    // Issue #155: subqueries CUT start-timestamp
-                    // propagation — materialized inner series never
-                    // carry the channel (upstream: a materialized
-                    // `storageSeriesIterator.AtST` returns 0,
-                    // `promql/value.go:528-530`; witnessed by
-                    // `start_timestamps.test:35-40,:90-96`).
-                    st: None,
-                });
-            }
-            WindowedSource {
-                range_ms: sq.range_ms,
-                lower_excl,
-                upper_incl: eff_t,
-                // A subquery source can never carry a modifier (the parser
-                // rejects `foo[5m:1m] anchored`).
-                mode: RangeMode::Plain,
-                series,
-            }
+            let window = (sq.range_ms, sq.offset_ms, sq.at_ms);
+            windowed_points(materialized, window, t_ms, cancel)?
+        }
+        RangeSource::Chart(chart) => {
+            let window = (chart.range_ms, chart.offset_ms, chart.at_ms);
+            windowed_points(data.base.chart(chart.chart), window, t_ms, cancel)?
         }
     };
     // M7-A5b-ii/iii: the blanket "reject any histogram in the window"
@@ -3165,6 +3087,52 @@ fn windowed_range_source(
     // disposition (`hist_range_fns`); no 422 histogram guard remains
     // anywhere in the evaluator.
     Ok(source_view)
+}
+
+/// The window `(range, offset, @)` at the step `t_ms` over a subquery's points,
+/// worked out here or read as a chart.
+fn windowed_points(
+    points: &MaterializedSubquery,
+    (range_ms, offset_ms, at_ms): (i64, i64, Option<i64>),
+    t_ms: i64,
+    cancel: &CancelToken,
+) -> Result<WindowedSource, PromqlError> {
+    let eff_t = at_ms.unwrap_or(t_ms) - offset_ms;
+    let lower_excl = eff_t - range_ms;
+    // Slice this step's (mint, maxt] window from the shared
+    // materialized grid — never re-evaluate the inner expression.
+    // Materialized values are computed, never stale-marked, so a
+    // plain slice (no stale filter) is exact.
+    let mut series = Vec::with_capacity(points.series.len());
+    for inner_series in &points.series {
+        cancel.check()?;
+        let start = inner_series
+            .samples
+            .partition_point(|p| p.t_ms <= lower_excl);
+        let end = inner_series.samples.partition_point(|p| p.t_ms <= eff_t);
+        series.push(WindowedSeries {
+            labels: inner_series.labels.clone(),
+            metric_name: inner_series.metric_name.clone(),
+            drop_name: inner_series.drop_name,
+            samples: inner_series.samples[start..end].to_vec(),
+            // Issue #155: subqueries CUT start-timestamp
+            // propagation — materialized inner series never
+            // carry the channel (upstream: a materialized
+            // `storageSeriesIterator.AtST` returns 0,
+            // `promql/value.go:528-530`; witnessed by
+            // `start_timestamps.test:35-40,:90-96`).
+            st: None,
+        });
+    }
+    Ok(WindowedSource {
+        range_ms,
+        lower_excl,
+        upper_incl: eff_t,
+        // A subquery source can never carry a modifier (the parser
+        // rejects `foo[5m:1m] anchored`).
+        mode: RangeMode::Plain,
+        series,
+    })
 }
 
 /// Issue #154: evaluates the root-only [`PlanExpr::RangeVector`] — the
@@ -4124,7 +4092,7 @@ fn eval_step<N: Nodes>(
             // vector-selector argument).
             let labels = match source {
                 RangeSource::Selector(id) => labels::labels_for_absent(&selectors[*id].matchers),
-                RangeSource::Subquery(_) => Labels::default(),
+                RangeSource::Subquery(_) | RangeSource::Chart(_) => Labels::default(),
             };
             Ok(StepValue::Vector(vec![InstantSample {
                 labels,
@@ -6606,6 +6574,82 @@ mod tests {
                 assert!(histogram.bits_eq(&single_histogram().to_float()));
             }
             other => panic!("expected an Ok histogram-valued vector, got {other:?}"),
+        }
+    }
+
+    /// `query` at `at_ms` over `samples` of the metric `m`: with its windows'
+    /// insides evaluated here, and with each read as a chart (issue #1171).
+    fn here_and_by_chart(query: &str, at_ms: i64, samples: &[Sample]) -> [QueryValue; 2] {
+        let data_of = |plan: &QueryPlan| {
+            let mut data = SeriesData::new();
+            for spec in &plan.selectors {
+                let labels = &[("job", "a")];
+                data.insert(spec.id, vec![series(1, labels, samples.to_vec())]);
+            }
+            data
+        };
+        let expr = crate::parser::parse(query).unwrap();
+        let here = plan(&expr, params(at_ms, at_ms, 0)).unwrap();
+        let whole = crate::plan::plan_with_charts(&expr, params(at_ms, at_ms, 0)).unwrap();
+        assert!(!whole.charts.is_empty(), "{query}: a chart");
+        let mut data = data_of(&whole);
+        for chart in &whole.charts {
+            let moments = params(chart.start_ms, chart.end_ms, chart.step_ms);
+            let mut inner = plan(&chart.expr, moments).unwrap();
+            inner.inner = true;
+            match evaluate(&inner, &data_of(&inner)).unwrap() {
+                QueryValue::Matrix(points) => data.push_chart(points),
+                other => panic!("{query}: {other:?}"),
+            }
+        }
+        [
+            evaluate(&here, &data_of(&here)).unwrap(),
+            evaluate(&whole, &data).unwrap(),
+        ]
+    }
+
+    /// **T10** (issue #1171): a chart's histograms say nothing of a counter's
+    /// resets, as a subquery's do not: `rate` looks for them itself. That one
+    /// is a gauge, or that nothing is known, they still say.
+    #[test]
+    fn histograms_of_a_chart() {
+        use pulsus_model::CounterResetHint::{CounterReset, Gauge, NotCounterReset, Unknown};
+        const STEP: i64 = 300_000;
+        // Each five minutes of five hours one more, and again from 1 after
+        // the 30th. What they say of it is wrong throughout.
+        let counters: Vec<Sample> = (0..=60)
+            .map(|index: i64| {
+                let count = if index < 30 { index + 1 } else { index - 29 };
+                let mut sample = count_hist(index * STEP, count as u64);
+                sample.h.as_mut().unwrap().counter_reset_hint = match index {
+                    30 => NotCounterReset,
+                    _ => CounterReset,
+                };
+                sample
+            })
+            .collect();
+        let histogram = |value: &QueryValue| match value {
+            QueryValue::Vector(vector) => {
+                assert_eq!(vector.len(), 1, "{vector:?}");
+                vector[0].h.clone().expect("a histogram")
+            }
+            other => panic!("{other:?}"),
+        };
+        let increase = "increase(m[4h:5m])";
+        let [here, by_chart] = here_and_by_chart(increase, 60 * STEP, &counters);
+        let (here, by_chart) = (histogram(&here), histogram(&by_chart));
+        assert!(by_chart.bits_eq(&here), "{by_chart:?}, here {here:?}");
+        // From 14 up to 30, to 1 after the reset and up to 31: 47 in the 235
+        // minutes between the first moment and the last, so 48 in 240.
+        assert!((by_chart.count - 48.).abs() < 1e-9, "{by_chart:?}");
+        for hint in [Gauge, Unknown, CounterReset, NotCounterReset] {
+            let mut samples = counters.clone();
+            samples[60].h.as_mut().unwrap().counter_reset_hint = hint;
+            let [here, by_chart] =
+                here_and_by_chart("last_over_time(m[4h:5m])", 60 * STEP, &samples);
+            let want = if hint == Gauge { Gauge } else { Unknown };
+            assert_eq!(histogram(&by_chart).counter_reset_hint, want, "{hint:?}");
+            assert!(histogram(&by_chart).bits_eq(&histogram(&here)), "{hint:?}");
         }
     }
 

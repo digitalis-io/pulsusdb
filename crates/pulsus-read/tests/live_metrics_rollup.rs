@@ -651,6 +651,8 @@ enum Corpus {
     P2,
     /// `corpus_h(db, p_end())` (issue #810).
     Histograms,
+    /// `windows_corpus` to `today()`, its peak 26 hours before (issue #1171).
+    Windows,
 }
 
 impl Corpus {
@@ -672,6 +674,10 @@ impl Corpus {
             Corpus::Histograms => {
                 let end = p_end();
                 (corpus_h(db, end).await, end)
+            }
+            Corpus::Windows => {
+                let end = today();
+                (windows_corpus(db, end, end - PEAK_BEFORE).await, end)
             }
         }
     }
@@ -810,8 +816,19 @@ static P2: Shared = Shared::new(
     ],
 );
 
-/// The five groups, by their statics' names.
-fn groups() -> [(&'static str, &'static Shared); 6] {
+static WINDOW_DATA: Shared = Shared::new(
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_windows"),
+    Corpus::Windows,
+    &[
+        "a_peak_over_days_is_not_flattened",
+        "a_window_gives_what_it_gave",
+        "beside_a_window",
+        "one_limit_for_all_charts",
+    ],
+);
+
+/// The groups, by their statics' names.
+fn groups() -> [(&'static str, &'static Shared); 7] {
     [
         ("D5_8", &D5_8),
         ("D60_8", &D60_8),
@@ -819,6 +836,7 @@ fn groups() -> [(&'static str, &'static Shared); 6] {
         ("PANEL_DATA", &PANEL_DATA),
         ("P2", &P2),
         ("HISTOGRAM_DATA", &HISTOGRAM_DATA),
+        ("WINDOW_DATA", &WINDOW_DATA),
     ]
 }
 
@@ -12615,4 +12633,759 @@ async fn answers_written_out_by_hand() {
     }
     built.finish().await;
     assert!(failures.is_empty(), "T-P8c-8:\n{}", failures.join("\n"));
+}
+
+// ------------------------------------------- issue #1171: windows read as charts
+
+static DB_WINDOW_LEVEL: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_window_level");
+static DB_WINDOW_OLD: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_window_old");
+static DB_WINDOW_SEES: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_window_sees");
+
+/// One series made by hand: its samples' times and values are SQL, the value
+/// over `t`.
+struct Line {
+    org: &'static str,
+    metric: &'static str,
+    /// A JSON object.
+    labels: String,
+    times: String,
+    value: String,
+}
+
+impl Line {
+    fn new(metric: &'static str, labels: &str, times: String, value: impl Into<String>) -> Self {
+        Line {
+            org: "",
+            metric,
+            labels: labels.to_string(),
+            times,
+            value: value.into(),
+        }
+    }
+}
+
+/// A sample each `every` milliseconds after `from`, up to `to`.
+fn each(every: i64, from: i64, to: i64) -> String {
+    let count = (to - from) / every;
+    format!("arrayMap(i -> toInt64({from}) + (toInt64(i) + 1) * {every}, range({count}))")
+}
+
+/// Lands `lines`, each registered for every hour from `from` to `to`.
+fn land_lines(db: &str, lines: &[Line], from: i64, to: i64) -> Vec<String> {
+    let first_hour = from.div_euclid(HOUR) * HOUR;
+    let hours = (to - first_hour) / HOUR + 1;
+    let received = "toInt64(toUnixTimestamp64Milli(now64(3)))";
+    let mut land = Vec::new();
+    for (number, line) in lines.iter().enumerate() {
+        let Line {
+            org,
+            metric,
+            labels,
+            times,
+            value,
+        } = line;
+        let id = 7_000_000 + number;
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '{org}', {received}, 2, '{metric}', toUInt128({id}), \
+                    toInt64({first_hour}) + toInt64(number) * {HOUR} + 1000, '{labels}', 0 \
+             FROM numbers({hours})"
+        ));
+        land.push(format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '{org}', {received}, 0, '{metric}', toUInt128({id}), t, toFloat64({value}) \
+             FROM (SELECT arrayJoin({times}) AS t)"
+        ));
+    }
+    land
+}
+
+/// How long before its end the peak of the shared windows' corpus begins.
+const PEAK_BEFORE: i64 = 26 * HOUR;
+
+/// The second tenant of the windows' corpus, whose values are twice the
+/// first's.
+const TWICE: &str = "twice";
+
+/// The windows' corpus: for the three days before `end`, a sample on each
+/// quarter minute. Four `cpu_total` series of 0.1 cores and four `mem_bytes`
+/// of 1 GB; for the five minutes from `peak` 0.3 cores and 1.5 GB.
+fn windows_lines(end: i64, peak: i64) -> Vec<Line> {
+    // An hour before, so that no first sample stands in what is asked for.
+    let from = end - 3 * DAY - HOUR;
+    let peak_end = peak + 5 * MIN;
+    let mut lines = Vec::new();
+    for (org, scale) in [("", 1), (TWICE, 2)] {
+        for series in 0..4 {
+            let labels = format!(r#"{{"node":"n{}","s":"{series}"}}"#, series % 2);
+            let counter = format!(
+                "{scale} * ((t - {from}) / 10000 + 0.2 * greatest(0, least(t - {peak}, 300000)) / 1000)"
+            );
+            let gauge = format!("{scale} * if(t > {peak} AND t <= {peak_end}, 1.5e9, 1e9)");
+            for (metric, value) in [("cpu_total", counter), ("mem_bytes", gauge)] {
+                let times = each(SCRAPE, from, end);
+                let line = Line::new(metric, &labels, times, value);
+                lines.push(Line { org, ..line });
+            }
+        }
+    }
+    lines
+}
+
+/// The windows' corpus, every default level built, and its end.
+async fn windows_corpus(db: &str, end: i64, peak: i64) -> Built {
+    let from = end - 3 * DAY - HOUR;
+    let land = land_lines(db, &windows_lines(end, peak), from, end);
+    build(db, DEFAULTS, &land, from, end, &[tenant(TWICE)]).await
+}
+
+/// The one value of an instant answer.
+fn the_value(answer: &Answer) -> f64 {
+    let points = answer.points();
+    assert_eq!(points.len(), 1, "{points:?}");
+    *points.values().next().expect("a value")
+}
+
+/// How many windows were read as charts.
+fn charts_of(answer: &Answer) -> usize {
+    let stages = answer.explain.stages.iter();
+    stages.filter(|stage| stage.name == "inner_chart").count()
+}
+
+/// Whether two values are one, but for the order they were added up in.
+fn nearly(one: f64, other: f64) -> bool {
+    one.is_nan() && other.is_nan() || (one - other).abs() <= 1e-12 * other.abs().max(1.)
+}
+
+/// The highest `sum(rate(cpu_total[5m]))` at the multiples of seven minutes,
+/// for which a peak of five minutes is covered in part. `spread` is the time
+/// from the first to the last of the range's points: 285 s for samples on the
+/// quarter minutes, 240 s for the last of each minute, as the level has them.
+fn highest_by_seven_minutes(peak: i64, spread: i64) -> f64 {
+    let first = peak.div_euclid(7 * MIN) * 7 * MIN;
+    let in_the_peak = (0..3)
+        .map(|number| first + number * 7 * MIN)
+        .map(|moment| moment.min(peak + 5 * MIN) - (moment - spread).max(peak))
+        .max()
+        .expect("three moments")
+        .max(0);
+    4. * (0.1 + 0.2 * in_the_peak as f64 / spread as f64)
+}
+
+/// T4's queries; `{at}` stands for a time in seconds.
+const WINDOWS: [&str; 27] = [
+    "max_over_time(sum(rate(cpu_total[5m]))[2d:5m])",
+    "max_over_time(sum(rate(cpu_total[5m]))[2d:1m])",
+    "max_over_time(sum(rate(cpu_total[5m]))[6h:])",
+    "max_over_time(sum(rate(cpu_total[1m]))[1h:15s])",
+    "avg_over_time(sum by (node) (rate(cpu_total[5m]))[1d:5m])",
+    "quantile_over_time(0.95, sum by (node) (rate(cpu_total[5m]))[1d:5m])",
+    "max_over_time(sum(mem_bytes)[2d:5m])",
+    "min_over_time(sum(mem_bytes)[1d:5m] offset 1h)",
+    "max_over_time(rate(cpu_total[5m])[1d:5m])",
+    "last_over_time(mem_bytes[1d:5m])",
+    "max_over_time((sum(rate(cpu_total[5m])) / sum(mem_bytes))[1d:5m])",
+    "sum(rate(cpu_total[1h])) / max_over_time(sum(rate(cpu_total[5m]))[2d:5m])",
+    "max_over_time(sum(rate(cpu_total[5m]))[2d:5m]) - min_over_time(sum(rate(cpu_total[5m]))[2d:5m])",
+    "topk(3, max_over_time(sum by (s) (rate(cpu_total[5m]))[1d:5m]))",
+    "max_over_time(avg_over_time(sum(mem_bytes)[1h:5m])[1d:1h])",
+    "max_over_time(sum(rate(cpu_total[5m]))[1d:5m] @ start())",
+    "max_over_time(sum(rate(cpu_total[5m] @ end()))[1d:5m])",
+    "max_over_time((sum(mem_bytes) * 0 + time())[1d:5m])",
+    "max_over_time(sum(nothing_here)[1d:5m])",
+    "absent_over_time(sum(nothing_here)[1d:5m])",
+    "count_over_time(sort(mem_bytes)[6h:5m])",
+    "count_over_time((mem_bytes > 1e9)[2d:5m])",
+    "max_over_time(histogram_quantile(0.9, mem_bytes)[1d:5m])",
+    "max_over_time(sum(rate(cpu_total[5m]))[1d:5m] @ {at})",
+    "max_over_time(sum(rate(cpu_total[5m]))[1d:7m] offset 1h)",
+    "max_over_time(sum(rate(cpu_total[5m]))[1d:5m]) - min_over_time(sum(rate(cpu_total[5m]))[1d:5m])",
+    "sum(mem_bytes) / max_over_time(sum(mem_bytes)[1d:5m])",
+];
+
+/// The series of an answer in the order they came, each with its points.
+fn series_in_order(answer: &Answer) -> Vec<(String, Vec<(i64, f64)>)> {
+    match &answer.result {
+        QueryResult::Matrix(matrix) => matrix
+            .iter()
+            .map(|one| (format!("{:?}", one.labels), one.points.clone()))
+            .collect(),
+        QueryResult::Vector(vector) => vector
+            .iter()
+            .map(|one| (format!("{:?}", one.labels), vec![(0, one.value)]))
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What is different between two answers to `query`: their series, the order
+/// of these, their points, their values or what they warn of.
+///
+/// `at_the_edge` is the one pair that may be apart: what the samples and what
+/// the level give at a moment that a peak covers in part.
+fn apart(
+    query: &str,
+    here: &Answer,
+    by_chart: &Answer,
+    at_the_edge: Option<(f64, f64)>,
+) -> Option<String> {
+    let same = |before: f64, after: f64| {
+        nearly(after, before)
+            || at_the_edge.is_some_and(|(of_samples, of_level)| {
+                nearly(before, of_samples) && nearly(after, of_level)
+            })
+    };
+    let (before, after) = (series_in_order(here), series_in_order(by_chart));
+    let names = |of: &[(String, Vec<(i64, f64)>)]| -> Vec<String> {
+        of.iter().map(|(labels, _)| labels.clone()).collect()
+    };
+    if names(&before) != names(&after) {
+        return Some(format!(
+            "series {:?}, now {:?}",
+            names(&before),
+            names(&after)
+        ));
+    }
+    for ((labels, before), (_, after)) in before.iter().zip(&after) {
+        let times = |of: &[(i64, f64)]| -> Vec<i64> { of.iter().map(|point| point.0).collect() };
+        if times(before) != times(after) {
+            return Some(format!("{labels}: points at other times"));
+        }
+        let first = before
+            .iter()
+            .zip(after)
+            .find(|(before, after)| !same(before.1, after.1));
+        if let Some((before, after)) = first {
+            return Some(format!("{labels}: {before:?}, now {after:?}"));
+        }
+    }
+    let told = |answer: &Answer| answer.annotations.as_strings(query, 0, 0);
+    (told(here) != told(by_chart))
+        .then(|| format!("told {:?}, now {:?}", told(here), told(by_chart)))
+}
+
+/// **T3** (issue #1171, W1): over two days, for which a chart reads the
+/// 12-minute level, a peak of five minutes is as high as it was: 4 × 0.3
+/// cores and 4 × 1.5 GB. What is asked of the database is the aggregate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peak_over_days_is_not_flattened() {
+    skip_unless_live!();
+    let (built, end) = WINDOW_DATA.lease("a_peak_over_days_is_not_flattened").await;
+    let mut failures = Vec::new();
+    let engine = built.pushed_engine(None).await;
+    for (query, want, stages) in [
+        (
+            "max_over_time(sum(rate(cpu_total[5m]))[2d:5m])",
+            1.2,
+            Some("use Counter, step 5m, range 5m"),
+        ),
+        ("max_over_time(sum(mem_bytes)[2d:5m])", 6e9, None),
+    ] {
+        for (who, scale) in [(no_tenant(), 1.), (tenant(TWICE), 2.)] {
+            let answer = ask(&engine, &who, query, &range(end, end, 0)).await;
+            let got = the_value(&answer);
+            if !nearly(got, want * scale) {
+                failures.push(format!("T3 {query} {who:?}: {got}, want {}", want * scale));
+            }
+            let Some(route) = stages else { continue };
+            let names: Vec<&str> = answer.explain.stages.iter().map(|one| one.name).collect();
+            let told = answer.stages("rollup_route");
+            let as_it_is = names
+                == [
+                    "inner_chart",
+                    "series_resolution",
+                    "rollup_route",
+                    "pushed_aggregate",
+                ]
+                && told == [format!("metric_samples_60s, {route}")]
+                && answer.pushed().len() == 1;
+            if !as_it_is {
+                failures.push(format!("T3 {query}: stages {names:?}, {told:?}"));
+            }
+        }
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T3:\n{}", failures.join("\n"));
+}
+
+/// **T4** (issue #1171): a window read as a chart gives what it gave with its
+/// samples read, for both tenants: the same series in the same order, points
+/// and warnings. One query's moments cut the peak; there both numbers are by
+/// hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_gives_what_it_gave() {
+    skip_unless_live!();
+    let (built, end) = WINDOW_DATA.lease("a_window_gives_what_it_gave").await;
+    let mut failures = Vec::new();
+    let by_chart = built.pushed_engine(None).await;
+    let here = built.pushed_engine(None).await.without_charts();
+    let peak = end - PEAK_BEFORE;
+    let at = ((end - HOUR) / 1000).to_string();
+    for query in WINDOWS.map(|query| query.replace("{at}", &at)) {
+        for params in [
+            range(end, end, 0),
+            range(end - DAY, end, HOUR),
+            range(end - DAY, end, 12 * HOUR),
+            // A start that is on no bucket's end.
+            range(end - DAY + 137_000, end, 1_807_000),
+        ] {
+            for who in [no_tenant(), tenant(TWICE)] {
+                let before = ask(&here, &who, &query, &params).await;
+                let after = ask(&by_chart, &who, &query, &params).await;
+                let scale = if who == no_tenant() { 1. } else { 2. };
+                // Its moments are not the peak's: a level's rate has its own
+                // distance there.
+                let at_the_edge = query.contains("[1d:7m]").then(|| {
+                    let highest = |spread| scale * highest_by_seven_minutes(peak, spread);
+                    (highest(285_000), highest(240_000))
+                });
+                // From the samples: under three hours in all, a step that is
+                // longer than the window, or an inside that ends with the
+                // request.
+                let window_ms = match &query {
+                    query if query.contains("[1h:15s]") => HOUR,
+                    query if query.contains("[6h:") => 6 * HOUR,
+                    _ => DAY,
+                };
+                let from_samples = params.step_ms == 0 && window_ms < 3 * HOUR
+                    || params.step_ms > window_ms
+                    || query.contains("@ end()");
+                if charts_of(&before) > 0 || (charts_of(&after) == 0) != from_samples {
+                    let charts = (charts_of(&before), charts_of(&after));
+                    failures.push(format!("T4 {query}: charts {charts:?}"));
+                }
+                if let Some(wrong) = apart(&query, &before, &after, at_the_edge) {
+                    let step = params.step_ms;
+                    failures.push(format!("T4 {query}, step {step}, {who:?}: {wrong}"));
+                }
+            }
+        }
+    }
+    // Three by hand: two series of a node, 0.1 cores each; 1 GB each at the
+    // last moment; of two days one moment at which each is above 1 GB.
+    for (query, series, want) in [
+        (WINDOWS[4], 2, 0.2),
+        (WINDOWS[9], 4, 1e9),
+        (WINDOWS[21], 4, 1.),
+    ] {
+        for (who, scale) in [(no_tenant(), 1.), (tenant(TWICE), 2.)] {
+            let points = ask(&by_chart, &who, query, &range(end, end, 0))
+                .await
+                .points();
+            // Every one of the second tenant's is above 1 GB, at each moment.
+            let want = match (query == WINDOWS[21], scale == 2.) {
+                (true, true) => 576.,
+                (true, false) => want,
+                (false, _) => want * scale,
+            };
+            let right = points.values().all(|value| nearly(*value, want));
+            if points.len() != series || !right {
+                failures.push(format!("T4 {query} {who:?}: {points:?}, want {want}"));
+            }
+        }
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T4:\n{}", failures.join("\n"));
+}
+
+/// **T5** (issue #1171, W6): what stands beside a window keeps its value at
+/// every step: 48 steps of 1,807 s, from 137 s after an hour.
+#[tokio::test(flavor = "multi_thread")]
+async fn beside_a_window() {
+    skip_unless_live!();
+    let (built, end) = WINDOW_DATA.lease("beside_a_window").await;
+    let peak = end - PEAK_BEFORE;
+    let mut failures = Vec::new();
+    let query = "sum(mem_bytes) / max_over_time(sum(mem_bytes)[1d:5m])";
+    let start = peak + 2 * HOUR + 137_000;
+    let params = range(start, start + 47 * 1_807_000, 1_807_000);
+    let engine = built.pushed_engine(None).await;
+    let answer = ask(&engine, &no_tenant(), query, &params).await;
+    if charts_of(&answer) != 1 {
+        failures.push("T5: the window is not read as a chart".to_string());
+    }
+    let points = answer.points();
+    // The one moment in the peak is its last: the peak begins after the whole
+    // hour it is counted from.
+    let highest = peak + 5 * MIN;
+    let want: Vec<(i64, f64)> = (0..48)
+        .map(|step| start + step * 1_807_000)
+        .map(|time| match time - DAY < highest {
+            true => (time, 0.6666666666666666),
+            false => (time, 1.),
+        })
+        .collect();
+    let got: Vec<(i64, f64)> = points
+        .iter()
+        .map(|((_, time), value)| (*time, *value))
+        .collect();
+    let (high, low) = (want.iter().filter(|one| one.1 < 1.).count(), want.len());
+    assert!(
+        0 < high && high < low,
+        "both are asked for: {high} of {low}"
+    );
+    if got != want {
+        failures.push(format!("T5: {got:?}, want {want:?}"));
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T5:\n{}", failures.join("\n"));
+}
+
+/// **T6** (issue #1171): one limit of samples for the charts of a query
+/// together.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_limit_for_all_charts() {
+    skip_unless_live!();
+    let (built, end) = WINDOW_DATA.lease("one_limit_for_all_charts").await;
+    let mut failures = Vec::new();
+    let mut config = engine_config(built.db());
+    config.max_samples = 50_000;
+    let engine = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), config)
+        .with_rollup_levels(Arc::clone(&built.slot));
+    // Each reads 4 × 11,520 samples.
+    let (mem, cpu) = (
+        "max_over_time(mem_bytes[2d:15s])",
+        "max_over_time(cpu_total[2d:15s])",
+    );
+    for (query, passes) in [
+        (mem.to_string(), true),
+        (cpu.to_string(), true),
+        (format!("{mem} / {cpu}"), false),
+    ] {
+        let expr = parse(&query).expect("parse");
+        let now = range(end, end, 0);
+        let answer = engine.query_explained(&no_tenant(), &expr, &now).await;
+        let told = match &answer {
+            Ok((.., explain)) => passes && explain.stages[0].name == "inner_chart",
+            Err(refused) => !passes && refused.to_string().contains("50000"),
+        };
+        if !told {
+            let answer = answer.map(|(result, ..)| result);
+            failures.push(format!("T6 {query}: {answer:?}, passes: {passes}"));
+        }
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T6:\n{}", failures.join("\n"));
+}
+
+/// **T15** (issue #1171): the samples of the first of three days are deleted
+/// and the levels stay. A window reads the peak of that day from the level;
+/// one that no level fits has nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peak_older_than_the_samples() {
+    skip_unless_live!();
+    let end = today();
+    let first_day = end - 2 * DAY;
+    let built = windows_corpus(DB_WINDOW_OLD.name(), end, first_day - 12 * HOUR).await;
+    let delete = format!(
+        "ALTER TABLE {}.metric_samples DELETE WHERE unix_milli <= {first_day} SETTINGS mutations_sync = 2",
+        built.db()
+    );
+    exec(&built.admin, &delete).await;
+    let engine = built.pushed_engine(None).await;
+    let whole = ask(
+        &engine,
+        &no_tenant(),
+        "max_over_time(sum(rate(cpu_total[5m]))[3d:5m])",
+        &range(end, end, 0),
+    )
+    .await;
+    let from_the_samples = ask(
+        &engine,
+        &no_tenant(),
+        "max_over_time(sum(rate(cpu_total[5m] offset 1s))[1d:5m])",
+        &range(first_day, first_day, 0),
+    )
+    .await;
+    built.finish().await;
+    let highest = the_value(&whole);
+    assert!(nearly(highest, 1.2), "{highest}");
+    assert_eq!(from_the_samples.points(), BTreeMap::new());
+}
+
+/// **T11** (issue #1171, W9): what a level's numbers are, by hand, and when
+/// its newest moments come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_from_a_level() {
+    skip_unless_live!();
+    let end = today();
+    let from = end - 2 * DAY - HOUR;
+    // The last moment of four hours of five minutes, asked at `end - DAY`.
+    let moment = end - DAY;
+    let of_moment = |times: &str| format!("arrayMap(x -> toInt64({moment}) - x, {times})");
+    let half_a_core = format!("(t - {from}) / 2000");
+    // Three in ten samples missing, as evenly as the numbers of them go.
+    let missing = format!(
+        "arrayFilter(t -> (intDiv(t, {SCRAPE}) * 7) % 10 >= 3, {})",
+        each(SCRAPE, from, end)
+    );
+    // It starts again each 37 minutes, which no sample stands on.
+    let restarts = format!("((t - {from}) % 2220000) / 2000");
+    // One sample before the hour and one at its end, half a day apart from
+    // others: 1000, then 1030.
+    let (before, at_the_end) = (end - 20 * HOUR - 90 * MIN, end - 20 * HOUR);
+    // A minute apart, the first of the five a NaN; and each quarter minute,
+    // the first a NaN, or the last.
+    let minutes = of_moment("range(0, 300000, 60000)");
+    let quarters = of_moment("range(0, 300000, 15000)");
+    let nan_at = |back: i64| format!("if(t = {moment} - {back}, nan, (t - {from}) / 1000)");
+    // 5 for two minutes around five minutes before the end.
+    let late = format!("if(t > {end} - 360000 AND t <= {end} - 240000, 5, 1)");
+    let lines = [
+        Line::new(
+            "steady",
+            r#"{"a":"1"}"#,
+            each(SCRAPE, from, end),
+            &half_a_core[..],
+        ),
+        Line::new("missing", r#"{"a":"1"}"#, missing, &half_a_core[..]),
+        Line::new(
+            "restarts",
+            r#"{"a":"1"}"#,
+            each(SCRAPE, from, end),
+            restarts,
+        ),
+        Line::new(
+            "single",
+            r#"{"a":"1"}"#,
+            format!("[toInt64({before}), toInt64({at_the_end})]"),
+            format!("if(t = {before}, 1000, 1030)"),
+        ),
+        Line::new("nan_alone", r#"{"a":"1"}"#, minutes, nan_at(240_000)),
+        Line::new(
+            "nan_first",
+            r#"{"a":"1"}"#,
+            quarters.clone(),
+            nan_at(285_000),
+        ),
+        Line::new("nan_last", r#"{"a":"1"}"#, quarters, nan_at(0)),
+        Line::new("late", r#"{"a":"1"}"#, each(SCRAPE, from, end), late),
+    ];
+    let land = land_lines(DB_WINDOW_LEVEL.name(), &lines, from, end);
+    let ten_before = end - 10 * MIN;
+    let levels = [no_tenant(); 0];
+    let built = build(
+        DB_WINDOW_LEVEL.name(),
+        DEFAULTS,
+        &land,
+        from,
+        ten_before,
+        &levels,
+    )
+    .await;
+    let engine = built.pushed_engine(None).await;
+    let here = built.pushed_engine(None).await.without_charts();
+    let value = async |engine: &MetricsEngine, query: &str, at: i64| -> Option<f64> {
+        let points = ask(engine, &no_tenant(), query, &range(at, at, 0))
+            .await
+            .points();
+        assert!(points.len() < 2, "{query}: {points:?}");
+        points.into_values().next()
+    };
+    let mut failures = Vec::new();
+
+    // Steady counters, those that miss samples and those that start again:
+    // within what the documentation says of the 60-second level.
+    for (metric, kind) in [
+        ("steady", "normal"),
+        ("missing", "sparse"),
+        ("restarts", "fast"),
+    ] {
+        for function in ["max_over_time", "avg_over_time"] {
+            let query = format!("{function}(rate({metric}[5m])[1d:5m])");
+            let of_samples = value(&here, &query, moment).await.expect("a value");
+            let of_level = value(&engine, &query, moment).await.expect("a value");
+            let most = bound("rate", kind, 60).expect("a bound");
+            let distance = (of_level - of_samples).abs() / of_samples;
+            if distance > most || (of_samples - 0.5).abs() > 0.2 {
+                failures.push(format!(
+                    "{query}: {of_level}, the samples give {of_samples}; within {most}"
+                ));
+            }
+        }
+    }
+    for (query, at, of_samples, of_level) in [
+        // A single sample in its hour: nothing, and 45 from 12 minutes up.
+        (
+            "max_over_time(increase(single[1h])[2d:1h])",
+            ten_before,
+            None,
+            Some(45.),
+        ),
+        // A NaN that is the first of the range's samples: alone in its bucket,
+        // and with numbers after it in the same one.
+        (
+            "last_over_time(rate(nan_alone[5m])[4h:5m])",
+            moment,
+            Some(f64::NAN),
+            Some(f64::NAN),
+        ),
+        (
+            "last_over_time(rate(nan_first[5m])[4h:5m])",
+            moment,
+            Some(f64::NAN),
+            Some(1.),
+        ),
+        (
+            "last_over_time(rate(nan_last[5m])[4h:5m])",
+            moment,
+            Some(f64::NAN),
+            Some(f64::NAN),
+        ),
+        // The newest moments are missing until the level is built.
+        ("max_over_time(late[1d:5m])", end, Some(5.), Some(1.)),
+        (
+            "max_over_time((late offset 1s)[1d:5m])",
+            end,
+            Some(5.),
+            Some(5.),
+        ),
+    ] {
+        for (who, want) in [(&here, of_samples), (&engine, of_level)] {
+            let got = value(who, query, at).await;
+            let right = match (got, want) {
+                // A number where the samples give NaN: which, is the level's.
+                (Some(got), Some(want)) if query.contains("nan_first") && !want.is_nan() => {
+                    (got - want).abs() < 0.3
+                }
+                (Some(got), Some(want)) => nearly(got, want),
+                (got, want) => got.is_none() && want.is_none(),
+            };
+            if !right {
+                failures.push(format!("{query}: {got:?}, want {want:?}"));
+            }
+        }
+    }
+    // Under three hours in all: from the samples, so at once.
+    let short = ask(
+        &engine,
+        &no_tenant(),
+        "max_over_time(late[1h:1m])",
+        &range(end - 2 * HOUR, end, MIN),
+    )
+    .await;
+    let last = short.points().into_iter().next_back();
+    if last.as_ref().map(|((_, time), value)| (*time, *value)) != Some((end, 5.)) {
+        failures.push(format!("[1h:1m] over two hours ends with {last:?}"));
+    }
+    // Built, the peak is there.
+    build_first(&built.admin, &built.ctx, ten_before, end, HOUR).await;
+    let after = value(&engine, "max_over_time(late[1d:5m])", end).await;
+    if after != Some(5.) {
+        failures.push(format!("after the build: {after:?}"));
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T11:\n{}", failures.join("\n"));
+}
+
+/// **T12** (issue #1171, W8): an inner chart sees stale markers and the
+/// lookback as the window's inside did, and its points keep their names.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_inner_chart_sees() {
+    skip_unless_live!();
+    let end = today();
+    let from = end - DAY - HOUR;
+    let marker = end - 3 * HOUR;
+    let ends = each(MIN, from, marker);
+    let lines = [
+        // Ended by a stale marker three hours before the end.
+        Line::new(
+            "ends",
+            r#"{"a":"1"}"#,
+            ends,
+            format!("if(t = {marker}, reinterpretAsFloat64(toUInt64({STALE_BITS})), 1)"),
+        ),
+        // One sample, two minutes before a moment, and a millisecond later.
+        Line::new(
+            "too_old",
+            r#"{"a":"1"}"#,
+            format!("[toInt64({marker}) - 120000]"),
+            "1",
+        ),
+        Line::new(
+            "just_there",
+            r#"{"a":"1"}"#,
+            format!("[toInt64({marker}) - 119999]"),
+            "1",
+        ),
+        // Two metrics with other labels, and two with the same.
+        Line::new("one_disk", r#"{"d":"1"}"#, each(MIN, from, end), "1"),
+        Line::new("two_disk", r#"{"d":"2"}"#, each(MIN, from, end), "2"),
+        Line::new("one_same", r#"{"d":"1"}"#, each(MIN, from, end), "1"),
+        Line::new("two_same", r#"{"d":"1"}"#, each(MIN, from, end), "2"),
+    ];
+    let land = land_lines(DB_WINDOW_SEES.name(), &lines, from, end);
+    let built = build(DB_WINDOW_SEES.name(), DEFAULTS, &land, from, end, &[]).await;
+    let by_chart = built.pushed_engine(None).await.with_lookback_ms(2 * MIN);
+    let here = built
+        .pushed_engine(None)
+        .await
+        .without_charts()
+        .with_lookback_ms(2 * MIN);
+    let now = range(end, end, 0);
+    let mut answers = Vec::new();
+    for query in [
+        // Of 60 moments of five hours 23 are before the marker.
+        "count_over_time(ends[5h:5m])",
+        "count_over_time(too_old[5h:5m])",
+        "count_over_time(just_there[5h:5m])",
+        r#"max_over_time({__name__=~"one_disk|two_disk"}[1d:5m])"#,
+        r#"max_over_time({__name__=~"one_same|two_same"}[1d:5m])"#,
+        r#"last_over_time({__name__=~"one_same|two_same"}[1d:5m])"#,
+    ] {
+        let expr = parse(query).expect("parse");
+        let mut told = Vec::new();
+        for engine in [&here, &by_chart] {
+            let answer = engine.query_explained(&no_tenant(), &expr, &now).await;
+            let charts = answer.as_ref().map_or(0, |(_, _, explain)| {
+                let stages = explain.stages.iter();
+                stages.filter(|stage| stage.name == "inner_chart").count()
+            });
+            let told_of = match answer {
+                Ok((QueryResult::Vector(vector), ..)) => Ok(vector
+                    .into_iter()
+                    .map(|mut one| {
+                        one.labels.sort();
+                        (format!("{:?}", one.labels), one.value)
+                    })
+                    .collect::<Vec<_>>()),
+                Ok((other, ..)) => panic!("{query}: {other:?}"),
+                Err(refused) => Err(refused.to_string()),
+            };
+            told.push((told_of, charts));
+        }
+        answers.push((query, told));
+    }
+    built.finish().await;
+    let labelled = |labels: &[(&str, &str)], value: f64| (format!("{labels:?}"), value);
+    let wants = [
+        Ok(vec![labelled(&[("a", "1")], 23.)]),
+        Ok(vec![]),
+        Ok(vec![labelled(&[("a", "1")], 1.)]),
+        Ok(vec![
+            labelled(&[("d", "1")], 1.),
+            labelled(&[("d", "2")], 2.),
+        ]),
+        Err("vector cannot contain metrics with the same labelset"),
+        Ok(vec![
+            labelled(&[("__name__", "one_same"), ("d", "1")], 1.),
+            labelled(&[("__name__", "two_same"), ("d", "1")], 2.),
+        ]),
+    ];
+    for ((query, told), want) in answers.into_iter().zip(wants) {
+        for (at, (got, charts)) in told.into_iter().enumerate() {
+            match (got, &want) {
+                (Ok(mut got), Ok(want)) => {
+                    got.sort_by(|one, other| one.0.cmp(&other.0));
+                    assert_eq!(got, *want, "{query}, by chart: {at}");
+                    assert_eq!(charts, at, "{query}");
+                }
+                (Err(got), Err(want)) => assert!(got.contains(want), "{query}: {got}"),
+                (got, want) => panic!("{query}, by chart {at}: {got:?}, want {want:?}"),
+            }
+        }
+    }
 }

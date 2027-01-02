@@ -2730,12 +2730,14 @@ mod tests {
             ));
         }
         let inner = bodies(exec, "query_inner_facts");
+        let compiles = bodies(exec, "read_and_evaluate");
         let destructure = inner
             .find("let Front {")
             .map(|at| &inner[at..at + inner[at..].find("} = front;").unwrap_or(0)])
             .unwrap_or_default();
         if !destructure.lines().any(|l| l.trim() == "tenant,")
-            || !inner.contains("self.compile(grid, tenant, planned)")
+            || !inner.contains(".read_and_evaluate((grid, tenant), planned, &budget, explain)")
+            || !compiles.contains("self.compile(grid, tenant, planned)")
         {
             failures.push(
                 "(e) `query_inner_facts` does not pass the `Front`'s tenant to `compile`"

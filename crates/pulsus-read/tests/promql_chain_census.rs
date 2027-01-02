@@ -487,7 +487,7 @@ mod walker {
     fn kids(expr: &PlanExpr) -> Vec<&PlanExpr> {
         fn sub(source: &RangeSource) -> Vec<&PlanExpr> {
             match source {
-                RangeSource::Selector(_) => Vec::new(),
+                RangeSource::Selector(_) | RangeSource::Chart(_) => Vec::new(),
                 RangeSource::Subquery(sq) => vec![sq.inner.as_ref()],
             }
         }

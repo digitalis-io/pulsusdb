@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
-use pulsus_promql::{Annotations, PromqlError, QueryPlan};
+use pulsus_promql::{Annotations, InnerChart, PlanParams, PromqlError, QueryPlan};
 
 use super::exec::{
     ExplainOnly, MetricQueryParams, MetricsEngine, PlanFacts, QueryFacts, ReadMix, plan_facts_of,
@@ -96,8 +96,6 @@ pub(super) struct CompiledQuery<'q> {
     pub now_ms: i64,
     /// The planned plan: the routing-off view (D9).
     pub raw_plan: QueryPlan,
-    /// `raw_plan`'s facts, carried from [`Planned`].
-    facts: OnceLock<PlanFacts>,
     /// `raw_plan`, rounded or ranged at the lattice by stage R.
     pub plan: QueryPlan,
     pub route: Route,
@@ -120,11 +118,6 @@ impl CompiledQuery<'_> {
     /// statement of the request may read.
     pub(super) fn config(&self) -> &super::exec::MetricsConfig {
         self.config
-    }
-
-    /// `raw_plan`'s facts, computed at most once.
-    pub(super) fn facts(&self) -> PlanFacts {
-        *self.facts.get_or_init(|| plan_facts_of(&self.raw_plan))
     }
 
     /// Issue #989 step 6.3c: the request's tenant, the one every
@@ -200,6 +193,13 @@ impl WholeRequest {
     }
 }
 
+/// The range width that the span of `grid` chooses; `None` for an instant
+/// request.
+fn range_width(levels: Option<&Levels>, grid: &MetricQueryParams) -> Option<i64> {
+    let span_ms = grid.end_ms - grid.start_ms;
+    super::rollup::resolution_for_span(span_ms, grid.step_ms, levels?)
+}
+
 /// Issue #810 (D14): [`WholeRequest::levels_id`] of `levels`.
 fn levels_id(levels: Option<&Levels>) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -214,8 +214,12 @@ fn levels_id(levels: Option<&Levels>) -> u64 {
     hasher.finish().max(1)
 }
 
+/// [`pulsus_promql::plan`], or [`pulsus_promql::plan_with_charts`].
+type Planner = fn(&Expr, PlanParams) -> Result<QueryPlan, PromqlError>;
+
 /// The only planner call in the metrics read path.
-pub(super) fn plan_query(
+fn plan_query(
+    planner: Planner,
     expr: &Expr,
     params: &MetricQueryParams,
     experimental: bool,
@@ -223,13 +227,19 @@ pub(super) fn plan_query(
 ) -> Result<QueryPlan, PromqlError> {
     #[cfg(test)]
     plan_probe::CALLS.with(|c| c.set(c.get() + 1));
-    pulsus_promql::plan(expr, params.plan_params(experimental, lookback_ms))
+    planner(expr, params.plan_params(experimental, lookback_ms))
 }
 
 impl MetricsEngine {
-    /// `expr` over `grid`, planned with this engine's settings.
-    fn plan(&self, expr: &Expr, grid: &MetricQueryParams) -> Result<QueryPlan, PromqlError> {
+    /// `expr` over `grid`, planned by `planner` with this engine's settings.
+    fn plan(
+        &self,
+        planner: Planner,
+        expr: &Expr,
+        grid: &MetricQueryParams,
+    ) -> Result<QueryPlan, PromqlError> {
         plan_query(
+            planner,
             expr,
             grid,
             self.config.experimental_functions,
@@ -245,17 +255,52 @@ impl MetricsEngine {
             .as_ref()
             .and_then(|slot| slot.get())
             .filter(|l| !l.levels.is_empty());
-        let width = levels.as_ref().and_then(|lv| {
-            super::rollup::resolution_for_span(params.end_ms - params.start_ms, params.step_ms, lv)
-        });
         WholeRequest {
             params: params.clone(),
-            plan: Mutex::new(Some(self.plan(expr, params))),
+            plan: Mutex::new(Some(self.plan(pulsus_promql::plan, expr, params))),
             facts: OnceLock::new(),
             levels_id: levels_id(levels.as_deref()),
+            width: range_width(levels.as_deref(), params),
             levels,
-            width,
         }
+    }
+
+    /// Issue #1171: `planned`, the plan of `expr` over `grid`, as ClickHouse
+    /// is asked: with the charts that stand inside its windows, if it has
+    /// any. What was decided from the whole query stays: its facts, and the
+    /// level of what stands beside a window.
+    pub(super) fn with_charts(
+        &self,
+        expr: &Expr,
+        grid: &MetricQueryParams,
+        planned: Planned,
+    ) -> Result<Planned, ReadError> {
+        if !(self.charts && planned.plan.can_chart) {
+            return Ok(planned);
+        }
+        planned.facts();
+        let plan = self.plan(pulsus_promql::plan_with_charts, expr, grid)?;
+        Ok(Planned { plan, ..planned })
+    }
+
+    /// Issue #1171: the plan of `chart` over its own moments, `grid`, with
+    /// the level list `levels` of the query it stands in.
+    pub(super) fn plan_chart(
+        &self,
+        chart: &InnerChart,
+        grid: &MetricQueryParams,
+        levels: Option<&Arc<Levels>>,
+    ) -> Result<Planned, ReadError> {
+        let mut plan = self.plan(pulsus_promql::plan_with_charts, &chart.expr, grid)?;
+        plan.inner = true;
+        let width = range_width(levels.map(Arc::as_ref), grid);
+        Ok(Self::planned(
+            levels.cloned(),
+            width,
+            Kind::Range,
+            plan,
+            None,
+        ))
     }
 
     /// Evaluates `grid` (the whole request, or a read cache tail) of
@@ -318,9 +363,9 @@ impl MetricsEngine {
         let kind = Kind::of(grid.step_ms);
         let (plan, facts) = whole
             .take_plan_for(grid)
-            .unwrap_or_else(|| (self.plan(expr, grid), None));
+            .unwrap_or_else(|| (self.plan(pulsus_promql::plan, expr, grid), None));
         let planned = plan
-            .map(|plan| Self::planned(whole, kind, plan, facts))
+            .map(|plan| Self::planned(whole.levels.clone(), whole.width, kind, plan, facts))
             .map_err(ReadError::from);
         let serving = match mode {
             MemoryMode::Serve(route) => Some(route),
@@ -340,13 +385,13 @@ impl MetricsEngine {
 
     /// The routing inputs, from the whole request's level list and width.
     fn planned(
-        whole: &WholeRequest,
+        levels: Option<Arc<Levels>>,
+        width: Option<i64>,
         kind: Kind,
         plan: QueryPlan,
         facts: Option<PlanFacts>,
     ) -> Planned {
-        let levels = whole.levels.clone();
-        let width = whole.width.filter(|_| kind == Kind::Range);
+        let width = width.filter(|_| kind == Kind::Range);
         let grid_routing = levels.as_ref().and_then(|lv| {
             let res = if kind == Kind::Instant {
                 super::rollup::instant_resolution(&plan, lv)
@@ -448,7 +493,6 @@ impl MetricsEngine {
         CompiledQuery {
             now_ms,
             raw_plan: planned.plan,
-            facts: planned.facts,
             plan,
             route,
             tenant,
@@ -559,7 +603,6 @@ pub(crate) mod tests {
         super::CompiledQuery {
             now_ms: grid.end_ms,
             raw_plan: planned.plan,
-            facts: planned.facts,
             plan,
             route,
             tenant,
@@ -628,7 +671,8 @@ pub(crate) mod tests {
         };
         for (file, lines) in files {
             let planner = usize::from(file == "compiled.rs");
-            expect(file, lines, "pulsus_promql::plan(", planner);
+            expect(file, lines, "pulsus_promql::plan(", 0);
+            expect(file, lines, "planner(expr", planner);
             // V2-5 (step 2.2): the one planner call is the compile's.
             let calls = count(lines, "plan_query(") - count(lines, "fn plan_query(");
             let want = usize::from(file == "compiled.rs");
@@ -933,7 +977,9 @@ pub(crate) mod tests {
     /// width's line.
     const KIND_LINES: &[&str] = &[
         "metrics/language.rs: range: planned.kind == Kind::Range,",
-        "metrics/compiled.rs: let width = whole.width.filter(|_| kind == Kind::Range);",
+        "metrics/compiled.rs: let width = width.filter(|_| kind == Kind::Range);",
+        // Issue #1171: what stands inside a window is a range query.
+        "metrics/compiled.rs: Kind::Range,",
         "metrics/compiled.rs: let res = if kind == Kind::Instant {",
         "metrics/promql_recent.rs: Kind::Instant",
         "metrics/promql_recent.rs: Kind::Instant => (lo, hi, false),",
@@ -944,7 +990,7 @@ pub(crate) mod tests {
         "metrics/promql_recent.rs: Kind::Range => self.count_range(outcome),",
         "metrics/promql_recent.rs: Kind::Range => {",
         "metrics/rollup.rs: if super::promql_recent::Kind::of(params.step_ms) != super::promql_recent::Kind::Range {",
-        "metrics/route.rs: (Some(lv), Some(width), Some(routes)) if planned.kind == Kind::Range => {",
+        "metrics/route.rs: if planned.kind == Kind::Range && !planned.plan.inner =>",
         "metrics/route.rs: if kind != Kind::Range",
     ];
     /// U2-10 (c): the lines of `metrics/` that read a step on 0fbee739; step
@@ -952,7 +998,10 @@ pub(crate) mod tests {
     const STEP_LINES: &[&str] = &[
         "metrics/compile.rs: step_ns: Some(params.step_ms.saturating_mul(1_000_000)),",
         "metrics/compiled.rs: let kind = Kind::of(grid.step_ms);",
-        "metrics/compiled.rs: super::rollup::resolution_for_span(params.end_ms - params.start_ms, params.step_ms, lv)",
+        "metrics/compiled.rs: super::rollup::resolution_for_span(span_ms, grid.step_ms, levels?)",
+        // Issue #1171: an inner chart's step, asked for and told.
+        "metrics/exec.rs: step_ms: chart.step_ms,",
+        "metrics/explain.rs: super::rollup::duration_text(chart.step_ms)",
         "metrics/exec.rs: (self.start_ms, self.end_ms, self.step_ms) == (other.start_ms, other.end_ms, other.step_ms)",
         "metrics/exec.rs: let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);",
         "metrics/exec.rs: pub step_ms: i64,",
