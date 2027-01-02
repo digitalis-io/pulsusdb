@@ -6,4 +6,4 @@ pub(crate) mod imports;
 mod request;
 pub(crate) mod sources;
 
-pub(crate) use request::http_status;
+pub(crate) use request::{Storage, http_status, storage_over};

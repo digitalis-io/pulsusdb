@@ -17,10 +17,12 @@ use std::time::Duration;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use pulsus_clickhouse::{Attempt, ChClient, ChError, ChPool, run_read_request, spawn_reprobe_loop};
 use pulsus_config::{Config, LogLevel, Mode};
+use pulsus_costql::kind::CostQl;
 use pulsus_read::LabelCache;
 use pulsus_recent::peer::{PeerConfig, Peers, client_tls};
 use pulsus_recent::promql::{EXPIRY_EVERY, PromqlStore, StoreConfig};
 use pulsus_schema::{NameCatalogue, REQUIRED_SERVER_NAMES, SchemaError};
+use pulsus_write::ingest::delivery::removing::{Times, spawn_removal};
 use pulsus_write::{LogWriter, MetricWriter, ProfileWriter, TraceWriter};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -35,6 +37,7 @@ use crate::chconfig::{
     conn_config_from, consistency_from, metric_writer_tables_from, profile_writer_tables_from,
     read_schema_retention, trace_writer_tables_from, writer_tables_from,
 };
+use crate::delivery_api::{Storage, storage_over};
 use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
 
 /// Startup-time failures specific to the HTTP server layer (config-load
@@ -152,6 +155,7 @@ pub async fn run(config: Config) -> ExitCode {
     // cache's; its handle comes back the same way.
     let rollup_levels_slot = Arc::new(pulsus_read::metrics::rollup::LevelSlot::new());
     let (rollup_levels_tx, rollup_levels_rx) = oneshot::channel();
+    let (bill_removal_tx, bill_removal_rx) = oneshot::channel::<JoinHandle<()>>();
     // Issue #778: the read cache, built by the reconnect loop beside the
     // level loop on the reader and `all` roles.
     let read_cache_slot: Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>> =
@@ -234,6 +238,7 @@ pub async fn run(config: Config) -> ExitCode {
             label_cache_refresh: label_cache_refresh_tx,
             reprobe: reprobe_tx,
             rollup_levels: rollup_levels_tx,
+            bill_removal: bill_removal_tx,
             rollup_slot: Arc::clone(&rollup_levels_slot),
             read_cache_slot: Arc::clone(&read_cache_slot),
             peers: peers.clone(),
@@ -285,6 +290,7 @@ pub async fn run(config: Config) -> ExitCode {
                 label_cache_refresh_rx,
                 reprobe_rx,
                 rollup_levels_rx,
+                bill_removal_rx,
             )
             .await;
             stop_recent_tasks(recent_tasks).await;
@@ -302,6 +308,7 @@ pub async fn run(config: Config) -> ExitCode {
                 label_cache_refresh_rx,
                 reprobe_rx,
                 rollup_levels_rx,
+                bill_removal_rx,
             )
             .await;
             stop_recent_tasks(recent_tasks).await;
@@ -379,6 +386,7 @@ pub async fn run(config: Config) -> ExitCode {
         label_cache_refresh_rx,
         reprobe_rx,
         rollup_levels_rx,
+        bill_removal_rx,
     )
     .await;
 
@@ -400,6 +408,7 @@ async fn shutdown_background_tasks(
     label_cache_refresh_rx: oneshot::Receiver<JoinHandle<()>>,
     reprobe_rx: oneshot::Receiver<JoinHandle<()>>,
     rollup_levels_rx: oneshot::Receiver<JoinHandle<()>>,
+    bill_removal_rx: oneshot::Receiver<JoinHandle<()>>,
 ) {
     reconnect_handle.abort();
     let _ = reconnect_handle.await;
@@ -428,6 +437,11 @@ async fn shutdown_background_tasks(
     if let Ok(levels_handle) = rollup_levels_rx.await {
         levels_handle.abort();
         let _ = levels_handle.await;
+    }
+    // Issue #1043: stopped between a look and its removal, it sends nothing.
+    if let Ok(removal_handle) = bill_removal_rx.await {
+        removal_handle.abort();
+        let _ = removal_handle.await;
     }
 }
 
@@ -711,6 +725,8 @@ struct BackgroundHandoff {
     reprobe: oneshot::Sender<JoinHandle<()>>,
     /// Issue #18 part B: the rollup level loop's handle.
     rollup_levels: oneshot::Sender<JoinHandle<()>>,
+    /// Issue #1043: the daily removal of old bill lines.
+    bill_removal: oneshot::Sender<JoinHandle<()>>,
     /// Issue #18 part B: the slot that loop fills.
     rollup_slot: Arc<pulsus_read::metrics::rollup::LevelSlot>,
     /// Issue #778: the read cache's slot, set beside the level loop.
@@ -740,6 +756,7 @@ fn spawn_reconnect_loop(
         label_cache_refresh: label_cache_refresh_tx,
         reprobe: reprobe_tx,
         rollup_levels: rollup_levels_tx,
+        bill_removal: bill_removal_tx,
         rollup_slot,
         read_cache_slot,
         peers,
@@ -841,6 +858,20 @@ fn spawn_reconnect_loop(
                             profile_writer_tables_from(&config),
                         ));
                         let _ = writer_slots.profile.set(profile_writer);
+
+                        // Issue #1043: the bill lines that no report can
+                        // read any more.
+                        match storage_over::<CostQl>(Arc::clone(&pool), &config, None) {
+                            Ok(Storage { client, tables }) => {
+                                let removal =
+                                    spawn_removal::<CostQl>(client, tables, Times::default());
+                                let _ = bill_removal_tx.send(removal);
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, "invalid clickhouse consistency config");
+                                return;
+                            }
+                        }
                     }
                     // The label cache (issue #30 architect plan; code-review
                     // round-1 fix): built and stored *before* `pool_slot` is
@@ -1284,6 +1315,7 @@ mod tests {
                 label_cache_refresh: refresh_tx,
                 reprobe: reprobe_tx,
                 rollup_levels: oneshot::channel().0,
+                bill_removal: oneshot::channel().0,
                 rollup_slot: Arc::new(pulsus_read::metrics::rollup::LevelSlot::new()),
                 read_cache_slot: Arc::new(OnceLock::new()),
                 peers: None,
@@ -1326,6 +1358,7 @@ mod tests {
                 label_cache_refresh: label_cache_refresh_tx,
                 reprobe: reprobe_tx,
                 rollup_levels: oneshot::channel().0,
+                bill_removal: oneshot::channel().0,
                 rollup_slot: Arc::new(pulsus_read::metrics::rollup::LevelSlot::new()),
                 read_cache_slot: Arc::new(OnceLock::new()),
                 peers: None,
@@ -1810,9 +1843,9 @@ mod tests {
         }
     }
 
-    /// Issue #18 part B: a level loop that was never started — its sender
-    /// already dropped, so the receiver resolves at once.
-    fn no_level_loop() -> oneshot::Receiver<JoinHandle<()>> {
+    /// A background task that was never started: its sender is dropped, so
+    /// the receiver resolves at once.
+    fn no_task() -> oneshot::Receiver<JoinHandle<()>> {
         let (tx, rx) = oneshot::channel();
         drop(tx);
         rx
@@ -1838,7 +1871,8 @@ mod tests {
                 reconnect_handle,
                 label_cache_refresh_rx,
                 reprobe_rx,
-                no_level_loop(),
+                no_task(),
+                no_task(),
             ),
         )
         .await
@@ -1866,7 +1900,8 @@ mod tests {
                 reconnect_handle,
                 label_cache_refresh_rx,
                 reprobe_rx,
-                no_level_loop(),
+                no_task(),
+                no_task(),
             ),
         )
         .await
@@ -1891,7 +1926,8 @@ mod tests {
                 reconnect_handle,
                 label_cache_refresh_rx,
                 reprobe_rx,
-                no_level_loop(),
+                no_task(),
+                no_task(),
             ),
         )
         .await

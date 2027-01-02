@@ -1,6 +1,7 @@
 //! What every handler of a delivery starts from, and how each refusal is answered.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{FromRequest, FromRequestParts, MatchedPath, RawPathParams, Request};
@@ -11,7 +12,8 @@ use axum::{Json, RequestPartsExt};
 use serde::Serialize;
 
 use pulsus_catalogue::claim::{CatalogueTables, ClaimError};
-use pulsus_clickhouse::ChClient;
+use pulsus_clickhouse::{ChClient, ChError, ChPool};
+use pulsus_config::Config;
 use pulsus_delivery::errors::DeliveryError;
 use pulsus_delivery::fields::Refusal;
 use pulsus_delivery::kind::DataKind;
@@ -112,24 +114,30 @@ pub(super) fn now_ms() -> i64 {
         .map_or(0, |since| since.as_millis() as i64)
 }
 
-/// The catalogue of one kind as one request reaches it.
-pub(super) struct Storage {
-    pub(super) client: ChClient,
-    pub(super) tables: CatalogueTables,
+/// The catalogue of one kind as a request or a task of this process reaches
+/// it.
+pub(crate) struct Storage {
+    pub(crate) client: ChClient,
+    pub(crate) tables: CatalogueTables,
 }
 
 /// The one way from a request to ClickHouse: a client bound to one server.
 pub(super) async fn storage<Kind: DataKind>(state: &AppState) -> Result<Storage, DeliveryError> {
-    let pool = state
-        .pool
-        .read()
-        .await
-        .clone()
-        .ok_or(DeliveryError::NotReady)?;
-    let config = &state.config;
+    let pool = state.pool.read().await.clone();
+    let pool = pool.ok_or(DeliveryError::NotReady)?;
+    let storage = storage_over::<Kind>(pool, &state.config, request_id::current());
+    Ok(storage.map_err(ClaimError::from)?)
+}
+
+/// A client over `pool`, bound to one server, whose statements carry
+/// `log_comment`.
+pub(crate) fn storage_over<Kind: DataKind>(
+    pool: Arc<ChPool>,
+    config: &Config,
+    log_comment: Option<String>,
+) -> Result<Storage, ChError> {
     let client = ChClient::from_shared_pool(pool, config.query_timeout.0)
-        .with_consistency(chconfig::consistency_from(config))
-        .map_err(ClaimError::from)?;
+        .with_consistency(chconfig::consistency_from(config))?;
     Ok(Storage {
         client,
         tables: CatalogueTables {
@@ -137,7 +145,7 @@ pub(super) async fn storage<Kind: DataKind>(state: &AppState) -> Result<Storage,
             language: Kind::LANGUAGE,
             cluster: config.cluster.clone(),
             insert_quorum: config.clickhouse.insert_quorum,
-            log_comment: request_id::current(),
+            log_comment,
         },
     })
 }
