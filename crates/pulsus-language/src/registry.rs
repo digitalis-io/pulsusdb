@@ -86,7 +86,9 @@ pub const fn label<Value>(name: &'static str, value: Value, shown: Shown) -> Lab
 }
 
 impl<Value> Label<Value> {
-    pub(crate) fn is_beginning(&self) -> bool { false }
+    pub(crate) fn is_beginning(&self) -> bool {
+        self.name.ends_with(':')
+    }
 
     /// Whether a query means it by `name`. A beginning alone is no label.
     fn is_named(&self, name: &str) -> bool {

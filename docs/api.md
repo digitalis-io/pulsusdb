@@ -1691,9 +1691,41 @@ An info names the months, as `whole bills counted: 2026-10, 2026-11, 2026-12 (op
 | In an answer | Labels |
 |---|---|
 | Without `sum by` | `provider`, `billing_account`, `sub_account`, `region`, `service_category`, `cloud_service`, `charge_category`, `resource_id` |
-| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type` |
+| When `sum by` names it; without `sum by`, when a filter names it | `zone`, `resource_type`, `charge_class`, `service_subcategory`, `host_provider`, `invoice_issuer`, `sku_id`, `sku_price_id`, `commitment_discount_id`, `commitment_discount_status`, `commitment_discount_type`, `sub_account_name`, `"focus:BillingAccountName"`, `"focus:ResourceName"`, `"focus:CommitmentDiscountName"`, `"focus:ChargeDescription"`, `"tag:<key>"`, `"tag_type:<key>"`, `"tag_state:<key>"` |
 | When `sum by` names it, for `costql:invoice` only | `billing_month` |
 | Always | `currency`, `billing_currency`, `cost_basis`, `cost_origin`, `cost_kind` |
+
+**Tags.** What does each team spend? `"tag:<key>"` is the text of a tag. The key is written exactly as the cloud delivers it: `Team` and `team` are two tags. A label with a `:` stands in quotes:
+
+```promql
+sum by ("tag:team") (sum_over_time(costql:effective[$__range]))
+```
+
+| `tag:team` | `tag_state:team` | Value |
+|---|---|---|
+| `pay` | `value` | GBP `180.00` |
+| `data` | `value` | GBP `120.00` |
+| `data` | `value` | USD `30.50` |
+| `(untagged)` | `absent` | GBP `20.00` |
+| `(untagged)` | `empty` | GBP `5.00` |
+| `(untagged)` | `unknown` | GBP `60.00` |
+
+Untagged amounts stand in lines of their own, so the lines add up to the bill. `"tag:<key>"` brings `"tag_type:<key>"` and `"tag_state:<key>"` with it, and `sum without` takes all three away; either of the two can also be named alone.
+
+| The bill has for the key `team` | `tag_state:team` | `tag_type:team` | `tag:team` in an answer |
+|---|---|---|---|
+| `"pay"` | `value` | `string` | `pay` |
+| `true`; `4` | `value` | `bool`; `number` | `true`; `4` |
+| `{"a":1}`; `["a"]` | `value` | `object`; `array` | no such label |
+| `""` | `empty` | | `(untagged)` |
+| `null` | `null` | | `(untagged)` |
+| Other tags only | `absent` | | `(untagged)` |
+| No tags column, or a null in it | `unknown` | | `(untagged)` |
+
+- A filter on `"tag:<key>"` matches only charges whose tag has a text. So `{"tag:env"!="prod"}` leaves the untagged out, and `{"tag:env"=""}` matches nothing.
+- `{"tag_state:team"!="value"}` asks for the untagged alone.
+- An answer without an `(untagged)` line in a currency has no untagged amount for the filters, the cost name and the time asked. PulsusDB makes no such line up. An amount that cannot be given is in `cost.unknown`. The warnings name the gaps that PulsusDB knows of; without one, a charge can still be missing.
+- A tag and a name are shown as the bill has them. Keep people's names and addresses out of tags, and decide who may open the dashboards.
 
 **What is answered.** `sum_over_time` of a cost name over a range, by itself or in one `sum`, `sum by` or `sum without`. Everything else is refused, never answered in part:
 

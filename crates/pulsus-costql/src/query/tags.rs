@@ -23,20 +23,43 @@ const UNTAGGED: &str = "(untagged)";
 
 /// The parts of a statement that read the tags of so many keys, the first of
 /// which is the parameter `tag_0`.
-pub fn parts(keys: usize) -> impl Iterator<Item = String> { std::iter::empty() }
+pub fn parts(keys: usize) -> impl Iterator<Item = String> {
+    let read = |number: usize| {
+        format!("JSONExtractRaw(ifNull(Tags, ''), {{tag_{number}:String}}) AS tag_{number}")
+    };
+    let said = (keys > 0).then_some(SAID_OF_RAW.to_owned());
+    said.into_iter().chain((0..keys).map(read))
+}
 
 impl TagPart {
     /// What it says of the key of this number.
-    pub fn expression(self, number: usize) -> String { String::from("''") }
+    pub fn expression(self, number: usize) -> String {
+        let says = match self {
+            TagPart::Value => "tag_value",
+            TagPart::Type => "tag_type",
+            TagPart::State => "tag_state",
+        };
+        format!("{says}(tag_{number})")
+    }
 
     /// What stands before a filter's comparison of `value`: a filter on the
     /// text of a tag holds only where it has one.
-    pub fn before_comparison(self, value: &str) -> String { String::new() }
+    pub fn before_comparison(self, value: &str) -> String {
+        match self {
+            TagPart::Value => format!("{value} != '' AND "),
+            TagPart::Type | TagPart::State => String::new(),
+        }
+    }
 }
 
 /// The text of a tag in an answer. An object or a list has a value and no
 /// text.
-pub fn shown<'a>(value: &'a str, state: &str) -> &'a str { value }
+pub fn shown<'a>(value: &'a str, state: &str) -> &'a str {
+    match value {
+        "" if state != VALUE => UNTAGGED,
+        value => value,
+    }
+}
 
 #[cfg(test)]
 mod tests {
