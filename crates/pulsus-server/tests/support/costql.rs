@@ -382,12 +382,12 @@ impl Logged {
         log.lines().map(plain).collect()
     }
 
-    /// What the line that says `sentence` of `import` has after its level,
-    /// without the time that the work took. Waits for it, for 10 s. There is
-    /// one such line.
+    /// What is said with `sentence` of `import`, after the level and without
+    /// the time that the work took. Waits for it, for 10 s. Two requests can
+    /// check the same import, and then say the same.
     pub fn said_of(&self, import: &str, sentence: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
-        let lines = loop {
+        let mut lines = loop {
             let mut lines = self.lines();
             lines.retain(|line| line.contains(sentence) && line.contains(import));
             if !lines.is_empty() {
@@ -396,23 +396,32 @@ impl Logged {
             assert!(Instant::now() < deadline, "{import}: no line {sentence}");
             std::thread::sleep(Duration::from_millis(50));
         };
+        for line in &mut lines {
+            let (_, said) = line.split_once("INFO ").expect("its level");
+            *line = without_the_time(said);
+        }
+        lines.dedup();
         assert_eq!(lines.len(), 1, "{lines:#?}");
-        let (_, said) = lines[0].split_once("INFO ").expect("its level");
-        let is_told = |word: &&str| {
-            let took = word
-                .strip_prefix("took_ms=")
-                .or(word.strip_prefix("milliseconds="));
-            assert!(
-                took.is_none_or(|took| took.parse::<u64>().is_ok()),
-                "{said}"
-            );
-            took.is_none()
-        };
-        said.split(' ')
-            .filter(is_told)
-            .collect::<Vec<_>>()
-            .join(" ")
+        lines.remove(0)
     }
+}
+
+/// `line` without how long the work took, which is a number.
+fn without_the_time(line: &str) -> String {
+    let is_kept = |word: &&str| {
+        let took = word
+            .strip_prefix("took_ms=")
+            .or(word.strip_prefix("milliseconds="));
+        assert!(
+            took.is_none_or(|took| took.parse::<u64>().is_ok()),
+            "{line}"
+        );
+        took.is_none()
+    };
+    line.split(' ')
+        .filter(is_kept)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl Drop for Logged {
