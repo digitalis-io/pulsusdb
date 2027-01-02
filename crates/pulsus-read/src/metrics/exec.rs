@@ -10072,8 +10072,8 @@ mod limits_tests {
 
     /// `MetricsEngine`'s size on the base (5395d7e3's product code, 96a4aea1)
     /// and on step 5.1's head (a8c56fd9): 752 bytes on both. Since then the
-    /// bill tables' pointer and the languages' parameters: 32 bytes.
-    const ENGINE_BYTES: usize = 784;
+    /// bill tables' pointer and what is asked of a language: 48 bytes.
+    const ENGINE_BYTES: usize = 800;
 
     /// **T5-9**: the view adds nothing to the engine, which is built per
     /// request.
