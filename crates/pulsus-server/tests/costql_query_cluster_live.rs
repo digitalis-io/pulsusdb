@@ -7,24 +7,37 @@
 
 #[path = "support/costql.rs"]
 mod costql;
+#[path = "support/costql_bills.rs"]
+mod costql_bills;
 #[path = "support/costql_cluster.rs"]
 mod costql_cluster;
 #[path = "support/costql_days.rs"]
 mod costql_days;
 #[path = "support/costql_query.rs"]
 mod costql_query;
+#[path = "support/costql_tags.rs"]
+mod costql_tags;
+#[path = "support/costql_whole_bills.rs"]
+mod costql_whole_bills;
 
 use std::time::Duration;
 
-use costql::{Server, envelope, run};
+use costql::{Server, envelope, run, texts, with};
+use costql_bills::{Bill, IN_THE_FILE, state_of, two_months};
 use costql_cluster::{Cluster, Node, copied};
 use costql_days::{
-    Books, HOUR, OF_DECEMBER, amounts, complete_until, day, four_sources, sent, shown, written,
+    Books, HOUR, OF_DECEMBER, Source, amounts, complete_until, day, four_sources, sent, shown,
+    written,
 };
 use costql_query::{
     DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, OF_BOTH, Times, batch, body, get, path, questions,
     rows_read, said_of,
 };
+use costql_tags::{TENANTS, by_name, by_owner, by_team, november};
+use costql_whole_bills::{
+    asked_of_november, asked_of_revised, correction, revised, strays, without_december,
+};
+use serde_json::json;
 
 const LINES: &str = "focus_rows_CostAndUsage";
 const AT: Times = Times::At(DECEMBER);
@@ -251,5 +264,154 @@ async fn a_late_copy_of_a_publication() {
     }
     for node in [&cluster.node_a, &cluster.node_c] {
         cluster.copying("cost_publications", node, "START").await;
+    }
+}
+
+/// T11. Whole bills, a file with lines on both shards, and a correction that
+/// one server of three has.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_gives_the_same_bills() {
+    if !pulsus_testkit::live_clickhouse_enabled() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live two-shard cluster");
+        return;
+    }
+    let port_a: u16 = 31_657;
+    let port_b: u16 = 31_658;
+    let port_c: u16 = 31_659;
+    let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_query_bills_c_it")).await;
+    let clients = [&cluster.node_a.client, &cluster.node_b.client];
+    let database = &cluster.database;
+    for (tenant, factor) in [("t1", 1), ("t2", 7)] {
+        without_december()
+            .store(database, &clients, tenant, factor)
+            .await;
+    }
+    for ((tenant, factor), books) in [("e1", 1), ("e2", 7)].into_iter().zip(revised()) {
+        books.store(database, &clients, tenant, factor).await;
+        for sql in strays(database, tenant) {
+            run(clients[0], &sql).await;
+        }
+    }
+    let all_copied = async || {
+        copied(&cluster, LINES, &cluster.node_c).await;
+        for node in cluster.nodes() {
+            for table in ["cost_sources", "cost_manifests", "cost_publications"] {
+                copied(&cluster, table, node).await;
+            }
+        }
+    };
+    all_copied().await;
+    let servers = [
+        spawn(&cluster, port_a, &cluster.node_a, &[]),
+        spawn(&cluster, port_b, &cluster.node_b, &[]),
+        spawn(&cluster, port_c, &cluster.node_c, &[]),
+    ];
+    for server in &servers {
+        for (tenant, factor, asked) in [
+            ("t1", 1, asked_of_november()),
+            ("t2", 7, asked_of_november()),
+            ("e1", 1, asked_of_revised(false)),
+            ("e2", 7, asked_of_revised(true)),
+        ] {
+            for asked in asked {
+                asked.assert_answered(server.port, tenant, factor);
+            }
+        }
+    }
+
+    // A file of twelve parts, each of which goes to one shard.
+    let of_file = Source::with("aws-main", &["C", "D"], json!({}));
+    let november = path(
+        "sum by (billing_account) (sum_over_time(costql:invoice[30d]))",
+        AT,
+    );
+    for (tenant, costs, expected) in [
+        ("f1", ["10", "20", "30"], ["240.00", "360.00"]),
+        ("f2", ["70", "140", "210"], ["1680.00", "2520.00"]),
+    ] {
+        let server = &servers[0];
+        let registered = server.register(tenant, &of_file.registration());
+        assert_eq!(registered.status, 201, "{}", registered.body);
+        server.with_manifest(tenant, "aws-main", 1, r#""revision""#);
+        let bill = Bill::of_parts(vec![two_months(&costs).to_parquet(); 12], 3);
+        let create = with(&bill.delivery("a file", &[1]), json!({"scope": ["a file"]}));
+        let import = bill.send_of(server, tenant, "aws-main", &create);
+        assert_eq!(server.commit(tenant, &import).status, 202);
+        assert_eq!(state_of(&server.ended(tenant, &import)), "published");
+        let sql = format!(
+            "SELECT toString(bills) AS s FROM {database}.cost_publications \
+             WHERE tenant_id = '{tenant}'"
+        );
+        assert_eq!(texts(clients[0], &sql).await, [IN_THE_FILE], "{tenant}");
+        all_copied().await;
+        let expected = [("C", expected[0]), ("D", expected[1])]
+            .map(|(account, amount)| (account.to_owned(), amount.to_owned()));
+        for server in &servers {
+            let shown = shown(&get(server.port, tenant, &november));
+            assert_eq!(amounts(&shown, &["billing_account"]), expected, "{tenant}");
+        }
+    }
+
+    // A correction that is on one server alone.
+    for node in [&cluster.node_a, &cluster.node_c] {
+        cluster.copying("cost_publications", node, "STOP").await;
+    }
+    let on_b = [&cluster.node_b.client];
+    for (tenant, factor, pounds, dollars) in
+        [("t1", 1, "337.00", "30.50"), ("t2", 7, "2359.00", "213.50")]
+    {
+        correction()
+            .store_deliveries(database, &on_b, tenant, factor, 200)
+            .await;
+        let expected = [("A", pounds), ("C", dollars)]
+            .map(|(account, amount)| (account.to_owned(), amount.to_owned()));
+        for server in &servers {
+            let shown = shown(&get(server.port, tenant, &november));
+            assert_eq!(amounts(&shown, &["billing_account"]), expected, "{tenant}");
+        }
+    }
+    for node in [&cluster.node_a, &cluster.node_c] {
+        cluster.copying("cost_publications", node, "START").await;
+    }
+}
+
+/// T12. Tags and names.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_server_gives_the_same_tags() {
+    if !pulsus_testkit::live_clickhouse_enabled() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live two-shard cluster");
+        return;
+    }
+    let port_a: u16 = 31_646;
+    let port_b: u16 = 31_647;
+    let port_c: u16 = 31_648;
+    let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_query_tags_c_it")).await;
+    let database = &cluster.database;
+    let clients = [&cluster.node_a.client, &cluster.node_b.client];
+    for tenant in &TENANTS[..2] {
+        november()
+            .store(database, &clients, tenant.name, tenant.factor)
+            .await;
+    }
+    copied(&cluster, LINES, &cluster.node_c).await;
+    for node in cluster.nodes() {
+        for table in ["cost_sources", "cost_manifests", "cost_publications"] {
+            copied(&cluster, table, node).await;
+        }
+    }
+    let servers = [
+        spawn(&cluster, port_a, &cluster.node_a, &[]),
+        spawn(&cluster, port_b, &cluster.node_b, &[]),
+        spawn(&cluster, port_c, &cluster.node_c, &[]),
+    ];
+    for asked in [by_team(), by_owner(), by_name()] {
+        for (i, server) in servers.iter().enumerate() {
+            for tenant in &TENANTS[..2] {
+                let reply = get(server.port, tenant.name, &path(&asked.query, asked.times));
+                let expected = (200, asked.answer(tenant));
+                let ctx = format!("{}, {}, server {i}", asked.query, tenant.name);
+                assert_eq!((reply.status, reply.body), expected, "{ctx}");
+            }
+        }
     }
 }

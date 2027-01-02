@@ -53,6 +53,7 @@ pub enum Use {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Label<Value: 'static> {
+    /// With a colon at its end, the beginning of labels: a key follows.
     pub name: &'static str,
     pub value: Value,
     pub shown: Shown,
@@ -60,6 +61,15 @@ pub struct Label<Value: 'static> {
     pub filter: Use,
     pub by: Use,
     pub without: Use,
+    /// The beginnings that come along with the same key.
+    pub beside: &'static [&'static str],
+}
+
+/// A label as a query names it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NamedLabel<Value: 'static> {
+    pub label: &'static Label<Value>,
+    pub name: String,
 }
 
 /// A label that can stand everywhere.
@@ -71,6 +81,51 @@ pub const fn label<Value>(name: &'static str, value: Value, shown: Shown) -> Lab
         filter: Use::Yes,
         by: Use::Yes,
         without: Use::Yes,
+        beside: &[],
+    }
+}
+
+impl<Value> Label<Value> {
+    pub(crate) fn is_beginning(&self) -> bool {
+        self.name.ends_with(':')
+    }
+
+    /// Whether a query means it by `name`. A beginning alone is no label.
+    fn is_named(&self, name: &str) -> bool {
+        match name.strip_prefix(self.name) {
+            Some(key) => key.is_empty() != self.is_beginning(),
+            None => false,
+        }
+    }
+
+    /// As a refusal lists it.
+    fn listed(&self) -> String {
+        let key = if self.is_beginning() { "<key>" } else { "" };
+        format!("{}{key}", self.name)
+    }
+
+    /// By the name of its row, for one that is not a beginning.
+    pub fn named(&'static self) -> NamedLabel<Value> {
+        NamedLabel {
+            label: self,
+            name: self.name.to_owned(),
+        }
+    }
+}
+
+impl<Value> Clone for NamedLabel<Value> {
+    fn clone(&self) -> Self {
+        NamedLabel {
+            label: self.label,
+            name: self.name.clone(),
+        }
+    }
+}
+
+impl<Value> NamedLabel<Value> {
+    /// What follows the beginning.
+    pub fn key(&self) -> &str {
+        self.name.strip_prefix(self.label.name).unwrap_or_default()
     }
 }
 
@@ -90,13 +145,27 @@ impl<Amount, Value> Registry<Amount, Value> {
 }
 
 impl<Amount, Value> Name<Amount, Value> {
-    pub fn label(&self, name: &str) -> Option<&'static Label<Value>> {
-        self.labels.iter().find(|label| label.name == name)
+    pub fn label(&self, name: &str) -> Option<NamedLabel<Value>> {
+        let label = self.labels.iter().find(|label| label.is_named(name))?;
+        Some(NamedLabel {
+            label,
+            name: name.to_owned(),
+        })
+    }
+
+    /// `named`, and the labels that come along with it.
+    pub(crate) fn with_beside(
+        &self,
+        named: &NamedLabel<Value>,
+    ) -> impl Iterator<Item = NamedLabel<Value>> {
+        let beside = named.label.beside.iter();
+        let beside = beside.filter_map(|begins| self.label(&format!("{begins}{}", named.key())));
+        std::iter::once(named.clone()).chain(beside)
     }
 
     /// Its labels, as a refusal lists them.
     pub(crate) fn label_list(&self) -> String {
         let here = self.labels.iter().filter(|label| label.by != Use::Later);
-        here.map(|label| label.name).collect::<Vec<_>>().join(", ")
+        here.map(Label::listed).collect::<Vec<_>>().join(", ")
     }
 }

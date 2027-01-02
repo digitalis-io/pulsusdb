@@ -9,6 +9,8 @@ use crate::publish::KeptOut;
 /// What an import held when something was done with it.
 #[derive(Debug, Clone, Copy)]
 pub struct Work<'a> {
+    pub tenant: &'a str,
+    pub source_id: &'a str,
     pub import: &'a ImportId,
     pub parts: usize,
     /// How many lines they hold.
@@ -37,6 +39,8 @@ pub enum Event<'a> {
     },
     Checked {
         work: Work<'a>,
+        /// It can never be published.
+        validate_only: bool,
         outcome: &'a str,
         faults: usize,
     },
@@ -48,7 +52,6 @@ pub enum Event<'a> {
     /// A try to publish has ended, well or not.
     PublishTried {
         work: Work<'a>,
-        tenant: &'a str,
         /// The last one it claimed.
         epoch: Option<u64>,
         /// How many epochs another took first.

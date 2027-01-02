@@ -13,11 +13,11 @@ use bytes::Bytes;
 use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_catalogue::claim::{self, CatalogueTables, Standing, Statement};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::{DateBasis, Span, billed, invoiced, published_batches};
+use pulsus_costql::catalogue::{DateBasis, Span, billed, published_batches};
 use pulsus_costql::focus::Version;
 use pulsus_costql::kind::CostQl;
 use pulsus_costql::part::reader::{Plan, read_part};
-use pulsus_costql::publication::{Dates, LinesHeld, PublicationRow};
+use pulsus_costql::publication::{Extent, LinesHeld, PublicationRow};
 use pulsus_delivery::catalogue::{StepRow, Uuid};
 use pulsus_delivery::part::{LineSink, SinkError};
 use pulsus_delivery::publications::{newest_epoch, scope_publications};
@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 
 use super::costql::bill_lines::{BillLines, DECEMBER, NOVEMBER};
 use super::costql::{
-    Reply, Server, delivery, import_of, manifest, source, texts, view, with, with_active,
+    Reply, Server, delivery, import_of, manifest, send, source, streamed, texts, view, with,
+    with_active,
 };
 
 pub const DATASET: &str = "CostAndUsage";
@@ -68,6 +69,24 @@ pub fn at(lines: BillLines, count: usize, charged: i64, [from, until]: [i64; 2])
         .with_times("BillingPeriodStart", &vec![Some(from); count])
         .with_times("BillingPeriodEnd", &vec![Some(until); count])
 }
+
+/// A line of each of three bills, of these amounts: C's of October and of
+/// November, and D's of November.
+pub fn two_months(amounts: &[&str; 3]) -> BillLines {
+    let starts = [OCTOBER, NOVEMBER, NOVEMBER].map(Some);
+    let ends = [NOVEMBER, DECEMBER, DECEMBER].map(Some);
+    pounds(amounts)
+        .with("BillingAccountId", &["C", "C", "D"].map(Some))
+        .with_times("ChargePeriodStart", &starts)
+        .with_times("ChargePeriodEnd", &starts.map(|start| Some(start? + 3600)))
+        .with_times("BillingPeriodStart", &starts)
+        .with_times("BillingPeriodEnd", &ends)
+}
+
+/// The bills that their publication names.
+pub const IN_THE_FILE: &str = "[('C','2026-10-01 00:00:00','2026-11-01 00:00:00'),\
+                               ('C','2026-11-01 00:00:00','2026-12-01 00:00:00'),\
+                               ('D','2026-11-01 00:00:00','2026-12-01 00:00:00')]";
 
 impl Bill {
     /// Of one part.
@@ -305,14 +324,9 @@ impl Reports<'_> {
         self.sums(Statement { sql, ..report }).await
     }
 
-    /// The same of the bills of `range`.
-    pub async fn invoiced(&self, tenant: &str, range: Range) -> String {
-        let report = invoiced(&self.tables, self.lines, &span(tenant, range));
-        self.sums(report).await
-    }
-
-    /// Both reports for October, November and December.
-    pub async fn by_month(&self, tenant: &str) -> [[String; 2]; 3] {
+    /// What was billed for the charges of October, November and December, and
+    /// what stands on their bills, which a PulsusDB at `port` answers.
+    pub async fn by_month(&self, port: u16, tenant: &str) -> [[String; 2]; 3] {
         let mut months: [[String; 2]; 3] = Default::default();
         for (month, range) in months
             .iter_mut()
@@ -320,7 +334,7 @@ impl Reports<'_> {
         {
             *month = [
                 self.billed(tenant, range).await,
-                self.invoiced(tenant, range).await,
+                invoiced(port, tenant, range),
             ];
         }
         months
@@ -332,6 +346,24 @@ impl Reports<'_> {
         self.rows(batches, "concat(source_id, ' ', toString(batch_id))")
             .await
     }
+}
+
+/// The sums of the whole bills that `range` picks, in each currency, as a
+/// PulsusDB at `port` answers them.
+fn invoiced(port: u16, tenant: &str, [from, until]: Range) -> String {
+    let query = format!("sum(sum_over_time(costql:invoice%5B{}s%5D))", until - from);
+    let path = format!("/api/v1/query?query={query}&time={until}");
+    let sent = send(port, "GET", &path, &[("x-scope-orgid", tenant)], "");
+    let reply = streamed(sent);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let shown: Value = serde_json::from_str(&reply.body).expect("a JSON answer");
+    let series = shown["data"]["result"].as_array().expect("the series");
+    let text = |value: &Value| value.as_str().expect("a text").to_owned();
+    let sums = series.iter().map(|series| {
+        let currency = text(&series["metric"]["currency"]);
+        format!("{currency} {}", text(&series["value"][1]))
+    });
+    sums.collect::<Vec<_>>().join(", ")
 }
 
 fn span(tenant: &str, [from, until]: Range) -> Span<'_> {
@@ -477,9 +509,9 @@ impl Books<'_> {
         };
         let sql = format!(
             "INSERT INTO {}.focus_rows_CostAndUsage (tenant_id, source_id, batch_id, row_ordinal, \
-             BillingCurrency, BilledCost, ChargePeriodStart, ChargePeriodEnd, \
+             BillingAccountId, BillingCurrency, BilledCost, ChargePeriodStart, ChargePeriodEnd, \
              BillingPeriodStart, BillingPeriodEnd) SELECT '{tenant}', '{source_id}', \
-             toUUID('{}'), {ordinal}, '{currency}', {}, {start}, {end}, {from}, {until}",
+             toUUID('{}'), {ordinal}, 'A', '{currency}', {}, {start}, {end}, {from}, {until}",
             self.tables.database,
             pulsus_delivery::catalogue::uuid_text(batch(number)),
             amount * factor,
@@ -487,8 +519,23 @@ impl Books<'_> {
         super::costql::run(client, &sql).await;
     }
 
-    /// The dates of these batches, once `lines` lines of them are there.
-    async fn dates(&self, tenant: &str, batches: &[Uuid], lines: u64) -> Dates {
+    /// Registers the source of the bills, which is not sent by day.
+    async fn register(&self, tenant: &str) {
+        for (table, version, content) in [
+            ("cost_sources", "", source("gcp-main", 24)),
+            ("cost_manifests", "1, ", manifest(1, "")),
+        ] {
+            let sql = format!(
+                "INSERT INTO {}.{table} SELECT '{tenant}', 'gcp-main', {version}'s', \
+                 '{content}', toDateTime64({DECEMBER}, 3), 1",
+                self.tables.database
+            );
+            super::costql::run(self.first, &sql).await;
+        }
+    }
+
+    /// What the lines of these batches say, once `lines` of them are there.
+    async fn extent(&self, tenant: &str, batches: &[Uuid], lines: u64) -> Extent {
         if batches.is_empty() {
             return ready::<LinesHeld>(&[], 0).expect("nothing is missing");
         }
@@ -502,8 +549,8 @@ impl Books<'_> {
             let held =
                 lines_held::<CostQl>(client, tables, tenant, source_id, bill, batches, deadline);
             let held = held.await.expect("the lines held").expect("an answer");
-            if let Some(dates) = ready(&held, lines) {
-                return dates;
+            if let Some(extent) = ready(&held, lines) {
+                return extent;
             }
             assert!(Instant::now() < deadline, "{batches:?}: lines are missing");
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -519,10 +566,10 @@ impl Books<'_> {
         let before = before.expect("the scope's publications");
         let newest = newest_epoch(client, tables, tenant, of_scope, 0).await;
         let epoch = newest.expect("the newest epoch").epoch + 1;
-        let own = self.dates(tenant, &named, lines).await;
+        let own = self.extent(tenant, &named, lines).await;
         let dates = before
             .first()
-            .map_or(own, |before| own.widened(before.dates));
+            .map_or(own.dates, |before| own.dates.widened(before.dates));
         let row = PublicationRow {
             tenant_id: tenant.to_owned(),
             epoch,
@@ -545,6 +592,7 @@ impl Books<'_> {
             day_ended: 0,
             known_until: 0,
             caught_up: 0,
+            bills: own.bills,
             arrived_at: 1_794_819_600_000,
             published_at: 1_794_819_600_000,
             claim_id: claim::new_claim_id().expect("random bits"),
@@ -554,6 +602,7 @@ impl Books<'_> {
     }
 
     async fn fill(&self, tenant: &str, factor: i64) {
+        self.register(tenant).await;
         for line in LINES {
             self.store(tenant, line, factor).await;
         }
@@ -591,8 +640,8 @@ fn hour(day: i64, hour: i64) -> Range {
 }
 
 /// T10a: the bills and the ranges of its two tables, as the server of each of
-/// `reports` answers them.
-pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<'_>]) {
+/// `reports` and the PulsusDB at the port beside it answer them.
+pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[(Reports<'_>, u16)]) {
     books.fill("t1", 1).await;
     books.fill("t2", 7).await;
     let of_t2 = (9, "gcp-main", "GBP", 77, TWENTIETH, IN_NOVEMBER, 1);
@@ -611,7 +660,7 @@ pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<
             "C S",
             "GBP -17 4",
             "S",
-            "GBP 3 3",
+            "GBP 3.00",
         ),
         (
             "November",
@@ -620,7 +669,7 @@ pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<
             "D H Z",
             "GBP 261 3",
             in_november,
-            "GBP 241 4",
+            "GBP 241.00",
         ),
         (
             "December",
@@ -629,7 +678,7 @@ pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<
             "M1 M2",
             "EUR 10 1, GBP 30 1",
             "H M1 M2",
-            "EUR 10 1, GBP 30 1",
+            "EUR 10.00, GBP 30.00",
         ),
         ("January", "t1", [JANUARY, FEBRUARY], "", "", "M1 M2", ""),
         (
@@ -676,7 +725,7 @@ pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<
             "D H Z",
             "GBP 261 3",
             in_november,
-            "GBP 16 1",
+            "GBP 16.00",
         ),
         (
             "the whole history",
@@ -685,7 +734,7 @@ pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<
             "C D H M1 M2 S Z",
             "EUR 10 1, GBP 274 8",
             "C D H M1 M2 S Z",
-            "EUR 10 1, GBP 274 8",
+            "EUR 10.00, GBP 274.00",
         ),
         (
             "November of t2",
@@ -694,18 +743,18 @@ pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<
             "D of t2 H Z",
             "GBP 224 3",
             "C D of t2 H Z",
-            "GBP 84 4",
+            "GBP 84.00",
         ),
     ] {
-        for (i, reports) in reports.iter().enumerate() {
+        for (i, (reports, port)) in reports.iter().enumerate() {
             let of_charges = reports.batches(DateBasis::Charges, tenant, range).await;
             assert_eq!(named(&of_charges), by_charge, "{ctx}, by charge, {i}");
             let billed = reports.billed(tenant, range).await;
             assert_eq!(billed, charged, "{ctx}, billed, {i}");
             let of_periods = reports.batches(DateBasis::Bills, tenant, range).await;
             assert_eq!(named(&of_periods), by_bill, "{ctx}, by bill, {i}");
-            let invoiced = reports.invoiced(tenant, range).await;
-            assert_eq!(invoiced, of_bills, "{ctx}, invoiced, {i}");
+            let of_range = invoiced(*port, tenant, range);
+            assert_eq!(of_range, of_bills, "{ctx}, invoiced, {i}");
         }
     }
 }

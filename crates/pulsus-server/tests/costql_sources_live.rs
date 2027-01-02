@@ -198,7 +198,7 @@ async fn a_source_and_its_manifests() {
     );
     assert_eq!(once_more.body, created.body);
 
-    let health = r#""health":{"import_state":"none","last_publication_at":null}"#;
+    let health = r#""health":{"import_state":"none","import_id":null,"last_publication_at":null}"#;
     let without = format!(r#""mapping_versions":[],"manifest":null,{health}"#);
     for (headers, listed) in [
         (

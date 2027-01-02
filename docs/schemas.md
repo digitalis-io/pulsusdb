@@ -1419,6 +1419,7 @@ CREATE TABLE IF NOT EXISTS <db>.cost_publications
     day_ended DateTime('UTC'),
     known_until DateTime('UTC'),
     caught_up UInt8,
+    bills Array(Tuple(String, DateTime('UTC'), DateTime('UTC'))),
     arrived_at DateTime64(3, 'UTC'),
     published_at DateTime64(3, 'UTC'),
     claim_id UInt128,
@@ -1537,6 +1538,7 @@ On a cluster the line table is a table of each shard, with a Distributed wrapper
   The newest bill of a scope stays, however old. The list is made from the rows of all servers, and the removal, an `ALTER TABLE … DELETE`, is sent an hour after it (`crates/pulsus-delivery/src/removal.rs`).
 - The four dates of a publication are those of its lines: the first start and the last end of the charges, and of the billing periods, an end at least one second after its start. They are widened to those of every publication of the scope before it, so that the newest publication of a scope covers every date that any of its bills had. A report picks publications by these dates (`by_charges`, `by_bills`) and then tests each line, so they are never the answer to which dates a bill has.
 - Five columns say how far the source has reported, by the manifest that the delivery names. `reported_account` is the billing account that its scope names, empty for all. `day_begun` and `day_ended` are the day of a source that is sent by day, if the bill runs when the day begins and when it ends; a day on which one bill ends and the next begins needs both. Without bill dates both are the day. `known_until` is the earlier of two times, `source_read_at` and `arrived_at`, less the export delay and rounded down to the manifest's granularity; at most the day's 00:00. `caught_up` is 1 if the arrival less the export delay is before the day's end. What does not apply is 1970-01-01 00:00:00, or 0.
+- `bills` names the bills that the publication's own lines are on: each billing account with the start and the end of a period, once, in order. Unlike the four dates it is never widened.
 
 ### 10.2 Reading the published bills
 
@@ -1552,7 +1554,9 @@ FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batch
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0
 ```
 
-On a cluster it reads `clusterAllReplicas('<cluster>', <db>.cost_publications)`, so that a server which has just come back cannot bring an earlier bill back while another answers. The lines are then those with `(source_id, batch_id) GLOBAL IN` this list, and the report's own condition on their dates (`billed` and `invoiced` in `crates/pulsus-costql/src/catalogue.rs`). No route serves these reports yet.
+On a cluster it reads `clusterAllReplicas('<cluster>', <db>.cost_publications)`, so that a server which has just come back cannot bring an earlier bill back while another answers. The lines are then those with `(source_id, batch_id) GLOBAL IN` this list, and the report's own condition on their dates.
+
+A report of whole bills first reads `bills` of each scope's newest publication, for the accounts and periods that meet the range (`BILLS_REPORTED` in `crates/pulsus-costql/src/catalogue.rs`). PulsusDB decides which of them count, and the lines are then those whose billing account, start and end of the billing period are one of these.
 
 ### 10.3 A publication that is lost with its server
 

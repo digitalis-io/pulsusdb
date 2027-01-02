@@ -6,6 +6,8 @@ use std::sync::{Mutex, PoisonError};
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
 use pulsus_costql::errors::not_built;
+use pulsus_costql::query::bills::BillRow;
+use pulsus_costql::query::{BillTables, Next};
 use pulsus_language::answer::Answer;
 use pulsus_language::error::LanguageError;
 use pulsus_language::form::Asked;
@@ -127,33 +129,57 @@ struct LineRow {
     first_lacking: Option<u64>,
 }
 
-/// What something costs: how far its sources have reported, and then the
-/// costs, unless none can be in the answer.
+fn of_cost<'a>(
+    stage: &'static str,
+    statement: &'a Statement,
+    tables: &BillTables,
+    refusal: &'a (dyn Fn(i32) -> Option<LanguageError> + Sync),
+) -> Sent<'a> {
+    Sent {
+        stage,
+        statement,
+        most_rows_read: Some(tables.most_rows_read),
+        refusal,
+    }
+}
+
+/// What something costs: how far its sources have reported, which whole bills
+/// it is for, if it is for those, and then the costs, unless none can be in
+/// the answer.
 pub(crate) async fn answer_cost(
     reading: &Reading<'_>,
     asked: &Asked<'_>,
 ) -> Result<Answer, ReadError> {
     let tables = reading.tables().cost.as_ref().ok_or_else(not_built)?;
     let question = pulsus_costql::query::compile(asked, tables)?;
-    let refusal = |code| question.refusal(code);
-    let sent = |stage, statement| Sent {
-        stage,
-        statement,
-        most_rows_read: Some(question.most_rows_read()),
-        refusal: &refusal,
-    };
+    let refusal = |code| tables.refusal(code);
     let mut rows: Vec<ReportedRow> = Vec::new();
-    let sources = sent("cost_sources", question.sources());
+    let sources = of_cost("cost_sources", question.sources(), tables, &refusal);
     reading
         .each(sources, |row| {
             rows.push(row);
             Ok(0)
         })
         .await?;
-    let mut compiled = question.compiled(&rows)?;
+    let mut compiled = match question.after_sources(rows)? {
+        Next::Ready(compiled) => compiled,
+        Next::Bills(question) => {
+            let mut bills: Vec<BillRow> = Vec::new();
+            reading
+                .each(
+                    of_cost("cost_bills", question.statement(), tables, &refusal),
+                    |row| {
+                        bills.push(row);
+                        Ok(0)
+                    },
+                )
+                .await?;
+            question.compiled(bills)?
+        }
+    };
     if let Some(costs) = compiled.statement().cloned() {
         reading
-            .each(sent("cost", &costs), |row: LineRow| {
+            .each(of_cost("cost", &costs, tables, &refusal), |row: LineRow| {
                 Ok(compiled.take(row.labels, row.points, row.first_lacking)?)
             })
             .await?;
@@ -193,6 +219,9 @@ impl MetricsEngine {
         let mut annotations = Annotations::new();
         for warning in answer.warnings {
             annotations.plain_warning(warning);
+        }
+        for info in answer.infos {
+            annotations.plain_info(info);
         }
         let answer = ExactAnswer {
             range: planned.kind == Kind::Range,
