@@ -118,26 +118,36 @@ impl Grid {
             low
         };
         (
-            first(&|(from, _)| from >= limits.from),
-            first(&|(_, until)| until > limits.until),
+            first(&|(from, _)| begins_complete(from, limits)),
+            first(&|(_, until)| !ends_complete(until, limits)),
         )
     }
 
     pub fn window(&self, number: i64, limits: Limits) -> Window {
         let (from, until) = self.seconds(number);
-        if limits.from <= from && until <= limits.until {
+        if begins_complete(from, limits) && ends_complete(until, limits) {
             return Window::Whole;
         }
         let (kept_from, kept_until) = (from.max(limits.from), until.min(limits.until));
         if kept_from < kept_until && !self.rolling {
             return Window::Shortened(kept_from, kept_until);
         }
-        Window::Unreported(if until > limits.until {
-            Reason::NotYetReported
-        } else {
+        Window::Unreported(if ends_complete(until, limits) {
             Reason::IncompleteSource
+        } else {
+            Reason::NotYetReported
         })
     }
+}
+
+/// Whether costs are complete from a window's beginning on.
+fn begins_complete(from: u32, limits: Limits) -> bool {
+    from >= limits.from
+}
+
+/// Whether costs are complete up to a window's end.
+fn ends_complete(until: u32, limits: Limits) -> bool {
+    until <= limits.until
 }
 
 /// The first whole second at `time` or after it, as far as a column can hold
@@ -322,29 +332,31 @@ mod tests {
         const LATE: Window = Window::Unreported(Reason::NotYetReported);
         const EARLY: Window = Window::Unreported(Reason::IncompleteSource);
         let (start, cutoff) = (i64::from(FROM) * SECOND, i64::from(UNTIL) * SECOND);
-        let windows = |range: &str, times: Times, limits: Limits| -> Vec<Window> {
+        let grid_of = |range: &str, times: Times| {
             let (_, plan) = planned(&format!("sum_over_time(costql:effective{range})"), times);
-            let grid = Grid::new(&plan.selectors[0], &plan.params);
-            let (first, until) = grid.reported(limits);
-            let window = |number| {
-                let window = grid.window(number, limits);
-                // The statement leaves no other window out.
-                if grid.rolling {
-                    let is_reported = i64::from(first) <= number && number < i64::from(until);
-                    let has_point = !matches!(window, Window::Unreported(_));
-                    assert_eq!(is_reported, has_point, "{range}, {number}");
-                } else {
-                    assert_eq!((first, i64::from(until)), (0, grid.last + 1));
-                }
-                window
-            };
-            (0..=grid.last).map(window).collect()
+            Grid::new(&plan.selectors[0], &plan.params)
+        };
+        let windows = |grid: &Grid, limits: Limits| -> Vec<Window> {
+            (0..=grid.last)
+                .map(|number| grid.window(number, limits))
+                .collect()
         };
         let of_last = |from: i64| Window::Shortened((from / SECOND) as u32, UNTIL);
         let of_first = |until: i64| Window::Shortened(FROM, (until / SECOND) as u32);
         let whole = Window::Whole;
         let next_day = cutoff - 8 * HOUR + DAY;
         let cases: [(&str, Times, &[Window]); 15] = [
+            // Windows that overlap.
+            (
+                "[1d]",
+                Times::chart(cutoff - HOUR, cutoff + 2 * HOUR, HOUR),
+                &[whole, whole, LATE, LATE],
+            ),
+            (
+                "[1d]",
+                Times::chart(start + DAY - HOUR, start + DAY + HOUR, HOUR),
+                &[EARLY, whole, whole],
+            ),
             // Windows as long as the step.
             (
                 "[1h]",
@@ -360,17 +372,6 @@ mod tests {
                 "[1d]",
                 Times::chart(next_day, next_day + DAY, DAY),
                 &[of_last(next_day - DAY), LATE],
-            ),
-            // Windows that overlap.
-            (
-                "[1d]",
-                Times::chart(cutoff - HOUR, cutoff + 2 * HOUR, HOUR),
-                &[whole, whole, LATE, LATE],
-            ),
-            (
-                "[1d]",
-                Times::chart(start + DAY - HOUR, start + DAY + HOUR, HOUR),
-                &[EARLY, whole, whole],
             ),
             // With gaps between them.
             (
@@ -412,13 +413,29 @@ mod tests {
             ),
         ];
         for (range, times, expected) in cases {
-            let found = windows(range, times, LIMITS);
-            assert_eq!(found, expected, "{range} {}", times.start);
+            let grid = grid_of(range, times);
+            // Of windows that overlap the statement gives the whole ones,
+            // and of all others every one.
+            let (first, until) = grid.reported(LIMITS);
+            let given: Vec<bool> = (0..expected.len() as u32)
+                .map(|number| (first..until).contains(&number))
+                .collect();
+            let is_given = |window: &Window| !grid.rolling || *window == whole;
+            let expected_given = expected.iter().map(is_given).collect();
+            assert_eq!(
+                (windows(&grid, LIMITS), given),
+                (expected.to_vec(), expected_given),
+                "{range} {}",
+                times.start
+            );
         }
         // Where nothing is complete before the limits' end, and none are set.
         let none = Limits { from: 0, until: 0 };
-        assert_eq!(windows("[1h]", Times::instant(cutoff), none), [LATE]);
+        assert_eq!(
+            windows(&grid_of("[1h]", Times::instant(cutoff)), none),
+            [LATE]
+        );
         let later = Times::instant(cutoff + DAY);
-        assert_eq!(windows("[1h]", later, Limits::NONE), [whole]);
+        assert_eq!(windows(&grid_of("[1h]", later), Limits::NONE), [whole]);
     }
 }
