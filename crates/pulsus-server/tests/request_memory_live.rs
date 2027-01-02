@@ -1455,5 +1455,15 @@ async fn a_comparison_of_too_many_series_is_ended() {
         end_ms / 1_000
     ))
     .ask(server.port);
-    assert_eq!(small.status, 200);
+    let text = String::from_utf8_lossy(&small.body[..small.body.len().min(600)]).into_owned();
+    assert_eq!(small.status, 200, "{text}");
+    // The big one let go soon after it was told to stop.
+    std::thread::sleep(Duration::from_millis(600));
+    let log = server.log.lock().expect("the log").join("\n");
+    assert!(log.contains("query stopped"), "{log}");
+    let id = answer.header("x-pulsus-query-id").expect("its ID");
+    let mut late = log
+        .lines()
+        .filter(|line| line.contains("still holds its memory"));
+    assert!(!late.any(|line| line.contains(id)), "{log}");
 }

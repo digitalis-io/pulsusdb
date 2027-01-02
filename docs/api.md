@@ -40,7 +40,7 @@ Conventions:
 
 ## A query stopped because memory is short
 
-When the process is close to its memory limit (`PULSUS_MEMORY_LIMIT_BYTES`, [configuration.md §1](configuration.md)), the read request that holds the most is ended with an error and the others go on. [architecture.md §5.7](architecture.md) says how it is chosen. Every query, label, tag and catalog route can answer this way:
+When the process is close to its memory limit (`PULSUS_MEMORY_LIMIT_BYTES`, [configuration.md §1](configuration.md)), the read request that holds the most can be ended with an error and the others go on. [architecture.md §5.7](architecture.md) says how it is chosen. Every query, label, tag and catalog route can answer this way:
 
 | API | Status | Body |
 |---|---|---|

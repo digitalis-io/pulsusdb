@@ -590,6 +590,7 @@ impl MetricsEngine {
         if let Some(hook) = &self.after_resolution {
             hook().await;
         }
+        pulsus_clickhouse::request_memory::pause().await;
         SeriesPlans {
             slots,
             replaced: HashMap::new(),
