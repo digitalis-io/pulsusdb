@@ -1837,6 +1837,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test costql_publish_cluster_live
 
+      # Issue #1043: old bill lines are removed on both shards, and none
+      # while a server lacks the publication that replaced them.
+      - name: The removal of old bill lines on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test costql_removal_cluster_live
+
       # What something costs by charge date, asked of each of three servers:
       # the same money also while one lacks the lines of a bill, and an error
       # while no server of a shard has them all.
