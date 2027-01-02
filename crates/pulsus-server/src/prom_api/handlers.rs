@@ -378,7 +378,7 @@ struct ResponseOptions {
     limit: Option<usize>,
     stats_requested: bool,
     /// What is sent to a language that is asked through PromQL.
-    language_parameters: Vec<(String, String)>,
+    wanted: pulsus_read::languages::Wanted,
 }
 
 /// The parameters `query` and `query_range` share beyond their range
@@ -398,7 +398,10 @@ fn query_options(
             explain: crate::middleware::explain_mode(headers),
             limit,
             stats_requested: params::nonempty(pairs, "stats").is_some(),
-            language_parameters: pulsus_read::languages::parameters(pairs, query),
+            wanted: pulsus_read::languages::Wanted {
+                parameters: pulsus_read::languages::parameters(pairs, query),
+                most_series: limit,
+            },
         },
     ))
 }
@@ -437,7 +440,7 @@ async fn run_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
-        language_parameters: opts.language_parameters,
+        wanted: opts.wanted,
     };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
@@ -624,7 +627,7 @@ async fn run_explain_only(
         recent: false,
         expiry_ms: Some(expiry_ms),
         explain_only: true,
-        language_parameters: opts.language_parameters,
+        wanted: opts.wanted,
     };
     let stats = opts.stats_requested;
     let cache = state.read_cache.get().cloned().filter(|_| range);
@@ -743,7 +746,7 @@ async fn run_range_query(
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
-        language_parameters: opts.language_parameters,
+        wanted: opts.wanted,
     };
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);

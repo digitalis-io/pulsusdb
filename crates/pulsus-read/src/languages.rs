@@ -45,6 +45,15 @@ impl std::fmt::Debug for Language {
     }
 }
 
+/// What a request asks of a language beside the query.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Wanted {
+    /// Those that [`parameters`] finds.
+    pub parameters: Vec<(String, String)>,
+    /// `limit`: how many series the answer may have.
+    pub most_series: Option<usize>,
+}
+
 /// The language of a name that begins with a prefix.
 pub fn of_name(name: &str) -> Option<&'static Language> {
     LANGUAGES

@@ -718,7 +718,7 @@ pub struct MetricsEngine {
     /// Where the bills are; `None` answers that there are none.
     pub(super) bills: Option<std::sync::Arc<BillTables>>,
     /// What the request sent to a language that is asked through PromQL.
-    pub(super) language_parameters: Vec<(String, String)>,
+    pub(super) wanted: crate::languages::Wanted,
 }
 
 pub use super::explain::{MEMORY_ENTRY, STOPPED_ENTRY};
@@ -878,7 +878,7 @@ impl MetricsEngine {
             lead: std::sync::atomic::AtomicBool::new(false),
             notes: std::sync::Mutex::new(Vec::new()),
             bills: None,
-            language_parameters: Vec::new(),
+            wanted: crate::languages::Wanted::default(),
         }
     }
 
@@ -887,9 +887,8 @@ impl MetricsEngine {
         self
     }
 
-    /// `parameters` are those that [`crate::languages::parameters`] finds.
-    pub fn with_language_parameters(mut self, parameters: Vec<(String, String)>) -> Self {
-        self.language_parameters = parameters;
+    pub fn with_language_request(mut self, wanted: crate::languages::Wanted) -> Self {
+        self.wanted = wanted;
         self
     }
 

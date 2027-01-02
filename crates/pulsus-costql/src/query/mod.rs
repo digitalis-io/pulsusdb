@@ -133,6 +133,8 @@ pub struct Answer {
     pub facts: String,
     /// What the response says beside the series.
     pub warnings: Vec<String>,
+    /// Whether `limit` has left series out.
+    pub cut: bool,
 }
 
 /// The plan of a query with a cost name, and the parameters of its request
@@ -252,7 +254,8 @@ impl Compiled {
         Ok(count)
     }
 
-    pub fn answer(self) -> Answer {
+    /// `limit`: how many series it may have.
+    pub fn answer(self, _limit: Option<usize>) -> Answer {
         let Compiled {
             question, in_scope, ..
         } = &self;
@@ -289,6 +292,7 @@ impl Compiled {
             series: series.filter(|series| !series.points.is_empty()).collect(),
             facts,
             warnings,
+            cut: false,
         }
     }
 }
@@ -382,10 +386,11 @@ mod tests {
             ("cost_kind", "money"),
         ];
         let labels = labels.iter().chain(&fixed);
+        let labels = labels.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+        let mut labels: Vec<(String, String)> = labels.collect();
+        labels.sort();
         Series {
-            labels: labels
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
+            labels,
             points: points
                 .iter()
                 .map(|(time, amount)| (*time, (*amount).to_owned()))
@@ -412,7 +417,7 @@ mod tests {
         let rows = [(19, "200"), (0, "-20"), (9, "130.012")];
         assert_eq!(take(&mut two, &GBP, &rows), Ok(3));
         assert_eq!(take(&mut two, &["", "JPY", "JPY"], &[(1, "1234")]), Ok(1));
-        let answer = two.answer();
+        let answer = two.answer(None);
         assert_eq!(
             answer.series,
             [
@@ -446,7 +451,7 @@ mod tests {
         let mut same = compiled(&fixed, three_points, 2);
         assert_eq!(take(&mut same, &GBP, &[(0, "330.012")]), Ok(3));
         let points = [0, 1, 2].map(|day| (DECEMBER + day * DAY, "330.01"));
-        assert_eq!(same.answer().series, [series(&of_gbp, &points)]);
+        assert_eq!(same.answer(None).series, [series(&of_gbp, &points)]);
 
         // One series more than may be.
         let mut three = compiled(BY_PROVIDER, chart, 2);
@@ -533,12 +538,12 @@ mod tests {
         let mut of_four = ask(chart, &four_sources());
         assert!(of_four.statement().is_some());
         let of_a = [(0, "24"), (1, "1"), (2, "null"), (3, "null")];
-        assert_eq!(take(&mut of_four, &["A", "GBP", "GBP"], &of_a), Ok(4));
+        assert_eq!(take(&mut of_four, &["A", "GBP", "GBP"], &of_a), Ok(2));
         let of_b = [(1, "1"), (2, "null")];
-        assert_eq!(take(&mut of_four, &["B", "GBP", "GBP"], &of_b), Ok(2));
+        assert_eq!(take(&mut of_four, &["B", "GBP", "GBP"], &of_b), Ok(1));
         let of_c = [(4, "null")];
-        assert_eq!(take(&mut of_four, &["C", "USD", "USD"], &of_c), Ok(1));
-        let answer = of_four.answer();
+        assert_eq!(take(&mut of_four, &["C", "USD", "USD"], &of_c), Ok(0));
+        let answer = of_four.answer(None);
         let shown: Vec<_> = answer
             .series
             .iter()
@@ -570,8 +575,8 @@ mod tests {
         let chart = Times::chart(first, first + 5 * DAY, DAY);
         let mut of_one = ask(chart, &days);
         let lacking = [(2, "null"), (3, "null")];
-        assert_eq!(take(&mut of_one, &["A", "GBP", "GBP"], &lacking), Ok(2));
-        let answer = of_one.answer();
+        assert_eq!(take(&mut of_one, &["A", "GBP", "GBP"], &lacking), Ok(0));
+        let answer = of_one.answer(None);
         assert_eq!(answer.series, []);
         let expected = [
             entry("A", 3, early),
@@ -584,7 +589,7 @@ mod tests {
         let empty = ask(chart, &days);
         assert!(empty.statement().is_some());
         assert_eq!(
-            unknown(&empty.answer()),
+            unknown(&empty.answer(None)),
             [entry("", 3, early), entry("", 7, late)]
         );
 
@@ -593,11 +598,11 @@ mod tests {
         let after = Times::instant(DECEMBER + 4 * DAY);
         let outside = ask(after, &days);
         assert!(outside.statement().is_none());
-        assert_eq!(unknown(&outside.answer()), [entry("", 35, late)]);
+        assert_eq!(unknown(&outside.answer(None)), [entry("", 35, late)]);
         for rows in [&four_sources()[3..], &[]] {
             let nothing = ask(after, rows);
             assert!(nothing.statement().is_none());
-            assert_eq!(unknown(&nothing.answer()), []);
+            assert_eq!(unknown(&nothing.answer(None)), []);
         }
 
         // One with nothing complete counts as it came, and holds nothing back.
@@ -621,5 +626,55 @@ mod tests {
             until(&[nothing_complete.clone(), main]),
             "2026-12-02 08:00:00"
         );
+    }
+
+    /// What speaks of single series is that of the series that stay.
+    #[test]
+    fn a_limit_on_the_series() {
+        let by_account = "sum by (billing_account) (sum_over_time(costql:list[84h]))";
+        let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
+        let answer = |limit: Option<usize>| {
+            let asked = asked(by_account, noon, 9);
+            let mut of_four = asked.compiled(&four_sources()).expect("it reads");
+            for (account, currency, amount) in [
+                ("C", "USD", "3"),
+                ("B", "GBP", "2"),
+                ("A", "GBP", "1"),
+                ("D", "GBP", "null"),
+            ] {
+                let taken = take(&mut of_four, &[account, currency, currency], &[(0, amount)]);
+                assert!(taken.is_ok(), "{account}");
+            }
+            of_four.answer(limit)
+        };
+        let accounts = |answer: &Answer| -> Vec<String> {
+            let labels = answer
+                .series
+                .iter()
+                .map(|series| series.labels[0].1.clone());
+            labels.collect()
+        };
+        let until = |answer: &Answer| -> Vec<String> {
+            let facts: serde_json::Value = serde_json::from_str(&answer.facts).expect("JSON");
+            let windows = facts["windows"].as_array().cloned().unwrap_or_default();
+            let until = windows.iter().map(|window| window["until"].as_str());
+            until
+                .map(|time| time.unwrap_or_default().to_owned())
+                .collect()
+        };
+        let (of_a, of_b) = ("2026-12-02T08:00:00Z", "2026-12-02T00:00:00Z");
+        for (limit, shown, windows, cut) in [
+            (None, &["A", "B", "C"][..], &[of_b, of_a][..], false),
+            (Some(3), &["A", "B", "C"], &[of_b, of_a], false),
+            (Some(2), &["A", "B"], &[of_b, of_a], true),
+        ] {
+            let answer = answer(limit);
+            assert_eq!(accounts(&answer), shown, "{limit:?}");
+            assert_eq!(until(&answer), windows, "{limit:?}");
+            assert_eq!(answer.cut, cut, "{limit:?}");
+            // One without a point was never among them.
+            let of_d = ("D".to_owned(), 33, "basis_unavailable".to_owned());
+            assert_eq!(unknown(&answer), [of_d], "{limit:?}");
+        }
     }
 }

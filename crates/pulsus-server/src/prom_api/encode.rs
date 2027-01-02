@@ -1651,7 +1651,7 @@ mod tests {
     /// 1 December 2026, in Unix milliseconds.
     const DECEMBER: i64 = 1_796_083_200_000;
 
-    /// A series of an exact answer, its labels in the order of a statement.
+    /// A series of an exact answer.
     fn exact_series(provider: &str, currency: &str, points: &[(i64, &str)]) -> Series {
         let labels = [
             ("provider", provider),
@@ -1661,11 +1661,10 @@ mod tests {
             ("cost_origin", "provider"),
             ("cost_kind", "money"),
         ];
+        let mut labels = labels.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        labels.sort();
         Series {
-            labels: labels
-                .iter()
-                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                .collect(),
+            labels: labels.to_vec(),
             points: points
                 .iter()
                 .map(|(time, amount)| (*time, (*amount).to_owned()))
@@ -1679,14 +1678,10 @@ mod tests {
         )
     }
 
-    async fn exact_body(
-        answer: ExactAnswer,
-        limit: Option<usize>,
-        explain: Option<PlanExplain>,
-    ) -> String {
+    async fn exact_body(answer: ExactAnswer, explain: Option<PlanExplain>) -> String {
         let mut annotations = pulsus_promql::Annotations::new();
         annotations.plain_warning(REPORTED);
-        let shape = shape(false, limit);
+        let shape = shape(false, None);
         let result = QueryResult::Exact(answer);
         let response =
             query_response_annotated(result, explain, DECEMBER, "up", annotations, shape);
@@ -1701,6 +1696,7 @@ mod tests {
             series,
             language: &LANGUAGES[0],
             facts: r#"{"attribution":"charge_start"}"#.to_owned(),
+            cut: false,
         };
         let warnings = format!(r#""warnings":["{REPORTED}"]"#);
         let cost = r#""cost":{"attribution":"charge_start"}"#;
@@ -1711,38 +1707,29 @@ mod tests {
             exact_metric("GCP", "GBP")
         );
 
-        let body = exact_body(answer(false, vec![pounds.clone()]), None, None).await;
+        let body = exact_body(answer(false, vec![pounds.clone()]), None).await;
         assert_eq!(body, format!("{vector}{of_pounds}]}},{warnings},{cost}}}"));
 
-        // By their labels, and the first of them at a limit of one.
-        let three = || {
-            let amounts = [("AWS", "USD", "30.50"), ("AWS", "JPY", "1234")];
-            let others = amounts.map(|(provider, currency, amount)| {
-                exact_series(provider, currency, &[(DECEMBER, amount)])
-            });
-            [&others[..], std::slice::from_ref(&pounds)].concat()
-        };
-        let body = exact_body(answer(false, three()), None, None).await;
+        // In their order, and with a word of those that a limit has left out.
+        let yen = exact_series("AWS", "JPY", &[(DECEMBER, "1234")]);
         let of_yen = format!(
             r#"{}"value":[1796083200,"1234"]}}"#,
             exact_metric("AWS", "JPY")
         );
-        let of_dollars = format!(
-            r#"{}"value":[1796083200,"30.50"]}}"#,
-            exact_metric("AWS", "USD")
-        );
+        let both = ExactAnswer {
+            cut: true,
+            ..answer(false, vec![yen, pounds.clone()])
+        };
+        let body = exact_body(both, None).await;
+        let with_word = format!(r#""warnings":["{REPORTED}","results truncated due to limit"]"#);
         assert_eq!(
             body,
-            format!("{vector}{of_pounds},{of_yen},{of_dollars}]}},{warnings},{cost}}}")
+            format!("{vector}{of_yen},{of_pounds}]}},{with_word},{cost}}}")
         );
-        let body = exact_body(answer(false, three()), Some(1), None).await;
-        let both = format!(r#""warnings":["{REPORTED}","results truncated due to limit"]"#);
-        assert_eq!(body, format!("{vector}{of_pounds}]}},{both},{cost}}}"));
 
         // A chart of two.
         let day = 86_400_000;
         let chart = vec![
-            exact_series("AWS", "JPY", &[(DECEMBER - 29 * day, "1234")]),
             exact_series(
                 "GCP",
                 "GBP",
@@ -1751,8 +1738,9 @@ mod tests {
                     (DECEMBER - 10 * day, "200.00"),
                 ],
             ),
+            exact_series("AWS", "JPY", &[(DECEMBER - 29 * day, "1234")]),
         ];
-        let body = exact_body(answer(true, chart), None, None).await;
+        let body = exact_body(answer(true, chart), None).await;
         let pounds_of = exact_metric("GCP", "GBP");
         let yen_of = exact_metric("AWS", "JPY");
         assert_eq!(
@@ -1762,13 +1750,15 @@ mod tests {
             )
         );
 
-        let body = exact_body(answer(false, Vec::new()), None, None).await;
+        let body = exact_body(answer(false, Vec::new()), None).await;
         assert_eq!(body, format!("{vector}]}},{warnings},{cost}}}"));
 
         // What is said of the sources stands as it was written.
         let noon = DECEMBER + 2 * day + day / 2;
         let mut of_account = exact_series("", "GBP", &[(noon, "56.00")]);
-        of_account.labels[0] = ("billing_account".to_owned(), "A".to_owned());
+        of_account.labels.retain(|(name, _)| name != "provider");
+        let account = ("billing_account".to_owned(), "A".to_owned());
+        of_account.labels.insert(0, account);
         let facts = concat!(
             r#"{"attribution":"charge_start","complete_until":["#,
             r#"{"source_id":"gcp-main","granularity":"hour","#,
@@ -1817,7 +1807,7 @@ mod tests {
         explain.push("test", "SELECT 1", Some("tenant = t1".to_owned()));
         let shown = explain_json(&explain);
         assert!(shown.contains(r#""name":"test""#), "{shown}");
-        let body = exact_body(other, None, Some(explain)).await;
+        let body = exact_body(other, Some(explain)).await;
         let member = r#""test":{"attribution":"charge_start"}"#;
         assert_eq!(
             body,

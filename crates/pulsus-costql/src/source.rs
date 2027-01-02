@@ -186,6 +186,11 @@ impl Manifest {
         has(DAY_KEY) && BILL_KEYS.into_iter().any(has)
     }
 
+    /// The providers that it names; `None` if a line can have any other.
+    fn only_providers(&self) -> Option<&[String]> {
+        None
+    }
+
     /// The providers its lines can have, the empty text for lines without
     /// one; `None` for any.
     pub fn providers(&self) -> Option<Vec<String>> {
@@ -1288,11 +1293,12 @@ mod tests {
                 Some(texts(&["P"])),
             ),
         ] {
-            assert_eq!(
-                manifest_with(fields.clone()).providers(),
-                providers,
-                "{fields}"
-            );
+            let manifest = manifest_with(fields.clone());
+            assert_eq!(manifest.providers(), providers, "{fields}");
+            let only = manifest.only_providers();
+            assert_eq!(only.is_some(), providers.is_some(), "{fields}");
+            let named = providers.iter().flatten().filter(|name| !name.is_empty());
+            assert!(named.eq(only.into_iter().flatten()), "{fields}");
         }
 
         for (keys, by_day) in [

@@ -61,7 +61,7 @@ async fn engine_for(
     )
     .map(crate::request_id::tag)
     .map_err(|_| ApiError::Unavailable)?
-    .with_language_parameters(options.language_parameters);
+    .with_language_request(options.wanted);
     let engine = match options.lookback_ms {
         Some(ms) => engine.with_lookback_ms(ms),
         None => engine,
@@ -91,8 +91,8 @@ pub(super) struct EngineOptions {
     /// Issue #914: `X-Pulsus-Explain: only`: the engine withholds every
     /// statement and reads the label cache without registering anything.
     pub(super) explain_only: bool,
-    /// The parameters of the request that are a language's.
-    pub(super) language_parameters: Vec<(String, String)>,
+    /// What the request asks of a language that is asked through PromQL.
+    pub(super) wanted: pulsus_read::languages::Wanted,
 }
 
 impl From<Option<i64>> for EngineOptions {
@@ -103,7 +103,7 @@ impl From<Option<i64>> for EngineOptions {
             recent: false,
             expiry_ms: None,
             explain_only: false,
-            language_parameters: Vec::new(),
+            wanted: pulsus_read::languages::Wanted::default(),
         }
     }
 }

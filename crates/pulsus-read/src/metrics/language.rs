@@ -72,7 +72,7 @@ impl MetricsEngine {
             tenant: tenant.as_str(),
             tables,
         };
-        let parameters = &self.language_parameters;
+        let parameters = &self.wanted.parameters;
         let asked = (language.compile)(expr, &planned.plan, parameters, &asking)?;
         let sources = asked.sources();
         if let Some(trace) = explain.as_deref_mut() {
@@ -106,7 +106,7 @@ impl MetricsEngine {
                 raw: false,
             };
         }
-        let answer = compiled.answer();
+        let answer = compiled.answer(self.wanted.most_series);
         let mut annotations = Annotations::new();
         for warning in answer.warnings {
             annotations.plain_warning(warning);
@@ -116,6 +116,7 @@ impl MetricsEngine {
             series: answer.series,
             language,
             facts: answer.facts,
+            cut: answer.cut,
         };
         Ok((QueryResult::Exact(answer), annotations))
     }
