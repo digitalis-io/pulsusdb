@@ -20,13 +20,11 @@ impl Month {
     /// That of a moment in Unix milliseconds; the nearest one that ClickHouse
     /// can hold.
     pub(super) fn at(moment_ms: i64) -> Month {
-        let _ = (
-            moment_ms,
-            EARLIEST,
-            LATEST,
-            DateTime::from_timestamp_millis(0).map(|day| day.year()),
-        );
-        EARLIEST
+        let Some(moment) = DateTime::from_timestamp_millis(moment_ms) else {
+            return if moment_ms < 0 { EARLIEST } else { LATEST };
+        };
+        let month = Month(moment.year() * 12 + moment.month0() as i32);
+        month.clamp(EARLIEST, LATEST)
     }
 
     /// Of a number such as 202611.
@@ -86,8 +84,17 @@ impl Serialize for Month {
 
 /// `months`, which are in order, as `2026-01 to 2026-07, 2026-09`.
 pub(super) fn text_of(months: &[Month]) -> String {
-    let _ = months;
-    String::new()
+    let runs = months.chunk_by(|one, next| one.plus(1) == *next);
+    let texts: Vec<String> = runs
+        .filter_map(|run| {
+            let (first, last) = (run.first()?, run.last()?);
+            Some(match first == last {
+                true => first.to_string(),
+                false => format!("{first} to {last}"),
+            })
+        })
+        .collect();
+    texts.join(", ")
 }
 
 #[cfg(test)]

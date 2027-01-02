@@ -427,8 +427,18 @@ fn mixed(figures: &Figures, columns: &[&Column]) -> Option<Note> {
 
 impl Note {
     pub fn text(&self) -> String {
-        let _ = (self.about.text(), self.is_for_all, LONGEST_TEXT);
-        String::new()
+        let mut text = self.about.text();
+        if !self.basis.is_empty() && !self.is_for_all {
+            text = format!("{}: {text}", self.basis.join(", "));
+        }
+        if text.len() > LONGEST_TEXT {
+            let mut end = LONGEST_TEXT;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        text
     }
 }
 

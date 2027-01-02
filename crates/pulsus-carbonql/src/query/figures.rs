@@ -77,12 +77,19 @@ impl Figures {
     ) -> Result<Figures, LanguageError> {
         let (wholes, parts): (Vec<FigureRow>, Vec<FigureRow>) =
             rows.into_iter().partition(|row| row.whole == 1);
-        let _ = most_series;
+        if parts.len() as u64 > most_series {
+            let text = format!(
+                "the answer has more than {most_series} series (PULSUS_CARBON_MAX_SERIES); \
+                 group by fewer labels"
+            );
+            return Err(LanguageError::new(Code::QueryLimitExceeded, text));
+        }
         let wholes = wholes.into_iter().map(|row| (row.basis.clone(), row));
         let mut wholes: BTreeMap<String, FigureRow> = wholes.collect();
-        let every_row = wholes.remove(EVERY_ROW);
-        let _ = chosen;
-        let every_row = every_row.unwrap_or_default();
+        let every_row = wholes.remove(EVERY_ROW).filter(|read| {
+            read.rows_read == read.rows_stored && read.deliveries == chosen.epochs.len() as u64
+        });
+        let every_row = every_row.ok_or_else(not_readable)?;
         let not_stated = wholes.remove(NOT_STATED).map(|row| row.total_kg);
         Ok(Figures {
             wholes,

@@ -127,15 +127,14 @@ LIMIT {row_limit:UInt64}";
 
 /// Who has delivered what.
 pub fn deliveries_found(times: &Times, asking: &Asking<'_>) -> Statement {
-    let _ = (
-        times,
-        DELIVERIES_FOUND,
-        asking.tenant,
-        asking.tables.catalogue(),
-    );
+    let (first, last) = times.bounds();
     Statement {
-        sql: String::new(),
-        parameters: Vec::new(),
+        sql: asking.tables.catalogue().render(DELIVERIES_FOUND),
+        parameters: vec![
+            ("tenant".to_owned(), asking.tenant.to_owned()),
+            ("first".to_owned(), first.date()),
+            ("last".to_owned(), last.date()),
+        ],
     }
 }
 
@@ -146,17 +145,43 @@ pub fn kilograms(
     bases: usize,
     asking: &Asking<'_>,
 ) -> Statement {
-    let _ = (
-        chosen,
-        labels.iter().map(|column| column.text).count(),
-        bases,
-        asking,
-        KILOGRAMS,
-        Month::date as fn(Month) -> String,
-    );
+    let tables = asking.tables;
+    // Numbers of the first statement. As a parameter, ClickHouse takes only a
+    // few thousand of them.
+    let epochs: Vec<String> = chosen.epochs.iter().map(u64::to_string).collect();
+    let labels: Vec<&str> = labels.iter().map(|column| column.text).collect();
+    let sql = tables
+        .catalogue()
+        .render(KILOGRAMS)
+        .replace(
+            "{carbon_rows}",
+            &format!("{}.{}", tables.database, tables.rows),
+        )
+        .replace("{epochs}", &epochs.join(","))
+        .replace("{labels}", &labels.join(", "));
+    let mut months: Vec<Month> = chosen.asked.iter().map(|(_, month)| *month).collect();
+    months.sort_unstable();
+    months.dedup();
+    let months: Vec<String> = months
+        .iter()
+        .map(|month| format!("'{}'", month.date()))
+        .collect();
+    let asked = chosen.asked.iter();
+    let asked: Vec<String> = asked
+        .map(|(basis, month)| format!("('{basis}','{}')", month.date()))
+        .collect();
+    // Beside the series there is a row for each basis, one for kilograms
+    // without a basis and one for the rows read. So one series too many is
+    // still seen.
+    let most_rows = tables.most_series + bases as u64 + 3;
     Statement {
-        sql: String::new(),
-        parameters: Vec::new(),
+        sql,
+        parameters: vec![
+            ("tenant".to_owned(), asking.tenant.to_owned()),
+            ("months".to_owned(), format!("[{}]", months.join(","))),
+            ("asked".to_owned(), format!("[{}]", asked.join(","))),
+            ("row_limit".to_owned(), most_rows.to_string()),
+        ],
     }
 }
 

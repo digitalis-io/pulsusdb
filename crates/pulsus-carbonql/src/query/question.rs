@@ -60,8 +60,8 @@ impl Filters {
     }
 
     fn keep(&self, label: &str, value: Option<&str>) -> bool {
-        let _ = (label, value, &self.0);
-        true
+        let of_label = self.0.iter().filter(|(name, _)| name == label);
+        of_label.into_iter().all(|(_, test)| test.passes(value))
     }
 
     fn keep_account(&self, provider: &str, billing_account: Option<&str>) -> bool {
@@ -94,13 +94,22 @@ pub struct Times {
 
 impl Times {
     pub fn of(range: Range, now_ms: i64) -> Result<Times, NoValue> {
-        let _ = (range, PRESENT_MS);
-        Ok(Times {
+        if range.from_ms > now_ms {
+            return Err(NoValue::BeginsAfterNow);
+        }
+        let months = Month::at(range.from_ms).up_to(Month::at(range.until_ms));
+        let times = Times {
             now_ms,
             this_month: Month::at(now_ms),
-            picked: Vec::new(),
-            reaches_present: false,
-        })
+            picked: months
+                .filter(|month| mostly_held(month.range(), &range))
+                .collect(),
+            reaches_present: range.until_ms > now_ms - PRESENT_MS,
+        };
+        match times.picked.is_empty() && !times.reaches_present {
+            true => Err(NoValue::MostOfNoMonth),
+            false => Ok(times),
+        }
     }
 
     /// The months of which the deliveries are needed: the first and the last.
@@ -296,8 +305,24 @@ impl Question {
     /// What is known of `account`'s `month` on `basis`, before its rows are
     /// read.
     fn found(&self, account: &Account, month: Month, basis: &str) -> Found {
-        let _ = (account, month, basis, DAY_MS);
-        Found::Not(State::NotKnown)
+        let Some(known) = self.accounts.get(account) else {
+            return Found::Not(State::NotKnown);
+        };
+        let delivered = known.delivered.get(&month);
+        if let Some((epoch, bases)) = delivered
+            && bases.iter().any(|name| name == basis)
+        {
+            return Found::Delivery(*epoch);
+        }
+        let due_ms = month.range().until_ms + known.published_by_day * DAY_MS;
+        Found::Not(match () {
+            () if !known.bases.contains(basis) => State::NeverPublished,
+            () if delivered.is_some() => State::NoTotal,
+            () if known.begun.contains(&month) => State::Unfinished,
+            () if known.first_month.is_some_and(|first| month < first) => State::BeforeFirst,
+            () if self.now_ms < due_ms => State::NotYet,
+            () => State::NotKnown,
+        })
     }
 
     /// The accounts that publish `basis`.
@@ -351,8 +376,26 @@ impl Question {
     /// The newest month that an account has delivered, while no account that
     /// delivers is not yet published.
     fn last_published(&self, times: &Times, basis: &str) -> Option<Month> {
-        let _ = (times.months_back(), basis);
-        None
+        let (first, last) = times.months_back();
+        let months = first.up_to(last);
+        let found: Vec<Vec<Found>> = self
+            .publishers(basis)
+            .map(|account| {
+                let of_month = |month| self.found(account, month, basis);
+                months.clone().map(of_month).collect()
+            })
+            .filter(|found: &Vec<Found>| found.iter().any(Found::is_delivery))
+            .collect();
+        let is_last = |place: usize| {
+            let of_month = || found.iter().map(|found| found[place]);
+            of_month().any(|found| found.is_delivery())
+                && of_month().all(|found| found != Found::Not(State::NotYet))
+        };
+        let last = months
+            .enumerate()
+            .filter(|(place, _)| is_last(*place))
+            .last();
+        last.map(|(_, month)| month)
     }
 
     /// Who lacks a figure in `months`, and why; months alike together.
