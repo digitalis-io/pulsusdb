@@ -12,19 +12,21 @@ impl ValueTest {
     /// An error when `wanted` is a pattern that cannot be read.
     pub fn new(operator: MatchOp, wanted: &str) -> Result<ValueTest, RegexCompileError> {
         let text = wanted.to_owned();
-        let _ = (
-            operator,
-            compile_user_regex_anchored(&re2_pattern_to_rust(wanted)),
-        );
-        Ok(ValueTest {
-            passes: Box::new(move |value| value == text),
-        })
+        let passes: Box<dyn Fn(&str) -> bool + Send + Sync> = match operator {
+            MatchOp::Eq => Box::new(move |value| value == text),
+            MatchOp::Neq => Box::new(move |value| value != text),
+            MatchOp::Re | MatchOp::Nre => {
+                let pattern = compile_user_regex_anchored(&re2_pattern_to_rust(wanted))?;
+                let has_to_match = operator == MatchOp::Re;
+                Box::new(move |value| pattern.is_match(value) == has_to_match)
+            }
+        };
+        Ok(ValueTest { passes })
     }
 
     /// A label that is not there is the empty text.
     pub fn passes(&self, value: Option<&str>) -> bool {
-        let _ = value;
-        (self.passes)("") && false
+        (self.passes)(value.unwrap_or_default())
     }
 }
 

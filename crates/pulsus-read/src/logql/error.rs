@@ -715,10 +715,6 @@ pub enum ReadError {
     #[error("internal error: {0}")]
     Contract(crate::metrics::render::check::Breach),
 
-    /// What CostQL refuses, answered as it says.
-    #[error("{}", .0.text())]
-    Cost(#[from] pulsus_costql::errors::CostError),
-
     /// What a language asked through PromQL refuses, answered as it says.
     #[error("{0}")]
     Language(#[from] pulsus_language::error::LanguageError),

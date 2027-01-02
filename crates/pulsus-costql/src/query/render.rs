@@ -1,20 +1,14 @@
 //! A question's two statements: their text and their parameters.
 
+use pulsus_language::statement::Statement;
 use pulsus_model::MatchOp;
 
 use super::Asking;
 use super::question::Question;
-use super::registry::{CostName, Label, Source, telling};
+use super::registry::{Amount, Label, Source, telling};
 use crate::catalogue::{DateBasis, Span, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
 use crate::focus::Dataset;
-
-/// What is sent: no value that came with a request stands in `sql`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Statement {
-    pub sql: String,
-    pub parameters: Vec<(String, String)>,
-}
 
 const COST_POINTS: &str = "\
 SELECT labels, groupArray((point, if(missing = 0, toString(amount), NULL))) AS points
@@ -35,7 +29,7 @@ LIMIT {series_limit:UInt64}";
 /// How far each source of the tenant has reported.
 pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
     let accounts = conditions(question, " AND ", |label| {
-        (label.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
+        (label.value.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
     });
     let is_pattern = |operator: MatchOp| matches!(operator, MatchOp::Re | MatchOp::Nre);
     let filters = question.filters.iter().enumerate();
@@ -51,7 +45,7 @@ pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
         &patterns,
     );
     let sent = values_sent(question, |label, operator| {
-        label.tells == Some(Tells::Accounts) || is_pattern(operator)
+        label.value.tells == Some(Tells::Accounts) || is_pattern(operator)
     });
     Statement {
         sql: statement.sql,
@@ -166,7 +160,7 @@ fn values_sent(
 
 /// One side of the figures' limits, as a condition and its parameters;
 /// nothing where no figure differs from another.
-fn bounds(side: Side, levels: &Levels<u32>, amount: &CostName) -> (String, Vec<(String, String)>) {
+fn bounds(side: Side, levels: &Levels<u32>, amount: &Amount) -> (String, Vec<(String, String)>) {
     let (name, compared) = match side {
         Side::Start => ("from", ">="),
         Side::Cutoff => ("until", "<"),
@@ -223,10 +217,10 @@ fn quoted(key: &[String]) -> String {
 }
 
 /// A label's value in the statement: the empty text where a line has none.
-fn expression(label: &Label, amount: &CostName) -> String {
-    match label.source {
+fn expression(label: &Label, amount: &Amount) -> String {
+    match label.value.source {
         Source::Column(column) => format!("ifNull({column}, '')"),
-        _ => format!("'{}'", label.fixed(amount).unwrap_or_default()),
+        _ => format!("'{}'", label.value.fixed(amount).unwrap_or_default()),
     }
 }
 
@@ -246,7 +240,7 @@ mod tests {
     use super::*;
     use crate::coverage::ReportedRow;
     use crate::coverage::testing::{complete, day, four_sources};
-    use crate::query::testing::{DAY, DECEMBER, Times, as_they_came, asking, planned, single};
+    use crate::query::testing::{DAY, DECEMBER, Times, as_they_came, planned, single, to_ask};
     use crate::query::{Asked, BillTables, compile};
 
     const PLANNED: &str = include_str!("../../tests/files/cost_points.sql");
@@ -254,7 +248,7 @@ mod tests {
 
     fn asked(query: &str, times: Times, tables: &BillTables) -> Asked {
         let (expr, plan) = planned(query, times);
-        compile(&expr, &plan, &[], &asking(tables)).expect("it is accepted")
+        compile(&to_ask(&expr, &plan, &[]), tables).expect("it is accepted")
     }
 
     /// The second statement.

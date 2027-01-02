@@ -95,7 +95,7 @@ pub mod grouped;
 pub mod grouped_rows;
 mod grouping;
 pub mod labels;
-mod language;
+pub(crate) mod language;
 pub mod matcher;
 mod pair_table;
 pub mod promql_cache_peer;

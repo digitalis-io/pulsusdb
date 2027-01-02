@@ -48,6 +48,7 @@ pulsus-logql = { path = "../pulsus-logql" }
 # `FloatHistogram::all_buckets` directly (the `MarshalHistogram` port) — a
 # real (not dev-only) dependency now, promoted from the dev-only role it
 # held before A5b (see the `[dev-dependencies]` note this superseded).
+pulsus-language = { path = "../pulsus-language" }
 pulsus-model = { path = "../pulsus-model" }
 # `prom_api` (issue #32) parses PromQL directly (`pulsus_promql::parse`)
 # and reuses `pulsus_promql::plan`'s already-tested `__name__`-extraction

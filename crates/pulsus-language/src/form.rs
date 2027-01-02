@@ -10,7 +10,7 @@ use pulsus_promql::{
 };
 
 use crate::error::{Code, LanguageError};
-use crate::registry::{Label, Name, Registry, Use};
+use crate::registry::{Label, Name, Registry, Shown, Use};
 
 /// What a request asks a language.
 #[derive(Debug, Clone, Copy)]
@@ -45,16 +45,52 @@ pub fn read<'a, Amount, Value>(
     asked: &Asked<'a>,
     registry: &Registry<Amount, Value>,
 ) -> Result<Form<'a, Amount, Value>, LanguageError> {
-    let _ = (
-        summed(asked.plan, registry),
-        check_names(asked.plan, registry),
-    );
-    let _ = (
-        Places::<Amount, Value>::of_filter,
-        Places::<Amount, Value>::check_grouping,
-    );
-    let _ = first_other_step(asked.expr, registry.prefix);
-    Err(LanguageError::new(registry.unknown, ""))
+    if let Some((name, _)) = asked.parameters.first() {
+        return Err(LanguageError::new(
+            Code::InvalidContext,
+            format!("{name} is not a parameter of this server"),
+        ));
+    }
+    check_names(asked.plan, registry)?;
+    let (name, amount, selector, kept) = summed(asked.plan, registry).ok_or_else(|| {
+        let noun = registry.noun;
+        let step = first_other_step(asked.expr, registry.prefix);
+        let answered = format!(
+            "; it answers sum_over_time of a {noun}, and one sum, sum by or sum without of it"
+        );
+        not_available(&step, &format!("for {noun}s"), &answered)
+    })?;
+    let places = Places { registry, name };
+    let filters = selector
+        .matchers
+        .iter()
+        .map(|matcher| {
+            let label = places.of_filter(&matcher.key)?;
+            Ok((label, matcher.op, matcher.value.clone()))
+        })
+        .collect::<Result<Vec<_>, LanguageError>>()?;
+    let (grouped, without) = match kept {
+        KeptLabels::Nothing => (&[][..], false),
+        KeptLabels::Only(names) => (names, false),
+        KeptLabels::AllBut(names) => (names, true),
+    };
+    for label in grouped {
+        places.check_grouping(label, without)?;
+    }
+    let is_offered = |label: &Label<Value>| {
+        let mut filtered = filters.iter().map(|(filtered, ..)| filtered.name);
+        !without || label.shown == Shown::Default || filtered.any(|name| name == label.name)
+    };
+    let is_kept = |label: &&Label<Value>| {
+        label.shown == Shown::Always || (kept.keeps(label.name) && is_offered(label))
+    };
+    Ok(Form {
+        labels: name.labels.iter().filter(is_kept).collect(),
+        name,
+        amount,
+        selector,
+        filters,
+    })
 }
 
 fn not_available(what: &str, place: &str, beside: &str) -> LanguageError {
@@ -296,7 +332,7 @@ mod tests {
     use pulsus_promql::plan::{DEFAULT_LOOKBACK_MS, PlanParams};
 
     use super::*;
-    use crate::registry::{Shown, label};
+    use crate::registry::label;
 
     static LABELS: &[Label<&str>] = &[
         label("author", "author_id", Shown::Default),

@@ -331,11 +331,6 @@ fn read_error_parts(error: &ReadError) -> (StatusCode, &'static str, String) {
             let code = refused.code;
             (http_status(code.status()), code.error_type(), refused.to_string())
         }
-        // A cost query is refused as the cost routes refuse.
-        ReadError::Cost(refused) => {
-            let answer = refused.answer();
-            (http_status(answer.status), answer.error_type, refused.text())
-        }
         // Issue #85 (M6-08c): the name-less-selector fan-out cap
         // (`TooBroadReason::MetricFanout`) rides the existing
         // QueryTooBroad -> 422 `execution` mapping; a name-less selector

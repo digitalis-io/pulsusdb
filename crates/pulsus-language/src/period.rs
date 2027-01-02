@@ -11,8 +11,11 @@ pub struct Range {
 /// Whether `range` holds more than half of `period`, or exactly its first
 /// half. So of two ranges that meet within a period, one counts it.
 pub fn mostly_held(period: Range, range: &Range) -> bool {
-    let _ = (period, range);
-    false
+    let whole = period.until_ms - period.from_ms;
+    let from = range.from_ms.max(period.from_ms);
+    let held = range.until_ms.min(period.until_ms).saturating_sub(from);
+    let other = whole.saturating_sub(held);
+    held > other || (held == other && range.from_ms <= period.from_ms)
 }
 
 #[cfg(test)]

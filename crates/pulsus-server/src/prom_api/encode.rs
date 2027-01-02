@@ -39,7 +39,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde::Serialize;
 
-use pulsus_costql::query::Series as ExactSeries;
+use pulsus_language::answer::Series as ExactSeries;
 use pulsus_read::{
     ExemplarSeries, ExplainStage, HistMatrixSeries, HistOrFloat, HistVectorSample, MatrixSeries,
     MetricMeta, PlanExplain, QueryResult, TsdbStatus, VectorSample,
@@ -1642,7 +1642,7 @@ mod tests {
 
     // -- an answer of exact amounts ------------------------------------
 
-    use pulsus_costql::query::Series;
+    use pulsus_language::answer::Series;
     use pulsus_read::ExactAnswer;
     use pulsus_read::languages::{LANGUAGES, Language};
 
@@ -1806,8 +1806,7 @@ mod tests {
             prefix: "test:",
             parameters: "test_",
             member: "test",
-            sources: "test_sources",
-            compile: pulsus_costql::query::compile,
+            answer: LANGUAGES[0].answer,
         };
         let other = ExactAnswer {
             language: &OTHER,

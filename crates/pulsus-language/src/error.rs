@@ -44,6 +44,28 @@ impl Code {
     }
 }
 
+/// ClickHouse's errors when a server of a shard lags, cannot be reached, or
+/// goes away during the read.
+const NOT_READABLE: [i32; 12] = [
+    32,  // ATTEMPT_TO_READ_AFTER_EOF
+    95,  // CANNOT_READ_FROM_SOCKET
+    96,  // CANNOT_WRITE_TO_SOCKET
+    198, // DNS_ERROR
+    209, // SOCKET_TIMEOUT
+    210, // NETWORK_ERROR
+    265, // NO_AVAILABLE_REPLICA
+    279, // ALL_CONNECTION_TRIES_FAILED
+    297, // SHARD_HAS_NO_CONNECTIONS
+    369, // ALL_REPLICAS_ARE_STALE
+    519, // NO_REMOTE_SHARD_AVAILABLE
+    904, // TOO_MANY_UNAVAILABLE_SHARDS
+];
+
+/// Whether ClickHouse's error `code` says that a shard cannot be read now.
+pub fn is_not_readable(code: i32) -> bool {
+    NOT_READABLE.contains(&code)
+}
+
 /// A refusal, as it is shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageError {

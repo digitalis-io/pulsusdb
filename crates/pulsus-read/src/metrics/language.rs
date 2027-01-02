@@ -1,14 +1,14 @@
 //! A query of a language that is asked through PromQL, answered by the
 //! engine.
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
-use pulsus_costql::errors::CostError;
-use pulsus_costql::query::render::Statement as CostStatement;
-use pulsus_costql::query::{Asked, Asking};
+use pulsus_costql::errors::not_built;
+use pulsus_language::answer::Answer;
 use pulsus_language::error::LanguageError;
+use pulsus_language::form::Asked;
 use pulsus_language::statement::Statement;
 use pulsus_model::Tenant;
 use pulsus_promql::Annotations;
@@ -20,14 +20,14 @@ use super::exec::{
 };
 use super::explain::Trace;
 use super::promql_recent::Kind;
-use crate::languages::Language;
+use crate::languages::{Language, LanguageTables};
 use crate::logql::error::ReadError;
 use crate::logql::{ExactAnswer, QueryResult};
 
 /// A language's statement as it is sent.
 struct LinesRead {
-    statement: CostStatement,
-    most_rows_read: u64,
+    statement: Statement,
+    most_rows_read: Option<u64>,
 }
 
 impl Sendable for LinesRead {
@@ -51,106 +51,7 @@ impl Sendable for LinesRead {
     }
 }
 
-/// A row of the answer: a series' labels, and its points as the numbers of
-/// their windows and their amounts, null where a line lacks it.
-#[derive(Debug, clickhouse::Row, serde::Serialize, serde::Deserialize)]
-struct LineRow {
-    labels: Vec<String>,
-    points: Vec<(u64, Option<String>)>,
-}
-
-impl MetricsEngine {
-    /// Answers a query of `language`: how far its sources have reported, and
-    /// then the costs, unless none can be in the answer.
-    pub(super) async fn answer_language(
-        &self,
-        language: &'static Language,
-        expr: &Expr,
-        tenant: &Tenant,
-        planned: Planned,
-        mut explain: Option<&mut Trace>,
-        facts: Option<&mut QueryFacts>,
-    ) -> Result<(QueryResult, Annotations), ReadError> {
-        let tables = self.bills.as_deref().ok_or(CostError::NotBuilt)?;
-        let asking = Asking {
-            tenant: tenant.as_str(),
-            tables,
-        };
-        let parameters = &self.language_parameters;
-        let asked = (language.compile)(expr, &planned.plan, parameters, &asking)?;
-        let sources = asked.sources();
-        if let Some(trace) = explain.as_deref_mut() {
-            trace.language(language.sources, sources, false);
-        }
-        // Its rows decide the next statement.
-        self.lead();
-        let mut rows: Vec<ReportedRow> = Vec::new();
-        self.read_language(&asked, sources.clone(), |row| {
-            rows.push(row);
-            Ok(())
-        })
-        .await?;
-        let mut compiled = asked.compiled(&rows)?;
-        let budget = SampleBudget::new(self.limits().max_samples());
-        if let Some(costs) = compiled.statement().cloned() {
-            if let Some(trace) = explain {
-                trace.language(language.member, &costs, true);
-            }
-            self.read_language(&asked, costs, |row: LineRow| {
-                let points = compiled.take(row.labels, row.points)?;
-                budget.charge(points).map_err(ReadError::QueryTooBroad)
-            })
-            .await?;
-        }
-        if let Some(facts) = facts {
-            *facts = QueryFacts {
-                charged_samples: budget.used(),
-                plan: planned.facts(),
-                reads: ReadMix::Unrouted,
-                raw: false,
-            };
-        }
-        let answer = compiled.answer();
-        let mut annotations = Annotations::new();
-        for warning in answer.warnings {
-            annotations.plain_warning(warning);
-        }
-        let answer = ExactAnswer {
-            range: planned.kind == Kind::Range,
-            series: answer.series,
-            language,
-            facts: answer.facts,
-        };
-        Ok((QueryResult::Exact(answer), annotations))
-    }
-
-    /// Reads a statement of a question; an error that means something to the
-    /// language is its refusal.
-    async fn read_language<Row: ChRow>(
-        &self,
-        asked: &Asked,
-        statement: CostStatement,
-        each: impl FnMut(Row) -> Result<(), ReadError>,
-    ) -> Result<(), ReadError> {
-        let sent = self.outgoing(LinesRead {
-            statement,
-            most_rows_read: asked.most_rows_read(),
-        });
-        let read = self.dispatch.fetch_each_with(sent, each).await;
-        match &read {
-            Err(ReadError::Clickhouse(ChError::Server { code, .. })) => {
-                match asked.refusal(*code) {
-                    Some(refusal) => Err(refusal.into()),
-                    None => read,
-                }
-            }
-            _ => read,
-        }
-    }
-}
-
 /// A language's statement, and what is particular to it.
-#[allow(dead_code)]
 pub(crate) struct Sent<'a> {
     /// Its name in `explain`.
     pub(crate) stage: &'static str,
@@ -163,14 +64,12 @@ pub(crate) struct Sent<'a> {
 }
 
 /// The only way in which a language reads.
-#[allow(dead_code)]
 pub struct Reading<'a> {
     engine: &'a MetricsEngine,
     explain: Mutex<Option<&'a mut Trace>>,
     budget: SampleBudget,
 }
 
-#[allow(dead_code)]
 impl<'a> Reading<'a> {
     fn new(engine: &'a MetricsEngine, explain: Option<&'a mut Trace>) -> Reading<'a> {
         Reading {
@@ -178,6 +77,10 @@ impl<'a> Reading<'a> {
             explain: Mutex::new(explain),
             budget: SampleBudget::new(engine.limits().max_samples()),
         }
+    }
+
+    pub(crate) fn tables(&self) -> &LanguageTables {
+        &self.engine.language_tables
     }
 
     /// Sends a statement and hands each row to `take`, which says how many
@@ -188,14 +91,113 @@ impl<'a> Reading<'a> {
         sent: Sent<'_>,
         mut take: impl FnMut(Row) -> Result<u64, ReadError>,
     ) -> Result<(), ReadError> {
-        let _ = (
-            sent.stage,
-            sent.statement,
-            sent.most_rows_read,
-            sent.refusal,
-        );
-        let _ = (&mut take, &self.explain);
-        Ok(())
+        {
+            let mut explain = self.explain.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(trace) = explain.as_deref_mut() {
+                trace.language(sent.stage, sent.statement);
+            }
+        }
+        // The language alone knows whether it sends another after these rows.
+        self.engine.lead();
+        let outgoing = self.engine.outgoing(LinesRead {
+            statement: sent.statement.clone(),
+            most_rows_read: sent.most_rows_read,
+        });
+        let each = |row| {
+            let points = take(row)?;
+            self.budget.charge(points).map_err(ReadError::QueryTooBroad)
+        };
+        let read = self.engine.dispatch.fetch_each_with(outgoing, each).await;
+        match &read {
+            Err(ReadError::Clickhouse(ChError::Server { code, .. })) => {
+                (sent.refusal)(*code).map_or(read, |refusal| Err(refusal.into()))
+            }
+            _ => read,
+        }
+    }
+}
+
+/// A row of the costs: a series' labels, and its points as the numbers of
+/// their windows and their amounts, null where a line lacks it.
+#[derive(Debug, clickhouse::Row, serde::Serialize, serde::Deserialize)]
+struct LineRow {
+    labels: Vec<String>,
+    points: Vec<(u64, Option<String>)>,
+}
+
+/// What something costs: how far its sources have reported, and then the
+/// costs, unless none can be in the answer.
+pub(crate) async fn answer_cost(
+    reading: &Reading<'_>,
+    asked: &Asked<'_>,
+) -> Result<Answer, ReadError> {
+    let tables = reading.tables().cost.as_ref().ok_or_else(not_built)?;
+    let question = pulsus_costql::query::compile(asked, tables)?;
+    let refusal = |code| question.refusal(code);
+    let sent = |stage, statement| Sent {
+        stage,
+        statement,
+        most_rows_read: Some(question.most_rows_read()),
+        refusal: &refusal,
+    };
+    let mut rows: Vec<ReportedRow> = Vec::new();
+    let sources = sent("cost_sources", question.sources());
+    reading
+        .each(sources, |row| {
+            rows.push(row);
+            Ok(0)
+        })
+        .await?;
+    let mut compiled = question.compiled(&rows)?;
+    if let Some(costs) = compiled.statement().cloned() {
+        reading
+            .each(sent("cost", &costs), |row: LineRow| {
+                Ok(compiled.take(row.labels, row.points)?)
+            })
+            .await?;
+    }
+    Ok(compiled.answer())
+}
+
+impl MetricsEngine {
+    /// Answers a query of `language`.
+    pub(super) async fn answer_language(
+        &self,
+        language: &'static Language,
+        expr: &Expr,
+        tenant: &Tenant,
+        planned: Planned,
+        explain: Option<&mut Trace>,
+        facts: Option<&mut QueryFacts>,
+    ) -> Result<(QueryResult, Annotations), ReadError> {
+        let reading = Reading::new(self, explain);
+        let asked = Asked {
+            expr,
+            plan: &planned.plan,
+            parameters: &self.sent_to_language.parameters,
+            tenant: tenant.as_str(),
+            now_ms: self.sent_to_language.now_ms,
+        };
+        let answer = (language.answer)(&reading, &asked).await?;
+        if let Some(facts) = facts {
+            *facts = QueryFacts {
+                charged_samples: reading.budget.used(),
+                plan: planned.facts(),
+                reads: ReadMix::Unrouted,
+                raw: false,
+            };
+        }
+        let mut annotations = Annotations::new();
+        for warning in answer.warnings {
+            annotations.plain_warning(warning);
+        }
+        let answer = ExactAnswer {
+            range: planned.kind == Kind::Range,
+            series: answer.series,
+            language,
+            facts: answer.facts,
+        };
+        Ok((QueryResult::Exact(answer), annotations))
     }
 }
 
