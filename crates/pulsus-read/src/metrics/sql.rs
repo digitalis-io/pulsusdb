@@ -248,7 +248,7 @@ pub fn distinct_metric_names_probe(
     fanout_cap: u64,
 ) -> BareText {
     BareText::new(
-        ReadShape::Samples,
+        ReadShape::Series,
         format!(
             "SELECT DISTINCT metric_name\n{}\nORDER BY metric_name\nLIMIT {}",
             series_read(tenant, window, &[], name_matchers, &[])

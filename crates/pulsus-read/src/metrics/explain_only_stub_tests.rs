@@ -373,9 +373,9 @@ mod split_lookup {
     const HOUR: i64 = 3_600_000;
     /// The first fixture fingerprint; each is `FP + i`, so its literal
     /// `'900000i'` names it alone in a statement.
-    const FP: u128 = 9_000_001;
+    pub(super) const FP: u128 = 9_000_001;
 
-    fn tenant(org: Option<&'static str>) -> Tenant {
+    pub(super) fn tenant(org: Option<&'static str>) -> Tenant {
         let header = org.map(http::HeaderValue::from_static);
         Tenant::from_header(header.as_ref(), false).expect("a tenant")
     }
@@ -394,7 +394,7 @@ mod split_lookup {
         range(NOW_MS - 30 * HOUR, NOW_MS)
     }
 
-    fn leb(out: &mut Vec<u8>, mut left: usize) {
+    pub(super) fn leb(out: &mut Vec<u8>, mut left: usize) {
         loop {
             let byte = (left & 0x7f) as u8;
             left >>= 7;
@@ -406,7 +406,7 @@ mod split_lookup {
         }
     }
 
-    fn string(out: &mut Vec<u8>, text: &str) {
+    pub(super) fn string(out: &mut Vec<u8>, text: &str) {
         leb(out, text.len());
         out.extend_from_slice(text.as_bytes());
     }
@@ -447,7 +447,7 @@ mod split_lookup {
             .collect()
     }
 
-    fn paired_header() -> Vec<(&'static str, &'static str)> {
+    pub(super) fn paired_header() -> Vec<(&'static str, &'static str)> {
         let hist_type: &'static str = Box::leak(
             format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
         );
@@ -481,7 +481,7 @@ mod split_lookup {
     }
 
     /// The cache-hit read's answer: one float sample per `(fp, t, v)`.
-    fn paired_rows(rows: &[(u128, i64, f64)]) -> Reply {
+    pub(super) fn paired_rows(rows: &[(u128, i64, f64)]) -> Reply {
         let mut out = Vec::new();
         for (fp, at_ms, value) in rows {
             out.push(3);
@@ -544,7 +544,7 @@ mod split_lookup {
         cache
     }
 
-    async fn engine_over(
+    pub(super) async fn engine_over(
         server: &StubServer,
         cache: Arc<LabelCache>,
         cfg: MetricsConfig,
@@ -553,7 +553,7 @@ mod split_lookup {
     }
 
     /// The requests that arrived at `server` since `from`, `SELECT 1` aside.
-    fn since(server: &StubServer, from: usize) -> Vec<String> {
+    pub(super) fn since(server: &StubServer, from: usize) -> Vec<String> {
         server.requests()[from..].to_vec()
     }
 
@@ -2382,7 +2382,7 @@ mod split_lookup {
     /// `residents`, labelled `{i="<k>"}`, fingerprint `FP + 60,000 + k`, each
     /// registered an hour before `NOW_MS`, listing at most `cap` series: last
     /// pass at `NOW_MS`, covered edge at `NOW_MS − 24 h`.
-    async fn cache_of(
+    pub(super) async fn cache_of(
         cache_server: &StubServer,
         residents: &[(&str, usize)],
         cap: u64,
@@ -2856,7 +2856,7 @@ mod split_lookup {
     const ROUTED_Q: &str = r#"rate(m[12m]) / rate(n{i=~`[\p{Alphabetic}\d]+`}[12m])"#;
 
     /// A routed statement's header, `RoutedRow`'s columns.
-    fn routed_header() -> Vec<(&'static str, &'static str)> {
+    pub(super) fn routed_header() -> Vec<(&'static str, &'static str)> {
         let hist_type: &'static str = Box::leak(
             format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
         );
@@ -7033,7 +7033,7 @@ mod split_lookup {
                     vec![of("Aggregation"), of("Matching")],
                 ),
                 (
-                    "max_over_time(sum(m)[1h:12m])",
+                    "max_over_time(sum(m @ end())[1h:12m])",
                     grid(),
                     true,
                     200,
@@ -8581,6 +8581,11 @@ mod split_lookup {
                 statements: usize,
                 /// The least peak over a run's start, in bytes.
                 peak: i64,
+                /// The least number of allocations.
+                count: u64,
+                /// Where the query is found raw, the least held then and the
+                /// least peak from then on, over the run's start.
+                raw: Option<(i64, i64)>,
             }
 
             /// `case`'s query over `params`, one run to open the connection, then five
@@ -8620,7 +8625,17 @@ mod split_lookup {
                     let mut out = Held {
                         statements: 0,
                         peak: i64::MAX,
+                        count: u64::MAX,
+                        raw: None,
                     };
+                    let found_raw = Arc::new(std::sync::Mutex::new(None));
+                    let at = Arc::clone(&found_raw);
+                    super::super::super::super::exec::BEFORE_AGAIN.with(|hook| {
+                        *hook.borrow_mut() = Some(Arc::new(move || {
+                            *at.lock().expect("not poisoned") = Some(alloc_meter::live());
+                            alloc_meter::phase(1);
+                        }));
+                    });
                     for run in 0..6 {
                         let from = server.answered();
                         alloc_meter::watch();
@@ -8630,15 +8645,27 @@ mod split_lookup {
                         } else {
                             engine.query(&tenant(None), &expr, params).await.map(|_| ())
                         };
+                        let count = alloc_meter::count();
+                        let after = alloc_meter::phase_peaks()[1];
                         let peak = alloc_meter::stop();
                         assert!(got.is_ok(), "{}: {got:?}", case.name);
                         let sent = server.answered() - from;
+                        let live = found_raw.lock().expect("not poisoned").take();
                         if run > 0 {
                             assert!(run == 1 || sent == out.statements, "{}: {sent}", case.name);
+                            assert!(run == 1 || live.is_some() == out.raw.is_some());
                             out.statements = sent;
                             out.peak = out.peak.min(peak);
+                            out.count = out.count.min(count);
+                            let raw = live.map(|live| (live, after));
+                            out.raw = raw.map(|(live, after)| {
+                                let least = out.raw.unwrap_or((live, after));
+                                (least.0.min(live), least.1.min(after))
+                            });
                         }
                     }
+                    super::super::super::super::exec::BEFORE_AGAIN
+                        .with(|hook| *hook.borrow_mut() = None);
                     out
                 })
             }
@@ -10975,9 +11002,13 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
 
             /// **T9b2-5**: a request over 200 series (2 where a lookup finds
             /// them) holds no more than recorded: its allocations, its peak
-            /// from its start and the raw round's peak, each the least of
-            /// five runs (a connection's timing can raise one), and so what it
-            /// holds once the query is found raw. Step 9b-1 reads, in the
+            /// from its start and the raw round's peak, and so what it holds
+            /// once the query is found raw. No allowance is needed: [`held`]
+            /// reads each reply whole over one connection, and then every run
+            /// gives the same figures. Until issue #1147 a reply came in
+            /// pieces, over four connections, and a count moved by 2 to 4
+            /// with nothing changed; the figures told below are from then.
+            /// Step 9b-1 reads, in the
             /// same order: 3,248 allocations, 123,054 bytes; 3,667, 123,054;
             /// 4,219, 156,670, 79,886, held 45,283; 9,212, 128,883, 79,651,
             /// 45,009; 3,332, 137,317; 973, 38,174; 3,279, 77,708; 1,495, 39,433; 2,027,
@@ -11000,98 +11031,67 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
             /// Issue #873: one allocation more a node, 128 bytes more at its
             /// peak and up to 224 held while others follow: what a comparison
             /// tells of each argument.
-            #[tokio::test]
-            async fn t9b2_5_an_unsent_fallback_holds_no_text() {
-                use super::super::super::super::promql_recent::tests::alloc_meter;
-                // The sockets' buffers move a peak by up to 487 bytes.
-                const SOCKET: i64 = 512;
-                // And a loaded machine's connection, a count by up to 8.
-                const CONNECTION: u64 = 8;
-                // And what is held, by some 20 bytes.
-                const HELD: i64 = 64;
+            #[test]
+            fn t9b2_5_an_unsent_fallback_holds_no_text() {
                 let mut failures = Vec::new();
-                for (name, count, peak, raw, want_held) in [
-                    ("range kept", 1_525, 75_815, 0, 0),
-                    ("range F6", 1_905, 89_477, 0, 0),
-                    ("kept, the query raw", 2_353, 103_893, 76_774, 41_775),
+                for (name, statements, count, peak, raw) in [
+                    ("range kept", 1, 1_523, 75_943, None),
+                    ("range F6", 2, 1_899, 89_557, None),
+                    (
+                        "kept, the query raw",
+                        3,
+                        2_349,
+                        89_542,
+                        Some((41_783, 76_782)),
+                    ),
                     (
                         "level instant kept, the query raw",
-                        2_345,
-                        100_777,
-                        74_024,
-                        41_868,
+                        3,
+                        2_347,
+                        88_031,
+                        Some((41_876, 74_032)),
                     ),
-                    ("names by regex F6", 3_198, 124_706, 0, 0),
-                    ("no name F6", 1_173, 33_205, 0, 0),
-                    ("range, a small text limit", 1_892, 47_024, 0, 0),
-                    ("looked up, range F6", 1_196, 38_813, 0, 0),
+                    ("names by regex F6", 2, 3_191, 124_786, None),
+                    ("no name F6", 3, 1_162, 33_333, None),
+                    ("range, a small text limit", 2, 1_886, 47_024, None),
+                    ("looked up, range F6", 3, 1_186, 38_893, None),
                     (
                         "looked up and kept, the query raw",
-                        1_666,
-                        60_864,
-                        36_030,
-                        6_179,
+                        4,
+                        1_659,
+                        49_114,
+                        Some((6_187, 36_038)),
                     ),
                     (
                         "level instant looked up, the query raw",
-                        1_659,
-                        57_737,
-                        33_268,
-                        6_260,
+                        4,
+                        1_658,
+                        47_591,
+                        Some((6_268, 33_276)),
                     ),
                     (
                         "level instant kept, its lookup recorded, the query raw",
-                        2_360,
-                        70_953,
-                        44_200,
-                        12_044,
+                        3,
+                        2_362,
+                        58_207,
+                        Some((12_052, 44_208)),
                     ),
                 ] {
                     let mut case = cases()
                         .into_iter()
-                        .find(|c| c.name == name)
+                        .find(|case| case.name == name)
                         .expect("a case");
                     case.series = 200;
-                    let (server, cache_server) = (stub(&case), StubServer::start(Mode::Code(60)));
-                    let engine = engine_for(&server, &cache_server, &case, None).await;
-                    // What is held once the query is found raw.
-                    let held = Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN));
-                    let at = Arc::clone(&held);
-                    super::super::super::super::exec::BEFORE_AGAIN.with(|hook| {
-                        *hook.borrow_mut() = Some(Arc::new(move || {
-                            at.store(alloc_meter::live(), std::sync::atomic::Ordering::Relaxed);
-                            alloc_meter::phase(1);
-                        }));
-                    });
-                    let expr = pulsus_promql::parse(case.query).expect("parses");
-                    let mut got = (u64::MAX, i64::MAX, i64::MAX);
-                    let mut held_least = i64::MAX;
-                    for _ in 0..5 {
-                        alloc_meter::watch();
-                        let run = engine.query(&tenant(None), &expr, &grid()).await;
-                        let count = alloc_meter::count();
-                        let after = alloc_meter::phase_peaks()[1];
-                        let peak = alloc_meter::stop();
-                        assert!(run.is_ok(), "{name}: {run:?}");
-                        // The raw round's start is met by every run that has
-                        // one, and by no other.
-                        let live = held.swap(i64::MIN, std::sync::atomic::Ordering::Relaxed);
-                        assert_eq!(live != i64::MIN, want_held > 0, "{name}: the raw round");
-                        held_least = held_least.min(live.max(0));
-                        got = (got.0.min(count), got.1.min(peak), got.2.min(after));
-                    }
-                    super::super::super::super::exec::BEFORE_AGAIN.with(|h| *h.borrow_mut() = None);
-                    let held = held_least;
-                    println!("T9b2-5 {name}: {got:?} held {held}");
-                    if got.0 > count + CONNECTION
-                        || got.1 > peak + SOCKET
-                        || got.2 > raw + SOCKET
-                        || held > want_held + HELD
-                    {
-                        failures.push(format!(
-                            "{name}: {got:?} held {held}, want {:?}",
-                            (count, peak, raw, want_held)
-                        ));
+                    let got = held(&case, &grid());
+                    let got = (got.statements, got.count, got.peak, got.raw);
+                    println!("T9b2-5 {name}: {got:?}");
+                    let raw_fits = match (got.3, raw) {
+                        (Some(got), Some(most)) => got.0 <= most.0 && got.1 <= most.1,
+                        (got, most) => got == most,
+                    };
+                    if got.0 != statements || got.1 > count || got.2 > peak || !raw_fits {
+                        let want = (statements, count, peak, raw);
+                        failures.push(format!("{name}: {got:?}, want {want:?}"));
                     }
                 }
                 assert!(failures.is_empty(), "T9b2-5:\n{}", failures.join("\n"));
@@ -17554,4 +17554,383 @@ async fn t63c_2_the_compiled_query_carries_the_requests_tenant() {
         }
     }
     assert!(failures.is_empty(), "T63c-2:\n{}", failures.join("\n"));
+}
+
+// -- issue #1171: what stands inside a window is read as a chart ------------
+
+mod inner_charts {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use pulsus_clickhouse::ChError;
+    use pulsus_clickhouse::request_memory::{self, RequestMemory, Requests};
+    use pulsus_clickhouse::request_record::{self, RequestRecord};
+    use pulsus_promql::Annotations;
+
+    use super::super::exec::{MetricQueryParams, MetricsEngine};
+    use super::super::explain::STOPPED_ENTRY;
+    use super::super::read_cache_stub_tests::metrics_config;
+    use super::super::rollup::{Level, LevelSlot, Levels};
+    use super::super::stub_server::{Mode, Reply, StubServer};
+    use super::split_lookup::{
+        FP, cache_of, engine_over, leb, paired_rows, routed_header, since, string, tenant,
+    };
+    use crate::logql::explain::PlanExplain;
+    use crate::logql::plan::RouteChoice;
+    use crate::{QueryResult, ReadError};
+
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    /// 2025-12-06 05:36 UTC, where a bucket of 12 minutes ends.
+    const AT: i64 = 1_764_999_360_000;
+    /// The last multiple of five minutes before it.
+    const LAST: i64 = AT - MINUTE;
+    /// So many series of `m`, and one of `k`.
+    const SERIES: usize = 200;
+
+    /// The ID of the resident `number`.
+    fn id_of(number: usize) -> u128 {
+        FP + 60_000 + number as u128
+    }
+
+    fn now() -> MetricQueryParams {
+        MetricQueryParams {
+            start_ms: AT,
+            end_ms: AT,
+            step_ms: 0,
+            peer_view: None,
+        }
+    }
+
+    /// An engine over `server` whose label cache holds [`SERIES`] series of
+    /// `m`, and one each of `n` and `k` after them.
+    async fn engine(server: &StubServer, cache_server: &StubServer) -> MetricsEngine {
+        let mut residents: Vec<(&str, usize)> = (0..SERIES).map(|number| ("m", number)).collect();
+        residents.extend([("n", SERIES), ("k", SERIES + 1)]);
+        let cache = cache_of(cache_server, &residents, 10_000).await;
+        engine_over(server, cache, metrics_config()).await
+    }
+
+    /// [`engine`] with one level, of 60 seconds, for every range.
+    async fn engine_with_a_level(server: &StubServer, cache_server: &StubServer) -> MetricsEngine {
+        let slot = LevelSlot::new();
+        slot.set(Levels {
+            levels: vec![Level {
+                res_ms: MINUTE,
+                table: "metric_samples_60s".to_string(),
+                from_ms: 0,
+            }],
+            shards: 1,
+            counter_buckets: 0,
+        });
+        engine(server, cache_server)
+            .await
+            .with_rollup_levels(Arc::new(slot))
+    }
+
+    /// Rows of a read at a level: `(arm, series, time, value, rows, shard)`.
+    fn level_rows(rows: &[(u8, u128, i64, f64, u32, u32)]) -> Reply {
+        let mut out = Vec::new();
+        for &(arm, id, at_ms, value, count, shard) in rows {
+            out.push(arm);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&at_ms.to_le_bytes());
+            out.extend_from_slice(&at_ms.to_le_bytes());
+            for column in [value; 4] {
+                out.extend_from_slice(&column.to_le_bytes());
+            }
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&0_f64.to_le_bytes());
+            out.push(0);
+            leb(&mut out, 0);
+            string(&mut out, "");
+            out.extend_from_slice(&shard.to_le_bytes());
+        }
+        Reply::Rows(routed_header(), out)
+    }
+
+    /// The level is built to [`LAST`], and `series` has `value` in its last
+    /// bucket.
+    fn from_the_level(series: usize, value: f64) -> Reply {
+        level_rows(&[
+            (0, 0, LAST, 0., 0, 1),
+            (0, id_of(series), LAST, value, 1, 0),
+        ])
+    }
+
+    /// The metric has a histogram, so its samples came: one of `value`.
+    fn from_the_samples(series: usize, value: f64) -> Reply {
+        level_rows(&[(3, id_of(series), LAST, value, 0, 0), (4, 0, 1, 0., 0, 0)])
+    }
+
+    fn names(explain: &PlanExplain) -> Vec<&str> {
+        explain.stages.iter().map(|stage| stage.name).collect()
+    }
+
+    const OF_M: &str = "max_over_time(max_over_time(m[5m])[4h:5m])";
+    const OF_N: &str = "max_over_time(max_over_time(n[5m])[4h:5m])";
+
+    async fn explained(replies: Vec<Reply>, query: &str) -> (f64, PlanExplain) {
+        let server = StubServer::start(Mode::Script(replies));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine_with_a_level(&server, &cache_server).await;
+        let expr = pulsus_promql::parse(query).expect("parses");
+        let (result, _, explain) = engine
+            .query_explained(&tenant(None), &expr, &now())
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        let QueryResult::Vector(vector) = result else {
+            panic!("{query}: {result:?}");
+        };
+        assert_eq!(vector.len(), 1, "{query}: {vector:?}");
+        (vector[0].value, explain)
+    }
+
+    /// **T14** (issue #1171): each chart tells its own stages, in the order
+    /// they were read; the answer is from a rollup if one of them is; and the
+    /// routing is one, made from what was planned.
+    #[tokio::test]
+    async fn charts_in_explain() {
+        // One from the level, one that turned to the samples.
+        let both = format!("{OF_M} + on () {OF_N}");
+        let replies = vec![from_the_level(0, 3.), from_the_samples(SERIES, 4.)];
+        let (value, explain) = explained(replies, &both).await;
+        assert_eq!(value, 7.);
+        let of_one = [
+            "inner_chart",
+            "series_resolution",
+            "rollup_route",
+            "rollup_piece",
+        ];
+        assert_eq!(names(&explain), [of_one, of_one].concat(), "{explain:#?}");
+        let (of_m, of_n) = (&explain.stages[0], &explain.stages[4]);
+        assert_eq!(of_m.sql, "max_over_time(m[5m])");
+        assert_eq!(of_n.sql, "max_over_time(n[5m])");
+        // 01:36 is the fourth hour back, and no multiple of five minutes.
+        let moments = format!(
+            "first {} ms, last {} ms, step 5m",
+            AT - 4 * HOUR + 4 * MINUTE,
+            LAST
+        );
+        for stage in [of_m, of_n] {
+            assert_eq!(stage.note.as_deref(), Some(moments.as_str()));
+        }
+        let notes: Vec<&str> = [3, 7]
+            .map(|at| explain.stages[at].note.as_deref().expect("a note"))
+            .to_vec();
+        assert!(
+            notes[0].contains("metric_samples_60s.max served"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[1].starts_with("native histograms: read raw"),
+            "{notes:?}"
+        );
+        assert!(explain.rollup, "one of them came from the level");
+        let routing = explain.routing.as_ref().expect("a routing");
+        assert_eq!(routing.chosen, RouteChoice::Rollup);
+        assert_eq!(routing.reason, "level 60000 ms for every selector");
+
+        // One alone that turned to the samples: planned at the level, and
+        // exact.
+        let (value, explain) = explained(vec![from_the_samples(0, 4.)], OF_M).await;
+        assert_eq!(value, 4.);
+        assert_eq!(names(&explain), of_one, "{explain:#?}");
+        assert!(!explain.rollup, "its numbers are the samples'");
+        let routing = explain.routing.as_ref().expect("a routing");
+        assert_eq!(routing.chosen, RouteChoice::Rollup);
+        assert!(routing.reason.contains("60000"), "{routing:?}");
+
+        // Beside a number, which reads nothing.
+        let twice = format!("{OF_M} * 2");
+        let (value, explain) = explained(vec![from_the_level(0, 3.)], &twice).await;
+        assert_eq!(value, 6.);
+        assert!(explain.rollup);
+        let routing = explain.routing.as_ref().expect("a routing");
+        assert_eq!(routing.chosen, RouteChoice::Rollup);
+    }
+
+    /// **T14**: explain-only lists the first statement of each chart and of
+    /// what stands beside them, and sends none.
+    #[tokio::test]
+    async fn explain_only_asks_every_chart() {
+        let server = StubServer::start(Mode::Code(60));
+        let cache_server = StubServer::start(Mode::Code(60));
+        let engine = engine_with_a_level(&server, &cache_server)
+            .await
+            .explain_only();
+        let before = server.arrived();
+        let query = format!("{OF_M} + on () {OF_N} + on () k");
+        let expr = pulsus_promql::parse(&query).expect("parses");
+        let told = engine
+            .query_explain_only(&tenant(None), &expr, &now(), None, false)
+            .await
+            .expect("lists");
+        assert_eq!(told.statements.len(), 3, "{:#?}", told.statements);
+        for number in [0, SERIES, SERIES + 1] {
+            let id = format!("'{}'", id_of(number));
+            let naming = told.statements.iter().filter(|one| one.sql.contains(&id));
+            assert_eq!(naming.count(), 1, "series {number}: {:#?}", told.statements);
+        }
+        assert_eq!(server.arrived(), before, "none is sent");
+        let charts = names(&told.explain);
+        let charts = charts.iter().filter(|name| **name == "inner_chart").count();
+        assert_eq!(charts, 2, "{:#?}", told.explain);
+        let stopped = STOPPED_ENTRY.to_string();
+        assert!(
+            !told.explain.undetermined.contains(&stopped),
+            "{:?}",
+            told.explain
+        );
+    }
+
+    /// The query of T13: two charts over samples and a part beside them.
+    const THREE_READS: &str = "max_over_time(m[4h:1m]) + on (i) max_over_time(n[4h:1m]) + on (i) k";
+
+    /// A sample a minute of each series of `m`, for the four hours.
+    fn samples_of_m() -> Reply {
+        let rows: Vec<(u128, i64, f64)> = (0..SERIES)
+            .flat_map(|series| {
+                (0..240).map(move |back| (id_of(series), AT - (239 - back) * MINUTE, 1.))
+            })
+            .collect();
+        paired_rows(&rows)
+    }
+
+    /// More than the first chart's points take is never held again after a
+    /// query has ended; and that much they take at least: 48,000 points.
+    const FEWER_THAN_THE_POINTS: i64 = 1 << 20;
+
+    /// What `query` came to, the bytes that its request still holds, and the
+    /// statements that the log's line has of it.
+    struct Ended {
+        answer: Option<Result<(QueryResult, Annotations), ReadError>>,
+        held: i64,
+        logged: usize,
+    }
+
+    /// Runs [`THREE_READS`] until it ends, `limit` passes or its request is
+    /// stopped; `meanwhile` is given the request.
+    async fn run(
+        engine: &MetricsEngine,
+        limit: Duration,
+        meanwhile: impl AsyncFnOnce(&RequestMemory),
+    ) -> Ended {
+        let request = Requests::default().enter("/query", "id");
+        let record = Arc::new(RequestRecord::new("id".to_string()));
+        let expr = pulsus_promql::parse(THREE_READS).expect("parses");
+        let (who, grid) = (tenant(None), now());
+        let meter = request.handle();
+        let work = request_record::scope(Arc::clone(&record), async {
+            let query = engine.query(&who, &expr, &grid);
+            let query = tokio::time::timeout(limit, query);
+            // As the server ends a request: what it does is dropped.
+            tokio::select! {
+                answer = query => answer.ok(),
+                () = request.stopped() => None,
+            }
+        });
+        let work = request_memory::scope(Arc::clone(&request), work);
+        let (answer, ()) = tokio::join!(work, meanwhile(&request));
+        Ended {
+            answer,
+            held: meter.signed(),
+            logged: record.notes().statements.len(),
+        }
+    }
+
+    /// Waits until `server` was sent `count` statements after `from`.
+    async fn sent(server: &StubServer, from: usize, count: usize) {
+        let wait = async {
+            while server.answered() < from + count {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(20), wait).await;
+        assert!(
+            in_time.is_ok(),
+            "{count} statements: {:#?}",
+            server.requests()
+        );
+    }
+
+    /// **T13** (issue #1171): a query whose second chart fails, runs out of
+    /// time or is stopped for its memory ends there: nothing more is sent,
+    /// nothing is held, and the next query passes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn charts_end_together() {
+        for (what, second) in [
+            ("a failure", Reply::Code(60)),
+            ("the deadline", Reply::Never),
+            ("the memory stop", Reply::Never),
+        ] {
+            let server = StubServer::start(Mode::Script(vec![
+                samples_of_m(),
+                second,
+                samples_of_m(),
+                paired_rows(&[(id_of(SERIES), AT, 2.)]),
+                paired_rows(&[(id_of(SERIES + 1), AT, 3.)]),
+            ]));
+            let cache_server = StubServer::start(Mode::Code(60));
+            let engine = engine(&server, &cache_server)
+                .await
+                .with_eval_gate(Arc::new(crate::eval_gate::EvalGate::new(1)));
+            let from = server.answered();
+            let limit = match what {
+                "the deadline" => Duration::from_millis(1_500),
+                _ => Duration::from_secs(60),
+            };
+            let mut held_at_the_second = 0;
+            let ended = run(&engine, limit, async |request: &RequestMemory| {
+                sent(&server, from, 2).await;
+                if what != "a failure" {
+                    held_at_the_second = request.handle().signed();
+                }
+                if what == "the memory stop" {
+                    request.stop();
+                }
+            })
+            .await;
+            assert_eq!(
+                since(&server, from).len(),
+                2,
+                "{what}: the third is not sent"
+            );
+            match (what, &ended.answer) {
+                (
+                    "a failure",
+                    Some(Err(ReadError::Clickhouse(ChError::Server { code: 60, .. }))),
+                ) => {}
+                ("the deadline" | "the memory stop", None) => {
+                    assert!(
+                        held_at_the_second > FEWER_THAN_THE_POINTS,
+                        "{what}: the first chart's points were held: {held_at_the_second}"
+                    );
+                }
+                (_, answer) => panic!("{what}: {answer:?}"),
+            }
+            assert!(
+                ended.held.abs() < FEWER_THAN_THE_POINTS / 8,
+                "{what}: {} bytes are held",
+                ended.held
+            );
+            assert_eq!(ended.logged, 2, "{what}: the log's line");
+            assert_eq!(
+                engine.eval_gate.snapshot().in_flight,
+                0,
+                "{what}: the permit"
+            );
+            // The next query passes.
+            let next = run(
+                &engine,
+                Duration::from_secs(60),
+                async |_: &RequestMemory| {},
+            )
+            .await;
+            let passed = matches!(next.answer, Some(Ok(_)));
+            assert!(passed, "{what}, the next: {:?}", next.answer);
+            assert_eq!(since(&server, from).len(), 5, "{what}, the next");
+            assert_eq!(next.logged, 3, "{what}, the next");
+        }
+    }
 }

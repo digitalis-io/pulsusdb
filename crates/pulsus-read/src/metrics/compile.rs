@@ -874,7 +874,7 @@ fn direct_owner(expr: &PlanExpr) -> Owner {
         | PlanExpr::OverTimeParam { source, .. }
         | PlanExpr::AbsentOverTime { source } => match source {
             RangeSource::Selector(id) => Owner::One(*id),
-            RangeSource::Subquery(_) => Owner::None,
+            RangeSource::Subquery(_) | RangeSource::Chart(_) => Owner::None,
         },
         PlanExpr::Info { info_selector, .. } => Owner::One(*info_selector),
         PlanExpr::Absent { .. }
