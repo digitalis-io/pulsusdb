@@ -1845,6 +1845,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-server --test costql_query_cluster_live
 
+      # Issue #1146: emissions are published once every server has their rows,
+      # each row on the shard it belongs to, beside a bill of the same ID.
+      - name: Emissions on two shards (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-server --test carbonql_cluster_live
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

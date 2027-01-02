@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::body::{Body, HttpBody};
 use pulsus_catalogue::claim::{self, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_config::{COST_READERS, Config};
+use pulsus_config::{Config, DELIVERY_READERS};
 use pulsus_delivery::answer::{ReceivePart, receive_part, stored_manifest};
 use pulsus_delivery::catalogue::{Attempt, NO_BATCH, PartRow, Uuid, part_standing, uuid_text};
 use pulsus_delivery::create::{Delivery, ImportId, PartRows};
@@ -102,8 +102,8 @@ impl Intake {
     pub fn new(config: &Config) -> Intake {
         Intake::within(
             Places::new(
-                config.writer.cost_tenant_parts,
-                config.writer.cost_spool_bytes.0,
+                config.writer.delivery_tenant_parts,
+                config.writer.delivery_spool_bytes.0,
             ),
             PathBuf::from(SPOOL_DIRECTORY),
             Limits::default(),
@@ -114,7 +114,7 @@ impl Intake {
     pub fn within(places: Arc<Places>, directory: PathBuf, limits: Limits) -> Intake {
         Intake {
             places,
-            readers: Arc::new(Semaphore::new(COST_READERS as usize)),
+            readers: Arc::new(Semaphore::new(DELIVERY_READERS as usize)),
             directory,
             limits,
         }

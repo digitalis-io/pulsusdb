@@ -9,9 +9,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CostRetention, DEFAULT_ROLLUP_COUNTER_BUCKETS, DEFAULT_ROLLUP_LEVELS, DEFAULT_ROLLUP_RANGES,
-    GRAPH_JOB_MAX_ROWS, RenderCtx, TieringInput, parse_rollup_counter_buckets, parse_rollup_levels,
-    parse_rollup_ranges, validate_tiering,
+    DEFAULT_ROLLUP_COUNTER_BUCKETS, DEFAULT_ROLLUP_LEVELS, DEFAULT_ROLLUP_RANGES,
+    DeliveryRetention, GRAPH_JOB_MAX_ROWS, RenderCtx, TieringInput, parse_rollup_counter_buckets,
+    parse_rollup_levels, parse_rollup_ranges, validate_tiering,
 };
 
 /// Every variable `schema/schema.sh` reads to decide the schema.
@@ -466,6 +466,7 @@ pub fn ctx_from_vars(
         rollup_retention_days: tiering.rollup_retention_days,
         rollup_hot_days: tiering.rollup_hot_days,
         cost,
+        carbon: None,
     })
 }
 
@@ -473,7 +474,7 @@ pub fn ctx_from_vars(
 fn cost_retention(
     months: Option<&str>,
     revision_days: Option<&str>,
-) -> Result<Option<CostRetention>, String> {
+) -> Result<Option<DeliveryRetention>, String> {
     let (months, revision_days) = match (months, revision_days) {
         (None, None) => return Ok(None),
         (Some(months), Some(revision_days)) => (months, revision_days),
@@ -490,7 +491,7 @@ fn cost_retention(
             .and_then(|value| u32::try_from(value).ok())
             .filter(|value| *value <= most)
     };
-    Ok(Some(CostRetention {
+    Ok(Some(DeliveryRetention {
         months: up_to(months, 1200).ok_or_else(|| {
             format!(
                 "PULSUS_COST_RETENTION_MONTHS must be a whole number of months from 1 to 1200: \

@@ -115,15 +115,19 @@ pub struct RenderCtx {
     /// `PULSUS_COST_RETENTION_MONTHS` and
     /// `PULSUS_COST_REVISION_RETENTION_DAYS` (docs/configuration.md §7,
     /// issue #1043); `None` builds no cost table.
-    pub cost: Option<CostRetention>,
+    pub cost: Option<DeliveryRetention>,
+    /// `PULSUS_CARBON_RETENTION_MONTHS` and
+    /// `PULSUS_CARBON_REVISION_RETENTION_DAYS` (issue #1146); `None` builds no
+    /// carbon table.
+    pub carbon: Option<DeliveryRetention>,
 }
 
-/// How long CostQL keeps what it stores (issue #1043).
+/// How long a language with deliveries keeps what it stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CostRetention {
-    /// The months the lines of a bill are kept.
+pub struct DeliveryRetention {
+    /// The months that the delivered rows are kept.
     pub months: u32,
-    /// The days a bill's replaced versions are kept.
+    /// The days that replaced deliveries are kept.
     pub revision_days: u32,
 }
 
@@ -147,6 +151,12 @@ pub const DEFAULT_ROLLUP_RANGES: &[u32] = &[10800, 57600, 604800, 7776000];
 pub const DEFAULT_ROLLUP_COUNTER_BUCKETS: u32 = 5;
 
 impl RenderCtx {
+    /// The languages that have deliveries (issue #1146), by the names their
+    /// tables and their markers begin with, each with its settings.
+    pub fn languages(&self) -> [(&'static str, Option<DeliveryRetention>); 2] {
+        [("cost", self.cost), ("carbon", self.carbon)]
+    }
+
     /// Whether a family with move age `hot_days` moves to the cold volume
     /// (issue #743 part A): a cold volume is set and the move age is under
     /// the retention.
@@ -238,6 +248,22 @@ pub fn rollup_suffix(duration: Duration) -> String {
 /// `the_script_renders_exactly_what_this_crate_renders` holds the two
 /// together.
 pub(crate) fn substitute_tokens(tmpl: &str, ctx: &RenderCtx) -> String {
+    let mut text = substitute_own_tokens(tmpl, ctx);
+    for (language, retention) in ctx.languages() {
+        let Some(retention) = retention else { continue };
+        for (setting, value) in [
+            ("retention_months", retention.months),
+            ("revision_retention_days", retention.revision_days),
+        ] {
+            let token = format!("{{{{{language}_{setting}}}}}");
+            text = text.replace(&token, &value.to_string());
+        }
+    }
+    text
+}
+
+/// The tokens that no language has of its own.
+fn substitute_own_tokens(tmpl: &str, ctx: &RenderCtx) -> String {
     let on_cluster = match &ctx.cluster {
         Some(name) => format!(" ON CLUSTER '{}'", escape_literal(name)),
         None => String::new(),
@@ -316,14 +342,6 @@ pub(crate) fn substitute_tokens(tmpl: &str, ctx: &RenderCtx) -> String {
             &ctx.metrics_catalogue_retention_days().to_string(),
         )
         .replace("{{trace_attr_indexes}}", &trace_attr_indexes(ctx))
-        .replace(
-            "{{cost_retention_months}}",
-            &given(ctx.cost.map(|cost| cost.months)),
-        )
-        .replace(
-            "{{cost_revision_retention_days}}",
-            &given(ctx.cost.map(|cost| cost.revision_days)),
-        )
 }
 
 /// `{{trace_attr_indexes}}` (issue #595 part 2): for the `n`th configured
@@ -897,6 +915,7 @@ mod tests {
             rollup_retention_days: Vec::new(),
             rollup_hot_days: Vec::new(),
             cost: None,
+            carbon: None,
         }
     }
 

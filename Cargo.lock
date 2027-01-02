@@ -2053,6 +2053,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsus-carbonql"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "clickhouse",
+ "flate2",
+ "pulsus-catalogue",
+ "pulsus-delivery",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tracing",
+]
+
+[[package]]
 name = "pulsus-catalogue"
 version = "0.0.0"
 dependencies = [
@@ -2371,6 +2387,7 @@ dependencies = [
  "parquet",
  "pin-project-lite",
  "prost",
+ "pulsus-carbonql",
  "pulsus-catalogue",
  "pulsus-clickhouse",
  "pulsus-config",

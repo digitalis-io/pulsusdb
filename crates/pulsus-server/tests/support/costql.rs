@@ -140,9 +140,25 @@ fn read_answer(mut stream: TcpStream) -> (Reply, String) {
     (reply, held("transfer-encoding"))
 }
 
+/// One program's requests to the PulsusDB on `port`, of one language.
+#[derive(Clone, Copy)]
+pub struct Sender {
+    pub port: u16,
+    language: &'static str,
+}
+
+/// A PulsusDB. It is itself the sender of bills.
 pub struct Server {
     child: Child,
-    pub port: u16,
+    bills: Sender,
+}
+
+impl std::ops::Deref for Server {
+    type Target = Sender;
+
+    fn deref(&self) -> &Sender {
+        &self.bills
+    }
 }
 
 impl Drop for Server {
@@ -167,7 +183,13 @@ impl Server {
             .stdout(log)
             .spawn()
             .expect("spawn pulsusdb");
-        let server = Server { child, port };
+        let server = Server {
+            child,
+            bills: Sender {
+                port,
+                language: "cost",
+            },
+        };
         let deadline = Instant::now() + Duration::from_secs(60);
         while !server.is_ready() {
             assert!(Instant::now() < deadline, "port {port}: never ready");
@@ -181,20 +203,17 @@ impl Server {
             && call(self.port, "GET", "/ready", &[], "").status == 200
     }
 
-    pub fn register(&self, tenant: &str, body: &str) -> Reply {
-        call(
-            self.port,
-            "POST",
-            SOURCES,
-            &[("x-scope-orgid", tenant)],
-            body,
-        )
+    /// The sender of emissions.
+    pub fn emissions(&self) -> Sender {
+        Sender {
+            language: "carbon",
+            ..self.bills
+        }
     }
 
     pub fn register_manifest(&self, tenant: &str, source_id: &str, version: u64) -> Reply {
-        let path = manifest_path(source_id, version);
         let body = agent_manifest(version).to_string();
-        call(self.port, "PUT", &path, &[("x-scope-orgid", tenant)], body)
+        self.put_manifest(tenant, source_id, version, &body)
     }
 
     /// Registers the source `gcp-main` and its manifest 1 for `tenant`.
@@ -204,6 +223,25 @@ impl Server {
         let reply = self.register_manifest(tenant, "gcp-main", 1);
         assert_eq!(reply.status, 201, "{}", reply.body);
     }
+}
+
+impl Sender {
+    fn sources_path(&self) -> String {
+        format!("/api/v1/{}/sources", self.language)
+    }
+
+    fn imports_path(&self) -> String {
+        format!("/api/v1/{}/imports", self.language)
+    }
+
+    /// One request without another header.
+    pub fn ask(&self, tenant: &str, method: &str, path: &str, body: impl AsRef<[u8]>) -> Reply {
+        call(self.port, method, path, &[("x-scope-orgid", tenant)], body)
+    }
+
+    pub fn register(&self, tenant: &str, body: &str) -> Reply {
+        self.ask(tenant, "POST", &self.sources_path(), body)
+    }
 
     /// Creates an import of `gcp-main`.
     pub fn create(&self, tenant: &str, delivery: &serde_json::Value) -> Reply {
@@ -211,13 +249,8 @@ impl Server {
     }
 
     pub fn create_of(&self, tenant: &str, source_id: &str, delivery: &serde_json::Value) -> Reply {
-        call(
-            self.port,
-            "POST",
-            &format!("{SOURCES}/{source_id}/imports"),
-            &[("x-scope-orgid", tenant)],
-            delivery.to_string(),
-        )
+        let path = format!("{}/{source_id}/imports", self.sources_path());
+        self.ask(tenant, "POST", &path, delivery.to_string())
     }
 
     /// Sends a part with the SHA-256 it has.
@@ -247,7 +280,7 @@ impl Server {
         sha256: &str,
         sent: usize,
     ) -> TcpStream {
-        let path = format!("{IMPORTS}/{import}/parts/{part}");
+        let path = format!("{}/{import}/parts/{part}", self.imports_path());
         let headers = [("x-scope-orgid", tenant), (PART_SHA256, sha256)];
         let mut stream = begin(self.port, "PUT", &path, &headers, file.len());
         stream.write_all(&file[..sent]).expect("send the body");
@@ -255,8 +288,8 @@ impl Server {
     }
 
     pub fn commit(&self, tenant: &str, import: &str) -> Reply {
-        let path = format!("{IMPORTS}/{import}/commit");
-        call(self.port, "POST", &path, &[("x-scope-orgid", tenant)], "")
+        let path = format!("{}/{import}/commit", self.imports_path());
+        self.ask(tenant, "POST", &path, "")
     }
 
     /// The import once its check has ended, which is waited for 10 s.
@@ -289,12 +322,22 @@ impl Server {
     }
 
     pub fn import(&self, tenant: &str, import: &str) -> Reply {
-        let path = format!("{IMPORTS}/{import}");
-        call(self.port, "GET", &path, &[("x-scope-orgid", tenant)], "")
+        let path = format!("{}/{import}", self.imports_path());
+        self.ask(tenant, "GET", &path, "")
+    }
+
+    pub fn replay(&self, tenant: &str, import: &str) -> Reply {
+        let path = format!("{}/{import}/replay", self.imports_path());
+        self.ask(tenant, "POST", &path, "")
+    }
+
+    pub fn put_manifest(&self, tenant: &str, source_id: &str, version: u64, body: &str) -> Reply {
+        let path = format!("{}/{source_id}/manifests/{version}", self.sources_path());
+        self.ask(tenant, "PUT", &path, body)
     }
 
     pub fn sources(&self, tenant: &str) -> Reply {
-        call(self.port, "GET", SOURCES, &[("x-scope-orgid", tenant)], "")
+        self.ask(tenant, "GET", &self.sources_path(), "")
     }
 
     /// The `health.import_state` of each of the tenant's sources.
@@ -480,7 +523,7 @@ pub fn lines_file(name: &str, lines: usize, faulty: Option<usize>) -> Vec<u8> {
         .to_parquet()
 }
 
-/// How many statements on the cost tables each request is to have sent.
+/// How many statements on the tables of deliveries each request is to have sent.
 pub struct Statements {
     sent: BTreeMap<String, usize>,
     /// Unix milliseconds. A check is named in the log by its import, which
@@ -524,7 +567,8 @@ impl Statements {
              AND query_start_time_microseconds >= fromUnixTimestamp64Milli({}) \
              AND query_kind IN ('Select', 'Insert') \
              AND arrayExists(name -> startsWith(name, '{database}.cost_') \
-             OR startsWith(name, '{database}.focus_rows_'), tables)",
+             OR startsWith(name, '{database}.focus_rows_') \
+             OR startsWith(name, '{database}.carbon_'), tables)",
             self.since
         );
         let deadline = Instant::now() + Duration::from_secs(20);

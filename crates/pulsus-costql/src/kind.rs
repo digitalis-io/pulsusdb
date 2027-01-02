@@ -66,7 +66,7 @@ impl DataKind for CostQl {
     }
 
     const MOST_ROWS_PER_PART: u64 = 1_000_000;
-    const MOST_PART_BYTES: u64 = pulsus_config::COST_PART_MAX_BYTES;
+    const MOST_PART_BYTES: u64 = pulsus_config::DELIVERY_PART_MAX_BYTES;
     const OPEN_FOR: Duration = DAY.saturating_mul(60);
 
     type Registration = Registration;

@@ -481,10 +481,10 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
         cfg.writer.profile_max_body_bytes = parse_size("PULSUS_PROFILE_MAX_BODY_BYTES", &value)?;
     }
     if let Some(value) = read("PULSUS_COST_TENANT_PARTS") {
-        cfg.writer.cost_tenant_parts = parse_int("PULSUS_COST_TENANT_PARTS", &value)?;
+        cfg.writer.delivery_tenant_parts = parse_int("PULSUS_COST_TENANT_PARTS", &value)?;
     }
     if let Some(value) = read("PULSUS_COST_SPOOL_BYTES") {
-        cfg.writer.cost_spool_bytes = parse_size("PULSUS_COST_SPOOL_BYTES", &value)?;
+        cfg.writer.delivery_spool_bytes = parse_size("PULSUS_COST_SPOOL_BYTES", &value)?;
     }
     if let Some(value) = read("PULSUS_LANDING_BATCH_MS") {
         cfg.writer.landing_batch_ms = parse_int("PULSUS_LANDING_BATCH_MS", &value)?;
