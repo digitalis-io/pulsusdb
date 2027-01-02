@@ -336,7 +336,7 @@ fn delivery_room(tenant_parts: u32, spool_bytes: u64) -> Result<(), ConfigError>
     let most = DELIVERY_READERS - 1;
     if !(1..=most).contains(&tenant_parts) {
         return Err(range_err(
-            "writer.cost_tenant_parts",
+            "writer.delivery_tenant_parts",
             u64::from(tenant_parts),
             1,
             u64::from(most),
@@ -346,9 +346,9 @@ fn delivery_room(tenant_parts: u32, spool_bytes: u64) -> Result<(), ConfigError>
     let least = DELIVERY_PART_MAX_BYTES * u64::from(tenant_parts + 1);
     if spool_bytes < least {
         return Err(value_err(
-            "writer.cost_spool_bytes",
+            "writer.delivery_spool_bytes",
             &format!("{spool_bytes} bytes hold less than one part more than a tenant may send"),
-            &format!("at least {least} bytes, for writer.cost_tenant_parts = {tenant_parts}"),
+            &format!("at least {least} bytes, for writer.delivery_tenant_parts = {tenant_parts}"),
         ));
     }
     Ok(())

@@ -24,7 +24,7 @@ use super::spool::{Arrival, NOT_STORED, Spooled, in_time, spool};
 use super::store::store_lines;
 
 /// Where parts lie while they are read, below the working directory.
-const SPOOL_DIRECTORY: &str = "./spool/costql";
+const SPOOL_DIRECTORY: &str = "./spool/delivery";
 
 /// What bounds one part.
 #[derive(Debug, Clone)]

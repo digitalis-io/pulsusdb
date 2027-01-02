@@ -13,7 +13,7 @@ is versioned independently — see `deploy/charts/pulsusdb/Chart.yaml` and
 ### Added
 
 - CostQL: a bill source and the manifests of its files are registered and listed under `/api/v1/cost/sources`, in databases built with `PULSUS_COST_RETENTION_MONTHS` and `PULSUS_COST_REVISION_RETENTION_DAYS` (issue #1043). See `docs/api.md` §11.
-- CostQL: a bill is sent as Parquet parts under `/api/v1/cost/sources/{source_id}/imports` and `/api/v1/cost/imports/{import_id}`, and each line is checked and stored; no query sees it yet (issue #1043). `PULSUS_COST_TENANT_PARTS` and `PULSUS_COST_SPOOL_BYTES` bound the parts under way. See `docs/api.md` §11.
+- CostQL: a bill is sent as Parquet parts under `/api/v1/cost/sources/{source_id}/imports` and `/api/v1/cost/imports/{import_id}`, and each line is checked and stored; no query sees it yet (issue #1043). `PULSUS_DELIVERY_TENANT_PARTS` and `PULSUS_DELIVERY_SPOOL_BYTES` bound the parts under way. See `docs/api.md` §11.
 - CostQL: a bill is committed with `POST /api/v1/cost/imports/{import_id}/commit` and then checked as a whole: its content hash, its control totals, its billing accounts and the FOCUS columns it has to have (issue #1043). A manifest can declare the `conditions` of FOCUS 1.5. See `docs/api.md` §11.
 - CostQL: a bill that passes its check is published and replaces the earlier bill of its scope; a later bill is never replaced by an earlier one (issue #1043). `POST /api/v1/cost/imports/{import_id}/replay` tries again where its lines did not reach every server. See `docs/api.md` §11.
 - A push made over OTLP/HTTP while ClickHouse is away is answered `503`, not `500`, so the OpenTelemetry Collector sends it again instead of dropping it (issue #1107). See `docs/api.md` §1.0.

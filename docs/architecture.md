@@ -225,7 +225,7 @@ Retention is the TTL each table is created with in `schema/schema.sql`. `PULSUS_
 **A bill arrives in parts.** Its create claims a row in `cost_imports`; each part then goes this way, never more than about a thousand lines in memory:
 
 ```text
-body ──► a file under ./spool/costql/, hashed on the way          no line in memory
+body ──► a file under ./spool/delivery/, hashed on the way        no line in memory
 file ──► 1,024 lines at a time: check, digest, sum, encode        one thread of its own
      ──► inserts of at most 16,384 lines or 32 MiB                sent 1 MiB at a time
      ──► after each insert, one row with its lines' digests

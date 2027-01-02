@@ -85,8 +85,8 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_PROFILE_LANDING_INSERTERS",
     "PULSUS_PROFILE_LANDING_MAX_ROWS",
     "PULSUS_PROFILE_MAX_BODY_BYTES",
-    "PULSUS_COST_TENANT_PARTS",
-    "PULSUS_COST_SPOOL_BYTES",
+    "PULSUS_DELIVERY_TENANT_PARTS",
+    "PULSUS_DELIVERY_SPOOL_BYTES",
     "PULSUS_LANDING_BATCH_MS",
     "PULSUS_METRICS_EXP_HISTOGRAM_MODE",
     "PULSUS_OTLP_TRANSLATION_STRATEGY",
@@ -480,11 +480,11 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(value) = read("PULSUS_PROFILE_MAX_BODY_BYTES") {
         cfg.writer.profile_max_body_bytes = parse_size("PULSUS_PROFILE_MAX_BODY_BYTES", &value)?;
     }
-    if let Some(value) = read("PULSUS_COST_TENANT_PARTS") {
-        cfg.writer.delivery_tenant_parts = parse_int("PULSUS_COST_TENANT_PARTS", &value)?;
+    if let Some(value) = read("PULSUS_DELIVERY_TENANT_PARTS") {
+        cfg.writer.delivery_tenant_parts = parse_int("PULSUS_DELIVERY_TENANT_PARTS", &value)?;
     }
-    if let Some(value) = read("PULSUS_COST_SPOOL_BYTES") {
-        cfg.writer.delivery_spool_bytes = parse_size("PULSUS_COST_SPOOL_BYTES", &value)?;
+    if let Some(value) = read("PULSUS_DELIVERY_SPOOL_BYTES") {
+        cfg.writer.delivery_spool_bytes = parse_size("PULSUS_DELIVERY_SPOOL_BYTES", &value)?;
     }
     if let Some(value) = read("PULSUS_LANDING_BATCH_MS") {
         cfg.writer.landing_batch_ms = parse_int("PULSUS_LANDING_BATCH_MS", &value)?;

@@ -2903,7 +2903,7 @@ Each fault has a `check`. `row_ordinal` is the line's number in the whole delive
 | `row_count` | another number of lines than this part has |
 | `too_large` | more than PulsusDB holds in memory: over 256 MiB at a time of the unfolded pages, dictionaries and footer of the file, which is then read no further; over 32 MiB of text on one line; or over 1,000 different values of `BillingCurrency` in the part, or one of over 1,000 bytes |
 
-This route has no request deadline, since a body may take longer than that to arrive. It answers `503` instead when no byte came for 60 s, when the body is not whole an hour after the request began, and when the part is not stored 110 s after its last byte. What the disk takes counts in both. After any `503` the same part may be sent again. `PULSUS_COST_TENANT_PARTS` and `PULSUS_COST_SPOOL_BYTES` ([configuration.md §5](configuration.md)) say how many parts may be under way.
+This route has no request deadline, since a body may take longer than that to arrive. It answers `503` instead when no byte came for 60 s, when the body is not whole an hour after the request began, and when the part is not stored 110 s after its last byte. What the disk takes counts in both. After any `503` the same part may be sent again. `PULSUS_DELIVERY_TENANT_PARTS` and `PULSUS_DELIVERY_SPOOL_BYTES` ([configuration.md §5](configuration.md)) say how many parts may be under way.
 
 ### 11.6 `POST /api/v1/cost/imports/{import_id}/commit`
 
