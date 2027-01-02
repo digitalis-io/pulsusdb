@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use pulsus_clickhouse::ChClient;
+use pulsus_clickhouse::{ChClient, ChConnConfig};
 use pulsus_costql::kind::CostQl;
 use pulsus_delivery::removal::{Amounts, RemovalError, remove_once};
 use pulsus_write::ingest::delivery::removing::{Times, spawn_removal};
@@ -381,6 +381,118 @@ async fn a_removal_that_breaks_off() {
     assert_eq!(rest.batches.len(), 1500);
     assert_eq!(old.left().await, of_tenants(&[("t1", &[1]), ("t2", &[1])]));
     totals().await;
+}
+
+/// A profile's settings that cut a read short or change it, each at its least,
+/// and whether a run with them ends with an error.
+const PROFILES: [(&str, bool); 15] = [
+    (
+        "max_rows_to_group_by = 1, group_by_overflow_mode = 'any'",
+        true,
+    ),
+    (
+        "max_rows_to_group_by = 1, group_by_overflow_mode = 'break'",
+        true,
+    ),
+    ("max_rows_in_set = 1, set_overflow_mode = 'break'", true),
+    ("max_rows_in_join = 1, join_overflow_mode = 'break'", true),
+    (
+        "max_rows_in_distinct = 1, distinct_overflow_mode = 'break'",
+        true,
+    ),
+    ("max_rows_to_read = 1, read_overflow_mode = 'break'", true),
+    (
+        "max_rows_to_read_leaf = 1, read_overflow_mode_leaf = 'break'",
+        true,
+    ),
+    ("max_rows_to_sort = 1, sort_overflow_mode = 'break'", true),
+    (
+        "max_rows_to_transfer = 1, transfer_overflow_mode = 'break'",
+        false,
+    ),
+    ("max_result_rows = 1, result_overflow_mode = 'break'", true),
+    ("limit = 1", false),
+    ("offset = 1", false),
+    ("join_use_nulls = 1", false),
+    ("skip_unavailable_shards = 1", false),
+    (
+        "max_parallel_replicas = 3, enable_parallel_replicas = 1",
+        false,
+    ),
+];
+
+/// T12: no profile makes a bill that counts look like an abandoned try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_profile_that_cuts_short() {
+    skip_unless_live!();
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_removal_it_cut"))
+        .await
+        .with_cost_tables()
+        .await;
+    let client = client(&database).await;
+    let tables = tables(&database);
+    let old = old_bills(&client, &database, NOON);
+    let stored = |number, began, rows| Stored {
+        tenant: "t1",
+        number,
+        began: days(began),
+        rows,
+        salt: 0,
+    };
+    for number in 1..=30 {
+        let counts = Rows::Bill {
+            epoch: number,
+            scope_key: number,
+            published: days(300.0),
+            import: Import {
+                created: days(300.0),
+                steps: &[],
+            },
+        };
+        old.put(&stored(number, 300.0, counts)).await;
+    }
+    let abandoned = stored(40, 2.0, Rows::None);
+    old.put(&abandoned).await;
+    let bills: Vec<u64> = (1..=30).collect();
+    let all: Vec<u64> = bills.iter().copied().chain([40]).collect();
+
+    let user = format!("{}_cut", database.name());
+    let mut wrong = Vec::new();
+    for (profile, is_error) in PROFILES {
+        let database = database.name();
+        for statement in [
+            format!("DROP USER IF EXISTS {user}"),
+            format!("CREATE USER {user} IDENTIFIED WITH no_password SETTINGS {profile}"),
+            format!("GRANT ALL ON {database}.* TO {user}"),
+            format!("GRANT SELECT ON system.* TO {user}"),
+        ] {
+            costql::run(&client, &statement).await;
+        }
+        let config = ChConnConfig {
+            user: user.clone(),
+            ..live_db::conn_config(database)
+        };
+        let cut = ChClient::new(config).await.expect("connect");
+        let run = remove_once::<CostQl>(&cut, &tables, NOON, Duration::ZERO, ALL).await;
+        wait_until_removed(&client, database).await;
+        let (named, left) = match &run {
+            Ok(removed) => (named(removed), &bills),
+            Err(_) => (by_name(&[("abandoned", &[40])]), &all),
+        };
+        let is_good = run.is_err() == is_error
+            && named == by_name(&[("abandoned", &[40])])
+            && old.left().await == of_tenants(&[("t1", left)]);
+        if !is_good {
+            wrong.push(format!("{profile}: {run:?}"));
+        }
+        truncate(&old, LINES).await;
+        for number in 1..=30 {
+            old.put_lines(&stored(number, 300.0, Rows::None), 1).await;
+        }
+        old.put(&abandoned).await;
+    }
+    costql::run(&client, &format!("DROP USER {user}")).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 const WILL_BE: &str = "old lines will be removed";

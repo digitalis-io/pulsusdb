@@ -15,7 +15,7 @@ mod costql_cluster;
 mod costql_removal;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_clickhouse::{ChClient, Idempotency};
@@ -156,6 +156,18 @@ impl Setting {
     }
 }
 
+/// How many lists of old batches the server of `client` has read to the end.
+async fn lists_read(client: &ChClient, database: &str) -> String {
+    run(client, "SYSTEM FLUSH LOGS query_log").await;
+    let sql = format!(
+        "SELECT toString(count()) AS s FROM system.query_log \
+         WHERE type = 'QueryFinish' AND is_initial_query AND event_date >= yesterday() \
+         AND position(query, '{database}.{PUBLICATIONS}') > 0 \
+         AND position(query, 'AS next_' || 'batches') > 0"
+    );
+    texts(client, &sql).await.concat()
+}
+
 /// T7.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_newest_bill_is_known_to_one() {
@@ -219,9 +231,15 @@ async fn the_newest_bill_is_known_to_one() {
     setting.copying(&[PUBLICATIONS], "START").await;
     setting.all_copied(&[PUBLICATIONS]).await;
     let five = Duration::from_secs(5);
+    let lists_before = lists_read(client_b, &setting.cluster.database).await;
     let run_at_b = remove_once::<CostQl>(client_b, &tables, now_ms(), five, ALL);
     let report = async {
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        let client = setting.cluster.client_of(&cluster.node_b, 0).await;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while lists_read(&client, &setting.cluster.database).await == lists_before {
+            assert!(Instant::now() < deadline, "no list was read");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let chosen_before = without_a.billed_up_to("t1", IN_NOVEMBER, 1).await;
         (chosen_before, setting.removals_sent().await)
     };
