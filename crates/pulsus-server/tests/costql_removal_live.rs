@@ -460,15 +460,15 @@ async fn a_server_removes_by_itself() {
     assert_eq!(logged(port_all, &without_tables, "all", None, three), "");
 
     // The loop itself. Stopped after the list, it sends nothing.
-    let spawned = async |every: u64, wait: u64| {
-        let client = costql_single::client(&database).await;
+    let another_client = || costql_single::client(&database);
+    let spawned = |client: ChClient, every: u64, wait: u64| {
         let times = Times {
             every: Duration::from_secs(every),
             wait: Duration::from_secs(wait),
         };
         spawn_removal::<CostQl>(client, tables.clone(), times)
     };
-    let stopped = spawned(60, 5).await;
+    let stopped = spawned(another_client().await, 60, 5);
     tokio::time::sleep(Duration::from_secs(2)).await;
     stopped.abort();
     assert!(stopped.await.is_err_and(|end| end.is_cancelled()));
@@ -485,7 +485,7 @@ async fn a_server_removes_by_itself() {
         salt: 0,
     };
     old.put(&due_later).await;
-    let running = spawned(1, 3).await;
+    let running = spawned(another_client().await, 1, 3);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(removals_sent(&client, &database).await, "0");
     let deadline = Instant::now() + Duration::from_secs(40);
@@ -507,7 +507,7 @@ async fn a_server_removes_by_itself() {
         salt: 0,
     };
     old.put(&abandoned(35)).await;
-    let running = spawned(1, 0).await;
+    let running = spawned(another_client().await, 1, 0);
     let deadline = Instant::now() + Duration::from_secs(20);
     while removals_sent(&client, &database).await != "3" {
         assert!(Instant::now() < deadline, "no third removal");
