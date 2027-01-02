@@ -410,6 +410,9 @@ impl CompareTable {
         let [first, second] = sides.each_ref().map(ArgumentSeries::compared);
         let mut met: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for (.., labels) in &first {
+            if pulsus_clickhouse::request_memory::stopped() {
+                break;
+            }
             for pair in labels.label_pairs() {
                 *met.entry(pair).or_default() += 1;
             }
@@ -419,6 +422,9 @@ impl CompareTable {
         // From here on a pair's number, no longer how many series have it.
         let mut numbers: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         for (label, value) in met.into_keys() {
+            if pulsus_clickhouse::request_memory::stopped() {
+                break;
+            }
             if labels.last().is_none_or(|last| **last != *label) {
                 labels.push(label.into());
             }
@@ -444,7 +450,13 @@ impl CompareTable {
                 },
             }
         };
-        let mut firsts: Vec<Row> = first.iter().map(|series| row(series, 1)).collect();
+        let mut firsts: Vec<Row> = Vec::with_capacity(first.len());
+        for series in &first {
+            if pulsus_clickhouse::request_memory::stopped() {
+                break;
+            }
+            firsts.push(row(series, 1));
+        }
         let seconds = second.iter();
         let leaves = if one_read {
             // Both are in the order of their IDs.
@@ -1058,6 +1070,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A request told to stop makes no more of a comparison's tables: each
+    /// of three series is asked for as its pairs are counted, as its pair is
+    /// numbered and as its row is made.
+    #[tokio::test]
+    async fn a_stopped_comparison_is_not_numbered() {
+        use crate::metrics::pair_table::{SideNumbering, SideRule};
+        use pulsus_clickhouse::request_memory::{Requests, scope};
+        use pulsus_model::Fingerprint;
+        let side = || {
+            let mut side = SideNumbering::new(SideRule::whole(), 0);
+            for (id, pod) in [(1, "a"), (2, "b"), (3, "c")] {
+                side.meet(Fingerprint::from_raw(id), [("pod", pod)].into_iter());
+            }
+            ArgumentSeries::Selector(side.finish())
+        };
+        for (asks, pairs, rows) in [(1, 0, 0), (4, 1, 0), (7, 3, 1), (9, 3, 3)] {
+            let request = Requests::default().enter("/q", "id");
+            request.stop_after(asks);
+            let table = async { CompareTable::of([side(), side()], false) };
+            let table = scope(request, table).await;
+            let made = (table.pairs.len(), table.leaves[0].len());
+            assert_eq!(made, (pairs, rows), "stopped after {asks}");
         }
     }
 

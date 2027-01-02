@@ -838,6 +838,14 @@ pub enum ReadMix {
     Unrouted,
 }
 
+/// The IDs of a list, in its order, and its labels by ID: moved, not copied.
+fn by_id(
+    pairs: Vec<(Fingerprint, LabelSet)>,
+) -> (Vec<Fingerprint>, HashMap<Fingerprint, LabelSet>) {
+    let ids = pairs.iter().map(|(id, _)| *id).collect();
+    (ids, pairs.into_iter().collect())
+}
+
 impl MetricsEngine {
     pub fn new(
         client: ChClient,
@@ -1680,6 +1688,7 @@ impl MetricsEngine {
         // Part 4: each shape-C node's recorded sides.
         let mut join_sides: Vec<PushSide> = Vec::new();
         for (selector_id, sel) in plan.selectors.iter().enumerate() {
+            request_memory::pause().await;
             let (lower_excl, upper_incl) = read_window(sel);
             let window = DataWindow {
                 start_ms: lower_excl,
@@ -1873,6 +1882,7 @@ impl MetricsEngine {
 
         // Issue #989 step 9b-5: from here the compiled query holds them.
         cq.nodes.hold(staged);
+        request_memory::pause().await;
 
         // Issues #548 and #914: what is about to be sent, and what its rows
         // decide: built once, only under explain, and it drives nothing.
@@ -2326,8 +2336,7 @@ impl MetricsEngine {
     ) -> SelectorFetchPlan {
         match naming {
             Naming::Listed(pairs) => {
-                let labels_by_fp: HashMap<Fingerprint, LabelSet> = pairs.iter().cloned().collect();
-                let fps: Vec<Fingerprint> = pairs.into_iter().map(|(fp, _)| fp).collect();
+                let (fps, labels_by_fp) = by_id(pairs);
                 // #835 addendum: one paired statement over the whole
                 // list, today's chunks only past the text limit.
                 let sqls = listed_statements(
@@ -4982,6 +4991,9 @@ fn numbered_series(wanted: Wanted<'_>, naming: &Naming, looked: Option<Numbered>
         };
         let mut series = wanted.numbering(pairs.len());
         for (id, labels) in pairs {
+            if request_memory::stopped() {
+                break;
+            }
             series.meet("", *id, labels.iter());
         }
         series.finish()
@@ -4994,6 +5006,9 @@ fn numbered_groups(wanted: Wanted<'_>, groups: &super::labels::MetricGroups) -> 
     let mut series = wanted.numbering(groups.series_len());
     for group in groups.groups() {
         for (id, labels) in &group.series {
+            if request_memory::stopped() {
+                break;
+            }
             series.meet(&group.metric_name, *id, labels.iter());
         }
     }
@@ -7276,6 +7291,53 @@ mod tests {
         #[allow(dead_code)]
         fn read_is_send(engine: &MetricsEngine, cq: &mut CompiledQuery<'_>, budget: &SampleBudget) {
             assert_send(engine.read_selectors(cq, budget, None));
+        }
+    }
+
+    /// A list's labels are moved into the map a read names its series by.
+    #[test]
+    fn a_lists_labels_are_moved_not_copied() {
+        let text = |labels: &LabelSet| labels.iter().next().expect("a label").1.as_ptr();
+        let listed: Vec<(Fingerprint, LabelSet)> = [(7, "a"), (3, "b")]
+            .map(|(id, pod)| {
+                let labels = [("pod".to_string(), pod.to_string())];
+                (
+                    Fingerprint::from_raw(id),
+                    LabelSet::from_normalized(labels).0,
+                )
+            })
+            .into();
+        let before: Vec<_> = listed.iter().map(|(id, one)| (*id, text(one))).collect();
+        let (ids, labels) = by_id(listed);
+        let after: Vec<_> = ids.iter().map(|id| (*id, text(&labels[id]))).collect();
+        assert_eq!(after, before);
+    }
+
+    /// A request told to stop numbers no more of a node's series.
+    #[tokio::test]
+    async fn a_stopped_node_numbers_no_more_series() {
+        let row = |id| crate::metrics::rows::SeriesRow {
+            fingerprint: Fingerprint::from_raw(id),
+            metric_name: "m".to_string(),
+            labels: format!(r#"{{"pod":"{id}"}}"#),
+        };
+        let groups = crate::metrics::labels::MetricGroups::of([1, 2, 3].map(row).into());
+        let listed = Naming::Listed(groups.groups()[0].series.clone());
+        let shape = crate::metrics::grouped::LeafShape::for_test(None, Some("m"));
+        let wanted = Wanted::Group(&shape);
+        for asks in [0, 1, 3] {
+            let numbered = async |by_list: bool| {
+                let request = request_memory::Requests::default().enter("/q", "id");
+                request.stop_after(asks);
+                let numbered = async {
+                    match by_list {
+                        true => numbered_series(wanted, &listed, None),
+                        false => numbered_groups(wanted, &groups),
+                    }
+                };
+                request_memory::scope(request, numbered).await.len() as u64
+            };
+            assert_eq!([numbered(true).await, numbered(false).await], [asks; 2]);
         }
     }
 
