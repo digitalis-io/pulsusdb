@@ -943,16 +943,19 @@ async fn s26_a_server_that_hangs_is_removed_and_comes_back() {
             .expect("kill runs");
         assert!(sent.success(), "kill {name}");
     };
-    let held = |state: &str| {
-        rig.a()
-            .metric("pulsus_cluster_members", &[("state", state)])
-    };
+    let held =
+        |server: &Server, state: &str| server.metric("pulsus_cluster_members", &[("state", state)]);
     let first = now_ms();
     load_thirds(&rig, first);
     served(&rig, S1_QUERY, first).await;
     signal("-STOP");
     declined(&rig, S1_QUERY, first, "peers", Some(1)).await;
-    wait_for("C's removal", || held("left") == 1);
+    // A and B can each remove C, one up to a second or so after the other,
+    // and the later time counts. The query below reads back to exactly
+    // `removed` plus 60 s, so `removed` is taken once both have.
+    wait_for("C's removal", || {
+        held(rig.a(), "left") == 1 && held(rig.server(1), "left") == 1
+    });
     let removed = now_ms();
     declined(&rig, S1_QUERY, first, "incomplete", Some(1)).await;
     wait_until(removed + WAIT_MS);
@@ -961,7 +964,7 @@ async fn s26_a_server_that_hangs_is_removed_and_comes_back() {
     served(&rig, S1_QUERY, at_ms).await;
     signal("-CONT");
     wait_for("C's return", || {
-        held("active") == 3
+        held(rig.a(), "active") == 3
             && try_http(rig.server(2).port, "GET", "/ready", &[], b"").map(|got| got.status)
                 == Some(200)
     });

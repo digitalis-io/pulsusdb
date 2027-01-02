@@ -24,12 +24,14 @@ pub struct Candidate<'a> {
 }
 
 /// Whether a bill may take the place of `active`, the newest that its scope
-/// has. `newest_version` is the source's newest manifest.
+/// has. `newest_version` is the source's newest manifest as far as the read
+/// shows, and that of `active` is known to be there too.
 pub fn may_publish(
     newest_version: Option<u64>,
     active: Option<&Publication>,
     import: &Candidate<'_>,
 ) -> Result<(), Quarantine> {
+    let newest_version = newest_version.max(active.map(|active| active.mapping_version));
     if newest_version.is_some_and(|newest| import.mapping_version < newest) {
         return Err(Quarantine::StaleSequence);
     }
@@ -147,7 +149,7 @@ pub enum Next {
 /// every publication of the bill's scope, the newest first, and the source's
 /// newest manifest. `now` is in Unix milliseconds.
 pub fn next(
-    newest: Option<&NewestEpoch>,
+    newest: &NewestEpoch,
     scope: &[Publication],
     newest_version: Option<u64>,
     bill: &ReadyBill<'_>,
@@ -170,11 +172,11 @@ pub fn next(
     if let Err(why) = may_publish(newest_version, active, &candidate) {
         return Next::Refused(why);
     }
-    let before = active.map_or(Dates::NONE, |active| active.dates);
-    let dates = bill.dates.widened(before);
+    let before = scope.iter().map(|publication| publication.dates);
+    let dates = before.fold(bill.dates, Dates::widened);
     Next::Claim(Box::new(PublicationRow {
         tenant_id: bill.tenant.to_owned(),
-        epoch: newest.map_or(0, |newest| newest.epoch) + 1,
+        epoch: newest.epoch + 1,
         source_id: bill.source_id.to_owned(),
         dataset: delivery.dataset.clone(),
         scope: delivery.scope.clone(),
@@ -190,7 +192,7 @@ pub fn next(
         billed_from: dates.billed_from,
         billed_until: dates.billed_until,
         arrived_at: bill.created_at,
-        published_at: newest.map_or(now, |newest| now.max(newest.newest_published_at)),
+        published_at: now.max(newest.newest_published_at),
         claim_id,
     }))
 }
@@ -215,6 +217,7 @@ mod tests {
             epoch,
             identity: identity.to_owned(),
             attempt: 1,
+            mapping_version: 1,
             sequence: sequence.to_vec(),
             arrived_at: 1_000,
             dates,
@@ -249,6 +252,18 @@ mod tests {
         ] {
             let found = may(newest, Some(&active), version, sequence, 2_000, LATER);
             assert_eq!(found, answer, "{sequence:?} of {version}, newest {newest}");
+        }
+        // A bill under manifest 2 counts, and the read of the manifests does
+        // not show that one yet.
+        let under_two = Publication {
+            mapping_version: 2,
+            ..publication(11, ACTIVE, &[2], Dates::NONE)
+        };
+        for (version, sequence, answer) in
+            [(1, &[9, 9, 9][..], Err(StaleSequence)), (2, &[3], Ok(()))]
+        {
+            let found = may(1, Some(&under_two), version, sequence, 2_000, LATER);
+            assert_eq!(found, answer, "{sequence:?} of {version} after one of 2");
         }
         assert_eq!(may(1, None, 1, &[0, 0, 0], 2_000, LATER), Ok(()));
         assert_eq!(
@@ -317,9 +332,8 @@ mod tests {
             dates,
         };
         let eleven = NewestEpoch::confirmed(11, NOW - 1);
-        let next_to = |scope: &[Publication], dates| {
-            next(Some(&eleven), scope, Some(1), &bill(dates), NOW, 77)
-        };
+        let next_to =
+            |scope: &[Publication], dates| next(&eleven, scope, Some(1), &bill(dates), NOW, 77);
 
         let row = claimed(next_to(&[], of_november()));
         assert_eq!(
@@ -348,10 +362,11 @@ mod tests {
         );
 
         // The tenant's first; and after one whose server's clock is ahead.
-        let first = claimed(next(None, &[], Some(1), &bill(of_november()), NOW, 77));
+        let none = NewestEpoch::confirmed(0, 0);
+        let first = claimed(next(&none, &[], Some(1), &bill(of_november()), NOW, 77));
         assert_eq!((first.epoch, first.published_at), (1, NOW));
         let ahead = NewestEpoch::confirmed(11, NOW + 5);
-        let after = next(Some(&ahead), &[], Some(1), &bill(of_november()), NOW, 77);
+        let after = next(&ahead, &[], Some(1), &bill(of_november()), NOW, 77);
         assert_eq!(claimed(after).published_at, NOW + 5);
 
         // Its own publication, the newest of the scope and not.
@@ -369,7 +384,7 @@ mod tests {
             Next::Refused(Quarantine::StaleSequence)
         );
         assert_eq!(
-            next(Some(&eleven), &[], Some(2), &bill(of_november()), NOW, 77),
+            next(&eleven, &[], Some(2), &bill(of_november()), NOW, 77),
             Next::Refused(Quarantine::StaleSequence)
         );
 
@@ -393,6 +408,12 @@ mod tests {
         assert_eq!(both, expected);
         assert_eq!(after(both, Dates::NONE), expected);
         assert_eq!(after(Dates::NONE, of_november()), of_november());
+        // The newest does not cover the one before it, which it did not know.
+        let scope = [
+            publication(14, ACTIVE, &[1, 5], first_days),
+            publication(12, EARLIER, &[1, 4], of_november()),
+        ];
+        assert_eq!(held(claimed(next_to(&scope, first_days))), expected);
     }
 
     /// T3.

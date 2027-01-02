@@ -342,6 +342,7 @@ mod tests {
             epoch: 11,
             identity: identity.to_owned(),
             attempt: 1,
+            mapping_version: 1,
             sequence: sequence.to_vec(),
             arrived_at: 1,
             dates: Dates::NONE,

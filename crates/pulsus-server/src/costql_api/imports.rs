@@ -92,9 +92,7 @@ pub(super) async fn commit(
             CommitImport::Stands => break,
         }
     }
-    imports
-        .read_scope_if_needed(&mut attempt, &delivery)
-        .await?;
+    imports.read_scope_if_shown(&mut attempt, &delivery).await?;
     let view = imports.shown(&checks, id, attempt, delivery, held.unwrap_or_default());
     Ok((StatusCode::ACCEPTED, Json(view)).into_response())
 }
@@ -111,9 +109,10 @@ pub(super) async fn replay(
     };
     let (id, mut attempt) = imports.named(caller.path("import_id")).await?;
     let delivery = stored_delivery(&attempt)?;
-    imports
-        .read_scope_if_needed(&mut attempt, &delivery)
-        .await?;
+    // What its own rows refuse waits for no publication.
+    if attempt.depends_on_scope(&delivery) {
+        imports.read_scope_if_shown(&mut attempt, &delivery).await?;
+    }
     match replay_import(&id, &attempt)? {
         ReplayImport::Claim { step } => {
             let step = (step, REPLAYED);
@@ -320,16 +319,17 @@ impl Imports {
     ) -> Result<Vec<Publication>, CostError> {
         let Storage { client, tables } = &self.storage;
         let scope_key = delivery.scope_key(source_id);
-        Ok(scope_publications(client, tables, &self.tenant, scope_key).await?)
+        Ok(scope_publications(client, tables, &self.tenant, scope_key, &[]).await?)
     }
 
-    /// Reads what else it takes to tell the state of `attempt`.
-    async fn read_scope_if_needed(
+    /// Reads the publications of its scope, unless `attempt` has them or is
+    /// shown without them.
+    async fn read_scope_if_shown(
         &self,
         attempt: &mut Attempt,
         delivery: &Delivery,
     ) -> Result<(), CostError> {
-        if attempt.publications.is_none() && attempt.depends_on_scope(delivery) {
+        if attempt.publications.is_none() && attempt.is_shown_with_scope(delivery) {
             let scope = self.scope(&attempt.import.source_id, delivery).await?;
             attempt.publications = Some(scope);
         }
@@ -359,7 +359,7 @@ impl Imports {
         mut attempt: Attempt,
     ) -> Result<ImportView, CostError> {
         let delivery = stored_delivery(&attempt)?;
-        self.read_scope_if_needed(&mut attempt, &delivery).await?;
+        self.read_scope_if_shown(&mut attempt, &delivery).await?;
         let parts = self.parts(&id, &attempt, &delivery).await?;
         Ok(self.shown(checks, id, attempt, delivery, parts))
     }

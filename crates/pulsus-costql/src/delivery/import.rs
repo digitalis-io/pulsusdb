@@ -64,7 +64,7 @@ pub enum ImportState {
     Validated,
     /// The check found a fault.
     FailedChecks,
-    /// Its lines did not reach every server in time.
+    /// Its lines were not found on every server in time.
     FailedLoad,
     /// Nobody committed it in time.
     Expired,
@@ -317,11 +317,16 @@ impl Attempt {
         self.steps.iter().any(|step| step.number == CHECK_STEP)
     }
 
-    /// Whether only the publications of its scope tell how it stands.
+    /// Whether only the publications of its scope tell its state.
     pub fn depends_on_scope(&self, delivery: &Delivery) -> bool {
         let is_good = |step: &Step| step.number == CHECK_STEP && step.outcome == VALIDATED;
-        delivery.validates.is_none()
-            && (!self.import.quarantine_reason.is_empty() || self.steps.iter().any(is_good))
+        delivery.validates.is_none() && self.steps.iter().any(is_good)
+    }
+
+    /// Whether it is shown with the publications of its scope: also where
+    /// its state is known without them.
+    pub fn is_shown_with_scope(&self, delivery: &Delivery) -> bool {
+        !self.import.quarantine_reason.is_empty() || self.depends_on_scope(delivery)
     }
 
     /// Whether its lines have been waited for too long at `now`, in Unix
@@ -418,6 +423,7 @@ mod tests {
             epoch,
             identity: identity.to_owned(),
             attempt: 1,
+            mapping_version: 1,
             sequence: sequence.to_vec(),
             arrived_at: 1,
             dates: Dates::NONE,

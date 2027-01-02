@@ -81,32 +81,34 @@ LEFT JOIN (SELECT source_id, arraySort(groupArray(mapping_version)) AS mapping_v
 ORDER BY source_id
 
 -- stmt: newest_imports
-WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
+WITH newest AS (SELECT source_id, max((created_at, identity, attempt)) AS place
                 FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id)
 SELECT source_id, place, quarantine_reason, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
 FROM (SELECT source_id, identity, attempt, (any(created_at), identity, attempt) AS place, any(quarantine_reason) AS quarantine_reason,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
-      WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+      WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)
       GROUP BY source_id, identity, attempt) AS imports
 LEFT JOIN (SELECT identity, attempt, arraySort(groupArray((step_number, outcome))) AS steps, max(claims) AS steps_claims, min(holders) AS steps_holders
            FROM (SELECT identity, attempt, step_number, any(outcome) AS outcome, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
                  FROM {all_servers:cost_import_steps}
-                 WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)
+                 WHERE tenant_id = {tenant:String} AND (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)
                  GROUP BY identity, attempt, step_number)
            GROUP BY identity, attempt) AS step_rows
     USING (identity, attempt)
 ORDER BY source_id
 
 -- stmt: newest_epoch
-SELECT epoch, any(published_at) AS newest_published_at, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
-FROM {all_servers:cost_publications}
-WHERE tenant_id = {tenant:String}
-  AND epoch = (SELECT epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} ORDER BY epoch DESC LIMIT 1)
-GROUP BY epoch
+SELECT max(newest) AS epoch, max(latest) AS newest_published_at, arrayReverseSort(groupUniqArrayArray(of_scope)) AS scope_epochs,
+       toUInt64(multiIf(epoch = 0, 0, max(held) > epoch, 2, 1)) AS claims, countEqual(groupArray(held), epoch) AS holders, {servers} AS servers
+FROM (SELECT hostName() AS host, max(epoch) AS newest, max(published_at) AS latest, count() AS held,
+             groupArrayIf(epoch, scope_key = {scope_key:UInt128}) AS of_scope
+      FROM {all_servers:cost_publications}
+      WHERE tenant_id = {tenant:String}
+      GROUP BY host)
 
 -- stmt: scope_publications
-SELECT epoch, any((identity, attempt, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
+SELECT epoch, any((identity, attempt, mapping_version, sequence, arrived_at, charged_from, charged_until, billed_from, billed_until)) AS publication,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:cost_publications}
 WHERE tenant_id = {tenant:String} AND scope_key = {scope_key:UInt128}
@@ -141,18 +143,21 @@ GROUP BY shard
 ORDER BY shard
 
 -- stmt: source_publications
-WITH newest AS (SELECT argMax((identity, attempt), (created_at, identity, attempt)) AS newest_key
+WITH newest AS (SELECT source_id, max((created_at, identity, attempt)) AS place
                 FROM {all_servers:cost_imports} WHERE tenant_id = {tenant:String} AND NOT validate_only GROUP BY source_id),
      last AS (SELECT max(epoch) AS last_epoch FROM {all_servers:cost_publications} WHERE tenant_id = {tenant:String} GROUP BY source_id)
-SELECT source_id, max(published) AS last_publication_at, anyIf(import, is_newest) AS published_import,
-       max(claims) AS publication_claims, min(holders) AS publication_holders, {servers} AS servers
-FROM (SELECT source_id, epoch, any(published_at) AS published, any((identity, attempt)) AS import, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
-             max((identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest)) AS is_newest
-      FROM {all_servers:cost_publications}
-      WHERE tenant_id = {tenant:String}
-        AND (epoch GLOBAL IN (SELECT last_epoch FROM last) OR (identity, attempt) GLOBAL IN (SELECT newest_key.1, newest_key.2 FROM newest))
-      GROUP BY source_id, epoch)
-GROUP BY source_id
+SELECT source_id, last_epoch, last_publication_at, place, published_epoch, published_import, publication_claims, publication_holders, {servers} AS servers
+FROM (SELECT source_id, max(epoch) AS last_epoch, max(published) AS last_publication_at,
+             maxIf(epoch, is_newest) AS published_epoch, anyIf(import, is_newest) AS published_import,
+             max(claims) AS publication_claims, min(holders) AS publication_holders
+      FROM (SELECT source_id, epoch, any(published_at) AS published, any((identity, attempt)) AS import, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders,
+                   max((identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest)) AS is_newest
+            FROM {all_servers:cost_publications}
+            WHERE tenant_id = {tenant:String}
+              AND (epoch GLOBAL IN (SELECT last_epoch FROM last) OR (identity, attempt) GLOBAL IN (SELECT place.2, place.3 FROM newest))
+            GROUP BY source_id, epoch)
+      GROUP BY source_id) AS publications
+LEFT JOIN newest USING (source_id)
 ORDER BY source_id
 
 -- stmt: published_batches

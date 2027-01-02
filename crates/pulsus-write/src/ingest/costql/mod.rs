@@ -14,6 +14,8 @@ pub mod checking;
 pub mod places;
 mod publishing;
 pub mod receive;
+#[cfg(test)]
+mod scripted;
 mod spool;
 mod store;
 
