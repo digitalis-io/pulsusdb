@@ -36,7 +36,8 @@ pub fn check_version(version: &str) -> Result<(), SchemaError> {
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct VersionRow {
-    v: String,
+    #[serde(rename = "v")]
+    version: String,
 }
 
 /// Fetches the connected server's `version()` string.
@@ -50,7 +51,7 @@ pub async fn server_version(client: &ChClient) -> Result<String, SchemaError> {
         .query_stream::<VersionRow>("SELECT version() AS v", &QuerySettings::new())
         .await?;
     match stream.next().await {
-        Some(Ok(row)) => Ok(row.v),
+        Some(Ok(row)) => Ok(row.version),
         Some(Err(e)) => Err(e.into()),
         None => Err(SchemaError::Version(
             "empty result from SELECT version()".to_string(),
@@ -155,27 +156,27 @@ pub async fn schema_retention(
 ) -> Result<SchemaRetention, SchemaError> {
     let db_lit = db.replace('\'', "''");
     let defined = match cluster {
-        Some(c) => {
-            let c_lit = c.replace('\'', "''");
-            let n = read_names(
+        Some(cluster) => {
+            let c_lit = cluster.replace('\'', "''");
+            let hosts = read_names(
                 client,
                 &format!(
                     "SELECT toString(count()) AS name FROM system.clusters WHERE cluster = '{c_lit}'"
                 ),
             )
             .await?;
-            let n: usize = n.first().and_then(|v| v.parse().ok()).unwrap_or(0);
-            (n > 0).then_some((c_lit, n))
+            let hosts: usize = hosts.first().and_then(|v| v.parse().ok()).unwrap_or(0);
+            (hosts > 0).then_some((c_lit, hosts))
         }
         None => None,
     };
     let (sql, hosts) = match defined {
-        Some((c_lit, n)) => (
+        Some((c_lit, hosts)) => (
             format!(
                 "SELECT hostName() AS host, comment FROM clusterAllReplicas('{c_lit}', system.databases) \
                  WHERE name = '{db_lit}' SETTINGS skip_unavailable_shards = 1"
             ),
-            n,
+            hosts,
         ),
         None => (
             format!(
@@ -488,11 +489,11 @@ mod tests {
     /// refused. Each refusal below differs from the agreed case by one host.
     #[test]
     fn every_host_must_state_the_same_valid_retention() {
-        let h = |n: &str, c: &str| (n.to_string(), c.to_string());
+        let host = |name: &str, comment: &str| (name.to_string(), comment.to_string());
         let ok = vec![
-            h("b", "retention_days=4"),
-            h("a", "retention_days=4"),
-            h("c", "retention_days=4"),
+            host("b", "retention_days=4"),
+            host("a", "retention_days=4"),
+            host("c", "retention_days=4"),
         ];
         assert_eq!(decide_retention(3, ok.clone()), SchemaRetention::Agreed(4));
         assert_eq!(decide_retention(3, vec![]), SchemaRetention::Absent);
@@ -506,9 +507,9 @@ mod tests {
             refused(
                 3,
                 vec![
-                    h("a", "retention_days=4"),
-                    h("b", "retention_days=5"),
-                    h("c", "retention_days=4")
+                    host("a", "retention_days=4"),
+                    host("b", "retention_days=5"),
+                    host("c", "retention_days=4")
                 ]
             ),
             "one host differs"
@@ -516,7 +517,7 @@ mod tests {
         assert!(
             refused(
                 3,
-                vec![h("a", "retention_days=4"), h("b", "retention_days=4")]
+                vec![host("a", "retention_days=4"), host("b", "retention_days=4")]
             ),
             "one host missing"
         );
@@ -524,31 +525,31 @@ mod tests {
             refused(
                 3,
                 vec![
-                    h("a", "retention_days=4"),
-                    h("b", ""),
-                    h("c", "retention_days=4")
+                    host("a", "retention_days=4"),
+                    host("b", ""),
+                    host("c", "retention_days=4")
                 ]
             ),
             "one host blank"
         );
         assert!(
-            refused(3, vec![h("a", ""), h("b", ""), h("c", "")]),
+            refused(3, vec![host("a", ""), host("b", ""), host("c", "")]),
             "all agree on nothing"
         );
         assert!(
-            refused(1, vec![h("a", "retention_days=07")]),
+            refused(1, vec![host("a", "retention_days=07")]),
             "one host, invalid"
         );
         assert_eq!(
-            decide_retention(1, vec![h("a", "retention_days=9")]),
+            decide_retention(1, vec![host("a", "retention_days=9")]),
             SchemaRetention::Agreed(9)
         );
-        match decide_retention(3, vec![h("c", "x"), h("a", "retention_days=4")]) {
+        match decide_retention(3, vec![host("c", "x"), host("a", "retention_days=4")]) {
             SchemaRetention::Refused { hosts, answered } => {
                 assert_eq!(hosts, 3);
                 assert_eq!(
                     answered,
-                    vec![h("a", "retention_days=4"), h("c", "x")],
+                    vec![host("a", "retention_days=4"), host("c", "x")],
                     "sorted by host"
                 );
             }
@@ -1036,10 +1037,10 @@ mod tests {
         // 26.8.21.10 is the floor 26.11 replaced: 26.8 to 26.10 return wrong
         // values from wide parts when a read skips granules. 26.3.29.7 is
         // the floor before it (issue #624, part 3d).
-        for v in ["26.10.2.103", "26.8.21.10", "26.3.29.7"] {
-            let err = check_version(v).unwrap_err();
-            assert!(matches!(err, SchemaError::UnsupportedVersion { .. }), "{v}");
-            assert!(err.to_string().contains(v), "{v}");
+        for version in ["26.10.2.103", "26.8.21.10", "26.3.29.7"] {
+            let err = check_version(version).unwrap_err();
+            assert!(matches!(err, SchemaError::UnsupportedVersion { .. }), "{version}");
+            assert!(err.to_string().contains(version), "{version}");
         }
     }
 
