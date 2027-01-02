@@ -51,12 +51,29 @@ pub struct Stored<'a> {
     /// When its try began.
     pub began: i64,
     pub rows: Rows<'a>,
+    /// What makes its ID another one, so that its lines lie where a test
+    /// wants them.
+    pub salt: u64,
 }
+
+/// A table about deliveries, and a row that a batch has there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Publication,
+    Create,
+    Part,
+    Steps,
+}
+
+const EVERY_ROW: [Row; 4] = [Row::Publication, Row::Create, Row::Part, Row::Steps];
 
 /// A batch of its try's time and of its number.
 pub fn batch_of(present: i64, stored: &Stored<'_>) -> Uuid {
     let began_at = (present - stored.began) as u64;
-    (began_at << 16 | 0x7000, 0b10 << 62 | stored.number)
+    (
+        began_at << 16 | 0x7000,
+        0b10 << 62 | stored.salt << 48 | stored.number,
+    )
 }
 
 /// The rows of batches, as one server is given them.
@@ -69,26 +86,50 @@ pub struct OldBills<'a> {
 }
 
 impl OldBills<'_> {
+    /// A line of it, and its rows.
     pub async fn put(&self, stored: &Stored<'_>) {
         self.put_lines(stored, 1).await;
-        let import = match stored.rows {
+        self.put_rows(stored).await;
+    }
+
+    pub async fn put_rows(&self, stored: &Stored<'_>) {
+        for row in EVERY_ROW {
+            self.put_row(stored, row).await;
+        }
+    }
+
+    /// Its rows but this one.
+    pub async fn put_rows_without(&self, stored: &Stored<'_>, lacking: Row) {
+        for row in EVERY_ROW.into_iter().filter(|row| *row != lacking) {
+            self.put_row(stored, row).await;
+        }
+    }
+
+    /// The row it has in one table, if it has any.
+    pub async fn put_row(&self, stored: &Stored<'_>, row: Row) {
+        let (bill, import) = match stored.rows {
             Rows::None => return,
-            Rows::Import(import) => import,
+            Rows::Import(import) => (None, import),
             Rows::Bill {
                 epoch,
                 scope_key,
                 published,
                 import,
-            } => {
-                self.put_publication(stored, epoch, scope_key, published)
-                    .await;
-                import
-            }
+            } => (Some((epoch, scope_key, published)), import),
         };
-        self.put_create(stored, import.created).await;
-        self.put_part(stored).await;
-        for (number, step) in (1..).zip(import.steps) {
-            self.put_step(stored, number, *step).await;
+        match (row, bill) {
+            (Row::Publication, None) => {}
+            (Row::Publication, Some((epoch, scope_key, published))) => {
+                self.put_publication(&[*stored], epoch, scope_key, published)
+                    .await;
+            }
+            (Row::Create, _) => self.put_create(stored, import.created).await,
+            (Row::Part, _) => self.put_part(stored).await,
+            (Row::Steps, _) => {
+                for (number, step) in (1..).zip(import.steps) {
+                    self.put_step(stored, number, *step).await;
+                }
+            }
         }
     }
 
@@ -115,7 +156,7 @@ impl OldBills<'_> {
         let columns = "(tenant_id, source_id, batch_id, row_ordinal, BillingCurrency, BilledCost, \
                        ChargePeriodStart, BillingPeriodStart)";
         let values = format!(
-            "{columns} SELECT '{}', 'gcp-main', {}, number + 1, 'GBP', 1, \
+            "{columns} SETTINGS distributed_foreground_insert = 1 SELECT '{}', 'gcp-main', {}, number + 1, 'GBP', 1, \
              toDateTime('2026-11-15 10:00:00', 'UTC'), toDateTime('2026-11-01 00:00:00', 'UTC') \
              FROM numbers({count})",
             stored.tenant,
@@ -124,20 +165,23 @@ impl OldBills<'_> {
         self.insert(self.lines, &values).await;
     }
 
-    async fn put_publication(
+    /// The publication of a bill that has these batches.
+    pub async fn put_publication(
         &self,
-        stored: &Stored<'_>,
+        batches: &[Stored<'_>],
         epoch: u64,
         scope_key: u64,
         published: i64,
     ) {
-        let (tenant, number) = (stored.tenant, stored.number);
-        let (batch, published) = (self.batch(stored), self.at(published));
+        let (tenant, number) = (batches[0].tenant, batches[0].number);
+        let published = self.at(published);
+        let batches: Vec<String> = batches.iter().map(|stored| self.batch(stored)).collect();
+        let batches = batches.join(", ");
         let november = "toDateTime('2026-11-01 00:00:00', 'UTC'), \
                         toDateTime('2026-12-01 00:00:00', 'UTC')";
         let values = format!(
             "SELECT '{tenant}', {epoch}, 'gcp-main', 'CostAndUsage', ['{scope_key}'], {scope_key}, \
-             [{epoch}], 1, '{number}', 1, [{batch}], 1, {november}, {november}, {published}, \
+             [{epoch}], 1, '{number}', 1, [{batches}], 1, {november}, {november}, {published}, \
              {published}, generateUUIDv4()::UInt128"
         );
         self.insert("cost_publications", &values).await;
@@ -279,6 +323,7 @@ const fn of(tenant: &'static str, number: u64, rows: Rows<'static>) -> Stored<'s
         // Were a batch judged by its own time alone, it would go.
         began: LONG_STORED,
         rows,
+        salt: 0,
     }
 }
 
@@ -288,6 +333,7 @@ const fn in_no_row(tenant: &'static str, number: u64, began: f64) -> Stored<'sta
         number,
         began: days(began),
         rows: Rows::None,
+        salt: 0,
     }
 }
 

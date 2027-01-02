@@ -184,6 +184,7 @@ async fn a_day_that_is_not_over() {
                 number: number + at,
                 began,
                 rows,
+                salt: 0,
             };
             let long_ago = days(300.0);
             let uncommitted = Import {
@@ -223,6 +224,7 @@ async fn a_day_that_is_not_over() {
         number,
         began: days(300.0),
         rows,
+        salt: 0,
     };
     old.put(&stored(60, bill(1, 1, days(300.0)))).await;
     old.put(&stored(61, bill(2, 1, days(90.0)))).await;
@@ -325,6 +327,7 @@ async fn a_removal_that_breaks_off() {
     let old = old_bills(&client, &database, NOON);
     let newest = |tenant| Stored {
         tenant,
+        salt: 0,
         number: 1,
         began: days(300.0),
         rows: Rows::Bill {
@@ -479,6 +482,7 @@ async fn a_server_removes_by_itself() {
         number: 34,
         began: days(1.0) - 20_000 - (now_ms() - old.present),
         rows: Rows::None,
+        salt: 0,
     };
     old.put(&due_later).await;
     let running = spawned(1, 3).await;
@@ -500,6 +504,7 @@ async fn a_server_removes_by_itself() {
         number,
         began: days(2.0),
         rows: Rows::None,
+        salt: 0,
     };
     old.put(&abandoned(35)).await;
     let running = spawned(1, 0).await;
@@ -558,6 +563,7 @@ async fn the_kept_days_of_the_database() {
                     number,
                     began,
                     rows,
+                    salt: 0,
                 };
                 old.put(&bill).await;
             }
