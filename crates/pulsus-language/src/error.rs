@@ -7,6 +7,7 @@ pub enum Code {
     SourceUnavailable,
     InvalidContext,
     UnknownCostName,
+    UnknownCarbonName,
     UnknownDimension,
     FunctionNotAvailable,
     CurrencyMismatch,
@@ -34,6 +35,7 @@ impl Code {
             Code::SourceUnavailable => ("SOURCE_UNAVAILABLE", 503, "unavailable"),
             Code::InvalidContext => ("INVALID_CONTEXT", 400, "bad_data"),
             Code::UnknownCostName => ("UNKNOWN_COST_NAME", 400, "bad_data"),
+            Code::UnknownCarbonName => ("UNKNOWN_CARBON_NAME", 400, "bad_data"),
             Code::UnknownDimension => ("UNKNOWN_DIMENSION", 400, "bad_data"),
             Code::FunctionNotAvailable => ("FUNCTION_NOT_AVAILABLE", 400, "bad_data"),
             Code::CurrencyMismatch => ("CURRENCY_MISMATCH", 422, "execution"),
@@ -106,6 +108,12 @@ mod tests {
             ),
             (Code::InvalidContext, "INVALID_CONTEXT", 400, "bad_data"),
             (Code::UnknownCostName, "UNKNOWN_COST_NAME", 400, "bad_data"),
+            (
+                Code::UnknownCarbonName,
+                "UNKNOWN_CARBON_NAME",
+                400,
+                "bad_data",
+            ),
             (Code::UnknownDimension, "UNKNOWN_DIMENSION", 400, "bad_data"),
             (
                 Code::FunctionNotAvailable,

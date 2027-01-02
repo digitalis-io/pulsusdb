@@ -3,12 +3,16 @@
 use std::collections::BTreeMap;
 
 use clickhouse::Row;
-use pulsus_language::error::{Code, LanguageError};
+use pulsus_delivery::errors::UNKNOWN_TABLE;
+use pulsus_delivery::kind::DataKind;
+use pulsus_language::answer::Series;
+use pulsus_language::error::{Code, LanguageError, is_not_readable};
 use serde::{Deserialize, Serialize};
 
 use super::month::{Month, text_of};
 use super::question::{Chosen, WithoutFigure};
 use super::registry::{BASIS, Column, KIND, MONTHS, REPORTED_GROSS};
+use crate::kind::CarbonQl;
 
 /// Without a basis: what there is to know of all rows.
 const EVERY_ROW: &str = "";
@@ -19,7 +23,7 @@ const NOT_STATED: &str = crate::amounts::NOT_STATED;
 #[derive(Debug, Clone, Default, PartialEq, Row, Serialize, Deserialize)]
 pub struct FigureRow {
     /// 0: a series; 1: all of the basis.
-    pub whole: u8,
+    pub whole: u64,
     pub basis: String,
     pub labels: Vec<String>,
     pub total_kg: String,
@@ -45,14 +49,6 @@ pub struct FigureRow {
     pub rows_stored: u64,
     pub deliveries: u64,
     pub spend_providers: Vec<String>,
-}
-
-/// One series of an answer.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Series {
-    /// In the order of their names.
-    pub labels: Vec<(String, String)>,
-    pub kilograms: String,
 }
 
 /// Figures of which none is missing.
@@ -105,8 +101,9 @@ impl Figures {
         self.wholes.iter().map(of_basis).collect()
     }
 
-    /// The series, by `columns`, in the order of their labels.
-    pub fn series(&self, columns: &[&Column]) -> Vec<Series> {
+    /// The series, by `columns`, in the order of their labels, each with its
+    /// kilograms at the time `at_ms`.
+    pub fn series(&self, columns: &[&Column], at_ms: i64) -> Vec<Series> {
         let of_part = |row: &FigureRow| {
             let own = [
                 (BASIS, row.basis.clone()),
@@ -121,17 +118,32 @@ impl Figures {
             labels.sort_unstable();
             Series {
                 labels,
-                kilograms: row.total_kg.clone(),
+                points: vec![(at_ms, row.total_kg.clone())],
             }
         };
         let mut series: Vec<Series> = self.parts.iter().map(of_part).collect();
-        series.sort_unstable();
+        series.sort_unstable_by(|one, other| one.labels.cmp(&other.labels));
         series
     }
 }
 
 pub(super) fn months_of(numbers: &[u32]) -> Vec<Month> {
     numbers.iter().copied().map(Month::numbered).collect()
+}
+
+/// The database has no carbon tables.
+pub fn not_built() -> LanguageError {
+    let text = format!("this database was built without {}", CarbonQl::NAME);
+    LanguageError::new(Code::SourceUnavailable, text)
+}
+
+/// What an error of ClickHouse means for either statement; `None` for one
+/// that every query is answered alike.
+pub fn refusal(code: i32) -> Option<LanguageError> {
+    match code {
+        UNKNOWN_TABLE => Some(not_built()),
+        _ => is_not_readable(code).then(not_readable),
+    }
 }
 
 /// A server that answered lacks a row, or none of a shard answered.
@@ -195,7 +207,7 @@ mod tests {
         }
 
         let figures = Figures::checked(rows(Some(every_row(9, 9, 2))), &chosen, 3);
-        let series = figures.expect("whole").series(&[&PROVIDER]);
+        let series = figures.expect("whole").series(&[&PROVIDER], 5);
         let shown: Vec<String> = series
             .iter()
             .map(|one| {
@@ -204,16 +216,16 @@ mod tests {
                     .iter()
                     .map(|(name, value)| format!("{name}={value}"));
                 let labels = labels.collect::<Vec<_>>().join(" ");
-                format!("{labels} {}", one.kilograms)
+                format!("{labels} {:?}", one.points)
             })
             .collect();
         let kind = "kind=reported_gross months=2026-11";
         assert_eq!(
             shown,
             [
-                format!("basis=location {kind} provider=aws 0"),
-                format!("basis=location {kind} provider=gcp {digits}"),
-                format!("basis=market {kind} provider=azure -1.4"),
+                format!("basis=location {kind} provider=aws [(5, \"0\")]"),
+                format!("basis=location {kind} provider=gcp [(5, \"{digits}\")]"),
+                format!("basis=market {kind} provider=azure [(5, \"-1.4\")]"),
             ]
         );
     }

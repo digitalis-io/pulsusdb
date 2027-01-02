@@ -176,7 +176,8 @@ impl Server {
 
     /// The same, its log lines written to `log`.
     pub fn spawn_logging_to(port: u16, env: &[(&str, &str)], log: Stdio) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_pulsusdb"))
+        let program = option_env!("CARGO_BIN_EXE_pulsusdb");
+        let child = Command::new(program.expect("the tests in `tests/` have it"))
             .env("PULSUS_HOST", "127.0.0.1")
             .env("PULSUS_PORT", port.to_string())
             .envs(env.iter().copied())

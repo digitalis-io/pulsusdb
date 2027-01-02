@@ -633,7 +633,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::query::Answer;
+    use crate::query::Said;
     use crate::query::question::SourceRow;
     use crate::query::registry::{BILLING_ACCOUNT, PROVIDER, USAGE_MONTH};
     use crate::query::testing::{BOTH_BASES, figures, part, question, source, times, whole};
@@ -687,7 +687,7 @@ mod tests {
             part(&[], "location", "420", &NOVEMBER),
             part(&[], "market", "147", &NOVEMBER),
         ];
-        let answer = Answer::of(&question, &figures(rows), &[]);
+        let answer = Said::of(&question, &figures(rows), &[]);
         assert_eq!(
             answer.warnings,
             [
@@ -716,7 +716,7 @@ mod tests {
         };
         let figures = figures(vec![whole("location", "1420", &held), market]);
         assert_eq!(
-            Answer::of(&question, &figures, &[]).warnings,
+            Said::of(&question, &figures, &[]).warnings,
             [
                 "2026-12: not yet published",
                 "location: without 3 accounts: 1 never published on this basis (azure Z-1), 1 \
@@ -874,7 +874,7 @@ mod tests {
                 "the range holds most of no month: the clouds report whole months",
             ),
         ] {
-            let answer = Answer::without_value(reason);
+            let answer = Said::without_value(reason);
             assert_eq!(answer.warnings, [text]);
             assert!(
                 answer
@@ -937,7 +937,7 @@ mod tests {
             source("q", BOTH_BASES, 10).with("Q", &[202_607, 202_608], BOTH_BASES),
         ];
         let question = question(&times("2026-07-01", "2026-10-01", NOW), &rows);
-        let answer = Answer::of(&question, &figures(Vec::new()), &[]);
+        let answer = Said::of(&question, &figures(Vec::new()), &[]);
         let text = "location, market: without 2 accounts: 1 not known for 2026-08 (p P), 1 not \
                     known for 2026-09 (q Q)";
         assert_eq!(answer.warnings, [text]);
@@ -975,6 +975,6 @@ mod tests {
             ..whole(basis, "10", &NOVEMBER)
         };
         let figures = figures(vec![of_basis("location"), of_basis("market")]);
-        assert_eq!(Answer::of(&question, &figures, &[]).warnings, [""; 0]);
+        assert_eq!(Said::of(&question, &figures, &[]).warnings, [""; 0]);
     }
 }

@@ -2064,6 +2064,7 @@ dependencies = [
  "pulsus-delivery",
  "pulsus-language",
  "pulsus-model",
+ "pulsus-promql",
  "pulsus-re2",
  "serde",
  "serde_json",

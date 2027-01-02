@@ -375,7 +375,13 @@ mod tests {
             let server = StubServer::start(Mode::Code(code));
             let engine = engine_over(&server).await;
             let asked = three(&Reading::new(&engine, None), |_| Ok(0)).await;
-            let found = matches!(asked, Err(ReadError::Language(_)));
+            let found = match &asked {
+                Err(ReadError::Language(_)) => true,
+                Err(ReadError::Clickhouse(ChError::Server { code: own, .. })) if *own == code => {
+                    false
+                }
+                _ => panic!("{code}: {asked:?}"),
+            };
             assert_eq!(found, is_refusal, "{code}: {asked:?}");
         }
     }

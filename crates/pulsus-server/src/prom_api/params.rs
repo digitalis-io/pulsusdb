@@ -124,11 +124,22 @@ pub(crate) enum ParamError {
     InvalidTenant,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`now_ms`] is on this thread; `None` reads the clock.
+    pub(super) static FIXED_NOW_MS: std::cell::Cell<Option<i64>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Unix milliseconds, right now. Matches `logs_api::params::now_ns`'s own
 /// `std::time::SystemTime`-based convention, at millisecond rather than
 /// nanosecond resolution (metrics timestamps are millisecond-precision
 /// throughout `pulsus-read::metrics`/`pulsus-promql`).
 pub(crate) fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(fixed) = FIXED_NOW_MS.with(std::cell::Cell::get) {
+        return fixed;
+    }
     let dur = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

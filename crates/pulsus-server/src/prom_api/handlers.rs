@@ -1221,6 +1221,9 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(super) use tests::test_state;
+
+#[cfg(test)]
 mod tests {
     /// Issue #917: the server deadline set at entry is the expiry, however
     /// late the handler computes it; a shorter `timeout` runs from now.
@@ -1311,7 +1314,7 @@ mod tests {
     use crate::app::BuildInfo;
     use crate::ingest::{MetricWriterSink, TraceWriterSink, WriterSink};
 
-    fn test_state() -> AppState {
+    pub(in crate::prom_api) fn test_state() -> AppState {
         AppState {
             pool: Arc::new(RwLock::new(None)),
             retention_days: std::sync::Arc::new(std::sync::OnceLock::from(7)),

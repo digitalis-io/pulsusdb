@@ -134,7 +134,13 @@ mod tests {
         ] {
             assert_eq!(prefix_of(&query), Some("costql:"), "{query}");
         }
+        let carbon = "sum_over_time(carbonql:emissions[1d])";
+        for query in [carbon.to_owned(), format!("up + {carbon}")] {
+            assert_eq!(prefix_of(&query), Some("carbonql:"), "{query}");
+        }
         for query in [
+            "emissions",
+            "x_carbonql:emissions",
             "up",
             "{__name__=~\"costql:.*\"}",
             "1 + 1",

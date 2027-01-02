@@ -141,15 +141,17 @@ impl Times {
 /// The month's number, the epoch and the bases of a delivery.
 type DeliveredMonth = (u32, u64, Vec<String>);
 
+/// The provider, the account, its first month, the bases of all its deliveries
+/// that count, and those of the months asked for.
+type PublishedBy = (String, String, u32, Vec<String>, Vec<DeliveredMonth>);
+
 /// A source as `deliveries_found` gives it.
 #[derive(Debug, Clone, PartialEq, Row, Serialize, Deserialize)]
 pub struct SourceRow {
     pub source_id: String,
     /// The newest.
     pub manifest: String,
-    /// The provider, the account, its first month, the bases of all its
-    /// deliveries that count, and those of the months asked for.
-    pub published: Vec<(String, String, u32, Vec<String>, Vec<DeliveredMonth>)>,
+    pub published: Vec<PublishedBy>,
     /// The account and the month of each import that was begun; 0 for a month
     /// that was not asked for.
     pub begun: Vec<(String, u32)>,
@@ -553,7 +555,7 @@ mod tests {
     use pulsus_model::MatchOp;
 
     use super::*;
-    use crate::query::Answer;
+    use crate::query::Said;
     use crate::query::figures::Figures;
     use crate::query::month::text_of;
     use crate::query::notes::period_read;
@@ -872,7 +874,7 @@ mod tests {
         let last_30_days = || times("2026-11-10", "2026-12-10", "2026-12-10");
         let shown = |rows: &[SourceRow]| {
             let question = question(&last_30_days(), rows);
-            let answer = Answer::of(&question, &Figures::default(), &[]);
+            let answer = Said::of(&question, &Figures::default(), &[]);
             (period(&question).0[0].clone(), answer.warnings)
         };
         let gcp = || source("gcp", BOTH_BASES, 21);
@@ -886,6 +888,21 @@ mod tests {
             (
                 "location: 2026-11".to_owned(),
                 vec![november_alone.to_owned()]
+            )
+        );
+        // So does one that has delivered before, and began November.
+        let begun = aws()
+            .with("P", &[202_610], BOTH_BASES)
+            .beginning("P", 202_611);
+        assert_eq!(
+            shown(&[of_november.clone(), begun]),
+            (
+                "location: 2026-11".to_owned(),
+                vec![
+                    "location, market: without 1 account: published, not captured: delivery \
+                     unfinished for 2026-11 (aws P)"
+                        .to_owned()
+                ]
             )
         );
         // One that has delivered does, until its day is over.
@@ -912,7 +929,7 @@ mod tests {
             .with("G", &[202_610], BOTH_BASES)
             .with("G", &[202_611], &["location"]);
         let range = times("2026-11-01", "2026-12-01", NOW);
-        let answer = Answer::of(&question(&range, &[dropped]), &Figures::default(), &[]);
+        let answer = Said::of(&question(&range, &[dropped]), &Figures::default(), &[]);
         assert_eq!(
             answer.warnings,
             ["market: without 1 account: no total on this basis for 2026-11 (gcp G)"]
@@ -927,7 +944,7 @@ mod tests {
         let aws = source("aws", BOTH_BASES, 21).with("P-1", &[202_611], BOTH_BASES);
         let warnings = |rows: &[SourceRow], of: &[(&str, MatchOp, &str)]| {
             let question = Question::new(&range, &filters(of), rows).expect("a question");
-            Answer::of(&question, &Figures::default(), &[]).warnings
+            Said::of(&question, &Figures::default(), &[]).warnings
         };
         let told = ["nothing delivered yet: oci-main"];
         assert_eq!(warnings(&[oci()], &[]), told);
