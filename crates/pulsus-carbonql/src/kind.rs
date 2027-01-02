@@ -13,7 +13,7 @@ use pulsus_delivery::kind::{DataKind, ExpectedPart, SourceManifest, SourceRegist
 use pulsus_delivery::log::Event;
 use pulsus_delivery::part::{LineSink, PartRead, SinkError};
 use pulsus_delivery::publish::{Contender, Epoch, KeptOut, Ready};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::encode::{ROWS_TABLE, row_columns};
 use crate::log;
@@ -103,11 +103,15 @@ impl DataKind for CarbonQl {
 
     /// The content hash alone does not tell two months without rows apart.
     fn same_delivery(held: &Delivery<CarbonQl>, sent: &Delivery<CarbonQl>) -> bool {
-        held.scope == sent.scope && held.sequence == sent.sequence
+        held.scope == sent.scope
+            && held.sequence == sent.sequence
+            && Self::identifies(&held.own) == Self::identifies(&sent.own)
     }
 
-    fn identifies(_: &EmissionTerms) -> &str {
-        CarbonQl::LANGUAGE
+    /// With the text of the method version: `17` and `v17` are one in the
+    /// sequence, and the rows have the one that was sent.
+    fn identifies(own: &EmissionTerms) -> Value {
+        json!([CarbonQl::LANGUAGE, own.method_version])
     }
 
     /// The provider, and then the fields of the rows' key.

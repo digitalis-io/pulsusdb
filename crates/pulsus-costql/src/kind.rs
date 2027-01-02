@@ -12,7 +12,7 @@ use pulsus_delivery::kind::{DataKind, ExpectedPart, SourceManifest, SourceRegist
 use pulsus_delivery::log::Event;
 use pulsus_delivery::part::{LineSink, PartRead, SinkError};
 use pulsus_delivery::publish::{Contender, Epoch, KeptOut, Ready};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::bill::{self, BillTerms, ShownSums};
 use crate::part::encode::{LINE_TABLE, line_columns};
@@ -107,8 +107,8 @@ impl DataKind for CostQl {
         true
     }
 
-    fn identifies(own: &BillTerms) -> &str {
-        &own.dataset
+    fn identifies(own: &BillTerms) -> Value {
+        json!(own.dataset)
     }
 
     /// The billing accounts whose lines the source may send.
