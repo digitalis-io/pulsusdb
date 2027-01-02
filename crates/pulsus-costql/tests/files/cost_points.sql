@@ -1,4 +1,5 @@
-SELECT labels, groupArray((point, if(missing = 0, toString(amount), NULL))) AS points
+WITH point >= {reported_from_other:UInt32} AND point < {reported_until_other:UInt32} AS is_reported
+SELECT labels, groupArrayIf((point, assumeNotNull(toString(amount))), missing = 0 AND is_reported) AS points, minOrNullIf(point, missing > 0 AND is_reported) AS first_lacking
 FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount, sum(part_missing) AS missing
       FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms
             SELECT [ifNull(ServiceProviderName, ''), ifNull(BillingCurrency, ''), ifNull(BillingCurrency, '')] AS labels,

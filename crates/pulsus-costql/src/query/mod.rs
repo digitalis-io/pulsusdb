@@ -649,6 +649,36 @@ mod tests {
         );
     }
 
+    /// The windows are then those of the whole scope, whether no line was
+    /// found or none with the amount.
+    #[test]
+    fn an_answer_without_a_point() {
+        let by_account = "sum by (billing_account) (sum_over_time(costql:list[84h]))";
+        let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
+        let of_a = [complete("x", "A", "P", [day(1, 0), day(32, 8)])];
+        let windows = r#""windows":[{"t":1796299200,"from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]"#;
+        let without_rows = asked(by_account, noon, 9).compiled(&of_a);
+        let without_rows = without_rows.expect("it reads").answer(None);
+        assert!(
+            without_rows.facts.contains(windows),
+            "{}",
+            without_rows.facts
+        );
+        assert_eq!(unknown(&without_rows), []);
+
+        let lacking = asked(by_account, noon, 9).compiled(&of_a);
+        let mut lacking = lacking.expect("it reads");
+        assert_eq!(
+            take(&mut lacking, &["A", "GBP", "GBP"], &[(0, "null")]),
+            Ok(0)
+        );
+        let lacking = lacking.answer(None);
+        assert_eq!(lacking.series, []);
+        assert!(lacking.facts.contains(windows), "{}", lacking.facts);
+        let entry = ("A".to_owned(), 33, "basis_unavailable".to_owned());
+        assert_eq!(unknown(&lacking), [entry]);
+    }
+
     /// What speaks of single series is that of the series that stay.
     #[test]
     fn a_limit_on_the_series() {

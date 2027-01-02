@@ -305,6 +305,8 @@ mod tests {
             ("step", "1"),
             ("last", "0"),
             ("range", "2592000000"),
+            ("reported_from_other", "0"),
+            ("reported_until_other", "1"),
             ("series_limit", "10001"),
         ];
         assert_eq!(texts(&plain.parameters), parameters);
@@ -351,8 +353,8 @@ mod tests {
             let with_line = until.replace('\n', &format!("\n              AND {line}\n"));
             assert_eq!(filtered.sql, planned.replace(until, &with_line), "{line}");
             let of_filter = texts(&filtered.parameters);
-            assert_eq!(of_filter[..10], parameters);
-            assert_eq!(of_filter[10..], [("match_0", sent)], "{line}");
+            assert_eq!(of_filter[..12], parameters);
+            assert_eq!(of_filter[12..], [("match_0", sent)], "{line}");
         }
         let filtered = of_november(r#"{region="a", zone!="b"}"#, &single);
         assert!(filtered.sql.contains(&format!(
@@ -360,7 +362,7 @@ mod tests {
              AND ifNull(AvailabilityZone, '') != {{match_1:String}}\n"
         )));
         assert_eq!(
-            texts(&filtered.parameters)[10..],
+            texts(&filtered.parameters)[12..],
             [("match_0", "a"), ("match_1", "b")]
         );
     }
@@ -488,6 +490,8 @@ mod tests {
                 ("step", "1"),
                 ("last", "0"),
                 ("range", "302400000"),
+                ("reported_from_other", "0"),
+                ("reported_until_other", "1"),
                 ("until_keys_0", "['A','C']"),
                 ("until_values_0", "[1796198400,1796299200]"),
                 ("until_other", "1796169600"),
@@ -531,6 +535,51 @@ mod tests {
                 ("from_other", "1795996800"),
             ]
         );
+    }
+
+    /// A chart whose windows overlap shows the whole ones alone, which each
+    /// account has up to its own cutoff.
+    #[test]
+    fn the_windows_that_are_reported() {
+        let hour = DAY / 24;
+        let chart = Times::chart(DECEMBER, DECEMBER + 5 * DAY, 4 * hour);
+        let of_range = |range: &str| {
+            let query = format!("sum by (billing_account) (sum_over_time(costql:list[{range}]))");
+            costs(&query, chart, &single(), &four_sources())
+        };
+        let reported = |statement: &Statement| -> (String, Vec<(String, String)>) {
+            let first_line = statement.sql.lines().next().unwrap_or_default();
+            let parameters = statement.parameters.iter();
+            let of_windows = parameters.filter(|(name, _)| name.starts_with("reported"));
+            (first_line.to_owned(), of_windows.cloned().collect())
+        };
+        let owned = |sent: &[(&str, &str)]| -> Vec<(String, String)> {
+            let sent = sent.iter();
+            sent.map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        // A is complete to 2 December 08:00, B to 00:00, C's count as they
+        // came.
+        let until = "transform(labels[1], {reported_until_keys_0:Array(String)}, \
+                     {reported_until_values_0:Array(UInt32)}, {reported_until_other:UInt32})";
+        assert_eq!(
+            reported(&of_range("2d")),
+            (
+                format!(
+                    "WITH point >= {{reported_from_other:UInt32}} AND point < {until} AS is_reported"
+                ),
+                owned(&[
+                    ("reported_from_other", "0"),
+                    ("reported_until_keys_0", "['A','C']"),
+                    ("reported_until_values_0", "[9,31]"),
+                    ("reported_until_other", "7"),
+                ])
+            )
+        );
+        // Where they do not overlap, one that is not whole is shown in part.
+        let apart = of_range("4h");
+        let all = owned(&[("reported_from_other", "0"), ("reported_until_other", "31")]);
+        assert_eq!(reported(&apart).1, all);
     }
 
     /// T9: both sides by pairs, of the starts' two lists one empty, and a
