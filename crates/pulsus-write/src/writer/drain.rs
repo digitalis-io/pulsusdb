@@ -305,8 +305,8 @@ impl DrainBoundary {
         }
         let background = self.take_background();
         for task in background {
-            if let Err(e) = task.await {
-                warn!(error = %e, "a metrics landing task panicked during shutdown");
+            if let Err(error) = task.await {
+                warn!(error = %error, "a metrics landing task panicked during shutdown");
             }
         }
         // Taken until empty rather than once: no pass is outstanding and none
@@ -318,8 +318,8 @@ impl DrainBoundary {
                 return;
             }
             for task in settlements {
-                if let Err(e) = task.await {
-                    warn!(error = %e, "a metrics landing settlement panicked during shutdown");
+                if let Err(error) = task.await {
+                    warn!(error = %error, "a metrics landing settlement panicked during shutdown");
                 }
             }
         }

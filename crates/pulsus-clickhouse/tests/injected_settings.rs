@@ -330,11 +330,11 @@ async fn every_injected_setting_is_live_and_not_obsolete() {
     let expected: BTreeSet<&str> = INJECTED_SETTINGS
         .iter()
         .copied()
-        .filter(|k| !HTTP_INTERFACE_PARAMS.contains(k))
+        .filter(|key| !HTTP_INTERFACE_PARAMS.contains(key))
         .collect();
     let quoted = expected
         .iter()
-        .map(|k| format!("'{k}'"))
+        .map(|key| format!("'{key}'"))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -357,7 +357,7 @@ async fn every_injected_setting_is_live_and_not_obsolete() {
 
     let missing: Vec<_> = expected
         .iter()
-        .filter(|k| !seen.contains(**k))
+        .filter(|key| !seen.contains(**key))
         .copied()
         .collect();
     assert!(
@@ -376,7 +376,7 @@ async fn every_injected_setting_is_live_and_not_obsolete() {
     // rather than settings we forgot to check.
     let quoted_exempt = HTTP_INTERFACE_PARAMS
         .iter()
-        .map(|k| format!("'{k}'"))
+        .map(|key| format!("'{key}'"))
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
@@ -436,7 +436,7 @@ async fn every_answer_family_member_is_pinned_or_exempt() {
         while let Some(row) = stream.next().await {
             let name = row.expect("decode system.settings row").name;
             let pinned = ANSWER_PIN_NAMES.contains(&name.as_str());
-            let exempt = family.exempt.iter().any(|(e, _)| *e == name);
+            let exempt = family.exempt.iter().any(|(setting, _)| *setting == name);
             if !pinned && !exempt {
                 unnamed.push((name.clone(), family.name));
             }
@@ -455,9 +455,9 @@ async fn every_answer_family_member_is_pinned_or_exempt() {
         .chain(
             ANSWER_FAMILIES
                 .iter()
-                .flat_map(|f| f.exempt.iter().map(|(e, _)| *e)),
+                .flat_map(|family| family.exempt.iter().map(|(setting, _)| *setting)),
         )
-        .filter(|n| !listed.contains(*n))
+        .filter(|name| !listed.contains(*name))
         .collect();
     assert!(
         named.is_empty(),

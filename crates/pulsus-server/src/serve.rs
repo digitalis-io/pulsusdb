@@ -187,7 +187,7 @@ pub async fn run(config: Config) -> ExitCode {
     // startup, as the API's does.
     let drained: pulsus_recent::peer::Drained = {
         let slot = Arc::clone(&metric_writer_slot);
-        Arc::new(move || slot.get().is_none_or(|w| w.queued_bytes() == 0))
+        Arc::new(move || slot.get().is_none_or(|writer| writer.queued_bytes() == 0))
     };
     let (peers, membership_tasks) = match start_membership(
         &config,
@@ -500,7 +500,7 @@ fn peer_config(config: &Config, roots: Option<rustls::RootCertStore>) -> PeerCon
             .peers
             .iter()
             .filter_map(|e| e.split_once('='))
-            .map(|(n, a)| (n.to_string(), a.to_string()))
+            .map(|(name, address)| (name.to_string(), address.to_string()))
             .collect(),
         tls,
         concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")"),
@@ -601,7 +601,7 @@ pub(crate) async fn start_membership_on(
         label_cache,
     );
     let listener = match listener {
-        Some(l) => crate::peer_api::serve_on(l, tls, state),
+        Some(listener) => crate::peer_api::serve_on(listener, tls, state),
         None => crate::peer_api::bind_and_serve(&peer_listen(config), tls, state).await?,
     };
     Ok(Some((
@@ -619,8 +619,8 @@ fn peer_listen(config: &Config) -> String {
             .peers
             .iter()
             .filter_map(|e| e.split_once('='))
-            .find(|(n, _)| *n == me)
-            .map(|(_, a)| a.to_string())
+            .find(|(name, _)| *name == me)
+            .map(|(_, address)| address.to_string())
             .unwrap_or_default()
     })
 }
@@ -687,8 +687,8 @@ enum StartupError {
 impl From<NameCheckError> for StartupError {
     fn from(err: NameCheckError) -> Self {
         match err {
-            NameCheckError::Connect(e) => StartupError::Bootstrap(e),
-            NameCheckError::Statement(e) => StartupError::Schema(e),
+            NameCheckError::Connect(error) => StartupError::Bootstrap(error),
+            NameCheckError::Statement(error) => StartupError::Schema(error),
             NameCheckError::Missing(names) => StartupError::MissingServerNames(names),
             NameCheckError::SchemaAbsent(db) => StartupError::SchemaAbsent(db),
             NameCheckError::RetentionAbsent { db, comment } => {
@@ -800,10 +800,10 @@ fn spawn_reconnect_loop(
                         )
                         .with_consistency(consistency_from(&config))
                         {
-                            Ok(c) => Arc::new(c),
-                            Err(e) => {
+                            Ok(client) => Arc::new(client),
+                            Err(error) => {
                                 tracing::error!(
-                                    error = %e,
+                                    error = %error,
                                     "invalid clickhouse consistency config"
                                 );
                                 return;
@@ -907,9 +907,9 @@ fn spawn_reconnect_loop(
                                 ),
                                 None => cache,
                             }),
-                            Err(e) => {
+                            Err(error) => {
                                 tracing::error!(
-                                    error = %e,
+                                    error = %error,
                                     "invalid clickhouse consistency config"
                                 );
                                 return;
@@ -976,9 +976,9 @@ fn spawn_reconnect_loop(
                                 );
                                 let _ = rollup_levels_tx.send(levels_handle);
                             }
-                            Err(e) => {
+                            Err(error) => {
                                 tracing::error!(
-                                    error = %e,
+                                    error = %error,
                                     "invalid clickhouse consistency config"
                                 );
                                 return;
@@ -1115,7 +1115,7 @@ async fn startup_checks(
             .with_consistency(consistency_from(config))
             {
                 Ok(client) => client,
-                Err(e) => return Attempt::failed_to_start(NameCheckError::Connect(e)),
+                Err(error) => return Attempt::failed_to_start(NameCheckError::Connect(error)),
             };
             let result = async {
                 // Issue #603: FIRST — no name is sent before it is known to
@@ -1631,7 +1631,9 @@ mod tests {
         }
 
         fn code_and_message(status: &Option<tonic::Status>) -> Option<(Code, String)> {
-            status.as_ref().map(|s| (s.code(), s.message().to_string()))
+            status
+                .as_ref()
+                .map(|status| (status.code(), status.message().to_string()))
         }
 
         /// One log record timed now, body `x`.
@@ -1678,12 +1680,12 @@ mod tests {
             );
             let details = status
                 .as_ref()
-                .map(|s| RpcStatus::decode(s.details()).expect("a google.rpc.Status"));
+                .map(|status| RpcStatus::decode(status.details()).expect("a google.rpc.Status"));
             assert_eq!(
-                details.map(|d| d
+                details.map(|status| status
                     .details
                     .into_iter()
-                    .map(|a| a.type_url)
+                    .map(|detail| detail.type_url)
                     .collect::<Vec<_>>()),
                 Some(vec![RETRY_INFO.to_string()])
             );
@@ -1780,7 +1782,7 @@ mod tests {
 
             let status = status_of(client.export(one_log_record())).await;
             assert_eq!(
-                status.as_ref().map(|s| s.code()),
+                status.as_ref().map(|status| status.code()),
                 Some(Code::Unauthenticated),
                 "{status:?}"
             );
@@ -1791,7 +1793,7 @@ mod tests {
                 .insert("authorization", "Basic dTpw".parse().expect("ASCII"));
             let status = status_of(client.export(request)).await;
             assert_eq!(
-                status.as_ref().map(|s| s.code()),
+                status.as_ref().map(|status| status.code()),
                 Some(Code::ResourceExhausted),
                 "{status:?}"
             );
@@ -1832,7 +1834,7 @@ mod tests {
                 loop {
                     match tls.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => response.extend_from_slice(&buf[..n]),
+                        Ok(length) => response.extend_from_slice(&buf[..length]),
                     }
                 }
             })

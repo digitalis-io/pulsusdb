@@ -465,7 +465,7 @@ static PUSH_TARGETS: std::sync::Mutex<Vec<(u16, String)>> = std::sync::Mutex::ne
 /// Records that the server on `port` writes to `db`.
 pub fn register_push_target(port: u16, db: &str) {
     let mut targets = PUSH_TARGETS.lock().expect("the push-target registry");
-    targets.retain(|(p, _)| *p != port);
+    targets.retain(|(held, _)| *held != port);
     targets.push((port, db.to_string()));
 }
 
@@ -506,7 +506,7 @@ pub const SETTLE_LOG_COMMENT: &str = "pulsus-test-settle";
 pub fn settle_pushed_spans(port: u16, keys: &[(Vec<u8>, Vec<u8>)], ctx: &str) {
     let mut pairs: Vec<String> = keys
         .iter()
-        .map(|(t, s)| format!("('{}', '{}')", hex_upper(t), hex_upper(s)))
+        .map(|(trace, span)| format!("('{}', '{}')", hex_upper(trace), hex_upper(span)))
         .collect();
     pairs.sort_unstable();
     pairs.dedup();
@@ -517,8 +517,8 @@ pub fn settle_pushed_spans(port: u16, keys: &[(Vec<u8>, Vec<u8>)], ctx: &str) {
         .lock()
         .expect("the push-target registry")
         .iter()
-        .find(|(p, _)| *p == port)
-        .map(|(_, d)| d.clone())
+        .find(|(held, _)| *held == port)
+        .map(|(_, held)| held.clone())
         .unwrap_or_else(|| panic!("{ctx}: no database registered for port {port}"));
     let want = pairs.len() as u64;
     // `<pairs in spans>,<landing inserts running>`.
@@ -554,7 +554,9 @@ pub fn settle_pushed_spans(port: u16, keys: &[(Vec<u8>, Vec<u8>)], ctx: &str) {
                         .unwrap_or_default();
                     let (got, running) = answer
                         .split_once(',')
-                        .and_then(|(g, r)| Some((g.parse::<u64>().ok()?, r.parse::<u64>().ok()?)))
+                        .and_then(|(got, running)| {
+                            Some((got.parse::<u64>().ok()?, running.parse::<u64>().ok()?))
+                        })
                         .unwrap_or((0, 0));
                     if got >= want && running == 0 {
                         return;
