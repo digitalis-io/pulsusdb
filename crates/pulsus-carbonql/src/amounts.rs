@@ -304,7 +304,8 @@ impl Publishes {
     }
 
     /// The amounts with the totals they are part of, and the differences.
-    /// `None` when a number grows too large.
+    /// Without a stated basis they are part of none. `None` when a number grows
+    /// too large.
     fn in_totals(&self, sent: &[Amount]) -> Option<(Vec<StoredAmount>, Differences)> {
         let (totals, scopes): (Vec<&Amount>, Vec<&Amount>) =
             sent.iter().partition(|amount| amount.scope == TOTAL);
@@ -318,7 +319,9 @@ impl Publishes {
         let mut rests = Vec::new();
         let mut differences = Vec::new();
         let is_direct = sent.iter().all(|amount| amount.basis == NOT_APPLICABLE);
-        for basis in &self.bases {
+        let bases = self.bases.iter().map(|basis| (basis.as_str(), true));
+        for (basis, is_stated) in bases.chain([(NOT_STATED, false)]) {
+            let total_on = || is_stated.then(|| basis.to_owned());
             let covering = || scopes.iter().filter(|amount| amount.covers(basis));
             let sum = covering().try_fold(0, |sum: Kilograms, amount| {
                 sum.checked_add(amount.kilograms)
@@ -330,7 +333,7 @@ impl Publishes {
             if is_whole {
                 for (amount, stored) in scopes.iter().zip(&mut stored) {
                     if amount.covers(basis) {
-                        stored.total_on.push(basis.clone());
+                        stored.total_on.extend(total_on());
                     }
                 }
             }
@@ -341,22 +344,15 @@ impl Publishes {
                 .filter(|rest| fits(*rest))?;
             match has_all {
                 true if rest == 0 => {}
-                true => differences.push((basis.clone(), rest)),
+                true => differences.push((basis.to_owned(), rest)),
                 false => rests.push(StoredAmount {
                     scope: NOT_SPLIT,
-                    basis: basis.clone(),
+                    basis: basis.to_owned(),
                     kilograms: rest,
-                    total_on: vec![basis.clone()],
+                    total_on: total_on().into_iter().collect(),
                 }),
             }
         }
-        let not_stated = totals.iter().filter(|total| total.basis == NOT_STATED);
-        rests.extend(not_stated.map(|total| StoredAmount {
-            scope: NOT_SPLIT,
-            basis: total.basis.clone(),
-            kilograms: total.kilograms,
-            total_on: Vec::new(),
-        }));
         stored.extend(rests);
         Some((stored, differences))
     }
@@ -377,7 +373,7 @@ impl SentAmount {
 
 impl Amount {
     fn covers(&self, basis: &str) -> bool {
-        self.basis == basis || is_on_all(&self.basis)
+        self.basis == basis || (basis != NOT_STATED && is_on_all(&self.basis))
     }
 }
 
