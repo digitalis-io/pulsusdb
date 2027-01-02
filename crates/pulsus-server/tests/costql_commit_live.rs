@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::{self, CatalogueTables};
 use pulsus_clickhouse::{ChClient, QuerySettings};
-use pulsus_costql::delivery::catalogue::{DigestRow, StepRow, part_digests};
 use pulsus_costql::focus::Version;
+use pulsus_delivery::catalogue::{DigestRow, StepRow, part_digests};
 use serde_json::{Value, json};
 
 use costql::bill_lines::BillLines;
@@ -612,7 +612,7 @@ async fn digests_are_each_tenants_own(client: &ChClient, tables: &CatalogueTable
             arrived_at: 1_794_819_600,
         };
         client
-            .insert_block_with(DigestRow::TABLE, &[row], &QuerySettings::new())
+            .insert_block_with("cost_import_digests", &[row], &QuerySettings::new())
             .await
             .expect("the digests are stored");
     }

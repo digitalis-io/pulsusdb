@@ -15,9 +15,9 @@ use super::cell::Value;
 use super::columns::{Target, todays_name};
 use super::line::{Delivered, PlacedClass, place_of, text_at};
 use super::reader::Plan;
-use crate::faults_and_inserts::Faults;
 use crate::focus::{self, Column, Dataset, Kind, Level, Version};
 use crate::source::Unknown;
+use pulsus_delivery::part::Faults;
 
 /// What a fault is, by the name the sender reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,12 @@ impl Check {
             Check::RowCount => "row_count",
             Check::TooLarge => "too_large",
         }
+    }
+}
+
+impl From<Check> for &'static str {
+    fn from(check: Check) -> &'static str {
+        check.name()
     }
 }
 

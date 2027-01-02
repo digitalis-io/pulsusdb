@@ -547,7 +547,7 @@ pub(crate) mod tests {
 
         fn held(tables: &CatalogueTables, _: &str, _: &str, _: &[Uuid]) -> Statement {
             Statement {
-                tables: Note::ROWS_TABLE,
+                tables: Note::ROWS_TABLE.to_owned(),
                 sql: tables.render("SELECT 1"),
                 parameters: Vec::new(),
             }

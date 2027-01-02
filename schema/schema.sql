@@ -1539,7 +1539,7 @@ GROUP BY org_id, bucket, service, resource_id;
 -- table and the next two are claimed as the two above, but a token is kept
 -- 30 days: it is needed only by an insert whose request read "no row"
 -- before the row was there. `content` is the create's body as it was sent,
--- `account_scope` that of the source's registration.
+-- `registered` what is kept of its source, here the accounts that it sends.
 --@cost CREATE TABLE IF NOT EXISTS {{db}}.cost_imports{{on_cluster}}
 --@cost (
 --@cost     tenant_id LowCardinality(String),
@@ -1550,7 +1550,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@cost     content String CODEC(ZSTD(3)),
 --@cost     quarantine_reason LowCardinality(String),
 --@cost     validate_only Bool,
---@cost     account_scope Array(String),
+--@cost     registered Array(String),
 --@cost     created_at DateTime64(3, 'UTC'),
 --@cost     claim_id UInt128
 --@cost )
@@ -1596,7 +1596,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@cost     bytes UInt64,
 --@cost     row_count UInt64,
 --@cost     batch_id UUID,
---@cost     totals Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
+--@cost     summary Map(String, Tuple(billed Decimal(76, 12), effective Decimal(76, 12))),
 --@cost     faults Array(Tuple(row_ordinal UInt64, column_name String, check_name LowCardinality(String))),
 --@cost     faults_total UInt64,
 --@cost     held_at DateTime64(3, 'UTC'),

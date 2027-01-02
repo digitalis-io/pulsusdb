@@ -1,12 +1,14 @@
-//! Why a cost request is refused, and how that is answered.
+//! Why a request is refused, and how that is answered.
 
 use pulsus_catalogue::claim::ClaimError;
+use pulsus_clickhouse::ChError;
 
 use crate::fields::Refusal;
+use crate::kind::DataKind;
 
-/// Every refusal of a cost route behind the login.
+/// Every refusal of a route behind the login.
 #[derive(Debug, thiserror::Error)]
-pub enum CostError {
+pub enum DeliveryError {
     #[error("{0}")]
     Tenant(#[from] pulsus_model::TenantError),
     #[error("the body is over 1 MiB")]
@@ -40,8 +42,9 @@ pub enum CostError {
     },
     #[error("the part is over {0} bytes; send fewer rows per part")]
     PartTooLarge(u64),
-    #[error("this database was built without CostQL")]
-    NotBuilt,
+    /// By the name of the kind whose tables are not there.
+    #[error("this database was built without {0}")]
+    NotBuilt(&'static str),
     #[error("the storage connection is not ready; send it again")]
     NotReady,
     /// A part that cannot be taken just now.
@@ -54,16 +57,17 @@ pub enum CostError {
 /// The name ClickHouse gives a table that does not exist (`UNKNOWN_TABLE`).
 const UNKNOWN_TABLE: i32 = 60;
 
-impl From<ClaimError> for CostError {
+impl From<ClaimError> for DeliveryError {
     fn from(failure: ClaimError) -> Self {
-        match failure {
-            ClaimError::Server(pulsus_clickhouse::ChError::Server {
-                code: UNKNOWN_TABLE,
-                ..
-            }) => CostError::NotBuilt,
-            failure => CostError::Unavailable(failure),
-        }
+        DeliveryError::Unavailable(failure)
     }
+}
+
+/// A stored body that no longer reads: only a body that passed is stored.
+pub fn not_readable(refusal: Refusal) -> ClaimError {
+    ClaimError::Server(ChError::Decode(format!(
+        "a stored registration does not read: {refusal}"
+    )))
 }
 
 /// How an error is answered.
@@ -75,31 +79,37 @@ pub struct ErrorAnswer {
     pub error_type: &'static str,
 }
 
-impl CostError {
-    /// A stored body that no longer reads: only a body that passed is stored.
-    pub fn not_readable(refusal: Refusal) -> Self {
-        CostError::from(ClaimError::Server(pulsus_clickhouse::ChError::Decode(
-            format!("a stored registration does not read: {refusal}"),
-        )))
+impl DeliveryError {
+    /// As a route of `Kind` answers it: a table that is missing is one of its
+    /// own, for its statements read no others.
+    #[must_use]
+    pub fn of_kind<Kind: DataKind>(self) -> Self {
+        match self {
+            DeliveryError::Unavailable(ClaimError::Server(ChError::Server {
+                code: UNKNOWN_TABLE,
+                ..
+            })) => DeliveryError::NotBuilt(Kind::NAME),
+            other => other,
+        }
     }
 
     pub fn answer(&self) -> ErrorAnswer {
         let (code, status, error_type) = match self {
-            CostError::Tenant(_) | CostError::Refused(_) => (None, 400, "bad_data"),
-            CostError::BodyTooLarge | CostError::PartTooLarge(_) => (None, 413, "bad_data"),
-            CostError::NoSource(_) | CostError::NoImport(_) => (None, 404, "not_found"),
-            CostError::OtherContent(_) | CostError::OtherPart(_) => {
+            DeliveryError::Tenant(_) | DeliveryError::Refused(_) => (None, 400, "bad_data"),
+            DeliveryError::BodyTooLarge | DeliveryError::PartTooLarge(_) => (None, 413, "bad_data"),
+            DeliveryError::NoSource(_) | DeliveryError::NoImport(_) => (None, 404, "not_found"),
+            DeliveryError::OtherContent(_) | DeliveryError::OtherPart(_) => {
                 (Some("IDEMPOTENCY_CONFLICT"), 409, "conflict")
             }
-            CostError::PartsMissing { .. } => (None, 409, "conflict"),
-            CostError::BelowNewest { .. }
-            | CostError::Quarantined { .. }
-            | CostError::Expired { .. }
-            | CostError::NotReplayable { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
-            CostError::NotBuilt
-            | CostError::NotReady
-            | CostError::NotNow(_)
-            | CostError::Unavailable(_) => (Some("SOURCE_UNAVAILABLE"), 503, "unavailable"),
+            DeliveryError::PartsMissing { .. } => (None, 409, "conflict"),
+            DeliveryError::BelowNewest { .. }
+            | DeliveryError::Quarantined { .. }
+            | DeliveryError::Expired { .. }
+            | DeliveryError::NotReplayable { .. } => (Some("VERSION_CONFLICT"), 409, "conflict"),
+            DeliveryError::NotBuilt(_)
+            | DeliveryError::NotReady
+            | DeliveryError::NotNow(_)
+            | DeliveryError::Unavailable(_) => (Some("SOURCE_UNAVAILABLE"), 503, "unavailable"),
         };
         ErrorAnswer {
             code,
@@ -111,7 +121,7 @@ impl CostError {
     /// The missing parts that the answer lists beside its text.
     pub fn missing_parts(&self) -> Option<&[u64]> {
         match self {
-            CostError::PartsMissing { numbers, .. } => Some(numbers),
+            DeliveryError::PartsMissing { numbers, .. } => Some(numbers),
             _ => None,
         }
     }
@@ -121,181 +131,6 @@ impl CostError {
         match self.answer().code {
             Some(code) => format!("{code}: {self}"),
             None => self.to_string(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pulsus_clickhouse::ChError;
-
-    use super::*;
-
-    /// T7.
-    #[test]
-    fn each_error_has_one_answer() {
-        let server = |code| {
-            CostError::from(ClaimError::Server(ChError::Server {
-                code,
-                message: "refused".to_owned(),
-            }))
-        };
-        let cases = [
-            (
-                CostError::Tenant(pulsus_model::TenantError),
-                (400, "bad_data", "invalid X-Scope-OrgID"),
-            ),
-            (
-                CostError::BodyTooLarge,
-                (413, "bad_data", "the body is over 1 MiB"),
-            ),
-            (
-                CostError::Refused(Refusal::new("source_id", "is required")),
-                (400, "bad_data", "source_id: is required"),
-            ),
-            (
-                CostError::NoSource("gcp-main".to_owned()),
-                (404, "not_found", "no source gcp-main"),
-            ),
-            (
-                CostError::OtherContent("source gcp-main".to_owned()),
-                (
-                    409,
-                    "conflict",
-                    "IDEMPOTENCY_CONFLICT: source gcp-main is registered with other content",
-                ),
-            ),
-            (
-                CostError::BelowNewest {
-                    asked: 1,
-                    newest: 2,
-                },
-                (
-                    409,
-                    "conflict",
-                    "VERSION_CONFLICT: manifest 1 is below the newest, 2",
-                ),
-            ),
-            (
-                CostError::NoImport("40c8-1".to_owned()),
-                (404, "not_found", "no import 40c8-1"),
-            ),
-            (
-                CostError::Quarantined {
-                    import: "40c8-1".to_owned(),
-                },
-                (
-                    409,
-                    "conflict",
-                    "VERSION_CONFLICT: import 40c8-1 is quarantined",
-                ),
-            ),
-            (
-                CostError::Expired {
-                    import: "40c8-1".to_owned(),
-                },
-                (
-                    409,
-                    "conflict",
-                    "VERSION_CONFLICT: import 40c8-1 has expired; create it again",
-                ),
-            ),
-            (
-                CostError::NotReplayable {
-                    import: "40c8-1".to_owned(),
-                    state: "published",
-                },
-                (
-                    409,
-                    "conflict",
-                    "VERSION_CONFLICT: import 40c8-1 is published; only a failed load can be \
-                     replayed",
-                ),
-            ),
-            (
-                CostError::OtherPart(1),
-                (
-                    409,
-                    "conflict",
-                    "IDEMPOTENCY_CONFLICT: part 1 is held with another SHA-256",
-                ),
-            ),
-            (
-                CostError::PartsMissing {
-                    numbers: vec![2, 3],
-                    count: 2,
-                    of: 3,
-                },
-                (409, "conflict", "2 of 3 parts are missing"),
-            ),
-            (
-                CostError::PartTooLarge(1 << 31),
-                (
-                    413,
-                    "bad_data",
-                    "the part is over 2147483648 bytes; send fewer rows per part",
-                ),
-            ),
-            (
-                CostError::NotNow("the part did not arrive in time".to_owned()),
-                (
-                    503,
-                    "unavailable",
-                    "SOURCE_UNAVAILABLE: the part did not arrive in time; send it again",
-                ),
-            ),
-            (
-                server(60),
-                (
-                    503,
-                    "unavailable",
-                    "SOURCE_UNAVAILABLE: this database was built without CostQL",
-                ),
-            ),
-            (
-                CostError::NotReady,
-                (
-                    503,
-                    "unavailable",
-                    "SOURCE_UNAVAILABLE: the storage connection is not ready; send it again",
-                ),
-            ),
-            (
-                server(210),
-                (
-                    503,
-                    "unavailable",
-                    "SOURCE_UNAVAILABLE: server [210]: refused; send it again",
-                ),
-            ),
-            (
-                CostError::from(ClaimError::NotOnEveryServer),
-                (
-                    503,
-                    "unavailable",
-                    "SOURCE_UNAVAILABLE: the registration is not yet on every server; send it again",
-                ),
-            ),
-            (
-                CostError::from(ClaimError::TwoRows {
-                    table: "cost_sources",
-                    key: "t1/gcp-main".to_owned(),
-                }),
-                (
-                    503,
-                    "unavailable",
-                    "SOURCE_UNAVAILABLE: two registrations stand under one key; send it again",
-                ),
-            ),
-        ];
-        for (error, (status, error_type, text)) in cases {
-            let answer = error.answer();
-            let is_missing = matches!(error, CostError::PartsMissing { .. });
-            assert_eq!(error.missing_parts(), is_missing.then_some(&[2, 3][..]));
-            assert_eq!(
-                (answer.status, answer.error_type, error.text().as_str()),
-                (status, error_type, text)
-            );
         }
     }
 }

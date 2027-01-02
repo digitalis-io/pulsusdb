@@ -61,8 +61,8 @@ pub struct CatalogueTables {
 
 impl CatalogueTables {
     /// The whole name of its table `name`.
-    pub fn table(&self, _: &str) -> String {
-        String::new()
+    pub fn table(&self, name: &str) -> String {
+        format!("{}_{name}", self.language)
     }
 
     /// `table` as every server holds it.
@@ -82,13 +82,15 @@ impl CatalogueTables {
         }
     }
 
-    /// A statement's text for these tables. In `text`, `{all_servers:cost_sources}`
-    /// stands for that table as every server holds it, `{table:cost_sources}`
+    /// A statement's text for these tables. In `text`, `{language}` stands for
+    /// theirs, `{all_servers:cost_sources}`
+    /// for that table as every server holds it, `{table:cost_sources}`
     /// for it on the server that is asked, `{every_server}` for a table of one
     /// row on every server, `{shard}` for the shard of the server that reads a
     /// row, and `{servers}` for the number of servers that answer.
     pub fn render(&self, text: &str) -> String {
-        let rendered = put_tables(text, "{all_servers:", |table| self.on_all_servers(table));
+        let text = text.replace("{language}", self.language);
+        let rendered = put_tables(&text, "{all_servers:", |table| self.on_all_servers(table));
         let rendered = put_tables(&rendered, "{table:", |table| {
             format!("{}.{table}", self.database)
         });
@@ -142,6 +144,7 @@ pub trait CatalogueRow: ChRow {
     /// [`Self::STANDING`].
     type Standing: StandingValues;
 
+    /// Its table, without what the language begins the name with.
     const TABLE: &'static str;
     /// Its key, the tenant first.
     const KEY: &'static [KeyColumn];
@@ -188,7 +191,7 @@ pub enum ClaimError {
     TakenUnseen,
     /// Never written by this code; were they found, neither is chosen.
     #[error("two registrations stand under one key")]
-    TwoRows { table: &'static str, key: String },
+    TwoRows { table: String, key: String },
     #[error("{0}")]
     Server(#[from] ChError),
 }
@@ -197,7 +200,7 @@ impl ClaimError {
     fn two_rows(statement: &Statement) -> Self {
         let named = statement.parameters.iter().map(|(_, value)| value.as_str());
         ClaimError::TwoRows {
-            table: statement.tables,
+            table: statement.tables.clone(),
             key: named.collect::<Vec<_>>().join("/"),
         }
     }
@@ -236,7 +239,8 @@ pub async fn store<Row: CatalogueRow>(
         .set("deduplicate_insert", "enable")
         .set("insert_deduplication_token", row.token());
     let rows = [row];
-    let insert = client.insert_block_with(Row::TABLE, &rows, &settings);
+    let table = tables.table(Row::TABLE);
+    let insert = client.insert_block_with(&table, &rows, &settings);
     let is_accepted = match tokio::time::timeout(WAIT, insert).await {
         Ok(Ok(())) => true,
         // No answer, or one that leaves the row's fate open: step 3 finds out.
@@ -344,13 +348,13 @@ pub fn standing_statement<Row: CatalogueRow>(
     tables: &CatalogueTables,
     key: &[String],
 ) -> Statement {
+    let table = tables.table(Row::TABLE);
     let named = Row::KEY
         .iter()
         .map(|key| format!("{} = {{{}:{}}}", key.column, key.parameter, key.kind))
         .collect::<Vec<_>>()
         .join(" AND ");
     Statement {
-        tables: Row::TABLE,
         sql: tables.render(&format!(
             "SELECT uniqExact(claim_id) AS claims, min(claim_id) AS standing_claim, \
              any(({standing})) AS standing,\n       \
@@ -358,13 +362,13 @@ pub fn standing_statement<Row: CatalogueRow>(
              FROM {{all_servers:{table}}}\n\
              WHERE {named}",
             standing = Row::STANDING,
-            table = Row::TABLE,
         )),
         parameters: Row::KEY
             .iter()
             .map(|key| key.parameter)
             .zip(key.iter().cloned())
             .collect(),
+        tables: table,
     }
 }
 
@@ -372,7 +376,7 @@ pub fn standing_statement<Row: CatalogueRow>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
     /// What it reads, for the log.
-    pub tables: &'static str,
+    pub tables: String,
     pub sql: String,
     pub parameters: Vec<(&'static str, String)>,
 }

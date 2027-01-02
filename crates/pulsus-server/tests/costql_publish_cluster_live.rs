@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::{self, CatalogueTables, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::delivery::publications::PublicationRow;
-use pulsus_costql::delivery::publish::Dates;
+use pulsus_costql::publication::Dates;
+use pulsus_costql::publication::PublicationRow;
 use serde_json::{Value, json};
 
 use costql::bill_lines::DECEMBER;

@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::{self as catalogue, CatalogueRow, ClaimError, Standing};
 use pulsus_costql::source::{Manifest, Registration};
-use pulsus_costql::sources::{ManifestRow, SourceRow, list_sources, newest_manifest};
-use pulsus_costql::{answer, answer::Registered};
+use pulsus_delivery::register::{self, Registered};
+use pulsus_delivery::sources::{ManifestRow, SourceRow, list_sources, newest_manifest};
 
 use costql::{Reply, SOURCES, Server, call, manifest, manifest_path, send, source, texts};
 use costql_cluster::{CLUSTER, Cluster, Reachable, TENANT};
@@ -347,7 +347,9 @@ async fn a_server_lost_before_it_copied() {
     let first = source("order-7", 24);
     let other = source("order-7", 48);
     for node in [node_b, node_c] {
-        cluster.copying(SourceRow::TABLE, node, "STOP").await;
+        cluster
+            .copying(&format!("cost_{}", SourceRow::TABLE), node, "STOP")
+            .await;
     }
     told(&on_a, &first, 503, "7a, X");
     told(&on_a, &first, 503, "7a, X's repeat");
@@ -374,7 +376,9 @@ async fn a_server_lost_before_it_copied() {
     );
     // Order 7b.
     for node in [node_b, node_c] {
-        cluster.copying(SourceRow::TABLE, node, "START").await;
+        cluster
+            .copying(&format!("cost_{}", SourceRow::TABLE), node, "START")
+            .await;
     }
     told(&on_b, &first, 200, "7b, same");
     told(&on_c, &other, 409, "7b, other");
@@ -398,7 +402,9 @@ async fn a_server_lost_before_it_copied() {
     cluster.assert_stands("order-8b", &body).await;
 
     // Order 8e: C goes away, and A and B are too few for the quorum of 3.
-    cluster.copying(SourceRow::TABLE, node_c, "STOP").await;
+    cluster
+        .copying(&format!("cost_{}", SourceRow::TABLE), node_c, "STOP")
+        .await;
     let without_c = Reachable::fresh(
         pulsus_testkit::test_db("pulsus_costql_cluster_it_without_c"),
         &[node_a, node_b],
@@ -433,7 +439,9 @@ async fn a_server_lost_before_it_copied() {
     let of_8d = source("order-8d", 24);
     told(&of_three, &of_8d, 503, "8d");
     told(&of_three, &of_8d, 503, "8f, the repeat");
-    cluster.copying(SourceRow::TABLE, node_c, "START").await;
+    cluster
+        .copying(&format!("cost_{}", SourceRow::TABLE), node_c, "START")
+        .await;
     told(&of_three, &of_8d, 200, "8f, copied");
     told(&of_three, &source("order-8d", 48), 409, "8f, other");
     cluster.assert_stands("order-8d", &of_8d).await;
@@ -475,7 +483,9 @@ async fn a_server_back_before_it_copied() {
     assert_eq!(put_first.status, 201, "{}", put_first.body);
     wait_copied(&cluster, 1, &first).await;
     for node in [node_b, node_c] {
-        cluster.copying(ManifestRow::TABLE, node, "STOP").await;
+        cluster
+            .copying(&format!("cost_{}", ManifestRow::TABLE), node, "STOP")
+            .await;
     }
 
     let only_a = Reachable::fresh(
@@ -512,7 +522,7 @@ async fn a_server_back_before_it_copied() {
     let newest = newest_manifest(&client_b, &tables_b, TENANT, source_id, 1)
         .await
         .expect("the newest from B");
-    assert!(answer::may_register_manifest(&again, &newest).is_ok());
+    assert!(register::may_register_manifest(&again, &newest).is_ok());
     let standing = catalogue::claim(&client_b, &tables_b, again.clone())
         .await
         .expect("manifest 1 on B");
@@ -521,7 +531,7 @@ async fn a_server_back_before_it_copied() {
         "{standing:?}"
     );
     assert!(matches!(
-        answer::register_manifest(&again, &standing),
+        register::register_manifest(&again, &standing),
         Ok(Registered::Again)
     ));
 
@@ -552,7 +562,9 @@ async fn a_server_back_before_it_copied() {
 
     // A is back, and the others copy.
     for node in [node_b, node_c] {
-        cluster.copying(ManifestRow::TABLE, node, "START").await;
+        cluster
+            .copying(&format!("cost_{}", ManifestRow::TABLE), node, "START")
+            .await;
     }
     wait_copied(&cluster, 2, &second).await;
     wait_copied(&cluster, 3, &third).await;

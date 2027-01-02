@@ -10,46 +10,47 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
 use pulsus_catalogue::claim::{self, CatalogueTables, Standing};
-use pulsus_costql::answer::{self, Registered};
-use pulsus_costql::delivery::catalogue::{NewestImport, newest_imports};
-use pulsus_costql::delivery::publications::{SourcePublication, source_publications};
-use pulsus_costql::errors::CostError;
-use pulsus_costql::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBER_RULE};
-use pulsus_costql::source::{Manifest, Registration, SOURCE_ID_RULE};
-use pulsus_costql::sources::{self, ListedSource, ManifestRow, SourceRow};
+use pulsus_delivery::answer::stored_manifest;
+use pulsus_delivery::catalogue::{NewestImport, newest_imports};
+use pulsus_delivery::errors::{DeliveryError, not_readable};
+use pulsus_delivery::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBER_RULE};
+use pulsus_delivery::kind::{DataKind, SourceManifest, SourceRegistration};
+use pulsus_delivery::publications::{SourcePublication, source_publications};
+use pulsus_delivery::register::{self, Registered};
+use pulsus_delivery::sources::{self, ListedSource, ManifestRow, SOURCE_ID_RULE, SourceRow};
 
 use crate::app::AppState;
 
-use super::request::{CostCaller, CostRequest, Refused, Storage, now_ms, storage};
+use super::request::{Caller, JsonRequest, Refused, Storage, now_ms, storage};
 
-/// `POST /api/v1/cost/sources`.
-pub(super) async fn register(
+/// `POST /api/v1/{language}/sources`.
+pub(crate) async fn register<Kind: DataKind>(
     State(state): State<AppState>,
-    request: CostRequest,
-) -> Result<Response, Refused> {
-    let registration = Registration::parse(&request.body)?;
+    request: JsonRequest,
+) -> Result<Response, Refused<Kind>> {
+    let registration = Kind::registration(&request.body)?;
     let sent = SourceRow {
         tenant_id: request.caller.tenant.as_str().to_owned(),
-        source_id: registration.source_id,
-        sha256: registration.sha256,
+        source_id: registration.source_id().to_owned(),
+        sha256: registration.sha256().to_owned(),
         content: request.content(),
         registered_at: now_ms(),
         claim_id: claim::new_claim_id()?,
     };
-    let Storage { client, tables } = storage(&state).await?;
+    let Storage { client, tables } = storage::<Kind>(&state).await?;
     let standing = claim::claim(&client, &tables, sent.clone()).await?;
-    let registered = answer::register_source(&sent, &standing)?;
+    let registered = register::register_source(&sent, &standing)?;
     let (Standing::Ours(row) | Standing::Theirs(row)) = standing;
-    let body = RegisteredSource::read(&row.content, row.registered_at)?;
+    let body = RegisteredSource::read::<Kind>(&row.content, row.registered_at)?;
     Ok((status(registered), Json(body)).into_response())
 }
 
-/// `GET /api/v1/cost/sources`.
-pub(super) async fn list(
+/// `GET /api/v1/{language}/sources`.
+pub(crate) async fn list<Kind: DataKind>(
     State(state): State<AppState>,
-    caller: CostCaller,
-) -> Result<Response, Refused> {
-    let Storage { client, tables } = storage(&state).await?;
+    caller: Caller,
+) -> Result<Response, Refused<Kind>> {
+    let Storage { client, tables } = storage::<Kind>(&state).await?;
     let tenant = caller.tenant.as_str();
     let listed = sources::list_sources(&client, &tables, tenant).await?;
     // The publications before the imports: one that is created in between is
@@ -68,28 +69,28 @@ pub(super) async fn list(
     let sources = listed
         .into_iter()
         .map(|source| {
-            let health = Health::read(
+            let health = Health::read::<Kind>(
                 newest.get(&source.source_id),
                 published.get(&source.source_id),
             );
-            Source::read(source, health)
+            Source::read::<Kind>(source, health)
         })
-        .collect::<Result<Vec<Source>, CostError>>()?;
+        .collect::<Result<Vec<Source>, DeliveryError>>()?;
     Ok(Json(Sources { sources }).into_response())
 }
 
-/// `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`.
-pub(super) async fn register_manifest(
+/// `PUT /api/v1/{language}/sources/{source_id}/manifests/{mapping_version}`.
+pub(crate) async fn register_manifest<Kind: DataKind>(
     State(state): State<AppState>,
-    request: CostRequest,
-) -> Result<Response, Refused> {
+    request: JsonRequest,
+) -> Result<Response, Refused<Kind>> {
     let source_id = request.caller.path("source_id").to_owned();
     if !pulsus_model::is_identifier(source_id.as_bytes()) {
         return Err(Refusal::new("source_id", SOURCE_ID_RULE).into());
     }
     let mapping_version = path_version(request.caller.path("mapping_version"))?;
-    let manifest = Manifest::parse(&request.body)?;
-    if manifest.mapping_version != mapping_version {
+    let manifest = Kind::manifest(&request.body)?;
+    if manifest.mapping_version() != mapping_version {
         let must = format!("must be the path's, {mapping_version}");
         return Err(Refusal::new("mapping_version", must).into());
     }
@@ -97,13 +98,13 @@ pub(super) async fn register_manifest(
         tenant_id: request.caller.tenant.as_str().to_owned(),
         source_id,
         mapping_version,
-        sha256: manifest.sha256,
+        sha256: manifest.sha256().to_owned(),
         content: request.content(),
         registered_at: now_ms(),
         claim_id: claim::new_claim_id()?,
     };
-    let Storage { client, tables } = storage(&state).await?;
-    let registered = claim_manifest(&client, &tables, sent).await?;
+    let Storage { client, tables } = storage::<Kind>(&state).await?;
+    let registered = claim_manifest::<Kind>(&client, &tables, sent, &manifest).await?;
     Ok((
         status(registered),
         Json(RegisteredManifest { mapping_version }),
@@ -111,11 +112,12 @@ pub(super) async fn register_manifest(
         .into_response())
 }
 
-async fn claim_manifest(
+async fn claim_manifest<Kind: DataKind>(
     client: &pulsus_clickhouse::ChClient,
     tables: &CatalogueTables,
     sent: ManifestRow,
-) -> Result<Registered, CostError> {
+    manifest: &Kind::Manifest,
+) -> Result<Registered, DeliveryError> {
     let newest = sources::newest_manifest(
         client,
         tables,
@@ -124,9 +126,10 @@ async fn claim_manifest(
         sent.mapping_version,
     )
     .await?;
-    answer::may_register_manifest(&sent, &newest)?;
+    register::may_register_manifest(&sent, &newest)?;
+    Kind::keeps_meaning_of(manifest, &newest)?;
     let standing = claim::claim(client, tables, sent.clone()).await?;
-    answer::register_manifest(&sent, &standing)
+    register::register_manifest(&sent, &standing)
 }
 
 /// The version a path names, written as the number is.
@@ -156,11 +159,10 @@ struct RegisteredSource {
 
 impl RegisteredSource {
     /// From a stored row.
-    fn read(content: &str, registered_at: i64) -> Result<Self, CostError> {
-        let registration =
-            Registration::parse(content.as_bytes()).map_err(CostError::not_readable)?;
+    fn read<Kind: DataKind>(content: &str, registered_at: i64) -> Result<Self, DeliveryError> {
+        let registration = Kind::registration(content.as_bytes()).map_err(not_readable)?;
         Ok(RegisteredSource {
-            registration: registration.fields,
+            registration: registration.fields().clone(),
             registered_at: rfc3339(registered_at),
         })
     }
@@ -187,18 +189,14 @@ struct Source {
 }
 
 impl Source {
-    fn read(listed: ListedSource, health: Health) -> Result<Self, CostError> {
+    fn read<Kind: DataKind>(listed: ListedSource, health: Health) -> Result<Self, DeliveryError> {
         let (content, registered_at) = listed.standing;
         let manifest = match listed.newest_manifest.as_str() {
             "" => None,
-            content => Some(
-                Manifest::parse(content.as_bytes())
-                    .map_err(CostError::not_readable)?
-                    .fields,
-            ),
+            content => Some(stored_manifest::<Kind>(content)?.fields().clone()),
         };
         Ok(Source {
-            registered: RegisteredSource::read(&content, registered_at)?,
+            registered: RegisteredSource::read::<Kind>(&content, registered_at)?,
             mapping_versions: listed.mapping_versions,
             manifest,
             health,
@@ -215,9 +213,12 @@ struct Health {
 
 impl Health {
     /// From its newest import and its last publication, where it has them.
-    fn read(newest: Option<&NewestImport>, published: Option<&SourcePublication>) -> Self {
+    fn read<Kind: DataKind>(
+        newest: Option<&NewestImport>,
+        published: Option<&SourcePublication>,
+    ) -> Self {
         Health {
-            import_state: newest.map_or("none", |import| import.state(published).name()),
+            import_state: newest.map_or("none", |import| import.state::<Kind>(published).name()),
             last_publication_at: published.map(|published| rfc3339(published.last_publication_at)),
         }
     }

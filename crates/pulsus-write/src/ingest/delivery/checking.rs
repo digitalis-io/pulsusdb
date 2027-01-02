@@ -1,6 +1,6 @@
-//! The check of a committed bill, beside the request that found it due. A
-//! bill that passes goes on to its publication ([`super::publishing`]), in
-//! the same place.
+//! The check of a committed delivery, beside the request that found it due.
+//! One that passes goes on to its publication ([`super::publishing`]), in the
+//! same place.
 //!
 //! Nothing waits here: a request that finds no place starts nothing, and the
 //! next one that shows the import tries again.
@@ -11,17 +11,20 @@ use std::time::Duration;
 
 use pulsus_catalogue::claim::{CatalogueTables, ClaimError};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::delivery::catalogue::{Attempt, HeldPart, Step, part_digests, take_step};
-use pulsus_costql::delivery::import::{CHECK_STEP, ImportState};
-use pulsus_costql::delivery::verdict::{HashOfParts, Verdict};
-use pulsus_costql::delivery::{Delivery, ImportId, are_all_parts};
+use pulsus_delivery::catalogue::{Attempt, HeldPart, Step, part_digests, take_step};
+use pulsus_delivery::create::{Delivery, ImportId, are_all_parts};
+use pulsus_delivery::import::{CHECK_STEP, ImportState};
+use pulsus_delivery::kind::DataKind;
+use pulsus_delivery::log::{Event, Work};
+use pulsus_delivery::verdict::{HashOfParts, Verdict};
 use tokio::time::Instant;
 
 use super::publishing::{Turns, publish};
 use super::receive::now;
 
-/// How many bills one PulsusDB checks or publishes at a time, and how many of
-/// them for one tenant: one alone always leaves a place to another.
+/// How many deliveries one PulsusDB checks or publishes at a time, and how
+/// many of them for one tenant, whatever their kinds: one tenant alone always
+/// leaves a place to another.
 const CHECKS: usize = 4;
 const TENANT_CHECKS: usize = 3;
 
@@ -30,39 +33,48 @@ const TENANT_CHECKS: usize = 3;
 const WAIT: Duration = Duration::from_secs(10);
 const READ_EVERY: Duration = Duration::from_millis(50);
 
-/// The bills that one PulsusDB is checking or publishing.
+/// The deliveries that one PulsusDB is checking or publishing.
 #[derive(Debug, Default)]
 pub struct Checks {
-    /// Of each, its tenant and its import's ID.
-    running: Mutex<HashSet<(String, String)>>,
+    running: Mutex<HashSet<Running>>,
     turns: Turns,
 }
 
+/// One of them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Running {
+    /// Its kind's.
+    language: &'static str,
+    tenant: String,
+    /// Its import's ID.
+    import: String,
+}
+
 /// An import, as the request that shows it has read it.
-pub struct Committed {
+pub struct Committed<Kind: DataKind> {
     pub tenant: String,
     pub id: ImportId,
-    pub attempt: Attempt,
-    pub delivery: Delivery,
+    pub attempt: Attempt<Kind>,
+    pub delivery: Delivery<Kind>,
     /// Those it holds, by number.
-    pub parts: Vec<HeldPart>,
+    pub parts: Vec<HeldPart<Kind>>,
 }
 
 impl Checks {
     /// Starts what is due for `import`, its check or its publication, and does
     /// not wait for it.
-    pub fn carry_on(
+    pub fn carry_on<Kind: DataKind>(
         self: &Arc<Self>,
         client: ChClient,
         tables: CatalogueTables,
-        mut import: Committed,
+        mut import: Committed<Kind>,
     ) {
         let parts = import.parts.iter().map(|held| held.part);
         let is_due = import.is_to_check() || import.is_to_publish();
         if !is_due || !are_all_parts(parts, import.delivery.part_count) {
             return;
         }
-        let Some(place) = self.take(&import.tenant, &import.id) else {
+        let Some(place) = self.take::<Kind>(&import.tenant, &import.id) else {
             return;
         };
         let checks = Arc::clone(self);
@@ -83,10 +95,17 @@ impl Checks {
     }
 
     /// A place for `id`, unless it has one already or none is free.
-    fn take(self: &Arc<Self>, tenant: &str, id: &ImportId) -> Option<Place> {
+    fn take<Kind: DataKind>(self: &Arc<Self>, tenant: &str, id: &ImportId) -> Option<Place> {
         let mut running = self.running();
-        let of_tenant = running.iter().filter(|(other, _)| other == tenant).count();
-        let import = (tenant.to_owned(), id.to_string());
+        let of_tenant = running
+            .iter()
+            .filter(|other| other.tenant == tenant)
+            .count();
+        let import = Running {
+            language: Kind::LANGUAGE,
+            tenant: tenant.to_owned(),
+            import: id.to_string(),
+        };
         let is_free = running.len() < CHECKS && of_tenant < TENANT_CHECKS;
         (is_free && running.insert(import.clone())).then(|| Place {
             checks: Arc::clone(self),
@@ -94,15 +113,16 @@ impl Checks {
         })
     }
 
-    fn running(&self) -> MutexGuard<'_, HashSet<(String, String)>> {
+    fn running(&self) -> MutexGuard<'_, HashSet<Running>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// One bill that is being checked or published. Its place is given back when this is dropped.
+/// The place of one that is being checked or published. It is given back when
+/// this is dropped.
 struct Place {
     checks: Arc<Checks>,
-    import: (String, String),
+    import: Running,
 }
 
 impl Drop for Place {
@@ -111,12 +131,12 @@ impl Drop for Place {
     }
 }
 
-impl Committed {
+impl<Kind: DataKind> Committed<Kind> {
     fn is_to_check(&self) -> bool {
         self.attempt.state() == ImportState::Committed
     }
 
-    /// Whether it has passed its check and is a bill that may count.
+    /// Whether it has passed its check and may count.
     fn is_to_publish(&self) -> bool {
         self.attempt.state() == ImportState::Validated && self.delivery.validates.is_none()
     }
@@ -124,6 +144,16 @@ impl Committed {
     /// How many lines its parts hold.
     pub(super) fn lines(&self) -> u64 {
         self.parts.iter().map(HeldPart::row_count).sum()
+    }
+
+    /// What it holds, for a line in the log about work that `began` then.
+    pub(super) fn work(&self, began: Instant) -> Work<'_> {
+        Work {
+            import: &self.id,
+            parts: self.parts.len(),
+            lines: self.lines(),
+            took_ms: began.elapsed().as_millis() as u64,
+        }
     }
 
     /// Checks the delivery and records what was found. What keeps it from
@@ -135,29 +165,16 @@ impl Committed {
             Ok(None) => Err("the digests of a part could not all be read in time".to_owned()),
             Err(failure) => Err(failure.to_string()),
         };
-        let took_ms = began.elapsed().as_millis() as u64;
-        let lines = self.lines();
-        let (import, parts) = (&self.id, self.parts.len());
-        match outcome {
-            Ok(step) => tracing::info!(
-                %import,
-                parts,
-                lines,
-                took_ms,
-                outcome = %step.outcome,
-                faults = step.faults.len()
+        let work = self.work(began);
+        Kind::log(match &outcome {
+            Ok(step) => Event::Checked {
+                work,
+                outcome: &step.outcome,
+                faults: step.faults.len()
                     + self.parts.iter().map(HeldPart::faults_total).sum::<u64>() as usize,
-                "a bill has been checked"
-            ),
-            Err(reason) => tracing::warn!(
-                %import,
-                parts,
-                lines,
-                took_ms,
-                %reason,
-                "the check of a bill ended without a verdict"
-            ),
-        }
+            },
+            Err(reason) => Event::NotChecked { work, reason },
+        });
     }
 
     /// `None`: the digests were not all there in time.
@@ -227,8 +244,9 @@ impl Committed {
 #[cfg(test)]
 pub(super) mod tests {
     use pulsus_costql::bill;
-    use pulsus_costql::delivery::catalogue::Import;
-    use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED};
+    use pulsus_costql::kind::CostQl;
+    use pulsus_delivery::catalogue::Import;
+    use pulsus_delivery::import::{COMMIT_STEP, COMMITTED};
 
     use super::super::scripted::{Rows, Scripted, ScriptedServer, tables};
     use super::*;
@@ -246,7 +264,7 @@ pub(super) mod tests {
     }
 
     /// An import of one part with two lines, whose check is due.
-    pub fn committed() -> Committed {
+    pub fn committed() -> Committed<CostQl> {
         let create = serde_json::json!({
             "delivery_id": "stalls",
             "dataset": "CostAndUsage",
@@ -278,7 +296,7 @@ pub(super) mod tests {
                     content_hash: String::new(),
                     content: String::new(),
                     quarantine_reason: String::new(),
-                    account_scope: Vec::new(),
+                    registered: Vec::new(),
                     created_at: 0,
                 },
                 steps: vec![Step {

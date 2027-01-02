@@ -2,7 +2,7 @@
 
 use pulsus_catalogue::claim::Standing;
 
-use crate::errors::CostError;
+use crate::errors::DeliveryError;
 use crate::sources::{ManifestRow, NewestManifest, SourceRow};
 
 /// A registration that is accepted.
@@ -18,7 +18,7 @@ pub enum Registered {
 pub fn register_source(
     sent: &SourceRow,
     standing: &Standing<SourceRow>,
-) -> Result<Registered, CostError> {
+) -> Result<Registered, DeliveryError> {
     registered(
         standing,
         |row| row.sha256 == sent.sha256,
@@ -28,12 +28,15 @@ pub fn register_source(
 
 /// Whether a manifest may be claimed: its source exists, and none newer
 /// stands.
-pub fn may_register_manifest(sent: &ManifestRow, newest: &NewestManifest) -> Result<(), CostError> {
+pub fn may_register_manifest(
+    sent: &ManifestRow,
+    newest: &NewestManifest,
+) -> Result<(), DeliveryError> {
     if newest.registration().is_none() {
-        return Err(CostError::NoSource(sent.source_id.clone()));
+        return Err(DeliveryError::NoSource(sent.source_id.clone()));
     }
     match newest.newest_version() {
-        Some(newest) if newest > sent.mapping_version => Err(CostError::BelowNewest {
+        Some(newest) if newest > sent.mapping_version => Err(DeliveryError::BelowNewest {
             asked: sent.mapping_version,
             newest,
         }),
@@ -45,7 +48,7 @@ pub fn may_register_manifest(sent: &ManifestRow, newest: &NewestManifest) -> Res
 pub fn register_manifest(
     sent: &ManifestRow,
     standing: &Standing<ManifestRow>,
-) -> Result<Registered, CostError> {
+) -> Result<Registered, DeliveryError> {
     registered(
         standing,
         |row| row.sha256 == sent.sha256,
@@ -57,11 +60,11 @@ fn registered<Row>(
     standing: &Standing<Row>,
     same_content: impl Fn(&Row) -> bool,
     what: impl Fn() -> String,
-) -> Result<Registered, CostError> {
+) -> Result<Registered, DeliveryError> {
     match standing {
         Standing::Ours(_) => Ok(Registered::New),
         Standing::Theirs(row) if same_content(row) => Ok(Registered::Again),
-        Standing::Theirs(_) => Err(CostError::OtherContent(what())),
+        Standing::Theirs(_) => Err(DeliveryError::OtherContent(what())),
     }
 }
 
@@ -92,7 +95,7 @@ mod tests {
         }
     }
 
-    fn text<Accepted: std::fmt::Debug>(answer: Result<Accepted, CostError>) -> String {
+    fn text<Accepted: std::fmt::Debug>(answer: Result<Accepted, DeliveryError>) -> String {
         match answer {
             Ok(accepted) => format!("{accepted:?}"),
             Err(refused) => refused.text(),

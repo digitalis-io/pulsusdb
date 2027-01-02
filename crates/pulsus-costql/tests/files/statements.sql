@@ -12,7 +12,7 @@ WHERE tenant_id = {tenant:String} AND source_id = {source_id:String} AND mapping
 
 -- stmt: import_attempts
 SELECT attempt, import, import_claims, import_holders, steps, steps_claims, steps_holders, {servers} AS servers
-FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, account_scope, created_at)) AS import,
+FROM (SELECT attempt, any((source_id, content_hash, content, quarantine_reason, registered, created_at)) AS import,
              uniqExact(claim_id) AS import_claims, uniqExact(hostName()) AS import_holders
       FROM {all_servers:cost_imports}
       WHERE tenant_id = {tenant:String} AND identity = {identity:String} GROUP BY attempt) AS imports
@@ -26,7 +26,7 @@ LEFT JOIN (SELECT attempt, arraySort(groupArray((step_number, outcome, faults, r
 ORDER BY attempt
 
 -- stmt: parts_held
-SELECT part, any((row_count, batch_id, totals, faults, faults_total)) AS held,
+SELECT part, any((row_count, batch_id, summary, faults, faults_total)) AS held,
        uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders, {servers} AS servers
 FROM {all_servers:cost_import_parts}
 WHERE tenant_id = {tenant:String} AND identity = {identity:String} AND attempt = {attempt:UInt32}

@@ -1,18 +1,13 @@
-//! The cost tables whose every row is claimed, and the statements over them.
-//! How a row is claimed and read is `pulsus_catalogue::claim`'s.
+//! The statements over the lines of bills, and over the publications by which
+//! a report picks them.
 
-use std::time::Instant;
+use pulsus_catalogue::claim::{CatalogueTables, Statement, TENANT};
 
-use pulsus_catalogue::claim::{
-    CatalogueRow, CatalogueTables, ClaimError, Statement, TENANT, read_once,
-};
-use pulsus_clickhouse::ChClient;
+use pulsus_delivery::catalogue::{Uuid, uuid_text};
+use pulsus_delivery::publications;
+use pulsus_delivery::sources::SOURCE;
 
-use crate::delivery::catalogue::{Uuid, uuid_text};
-use crate::delivery::publications::PublicationRow;
-use crate::delivery::publish::LinesHeld;
 use crate::part::encode::LINE_TABLE;
-use crate::sources::SOURCE;
 
 const LINES_HELD: &str = "\
 SELECT shard, min(held) AS fewest, max(held) AS most, min(first_charge) AS charged_from, max(last_charge) AS charged_until,
@@ -35,7 +30,9 @@ FROM (SELECT shard, host, sum(line_count) AS held, min(charge_start) AS first_ch
 GROUP BY shard
 ORDER BY shard";
 
-fn lines_held_statement(
+/// By shard, how many lines of these batches its servers have
+/// ([`crate::publication::LinesHeld`]).
+pub(crate) fn lines_held_statement(
     tables: &CatalogueTables,
     tenant: &str,
     source_id: &str,
@@ -45,7 +42,7 @@ fn lines_held_statement(
         .iter()
         .map(|batch| format!("'{}'", uuid_text(*batch)));
     Statement {
-        tables: LINE_TABLE,
+        tables: LINE_TABLE.to_owned(),
         sql: tables.render(LINES_HELD),
         parameters: vec![
             (TENANT.parameter, tenant.to_owned()),
@@ -56,20 +53,6 @@ fn lines_held_statement(
             ),
         ],
     }
-}
-
-/// By shard, how many lines of these batches its servers have. `None` when
-/// no answer came in time.
-pub async fn lines_held(
-    client: &ChClient,
-    tables: &CatalogueTables,
-    tenant: &str,
-    source_id: &str,
-    batches: &[Uuid],
-    deadline: Instant,
-) -> Result<Option<Vec<LinesHeld>>, ClaimError> {
-    let statement = lines_held_statement(tables, tenant, source_id, batches);
-    read_once(client, tables, &statement, deadline).await
 }
 
 /// The dates by which a report picks the bills it reads.
@@ -117,7 +100,7 @@ impl Span<'_> {
 const PUBLISHED_BATCHES: &str = "\
 SELECT source_id, arrayJoin(newest_batches) AS batch_id
 FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
-      FROM {all_servers:cost_publications}
+      FROM {all_servers:{language}_publications}
       WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
         AND {dates}_from < {until:DateTime('UTC')} AND {dates}_until > {from:DateTime('UTC')}
       GROUP BY scope_key)
@@ -128,7 +111,7 @@ SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries 
 pub fn published_batches(tables: &CatalogueTables, basis: DateBasis, span: &Span<'_>) -> Statement {
     let sql = tables.render(PUBLISHED_BATCHES);
     Statement {
-        tables: PublicationRow::TABLE,
+        tables: tables.table(publications::TABLE),
         sql: sql.replace("{dates}", basis.columns()),
         parameters: span.parameters(),
     }
@@ -181,20 +164,21 @@ fn report(
 #[cfg(test)]
 mod tests {
     use clickhouse::Row as _;
-    use pulsus_catalogue::claim::standing_statement;
+    use pulsus_catalogue::claim::{CatalogueRow as _, standing_statement};
 
     use super::*;
-    use crate::delivery::ImportId;
-    use crate::delivery::catalogue::{
+    use crate::kind::CostQl;
+    use crate::part::encode::line_columns;
+    use crate::publication::PublicationRow;
+    use pulsus_delivery::catalogue::{
         DigestRow, ImportRow, PartRow, StepRow, attempts_statement, digests_statement,
         newest_statement, parts_statement,
     };
-    use crate::delivery::publications::{
-        PublicationRow, newest_epoch_statement, scope_publications_statement,
-        source_publications_statement,
+    use pulsus_delivery::create::ImportId;
+    use pulsus_delivery::publications::{
+        newest_epoch_statement, scope_publications_statement, source_publications_statement,
     };
-    use crate::part::encode::line_columns;
-    use crate::sources::{
+    use pulsus_delivery::sources::{
         ManifestRow, SourceRow, newest_manifest_statement, source_list_statement,
     };
 
@@ -278,7 +262,7 @@ mod tests {
             content: "{}".to_owned(),
             quarantine_reason: String::new(),
             validate_only: false,
-            account_scope: Vec::new(),
+            registered: Vec::new(),
             created_at: 1,
             claim_id: 2,
         };
@@ -292,7 +276,7 @@ mod tests {
             happened_at: 1,
             claim_id: 2,
         };
-        let part = PartRow {
+        let part = PartRow::<CostQl> {
             tenant_id: "t1".to_owned(),
             identity: id.identity.clone(),
             attempt: 1,
@@ -301,7 +285,7 @@ mod tests {
             bytes: 1,
             row_count: 1,
             batch_id: (1, 2),
-            totals: Vec::new(),
+            summary: Vec::new(),
             faults: Vec::new(),
             faults_total: 0,
             held_at: 1,
@@ -444,7 +428,7 @@ mod tests {
                 ),
                 (
                     "part_standing",
-                    standing_statement::<PartRow>(&tables, &part.key_values()),
+                    standing_statement::<PartRow<CostQl>>(&tables, &part.key_values()),
                     vec![tenant, identity, attempt, ("part", "1")],
                 ),
                 (
@@ -464,7 +448,7 @@ mod tests {
                 ),
                 (
                     "scope_publications",
-                    scope_publications_statement(&tables, "t1", 7),
+                    scope_publications_statement::<CostQl>(&tables, "t1", 7),
                     vec![tenant, ("scope_key", "7")],
                 ),
                 (
@@ -534,7 +518,7 @@ mod tests {
             (ManifestRow::COLUMN_NAMES, "cost_manifests"),
             (ImportRow::COLUMN_NAMES, "cost_imports"),
             (StepRow::COLUMN_NAMES, "cost_import_steps"),
-            (PartRow::COLUMN_NAMES, "cost_import_parts"),
+            (PartRow::<CostQl>::COLUMN_NAMES, "cost_import_parts"),
             (DigestRow::COLUMN_NAMES, "cost_import_digests"),
             (PublicationRow::COLUMN_NAMES, "cost_publications"),
             (line_columns().as_slice(), LINE_TABLE),

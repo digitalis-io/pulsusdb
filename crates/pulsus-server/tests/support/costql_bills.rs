@@ -13,13 +13,15 @@ use bytes::Bytes;
 use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_catalogue::claim::{self, CatalogueTables, Standing, Statement};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::{DateBasis, Span, billed, invoiced, lines_held, published_batches};
-use pulsus_costql::delivery::catalogue::{StepRow, Uuid};
-use pulsus_costql::delivery::publications::{PublicationRow, newest_epoch, scope_publications};
-use pulsus_costql::delivery::publish::{Dates, ready};
-use pulsus_costql::faults_and_inserts::{LineSink, SinkError};
+use pulsus_costql::catalogue::{DateBasis, Span, billed, invoiced, published_batches};
 use pulsus_costql::focus::Version;
+use pulsus_costql::kind::CostQl;
 use pulsus_costql::part::reader::{Plan, read_part};
+use pulsus_costql::publication::{Dates, LinesHeld, PublicationRow};
+use pulsus_delivery::catalogue::{StepRow, Uuid};
+use pulsus_delivery::part::{LineSink, SinkError};
+use pulsus_delivery::publications::{newest_epoch, scope_publications};
+use pulsus_delivery::publish::{lines_held, ready};
 use serde_json::{Value, json};
 
 use super::costql::bill_lines::{BillLines, DECEMBER, NOVEMBER};
@@ -86,7 +88,7 @@ impl Bill {
     /// Of these files, `per_part` lines in each but the last.
     pub fn of_parts(files: Vec<Vec<u8>>, per_part: u64) -> Bill {
         let mut read = Digests::default();
-        let mut totals = pulsus_costql::delivery::totals::Totals::default();
+        let mut totals = pulsus_costql::totals::Totals::default();
         let mut row_count = 0;
         for file in &files {
             let lines = lines_of(file);
@@ -108,12 +110,7 @@ impl Bill {
             totals.add_rows(&summary.totals.rows());
             row_count += lines;
         }
-        let of_any = pulsus_costql::bill::delivery(
-            delivery("any", &"0".repeat(64), 1, 1)
-                .to_string()
-                .as_bytes(),
-        );
-        let sums = totals.shown(&of_any.expect("a create").sums);
+        let sums = totals.shown(&pulsus_costql::bill::SUMS);
         Bill {
             files,
             row_count,
@@ -475,7 +472,7 @@ impl Books<'_> {
              BillingPeriodStart, BillingPeriodEnd) SELECT '{tenant}', '{source_id}', \
              toUUID('{}'), {ordinal}, '{currency}', {}, {start}, {end}, {from}, {until}",
             self.tables.database,
-            pulsus_costql::delivery::catalogue::uuid_text(batch(number)),
+            pulsus_delivery::catalogue::uuid_text(batch(number)),
             amount * factor,
         );
         super::costql::run(client, &sql).await;
@@ -484,12 +481,12 @@ impl Books<'_> {
     /// The dates of these batches, once `lines` lines of them are there.
     async fn dates(&self, tenant: &str, batches: &[Uuid], lines: u64) -> Dates {
         if batches.is_empty() {
-            return ready(&[], 0).expect("nothing is missing");
+            return ready::<LinesHeld>(&[], 0).expect("nothing is missing");
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let (client, tables) = (self.first, &self.tables);
-            let held = lines_held(client, tables, tenant, "gcp-main", batches, deadline);
+            let held = lines_held::<CostQl>(client, tables, tenant, "gcp-main", batches, deadline);
             let held = held.await.expect("the lines held").expect("an answer");
             if let Some(dates) = ready(&held, lines) {
                 return dates;
@@ -504,7 +501,7 @@ impl Books<'_> {
         let named: Vec<Uuid> = batches.iter().map(|number| batch(*number)).collect();
         let (client, tables) = (self.first, &self.tables);
         let of_scope = u128::from(scope.as_bytes()[0]);
-        let before = scope_publications(client, tables, tenant, of_scope, &[]).await;
+        let before = scope_publications::<CostQl>(client, tables, tenant, of_scope, &[]).await;
         let before = before.expect("the scope's publications");
         let newest = newest_epoch(client, tables, tenant, of_scope, 0).await;
         let epoch = newest.expect("the newest epoch").epoch + 1;
@@ -562,7 +559,7 @@ impl Books<'_> {
              'InvoiceDetail' AS dataset, toUInt128(8) AS scope_key, [toUUID('{}')] AS batches) \
              FROM (SELECT * FROM {database}.cost_publications \
              WHERE tenant_id = '{tenant}' AND epoch = 3)",
-            pulsus_costql::delivery::catalogue::uuid_text(batch(OF_ANOTHER_DATASET)),
+            pulsus_delivery::catalogue::uuid_text(batch(OF_ANOTHER_DATASET)),
         );
         super::costql::run(self.first, &sql).await;
     }
@@ -698,7 +695,7 @@ pub async fn reports_read_their_own_bills(books: &Books<'_>, reports: &[Reports<
 fn named(batches: &[String]) -> String {
     let name_of = |held: &String| {
         let of_number = |number: u64| {
-            let text = pulsus_costql::delivery::catalogue::uuid_text(batch(number));
+            let text = pulsus_delivery::catalogue::uuid_text(batch(number));
             format!("gcp-main {text}")
         };
         let mut names = NAMES.iter();

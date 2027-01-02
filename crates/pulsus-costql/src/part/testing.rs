@@ -19,8 +19,8 @@ use super::reader::{PartSummary, Plan, read_part};
 pub(super) use crate::bill_lines::{
     ACCOUNT, BillLines, CHARGED, Column, NOVEMBER, Written, parquet_of, texts, times,
 };
-use crate::faults_and_inserts::{Fault, Faults, LineSink, SinkError};
 use crate::focus::Version;
+use pulsus_delivery::part::{Fault, Faults, LineSink, SinkError};
 
 /// A file of these columns, all optional.
 pub(super) fn file(columns: &[Column<'_>]) -> File {
@@ -207,13 +207,6 @@ pub(super) fn read(file: File, plan: &Plan) -> (PartSummary, Taken) {
 
 /// The faults as `row column check`.
 pub(super) fn named(faults: &Faults) -> Vec<String> {
-    let text = |fault: &Fault| {
-        format!(
-            "{} {} {}",
-            fault.row_ordinal,
-            fault.column,
-            fault.check.name()
-        )
-    };
+    let text = |fault: &Fault| format!("{} {} {}", fault.row_ordinal, fault.column, fault.check);
     faults.named.iter().map(text).collect()
 }

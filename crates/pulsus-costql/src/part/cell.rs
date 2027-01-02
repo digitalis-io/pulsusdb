@@ -10,7 +10,7 @@ use arrow_buffer::i256;
 use arrow_schema::{DataType, TimeUnit};
 
 use super::check::Check;
-use crate::delivery::totals::PLACES;
+use crate::totals::PLACES;
 
 /// One more than the largest stored number, in units of the last place.
 const TOO_LARGE: i128 = 10_i128.pow(38);

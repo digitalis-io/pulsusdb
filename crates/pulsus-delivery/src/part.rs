@@ -1,9 +1,29 @@
 //! What a part is read into, whatever it holds: its faults, and the inserts
-//! of its lines.
+//! of its lines, with the table they go to.
 
 use bytes::Bytes;
 
-use crate::part::check::Check;
+use crate::catalogue::StoredFault;
+use crate::kind::DataKind;
+
+/// Where the lines of one kind are stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinesTable {
+    /// Of every shard on a cluster.
+    pub name: String,
+    /// In the order in which a part's reader writes them.
+    pub columns: Vec<&'static str>,
+}
+
+impl LinesTable {
+    /// `dist_suffix` is given on a cluster.
+    pub fn of<Kind: DataKind>(dist_suffix: Option<&str>) -> LinesTable {
+        LinesTable {
+            name: format!("{}{}", Kind::ROWS_TABLE, dist_suffix.unwrap_or_default()),
+            columns: Kind::row_columns(),
+        }
+    }
+}
 
 /// How many faults of one part are named; the others are counted.
 const NAMED: usize = 1000;
@@ -11,7 +31,7 @@ const NAMED: usize = 1000;
 /// The most lines of one insert.
 const INSERT_LINES: u64 = 16_384;
 /// The most bytes of one insert, and of the texts of one line.
-pub(crate) const INSERT_BYTES: usize = 32 << 20;
+pub const INSERT_BYTES: usize = 32 << 20;
 /// Lines whose ordinals divided by this are equal go to one shard.
 const SHARD_LINES: u64 = 65_536;
 /// The bytes handed on at a time.
@@ -23,7 +43,8 @@ pub struct Fault {
     pub row_ordinal: u64,
     /// Empty when it is no column's.
     pub column: String,
-    pub check: Check,
+    /// What it is, by the name the sender reads.
+    pub check: &'static str,
 }
 
 /// The faults of one part: those of the file, then those of its lines.
@@ -40,9 +61,9 @@ impl Faults {
     }
 
     /// As a part's row holds them: row, column and check.
-    pub fn rows(&self) -> Vec<(u64, String, String)> {
+    pub fn rows(&self) -> Vec<StoredFault> {
         let rows = self.named.iter().map(|fault| {
-            let check = fault.check.name().to_owned();
+            let check = fault.check.to_owned();
             (fault.row_ordinal, fault.column.clone(), check)
         });
         rows.collect()
@@ -50,12 +71,12 @@ impl Faults {
 
     /// A fault of the file. It stands before those of lines, whenever it is
     /// found.
-    pub fn of_file(&mut self, column: &str, check: Check) {
+    pub fn of_file(&mut self, column: &str, check: impl Into<&'static str>) {
         let after = self.named.partition_point(|fault| fault.row_ordinal == 0);
         let fault = Fault {
             row_ordinal: 0,
             column: column.to_owned(),
-            check,
+            check: check.into(),
         };
         self.named.insert(after, fault);
         self.named.truncate(NAMED);
@@ -63,16 +84,26 @@ impl Faults {
     }
 
     /// A fault of a line. Lines come in their order.
-    pub fn of_line(&mut self, row_ordinal: u64, column: &str, check: Check) {
+    pub fn of_line(&mut self, row_ordinal: u64, column: &str, check: impl Into<&'static str>) {
         if self.named.len() < NAMED {
             self.named.push(Fault {
                 row_ordinal,
                 column: column.to_owned(),
-                check,
+                check: check.into(),
             });
         }
         self.total += 1;
     }
+}
+
+/// What a part turned out to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartRead<Summary> {
+    /// The lines read.
+    pub row_count: u64,
+    /// That of nothing when there is a fault.
+    pub summary: Summary,
+    pub faults: Faults,
 }
 
 /// Nobody takes what is read any more: the request has ended, or storing
@@ -100,7 +131,7 @@ pub trait LineSink {
 
 /// The insert that is being filled.
 #[derive(Default)]
-pub(crate) struct Insert {
+pub struct Insert {
     lines: u64,
     bytes: usize,
     /// The ordinal of its first line.
@@ -113,7 +144,7 @@ pub(crate) struct Insert {
 impl Insert {
     /// Takes one line, after ending the insert when the line no longer
     /// belongs to it.
-    pub(crate) fn take(
+    pub fn take(
         &mut self,
         row_ordinal: u64,
         digest: [u8; 32],
@@ -139,7 +170,7 @@ impl Insert {
         Ok(())
     }
 
-    pub(crate) fn end(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
+    pub fn end(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
         if self.lines == 0 {
             return Ok(());
         }

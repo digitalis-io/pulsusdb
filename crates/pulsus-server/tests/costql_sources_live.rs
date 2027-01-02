@@ -16,7 +16,7 @@ use futures::StreamExt;
 use pulsus_catalogue::claim::{self as catalogue, CatalogueTables, Standing};
 use pulsus_clickhouse::ChClient;
 use pulsus_costql::source::Registration;
-use pulsus_costql::sources::SourceRow;
+use pulsus_delivery::sources::SourceRow;
 
 use costql::{
     Reply, SOURCES, Server, Statements, call, manifest, manifest_path, run, source, stored,

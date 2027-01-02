@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use futures::StreamExt;
-use pulsus_costql::errors::CostError;
+use pulsus_delivery::errors::DeliveryError;
+use pulsus_delivery::kind::DataKind;
+use pulsus_delivery::log::Event;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
@@ -53,17 +55,17 @@ const NOT_ARRIVED: &str = "the part did not arrive in time";
 
 /// Writes `body` to a file in `directory`, hashing it on the way. What the
 /// disk takes counts as the sender's time does.
-pub(super) async fn spool(
+pub(super) async fn spool<Kind: DataKind>(
     directory: &Path,
     name: &str,
     body: Body,
     (place, room): (Place, Room),
     arrival: &Arrival,
-) -> Result<Spooled, CostError> {
+) -> Result<Spooled, DeliveryError> {
     let whole_by: Deadline = (arrival.whole_by, NOT_ARRIVED);
     let directory = directory.to_owned();
     let path = directory.join(name);
-    let mut kept = on_disk(whole_by, move || {
+    let mut kept = on_disk::<Kind, _>(whole_by, move || {
         std::fs::create_dir_all(directory)?;
         let file = unnamed_file(&path)?;
         Ok(Kept { file, room, place })
@@ -77,17 +79,17 @@ pub(super) async fn spool(
         answer_by = Instant::now() + arrival.storing;
         bytes += chunk.len() as u64;
         if bytes > arrival.most_bytes {
-            return Err(CostError::PartTooLarge(arrival.most_bytes));
+            return Err(DeliveryError::PartTooLarge(arrival.most_bytes));
         }
         digest.update(&chunk);
         // This may be the last chunk: nobody knows yet.
-        kept = on_disk(whole_by.min((answer_by, NOT_STORED)), move || {
+        kept = on_disk::<Kind, _>(whole_by.min((answer_by, NOT_STORED)), move || {
             kept.file.write_all(&chunk)?;
             Ok(kept)
         })
         .await?;
     }
-    let kept = on_disk((answer_by, NOT_STORED), move || {
+    let kept = on_disk::<Kind, _>((answer_by, NOT_STORED), move || {
         kept.file.rewind()?;
         Ok(kept)
     })
@@ -102,22 +104,22 @@ pub(super) async fn spool(
 
 /// What `step` answers, unless its deadline passes first: then it goes on,
 /// and what it was given is there until it has ended.
-async fn on_disk<Done: Send + 'static>(
+async fn on_disk<Kind: DataKind, Done: Send + 'static>(
     deadline: Deadline,
     step: impl FnOnce() -> io::Result<Done> + Send + 'static,
-) -> Result<Done, CostError> {
+) -> Result<Done, DeliveryError> {
     let done = in_time(deadline, tokio::task::spawn_blocking(step)).await?;
     done.unwrap_or_else(|ended| Err(ended.into()))
-        .map_err(not_written)
+        .map_err(not_written::<Kind>)
 }
 
 /// What `step` answers, unless its deadline passes first.
 pub(super) async fn in_time<Step: Future>(
     (until, late): Deadline,
     step: Step,
-) -> Result<Step::Output, CostError> {
+) -> Result<Step::Output, DeliveryError> {
     let done = tokio::time::timeout_at(until, step).await;
-    done.map_err(|_| CostError::NotNow(late.to_owned()))
+    done.map_err(|_| DeliveryError::NotNow(late.to_owned()))
 }
 
 /// A new file whose name is gone as soon as it is open: whatever ends this
@@ -135,22 +137,24 @@ fn unnamed_file(path: &Path) -> io::Result<File> {
 async fn next_chunk(
     chunks: &mut axum::body::BodyDataStream,
     arrival: &Arrival,
-) -> Result<Option<Bytes>, CostError> {
+) -> Result<Option<Bytes>, DeliveryError> {
     let until = arrival.whole_by.min(Instant::now() + arrival.silence);
     let chunk = in_time((until, NOT_ARRIVED), chunks.next()).await?;
     // The sender has gone; nobody hears this.
     chunk
         .transpose()
-        .map_err(|_| CostError::NotNow("the part did not arrive whole".to_owned()))
+        .map_err(|_| DeliveryError::NotNow("the part did not arrive whole".to_owned()))
 }
 
-fn not_written(failure: io::Error) -> CostError {
-    tracing::warn!(%failure, "a part of a bill could not be written to disk");
-    CostError::NotNow("cannot write the part to disk".to_owned())
+fn not_written<Kind: DataKind>(failure: io::Error) -> DeliveryError {
+    Kind::log(Event::PartNotWritten(&failure));
+    DeliveryError::NotNow("cannot write the part to disk".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
+    use pulsus_costql::kind::CostQl;
+
     use super::super::places::Places;
     use super::*;
 
@@ -186,7 +190,8 @@ mod tests {
             let taken = places.take("t1", 15).expect("a place");
             let name = format!("pulsus-spool-{}-{slow}-{storing:?}", std::process::id());
             let body = Body::from_stream(chunks);
-            let spooled = spool(&std::env::temp_dir(), &name, body, taken, &arrival).await;
+            let spooled =
+                spool::<CostQl>(&std::env::temp_dir(), &name, body, taken, &arrival).await;
             let took = began.elapsed();
             match spooled {
                 Ok(spooled) => {

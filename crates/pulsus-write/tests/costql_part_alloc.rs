@@ -25,12 +25,13 @@ use parquet::file::properties::WriterProperties;
 use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_catalogue::claim;
 use pulsus_costql::bill;
-use pulsus_costql::delivery::ImportId;
-use pulsus_costql::delivery::catalogue::{Attempt, Import, new_batch_id};
+use pulsus_costql::kind::CostQl;
 use pulsus_costql::source::{Manifest, Registration};
-use pulsus_costql::sources::{ManifestRow, SourceRow};
-use pulsus_write::ingest::costql::places::Places;
-use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake, Limits};
+use pulsus_delivery::catalogue::{Attempt, Import, new_batch_id};
+use pulsus_delivery::create::ImportId;
+use pulsus_delivery::sources::{ManifestRow, SourceRow};
+use pulsus_write::ingest::delivery::places::Places;
+use pulsus_write::ingest::delivery::{ArrivingPart, Destination, Intake, Limits};
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
 
@@ -107,7 +108,7 @@ async fn peak_of(to: &Destination, intake: &Intake, path: &Path, lines: usize) -
                 content_hash: delivery.content_hash.clone(),
                 content: String::new(),
                 quarantine_reason: String::new(),
-                account_scope: vec!["A".to_owned()],
+                registered: vec!["A".to_owned()],
                 created_at: 1_794_819_600_000,
             },
             steps: Vec::new(),
@@ -159,7 +160,7 @@ async fn memory_of_a_part() {
     }
     let database = pulsus_testkit::test_db("pulsus_costql_part_alloc");
     let (admin, tables) = build(&database).await;
-    let to = Destination::new(connect(&database).await, tables, None);
+    let to = Destination::new::<CostQl>(connect(&database).await, tables, None);
     register(&to).await;
 
     let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("costql-part-alloc");

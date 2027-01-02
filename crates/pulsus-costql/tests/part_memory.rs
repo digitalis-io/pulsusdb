@@ -14,9 +14,9 @@ use parquet::file::metadata::{
     ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
 };
 use parquet::file::properties::{WriterProperties, WriterPropertiesBuilder};
-use pulsus_costql::faults_and_inserts::{LineSink, SinkError};
 use pulsus_costql::focus::Version;
 use pulsus_costql::part::reader::{Plan, read_part};
+use pulsus_delivery::part::{LineSink, SinkError};
 
 #[path = "support/bill_lines.rs"]
 mod bill_lines;

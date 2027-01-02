@@ -8,12 +8,27 @@ use pulsus_catalogue::claim::{
 };
 use pulsus_clickhouse::{ChClient, ChError};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-pub(crate) const SOURCE: KeyColumn = KeyColumn {
+use crate::fields::{Place, Refusal};
+
+/// The key column of a source.
+pub const SOURCE: KeyColumn = KeyColumn {
     column: "source_id",
     parameter: "source_id",
     kind: "String",
 };
+
+/// What `pulsus_model::is_identifier` asks of a source's ID.
+pub const SOURCE_ID_RULE: &str = "must be 1 to 150 letters, digits, '_', '.' or '-'";
+
+/// The check of a registration's `source_id`.
+pub fn source_id(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str() {
+        Some(text) if pulsus_model::is_identifier(text.as_bytes()) => Ok(()),
+        _ => place.refuse(SOURCE_ID_RULE),
+    }
+}
 
 const MAPPING_VERSION: KeyColumn = KeyColumn {
     column: "mapping_version",
@@ -24,7 +39,7 @@ const MAPPING_VERSION: KeyColumn = KeyColumn {
 /// What stands of a registration: its `sha256`, `content` and `registered_at`.
 type Registered = (String, String, i64);
 
-/// A source's registration, as `cost_sources` holds it.
+/// A source's registration, as `sources` holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct SourceRow {
     pub tenant_id: String,
@@ -41,7 +56,7 @@ pub struct SourceRow {
 impl CatalogueRow for SourceRow {
     type Standing = Registered;
 
-    const TABLE: &'static str = "cost_sources";
+    const TABLE: &'static str = "sources";
     const STANDING: &'static str = "sha256, content, registered_at";
     const KEY: &'static [KeyColumn] = &[TENANT, SOURCE];
 
@@ -65,7 +80,7 @@ impl CatalogueRow for SourceRow {
     }
 }
 
-/// One version of a source's manifest, as `cost_manifests` holds it.
+/// One version of a source's manifest, as `manifests` holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct ManifestRow {
     pub tenant_id: String,
@@ -83,7 +98,7 @@ pub struct ManifestRow {
 impl CatalogueRow for ManifestRow {
     type Standing = Registered;
 
-    const TABLE: &'static str = "cost_manifests";
+    const TABLE: &'static str = "manifests";
     const STANDING: &'static str = "sha256, content, registered_at";
     const KEY: &'static [KeyColumn] = &[TENANT, SOURCE, MAPPING_VERSION];
 
@@ -115,20 +130,20 @@ impl CatalogueRow for ManifestRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Row, Serialize, Deserialize)]
 pub struct NewestManifest {
     /// The source's `content`; empty when there is no such source.
-    pub(crate) registration: String,
-    pub(crate) source_claims: u64,
-    pub(crate) source_holders: u64,
+    pub registration: String,
+    pub source_claims: u64,
+    pub source_holders: u64,
     /// How many versions are registered.
-    pub(crate) versions: u64,
+    pub versions: u64,
     /// 0 when there is none.
-    pub(crate) newest: u64,
+    pub newest: u64,
     /// 1 when the version asked for is.
-    pub(crate) registered: u8,
+    pub registered: u8,
     /// Its `content`; empty when it is not registered.
-    pub(crate) manifest: String,
-    pub(crate) manifest_claims: u64,
-    pub(crate) manifest_holders: u64,
-    pub(crate) servers: u64,
+    pub manifest: String,
+    pub manifest_claims: u64,
+    pub manifest_holders: u64,
+    pub servers: u64,
 }
 
 impl NewestManifest {
@@ -171,21 +186,21 @@ impl Counted for NewestManifest {
 const MANIFEST_NEWEST: &str = "\
 SELECT registration, source_claims, source_holders, versions, newest, registered, manifest, manifest_claims, manifest_holders, {servers} AS servers
 FROM (SELECT any(content) AS registration, uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
-      FROM {all_servers:cost_sources} WHERE tenant_id = {tenant:String} AND source_id = {source_id:String}) AS source
+      FROM {all_servers:{language}_sources} WHERE tenant_id = {tenant:String} AND source_id = {source_id:String}) AS source
 CROSS JOIN (SELECT count() AS versions, max(mapping_version) AS newest, countIf(mapping_version = {mapping_version:UInt64}) > 0 AS registered,
                    anyIf(content, mapping_version = {mapping_version:UInt64}) AS manifest, max(claims) AS manifest_claims, min(holders) AS manifest_holders
             FROM (SELECT mapping_version, any(content) AS content, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
-                  FROM {all_servers:cost_manifests}
+                  FROM {all_servers:{language}_manifests}
                   WHERE tenant_id = {tenant:String} AND source_id = {source_id:String} GROUP BY mapping_version)) AS manifests";
 
-pub(crate) fn newest_manifest_statement(
+pub fn newest_manifest_statement(
     tables: &CatalogueTables,
     tenant: &str,
     source_id: &str,
     mapping_version: u64,
 ) -> Statement {
     Statement {
-        tables: "cost_sources, cost_manifests",
+        tables: tables.render("{language}_sources, {language}_manifests"),
         sql: tables.render(MANIFEST_NEWEST),
         parameters: vec![
             (TENANT.parameter, tenant.to_owned()),
@@ -248,18 +263,18 @@ impl Counted for ListedSource {
 const SOURCE_LIST: &str = "\
 SELECT source_id, standing, source_claims, source_holders, mapping_versions, newest_manifest, manifest_claims, manifest_holders, {servers} AS servers
 FROM (SELECT source_id, any((content, registered_at)) AS standing, uniqExact(claim_id) AS source_claims, uniqExact(hostName()) AS source_holders
-      FROM {all_servers:cost_sources} WHERE tenant_id = {tenant:String} GROUP BY source_id) AS sources
+      FROM {all_servers:{language}_sources} WHERE tenant_id = {tenant:String} GROUP BY source_id) AS sources
 LEFT JOIN (SELECT source_id, arraySort(groupArray(mapping_version)) AS mapping_versions, argMax(content, mapping_version) AS newest_manifest,
                   max(claims) AS manifest_claims, min(holders) AS manifest_holders
            FROM (SELECT source_id, mapping_version, any(content) AS content, uniqExact(claim_id) AS claims, uniqExact(hostName()) AS holders
-                 FROM {all_servers:cost_manifests} WHERE tenant_id = {tenant:String} GROUP BY source_id, mapping_version)
+                 FROM {all_servers:{language}_manifests} WHERE tenant_id = {tenant:String} GROUP BY source_id, mapping_version)
            GROUP BY source_id) AS versions
     USING (source_id)
 ORDER BY source_id";
 
-pub(crate) fn source_list_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
+pub fn source_list_statement(tables: &CatalogueTables, tenant: &str) -> Statement {
     Statement {
-        tables: "cost_sources, cost_manifests",
+        tables: tables.render("{language}_sources, {language}_manifests"),
         sql: tables.render(SOURCE_LIST),
         parameters: vec![(TENANT.parameter, tenant.to_owned())],
     }

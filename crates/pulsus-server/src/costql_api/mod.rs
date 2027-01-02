@@ -2,50 +2,47 @@
 //! are registered and listed, and a bill arrives in parts, is committed,
 //! checked and published. Mounted where the writer is.
 //!
-//! Every handler takes a [`request::CostCaller`] or the
-//! [`request::CostRequest`] it is part of, which is where the login is asked
-//! for: these routes stand outside the login layer, so that a
-//! method a path does not have is answered `405` first.
-
-#[path = "../delivery_api/imports.rs"]
-mod imports;
-#[path = "../delivery_api/request.rs"]
-mod request;
-#[path = "../delivery_api/sources.rs"]
-mod sources;
+//! The handlers are those of every delivery ([`crate::delivery_api`]). Each
+//! asks for the login itself: these routes stand outside the login layer, so
+//! that a method a path does not have is answered `405` first.
 
 use std::sync::Arc;
 
 use axum::routing::{get, post, put};
 use axum::{Extension, Router};
 use pulsus_config::Config;
-use pulsus_write::ingest::costql::{Checks, Intake};
+use pulsus_costql::kind::CostQl;
+use pulsus_write::ingest::delivery::{Checks, Intake};
 
 use crate::app::AppState;
+use crate::delivery_api::{imports, sources};
 
 /// `.route`-only with literal paths.
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/api/v1/cost/sources",
-            get(sources::list).post(sources::register),
+            get(sources::list::<CostQl>).post(sources::register::<CostQl>),
         )
         .route(
             "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
-            put(sources::register_manifest),
+            put(sources::register_manifest::<CostQl>),
         )
         .route(
             "/api/v1/cost/sources/{source_id}/imports",
-            post(imports::create),
+            post(imports::create::<CostQl>),
         )
-        .route("/api/v1/cost/imports/{import_id}", get(imports::show))
+        .route(
+            "/api/v1/cost/imports/{import_id}",
+            get(imports::show::<CostQl>),
+        )
         .route(
             "/api/v1/cost/imports/{import_id}/commit",
-            post(imports::commit),
+            post(imports::commit::<CostQl>),
         )
         .route(
             "/api/v1/cost/imports/{import_id}/replay",
-            post(imports::replay),
+            post(imports::replay::<CostQl>),
         )
         .layer(Extension(Arc::new(Checks::default())))
 }
@@ -56,7 +53,7 @@ pub(crate) fn upload_router(config: &Config) -> Router<AppState> {
     Router::new()
         .route(
             "/api/v1/cost/imports/{import_id}/parts/{part}",
-            put(imports::send_part),
+            put(imports::send_part::<CostQl>),
         )
         .layer(Extension(Arc::new(Intake::new(config))))
 }

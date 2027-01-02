@@ -18,11 +18,12 @@ use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_catalogue::claim::ClaimError;
 use pulsus_clickhouse::ChClient;
 use pulsus_costql::bill;
-use pulsus_costql::delivery::ImportId;
-use pulsus_costql::delivery::catalogue::{Uuid, import_attempts};
-use pulsus_costql::errors::CostError;
-use pulsus_write::ingest::costql::places::Places;
-use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake, Limits};
+use pulsus_costql::kind::CostQl;
+use pulsus_delivery::catalogue::{Uuid, import_attempts};
+use pulsus_delivery::create::ImportId;
+use pulsus_delivery::errors::DeliveryError;
+use pulsus_write::ingest::delivery::places::Places;
+use pulsus_write::ingest::delivery::{ArrivingPart, Destination, Intake, Limits};
 use serde_json::json;
 
 use costql::{
@@ -103,7 +104,12 @@ struct Direct<'a> {
 }
 
 impl Direct<'_> {
-    async fn receive(&self, import: &str, file: &[u8], batch_id: Uuid) -> Result<(), CostError> {
+    async fn receive(
+        &self,
+        import: &str,
+        file: &[u8],
+        batch_id: Uuid,
+    ) -> Result<(), DeliveryError> {
         let Direct {
             cluster,
             servers,
@@ -111,7 +117,7 @@ impl Direct<'_> {
         } = *self;
         let client = cluster.client_of(&cluster.node_a, insert_quorum).await;
         let tables = cluster.tables(servers, insert_quorum);
-        let to = Destination::new(client, tables, Some(SUFFIX));
+        let to = Destination::new::<CostQl>(client, tables, Some(SUFFIX));
         let id = ImportId::parse(import).expect("an import's ID");
         let attempts = import_attempts(&to.client, &to.tables, TENANT, &id.identity).await?;
         let attempt = attempts.last().expect("the import").clone();
@@ -358,7 +364,7 @@ async fn a_server_out_of_reach(cluster: &Cluster, on_a: &Server) {
     assert!(
         matches!(
             refused,
-            Err(CostError::Unavailable(ClaimError::NotOnEveryServer))
+            Err(DeliveryError::Unavailable(ClaimError::NotOnEveryServer))
         ),
         "{refused:?}"
     );

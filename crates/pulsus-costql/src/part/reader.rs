@@ -9,10 +9,10 @@ use super::columns::targets;
 use super::encode::Encoder;
 use super::line::{CURRENCY, Delivered, Maker, Stored, digest, write_line};
 use super::pages::Opened;
-use crate::delivery::totals::Totals;
-use crate::faults_and_inserts::{Faults, INSERT_BYTES, Insert, LineSink, SinkError};
 use crate::focus::Version;
 use crate::source::{Manifest, ResourceId, RowClass};
+use crate::totals::Totals;
+use pulsus_delivery::part::{Faults, INSERT_BYTES, Insert, LineSink, SinkError};
 
 /// What a part is read by.
 #[derive(Debug, Clone)]
