@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -356,6 +357,92 @@ impl Sender {
             })
             .collect()
     }
+}
+
+/// A server whose log lines go to a file, which is removed with this.
+pub struct Logged {
+    pub server: Server,
+    path: PathBuf,
+}
+
+impl Logged {
+    pub fn spawn(port: u16, env: &[(&str, &str)]) -> Logged {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("log-{port}-{}.log", std::process::id()));
+        let log = std::fs::File::create(&path).expect("the log");
+        Logged {
+            server: Server::spawn_logging_to(port, env, log.into()),
+            path,
+        }
+    }
+
+    /// Its lines so far, without their colours.
+    pub fn lines(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(&self.path).expect("the log");
+        log.lines().map(plain).collect()
+    }
+
+    /// What is said with `sentence` of `import`, after the level and without
+    /// the time that the work took. Waits for it, for 10 s. Two requests can
+    /// check the same import, and then say the same.
+    pub fn said_of(&self, import: &str, sentence: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut lines = loop {
+            let mut lines = self.lines();
+            lines.retain(|line| line.contains(sentence) && line.contains(import));
+            if !lines.is_empty() {
+                break lines;
+            }
+            assert!(Instant::now() < deadline, "{import}: no line {sentence}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        for line in &mut lines {
+            let (_, said) = line.split_once("INFO ").expect("its level");
+            *line = without_the_time(said);
+        }
+        lines.dedup();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        lines.remove(0)
+    }
+}
+
+/// `line` without how long the work took, which is a number.
+fn without_the_time(line: &str) -> String {
+    let is_kept = |word: &&str| {
+        let took = word
+            .strip_prefix("took_ms=")
+            .or(word.strip_prefix("milliseconds="));
+        assert!(
+            took.is_none_or(|took| took.parse::<u64>().is_ok()),
+            "{line}"
+        );
+        took.is_none()
+    };
+    line.split(' ')
+        .filter(is_kept)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A line of a log without its colours.
+pub fn plain(line: &str) -> String {
+    let mut line = line.to_owned();
+    for code in [
+        "\u{1b}[0m",
+        "\u{1b}[2m",
+        "\u{1b}[3m",
+        "\u{1b}[32m",
+        "\u{1b}[33m",
+    ] {
+        line = line.replace(code, "");
+    }
+    line
 }
 
 /// A manifest's path.

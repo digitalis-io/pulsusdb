@@ -10,7 +10,7 @@ use pulsus_promql::{
 };
 
 use crate::error::{Code, LanguageError};
-use crate::registry::{Label, Name, Registry, Shown, Use};
+use crate::registry::{Name, NamedLabel, Registry, Shown, Use};
 
 /// What a request asks a language.
 #[derive(Debug, Clone, Copy)]
@@ -36,11 +36,12 @@ pub struct Form<'a, Amount: 'static, Value: 'static> {
     pub selector: &'a SelectorSpec,
     /// The filters with their labels, all of them as written.
     pub filters: Vec<Filter<Value>>,
-    /// Those of a series, in the registry's order, each once.
-    pub labels: Vec<&'static Label<Value>>,
+    /// Those of a series, in the registry's order, each once; of one
+    /// beginning, in the order in which the query names them.
+    pub labels: Vec<NamedLabel<Value>>,
 }
 
-pub type Filter<Value> = (&'static Label<Value>, MatchOp, String);
+pub type Filter<Value> = (NamedLabel<Value>, MatchOp, String);
 
 /// The question of `asked`, or why it is refused.
 pub fn read<'a, Amount, Value>(
@@ -76,18 +77,45 @@ pub fn read<'a, Amount, Value>(
         KeptLabels::Only(names) => (names, false),
         KeptLabels::AllBut(names) => (names, true),
     };
-    for label in grouped {
-        places.check_grouping(label, without)?;
+    let grouped = grouped
+        .iter()
+        .map(|label| places.of_grouping(label, without))
+        .collect::<Result<Vec<_>, _>>()?;
+    let with_beside = |named: &NamedLabel<Value>| name.with_beside(named).collect::<Vec<_>>();
+    let grouped: Vec<_> = grouped.iter().flat_map(with_beside).collect();
+    let filtered = filters.iter().map(|(named, ..)| named);
+    let filtered: Vec<_> = filtered.flat_map(with_beside).collect();
+    let is_in = |labels: &[NamedLabel<Value>], named: &NamedLabel<Value>| {
+        labels.iter().any(|label| label.name == named.name)
+    };
+    let is_kept = |named: &NamedLabel<Value>| match kept {
+        _ if named.label.shown == Shown::Always => true,
+        KeptLabels::Nothing => false,
+        KeptLabels::Only(_) => is_in(&grouped, named),
+        KeptLabels::AllBut(_) => {
+            let is_offered = named.label.shown == Shown::Default || is_in(&filtered, named);
+            is_offered && !is_in(&grouped, named)
+        }
+    };
+    let mut labels: Vec<NamedLabel<Value>> = Vec::new();
+    for label in name.labels {
+        // A beginning stands for each label of it that the query names.
+        let of_row = match label.is_beginning() {
+            false => vec![label.named()],
+            true => {
+                let named = grouped.iter().chain(&filtered);
+                let of_row = named.filter(|named| named.label.name == label.name);
+                of_row.cloned().collect()
+            }
+        };
+        for named in of_row {
+            if is_kept(&named) && !is_in(&labels, &named) {
+                labels.push(named);
+            }
+        }
     }
-    let is_offered = |label: &Label<Value>| {
-        let mut filtered = filters.iter().map(|(filtered, ..)| filtered.name);
-        !without || label.shown == Shown::Default || filtered.any(|name| name == label.name)
-    };
-    let is_kept = |label: &&Label<Value>| {
-        label.shown == Shown::Always || (kept.keeps(label.name) && is_offered(label))
-    };
     Ok(Form {
-        labels: name.labels.iter().filter(is_kept).collect(),
+        labels,
         name,
         amount,
         selector,
@@ -210,7 +238,7 @@ struct Places<'a, Amount: 'static, Value: 'static> {
 }
 
 impl<Amount, Value> Places<'_, Amount, Value> {
-    fn label(&self, name: &str) -> Result<&'static Label<Value>, LanguageError> {
+    fn label(&self, name: &str) -> Result<NamedLabel<Value>, LanguageError> {
         self.name.label(name).ok_or_else(|| {
             let (noun, labels) = (self.registry.noun, self.name.label_list());
             LanguageError::new(
@@ -221,19 +249,19 @@ impl<Amount, Value> Places<'_, Amount, Value> {
     }
 
     /// One that stands in no filter yet is missing everywhere.
-    fn later(&self, label: &Label<Value>) -> LanguageError {
-        let place = match label.filter {
+    fn later(&self, named: &NamedLabel<Value>) -> LanguageError {
+        let place = match named.label.filter {
             Use::Later => format!("for {}s", self.registry.noun),
             _ => "for grouping".to_owned(),
         };
-        not_available(label.name, &place, "")
+        not_available(&named.name, &place, "")
     }
 
-    fn of_filter(&self, name: &str) -> Result<&'static Label<Value>, LanguageError> {
-        let label = self.label(name)?;
-        match label.filter {
-            Use::Yes => Ok(label),
-            Use::Later => Err(self.later(label)),
+    fn of_filter(&self, name: &str) -> Result<NamedLabel<Value>, LanguageError> {
+        let named = self.label(name)?;
+        match named.label.filter {
+            Use::Yes => Ok(named),
+            Use::Later => Err(self.later(&named)),
             Use::Never(code, why) => Err(LanguageError::new(
                 code,
                 format!(
@@ -244,15 +272,15 @@ impl<Amount, Value> Places<'_, Amount, Value> {
         }
     }
 
-    fn check_grouping(&self, name: &str, without: bool) -> Result<(), LanguageError> {
-        let label = self.label(name)?;
+    fn of_grouping(&self, name: &str, without: bool) -> Result<NamedLabel<Value>, LanguageError> {
+        let named = self.label(name)?;
         let (operator, place) = match without {
-            true => ("without", label.without),
-            false => ("by", label.by),
+            true => ("without", named.label.without),
+            false => ("by", named.label.by),
         };
         match place {
-            Use::Yes => Ok(()),
-            Use::Later => Err(self.later(label)),
+            Use::Yes => Ok(named),
+            Use::Later => Err(self.later(&named)),
             Use::Never(code, why) => Err(LanguageError::new(
                 code,
                 format!("sum {operator} ({name}) {why}"),
@@ -334,7 +362,7 @@ mod tests {
     use pulsus_promql::plan::{DEFAULT_LOOKBACK_MS, PlanParams};
 
     use super::*;
-    use crate::registry::label;
+    use crate::registry::{Label, label};
 
     static LABELS: &[Label<&str>] = &[
         label("author", "author_id", Shown::Default),
@@ -355,6 +383,11 @@ mod tests {
             without: Use::Later,
             ..label("length", "", Shown::Named)
         },
+        Label {
+            beside: &["mark_type:"],
+            ..label("mark:", "mark", Shown::Named)
+        },
+        label("mark_type:", "mark_type", Shown::Named),
         Label {
             without: Use::Never(Code::UnitMismatch, "would add pages and words"),
             ..label("unit", "'pages'", Shown::Always)
@@ -408,10 +441,11 @@ mod tests {
             now_ms: 0,
             most_series: None,
         };
+        let shown = |named: &NamedLabel<&str>| format!("{}{}", named.label.value, named.key());
         match read(&asked, &NOTES) {
             Err(refused) => refused.to_string(),
             Ok(form) => {
-                let labels: Vec<&str> = form.labels.iter().map(|label| label.value).collect();
+                let labels: Vec<String> = form.labels.iter().map(shown).collect();
                 let filters = form.filters.iter();
                 let filters: Vec<String> = filters
                     .map(|(label, operator, value)| format!("{} {operator:?} {value}", label.name))
@@ -439,7 +473,7 @@ mod tests {
         );
         let of_label = text(
             "UNKNOWN_DIMENSION: pod is not a label of a note name; these are: author, folder, \
-             day, unit",
+             day, mark:<key>, mark_type:<key>, unit",
         );
         let later = |what: &str| {
             text(&format!(
@@ -510,6 +544,30 @@ mod tests {
             (
                 "sum by (length) (PAGES)",
                 later("length is not available for grouping"),
+            ),
+            (
+                "sum by (\"mark:a:b\") (PAGES)",
+                text(r#"7: ["marka:b", "mark_typea:b", "'pages'"] []"#),
+            ),
+            (
+                "sum by (\"mark:b\", \"mark_type:b\", \"mark:a\", \"mark:b\") (PAGES)",
+                text(r#"7: ["markb", "marka", "mark_typeb", "mark_typea", "'pages'"] []"#),
+            ),
+            (
+                "sum by (\"mark_type:a\") (PAGES)",
+                text(r#"7: ["mark_typea", "'pages'"] []"#),
+            ),
+            (
+                "sum_over_time(noteql:pages{\"mark:a\"=\"x\"}[1d])",
+                text(r#"7: ["author_id", "marka", "mark_typea", "'pages'"] ["mark:a Eq x"]"#),
+            ),
+            (
+                "sum without (\"mark:a\") (sum_over_time(noteql:pages{\"mark:a\"=\"x\"}[1d]))",
+                text(r#"7: ["author_id", "'pages'"] ["mark:a Eq x"]"#),
+            ),
+            (
+                "sum by (\"mark:\") (PAGES)",
+                of_label.replace("pod is", "mark: is"),
             ),
             (
                 "sum without (unit) (PAGES)",

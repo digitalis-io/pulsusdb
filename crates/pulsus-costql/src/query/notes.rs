@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Serialize, Serializer};
 
+use super::bills::{BillState, Lack, Picked};
 use super::grid::{Grid, Reason, Window};
 use super::registry::Amount;
 use crate::catalogue::date_time;
@@ -106,6 +107,7 @@ pub struct Notes {
     /// JSON: what the response's member holds.
     pub facts: String,
     pub warnings: Vec<String>,
+    pub infos: Vec<String>,
 }
 
 /// `all`: the limits of all figures together; `None` when no source in scope
@@ -163,7 +165,125 @@ pub fn notes(
     Notes {
         facts: serde_json::to_string(&facts).unwrap_or_default(),
         warnings,
+        infos: Vec::new(),
     }
+}
+
+/// What the member holds for whole bills, in this order.
+#[derive(Serialize)]
+struct FactsOfBills<'a> {
+    attribution: &'static str,
+    complete_until: Vec<Completeness<'a>>,
+    bills: Vec<Bill<'a>>,
+}
+
+/// A bill that counts.
+#[derive(Serialize)]
+struct Bill<'a> {
+    source_id: &'a str,
+    billing_account: &'a str,
+    month: String,
+    from: Second,
+    until: Second,
+    state: BillState,
+}
+
+/// What an answer says of the whole bills that it is made of.
+pub fn of_bills(sources: &[Source], picked: &Picked) -> Notes {
+    let facts = FactsOfBills {
+        attribution: "bill",
+        complete_until: sources.iter().map(completeness).collect(),
+        bills: picked
+            .bills
+            .iter()
+            .map(|bill| Bill {
+                source_id: &bill.source_id,
+                billing_account: &bill.account,
+                month: bill.period.month(),
+                from: Second(bill.period.from),
+                until: Second(bill.period.until),
+                state: bill.state,
+            })
+            .collect(),
+    };
+    // From the first beginning of a source's bills to their last end.
+    let span_of = |source: &Source| {
+        let of_source = picked.bills.iter();
+        let of_source = of_source.filter(|bill| bill.source_id == source.source_id);
+        of_source.fold((u32::MAX, 0), |(first, last), bill| {
+            (first.min(bill.period.from), last.max(bill.period.until))
+        })
+    };
+    let warnings = of_sources(sources, span_of);
+    Notes {
+        facts: serde_json::to_string(&facts).unwrap_or_default(),
+        warnings: warnings.chain(bills_lacking(sources, picked)).collect(),
+        infos: months_counted(picked).into_iter().collect(),
+    }
+}
+
+/// Each month once, and whether one of its bills is open; `None` if no bill
+/// counts.
+fn months_counted(picked: &Picked) -> Option<String> {
+    let mut months: BTreeMap<String, bool> = BTreeMap::new();
+    for bill in &picked.bills {
+        *months.entry(bill.period.month()).or_default() |= bill.state == BillState::Open;
+    }
+    let months: Vec<String> = months
+        .into_iter()
+        .map(|(month, is_open)| if is_open { month + " (open)" } else { month })
+        .collect();
+    (!months.is_empty()).then(|| format!("whole bills counted: {}", months.join(", ")))
+}
+
+/// Why accounts lack a bill: by kind, and in each kind by source.
+fn bills_lacking(sources: &[Source], picked: &Picked) -> Vec<String> {
+    let lacking_of = |source: &Source, is_kind: fn(&Lack) -> bool| {
+        let source_id = source.source_id.clone();
+        let of_source = picked.lacking.iter();
+        of_source.filter(move |lacking| lacking.source_id == source_id && is_kind(&lacking.why))
+    };
+    let named = |source: &Source, is_kind: fn(&Lack) -> bool| -> Vec<String> {
+        let lacking = lacking_of(source, is_kind);
+        lacking.map(|lacking| lacking.account.clone()).collect()
+    };
+    let expired = sources.iter().filter_map(|source| {
+        let accounts = accounts(&named(source, |why| *why == Lack::Expired))?;
+        let (kept_from, source_id) = (Second(picked.kept_from), &source.source_id);
+        Some(format!(
+            "bills that began before {kept_from} are no longer all kept: not counted for \
+             {accounts} ({source_id})"
+        ))
+    });
+    let without = sources.iter().filter_map(|source| {
+        let accounts = accounts(&named(source, |why| *why == Lack::NoBill))?;
+        let source_id = &source.source_id;
+        Some(format!(
+            "{source_id} has no bill in this range for {accounts}"
+        ))
+    });
+    let too_little = sources.iter().filter_map(|source| {
+        let is_kind = |why: &Lack| matches!(why, Lack::TooLittle(_));
+        let of_accounts = named(source, is_kind);
+        let accounts = accounts(&of_accounts)?;
+        let bills = match of_accounts.len() {
+            1 => format!("bill of {accounts}"),
+            _ => format!("bills of {accounts},"),
+        };
+        let months: BTreeSet<&str> = lacking_of(source, is_kind)
+            .filter_map(|lacking| match &lacking.why {
+                Lack::TooLittle(months) => Some(months.iter().map(String::as_str)),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let months = months.into_iter().collect::<Vec<_>>().join(", ");
+        let source_id = &source.source_id;
+        Some(format!(
+            "this range does not hold most of the {bills} for {months} ({source_id})"
+        ))
+    });
+    expired.chain(without).chain(too_little).collect()
 }
 
 /// What becomes of the windows of all series with the same limits.
@@ -223,25 +343,37 @@ fn warnings(
     amount: &Amount,
     unknown: &[Unknown<'_>],
 ) -> Vec<String> {
-    let (first, last) = grid.span();
-    type Kind = fn(&Source, &Grid, u32, u32) -> Option<String>;
-    let of_kinds: [Kind; 6] = [
+    let coarser = sources
+        .iter()
+        .filter_map(|source| coarser_than_range(source, grid));
+    of_sources(sources, |_| grid.span())
+        .chain(coarser)
+        .chain(lacking(amount, unknown))
+        .collect()
+}
+
+/// How far the sources are complete, each from the first to the last time
+/// that an answer shows of it.
+fn of_sources<'a>(
+    sources: &'a [Source],
+    span_of: impl Fn(&Source) -> (u32, u32) + 'a,
+) -> impl Iterator<Item = String> + 'a {
+    type Kind = fn(&Source, (u32, u32)) -> Option<String>;
+    let of_kinds: [Kind; 5] = [
         complete_to,
         complete_from,
         never_complete,
         not_reported,
         nothing_complete,
-        coarser_than_range,
     ];
-    let of_sources = of_kinds.iter().flat_map(|of_kind| {
-        let sources = sources.iter();
-        sources.filter_map(|source| of_kind(source, grid, first, last))
-    });
-    of_sources.chain(lacking(amount, unknown)).collect()
+    let pairs = of_kinds
+        .into_iter()
+        .flat_map(|of_kind| sources.iter().map(move |source| (of_kind, source)));
+    pairs.filter_map(move |(of_kind, source)| of_kind(source, span_of(source)))
 }
 
 /// The answer ends after the cutoff.
-fn complete_to(source: &Source, _: &Grid, _: u32, last: u32) -> Option<String> {
+fn complete_to(source: &Source, (_, last): (u32, u32)) -> Option<String> {
     let Standing::Complete {
         until,
         missing,
@@ -272,7 +404,7 @@ fn complete_to(source: &Source, _: &Grid, _: u32, last: u32) -> Option<String> {
 }
 
 /// The answer begins before the start.
-fn complete_from(source: &Source, _: &Grid, first: u32, _: u32) -> Option<String> {
+fn complete_from(source: &Source, (first, _): (u32, u32)) -> Option<String> {
     match source.standing {
         Standing::Complete { from, .. } if first < from => Some(format!(
             "{} is complete from {}; costs before that can be missing",
@@ -283,21 +415,21 @@ fn complete_from(source: &Source, _: &Grid, first: u32, _: u32) -> Option<String
     }
 }
 
-fn never_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+fn never_complete(source: &Source, _: (u32, u32)) -> Option<String> {
     (source.standing == Standing::NotByDay).then(|| {
         let source_id = &source.source_id;
         format!("{source_id} does not state up to when it is complete; its costs can be missing")
     })
 }
 
-fn not_reported(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+fn not_reported(source: &Source, _: (u32, u32)) -> Option<String> {
     (source.standing == Standing::NeverDelivered).then(|| {
         let source_id = &source.source_id;
         format!("{source_id} has not reported yet; its costs are not in this answer")
     })
 }
 
-fn nothing_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+fn nothing_complete(source: &Source, _: (u32, u32)) -> Option<String> {
     let Standing::NothingComplete { awaited, expired } = &source.standing else {
         return None;
     };
@@ -319,7 +451,7 @@ fn nothing_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String>
     })
 }
 
-fn coarser_than_range(source: &Source, grid: &Grid, _: u32, _: u32) -> Option<String> {
+fn coarser_than_range(source: &Source, grid: &Grid) -> Option<String> {
     let is_coarser = grid.range < i64::from(source.granularity.seconds()) * 1_000;
     (is_coarser && source.standing != Standing::NeverDelivered).then(|| {
         format!(
@@ -361,9 +493,13 @@ fn lacking(amount: &Amount, unknown: &[Unknown<'_>]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::coverage::ReportedRow;
-    use crate::coverage::testing::{complete, day, four_sources};
+    use crate::coverage::testing::{complete, day, four_sources, source};
+    use crate::query::bills::{BillRow, Range};
     use crate::query::registry::COST;
-    use crate::query::testing::{DAY, DECEMBER, Times, planned};
+    use crate::query::testing::{
+        DAY, DECEMBER, OCTOBER, OF_GOOGLE, OF_MONTHS, Times, bill, planned, their_bills,
+        two_sources,
+    };
 
     fn read(rows: &[ReportedRow]) -> Vec<Source> {
         let sources = rows.iter().map(|row| Source::of(row).expect("it reads"));
@@ -611,5 +747,187 @@ mod tests {
             {"labels": {}, "t": 1_796_299_200, "reason": "not_yet_reported"}
         ]);
         assert_eq!(facts["unknown"], unknown);
+    }
+
+    /// 10 December, 12:00, when all of these are asked.
+    const ON_THE_TENTH: u32 = day(40, 12);
+
+    /// What is said of the bills between two times.
+    fn of_range(rows: &[ReportedRow], bills: &[BillRow], [from, until]: [u32; 2]) -> Notes {
+        let range = Range {
+            from: from.into(),
+            until: until.into(),
+            now: ON_THE_TENTH.into(),
+        };
+        let meets = |bill: &&BillRow| bill.starts < until && bill.ends > from;
+        let bills: Vec<BillRow> = bills.iter().filter(meets).cloned().collect();
+        let sources = read(rows);
+        let kept_from = rows.iter().map(|row| row.kept_from).max();
+        let picked = Picked::of(&bills, &sources, &range, kept_from.unwrap_or_default());
+        of_bills(&sources, &picked)
+    }
+
+    const NOVEMBER: [u32; 2] = [day(1, 0), day(31, 0)];
+
+    /// T6.
+    #[test]
+    fn what_is_said_of_whole_bills() {
+        const NOT_STATED: &str =
+            "aws-main does not state up to when it is complete; its costs can be missing";
+        let notes = of_range(&two_sources(), &their_bills(), NOVEMBER);
+        let by_source = concat!(
+            r#"{"attribution":"bill","complete_until":["#,
+            r#"{"source_id":"gcp-main","granularity":"hour","#,
+            r#""from":"2026-09-01T00:00:00Z","until":"2026-12-09T08:00:00Z"},"#,
+            r#"{"source_id":"aws-main","granularity":"day","from":null,"until":null}],"#,
+        );
+        assert_eq!(
+            notes.facts,
+            [
+                by_source,
+                r#""bills":["#,
+                r#"{"source_id":"gcp-main","billing_account":"A","month":"2026-11","#,
+                r#""from":"2026-11-01T07:00:00Z","until":"2026-12-01T08:00:00Z","state":"closed"},"#,
+                r#"{"source_id":"aws-main","billing_account":"C","month":"2026-11","#,
+                r#""from":"2026-11-01T00:00:00Z","until":"2026-12-01T00:00:00Z","state":"unknown"}]}"#,
+            ]
+            .concat()
+        );
+        assert_eq!(
+            notes.warnings,
+            [
+                NOT_STATED,
+                "aws-main has no bill in this range for account D"
+            ]
+        );
+        assert_eq!(notes.infos, ["whole bills counted: 2026-11"]);
+
+        // This month, and since October.
+        let complete_to = "data complete to 2026-12-09T08:00:00Z (gcp-main)";
+        let notes = of_range(&two_sources(), &their_bills(), [day(31, 0), ON_THE_TENTH]);
+        assert_eq!(notes.warnings, [complete_to, NOT_STATED]);
+        assert_eq!(notes.infos, ["whole bills counted: 2026-12 (open)"]);
+        let notes = of_range(&two_sources(), &their_bills(), [OCTOBER, ON_THE_TENTH]);
+        assert_eq!(
+            notes.infos,
+            ["whole bills counted: 2026-10, 2026-11, 2026-12 (open)"]
+        );
+
+        // Of a month's two bills one is open.
+        let of_c = [
+            bill("aws-main", "C", [day(31, 0), day(39, 0)]),
+            bill("aws-main", "C", [day(39, 0), day(62, 0)]),
+        ];
+        let of_aws = &two_sources()[1..];
+        let notes = of_range(of_aws, &of_c, [day(31, 0), day(62, 0)]);
+        assert_eq!(notes.infos, ["whole bills counted: 2026-12 (open)"]);
+
+        // None counts: November as New York has it, and an hour.
+        let warnings = |rows: &[ReportedRow], bills: &[BillRow], range| {
+            let notes = of_range(rows, bills, range);
+            (notes.warnings, notes.infos)
+        };
+        let to_new_york = [day(1, 4), day(31, 5)];
+        let (said, _) = warnings(of_aws, &their_bills(), to_new_york);
+        let of_d = "this range does not hold most of the bill of account D for 2026-12 (aws-main)";
+        assert_eq!(said, [NOT_STATED, of_d]);
+        let of_a = &two_sources()[..1];
+        let (said, infos) = warnings(of_a, &their_bills(), [day(31, 7), day(31, 9)]);
+        let two_months = "this range does not hold most of the bill of account A for 2026-11, \
+                          2026-12 (gcp-main)";
+        assert_eq!(said, [two_months]);
+        assert_eq!(infos, [""; 0]);
+
+        // Bills from before the first time kept, whatever else the account
+        // has.
+        let mut kept = two_sources();
+        for row in &mut kept {
+            row.kept_from = day(1, 0);
+        }
+        let (said, _) = warnings(&kept[..1], &their_bills(), [OCTOBER, day(31, 8)]);
+        let expired = "bills that began before 2026-11-01T00:00:00Z are no longer all kept: not \
+                       counted for account A (gcp-main)";
+        assert_eq!(said, [expired]);
+
+        // Twelve accounts.
+        let twelve: Vec<String> = ('D'..='O').map(String::from).collect();
+        let accounts: Vec<&str> = twelve.iter().map(String::as_str).collect();
+        let of_twelve = ReportedRow {
+            last_epoch: 12,
+            kept_from: day(1, 0),
+            ..source("aws-main", &accounts, serde_json::json!({}))
+        };
+        let of_twelve = [of_twelve];
+        let bills = |periods: &[[u32; 2]]| -> Vec<BillRow> {
+            let accounts = accounts.iter();
+            let of_account = |account: &&str| {
+                let periods = periods.iter();
+                let bills = periods.map(|period| bill("aws-main", account, *period));
+                bills.collect::<Vec<_>>()
+            };
+            accounts.flat_map(of_account).collect()
+        };
+        let (said, _) = warnings(&of_twelve, &[], NOVEMBER);
+        let none = "aws-main has no bill in this range for 12 accounts, the first D";
+        assert_eq!(said, [NOT_STATED, none]);
+        let few_days = [day(28, 0), day(33, 0)];
+        let (said, _) = warnings(&of_twelve, &bills(&OF_MONTHS), few_days);
+        let too_little = "this range does not hold most of the bills of 12 accounts, the first D, \
+                          for 2026-11, 2026-12 (aws-main)";
+        assert_eq!(said, [NOT_STATED, too_little]);
+        let (said, _) = warnings(&of_twelve, &bills(&OF_MONTHS), [OCTOBER, day(1, 0)]);
+        let expired = "bills that began before 2026-11-01T00:00:00Z are no longer all kept: not \
+                       counted for 12 accounts, the first D (aws-main)";
+        assert_eq!(said, [NOT_STATED, expired]);
+
+        // Google's first bill of a source that began within it.
+        let first = ReportedRow {
+            first_reported: day(2, 0),
+            ..two_sources().swap_remove(0)
+        };
+        let of_google = [bill("gcp-main", "A", OF_GOOGLE[1])];
+        let notes = of_range(&[first], &of_google, NOVEMBER);
+        assert!(notes.facts.contains(r#""state":"unknown""#));
+        assert_eq!(
+            notes.warnings,
+            ["gcp-main is complete from 2026-11-02T00:00:00Z; costs before that can be missing"]
+        );
+
+        // Nothing of it is complete, and nothing of it is kept.
+        let main = || two_sources().swap_remove(0);
+        for (row, text) in [
+            (
+                ReportedRow {
+                    first_reported: 0,
+                    reported_to: 0,
+                    ..main()
+                },
+                "gcp-main has no complete day yet; its costs can be missing",
+            ),
+            (
+                ReportedRow {
+                    known_until: day(30, 0),
+                    kept_from: day(31, 0),
+                    ..main()
+                },
+                "gcp-main has nothing complete to show: it is complete to 2026-11-30T00:00:00Z, \
+                 and costs before 2026-12-01T00:00:00Z are no longer all kept; its costs can be \
+                 missing",
+            ),
+        ] {
+            let of_google = [bill("gcp-main", "A", OF_GOOGLE[2])];
+            let notes = of_range(&[row], &of_google, [day(31, 0), ON_THE_TENTH]);
+            assert!(notes.facts.contains(r#""state":"open""#), "{text}");
+            assert_eq!(notes.warnings, [text]);
+        }
+
+        // One that has never delivered.
+        let notes = of_range(&four_sources()[3..], &[], NOVEMBER);
+        assert_eq!(
+            notes.warnings,
+            ["azure-main has not reported yet; its costs are not in this answer"]
+        );
+        assert!(notes.facts.ends_with(r#""bills":[]}"#), "{}", notes.facts);
+        assert_eq!(notes.infos, [""; 0]);
     }
 }
