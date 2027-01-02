@@ -1821,6 +1821,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@carbon     `amounts.basis` Array(LowCardinality(String)),
 --@carbon     `amounts.kg` Array(Decimal(38, 12)),
 --@carbon     `amounts.total_on` Array(Array(LowCardinality(String))),
+--@carbon     shape LowCardinality(String) MATERIALIZED toJSONString((`amounts.measure`, `amounts.scope`, `amounts.basis`, `amounts.total_on`, arrayMap(kg -> kg < 0, `amounts.kg`), market_from, gas, gwp_years, method_version, calculation)),
 --@carbon     total_differences Map(LowCardinality(String), Decimal(38, 12)),
 --@carbon     amounts_sent String CODEC(ZSTD(5)),
 --@carbon     delivered String CODEC(ZSTD(5))

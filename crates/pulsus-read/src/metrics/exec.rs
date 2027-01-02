@@ -41,8 +41,8 @@ use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings, request_memory}
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, NativeHistogram, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
-    DEFAULT_LOOKBACK_MS, FetchedSeries, InstantSample, Labels, PlanParams, QueryValue, RangeSeries,
-    Sample, SelectorId, SelectorSpec, SeriesData,
+    DEFAULT_LOOKBACK_MS, FetchedSeries, InnerChart, InstantSample, Labels, PlanParams, QueryValue,
+    RangeSeries, Sample, SelectorId, SelectorSpec, SeriesData,
 };
 
 #[cfg(test)]
@@ -626,6 +626,9 @@ pub struct MetricsEngine {
     /// the test seam [`MetricsEngine::without_push`]. Read only by
     /// `node_verdicts`, through its one parameter.
     pub(super) push: bool,
+    /// Issue #1171: whether what stands inside a window is read as a chart.
+    /// Off only through [`MetricsEngine::without_charts`].
+    pub(super) charts: bool,
     /// Issue #101: the process-wide eval-concurrency permit bounding the
     /// one CPU-bound offload below (`evaluate_offloaded`). `new` seeds a
     /// throwaway default gate so the ~28 in-crate/live-test call sites need
@@ -854,6 +857,7 @@ impl MetricsEngine {
             resolver,
             config,
             push: true,
+            charts: true,
             eval_gate: std::sync::Arc::new(crate::eval_gate::EvalGate::new(
                 crate::eval_gate::DEFAULT_EVAL_CONCURRENCY,
             )),
@@ -905,6 +909,14 @@ impl MetricsEngine {
     #[cfg(any(test, feature = "test-support"))]
     pub fn without_push(mut self) -> Self {
         self.push = false;
+        self
+    }
+
+    /// Tests only (issue #1171): this engine with what stands inside a window
+    /// evaluated here, over its selectors' samples.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn without_charts(mut self) -> Self {
+        self.charts = false;
         self
     }
 
@@ -1280,7 +1292,7 @@ impl MetricsEngine {
     pub(super) async fn query_inner_facts(
         &self,
         front: Front<'_>,
-        mut explain: Option<&mut Trace>,
+        explain: Option<&mut Trace>,
         facts: Option<&mut QueryFacts>,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
         self.evaluations
@@ -1334,29 +1346,115 @@ impl MetricsEngine {
             return Box::pin(self.answer_language(language, expr, tenant, planned, explain, facts))
                 .await;
         }
-        let mut compiled = self.compile(grid, tenant, planned);
+        let planned = self.with_charts(expr, grid, planned)?;
+        // Issue #1171: one budget for the query and all its charts.
         let budget = SampleBudget::new(self.limits().max_samples());
+        let plan_facts = facts.as_ref().map(|_| planned.facts());
+        let Evaluated {
+            value,
+            annotations,
+            reads,
+            raw,
+        } = self
+            .read_and_evaluate((grid, tenant), planned, &budget, explain)
+            .await?;
+        if let (Some(facts_out), Some(pf)) = (facts, plan_facts) {
+            *facts_out = QueryFacts {
+                charged_samples: budget.used(),
+                plan: pf,
+                reads,
+                raw,
+            };
+        }
+        Ok((value_to_query_result(value), annotations))
+    }
+
+    /// Issue #1171: the charts that stand inside the windows of `plan`, one
+    /// after the other, in the order of the query. The first that fails ends
+    /// the query, and nothing after it is sent. On an engine that sends
+    /// nothing each stops at its first statement, and the next is still
+    /// asked for its own.
+    async fn read_charts(
+        &self,
+        (grid, tenant): (&MetricQueryParams, &Tenant),
+        (charts, levels): (
+            &[InnerChart],
+            Option<&std::sync::Arc<super::rollup::Levels>>,
+        ),
+        budget: &SampleBudget,
+        mut explain: Option<&mut Trace>,
+    ) -> Result<ReadCharts, ReadError> {
+        let mut read = ReadCharts::default();
+        for chart in charts {
+            let moments = MetricQueryParams {
+                start_ms: chart.start_ms,
+                end_ms: chart.end_ms,
+                step_ms: chart.step_ms,
+                peer_view: grid.peer_view.clone(),
+            };
+            let planned = self.plan_chart(chart, &moments, levels)?;
+            let mut trace = explain.as_ref().map(|_| Trace::of_chart(chart));
+            let evaluated = self
+                .read_and_evaluate((&moments, tenant), planned, budget, trace.as_mut())
+                .await;
+            if let (Some(whole), Some(trace)) = (explain.as_deref_mut(), trace) {
+                whole.join(trace);
+            }
+            match evaluated {
+                Ok(evaluated) => {
+                    let QueryValue::Matrix(series) = evaluated.value else {
+                        unreachable!("a range query gives a matrix");
+                    };
+                    read.points.push(series);
+                    read.annotations.merge(evaluated.annotations);
+                }
+                Err(ReadError::Clickhouse(ChError::NotSent)) => read.points.push(Vec::new()),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(read)
+    }
+
+    /// Reads what `planned` needs over `grid` and evaluates it: the query's
+    /// own plan, or that of one of its charts (issue #1171), whose charts are
+    /// read first.
+    async fn read_and_evaluate(
+        &self,
+        (grid, tenant): (&MetricQueryParams, &Tenant),
+        planned: super::compiled::Planned,
+        budget: &SampleBudget,
+        mut explain: Option<&mut Trace>,
+    ) -> Result<Evaluated, ReadError> {
+        let mut compiled = self.compile(grid, tenant, planned);
         let route = &compiled.route;
+        let charts = match &compiled.plan.charts[..] {
+            [] => ReadCharts::default(),
+            // On the heap: a chart can have charts itself, and every other
+            // query's future is as large as it was.
+            charts => {
+                let asked = (charts, route.levels.as_ref());
+                let explain = explain.as_deref_mut();
+                Box::pin(self.read_charts((grid, tenant), asked, budget, explain)).await?
+            }
+        };
         // Issue #914: the routing decision, from the planned reads.
         if let Some(trace) = explain.as_mut() {
             trace.routed(route);
         }
         // D9: a filled lattice's reads are its buckets'.
         let Read {
-            data,
+            mut data,
             raw,
             built,
             wrong,
         } = if route.filled() {
-            self.read_filled(&mut compiled, &budget, explain.as_deref_mut())
+            self.read_filled(&mut compiled, budget, explain.as_deref_mut())
                 .await?
         } else {
-            self.read_selectors(&mut compiled, &budget, explain.as_deref_mut())
+            self.read_selectors(&mut compiled, budget, explain.as_deref_mut())
                 .await?
         };
-        // Read here, not before: held beside the compiled query, they would
-        // make the request's future larger (step 9b-5).
-        let plan_facts = facts.as_ref().map(|_| compiled.facts());
+        data.set_charts(charts.points);
         let reads = compiled.route.reads;
         // D9: a statement counted a native-histogram sample of a routed
         // selector: every read returned, or was read again for, the raw
@@ -1418,7 +1516,7 @@ impl MetricsEngine {
         // drop it early), so cancellation is unreachable. Re-raising the
         // panic preserves today's panic-on-bug behavior exactly (no new
         // `ReadError` variant — a panic is not a domain error).
-        let (value, annotations) = evaluate_offloaded(
+        let (value, of_the_rest) = evaluate_offloaded(
             &self.eval_gate,
             plan,
             data,
@@ -1434,20 +1532,19 @@ impl MetricsEngine {
                 detail: "a match the database found wrong and the evaluator did not",
             }));
         }
-        if let (Some(facts_out), Some(pf)) = (facts, plan_facts) {
-            *facts_out = QueryFacts {
-                charged_samples: budget.used(),
-                plan: pf,
-                reads,
-                raw,
-            };
-        }
-        let result = value_to_query_result(value);
-        let result = match through {
-            Some(built_ms) => answered_through(result, built_ms),
-            None => result,
-        };
-        Ok((result, annotations))
+        // The charts' first: that is the order they were given in when a
+        // window's inside was evaluated with the query.
+        let mut annotations = charts.annotations;
+        annotations.merge(of_the_rest);
+        Ok(Evaluated {
+            value: match through {
+                Some(built_ms) => answered_through(value, built_ms),
+                None => value,
+            },
+            annotations,
+            reads,
+            raw,
+        })
     }
 
     /// Issue #18: a range query filled from a level's bucket ends `(g0,
@@ -4637,24 +4734,34 @@ struct ProbeSpec {
 
 /// Issue #836: a range answer's points at or before `built_ms`, a series with
 /// none dropped.
-fn answered_through(result: QueryResult, built_ms: i64) -> QueryResult {
-    match result {
-        QueryResult::Matrix(mut matrix) => {
+fn answered_through(value: QueryValue, built_ms: i64) -> QueryValue {
+    match value {
+        QueryValue::Matrix(mut matrix) => {
             for one_series in &mut matrix {
-                one_series.points.retain(|(t, _)| *t <= built_ms);
+                one_series.points.retain(|point| point.t_ms <= built_ms);
             }
-            matrix.retain(|s| !s.points.is_empty());
-            QueryResult::Matrix(matrix)
-        }
-        QueryResult::MatrixHist(mut matrix) => {
-            for one_series in &mut matrix {
-                one_series.points.retain(|(t, _)| *t <= built_ms);
-            }
-            matrix.retain(|s| !s.points.is_empty());
-            QueryResult::MatrixHist(matrix)
+            matrix.retain(|one_series| !one_series.points.is_empty());
+            QueryValue::Matrix(matrix)
         }
         other => other,
     }
+}
+
+/// What a plan read and evaluated gives ([`MetricsEngine::read_and_evaluate`]).
+struct Evaluated {
+    value: QueryValue,
+    annotations: pulsus_promql::Annotations,
+    /// How its own reads were routed.
+    reads: ReadMix,
+    raw: bool,
+}
+
+/// Issue #1171: the points of a plan's charts, in their order, and what the
+/// charts warned of.
+#[derive(Default)]
+struct ReadCharts {
+    points: Vec<Vec<RangeSeries>>,
+    annotations: pulsus_promql::Annotations,
 }
 
 /// Issue #836: the ID a level's run rows carry.
@@ -9961,6 +10068,7 @@ mod routed_series_tests {
             &params,
             super::super::promql_recent::Kind::Range,
             720_000,
+            false,
         );
         match arm {
             super::super::grouped::Arm::Level(r) => {
@@ -9991,12 +10099,12 @@ mod routed_series_tests {
 /// Issue #810, D5: an instant query reads a level only when every
 /// selector's range is at or past that level's switch point.
 #[cfg(test)]
-mod instant_routing_tests {
+pub(super) mod instant_routing_tests {
     use super::*;
     use crate::metrics::rollup::{Level, Levels};
 
     /// The default levels, each the resolution from its own switch point.
-    fn defaults() -> std::sync::Arc<Levels> {
+    pub(in crate::metrics) fn defaults() -> std::sync::Arc<Levels> {
         std::sync::Arc::new(Levels {
             levels: pulsus_schema::DEFAULT_ROLLUP_LEVELS
                 .iter()
@@ -12646,8 +12754,8 @@ pub(crate) mod statement_tests {
     /// its two rounds add 96 B to each (3,232 and 5,280 B). Step 9a: the
     /// continuations' own future, 2,784 and 5,024 B. Step 9b-3: one stager,
     /// 2,736 and 5,024 B. Step 9b-5: the staged nodes on the compiled query,
-    /// 2,736 and 5,008 B. Issue #1170: a stopped read asks no other server,
-    /// 5,120 B.
+    /// 2,736 and 5,008 B. Issue #1171: what reads and evaluates a plan is a
+    /// future of its own, which a query's charts go through too: 5,552 B.
     #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
     #[tokio::test]
     async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
@@ -12661,8 +12769,8 @@ pub(crate) mod statement_tests {
         let qf = || engine.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
-            rs <= 2_736 && qf <= 5_120,
-            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (#1170 5,120)"
+            rs <= 2_736 && qf <= 5_552,
+            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (#1171 5,552)"
         );
     }
 

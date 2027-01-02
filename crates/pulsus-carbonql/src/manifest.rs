@@ -24,7 +24,7 @@ const MANIFEST: &[Field] = &[
     required("unit", unit),
     required("row_key", row_key),
     required("publishes", publishes),
-    refused("published_by_day", NOT_YET),
+    required("published_by_day", published_by_day),
     refused("service_match", NOT_YET),
     refused("left_out", NOT_YET),
     refused("limits", NOT_YET),
@@ -64,6 +64,9 @@ pub struct Manifest {
     /// by.
     pub row_key: Vec<String>,
     pub publishes: Publishes,
+    /// The day of a month by whose end the provider has published the month
+    /// before.
+    pub published_by_day: u32,
     /// Of the body's canonical form.
     pub sha256: String,
     pub fields: SentFields,
@@ -82,6 +85,7 @@ impl Manifest {
                 bases: publishes.map_or_else(Vec::new, |publishes| texts_of(publishes, "bases")),
                 scopes_in: publishes.and_then(scopes_in_of).unwrap_or(ScopesIn::OneRow),
             },
+            published_by_day: day_in(&object["published_by_day"]).unwrap_or_default(),
             sha256,
             fields: in_order(MANIFEST, &object),
         })
@@ -196,6 +200,19 @@ fn scopes_in(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     }
 }
 
+/// A day that every month has.
+fn day_in(value: &Value) -> Option<u32> {
+    let day = u32::try_from(value.as_u64()?).ok()?;
+    (1..=28).contains(&day).then_some(day)
+}
+
+fn published_by_day(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match day_in(value) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be a whole number from 1 to 28"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -254,6 +271,7 @@ mod tests {
         assert_eq!(accepted.row_key, key);
         assert_eq!(accepted.publishes.bases, ["location", "market"]);
         assert_eq!(accepted.publishes.scopes_in, ScopesIn::OneRow);
+        assert_eq!(accepted.published_by_day, 21);
         assert_eq!(
             serde_json::to_string(&accepted.fields).expect("JSON"),
             MANIFEST_1
@@ -295,6 +313,10 @@ mod tests {
             let publishes = json!({"bases": names, "scopes_in": "one_row"});
             assert_eq!(refusal(json!({"publishes": publishes})), bases, "{names}");
         }
+        for day in [json!(0), json!(29), json!(2.5), json!("5")] {
+            let text = "published_by_day: must be a whole number from 1 to 28";
+            assert_eq!(refusal(json!({"published_by_day": day})), text, "{day}");
+        }
         for (others, text) in [
             (
                 json!({"mapping_version": null}),
@@ -323,8 +345,8 @@ mod tests {
                 "publishes.scopes_in: must be one_row or rows",
             ),
             (
-                json!({"published_by_day": 21}),
-                "published_by_day: not accepted yet",
+                json!({"published_by_day": null}),
+                "published_by_day: is required",
             ),
             (
                 json!({"service_match": {}}),
@@ -357,6 +379,7 @@ mod tests {
         assert_eq!(told(json!({"row_key": ["place"]})), None);
         let publishes = json!({"bases": ["market"], "scopes_in": "rows"});
         assert_eq!(told(json!({"publishes": publishes})), None);
+        assert_eq!(told(json!({"published_by_day": 10})), None);
         for (others, text) in [
             (json!({"provider": "aws"}), "provider: must stay gcp"),
             (

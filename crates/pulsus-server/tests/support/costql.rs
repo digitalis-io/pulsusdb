@@ -177,7 +177,8 @@ impl Server {
 
     /// The same, its log lines written to `log`.
     pub fn spawn_logging_to(port: u16, env: &[(&str, &str)], log: Stdio) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_pulsusdb"))
+        let program = option_env!("CARGO_BIN_EXE_pulsusdb");
+        let child = Command::new(program.expect("the tests in `tests/` have it"))
             .env("PULSUS_HOST", "127.0.0.1")
             .env("PULSUS_PORT", port.to_string())
             .envs(env.iter().copied())
@@ -367,7 +368,10 @@ pub struct Logged {
 
 impl Logged {
     pub fn spawn(port: u16, env: &[(&str, &str)]) -> Logged {
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        // The unit tests, which build this file too, have no such directory.
+        let directory = option_env!("CARGO_TARGET_TMPDIR");
+        let path = directory
+            .map_or_else(std::env::temp_dir, PathBuf::from)
             .join(format!("log-{port}-{}.log", std::process::id()));
         let log = std::fs::File::create(&path).expect("the log");
         Logged {
@@ -382,18 +386,28 @@ impl Logged {
         log.lines().map(plain).collect()
     }
 
-    /// What is said with `sentence` of `import`, after the level and without
-    /// the time that the work took. Waits for it, for 10 s. Two requests can
-    /// check the same import, and then say the same.
-    pub fn said_of(&self, import: &str, sentence: &str) -> String {
+    /// What is said with `sentence` of `import` where it ended in `outcome`,
+    /// after the level and without the time that the work took. Waits for it,
+    /// for 10 s. Two requests can check the same import, and then say the
+    /// same; a second try to publish it ends in another outcome.
+    pub fn said_of(&self, import: &str, sentence: &str, outcome: &str) -> String {
+        let outcome = format!("outcome={outcome}");
+        let is_of_it = |line: &String| {
+            line.contains(sentence)
+                && line.contains(import)
+                && line.split(' ').any(|word| word == outcome)
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut lines = loop {
             let mut lines = self.lines();
-            lines.retain(|line| line.contains(sentence) && line.contains(import));
+            lines.retain(is_of_it);
             if !lines.is_empty() {
                 break lines;
             }
-            assert!(Instant::now() < deadline, "{import}: no line {sentence}");
+            assert!(
+                Instant::now() < deadline,
+                "{import}: no line {sentence}, {outcome}"
+            );
             std::thread::sleep(Duration::from_millis(50));
         };
         for line in &mut lines {

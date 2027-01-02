@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-pub const MANIFEST_1: &str = r#"{"mapping_version":1,"provider":"gcp","unit":"billing_account","row_key":["sub_account_id","sub_account_number","cloud_service","place"],"publishes":{"bases":["location","market"],"scopes_in":"one_row"}}"#;
+pub const MANIFEST_1: &str = r#"{"mapping_version":1,"provider":"gcp","unit":"billing_account","row_key":["sub_account_id","sub_account_number","cloud_service","place"],"publishes":{"bases":["location","market"],"scopes_in":"one_row"},"published_by_day":21}"#;
 
 /// The SHA-256 of the digests of [`lines_1`], computed outside the code.
 pub const HASH_1: &str = "1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b";

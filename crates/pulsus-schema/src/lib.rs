@@ -20,6 +20,7 @@ pub use checks::{
     DEDUP_WINDOW_SECONDS, NameCatalogue, REQUIRED_SERVER_NAMES, SchemaRetention,
     absent_server_names, check_version, database_exists, decide_retention, missing_server_names,
     required_names_sql, retention_days_from_comment, schema_retention, server_version,
+    table_exists,
 };
 pub use error::SchemaError;
 pub use render::{

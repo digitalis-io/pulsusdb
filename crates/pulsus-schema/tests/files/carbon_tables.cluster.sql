@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS pulsus.carbon_rows ON CLUSTER 'prod'
     `amounts.basis` Array(LowCardinality(String)),
     `amounts.kg` Array(Decimal(38, 12)),
     `amounts.total_on` Array(Array(LowCardinality(String))),
+    shape LowCardinality(String) MATERIALIZED toJSONString((`amounts.measure`, `amounts.scope`, `amounts.basis`, `amounts.total_on`, arrayMap(kg -> kg < 0, `amounts.kg`), market_from, gas, gwp_years, method_version, calculation)),
     total_differences Map(LowCardinality(String), Decimal(38, 12)),
     amounts_sent String CODEC(ZSTD(5)),
     delivered String CODEC(ZSTD(5))

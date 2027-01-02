@@ -40,6 +40,7 @@ docs/query-lowering.md	crates/pulsus-read/src/compile/plan.rs:550	crates/pulsus-
 docs/query-lowering.md	crates/pulsus-read/src/logql/error.rs:750-751	crates/pulsus-read/src/logql/error.rs	750	751	line	PipelineInvalid	#[error("{reason}")] PipelineInvalid { reason: String },
 docs/query-lowering.md	crates/pulsus-read/src/logql/params.rs:121	crates/pulsus-read/src/logql/params.rs	121		line	DEFAULT_NARROW_ABOVE_STREAMS	pub const DEFAULT_NARROW_ABOVE_STREAMS: usize = 100_000;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1573	crates/pulsus-read/src/logql/plan.rs	1573		prose	takes_param	takes_param
+docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1574	crates/pulsus-read/src/logql/plan.rs	1574		line	parse_plan_number	(true, Some(raw)) => Some(parse_plan_number(raw, format_args!("{op} parameter"))?),
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1694	crates/pulsus-read/src/logql/plan.rs	1694		line	result_limit	let result_limit = params.limit;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1695	crates/pulsus-read/src/logql/plan.rs	1695		line	has_unpushed_dropping_stage	let fetch_until_limit = has_unpushed_dropping_stage(&log_expr.pipeline);
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1724	crates/pulsus-read/src/logql/plan.rs	1724		line	oversample	/// oversample and parser-only pipelines keep byte-identical SQL.
@@ -77,6 +78,7 @@ docs/query-lowering.md	crates/pulsus-server/src/traces_api/search_response.rs:43
 docs/query-lowering.md	crates/pulsus-server/src/traces_api/search_response.rs:516-521	crates/pulsus-server/src/traces_api/search_response.rs	516	521	line	span_json	"matched": trace.matched, "spans": trace .spans .iter() .map(|span| span_json(span, report)) .collect::<Vec<_>>(),
 docs/query-lowering.md	exec.rs:1518-1520	crates/pulsus-read/src/traces/exec.rs	1518	1520	prose	TRACE_READ_BYTES_BUDGET	read_overflow_mode
 docs/query-lowering.md	logql/compile.rs:315-318	crates/pulsus-read/src/logql/compile.rs	315	318	line	residual_effect	/// The seed is always applied, so there is no residual case. fn residual_effect(&self, _s: &LqlLink, rel: Relation<Lql>
+docs/query-lowering.md	logql/plan.rs:1695	crates/pulsus-read/src/logql/plan.rs	1695		prose	has_unpushed_dropping_stage	fetch_until_limit
 docs/query-lowering.md	logql/predicate.rs:87-91	crates/pulsus-read/src/logql/predicate.rs	87	91	line	documentation	//! //! **It does not check its error code** (measured on this toolchain, issue //! #286): rustdoc requires the snippet
 docs/query-lowering.md	logql/predicate.rs:93	crates/pulsus-read/src/logql/predicate.rs	93		line	REMOVAL	//! **So a fence is only worth what its REMOVAL TEST is worth**, and the
 docs/query-lowering.md	pipeline.rs:1186	crates/pulsus-read/src/logql/pipeline.rs	1186		line	is_pushable_line_filter	&& super::plan::is_pushable_line_filter(lf)
@@ -86,7 +88,6 @@ docs/query-lowering.md	plan.rs:1161	crates/pulsus-read/src/logql/plan.rs	1161		p
 docs/query-lowering.md	plan.rs:1212	crates/pulsus-read/src/logql/plan.rs	1212		prose	build_metric_node	build_metric_node
 docs/query-lowering.md	plan.rs:1548	crates/pulsus-read/src/logql/plan.rs	1548		prose	parse_vector_agg_params	parse_vector_agg_params
 docs/query-lowering.md	plan.rs:1686	crates/pulsus-read/src/logql/plan.rs	1686		prose	PipelineInvalid	Pipe
-docs/query-lowering.md	plan.rs:1695	crates/pulsus-read/src/logql/plan.rs	1695		prose	has_unpushed_dropping_stage	fetch_until_limit
 docs/query-lowering.md	plan.rs:1759	crates/pulsus-read/src/logql/plan.rs	1759		prose	metric_pipeline_construct	metric_pipeline_construct
 docs/query-lowering.md	plan.rs:2775	crates/pulsus-read/src/logql/plan.rs	2775		prose	InvalidStep	InvalidStep
 docs/query-lowering.md	plan.rs:3498	crates/pulsus-read/src/logql/plan.rs	3498		prose	unwrap_vector_aggs_into	unwrap_vector_aggs_into
@@ -174,6 +175,7 @@ docs/query-to-sql.md	logql/exec/query.rs:212	crates/pulsus-read/src/logql/exec/q
 docs/query-to-sql.md	logql/fold.rs:543	crates/pulsus-read/src/logql/fold.rs	543		line	SelectFold	pub(in crate::logql) struct SelectFold {
 docs/query-to-sql.md	logql/params.rs:121	crates/pulsus-read/src/logql/params.rs	121		line	DEFAULT_NARROW_ABOVE_STREAMS	pub const DEFAULT_NARROW_ABOVE_STREAMS: usize = 100_000;
 docs/query-to-sql.md	logql/pipeline.rs:1366	crates/pulsus-read/src/logql/pipeline.rs	1366		line	PipelineError	pub fn compile(stages: &[Stage]) -> Result<Self, PipelineError> {
+docs/query-to-sql.md	logql/plan.rs:1769	crates/pulsus-read/src/logql/plan.rs	1769		line	structured	// Issue #544: a lowered structured-metadata label filter is served
 docs/query-to-sql.md	logql/predicate.rs:1134	crates/pulsus-read/src/logql/predicate.rs	1134		line	comparison	/// range select, as a key-precise comparison would.
 docs/query-to-sql.md	logql/predicate.rs:1582	crates/pulsus-read/src/logql/predicate.rs	1582		line	format	sql: format!(
 docs/query-to-sql.md	logql/predicate.rs:1652	crates/pulsus-read/src/logql/predicate.rs	1652		line	regex_predicate	fn regex_predicate(pattern: &str) -> Result<String, PipelineError> {
@@ -190,7 +192,7 @@ docs/query-to-sql.md	metrics_plan.rs:297	crates/pulsus-read/src/traces/metrics_p
 docs/query-to-sql.md	metrics_plan.rs:538	crates/pulsus-read/src/traces/metrics_plan.rs	538		prose	pipeline	reduce
 docs/query-to-sql.md	model.rs:582	crates/pulsus-config/src/model.rs	582		line	logql_pipeline_scan_factor	pub logql_pipeline_scan_factor: u32,
 docs/query-to-sql.md	model.rs:631	crates/pulsus-config/src/model.rs	631		line	logql_read_max_memory_bytes	pub logql_read_max_memory_bytes: u64,
-docs/query-to-sql.md	model.rs:773	crates/pulsus-config/src/model.rs	773		line	logql_read_max_memory_bytes	logql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+docs/query-to-sql.md	model.rs:776	crates/pulsus-config/src/model.rs	776		line	logql_read_max_memory_bytes	logql_read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
 docs/query-to-sql.md	pipeline.rs:3468	crates/pulsus-read/src/logql/pipeline.rs	3468		line	PipelineError	Err(PipelineError::BadParserExpr(format!(
 docs/query-to-sql.md	pipeline.rs:3482	crates/pulsus-read/src/logql/pipeline.rs	3482		prose	DURATION_UNITS	DURATION_UNITS
 docs/query-to-sql.md	pipeline.rs:3702	crates/pulsus-read/src/logql/pipeline.rs	3702		line	QUERY_BYTES_SUFFIXES	const QUERY_BYTES_SUFFIXES: &[&str] = &[
@@ -232,7 +234,7 @@ docs/query-to-sql.md	post_agg.rs:983	crates/pulsus-read/src/logql/post_agg.rs	98
 docs/query-to-sql.md	predicate.rs:468-484	crates/pulsus-read/src/logql/predicate.rs	468	484	prose	lowered_prefilter	BAD_ARGUMENTS
 docs/query-to-sql.md	predicate.rs:495	crates/pulsus-read/src/logql/predicate.rs	495		prose	CheckedFragment	line_filter
 docs/query-to-sql.md	pulsus-config/src/model.rs:560	crates/pulsus-config/src/model.rs	560		line	logql_scan_budget_bytes	pub logql_scan_budget_bytes: ByteSize,
-docs/query-to-sql.md	pulsus-config/src/model.rs:761	crates/pulsus-config/src/model.rs	761		line	logql_scan_budget_bytes	logql_scan_budget_bytes: ByteSize(50u64 * 1024 * 1024 * 1024),
+docs/query-to-sql.md	pulsus-config/src/model.rs:764	crates/pulsus-config/src/model.rs	764		line	logql_scan_budget_bytes	logql_scan_budget_bytes: ByteSize(50u64 * 1024 * 1024 * 1024),
 docs/query-to-sql.md	pulsus-logql/src/limits.rs:96	crates/pulsus-logql/src/limits.rs	96		line	157_680_000_000_000_000	pub const MAX_QUERY_SPAN_NS: i64 = 157_680_000_000_000_000;
 docs/query-to-sql.md	pulsus-read/src/logql/plan.rs:1075	crates/pulsus-read/src/logql/plan.rs	1075		line	QueryParams	pub fn plan(expr: &Expr, params: &QueryParams, ctx: &PlanCtx<'_>) -> Result<Plan, ReadError> {
 docs/query-to-sql.md	pulsus-read/src/querytext.rs:54	crates/pulsus-read/src/querytext.rs	54		line	MAX_QUERY_TEXT_BYTES	pub const MAX_QUERY_TEXT_BYTES: u64 = 8 * 1024 * 1024;

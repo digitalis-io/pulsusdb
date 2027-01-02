@@ -1428,11 +1428,19 @@ A query is read this way when every selector meets the conditions below at that 
 - range: a range function's range is a whole number of the level's buckets, at least one, and for `rate` and `increase` at a level under 12 minutes at least `PULSUS_ROLLUP_COUNTER_BUCKETS`;
 - rounding: at the request's own steps (above): in a range query, a `rate` or `increase` whose range fits no level is read with its range rounded up, on the largest level whose time fits and that the rounded range covers at least `PULSUS_ROLLUP_COUNTER_BUCKETS` times (5 by default) at a level under 12 minutes, and once from 12 minutes: `⌈range / width⌉ × width`. If the rounded range is under that many buckets of every level whose time fits, it is read as that many buckets of the finest of them. So `rate(x[2m15s]) / irate(x[2m15s])` at `step=2m` on 2 days reads `rate(x[5m])` from the 60 s level. `increase` is scaled back to the range asked. A range that already fits a level, an instant query, and a selector whose time fits no level are not rounded. Explain's `rollup_route` note adds `(asked 2m15s)`.
 - time: each window's end, the evaluation time (or the `@` time) minus the selector's `offset`, is a bucket end of the level, so `start − offset` and the step are whole numbers of its buckets; `x offset 90s` reads raw: its window ends fall 30 s past a minute;
-- kind: the selector is not inside a subquery, is not `anchored` or `smoothed`, is not the metadata selector of `info()`, is not under `histogram_count`, `histogram_sum` or `histogram_avg`, names its metric, and carries no `__name__` matcher beside that name (`=~`, `!~`, `!=`, or a second `=`).
+- kind: the selector is not inside a subquery that is read from its samples (a long one is read as a chart, below), is not `anchored` or `smoothed`, is not the metadata selector of `info()`, is not under `histogram_count`, `histogram_sum` or `histogram_avg`, names its metric, and carries no `__name__` matcher beside that name (`=~`, `!~`, `!=`, or a second `=`).
 
-**Aggregates worked out in ClickHouse.** An aggregation by `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev`, `stdvar` or `quantile` over one of these range functions, or over an expression of up to eight of them and plain selectors, is one statement whose answer is a value a group and step, and one by `topk`, `bottomk` or `limitk` one whose answer is the points of the series kept; the samples stay in ClickHouse: `rate`, `irate`, `increase`, `max_over_time`, `min_over_time`, `sum_over_time`, `avg_over_time`, `count_over_time`, `last_over_time`, `present_over_time`, `stddev_over_time`, `stdvar_over_time`, `changes`, `resets`, `delta`, `idelta`, `deriv`, `predict_linear` and `quantile_over_time`. The last two take a constant number; for `quantile_over_time` it is from 0 to 1; `predict_linear` with `@` in a range query is not among them. An aggregation over any other range function reads the samples and is worked out in PulsusDB. So is one that groups by `__name__`, a `topk`, `bottomk` or `limitk` whose number of members is below 1, 2^63 or more or not constant, and one with a native-histogram sample in its window. A function that can read a level (the first condition above) reads the same column here.
+**Aggregates worked out in ClickHouse.** An aggregation by `sum`, `avg`, `min`, `max`, `count`, `group`, `stddev`, `stdvar` or `quantile` over one of these range functions, or over an expression of up to eight of them and plain selectors, is one statement whose answer is a value a group and step, and one by `topk`, `bottomk` or `limitk` one whose answer is the points of the series kept; the samples stay in ClickHouse: `rate`, `irate`, `increase`, `max_over_time`, `min_over_time`, `sum_over_time`, `avg_over_time`, `count_over_time`, `last_over_time`, `present_over_time`, `stddev_over_time`, `stdvar_over_time`, `changes`, `resets`, `delta`, `idelta`, `deriv`, `predict_linear` and `quantile_over_time`. The last two take a constant number; for `quantile_over_time` it is from 0 to 1; `predict_linear` with `@` in a range query is not among them. An aggregation over any other range function reads the samples and is worked out in PulsusDB. So is one that groups by `__name__`, a `topk`, `bottomk` or `limitk` whose number of members is below 1, 2^63 or more or not constant, and one with a native-histogram sample in its window. A function that can read a level (the first condition above) reads the same column here. An aggregation inside a long subquery is worked out in ClickHouse too, as follows.
 
 The expression inside may use `+ - * /`, the comparisons, `or`, `and` and `unless`, in any nesting, and on any selector or result numbers and `abs`, `ceil`, `floor`, `sqrt`, `sgn`, `deg`, `rad`, `round`, `clamp`, `clamp_min` and `clamp_max` with constant finite numbers: `sum by (job) (rate(a[5m]) or rate(b[5m]))`, `sum(a - (b - c))`, `sum(clamp_max(rate(m[5m]), 1))`. `on`, `ignoring`, `group_left`, `group_right`, and `topk`, `bottomk` and `limitk`, are worked out over two selectors under arithmetic or a comparison, not over more or over a set operator. Selectors that read the same are read once.
+
+**A window over an expression.** In `max_over_time(sum(rate(x[5m]))[30d:5m])` the expression inside `[30d:5m]` is read as a chart of its own, with a point at each moment of the window: its aggregates are worked out in ClickHouse, and its selectors read a rollup level where one fits. `max_over_time` then works on those points in PulsusDB. A chart is made when its last moment is at least 3 hours after its first; in a range query it has the moments of every step's window, so `[1h:1m]` over 6 hours is one chart of nearly 7 hours. The same window written twice is read once. A long window inside a short one is a chart too, with the moments that the short one needs: `avg_over_time(max_over_time(sum(rate(x[5m]))[30d:5m])[15m:5m])` has one of 30 days and 5 minutes. These are read from their samples into PulsusDB, as a shorter window is:
+
+- a window with `@ start()`, `@ end()`, `start()`, `end()`, `range()` or `step()` inside it. On the window itself they change nothing: `[1d:5m] @ end()` and `[range() * 4:5m]` are charts;
+- a window that is shorter than the longest time between two of the moments at which it is asked, and one with no metric inside. Those moments are the query's steps, or inside another window the moments that the other one needs: by the hour, `[30m:5m]` inside `[45m:30m]` is asked each half hour, and is a chart;
+- every window in a query that has `compare()`.
+
+Every rule here that speaks of a query, or of a subquery around a part of one, takes such a chart as a query of its own, with one exception. A chart inside a window is read as it is written: no range is rounded up, and no moment is moved to a bucket's end, so a peak of five minutes is not averaged over hours. Each selector reads the widest level up to the chart's length that its range, its offset and the window's step fit as they stand, and otherwise the samples. So write the window's step no larger than the range of the `rate` inside, as `[30d:5m]` with `[5m]`: with a larger step the time between two ranges is not looked at, and a short peak in it is missed. Values read from a level are as far from the samples' as in a chart (the distances below), and the newest moments are missing until the level has built them (freshness, below). One limit of samples holds for a query and all its charts together.
 
 All but `rate`, `irate` and `increase` are computed by ClickHouse's own functions. The answers are those PulsusDB works out, but for the last digits of six. The largest difference measured, as a part of the largest reading (for `deriv`, of that over the window's seconds; for `stdvar_over_time`, of its square; for `predict_linear`, of what the largest reading grows to):
 
@@ -1508,9 +1516,9 @@ From the 12 m level and coarser, a `rate` or `increase` window holding only one 
 
 Each level but the last answers ranges shorter than the next level's switch point, and `schema/schema.sh` refuses a retention shorter than ⌈that switch point ÷ 86400⌉ + 1 days, so a range that ends now and selects a level finds every day it touches. The last level answers every range from its switch point up; kept `L` days, it holds the UTC days that ended after `now − L` days, so a longer range returns those days only, reaching back between `L` and `L + 1` days (one day more until a TTL merge removes an expired day). A range that ends in the past reaches further back than its length and reads what the selected level kept.
 
-**Explain.** With `X-Pulsus-Explain: 1`, a range query read at the level's bucket ends has a first stage `rollup_lattice` naming the width and the first and last bucket end, in milliseconds; the stages of its read follow. A routed selector has a stage `rollup_route` naming the level's table, the function's use, the step and the range, and one stage `rollup_piece` with its statement, which reads the level's rows (or, for a query over native histograms, the raw samples) and, when the label cache could not answer, the series' labels, and a note naming the table, the column and the window read (`metric_samples_720s.max served (lo, hi]`). A node the database answers over a rollup level has a stage `pushed_aggregate` in place of its selectors' `rollup_piece` stages. `exactness` is `"rollup"` when a query's steps take the value of the bucket that holds them, when a selector is read at a level, or when a selector's range was rounded (rounding, above); otherwise `"raw-exact"`.
+**Explain.** With `X-Pulsus-Explain: 1`, a range query read at the level's bucket ends has a first stage `rollup_lattice` naming the width and the first and last bucket end, in milliseconds; the stages of its read follow. Each window read as a chart (above) has a stage `inner_chart` with its expression and its first and last moment and step, and then the stages of its read; those of the rest of the query come last. A routed selector has a stage `rollup_route` naming the level's table, the function's use, the step and the range, and one stage `rollup_piece` with its statement, which reads the level's rows (or, for a query over native histograms, the raw samples) and, when the label cache could not answer, the series' labels, and a note naming the table, the column and the window read (`metric_samples_720s.max served (lo, hi]`). A node the database answers over a rollup level has a stage `pushed_aggregate` in place of its selectors' `rollup_piece` stages. `exactness` is `"rollup"` when a query's steps take the value of the bucket that holds them, when a selector is read at a level, or when a selector's range was rounded (rounding, above); otherwise `"raw-exact"`.
 
-**The stages of a PromQL request**, at a level or raw, are the statements ClickHouse was sent for the evaluation that gave the answer, each once, with lines that are not SQL and say what was decided. The stage `pushed_aggregate` of an aggregate ClickHouse worked out begins with what it computes, the last step first, then what it reads: `sum by (i); numbers applied: 1; rate[5m]` for one selector, `sum by (i); numbers applied: 1; / on (job); the last reading within 5m; rate[5m]` for two under an operator, where the numbers on the result stand before the operator and those on a side before its reading. Functions are told the same way, the last applied first: `sum; functions applied: clamp_max 1; rate[5m]`. Three selectors or more, or two under `or`, `and` or `unless`, are told as an expression of their places in the query, then what each reads: `sum by (job); (1 or 2) or 3; rate[5m]; rate[5m]; rate[5m]`. `topk by (i) (5, rate(m[5m]))` is told `topk 5 by (i); rate[5m]`. A read whose series are split over several statements is one stage: the first one's text, and a note counting the others, which differ only in the series they name (`(+3 more chunks like this one, 2000 fingerprints total)`). A read that sends its float samples and its native histograms as two statements has a stage for each. Listed reads sent as one statement are the one stage `combined_read`. A `series_resolution` stage is the lookup sent for a selector's series, or says where they came from: `label cache: 2 matching series`, or `label lookup: made inside a statement below`. The stages are ordered for reading, not by when each statement was sent: statements that do not wait for one another are sent together. The line that says a node was declined stands before the reads made in its place. In the steps that are evaluated, and not taken from the read cache, an aggregate that ClickHouse does not work out has a line `declined: <reason>`: `Aggregation`, `RangeFunction`, `Function`, `Operator`, `Parameter`: no statement computes that part of the query yet, as `%`, `exp` or a ninth operand under one aggregate, or, for `RangeFunction`, not with the number given (`quantile_over_time(2, …)`), or a last digit would decide the answer (above). `Selector`: a subquery, `info()`, `anchored`, `smoothed`, one under `histogram_count`, `histogram_sum` or `histogram_avg`, one of a pair without a metric name, or a metric name with another matcher on the name. `NameGrouping`: `by (__name__)` over a range function or over a pair, as `sum by (__name__) (a / b)`. `Matching`: `fill`, or `on`, `ignoring`, `group_left` or `group_right` with more than two operands or a set operator. `GridOverflow`: times at the end of what 64 bits hold. `StatementTooLarge`: the statement would be longer than ClickHouse is sent, or what a function, a third operand or a set operator adds is applied to the values in more than 8 KiB of text. `TypeOrUnit`: a series has `__type__` or `__unit__`, which the aggregate keeps or an operator inside takes away, under more than two operands or a set operator. `TypeOrUnit`, `NoSeriesListed`, `HistogramSamples`, `MatchCardinality`, and `StatementTooLarge` for the whole statement: known only once the series are found or a statement is answered. A matching error is answered as the error, without an explain. An aggregate ClickHouse would work out can have neither a line nor a statement: its selector has no series and nothing is sent for it, or a request that is only explained stops at the lookup before it.
+**The stages of a PromQL request**, at a level or raw, are the statements ClickHouse was sent for the evaluation that gave the answer, each once, with lines that are not SQL and say what was decided. The stage `pushed_aggregate` of an aggregate ClickHouse worked out begins with what it computes, the last step first, then what it reads: `sum by (i); numbers applied: 1; rate[5m]` for one selector, `sum by (i); numbers applied: 1; / on (job); the last reading within 5m; rate[5m]` for two under an operator, where the numbers on the result stand before the operator and those on a side before its reading. Functions are told the same way, the last applied first: `sum; functions applied: clamp_max 1; rate[5m]`. Three selectors or more, or two under `or`, `and` or `unless`, are told as an expression of their places in the query, then what each reads: `sum by (job); (1 or 2) or 3; rate[5m]; rate[5m]; rate[5m]`. `topk by (i) (5, rate(m[5m]))` is told `topk 5 by (i); rate[5m]`. A read whose series are split over several statements is one stage: the first one's text, and a note counting the others, which differ only in the series they name (`(+3 more chunks like this one, 2000 fingerprints total)`). A read that sends its float samples and its native histograms as two statements has a stage for each. Listed reads sent as one statement are the one stage `combined_read`. A `series_resolution` stage is the lookup sent for a selector's series, or says where they came from: `label cache: 2 matching series`, or `label lookup: made inside a statement below`. The stages are ordered for reading, not by when each statement was sent: statements that do not wait for one another are sent together. The line that says a node was declined stands before the reads made in its place. In the steps that are evaluated, and not taken from the read cache, an aggregate that ClickHouse does not work out has a line `declined: <reason>`: `Aggregation`, `RangeFunction`, `Function`, `Operator`, `Parameter`: no statement computes that part of the query yet, as `%`, `exp` or a ninth operand under one aggregate, or, for `RangeFunction`, not with the number given (`quantile_over_time(2, …)`), or a last digit would decide the answer (above). `Selector`: a subquery read from its samples, `info()`, `anchored`, `smoothed`, one under `histogram_count`, `histogram_sum` or `histogram_avg`, one of a pair without a metric name, or a metric name with another matcher on the name. `NameGrouping`: `by (__name__)` over a range function or over a pair, as `sum by (__name__) (a / b)`. `Matching`: `fill`, or `on`, `ignoring`, `group_left` or `group_right` with more than two operands or a set operator. `GridOverflow`: times at the end of what 64 bits hold. `StatementTooLarge`: the statement would be longer than ClickHouse is sent, or what a function, a third operand or a set operator adds is applied to the values in more than 8 KiB of text. `TypeOrUnit`: a series has `__type__` or `__unit__`, which the aggregate keeps or an operator inside takes away, under more than two operands or a set operator. `TypeOrUnit`, `NoSeriesListed`, `HistogramSamples`, `MatchCardinality`, and `StatementTooLarge` for the whole statement: known only once the series are found or a statement is answered. A matching error is answered as the error, without an explain. An aggregate ClickHouse would work out can have neither a line nor a statement: its selector has no series and nothing is sent for it, or a request that is only explained stops at the lookup before it.
 
 ---
 
@@ -1745,10 +1753,113 @@ Untagged amounts stand in lines of their own, so the lines add up to the bill. `
 | More rows to read than `PULSUS_COST_MAX_ROWS_READ` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the query reads more than 1000000000 rows (PULSUS_COST_MAX_ROWS_READ); choose a shorter range or add a filter` |
 | The database was built without CostQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CostQL` |
 | No server of a shard answers, or all of them lag | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every bill line can be read now; send it again` |
+| The connection to ClickHouse breaks, also while rows arrive | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 
-If a database server goes away while it is sending its rows, the answer can be a `500` `internal` in place of that `503`; it is never a part of the cost.
+A cost of which not everything could be read is never answered in part.
 
 The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. One of `costql:invoice` is at most three, with the bills that meet the range between them. With `X-Pulsus-Explain` they are the stages `cost_sources`, `cost_bills` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
+
+### 3.10 What the clouds emitted: `carbonql:`
+
+A dashboard asks for emissions in PromQL too. The figures are those published through the [Carbon API](#12-carbon-api-carbonql), in kilograms of CO2e. What did our clouds emit in November? The panel sends an instant query for 1 December 00:00 UTC, and `$__range` is 30 days:
+
+```promql
+sum(sum_over_time(carbonql:emissions[$__range]))
+```
+
+| Cloud and account | Location-based | Market-based |
+|---|---|---|
+| `gcp`, `GB-1` | 240 | 92 |
+| `aws`, `P-1` | 180 | 35 |
+| `azure`, `Z-1` | never published | 20, which only the cloud's portal calls market-based |
+| Together | **420** | **147** |
+
+```json
+{"status":"success","data":{"resultType":"vector","result":[
+  {"metric":{"basis":"location","kind":"reported_gross","months":"2026-11"},"value":[1796083200,"420"]},
+  {"metric":{"basis":"market","kind":"reported_gross","months":"2026-11"},"value":[1796083200,"147"]}]},
+ "warnings":["location: without 1 account: never published on this basis (azure Z-1)","market: 20 of 147 kg rests on a portal label (azure)"],
+ "carbon":{"unit":"kgCO2e","months":{"location":["2026-11"],"market":["2026-11"]},
+  "methods":[{"provider":"aws","versions":["v3.0.1"]},{"provider":"azure","versions":[]},{"provider":"gcp","versions":["17"]}],
+  "notes":[{"code":"left_out","basis":["location"],"left_out":[{"state":"never_published","months":[],"accounts":[["azure","Z-1"]]}]},
+   {"code":"by_label","basis":["market"],"kg":"20","of":"147","providers":["azure"]}]}}
+```
+
+The two bases are two ways to count the same emissions, so they are never added.
+
+**The months.** Clouds report whole months, and those of February 1970 and later can be asked for. A month counts, whole, when the range holds more than half of it in UTC, or exactly its first half. Asked on 28 December, when no cloud has published December:
+
+| Range | Months that count | First warning |
+|---|---|---|
+| 1 November to 1 December | November | |
+| 1 January to now | January to November | `2026-12: not yet published` |
+| The last 30 days | November | `2026-12: not yet published; showing 2026-11, the last published` |
+| 10 to 20 November | none, so no value | `the range holds most of no month: the clouds report whole months` |
+
+A range that ends less than five minutes ago, or later, ends at the last published month of each basis. That is the newest month, of this one and the 24 before it, that an account has published while no account that publishes the basis is still expected to. An account is expected to until the day its source's manifest names in `published_by_day` is over; from then on it is named as missing and holds nothing back. If the range holds no month up to the last published one, that month is shown in their place, and the warning and the label `months` say so.
+
+**What is missing is named.** A total never lacks an account without a word. For each account and month on a basis, the first that fits:
+
+| `state` | The warning says | When |
+|---|---|---|
+| `never_published` | `never published on this basis` | Neither the manifest nor any delivery of the account names the basis |
+| `no_total` | `no total on this basis` | There is a delivery, and it has no figure on the basis |
+| `unfinished` | `published, not captured: delivery unfinished` | An import was begun for the month, and none is published |
+| `before_first` | `before the first month held` | The account's first delivery is of a later month |
+| `not_yet` | `not yet published` | The day `published_by_day` of the next month is not over, in UTC |
+| `not_known` | `not known` | Otherwise |
+
+**The labels.** A label without a value is absent from the series, and a filter sees it as the empty text.
+
+| Label | In an answer | `sum by` | `sum without` | In a filter |
+|---|---|---|---|---|
+| `provider`, `billing_account` | without `sum` | yes | yes | yes |
+| `usage_month`, such as `2026-11` | when `sum by` names it | yes | yes | no |
+| `basis`: `location`, `market`, or another that a source names | always | yes | refused | yes |
+| `kind`: `reported_gross`, as credits are not subtracted | always | yes | refused | yes |
+| `months`: those from which the series has a figure, such as `2026-07 to 2026-11` | always | yes | refused | no |
+
+**What an answer says beside its series** stands in `warnings`, and with all its values in `carbon.notes`, one note each:
+
+| `code` | Example of the warning |
+|---|---|
+| `no_value` | `no carbon figures have been delivered` |
+| `period_read` | `2026-12: not yet published` |
+| `left_out` | `location: without 1 account: never published on this basis (azure Z-1)` |
+| `in_part` | `location: without part of 1 account: no total on this basis for 2026-11 (oci O)` |
+| `no_delivery` | `nothing delivered yet: gcp-main` |
+| `not_counted` | `without 5 kg whose basis is not stated`, or `location: without 9 kg with a 20-year horizon` |
+| `by_label` | `market: 20 of 147 kg rests on a portal label (azure)` |
+| `differs` | `market: the clouds' own totals differ from their scopes by 2 kg; the scopes are counted` |
+| `mixed` | `holds more than one method version: gcp 16 and 17` |
+| `contents` | `location: as each cloud reports it: p scopes 1 and 2; q scopes 1, 2 and 3` |
+| `negative` | `market: holds negative figures (aws)` |
+| `gas` | `market: 2 kg are labelled CO2 (oci)` |
+
+A warning names three accounts and then how many more there are, and none where the same holds for every account that publishes the basis; the note has them all. What holds for several bases is said once. The other members of `carbon` are `unit`, `months`, those from which each basis has a figure, and `methods`, the method versions of each provider. An answer cannot know that a cloud has published a month early and nobody has sent it yet: that is `not yet published` too.
+
+**What is answered.** `sum_over_time` of `carbonql:emissions` over a range, by itself or in one `sum`, `sum by` or `sum without`, as an instant query. Everything else is refused, never answered in part:
+
+| Asked | HTTP | `errorType` | `error` |
+|---|---|---|---|
+| `carbonql:emision` | `400` | `bad_data` | `UNKNOWN_CARBON_NAME: carbonql:emision is not a carbon name; this server has carbonql:emissions` |
+| `carbonql:coverage`, `restatement`, `method_info`, `spend`, `list_spend`, `consumed_quantity` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: carbonql:coverage is not available on this server yet` |
+| The name without a range | `400` | `bad_data` | `INVALID_CONTEXT: carbonql:emissions is read over a range: sum_over_time(carbonql:emissions[$__range])` |
+| On `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: carbonql:emissions is not available over time on this server yet; ask for it with an instant query` |
+| `offset`, `@` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: offset is not available for carbonql:emissions on this server yet; the time range picks the months` |
+| Another function, operator or aggregation | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: rate is not available for carbon names on this server yet; …` |
+| A filter on `usage_month` or `months` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the months; usage_month cannot stand in a filter` |
+| `cloud_service`, `region`, `sub_account`, `scope`, `team` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: region is not available for carbon names on this server yet` |
+| Any other label | `400` | `bad_data` | `UNKNOWN_DIMENSION: pod is not a label of a carbon name; these are: provider, billing_account, usage_month, basis, kind, months` |
+| A request parameter that begins with `carbon_` | `400` | `bad_data` | `INVALID_CONTEXT: carbon_x is not a parameter of this server` |
+| `sum without (basis) (…)` | `422` | `execution` | `UNIT_MISMATCH: sum without (basis) would add figures on different bases` |
+| `sum without (kind) (…)`, or `(months)` | `422` | `execution` | `UNIT_MISMATCH: sum without (kind) would add figures of different kinds` |
+| More series than `PULSUS_CARBON_MAX_SERIES` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the answer has more than 10000 series (PULSUS_CARBON_MAX_SERIES); group by fewer labels` |
+| Not every row of a delivery that counts could be read | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every row of the figures can be read now; send it again` |
+| The connection to ClickHouse breaks, also while rows arrive | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
+| The database was built without CarbonQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CarbonQL` |
+
+Each query is at most two statements to ClickHouse: who has delivered what, then the figures. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
 
 ## 4. Traces query API
 
@@ -2585,6 +2696,7 @@ Two engines evaluate regexes here: **ClickHouse's `match()`, which is RE2 itself
 | Logs | `label_replace(…)` | `^(?:…)$` | in process, **rewritten** |
 | Metrics | label matcher `=~` / `!~` | `^(?:…)$` | ClickHouse (RE2) when the selector reaches storage; in process, **rewritten**, when it is answered from the warm label cache |
 | Metrics | label of a cost name `=~` / `!~` (§3.9) | `^(?:…)$` | ClickHouse (RE2) |
+| Metrics | label of a carbon name `=~` / `!~` (§3.10) | `^(?:…)$` | in process, **rewritten** |
 | Metrics | `label_replace`, `info()` ignore set | `^(?s:…)$` / `^(?:…)$` | in process, **rewritten** |
 | Traces | attribute/intrinsic comparison `=~` / `!~` | `^(?:…)$` | ClickHouse (RE2) |
 | Traces | search's `query=` parameter | — | **not compiled** — validated by a three-valued syntax check, never executed |
@@ -3215,7 +3327,7 @@ pulsus_http_requests_total{route="/api/v1/cost/sources/{source_id}/imports",stat
 
 ## 12. Carbon API (CarbonQL)
 
-Issue #1146. A source of emissions is registered, and then delivers what a cloud provider says of one billing account's month: the kilograms of CO2e of each service and place. A month is created as an import, sent in parts, committed, checked and published, as a bill is (§11): from that moment it counts, in place of what the account's month was before. Asking for the figures is not built yet.
+Issue #1146. A source of emissions is registered, and then delivers what a cloud provider says of one billing account's month: the kilograms of CO2e of each service and place. A month is created as an import, sent in parts, committed, checked and published, as a bill is (§11): from that moment it counts, in place of what the account's month was before. PromQL queries ask for the figures by a carbon name: §3.10.
 
 ```
 POST /api/v1/carbon/sources                                          register a source
@@ -3237,7 +3349,7 @@ POST /api/v1/carbon/sources                        {"source_id":"gcp-main"}     
 PUT  /api/v1/carbon/sources/gcp-main/manifests/1
   {"mapping_version":1,"provider":"gcp","unit":"billing_account",
    "row_key":["sub_account_id","sub_account_number","cloud_service","place"],
-   "publishes":{"bases":["location","market"],"scopes_in":"one_row"}}                                                    201
+   "publishes":{"bases":["location","market"],"scopes_in":"one_row"},"published_by_day":21}                              201
 ```
 
 Then the month:
@@ -3273,7 +3385,8 @@ A registration has `source_id` alone, by §11.1's rule.
 | `unit` | a non-empty text: what the provider publishes as a whole, such as `billing_account` | stays the same |
 | `row_key` | one or more of `sub_account_id`, `sub_account_number`, `cloud_service_id`, `cloud_service`, `place`, `region`, `zone`, `country`, `resource_id`, `resource_group`, `resource_type`, `method_version`, `scope`, none twice: the fields that tell two rows apart. `scope` only with `"scopes_in":"rows"` | may change |
 | `publishes` | `bases`: the names of the provider's totals, such as `location` and `market`, one or more, none of `both`, `not_applicable`, `not_stated`. `scopes_in`: `one_row`, or `rows` where each scope has a row of its own | may change |
-| `published_by_day`, `service_match`, `left_out`, `limits`, `method_statements` | refused: not accepted yet | |
+| `published_by_day` | 1 to 28: the day by which the provider has published the month before. Until it is over, in UTC, an answer says `not yet published` of an account without that month, and a range up to now waits for it (§3.10); afterwards the account is named as missing | may change |
+| `service_match`, `left_out`, `limits`, `method_statements` | refused: not accepted yet | |
 
 Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, as in manifest 1; register a new source`. It is compared with the newest manifest that is registered, so send a source's first manifest and wait for its answer before the second: two sent at the same moment may both be registered although their provider or unit differ.
 
@@ -3306,6 +3419,7 @@ Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, a
 | After `failed` with `checks` | send the mended rows under a new ID. `cloud_time` stays |
 
 - `cloud_time` is the provider's own: the last change of an export's partition, the time of an export run. Where the provider has none, take the moment before the first request for this account and month, never that of the sending: a reading that waited would count as newer. Two senders whose clocks differ by a minute can get two readings within that minute in the wrong order.
+- Give one piece of work in one row, with all its bases in `amounts`. Where a cloud gives the location-based and the market-based figure of one resource in two rows, join them. Two rows with the same key are refused, `row_repeated`; two whose keys differ are two pieces of work, and each basis is then said to lack a part of the account.
 - A month without emissions is a delivery with `row_count` and `part_count` 0 and the SHA-256 of nothing. It is 0 kg on each of the manifest's bases.
 - There is no field that says "a part of the month". A list of the ten largest items must not be sent: it would count as the whole month.
 - An import waits 24 hours for its commit, and is then `failed`, `expired`. Created again it is a new attempt: `201`, or `409` `stale_sequence` where a later delivery has been published since.

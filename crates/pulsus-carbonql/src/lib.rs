@@ -11,6 +11,7 @@
 //! | [`version`] | how a method version is read |
 //! | [`record`] | the fields of a row, their rules and their columns |
 //! | [`amounts`] | kilograms, and which total an amount is part of |
+//! | [`query`] | a question, its statements and its answer |
 //! | [`row_key`] | the order of the rows, and a row's ID |
 //! | [`reader`] | the way through a part |
 //! | `encode` | a row as the insert sends it |
@@ -25,6 +26,7 @@ pub mod kind;
 mod log;
 pub mod manifest;
 pub mod publication;
+pub mod query;
 pub mod reader;
 pub mod record;
 pub mod row_key;
