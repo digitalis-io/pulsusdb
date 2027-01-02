@@ -202,13 +202,15 @@ fn scopes_in(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
 
 /// A day that every month has.
 fn day_in(value: &Value) -> Option<u32> {
-    let _ = value;
-    None
+    let day = u32::try_from(value.as_u64()?).ok()?;
+    (1..=28).contains(&day).then_some(day)
 }
 
 fn published_by_day(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let _ = (day_in(value), place);
-    Ok(())
+    match day_in(value) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be a whole number from 1 to 28"),
+    }
 }
 
 #[cfg(test)]

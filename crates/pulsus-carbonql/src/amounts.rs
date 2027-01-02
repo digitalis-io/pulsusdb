@@ -200,7 +200,9 @@ impl Publishes {
         let first = &sent[0];
         let (gas, scope) = (first.gas, first.scope);
         // One that no row may have tells nothing of the order of the rows.
-        let one_scope = scope.filter(|_| sent.iter().all(|amount| amount.scope == scope));
+        let one_scope = scope
+            .filter(|scope| *scope != TOTAL)
+            .filter(|_| sent.iter().all(|amount| amount.scope == scope));
         let amounts: Option<Vec<Amount>> = sent.into_iter().map(SentAmount::complete).collect();
         let (Some(amounts), Some(gas), Some(scope), true) = (amounts, gas, scope, is_good) else {
             return Err(one_scope);
