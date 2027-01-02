@@ -219,11 +219,12 @@ mod tests {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::GzEncoder;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::amounts::ScopesIn;
     use crate::terms;
-    use crate::testing::{CREATE_1, HASH_1, lines_1, plan_1, with};
+    use crate::testing::{CREATE_1, HASH_1, LINE_3, lines_1, plan_1, with};
 
     fn zipped(text: &[u8]) -> Vec<u8> {
         let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
@@ -431,5 +432,41 @@ mod tests {
         // A part with a fault has no keys to compare.
         let (faulty, _) = read(&file, &plan);
         assert_eq!(faulty.summary, Ends::default());
+    }
+
+    /// The scope of a row is known where its value is not.
+    #[test]
+    fn a_scope_in_the_key_is_compared_beside_a_fault() {
+        let mut plan = plan_1();
+        plan.row_key = ["resource_id", "scope"].map(str::to_owned).to_vec();
+        plan.publishes.scopes_in = ScopesIn::Rows;
+        let row = |scope: Value, value: Value| {
+            let amount = json!({"measure": "emissions", "scope": scope, "basis": "both",
+                "value": value, "unit": "kgCO2e"});
+            let sent = json!({"resource_id": "vm-1", "amounts": [amount]});
+            with(LINE_3, sent).to_string()
+        };
+        for (second, third, expected) in [
+            (
+                row(json!("2"), json!(null)),
+                row(json!("2"), json!("1")),
+                &["2 amounts[0].value not_null", "3 row_key row_repeated"][..],
+            ),
+            (
+                row(json!("2"), json!("1")),
+                row(json!("1"), json!("x")),
+                &["3 amounts[0].value value", "3 scope row_order"],
+            ),
+            // Without a scope there is nothing to compare.
+            (
+                row(json!("2"), json!("1")),
+                row(json!(null), json!("1")),
+                &["3 amounts[0].scope not_null"],
+            ),
+        ] {
+            let lines = [row(json!("1"), json!("1")), second, third];
+            let file = zipped((lines.join("\n") + "\n").as_bytes());
+            assert_eq!(faults(&file, &plan), expected, "{lines:?}");
+        }
     }
 }

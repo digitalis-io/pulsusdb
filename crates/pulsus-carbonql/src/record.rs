@@ -504,6 +504,47 @@ mod tests {
                 json!([amount(json!({})), amount(json!({}))]),
                 &["amounts[1] amount_twice"],
             ),
+            // What is wrong beside a faulty field does not hang on it.
+            (
+                json!([
+                    amount(json!({})),
+                    amount(json!({"value": null, "unit": "kgCO2"}))
+                ]),
+                &[
+                    "amounts[1].value not_null",
+                    "amounts[1] amount_twice",
+                    "amounts[1].unit one_gas",
+                ],
+            ),
+            (
+                json!([
+                    amount(json!({"value": null})),
+                    amount(json!({"unit": "kgCO2"}))
+                ]),
+                &[
+                    "amounts[0].value not_null",
+                    "amounts[1] amount_twice",
+                    "amounts[1].unit one_gas",
+                ],
+            ),
+            (
+                json!([
+                    amount(json!({})),
+                    amount(json!({"measure": "water", "unit": null}))
+                ]),
+                &[
+                    "amounts[1].measure value",
+                    "amounts[1].unit not_null",
+                    "amounts[1] amount_twice",
+                ],
+            ),
+            (
+                json!([
+                    amount(json!({})),
+                    amount(json!({"basis": null, "unit": "kgCO2"}))
+                ]),
+                &["amounts[1].basis not_null", "amounts[1].unit one_gas"],
+            ),
         ] {
             let found = faults(json!({"amounts": amounts}));
             assert_eq!(found, expected, "{amounts}");
@@ -513,6 +554,13 @@ mod tests {
         let two = json!([amount(json!({})), amount(json!({"scope": "3"}))]);
         let found = faults_by(&of_rows, json!({"amounts": two}));
         assert_eq!(found, ["amounts[1].scope one_scope"]);
+        let two = json!([
+            amount(json!({"value": null})),
+            amount(json!({"scope": "3"}))
+        ]);
+        let found = faults_by(&of_rows, json!({"amounts": two}));
+        let both = ["amounts[0].value not_null", "amounts[1].scope one_scope"];
+        assert_eq!(found, both);
         let total = json!([amount(json!({"scope": "total"}))]);
         let found = faults_by(&of_rows, json!({"amounts": total}));
         assert_eq!(found, ["amounts[0].scope one_scope"]);
@@ -533,6 +581,22 @@ mod tests {
             ]
         );
 
+        // An object in a row that has a name twice.
+        for (sent, twice, fault) in [
+            (
+                r#"{"carbon_model_version":"17"}"#,
+                r#"{"a":1,"a":2}"#,
+                "delivered value",
+            ),
+            (
+                r#""value":"2","#,
+                r#""value":"2","value":"2","#,
+                "amounts[0] value",
+            ),
+        ] {
+            let line = LINE_3.replace(sent, twice);
+            assert_eq!(faults_in(&plan_1(), &line), [fault], "{twice}");
+        }
         for line in ["", "[]", "{", "{} {}", r#"{"place":"a","place":"b"}"#] {
             assert_eq!(faults_in(&plan_1(), line), [" format"], "{line}");
         }

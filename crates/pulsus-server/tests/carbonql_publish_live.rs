@@ -440,6 +440,11 @@ async fn a_held_id(setting: &mut Setting<'_>) {
             E1_SEQUENCE,
         ),
         (
+            "the text of method_version",
+            json!({"method_version": "v17"}),
+            E1_SEQUENCE,
+        ),
+        (
             "mapping_version",
             json!({"mapping_version": 2}),
             E1_SEQUENCE,
@@ -474,6 +479,14 @@ async fn another_tenant_and_a_trial(setting: &mut Setting<'_>) {
     let validated = month.shown(&good, "validated", None, "null");
     assert_eq!(sender.checked("t1", &good).body, validated);
     std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(sender.import("t1", &good).body, validated);
+    // The same rows under another text of the version: a trial of its own.
+    let named_otherwise = with(&trial(&month, "trial"), json!({"method_version": "v17"}));
+    let other = month.send(sender, "t1", &named_otherwise);
+    assert_ne!(other, good);
+    assert_eq!(sender.commit("t1", &other).status, 202);
+    let shown = sender.checked("t1", &other);
+    assert!(shown.body.contains("version_differs"), "{}", shown.body);
     assert_eq!(sender.import("t1", &good).body, validated);
     let wrong = Month::of_lines(vec![LINE_3.replace("kgCO2e", "lbCO2e")]);
     let faulty = wrong.send(sender, "t1", &trial(&wrong, "faulty trial"));

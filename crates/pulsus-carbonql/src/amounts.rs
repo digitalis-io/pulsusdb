@@ -561,6 +561,11 @@ mod tests {
                 &["1 both 5 []"],
             ),
             (
+                "direct emissions beside another basis, without scope 3",
+                sent(&[["1", "not_applicable", "5"], ["2", "market", "3"]]),
+                &["1 not_applicable 5 []", "2 market 3 []"],
+            ),
+            (
                 "B11",
                 sent(&[["total", "not_stated", "5"]]),
                 &["not_split not_stated 5 []"],

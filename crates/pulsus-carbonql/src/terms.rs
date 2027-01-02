@@ -205,10 +205,12 @@ fn format_name(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use pulsus_delivery::answer::{CreateImport, Sent, create_import};
+    use pulsus_delivery::catalogue::{Attempt, ImportRow};
     use serde_json::json;
 
     use super::*;
-    use crate::testing::{CREATE_1, with};
+    use crate::testing::{CREATE_1, MANIFEST_1, with};
 
     fn refusal(others: Value) -> String {
         match delivery(with(CREATE_1, others).to_string().as_bytes()) {
@@ -357,6 +359,71 @@ mod tests {
         for (later, earlier) in [("10", "9"), ("v3.0.10", "v3.0.9"), ("3.1", "v3.0.9")] {
             let is_above = of(Some(later)) > of(Some(earlier));
             assert!(is_above, "{later} is above {earlier}");
+        }
+    }
+
+    /// E2, E7 and E17: the text of the method version is part of what makes
+    /// two creates the same, though `17` and `v17` are one in the sequence.
+    #[test]
+    fn what_makes_two_creates_the_same() {
+        let of = |version: Option<&str>, others: &Value| {
+            let mut sent = with(CREATE_1, others.clone());
+            let object = sent.as_object_mut().expect("an object");
+            object.remove("method_version");
+            if let Some(version) = version {
+                object.insert("method_version".to_owned(), json!(version));
+            }
+            sent.to_string()
+        };
+        let parsed = |content: &str| delivery(content.as_bytes()).expect("a delivery");
+        let versions = [None, Some("0"), Some("17"), Some("v17"), Some("17.0")];
+
+        let manifest: Value = serde_json::from_str(MANIFEST_1).expect("JSON");
+        let trial = |name: &str, version| {
+            let others = json!({"delivery_id": name, "validate_only": true, "manifest": manifest});
+            parsed(&of(version, &others)).identity("t1", "gcp-main")
+        };
+        let mut trials = versions.map(|version| trial("a", version));
+        assert_eq!(versions.map(|version| trial("b", version)), trials);
+        trials.sort();
+        let different = trials.windows(2).filter(|pair| pair[0] != pair[1]).count();
+        assert_eq!(different, 4, "{trials:?}");
+
+        let answered = |held: Option<&str>, sent: Option<&str>| {
+            let content = of(held, &json!({}));
+            let held = parsed(&content);
+            let identity = held.identity("t1", "gcp-main");
+            let held = Attempt::created(ImportRow {
+                tenant_id: "t1".to_owned(),
+                identity: identity.clone(),
+                attempt: 1,
+                source_id: "gcp-main".to_owned(),
+                content_hash: held.content_hash,
+                content,
+                quarantine_reason: String::new(),
+                validate_only: false,
+                registered: Vec::new(),
+                created_at: DECEMBER_1,
+                claim_id: 1,
+            });
+            let sent = parsed(&of(sent, &json!({})));
+            let sent = Sent {
+                delivery: &sent,
+                source_id: "gcp-main",
+                identity: &identity,
+                created_at: DECEMBER_1,
+            };
+            match create_import(&sent, Some(&held), None, None).expect("an answer") {
+                CreateImport::Again(_) => "again",
+                CreateImport::Conflict => "conflict",
+                other => panic!("{other:?}"),
+            }
+        };
+        for held in versions {
+            for sent in versions {
+                let expected = if held == sent { "again" } else { "conflict" };
+                assert_eq!(answered(held, sent), expected, "{held:?}, {sent:?}");
+            }
         }
     }
 }
