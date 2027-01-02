@@ -537,8 +537,9 @@ fn with_recent_header(
 fn reads_a_selector(expr: &Expr) -> bool {
     match expr {
         Expr::VectorSelector(_) | Expr::MatrixSelector(_) => true,
-        Expr::Aggregate(a) => {
-            reads_a_selector(&a.expr) || a.param.as_deref().is_some_and(reads_a_selector)
+        Expr::Aggregate(aggregate) => {
+            reads_a_selector(&aggregate.expr)
+                || aggregate.param.as_deref().is_some_and(reads_a_selector)
         }
         Expr::Unary(u) => reads_a_selector(&u.expr),
         Expr::Binary(b) => reads_a_selector(&b.lhs) || reads_a_selector(&b.rhs),
@@ -860,8 +861,8 @@ fn truncated<T>(items: &[T], limit: Option<usize>) -> bool {
 /// not the SQL's, so "the first N" only means anything after that ordering
 /// exists. It is a response-size cap, never a scan bound.
 fn truncate<T>(mut items: Vec<T>, limit: Option<usize>) -> Vec<T> {
-    if let Some(n) = limit {
-        items.truncate(n);
+    if let Some(most) = limit {
+        items.truncate(most);
     }
     items
 }

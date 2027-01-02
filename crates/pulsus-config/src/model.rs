@@ -327,8 +327,8 @@ impl std::str::FromStr for ChServerEntry {
         };
         let (host, http_port) = match hostport.rsplit_once(':') {
             Some((host, port_text)) => {
-                let port = port_text.parse::<u16>().map_err(|e| {
-                    format!("invalid port {port_text:?} in server entry {text:?}: {e}")
+                let port = port_text.parse::<u16>().map_err(|refused| {
+                    format!("invalid port {port_text:?} in server entry {text:?}: {refused}")
                 })?;
                 (host.to_string(), Some(port))
             }
@@ -1213,9 +1213,9 @@ mod tests {
     fn t_p4e_1_the_push_flag_is_an_unknown_key() {
         let got = serde_norway::from_str::<Config>("reader:\n  promql_grouped_push: false\n");
         match got {
-            Err(e) => assert!(
-                e.to_string().contains("promql_grouped_push"),
-                "the refusal names the key: {e}"
+            Err(refused) => assert!(
+                refused.to_string().contains("promql_grouped_push"),
+                "the refusal names the key: {refused}"
             ),
             Ok(_) => panic!("a file setting `reader.promql_grouped_push` loads"),
         }

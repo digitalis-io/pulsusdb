@@ -1730,9 +1730,9 @@ mod tests {
     fn batch_bytes_ceiling_rejects_absurd_and_accepts_the_max() {
         assert_ceiling_boundary(
             "writer.batch_bytes",
-            |c, v| {
-                c.writer.batch_bytes = ByteSize(v);
-                c.writer.ingest_queue_bytes = ByteSize(INGEST_QUEUE_BYTES_CEILING);
+            |config, bytes| {
+                config.writer.batch_bytes = ByteSize(bytes);
+                config.writer.ingest_queue_bytes = ByteSize(INGEST_QUEUE_BYTES_CEILING);
             },
             u64::MAX,
             BATCH_BYTES_CEILING,
@@ -2456,20 +2456,20 @@ mod tests {
 
         type Mutator = fn(&mut Config);
         let cases: &[(&str, Mutator)] = &[
-            ("reader.tail_poll_interval", |c| {
-                c.reader.tail_poll_interval = HumanDuration(std::time::Duration::ZERO)
+            ("reader.tail_poll_interval", |config| {
+                config.reader.tail_poll_interval = HumanDuration(std::time::Duration::ZERO)
             }),
-            ("reader.tail_max_connections", |c| {
-                c.reader.tail_max_connections = 0
+            ("reader.tail_max_connections", |config| {
+                config.reader.tail_max_connections = 0
             }),
-            ("reader.tail_channel_depth", |c| {
-                c.reader.tail_channel_depth = 0
+            ("reader.tail_channel_depth", |config| {
+                config.reader.tail_channel_depth = 0
             }),
-            ("reader.tail_max_fetch_limit", |c| {
-                c.reader.tail_max_fetch_limit = 0
+            ("reader.tail_max_fetch_limit", |config| {
+                config.reader.tail_max_fetch_limit = 0
             }),
-            ("reader.tail_catchup_slice", |c| {
-                c.reader.tail_catchup_slice = HumanDuration(std::time::Duration::ZERO)
+            ("reader.tail_catchup_slice", |config| {
+                config.reader.tail_catchup_slice = HumanDuration(std::time::Duration::ZERO)
             }),
         ];
         for (field, mutate) in cases {
@@ -2490,29 +2490,29 @@ mod tests {
     fn each_profiles_read_setting_refuses_zero() {
         type Mutator = fn(&mut Config);
         let cases: &[(&str, Mutator)] = &[
-            ("reader.profiles_max_query_length", |c| {
-                c.reader.profiles_max_query_length = HumanDuration(std::time::Duration::ZERO)
+            ("reader.profiles_max_query_length", |config| {
+                config.reader.profiles_max_query_length = HumanDuration(std::time::Duration::ZERO)
             }),
-            ("reader.profiles_max_query_lookback", |c| {
-                c.reader.profiles_max_query_lookback = HumanDuration(std::time::Duration::ZERO)
+            ("reader.profiles_max_query_lookback", |config| {
+                config.reader.profiles_max_query_lookback = HumanDuration(std::time::Duration::ZERO)
             }),
-            ("reader.profiles_scan_budget_rows", |c| {
-                c.reader.profiles_scan_budget_rows = 0
+            ("reader.profiles_scan_budget_rows", |config| {
+                config.reader.profiles_scan_budget_rows = 0
             }),
-            ("reader.profiles_max_tree_nodes", |c| {
-                c.reader.profiles_max_tree_nodes = 0
+            ("reader.profiles_max_tree_nodes", |config| {
+                config.reader.profiles_max_tree_nodes = 0
             }),
-            ("reader.profiles_max_result_bytes", |c| {
-                c.reader.profiles_max_result_bytes = 0
+            ("reader.profiles_max_result_bytes", |config| {
+                config.reader.profiles_max_result_bytes = 0
             }),
-            ("reader.profiles_query_memory_bytes", |c| {
-                c.reader.profiles_query_memory_bytes = 0
+            ("reader.profiles_query_memory_bytes", |config| {
+                config.reader.profiles_query_memory_bytes = 0
             }),
-            ("reader.profiles_max_nodes_default", |c| {
-                c.reader.profiles_max_nodes_default = 0
+            ("reader.profiles_max_nodes_default", |config| {
+                config.reader.profiles_max_nodes_default = 0
             }),
-            ("reader.profiles_max_nodes_max", |c| {
-                c.reader.profiles_max_nodes_max = 0
+            ("reader.profiles_max_nodes_max", |config| {
+                config.reader.profiles_max_nodes_max = 0
             }),
         ];
         for (field, mutate) in cases {

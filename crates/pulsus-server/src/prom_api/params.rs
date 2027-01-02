@@ -374,15 +374,15 @@ pub(crate) fn parse_lookback_delta(raw: Option<&str>) -> Result<Option<i64>, Par
 /// [`pulsus_read::TSDB_TOP_METRIC_NAMES`]; 1 to [`TSDB_MAX_LIMIT`]
 /// otherwise.
 pub(crate) fn parse_tsdb_limit(raw: Option<&str>) -> Result<usize, ParamError> {
-    let Some(s) = raw.filter(|r| !r.is_empty()) else {
+    let Some(text) = raw.filter(|r| !r.is_empty()) else {
         return Ok(pulsus_read::TSDB_TOP_METRIC_NAMES);
     };
-    let n: i64 = s.parse().map_err(|_| ParamError::TsdbLimitNotPositive)?;
-    if n < 1 {
+    let limit: i64 = text.parse().map_err(|_| ParamError::TsdbLimitNotPositive)?;
+    if limit < 1 {
         return Err(ParamError::TsdbLimitNotPositive);
     }
-    match usize::try_from(n) {
-        Ok(n) if n <= TSDB_MAX_LIMIT => Ok(n),
+    match usize::try_from(limit) {
+        Ok(limit) if limit <= TSDB_MAX_LIMIT => Ok(limit),
         _ => Err(ParamError::TsdbLimitTooLarge),
     }
 }
@@ -406,24 +406,24 @@ pub(crate) fn parse_tsdb_limit(raw: Option<&str>) -> Result<usize, ParamError> {
 /// never a scan bound (`PULSUS_PROMQL_MAX_METRIC_FANOUT` and
 /// `PULSUS_PROMQL_MAX_CACHE_SCAN` remain the scan bounds).
 pub(crate) fn parse_truncation_limit(raw: Option<&str>) -> Result<Option<usize>, ParamError> {
-    let Some(s) = raw else {
+    let Some(text) = raw else {
         return Ok(None);
     };
-    if s.is_empty() {
+    if text.is_empty() {
         return Ok(None);
     }
-    let n: i64 = s
+    let limit: i64 = text
         .parse()
-        .map_err(|_| ParamError::LimitNotAnInteger(s.to_string()))?;
-    if n < 0 {
+        .map_err(|_| ParamError::LimitNotAnInteger(text.to_string()))?;
+    if limit < 0 {
         return Err(ParamError::LimitNegative);
     }
-    if n == 0 {
+    if limit == 0 {
         return Ok(None);
     }
-    usize::try_from(n)
+    usize::try_from(limit)
         .map(Some)
-        .map_err(|_| ParamError::LimitNotAnInteger(s.to_string()))
+        .map_err(|_| ParamError::LimitNotAnInteger(text.to_string()))
 }
 
 /// A parsed `timeout` request parameter (issue #471 M2).
@@ -589,19 +589,19 @@ pub(crate) fn unescape_label_name(name: &str) -> String {
             if digits >= 5 {
                 return name.to_string();
             }
-            let Some(d) = (bytes[i] as char).to_digit(16) else {
+            let Some(digit) = (bytes[i] as char).to_digit(16) else {
                 return name.to_string();
             };
-            value = value * 16 + d;
+            value = value * 16 + digit;
             digits += 1;
             i += 1;
         }
-        let Some(c) = char::from_u32(value) else {
+        let Some(character) = char::from_u32(value) else {
             // Surrogates and out-of-range values are malformed escapes.
             return name.to_string();
         };
         let mut buf = [0u8; 4];
-        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        out.extend_from_slice(character.encode_utf8(&mut buf).as_bytes());
     }
     String::from_utf8(out).unwrap_or_else(|_| name.to_string())
 }
@@ -615,10 +615,10 @@ pub(crate) fn parse_pairs(raw: &str) -> Vec<(String, String)> {
     raw.split('&')
         .filter(|s| !s.is_empty())
         .map(|pair| {
-            let mut it = pair.splitn(2, '=');
-            let k = it.next().unwrap_or("");
-            let v = it.next().unwrap_or("");
-            (percent_decode(k), percent_decode(v))
+            let mut parts = pair.splitn(2, '=');
+            let key = parts.next().unwrap_or("");
+            let value = parts.next().unwrap_or("");
+            (percent_decode(key), percent_decode(value))
         })
         .collect()
 }
@@ -652,8 +652,8 @@ pub(crate) fn get_all<'a>(pairs: &'a [(String, String)], key: &str) -> Vec<&'a s
 /// rejected — the form is still meaningful to decode best-effort, and any
 /// resulting garbage value simply fails whatever typed parse consumes it
 /// next (e.g. [`parse_time`]).
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -675,8 +675,8 @@ fn percent_decode(s: &str) -> String {
                     }
                 }
             }
-            b => {
-                out.push(b);
+            byte => {
+                out.push(byte);
                 i += 1;
             }
         }
