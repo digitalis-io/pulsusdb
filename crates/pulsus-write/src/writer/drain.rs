@@ -76,7 +76,7 @@
 //!    which takes a grace of zero: with any positive grace the deadline is in
 //!    the future at publication and the request is well inside it, and the
 //!    shipped grace is ten seconds
-//!    (`crates/pulsus-server/src/serve.rs:61`). The ending is then the one
+//!    (`crates/pulsus-server/src/serve.rs:65`). The ending is then the one
 //!    above, the uncertain one, since the deadline arm is ready at its first
 //!    poll whenever the instant has passed. Closing it would mean holding
 //!    [`Deadline`]'s lock across the insert's own polls, where a shutdown
