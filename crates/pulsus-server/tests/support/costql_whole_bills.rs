@@ -116,10 +116,11 @@ pub fn revised() -> [Books; 2] {
         ),
     ];
     let of_q = file("gcp-revised", "of-q", vec![on("Q", IN_OCTOBER, 100)]);
-    let more = [of_both.clone(), vec![of_q]].concat();
-    [of_both, more].map(|deliveries| Books {
+    let of_nobody = file("gcp-revised", "of-nobody", Vec::new());
+    // Q's publication is no newer than the last of the other tenant.
+    [of_nobody, of_q].map(|last| Books {
         sources: sources.clone(),
-        deliveries,
+        deliveries: [of_both.clone(), vec![last]].concat(),
     })
 }
 
