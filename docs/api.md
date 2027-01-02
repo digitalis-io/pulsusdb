@@ -1790,18 +1790,54 @@ The two bases are two ways to count the same emissions, so they are never added.
 
 A range that ends less than five minutes ago, or later, ends at the last published month of each basis. That is the newest month, of this one and the 24 before it, that an account has published while no account that publishes the basis is still expected to. An account is expected to until the day its source's manifest names in `published_by_day` is over; from then on it is named as missing and holds nothing back. If the range holds no month up to the last published one, that month is shown in their place, and the warning and the label `months` say so.
 
-**What is missing is named.** A total never lacks an account without a word. For each account and month on a basis, the first that fits:
+**What is missing is named.** A total never lacks an account without a word. An account can be known from a delivery, from an import that was begun, or from what its source said of a read ([§12.5](#125-a-read-that-made-no-delivery)). For each account and month on a basis, the first that fits:
 
 | `state` | The warning says | When |
 |---|---|---|
 | `never_published` | `never published on this basis` | Neither the manifest nor any delivery of the account names the basis |
 | `no_total` | `no total on this basis` | There is a delivery, and it has no figure on the basis |
-| `unfinished` | `published, not captured: delivery unfinished` | An import was begun for the month, and none is published |
+| `unfinished` | `published, not captured: delivery unfinished` | An import was begun for the month, none is published, and no read went wrong at its `read_at` or later |
+| `denied`, `read_failed`, `not_whole`, `not_listed`, `not_in_export`, `gone` | §12.5's, as `access denied` | The last read of the month came to this |
+| `empty_answer`, `not_yet_published` | §12.5's, as `due, but not yet published` | The same, and the day `published_by_day` of the next month is over |
 | `before_first` | `before the first month held` | The account's first delivery is of a later month |
 | `not_yet` | `not yet published` | The day `published_by_day` of the next month is not over, in UTC |
 | `not_known` | `not known` | Otherwise |
 
-**The labels.** A label without a value is absent from the series, and a filter sees it as the empty text.
+Only `not_yet` holds the last published month back. So an account whose last read was refused is named, and the others' new month is shown.
+
+A figure that is older than the last read still counts, and a warning says so: `market: 1 account shows an earlier read: azure Z-1 for 2026-11, access denied since 2026-12-20`. The day is that of the first read which came to this since the last one which did not. A read that finds the month as it is held, or a new delivery, clears it.
+
+**Which accounts are missing, and why?** `carbonql:coverage` is 1 for each account and month:
+
+```promql
+sum_over_time(carbonql:coverage{state!="whole"}[$__range])
+```
+
+| `provider` | `billing_account` | `months` | `state` | `reason` | Value |
+|---|---|---|---|---|---|
+| `aws` | `P-1` | `2026-11` | `read_failed` | `file 2 of 3 could not be read` | 1 |
+| `azure` | `Z-2` | `2026-11` | `denied` | `access denied` | 1 |
+
+It asks about the months that `carbonql:emissions` counts on any basis, and about those that the range picks and that are not published yet, up to the current one. A state is that of the table above, without the basis:
+
+| `state` | `reason` |
+|---|---|
+| `whole` | No such label; or what is said beside an older figure, `access denied since 2026-12-20` |
+| `no_row`, for a `sub_account` only | `no row for this account; 2026-12 was read whole` |
+| Any other but `never_published` and `no_total` | The words of the table above; of `read_failed` the sender's own, if it gave any |
+
+`{reason!=""}` is all there is to look at. `sum by (state) (…)` counts the accounts in each state for each month. `sub_account` asks about the projects and accounts inside a billing account: those that its deliveries name, of whatever month. One that no delivery names can be asked about with `{sub_account="333"}`; every billing account that the other filters let pass then answers for it. It is never 0 kg because a month lacks it: it may have moved. A billing account of which no delivery names a project has one series without the label. A project without an ID is `(id gone, number 802583874831)`.
+
+| Label of `carbonql:coverage` | In an answer | `sum by` | `sum without` | In a filter |
+|---|---|---|---|---|
+| `provider`, `billing_account`, `state`, `reason` | without `sum` | yes | yes | yes |
+| `sub_account` | when `sum by` or a filter names it | yes | yes | yes |
+| `usage_month` | when `sum by` names it | yes | yes | no |
+| `months`, the one month | always | yes | refused | no |
+
+`carbon` has the members `months`, those asked about, and `notes`. Of the notes below an answer has `no_value` and `no_delivery` alone: its rows say the rest. Without a row it says nothing.
+
+**The labels of `carbonql:emissions`.** A label without a value is absent from the series, and a filter sees it as the empty text.
 
 | Label | In an answer | `sum by` | `sum without` | In a filter |
 |---|---|---|---|---|
@@ -1818,6 +1854,7 @@ A range that ends less than five minutes ago, or later, ends at the last publish
 | `no_value` | `no carbon figures have been delivered` |
 | `period_read` | `2026-12: not yet published` |
 | `left_out` | `location: without 1 account: never published on this basis (azure Z-1)` |
+| `last_read` | `market: 1 account shows an earlier read: azure Z-1 for 2026-11, access denied since 2026-12-20` |
 | `in_part` | `location: without part of 1 account: no total on this basis for 2026-11 (oci O)` |
 | `no_delivery` | `nothing delivered yet: gcp-main` |
 | `not_counted` | `without 5 kg whose basis is not stated`, or `location: without 9 kg with a 20-year horizon` |
@@ -1830,28 +1867,30 @@ A range that ends less than five minutes ago, or later, ends at the last publish
 
 A warning names three accounts and then how many more there are, and none where the same holds for every account that publishes the basis; the note has them all. What holds for several bases is said once. The other members of `carbon` are `unit`, `months`, those from which each basis has a figure, and `methods`, the method versions of each provider. An answer cannot know that a cloud has published a month early and nobody has sent it yet: that is `not yet published` too.
 
-**What is answered.** `sum_over_time` of `carbonql:emissions` over a range, by itself or in one `sum`, `sum by` or `sum without`, as an instant query. Everything else is refused, never answered in part:
+**What is answered.** `sum_over_time` of `carbonql:emissions` or `carbonql:coverage` over a range, by itself or in one `sum`, `sum by` or `sum without`, as an instant query. Everything else is refused, never answered in part:
 
 | Asked | HTTP | `errorType` | `error` |
 |---|---|---|---|
-| `carbonql:emision` | `400` | `bad_data` | `UNKNOWN_CARBON_NAME: carbonql:emision is not a carbon name; this server has carbonql:emissions` |
-| `carbonql:coverage`, `restatement`, `method_info`, `spend`, `list_spend`, `consumed_quantity` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: carbonql:coverage is not available on this server yet` |
+| `carbonql:emision` | `400` | `bad_data` | `UNKNOWN_CARBON_NAME: carbonql:emision is not a carbon name; this server has carbonql:emissions, carbonql:coverage` |
+| `carbonql:restatement`, `method_info`, `spend`, `list_spend`, `consumed_quantity` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: carbonql:restatement is not available on this server yet` |
 | The name without a range | `400` | `bad_data` | `INVALID_CONTEXT: carbonql:emissions is read over a range: sum_over_time(carbonql:emissions[$__range])` |
 | On `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: carbonql:emissions is not available over time on this server yet; ask for it with an instant query` |
 | `offset`, `@` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: offset is not available for carbonql:emissions on this server yet; the time range picks the months` |
 | Another function, operator or aggregation | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: rate is not available for carbon names on this server yet; …` |
 | A filter on `usage_month` or `months` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the months; usage_month cannot stand in a filter` |
-| `cloud_service`, `region`, `sub_account`, `scope`, `team` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: region is not available for carbon names on this server yet` |
+| `cloud_service`, `region`, `sub_account`, `scope`, `team`, of `carbonql:emissions` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: region is not available for carbon names on this server yet` |
 | Any other label | `400` | `bad_data` | `UNKNOWN_DIMENSION: pod is not a label of a carbon name; these are: provider, billing_account, usage_month, basis, kind, months` |
+| A label that is none of `carbonql:coverage` | `400` | `bad_data` | `UNKNOWN_DIMENSION: basis is not a label of carbonql:coverage; these are: provider, billing_account, sub_account, usage_month, state, reason, months` |
 | A request parameter that begins with `carbon_` | `400` | `bad_data` | `INVALID_CONTEXT: carbon_x is not a parameter of this server` |
 | `sum without (basis) (…)` | `422` | `execution` | `UNIT_MISMATCH: sum without (basis) would add figures on different bases` |
 | `sum without (kind) (…)`, or `(months)` | `422` | `execution` | `UNIT_MISMATCH: sum without (kind) would add figures of different kinds` |
+| `sum without (months)` of `carbonql:coverage` | `422` | `execution` | `UNIT_MISMATCH: sum without (months) would count an account once for each month` |
 | More series than `PULSUS_CARBON_MAX_SERIES` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the answer has more than 10000 series (PULSUS_CARBON_MAX_SERIES); group by fewer labels` |
 | Not every row of a delivery that counts could be read | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every row of the figures can be read now; send it again` |
 | The connection to ClickHouse breaks, also while rows arrive | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 | The database was built without CarbonQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CarbonQL`. If the tables are built while PulsusDB runs, a range for which nothing has to be read, such as 10 to 20 November, keeps this answer until PulsusDB is restarted |
 
-Each query is at most two statements to ClickHouse: who has delivered what, then the figures. That is the number for one try: after a broken connection the whole request can run once more. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
+Each query is at most two statements to ClickHouse: who has delivered what, then the figures. `carbonql:coverage` sends the first alone. That is the number for one try: after a broken connection the whole request can run once more. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
 
 ## 4. Traces query API
 
@@ -3330,6 +3369,8 @@ PUT  /api/v1/carbon/imports/{import_id}/parts/{part}                 send a part
 POST /api/v1/carbon/imports/{import_id}/commit                       say that it is whole
 GET  /api/v1/carbon/imports/{import_id}                              see how it stands
 POST /api/v1/carbon/imports/{import_id}/replay                       try again to publish it
+POST /api/v1/carbon/sources/{source_id}/reads                        say what became of a read that made no delivery
+GET  /api/v1/carbon/sources/{source_id}/held                         see what is held of the source's months
 ```
 
 They need CarbonQL's tables: set `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). All that §11 says of modes, tenants, bodies, repeats, errors and their order holds here too, with `CarbonQL` for `CostQL`; below is what differs. §11.10 says how to see which source is late and which import failed; for emissions the lines of the log are `emissions have been checked` and `a try to publish emissions has ended`, and no query has `cost.complete_until`.
@@ -3348,7 +3389,8 @@ Then the month:
 
 ```
 POST /api/v1/carbon/sources/gcp-main/imports
-  {"delivery_id":"gcp-GB-1-2026-11-a","scope":["GB-1","2026-11"],"cloud_time":"2026-12-16T06:00:00Z","method_version":"17",
+  {"delivery_id":"gcp-GB-1-2026-11-a","scope":["GB-1","2026-11"],"cloud_time":"2026-12-16T06:00:00Z",
+   "read_at":"2026-12-16T06:05:00Z","method_version":"17",
    "mapping_version":1,"format":"ndjson","rows_per_part":100000,"part_count":1,"row_count":3,
    "content_hash":"1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b"}                                    201
 PUT  /api/v1/carbon/imports/51ab6025a1e1221ed0e407e1c2dac019-1/parts/1    three rows, zipped                             200
@@ -3392,11 +3434,12 @@ Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, a
 |---|---|---|
 | `scope` | required | the account and the month, `["GB-1","2026-11"]` |
 | `cloud_time` | required | when the provider made these figures, in UTC, with at most three places after the second. Not before the month is over, and for a new delivery at most 5 minutes after PulsusDB's clock |
+| `read_at` | required | when this read of the month began, by the sender's clock and before its first request, in the form of `cloud_time`. At most 5 minutes after PulsusDB's clock. Two creates that differ in it alone are the same delivery, and the first one's stays |
 | `method_version` | optional | the version of the provider's method, one to three whole numbers with or without a `v` before them: `17`, `v3.0.1`. Leave it out when the provider names none |
 | `format` | required | `ndjson` |
 | `rows_per_part` | required | 1 to 100000 |
 | `content_hash` | required | 64 lowercase hex digits: the SHA-256 of the digests of all rows in order. A row's digest is the 32 bytes of the SHA-256 of its line with the line feed; the last line counts as if it had one |
-| `read_at`, `accounts` | refused | not accepted yet |
+| `accounts` | refused | not accepted yet |
 
 **One delivery has one method version.** Every row names the create's, letter by letter, or none where the create names none. A month that the provider calculated by two methods cannot be sent as one delivery.
 
@@ -3404,7 +3447,7 @@ Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, a
 
 | | Answer |
 |---|---|
-| Earlier than the month's published one, or under a mapping version below the source's newest | `409`, `quarantined`, `stale_sequence` |
+| Earlier than the month's published one or a later `unchanged` (§12.5), or under a mapping version below the source's newest | `409`, `quarantined`, `stale_sequence` |
 | As late as the published one, under another ID | `409`, `quarantined`, `sequence_conflict`. Where the sender's program has changed, raise `mapping_version` |
 | A delivery ID the source holds, with the same account, month, sequence, text of `method_version` and `content_hash` | `200`, the import as it stands |
 | The same ID with any of them changed | `409`, `import_id` `null`, `sequence_conflict` |
@@ -3471,3 +3514,83 @@ Compare the encoded bytes, nulls first, as BigQuery's `ORDER BY` does. JavaScrip
 Where the first row of a part is not above the last of the part before, the fault is found after the commit, and its `part` is `null`.
 
 The import's answer is §11.7's without `control_totals`, and has one more `reason`: `other_source` for a `quarantined` import (§12.1), with `active_sequence` `null`.
+
+### 12.5 A read that made no delivery
+
+Azure refuses the sign-in for account `Z-2`. Its source says so, and an answer about November says `access denied` instead of `not known`:
+
+```
+POST /api/v1/carbon/sources/azure-main/reads
+  {"scope":["Z-2","2026-11"],"outcome":"denied","read_at":"2026-12-20T06:00:00Z"}
+201 {"state":"recorded","reason":null,"active_sequence":null}
+```
+
+Google's `GB-1` is read again on 28 December, and nothing has changed:
+
+```
+POST /api/v1/carbon/sources/gcp-main/reads
+  {"scope":["GB-1","2026-11"],"outcome":"unchanged","read_at":"2026-12-28T06:00:00Z","method_version":"17",
+   "cloud_time":"2026-12-16T06:00:00Z","mapping_version":1,
+   "content_hash":"1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b"}
+201 {"state":"recorded","reason":null,"active_sequence":[17,0,0,1797400800000,1]}
+```
+
+A record changes no kilogram. It says what the last read of an account's month came to: the one with the latest `read_at`, whether it was a delivery or a record and whichever source sent it, in whatever order they arrive. Of two at the same time a delivery or `unchanged` is the last.
+
+| `outcome` | Sent when | An answer says, where nothing is published | Beside a figure |
+|---|---|---|---|
+| `unchanged` | The month was read whole, and its content is the one held | refused, `not_held` | nothing |
+| `denied` | The cloud says so for this account | `access denied` | `access denied since 2026-12-20` |
+| `read_failed` | A page, a file or a request failed | `published, not captured` | `could not be read since 2026-12-20` |
+| `not_whole` | What was read is limited, or cannot be shown to hold the whole account | `not known: the export does not hold the whole account` | `no whole export since 2026-12-20` |
+| `not_listed` | An account the sender expects is not among those its sign-in sees | `not known: the sign-in does not see it` | `not seen by the sign-in since 2026-12-20` |
+| `not_in_export` | The cloud published the month, and the customer's table lacks it | `not in the customer's export` | `not in the customer's export since 2026-12-20` |
+| `gone` | The cloud offers the month no longer | `no longer offered by the cloud` | nothing: what was captured stays |
+| `empty_answer` | The whole account was read without an error and without a row, and the cloud does not mark the month as finished | `not known: the last read returned nothing` | `reads return nothing since 2026-12-20` |
+| `not_yet_published` | The cloud has nothing for the month yet | `due, but not yet published` | `read as not yet published since 2026-12-20` |
+
+Until the day `published_by_day` of the next month is over, the last two are `not yet published`. The others are told at once.
+
+| Field | | Rule |
+|---|---|---|
+| `scope` | required | as in a create. The month is not after the current one: `scope[1]: 2027-02 has not begun` |
+| `outcome` | required | one of the nine |
+| `read_at` | required | as in a create |
+| `reason` | optional, with `read_failed` only | 1 to 200 characters, none a control character. Users see it as it is, as the `reason` of `carbonql:coverage`: no names of files or people |
+| `cloud_time`, `mapping_version`, `content_hash` | required with `unchanged`, refused with any other | as in a create: those of this read |
+| `method_version` | with `unchanged` only | as in a create; left out when the provider names none |
+
+| The first that fits | Answer |
+|---|---|
+| The tenant has no such source | `404`, `no source gcp-main` |
+| The source has no manifest, or `unchanged` names one that was never registered | `400`, `gcp-main has no manifest`; `mapping_version: version 3 is not registered` |
+| The same record is there | `200`, `recorded` |
+| The account is another source's (§12.1) | `409`, `refused`, `other_source` |
+| `unchanged`, earlier than what the month has, or under an older manifest than the newest | `409`, `refused`, `stale_sequence`: drop the reading |
+| `unchanged`, with the month's sequence and another `content_hash` | `409`, `refused`, `sequence_conflict`: raise `mapping_version` and deliver |
+| `unchanged`, and the month is not held, or with another `content_hash`, `method_version` or `mapping_version` | `409`, `refused`, `not_held`: deliver it |
+| Any other | `201`, `recorded` |
+
+`active_sequence` is the month's after the request, as in a create. **An `unchanged` moves the order:** once the 40 kg of the 14th are confirmed by a read of the 16th, a delivery of the 15th that was delayed is `stale_sequence`.
+
+**What is held.** `GET …/held?from=2026-10&to=2026-11` names the months, both included, at most 36:
+
+```json
+{"held":[
+ {"scope":["GB-1","2026-10"],"sequence":null,"content_hash":null,"last_read":{"outcome":"read_failed","read_at":"2026-12-16T05:00:00.000Z","reason":"query 1 failed"}},
+ {"scope":["GB-1","2026-11"],"sequence":[17,0,0,1797400800000,1],"content_hash":"1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b","last_read":{"outcome":"delivered","read_at":"2026-12-16T06:05:00.000Z","reason":null}}]}
+```
+
+`sequence` is the highest that this source has sent in a delivery or an `unchanged`, and `content_hash` the content it stands for. `last_read` is that of the account's month, whichever source sent it. A month without an entry was never published or reported by this source. The list is a help and no promise: PulsusDB decides again at each request.
+
+**What a sender does.** It may skip a month only if it knows the cloud's time, the method version and its own mapping version without reading the month, all three are those of `sequence`, and `last_read` is `delivered` or `unchanged`. Otherwise it reads, and the first that fits is what it sends:
+
+| The read | It sends |
+|---|---|
+| Did not end: no access, no such month, an error, a part missing | the record with the outcome for it |
+| Is limited, or cannot be shown to hold the whole account | `not_whole` |
+| Has no row, and the cloud does not mark the month as finished | `empty_answer` |
+| Has the held hash, method version and mapping version | `unchanged`, every time, with this read's `read_at` and the cloud's time |
+| Any other | a delivery, with `row_count` 0 if it has no row |
+
+It sends a record of the first three if its outcome or reason differs from `last_read`, or if that one is a week old. An empty answer proves nothing: the 40 kg of October stay, with a warning. Only a finished delivery without rows is 0.

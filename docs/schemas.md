@@ -1626,7 +1626,7 @@ SETTINGS deduplicate_insert = 'disable' VALUES ('t1', 12, now64(3), 1)
 Built only when `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` are both set ([configuration.md §7](configuration.md)). Two tables hold the figures, `carbon_publications` and `carbon_rows`. The other six, `carbon_sources`, `carbon_manifests`, `carbon_imports`, `carbon_import_steps`, `carbon_import_parts` and `carbon_import_digests`, are those of §10 under their own names, and what §10 says of claims, tokens and steps holds for them, with these differences:
 
 - `carbon_imports.registered` has the provider of the manifest and then the fields of its `row_key`, such as `['gcp', 'sub_account_id', 'sub_account_number', 'cloud_service', 'place']`.
-- `carbon_import_parts.summary` is the key of the part's first and of its last row, `Tuple(first_key Array(Nullable(String)), last_key Array(Nullable(String)))`. Both are empty for a part with a fault.
+- `carbon_import_parts.summary` is the key of the part's first and of its last row, with the projects and accounts inside the billing account that its rows name: `Tuple(first_key Array(Nullable(String)), last_key Array(Nullable(String)), sub_accounts Array(Tuple(String, String)))`, each with its ID and its number. All are empty for a part with a fault.
 - Step 1 is `expired` for an import that waited 24 hours. From step 3 on, `other_source` can stand: the account of the delivery is another source's.
 
 **Example.** Google account `GB-1` is delivered for November 2026: three rows, 240 kg on the location basis and 92 kg on the market basis ([api.md §12](api.md)). One row of `carbon_publications` says that the month is this delivery, and names its batch; the three rows of `carbon_rows` stand under that batch. On 20 December the month is sent again. The first rows stay, and a second publication names other batches: a question reads those alone.
@@ -1651,6 +1651,11 @@ CREATE TABLE IF NOT EXISTS <db>.carbon_publications
     bases Array(LowCardinality(String)),
     method_version String,
     cloud_time DateTime64(3, 'UTC'),
+    outcome LowCardinality(String),
+    read_at DateTime64(3, 'UTC'),
+    reason String,
+    content_hash String,
+    sub_accounts Array(Tuple(id String, number String)),
     arrived_at DateTime64(3, 'UTC'),
     published_at DateTime64(3, 'UTC'),
     claim_id UInt128,
@@ -1711,7 +1716,9 @@ SETTINGS index_granularity = 8192;
 
 On a cluster `carbon_publications` is one replica set over every server, as `cost_publications` is, and `carbon_rows` is a table of each shard with a Distributed wrapper (§7).
 
-- For an account (`provider`, `billing_account_id`) and a `usage_month`, the publication with the highest `epoch` is the one that counts, and its `batches` name the only rows to read. `row_count` is how many they are: a read that finds fewer met a server that lacks some. A month without rows has no batch, and is 0 kg on each of its `bases`.
+- For an account (`provider`, `billing_account_id`) and a `usage_month`, the row with the highest `epoch` whose `outcome` is `delivered` is the one that counts, and its `batches` name the only rows to read. `row_count` is how many they are: a read that finds fewer met a server that lacks some. A month without rows has no batch, and is 0 kg on each of its `bases`.
+- A row with another `outcome` says what became of a read that made no delivery ([api.md §12.5](api.md)). It has no `identity`, `batches`, `row_count`, `bases` and `sub_accounts`; `reason` is the sender's. Only `unchanged` has a `sequence`, with the `method_version`, `cloud_time` and `content_hash` that it confirms: a delivery has to come after it. The last read of an account's month is the row with the latest `read_at`; of two at the same time a `delivered` or `unchanged`, and then the higher `epoch`.
+- `sub_accounts` has each `sub_account_id` of the delivery's rows once, with an empty number, and each `sub_account_number` of the rows without an ID once, with an empty ID.
 - `scope_key` is the first 16 bytes of the SHA-256 of the RFC 8785 array `[provider, billing_account_id]`, as a number. `sequence` is the method version as three numbers, `cloud_time` in Unix milliseconds, and the mapping version.
 - `row_id` is the first 16 bytes of the SHA-256 of the RFC 8785 array of provider, account, month and the values of the row's key, `null` where one is not given. A row of the same key has the same one in every delivery.
 - `amounts` are kilograms. `amounts.total_on` names the bases whose total over all scopes the amount is part of, so adding `amounts.kg` over it gives the total on each basis. The cloud's own total is never an amount: where it gives no scopes, or not all, the rest of it is one amount of the scope `not_split`. Where all three scopes add up to another number than the cloud's total, `total_differences` has the difference by basis.
