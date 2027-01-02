@@ -1247,11 +1247,14 @@ impl<'a> Uncopied<'a> {
         // SAFETY: `total` is the sum of every run's points, and the loop, not
         // left early here, wrote a slot for each of them, in order.
         let all: Arc<[(i64, f64)]> = unsafe { all.assume_init() };
-        self.series
-            .iter()
-            .zip(ranges)
-            .map(|((labels, _), range)| ((*labels).clone(), Points::Flat(Arc::clone(&all), range)))
-            .collect()
+        let mut series = Vec::with_capacity(self.series.len());
+        for ((labels, _), range) in self.series.iter().zip(ranges) {
+            if request_memory::stopped() {
+                break;
+            }
+            series.push(((*labels).clone(), Points::Flat(Arc::clone(&all), range)));
+        }
+        series
     }
 }
 

@@ -302,7 +302,7 @@ impl Check {
         &mut self,
         now: Instant,
         mut used: impl FnMut() -> Option<u64>,
-        trim: impl FnOnce(),
+        mut trim: impl FnMut(),
         requests: &Requests,
     ) -> Checked {
         let mut look = requests.look(now);
@@ -313,9 +313,14 @@ impl Check {
         let (mut chosen, mut waiting) = self.largest(now, bytes, &look);
         // Memory freed by others stays with the process until it is given
         // back: nobody is ended before that was done and memory read again.
+        // Once more where one let go meanwhile: what it freed may be missed.
         let since_trim = self.trimmed.map(|at| now.duration_since(at));
-        let due = since_trim.is_none_or(|since| since >= TRIM_EVERY);
-        if bytes > self.marks.mark && (due || (self.let_go && chosen.is_some())) {
+        let mut due = since_trim.is_none_or(|since| since >= TRIM_EVERY);
+        for _ in 0..2 {
+            let wanted = std::mem::take(&mut due) || (self.let_go && chosen.is_some());
+            if bytes <= self.marks.mark || !wanted {
+                break;
+            }
             trim();
             self.trimmed = Some(now);
             self.let_go = false;

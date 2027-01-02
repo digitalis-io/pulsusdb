@@ -113,6 +113,9 @@ impl Grouping {
             both(self.floats, self.hists)
         };
         series.retain_mut(|one| {
+            if request_memory::stopped() {
+                return false;
+            }
             let Some((name, labels)) = of(one.fingerprint) else {
                 return false;
             };

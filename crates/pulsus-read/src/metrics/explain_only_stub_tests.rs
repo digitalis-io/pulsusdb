@@ -3130,9 +3130,10 @@ mod split_lookup {
     /// 25,161; (b) 27,212 → 25,957. Step 9c (a statement's settings built
     /// once, not copied to be sent): → 23,151; → 23,947. Step 10 (no list of
     /// explained stages on a plain request): → 23,119; → 23,915. Issue #990
-    /// (a read's grouping, made before its rows): → 23,391; → 24,187.
+    /// (a read's grouping, made before its rows): → 23,391; → 24,187. Issue
+    /// #1170 (a list's labels moved, with their spare room): (b) → 24,503.
     const S3_5_HIT_PEAK: i64 = 23_391;
-    const S3_5_MIXED_PEAK: i64 = 24_187;
+    const S3_5_MIXED_PEAK: i64 = 24_503;
     /// S3-5 (c): the peak with the histogram scope built before the split,
     /// as the base builds it, 20 runs agreeing; built after the split, the
     /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
@@ -5732,8 +5733,8 @@ mod split_lookup {
     const WHOLE_SB: [WholeWant; 2] = [
         want(
             None,
-            51_453,
-            20_530_415,
+            45_454,
+            20_451_525,
             6_389_990,
             [216_630, 208_746, 6_389_990],
             358_712,
@@ -5741,8 +5742,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            51_453,
-            20_530_429,
+            45_454,
+            20_451_539,
             6_389_990,
             [216_630, 208_746, 6_389_990],
             358_716,
@@ -5885,8 +5886,8 @@ mod split_lookup {
     const WHOLE_SF: [WholeWant; 2] = [
         want(
             None,
-            12_448,
-            96_217_764,
+            11_549,
+            96_204_674,
             33_949_768,
             [35_240, 34_156, 33_949_768],
             52_706,
@@ -5894,8 +5895,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            12_448,
-            96_217_778,
+            11_549,
+            96_204_688,
             33_949_768,
             [35_240, 34_156, 33_949_768],
             52_710,
@@ -5905,8 +5906,8 @@ mod split_lookup {
     const WHOLE_SFS: [WholeWant; 2] = [
         want(
             None,
-            53_167,
-            39_474_547,
+            47_168,
+            39_395_657,
             22_427_072,
             [216_630, 208_746, 22_427_072],
             358_712,
@@ -5914,8 +5915,8 @@ mod split_lookup {
         ),
         want(
             Some("t2"),
-            53_167,
-            39_474_561,
+            47_168,
+            39_395_671,
             22_427_072,
             [216_630, 208_746, 22_427_072],
             358_716,
@@ -13523,14 +13524,18 @@ at most 256: sum(abs({set="s257"})) | l! l! | l! l! | l! l! | l! l! | l! l!
                     ];
                     let mut failures = Vec::new();
                     // `without ()`: each series is a group of its own.
-                    for (grouping, inner, limit) in [
-                        ("", "m", -524),
-                        ("", "rate(m[5m])", -524),
-                        ("", "m / on (label_00) group_left () n", -327),
-                        ("without ()", "m", -490),
-                        ("without ()", "m / on (label_00) group_left () n", -204),
+                    for (grouping, inner, limits) in [
+                        ("", "m", [300, 660, 1_380]),
+                        ("", "rate(m[5m])", [300, 660, 1_380]),
+                        ("", "m / on (label_00) group_left () n", [434, 794, 1_514]),
+                        ("without ()", "m", [333, 693, 1_413]),
+                        (
+                            "without ()",
+                            "m / on (label_00) group_left () n",
+                            [515, 875, 1_595],
+                        ),
                     ] {
-                        for text in [120, 480, 1_200] {
+                        for (text, limit) in [120, 480, 1_200].into_iter().zip(limits) {
                             let asked = |keep: usize| {
                                 let query = format!("topk {grouping} ({keep}, {inner})");
                                 let case = Case {

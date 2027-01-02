@@ -410,6 +410,9 @@ impl CompareTable {
         let [first, second] = sides.each_ref().map(ArgumentSeries::compared);
         let mut met: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for (.., labels) in &first {
+            if pulsus_clickhouse::request_memory::stopped() {
+                break;
+            }
             for pair in labels.label_pairs() {
                 *met.entry(pair).or_default() += 1;
             }
@@ -419,6 +422,9 @@ impl CompareTable {
         // From here on a pair's number, no longer how many series have it.
         let mut numbers: BTreeMap<(&str, &str), u64> = BTreeMap::new();
         for (label, value) in met.into_keys() {
+            if pulsus_clickhouse::request_memory::stopped() {
+                break;
+            }
             if labels.last().is_none_or(|last| **last != *label) {
                 labels.push(label.into());
             }
@@ -444,7 +450,13 @@ impl CompareTable {
                 },
             }
         };
-        let mut firsts: Vec<Row> = first.iter().map(|series| row(series, 1)).collect();
+        let mut firsts: Vec<Row> = Vec::with_capacity(first.len());
+        for series in &first {
+            if pulsus_clickhouse::request_memory::stopped() {
+                break;
+            }
+            firsts.push(row(series, 1));
+        }
         let seconds = second.iter();
         let leaves = if one_read {
             // Both are in the order of their IDs.

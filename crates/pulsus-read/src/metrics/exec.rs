@@ -88,12 +88,12 @@ fn sql_literals(fps: &[Fingerprint]) -> Vec<FpLiteral> {
     fps.iter().copied().map(Fingerprint::sql_literal).collect()
 }
 
-/// The IDs of a list, in its order, and its labels by ID.
+/// The IDs of a list, in its order, and its labels by ID: moved, not copied.
 fn by_id(
     pairs: Vec<(Fingerprint, LabelSet)>,
 ) -> (Vec<Fingerprint>, HashMap<Fingerprint, LabelSet>) {
-    let labels = pairs.iter().cloned().collect();
-    (pairs.into_iter().map(|(id, _)| id).collect(), labels)
+    let ids = pairs.iter().map(|(id, _)| *id).collect();
+    (ids, pairs.into_iter().collect())
 }
 
 /// Owned table configuration a [`MetricsEngine`] plans every query
@@ -1591,6 +1591,7 @@ impl MetricsEngine {
         // Part 4: each shape-C node's recorded sides.
         let mut join_sides: Vec<PushSide> = Vec::new();
         for (selector_id, sel) in plan.selectors.iter().enumerate() {
+            request_memory::pause().await;
             let (lower_excl, upper_incl) = read_window(sel);
             let window = DataWindow {
                 start_ms: lower_excl,
@@ -1784,6 +1785,7 @@ impl MetricsEngine {
 
         // Issue #989 step 9b-5: from here the compiled query holds them.
         cq.nodes.hold(staged);
+        request_memory::pause().await;
 
         // Issues #548 and #914: what is about to be sent, and what its rows
         // decide: built once, only under explain, and it drives nothing.
@@ -4882,6 +4884,9 @@ fn numbered_series(wanted: Wanted<'_>, naming: &Naming, looked: Option<Numbered>
         };
         let mut series = wanted.numbering(pairs.len());
         for (id, labels) in pairs {
+            if request_memory::stopped() {
+                break;
+            }
             series.meet("", *id, labels.iter());
         }
         series.finish()
@@ -4894,6 +4899,9 @@ fn numbered_groups(wanted: Wanted<'_>, groups: &super::labels::MetricGroups) -> 
     let mut series = wanted.numbering(groups.series_len());
     for group in groups.groups() {
         for (id, labels) in &group.series {
+            if request_memory::stopped() {
+                break;
+            }
             series.meet(&group.metric_name, *id, labels.iter());
         }
     }
@@ -12638,7 +12646,8 @@ pub(crate) mod statement_tests {
     /// its two rounds add 96 B to each (3,232 and 5,280 B). Step 9a: the
     /// continuations' own future, 2,784 and 5,024 B. Step 9b-3: one stager,
     /// 2,736 and 5,024 B. Step 9b-5: the staged nodes on the compiled query,
-    /// 2,736 and 5,008 B.
+    /// 2,736 and 5,008 B. Issue #1170: a stopped read asks no other server,
+    /// 5,120 B.
     #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
     #[tokio::test]
     async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
@@ -12652,8 +12661,8 @@ pub(crate) mod statement_tests {
         let qf = || engine.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
-            rs <= 2_736 && qf <= 5_008,
-            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (9b-5 5,008)"
+            rs <= 2_736 && qf <= 5_120,
+            "read_selectors {rs} (9b-3 2,736), query_inner_facts {qf} (#1170 5,120)"
         );
     }
 

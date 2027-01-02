@@ -962,10 +962,13 @@ pub(crate) fn resolve_labelled_over(
             },
         );
     }
-    let mut matched: Vec<(Fingerprint, LabelSet)> = selected
-        .iter()
-        .map(|&id| (snapshot.fingerprint(id), snapshot.label_set(id)))
-        .collect();
+    let mut matched: Vec<(Fingerprint, LabelSet)> = Vec::with_capacity(selected.len());
+    for &id in selected.iter() {
+        if pulsus_clickhouse::request_memory::stopped() {
+            break;
+        }
+        matched.push((snapshot.fingerprint(id), snapshot.label_set(id)));
+    }
 
     matched.sort_unstable_by_key(|(fp, _)| *fp);
     metrics.hits_total.fetch_add(1, Ordering::Relaxed);
