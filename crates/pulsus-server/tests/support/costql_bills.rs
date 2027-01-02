@@ -242,17 +242,9 @@ impl Server {
     }
 
     pub fn with_manifest(&self, tenant: &str, source_id: &str, version: u64, elements: &str) {
-        let path = super::costql::manifest_path(source_id, version);
-        let headers = [("x-scope-orgid", tenant)];
         let body = manifest(version, elements);
-        let reply = super::costql::call(self.port, "PUT", &path, &headers, body);
+        let reply = self.put_manifest(tenant, source_id, version, &body);
         assert_eq!(reply.status, 201, "{}", reply.body);
-    }
-
-    pub fn replay(&self, tenant: &str, import: &str) -> Reply {
-        let path = format!("{}/{import}/replay", super::costql::IMPORTS);
-        let headers = [("x-scope-orgid", tenant)];
-        super::costql::call(self.port, "POST", &path, &headers, "")
     }
 }
 
@@ -725,7 +717,8 @@ fn named(batches: &[String]) -> String {
     names.join(" ")
 }
 
-/// The steps of `import` that one server holds, each with its outcome.
+/// The steps of `import`, a bill's, that one server holds, each with its
+/// outcome.
 pub async fn steps_of(client: &ChClient, database: &str, tenant: &str, import: &str) -> String {
     let (identity, attempt) = import.split_once('-').expect("an import's ID");
     let sql = format!(

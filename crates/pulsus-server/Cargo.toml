@@ -40,6 +40,7 @@ metrics-exporter-prometheus.workspace = true
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
 pulsus-catalogue = { path = "../pulsus-catalogue" }
+pulsus-carbonql = { path = "../pulsus-carbonql" }
 pulsus-costql = { path = "../pulsus-costql" }
 pulsus-delivery = { path = "../pulsus-delivery" }
 pulsus-logql = { path = "../pulsus-logql" }

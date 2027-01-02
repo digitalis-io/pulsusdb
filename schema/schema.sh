@@ -73,6 +73,8 @@ rollup_hot=${PULSUS_ROLLUP_HOT_DAYS-}
 hot_given=${PULSUS_ROLLUP_HOT_DAYS+1}
 cost_months=${PULSUS_COST_RETENTION_MONTHS:-}
 cost_revision_days=${PULSUS_COST_REVISION_RETENTION_DAYS:-}
+carbon_months=${PULSUS_CARBON_RETENTION_MONTHS:-}
+carbon_revision_days=${PULSUS_CARBON_REVISION_RETENTION_DAYS:-}
 
 # `pulsus_schema::DEDUP_WINDOW_SECONDS`. Not a knob: the startup check in
 # `pulsus-server` holds it against the landing budget.
@@ -483,32 +485,48 @@ done
 set +f
 IFS=$old_ifs
 
-# Issue #1043: CostQL's tables are built when both settings are given and
-# left out when neither is. Neither has a default.
-cost_lines='/^--@cost /d'
-if [ -n "$cost_months$cost_revision_days" ]; then
-    if [ -z "$cost_months" ] || [ -z "$cost_revision_days" ]; then
-        echo "schema.sh: PULSUS_COST_RETENTION_MONTHS and PULSUS_COST_REVISION_RETENTION_DAYS are set together or not at all" >&2
+# Issues #1043 and #1146: the tables of a language with deliveries are built
+# when both of its settings are given and left out when neither is. Neither
+# has a default. Its lines of schema.sql, and its tokens, as `sed` reads them.
+language_lines=""
+language_tokens=""
+read_language() {
+    language=$1 months_name=$2 months=$3 days_name=$4 revision_days=$5
+    if [ -z "$months$revision_days" ]; then
+        language_lines="$language_lines
+/^--@$language /d"
+        return
+    fi
+    if [ -z "$months" ] || [ -z "$revision_days" ]; then
+        echo "schema.sh: $months_name and $days_name are set together or not at all" >&2
         exit 2
     fi
-    case "$cost_months" in
-        0* | *[!0-9]* | ?????*) cost_ok=0 ;;
-        *) cost_ok=1 ;;
+    case "$months" in
+        0* | *[!0-9]* | ?????*) language_ok=0 ;;
+        *) language_ok=1 ;;
     esac
-    if [ "$cost_ok" = 0 ] || [ "$cost_months" -gt 1200 ]; then
-        echo "schema.sh: PULSUS_COST_RETENTION_MONTHS must be a whole number of months from 1 to 1200: $cost_months" >&2
+    if [ "$language_ok" = 0 ] || [ "$months" -gt 1200 ]; then
+        echo "schema.sh: $months_name must be a whole number of months from 1 to 1200: $months" >&2
         exit 2
     fi
-    case "$cost_revision_days" in
-        0* | *[!0-9]* | ??????*) cost_ok=0 ;;
-        *) cost_ok=1 ;;
+    case "$revision_days" in
+        0* | *[!0-9]* | ??????*) language_ok=0 ;;
+        *) language_ok=1 ;;
     esac
-    if [ "$cost_ok" = 0 ] || [ "$cost_revision_days" -gt 36500 ]; then
-        echo "schema.sh: PULSUS_COST_REVISION_RETENTION_DAYS must be a whole number of days from 1 to 36500: $cost_revision_days" >&2
+    if [ "$language_ok" = 0 ] || [ "$revision_days" -gt 36500 ]; then
+        echo "schema.sh: $days_name must be a whole number of days from 1 to 36500: $revision_days" >&2
         exit 2
     fi
-    cost_lines='s/^--@cost //'
-fi
+    language_lines="$language_lines
+s/^--@$language //"
+    language_tokens="$language_tokens
+s|{{${language}_retention_months}}|$months|g
+s|{{${language}_revision_retention_days}}|$revision_days|g"
+}
+read_language cost PULSUS_COST_RETENTION_MONTHS "$cost_months" \
+    PULSUS_COST_REVISION_RETENTION_DAYS "$cost_revision_days"
+read_language carbon PULSUS_CARBON_RETENTION_MONTHS "$carbon_months" \
+    PULSUS_CARBON_REVISION_RETENTION_DAYS "$carbon_revision_days"
 
 on_cluster=""
 cluster_token=""
@@ -601,7 +619,7 @@ expand_levels() {
 # of schema.sql, once per language under the language's own marker.
 # `pulsus_schema`'s `expand_languages` does the same.
 expand_languages() {
-    awk -v languages="cost" '
+    awk -v languages="cost carbon" '
     function flush(   i, j, at, line) {
         for (i = 1; i <= n && nb > 0; i++) {
             for (j = 1; j <= nb; j++) {
@@ -627,7 +645,7 @@ expand_languages() {
 }
 
 render() {
-    expand_levels < "$sql" | expand_languages | sed -e "$cost_lines" -e "/^--@$other /d" -e "s/^--@$mode *//" \
+    expand_levels < "$sql" | expand_languages | sed -e "$language_lines" -e "/^--@$other /d" -e "s/^--@$mode *//" \
         -e "$cold_metrics" -e "$cold_logs" -e "$cold_traces" -e "$cold_profiles" -e "/^--/d" |
         sed -e "s|{{db}}|$db|g" \
             -e "s|{{on_cluster}}|$on_cluster|g" \
@@ -655,8 +673,7 @@ render() {
             -e "s|{{traces_hot_days}}|$traces_hot|g" \
             -e "s|{{profiles_hot_days}}|$profiles_hot|g" \
             -e "s|{{metrics_catalogue_retention_days}}|$catalogue_days|g" \
-            -e "s|{{cost_retention_months}}|$cost_months|g" \
-            -e "s|{{cost_revision_retention_days}}|$cost_revision_days|g" |
+            -e "$language_tokens" |
         TRACE_ATTR_INDEXES=$attr_indexes awk '{
             i = index($0, "{{trace_attr_indexes}}")
             if (i) $0 = substr($0, 1, i - 1) ENVIRON["TRACE_ATTR_INDEXES"] substr($0, i + 22)

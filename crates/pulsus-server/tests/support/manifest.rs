@@ -317,11 +317,12 @@ pub enum Surface {
     /// conformance matrix sends one gRPC frame over HTTP/1.1 and reads the
     /// trailers-only answer from the headers.
     OtlpGrpc,
-    /// The cost routes (issue #1043, docs/api.md §11): JSON in, JSON out,
-    /// the PromQL error envelope, and the login asked for by the handlers.
-    /// The conformance databases are built without the cost settings, so the
-    /// answer that shows a route is mounted is its `503` saying so.
-    CostApi,
+    /// The routes by which a source delivers (issues #1043, #1146,
+    /// docs/api.md §11 and §12), of the language named: JSON in, JSON out, the
+    /// PromQL error envelope, and the login asked for by the handlers. The
+    /// conformance databases are built without the languages' settings, so
+    /// the answer that shows a route is mounted is its `503` saying so.
+    DeliveryApi(&'static str),
 }
 
 /// Mode/flag gating (issue #36 plan v2 finding 3): mirrors
@@ -1860,6 +1861,11 @@ const COST_MANIFEST_BODY: &str = r#"{"mapping_version":1,"focus_version":"1.5","
 /// Issue #1043: a delivery's create.
 const COST_IMPORT_BODY: &str = r#"{"delivery_id":"d1","dataset":"CostAndUsage","scope":["A"],"correction_style":"replacement","sequence":[1,2,3],"mapping_version":1,"focus_version":"1.5","format":"parquet","rows_per_part":1000,"part_count":1,"row_count":5,"content_hash":"d28c0d1e00365aa537527fd3a7caaff51ae5fc951ec76186927f7dbb71a0a84e","control_totals":{}}"#;
 
+/// Issue #1146: a registration, a manifest and a create of emissions.
+const CARBON_SOURCE_BODY: &str = r#"{"source_id":"gcp-main"}"#;
+const CARBON_MANIFEST_BODY: &str = r#"{"mapping_version":1,"provider":"gcp","unit":"billing_account","row_key":["sub_account_id","sub_account_number","cloud_service","place"],"publishes":{"bases":["location","market"],"scopes_in":"one_row"}}"#;
+const CARBON_IMPORT_BODY: &str = r#"{"delivery_id":"gcp-GB-1-2026-11-a","scope":["GB-1","2026-11"],"cloud_time":"2026-12-16T06:00:00Z","method_version":"17","mapping_version":1,"format":"ndjson","rows_per_part":100000,"part_count":1,"row_count":3,"content_hash":"1aee646b741de88098845b2a2e0bba75358e051733a7ae32d345a053fa7cd56b"}"#;
+
 /// Issue #829: `render`'s base request: a type, the empty selector and the
 /// same window, in seconds.
 const PROFILES_RENDER_BASE_QUERY: &str =
@@ -2156,7 +2162,7 @@ static MANIFEST: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/v1/cost/sources",
         methods: &[Method::Get, Method::Post],
-        surface: Surface::CostApi,
+        surface: Surface::DeliveryApi("CostQL"),
         gate: Gate::WriterMode,
         status: RouteStatus::Mounted,
         doc_ref: DocRef::Verbatim,
@@ -2167,7 +2173,7 @@ static MANIFEST: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
         methods: &[Method::Put],
-        surface: Surface::CostApi,
+        surface: Surface::DeliveryApi("CostQL"),
         gate: Gate::WriterMode,
         status: RouteStatus::Mounted,
         doc_ref: DocRef::Verbatim,
@@ -2178,7 +2184,7 @@ static MANIFEST: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/v1/cost/sources/{source_id}/imports",
         methods: &[Method::Post],
-        surface: Surface::CostApi,
+        surface: Surface::DeliveryApi("CostQL"),
         gate: Gate::WriterMode,
         status: RouteStatus::Mounted,
         doc_ref: DocRef::Verbatim,
@@ -2189,7 +2195,7 @@ static MANIFEST: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/v1/cost/imports/{import_id}",
         methods: &[Method::Get],
-        surface: Surface::CostApi,
+        surface: Surface::DeliveryApi("CostQL"),
         gate: Gate::WriterMode,
         status: RouteStatus::Mounted,
         doc_ref: DocRef::Verbatim,
@@ -2200,7 +2206,7 @@ static MANIFEST: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/v1/cost/imports/{import_id}/commit",
         methods: &[Method::Post],
-        surface: Surface::CostApi,
+        surface: Surface::DeliveryApi("CostQL"),
         gate: Gate::WriterMode,
         status: RouteStatus::Mounted,
         doc_ref: DocRef::Verbatim,
@@ -2211,7 +2217,7 @@ static MANIFEST: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/v1/cost/imports/{import_id}/parts/{part}",
         methods: &[Method::Put],
-        surface: Surface::CostApi,
+        surface: Surface::DeliveryApi("CostQL"),
         gate: Gate::WriterMode,
         status: RouteStatus::Mounted,
         doc_ref: DocRef::Verbatim,
@@ -2222,7 +2228,85 @@ static MANIFEST: &[RouteSpec] = &[
     RouteSpec {
         path: "/api/v1/cost/imports/{import_id}/replay",
         methods: &[Method::Post],
-        surface: Surface::CostApi,
+        surface: Surface::DeliveryApi("CostQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
+        cases: &[],
+    },
+    // -- Emissions (issue #1146, docs/api.md §12) --------------------------
+    RouteSpec {
+        path: "/api/v1/carbon/sources",
+        methods: &[Method::Get, Method::Post],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: CARBON_SOURCE_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/sources/{source_id}/manifests/{mapping_version}",
+        methods: &[Method::Put],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: CARBON_MANIFEST_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/sources/{source_id}/imports",
+        methods: &[Method::Post],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: CARBON_IMPORT_BODY,
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/imports/{import_id}",
+        methods: &[Method::Get],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/imports/{import_id}/commit",
+        methods: &[Method::Post],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/imports/{import_id}/parts/{part}",
+        methods: &[Method::Put],
+        surface: Surface::DeliveryApi("CarbonQL"),
+        gate: Gate::WriterMode,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 503,
+        base_query: "",
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/api/v1/carbon/imports/{import_id}/replay",
+        methods: &[Method::Post],
+        surface: Surface::DeliveryApi("CarbonQL"),
         gate: Gate::WriterMode,
         status: RouteStatus::Mounted,
         doc_ref: DocRef::Verbatim,
@@ -3974,15 +4058,22 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
         function: "trace_by_id_v2_impl",
         body: "let tenant = tenant.map_err(ApiError::Tenant)?; let hex32 = params::parse_trace_id(raw_trace_id)?; let window = params::parse_fetch_window(raw_query)?; let hex = &hex32; let fetched = with_engine(&state, &tenant, Some(stmt_prefix), |engine| async move {Ok(engine.fetch_by_id(hex, window).await?)}).await?; report_fetch_route(fetched.route); let trace = if fetched.spans.is_empty() {AssembledTrace::empty()} else {AssembledTrace::from_fetched(&trace_id_bytes(&hex32), fetched)?}; report_missing_resources(&state, trace.missing_resources()); let wants = negotiate::negotiate_from_headers(negotiate_headers)?; let (content_type, body) = write_trace(&trace, wants, fetch_v2::encode_json, fetch_v2::encode_protobuf)?; Ok((StatusCode::OK, [(header::CONTENT_TYPE, content_type.to_string())], body).into_response())",
     },
+    // Issue #1146: the routes of every language's deliveries, around one
+    // `Checks` and one `Intake`.
+    PinnedFunctionBody {
+        file: "crates/pulsus-server/src/delivery_api/mod.rs",
+        function: "router",
+        body: "costql_api::router().merge(carbonql_api::router()).layer(middleware::timeout_layer(config)).merge(costql_api::upload_router()).merge(carbonql_api::upload_router()).layer(Extension(Arc::new(Checks::default()))).layer(Extension(Arc::new(Intake::new(config))))",
+    },
     // Re-pinned for issue #838: the request-metrics layer joins the outer router layer.
     // Re-pinned for issue #914: the explain-only refusal joins as a route layer.
     // Re-pinned for issue #956: the slow query log wraps the authenticated routes.
     // Re-pinned for issue #990: `Vary` on every answer of the routes that answer by `Accept`.
-    // Re-pinned for issue #1043: the cost routes, outside the login layer.
+    // Re-pinned for issues #1043 and #1146: the routes of deliveries, outside the login layer.
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/app.rs",
         function: "build_router",
-        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} if modes::mounted(config).contains(&modes::Subsystem::Writer) {authed = crate::costql_api::router().layer(middleware::timeout_layer(config)).merge(crate::costql_api::upload_router(config)).merge(authed);} authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept)); authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
+        body: "let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config)); authed = compat::apply_aliases(authed, config); authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate)); authed = authed.layer(middleware::timeout_layer(config)); if let Some(auth) = middleware::auth_layer(config) {authed = authed.layer(auth);} if modes::mounted(config).contains(&modes::Subsystem::Writer) {authed = crate::delivery_api::router(config).merge(authed);} authed = authed.layer(axum::middleware::from_fn(crate::traces_api::vary_by_accept)); authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0)); authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp)); let router = outer_layers(ops::ops_public_router().route_layer(axum::middleware::from_fn(middleware::explain_only_gate)).merge(authed), config, Some(state.request_metrics))?; let router = crate::admin::router(config, Some(state.request_metrics)).merge(router); Ok(router.with_state(state))",
     },
     // Issue #746 part B: the admin UI's router, merged ahead of the
     // data-plane router in `build_router`. Re-pinned when it became always

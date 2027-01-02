@@ -8,12 +8,18 @@ use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ConsistencyConfig};
-use pulsus_schema::{CostRetention, RenderCtx};
+use pulsus_schema::{DeliveryRetention, RenderCtx};
 
 use super::costql::{Reply, Server, run, stored, texts};
 
 pub const CLUSTER: &str = "pulsus_test_cluster";
 pub const TENANT: &str = "t1";
+
+/// The fixtures are deliveries of fixed months.
+const OF_FIXED_MONTHS: DeliveryRetention = DeliveryRetention {
+    months: 1200,
+    revision_days: 90,
+};
 
 /// One ClickHouse server: where it listens, and a client of it.
 pub struct Node {
@@ -65,6 +71,19 @@ impl Cluster {
     }
 
     pub async fn with_suffix(database: String, dist_suffix: &'static str) -> Self {
+        Self::built(database, dist_suffix, None).await
+    }
+
+    /// With the carbon tables as well (issue #1146).
+    pub async fn with_carbon_tables(database: String) -> Self {
+        Self::built(database, "_dist", Some(OF_FIXED_MONTHS)).await
+    }
+
+    async fn built(
+        database: String,
+        dist_suffix: &'static str,
+        carbon: Option<DeliveryRetention>,
+    ) -> Self {
         let cluster = Cluster {
             node_a: node(
                 "PULSUS_TEST_CH_SHARD1_HOST",
@@ -91,11 +110,8 @@ impl Cluster {
         let params = RenderCtx {
             cluster: Some(CLUSTER.to_owned()),
             dist_suffix: dist_suffix.to_owned(),
-            cost: Some(CostRetention {
-                // The fixtures are bills of fixed months.
-                months: 1200,
-                revision_days: 90,
-            }),
+            cost: Some(OF_FIXED_MONTHS),
+            carbon,
             ..RenderCtx::for_tests(&cluster.database, 7)
         };
         let clients = cluster.nodes().map(|node| &node.client);

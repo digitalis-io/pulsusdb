@@ -31,13 +31,17 @@ const COLD_LOGS: &str = "--@cold-logs";
 const COLD_TRACES: &str = "--@cold-traces";
 const COLD_PROFILES: &str = "--@cold-profiles";
 
-/// A line of CostQL's tables (issue #1043), the one space after the marker
-/// included: kept when the context has the two cost settings.
-const COST: &str = "--@cost ";
+/// The languages that have deliveries (issue #1146), as
+/// [`RenderCtx::languages`] names them.
+const LANGUAGES: [&str; 2] = ["cost", "carbon"];
 
-/// The languages that have deliveries (issue #1146), by the names their
-/// tables and their markers begin with.
-const LANGUAGES: [&str; 1] = ["cost"];
+/// `line` without the marker of `language`'s tables, `--@cost ` or
+/// `--@carbon `, the one space after it included. Such a line is kept when
+/// the context has the language's two settings.
+fn of_language<'a>(line: &'a str, language: &str) -> Option<&'a str> {
+    let marked = line.strip_prefix("--@")?.strip_prefix(language)?;
+    marked.strip_prefix(' ')
+}
 
 /// A line of the tables that each of [`LANGUAGES`] has, and what such a line
 /// begins with when one language alone has it: its name follows, and a space.
@@ -83,8 +87,9 @@ fn expand_languages(sql: &str, languages: &[&str]) -> String {
 }
 
 /// The file with its level block expanded for the context's rollup levels
-/// (issue #18), the tables of deliveries expanded for each language, the other variant's lines dropped, this variant's markers
-/// stripped, comments removed and every `{{token}}` resolved.
+/// (issue #18), the tables of deliveries expanded for each language, the
+/// other variant's lines dropped, this variant's markers stripped, comments
+/// removed and every `{{token}}` resolved.
 ///
 /// `schema.sh` does exactly this with two `awk` steps, a few `sed`
 /// expressions and the same token list, and the two outputs are the same
@@ -110,10 +115,16 @@ pub fn rendered(ctx: &RenderCtx) -> String {
     let expanded = expand_languages(&expanded, &LANGUAGES);
     let mut out = String::with_capacity(expanded.len());
     'lines: for line in expanded.lines() {
-        let line = match (line.strip_prefix(COST), ctx.cost) {
-            (Some(rest), Some(_)) => rest,
-            (Some(_), None) => continue,
-            (None, _) => line,
+        let of_one = ctx
+            .languages()
+            .into_iter()
+            .find_map(|(language, retention)| {
+                of_language(line, language).map(|rest| (rest, retention))
+            });
+        let line = match of_one {
+            Some((rest, Some(_))) => rest,
+            Some((_, None)) => continue,
+            None => line,
         };
         // Issue #743 part A: a family's move clause, kept when it moves.
         for (marker, hot_days) in [
@@ -308,21 +319,26 @@ mod tests {
         assert_eq!(marked("ENGINE = x", SINGLE), None);
     }
 
-    /// Only the two mode markers, CostQL's marker (issue #1043), the markers of
-    /// what each language has (issue #1146), the five
+    /// Only the two mode markers, the markers of the languages with deliveries
+    /// (issue #1043) and of what each of them has (issue #1146), the five
     /// level markers (issue #18; issue #743 part B added `--@level-cold `) and the four cold markers (issue
     /// #743 part A; issue #813 added `--@cold-profiles`) may prefix a line
     /// with `--@`: another would reach the server as text. The level block carries one `--@level-cold ` line.
     #[test]
-    fn the_file_carries_no_marker_but_the_modes_the_cost_the_level_and_the_cold_markers() {
-        let mut cost_lines = 0;
+    fn the_file_carries_no_marker_but_the_modes_the_languages_the_level_and_the_cold_markers() {
+        let mut lines_of = LANGUAGES.map(|_| 0);
         let mut each_lines = 0;
         let mut level_lines = 0;
         let mut level_cold_lines = 0;
         let mut cold_lines = [0usize; 4];
         for line in SCHEMA_SQL.lines() {
-            cost_lines += usize::from(line.starts_with(COST));
-            let line = line.strip_prefix(COST).unwrap_or(line);
+            let mut line = line;
+            for (language, count) in LANGUAGES.iter().zip(&mut lines_of) {
+                if let Some(rest) = of_language(line, language) {
+                    *count += 1;
+                    line = rest;
+                }
+            }
             let line = match language_marked(line) {
                 Some((of, rest)) => {
                     each_lines += 1;
@@ -358,7 +374,9 @@ mod tests {
                 "unknown marker: {line}"
             );
         }
-        assert!(cost_lines > 0, "the file carries CostQL's tables");
+        for (language, count) in LANGUAGES.iter().zip(lines_of) {
+            assert!(count > 0, "the file carries the tables of {language}");
+        }
         assert!(each_lines > 0, "the file carries the tables of deliveries");
         assert!(level_lines > 0, "the file carries the level block");
         assert_eq!(

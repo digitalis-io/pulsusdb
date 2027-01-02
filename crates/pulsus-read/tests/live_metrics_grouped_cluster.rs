@@ -147,6 +147,7 @@ fn cluster_ctx(db: &str) -> RenderCtx {
         rollup_retention_days: Vec::new(),
         rollup_hot_days: Vec::new(),
         cost: None,
+        carbon: None,
     }
 }
 
@@ -250,7 +251,7 @@ type Answer = Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>;
 
 fn answer_of(result: QueryResult) -> Answer {
     let mut out: Answer = match result {
-        QueryResult::Matrix(m) => m
+        QueryResult::Matrix(matrix) => matrix
             .into_iter()
             .map(|series| {
                 (

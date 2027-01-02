@@ -12,6 +12,7 @@ use clap::Parser;
 mod admin;
 mod app;
 mod azdetect;
+mod carbonql_api;
 mod chconfig;
 mod compat;
 mod costql_api;

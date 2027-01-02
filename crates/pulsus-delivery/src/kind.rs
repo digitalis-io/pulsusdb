@@ -9,6 +9,7 @@ use pulsus_catalogue::claim::{CatalogueRow, CatalogueTables, StandingValues, Sta
 use pulsus_clickhouse::ChRow;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crate::answer::Registered;
 use crate::catalogue::{StoredFault, Uuid};
@@ -140,7 +141,7 @@ pub trait DataKind: Plain + Copy + Eq {
     fn same_delivery(held: &Delivery<Self>, sent: &Delivery<Self>) -> bool;
 
     /// What is delivered, in the identity of a validation.
-    fn identifies(own: &Self::Own) -> &str;
+    fn identifies(own: &Self::Own) -> Value;
 
     /// The texts that an import's row keeps of its source, so that no later
     /// request has to read the source again.
@@ -243,7 +244,7 @@ pub(crate) mod tests {
     use pulsus_catalogue::claim::{ClaimError, KeyColumn, standing_statement};
     use pulsus_clickhouse::ChError;
     use serde::Deserialize;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
     use crate::answer::{CreateImport, Sent, create_import};
@@ -524,8 +525,8 @@ pub(crate) mod tests {
             held.own == sent.own
         }
 
-        fn identifies(_: &String) -> &str {
-            "notes"
+        fn identifies(_: &String) -> Value {
+            json!("notes")
         }
 
         /// The colour, and the form.

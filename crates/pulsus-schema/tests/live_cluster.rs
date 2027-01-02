@@ -164,6 +164,7 @@ fn cluster_ctx(db: &str) -> SchemaParams {
         rollup_retention_days: Vec::new(),
         rollup_hot_days: Vec::new(),
         cost: None,
+        carbon: None,
     }
 }
 
@@ -2661,14 +2662,14 @@ async fn each_replica_moves_its_own_copy() {
             disks.iter().all(|d| d == "cold_store"),
             "{name}: every part of the day is on the object store: {disks:?}"
         );
-        let n: u64 = one_on(
+        let samples: u64 = one_on(
             client,
             &format!("SELECT toString(count()) AS s FROM {db}.metric_samples"),
         )
         .await
         .parse()
         .expect("a count");
-        counts.push(n);
+        counts.push(samples);
         let after: u64 = one_on(client, objects).await.parse().expect("a count");
         assert!(
             after > *before,

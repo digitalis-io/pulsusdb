@@ -13,7 +13,7 @@ use pulsus_delivery::log::Event;
 use pulsus_delivery::part::{LineSink, PartRead, SinkError};
 use pulsus_delivery::publish::{Contender, Epoch, KeptOut, Ready};
 use pulsus_delivery::removal::Removable;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::bill::{self, BillTerms, ShownSums};
 use crate::part::encode::{LINE_TABLE, line_columns};
@@ -67,7 +67,7 @@ impl DataKind for CostQl {
     }
 
     const MOST_ROWS_PER_PART: u64 = 1_000_000;
-    const MOST_PART_BYTES: u64 = pulsus_config::COST_PART_MAX_BYTES;
+    const MOST_PART_BYTES: u64 = pulsus_config::DELIVERY_PART_MAX_BYTES;
     const OPEN_FOR: Duration = DAY.saturating_mul(60);
 
     type Registration = Registration;
@@ -108,8 +108,8 @@ impl DataKind for CostQl {
         true
     }
 
-    fn identifies(own: &BillTerms) -> &str {
-        &own.dataset
+    fn identifies(own: &BillTerms) -> Value {
+        json!(own.dataset)
     }
 
     /// The billing accounts whose lines the source may send.

@@ -91,6 +91,8 @@
         "retentionDays": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "costRetentionMonths": { "type": "integer", "minimum": 1, "maximum": 1200 },
         "costRevisionRetentionDays": { "type": "integer", "minimum": 1, "maximum": 36500 },
+        "carbonRetentionMonths": { "type": "integer", "minimum": 1, "maximum": 1200 },
+        "carbonRevisionRetentionDays": { "type": "integer", "minimum": 1, "maximum": 36500 },
         "backoffLimit": { "type": "integer", "minimum": 0 },
         "resources": { "$ref": "#/definitions/resources" }
       },
