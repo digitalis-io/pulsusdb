@@ -220,7 +220,7 @@ Retention is the TTL each table is created with in `schema/schema.sql`. `PULSUS_
 
 ---
 
-**Deliveries are one piece of code for every kind of data** (`crates/pulsus-delivery`, `crates/pulsus-write/src/ingest/delivery`, `crates/pulsus-server/src/delivery_api`), and it asks nowhere which kind it has. What a kind decides is the trait `DataKind` in `crates/pulsus-delivery/src/kind.rs`: its tables' names, its fields, its limits, how a part is read, what is wrong with a whole delivery, which one may follow another, and the words of its log. Bills are the one kind so far (`crates/pulsus-costql/src/kind.rs`).
+**Deliveries are one piece of code for every kind of data** (`crates/pulsus-delivery`, `crates/pulsus-write/src/ingest/delivery`, `crates/pulsus-server/src/delivery_api`), and it asks nowhere which kind it has. What a kind decides is the trait `DataKind` in `crates/pulsus-delivery/src/kind.rs`: its tables' names, its fields, its limits, what a later manifest has to keep, how a part is read, what is wrong with a whole delivery, which one may follow another, and the words of its log. Bills are the one kind so far (`crates/pulsus-costql/src/kind.rs`).
 
 **A bill arrives in parts.** Its create claims a row in `cost_imports`; each part then goes this way, never more than about a thousand lines in memory:
 

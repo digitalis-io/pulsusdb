@@ -205,7 +205,7 @@ pub fn next<Kind: DataKind>(
         attempt,
     };
     if let Err(kept_out) = Kind::may_publish(source.newest, under_key, &contender) {
-        return Next::Refused(kept_out.why.into());
+        return Next::Refused(kept_out);
     }
     let epoch = Epoch {
         number: newest.next(),

@@ -145,8 +145,10 @@ impl Insert {
     /// For lines that go to one shard as long as their ordinals, divided by
     /// `lines`, are equal: no insert has lines of two such runs.
     pub fn in_runs_of(lines: u64) -> Insert {
-        let _ = lines;
-        Insert::default()
+        Insert {
+            begins_at: Some(lines),
+            ..Insert::default()
+        }
     }
 
     /// Takes one line, after ending the insert when the line no longer

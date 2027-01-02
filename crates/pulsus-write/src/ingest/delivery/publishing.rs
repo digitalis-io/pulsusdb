@@ -459,6 +459,7 @@ mod tests {
             ("source_holders", "UInt64"),
             ("versions", "UInt64"),
             ("newest", "UInt64"),
+            ("newest_content", "String"),
             ("registered", "UInt8"),
             ("manifest", "String"),
             ("manifest_claims", "UInt64"),
@@ -466,7 +467,7 @@ mod tests {
             ("servers", "UInt64"),
         ];
         let rows = Rows::of(&columns).text("").number(0).number(0);
-        let rows = rows.number(0).number(0).bytes(&[0]).text("");
+        let rows = rows.number(0).number(0).text("").bytes(&[0]).text("");
         Scripted::Rows(rows.number(0).number(0).number(1).compressed())
     }
 

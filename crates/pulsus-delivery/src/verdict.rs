@@ -33,11 +33,7 @@ impl Verdict {
         if hash? != delivery.content_hash {
             faults.push((0, String::new(), "content_hash".to_owned()));
         }
-        faults.extend(Kind::verdict(
-            delivery,
-            &vec![String::new(); registered.len()],
-            &summaries(parts),
-        ));
+        faults.extend(Kind::verdict(delivery, registered, &summaries(parts)));
         Some(match faults.is_empty() {
             true => Verdict::Validated,
             false => Verdict::Failed(faults),

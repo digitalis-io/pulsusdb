@@ -2,8 +2,9 @@
 
 use pulsus_catalogue::claim::Standing;
 
+use crate::answer::stored_manifest;
 use crate::errors::DeliveryError;
-use crate::kind::DataKind;
+use crate::kind::{DataKind, SourceManifest};
 use crate::sources::{ManifestRow, NewestManifest, SourceRow};
 
 /// A registration that is accepted.
@@ -51,8 +52,12 @@ pub fn keeps_meaning<Kind: DataKind>(
     manifest: &Kind::Manifest,
     newest: &NewestManifest,
 ) -> Result<(), DeliveryError> {
-    let _ = (manifest, newest);
-    Ok(())
+    let is_below = |held: &u64| *held < manifest.mapping_version();
+    if newest.newest_version().filter(is_below).is_none() {
+        return Ok(());
+    }
+    let held = stored_manifest::<Kind>(&newest.newest_content)?;
+    Kind::keeps_meaning_of(manifest, &held).map_err(DeliveryError::OtherMeaning)
 }
 
 /// What the claim of a manifest is answered.
