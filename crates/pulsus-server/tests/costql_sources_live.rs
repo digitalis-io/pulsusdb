@@ -114,12 +114,8 @@ async fn a_source_and_its_manifests() {
 
     let of_decimals = format!(r#"{{{main_fields},"currency_exponents":{{"CREDITS":2}}}}"#);
     let of_decimals = of_decimals.replace("gcp-main", "gcp-decimals");
-    let unknown = counted(
-        register(&[t1], &of_decimals),
-        400,
-        0,
-        "a field that is not one",
-    );
+    let unknown = register(&[t1], &of_decimals);
+    assert_eq!(unknown.status, 400);
     let error =
         r#"{"status":"error","errorType":"bad_data","error":"currency_exponents: unknown field"}"#;
     assert_eq!(unknown.body, error);

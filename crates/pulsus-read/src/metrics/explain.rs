@@ -139,8 +139,14 @@ impl Trace {
         self.out.stages.len() - 1
     }
 
-    /// A statement of a language that is asked through PromQL.
-    pub(super) fn language(&mut self, stage: &'static str, statement: &LanguageStatement) {
+    /// A statement of a language that is asked through PromQL: its last one,
+    /// or one whose rows decide the next.
+    pub(super) fn language(
+        &mut self,
+        stage: &'static str,
+        statement: &LanguageStatement,
+        is_last: bool,
+    ) {
         let parameters: Vec<String> = statement
             .parameters
             .iter()
@@ -148,7 +154,7 @@ impl Trace {
             .collect();
         let note = Some(parameters.join("\n"));
         self.stage(stage, statement.sql.clone(), note);
-        self.out.fetch_started = true;
+        self.out.fetch_started = is_last;
     }
 
     /// Issue #914: the routing decision, from the planned reads; issue #18
@@ -661,17 +667,19 @@ mod tests {
             sql: "SELECT 1".to_owned(),
             parameters: parameters.to_vec(),
         };
-        let mut trace = super::Trace::new();
-        trace.language("test", &statement);
-        let explain = trace.finish_unsent(false, true);
-        let stages: Vec<_> = explain
-            .stages
-            .iter()
-            .map(|stage| (stage.name, stage.sql.as_str(), stage.note.as_deref()))
-            .collect();
-        let note = "tenant = t1\nmatch_0 = a = b";
-        assert_eq!(stages, [("test", "SELECT 1", Some(note))]);
-        assert!(explain.undetermined.is_empty());
+        for (is_last, undetermined) in [(false, &[super::STOPPED_ENTRY][..]), (true, &[])] {
+            let mut trace = super::Trace::new();
+            trace.language("test", &statement, is_last);
+            let explain = trace.finish_unsent(false, true);
+            let stages: Vec<_> = explain
+                .stages
+                .iter()
+                .map(|stage| (stage.name, stage.sql.as_str(), stage.note.as_deref()))
+                .collect();
+            let note = "tenant = t1\nmatch_0 = a = b";
+            assert_eq!(stages, [("test", "SELECT 1", Some(note))]);
+            assert_eq!(explain.undetermined, undetermined);
+        }
     }
 
     /// **U10-1** (issue #989 step 10): what explain says is written in this

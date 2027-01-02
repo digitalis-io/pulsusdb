@@ -76,7 +76,7 @@ impl MetricsEngine {
         let asked = (language.compile)(expr, &planned.plan, parameters, &asking)?;
         let sources = asked.sources();
         if let Some(trace) = explain.as_deref_mut() {
-            trace.language(language.sources, sources);
+            trace.language(language.sources, sources, false);
         }
         // Its rows decide the next statement.
         self.lead();
@@ -90,7 +90,7 @@ impl MetricsEngine {
         let budget = SampleBudget::new(self.limits().max_samples());
         if let Some(costs) = compiled.statement().cloned() {
             if let Some(trace) = explain {
-                trace.language(language.member, &costs);
+                trace.language(language.member, &costs, true);
             }
             self.read_language(&asked, costs, |row: LineRow| {
                 let points = compiled.take(row.labels, row.points)?;

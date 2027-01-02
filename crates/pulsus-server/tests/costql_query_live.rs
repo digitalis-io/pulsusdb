@@ -103,9 +103,14 @@ async fn cost_by_charge_date() {
     let mut requests = Vec::new();
     for question in questions() {
         let path = path(&question.query, question.times);
+        // No cost can be from before 1970.
+        let statements = match question.times {
+            Times::At(..0) => 1,
+            _ => 2,
+        };
         for (tenant, series, sources, statements) in [
-            ("t1", &question.of_t1, OF_BOTH, 2),
-            ("t2", &question.of_t2, OF_BOTH, 2),
+            ("t1", &question.of_t1, OF_BOTH, statements),
+            ("t2", &question.of_t2, OF_BOTH, statements),
             ("without-bills", &Vec::new(), &[], 1),
         ] {
             let reply = get(server.port, tenant, &path);
