@@ -68,7 +68,7 @@ impl Grid {
             step,
             last: if stamps.of_one_window { 0 } else { stamps.last },
             range,
-            rolling: false,
+            rolling: params.step_ms > 0 && range > step && !stamps.of_one_window,
             stamps,
         }
     }
@@ -92,13 +92,26 @@ impl Grid {
 
     /// Whether a charge within the limits can be in a window.
     pub fn reaches(&self, limits: Limits) -> bool {
-        let _ = limits;
-        true
+        (0..=self.last).any(|number| {
+            let (from, until) = self.seconds(number);
+            from.max(limits.from) < until.min(limits.until)
+        })
     }
 
     pub fn window(&self, number: i64, limits: Limits) -> Window {
-        let _ = (number, limits);
-        Window::Whole
+        let (from, until) = self.seconds(number);
+        if limits.from <= from && until <= limits.until {
+            return Window::Whole;
+        }
+        let (kept_from, kept_until) = (from.max(limits.from), until.min(limits.until));
+        if kept_from < kept_until && !self.rolling {
+            return Window::Shortened(kept_from, kept_until);
+        }
+        Window::Unreported(if until > limits.until {
+            Reason::NotYetReported
+        } else {
+            Reason::IncompleteSource
+        })
     }
 }
 

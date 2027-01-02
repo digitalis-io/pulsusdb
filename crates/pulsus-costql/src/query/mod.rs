@@ -238,7 +238,7 @@ impl Compiled {
             .into_iter()
             .map(|(number, amount)| match amount {
                 Some(amount) => money::units(&amount).map(|units| (number, Some(units))),
-                None => Some((number, Some(0))),
+                None => Some((number, None)),
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(CostError::Overflow)?;
@@ -282,7 +282,7 @@ impl Compiled {
         );
         let series = found.into_iter().map(|(series, ..)| series);
         Answer {
-            series: series.collect(),
+            series: series.filter(|series| !series.points.is_empty()).collect(),
             facts,
             warnings,
         }

@@ -4,9 +4,9 @@ use pulsus_model::MatchOp;
 
 use super::Asking;
 use super::question::Question;
-use super::registry::{CostName, Label, Source};
-use crate::catalogue::{DateBasis, Span, published_batches};
-use crate::coverage::{Levels, Side};
+use super::registry::{CostName, Label, Source, telling};
+use crate::catalogue::{DateBasis, Span, published_batches, sources_reported};
+use crate::coverage::{Levels, Side, Tells};
 use crate::focus::Dataset;
 
 /// What is sent: no value that came with a request stands in `sql`.
@@ -17,13 +17,13 @@ pub struct Statement {
 }
 
 const COST_POINTS: &str = "\
-SELECT labels, groupArray((point, toString(assumeNotNull(amount)))) AS points
-FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount
+SELECT labels, groupArray((point, if(missing = 0, toString(amount), NULL))) AS points
+FROM (SELECT labels, arrayJoin(range(first_point, last_point + 1)) AS point, sum(part_amount) AS amount, sum(part_missing) AS missing
       FROM (WITH toUnixTimestamp(ChargePeriodStart) * 1000 AS start_ms
             SELECT [{labels}] AS labels,
                    toUInt32(if(start_ms < {first_end:Int64}, 0, intDiv(start_ms - {first_end:Int64}, {step:Int64}) + 1)) AS first_point,
                    toUInt32(least({last:Int64}, intDiv(start_ms + {range:Int64} - {first_end:Int64}, {step:Int64}))) AS last_point,
-                   sum(toDecimal256({amount}, 12)) AS part_amount
+                   sum(toDecimal256({amount}, 12)) AS part_amount, countIf(isNull({amount})) AS part_missing
             FROM {lines}
             WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({published_batches})
               AND ChargePeriodStart >= {from:DateTime('UTC')} AND ChargePeriodStart < {until:DateTime('UTC')}{matchers}{bounds}
@@ -34,10 +34,28 @@ LIMIT {series_limit:UInt64}";
 
 /// How far each source of the tenant has reported.
 pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
-    let _ = (question, asking);
+    let accounts = conditions(question, " AND ", |label| {
+        (label.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
+    });
+    let is_pattern = |operator: MatchOp| matches!(operator, MatchOp::Re | MatchOp::Nre);
+    let filters = question.filters.iter().enumerate();
+    let patterns: String = filters
+        .filter(|(_, (_, operator, _))| is_pattern(*operator))
+        .map(|(i, _)| format!(" AND ignore(match('', {{match_{i}:String}})) = 0"))
+        .collect();
+    let statement = sources_reported(
+        &asking.tables.catalogue(),
+        asking.tenant,
+        Dataset::CostAndUsage.name(),
+        &accounts,
+        &patterns,
+    );
+    let sent = values_sent(question, |label, operator| {
+        label.tells == Some(Tells::Accounts) || is_pattern(operator)
+    });
     Statement {
-        sql: String::new(),
-        parameters: Vec::new(),
+        sql: statement.sql,
+        parameters: named(statement.parameters).chain(sent).collect(),
     }
 }
 
@@ -149,8 +167,59 @@ fn values_sent(
 /// One side of the figures' limits, as a condition and its parameters;
 /// nothing where no figure differs from another.
 fn bounds(side: Side, levels: &Levels<u32>, amount: &CostName) -> (String, Vec<(String, String)>) {
-    let _ = (side, levels, amount);
-    (String::new(), Vec::new())
+    let (name, compared) = match side {
+        Side::Start => ("from", ">="),
+        Side::Cutoff => ("until", "<"),
+    };
+    if levels.lists.iter().all(|list| list.values.is_empty()) {
+        return (String::new(), Vec::new());
+    }
+    let mut limit = format!("{{{name}_other:UInt32}}");
+    let mut parameters = Vec::new();
+    let lists = levels.lists.iter().enumerate();
+    for (i, list) in lists.clone().rev() {
+        if list.values.is_empty() {
+            continue;
+        }
+        let columns: Vec<String> = list
+            .by
+            .iter()
+            .map(|tells| expression(telling(*tells), amount))
+            .collect();
+        let (key, kind) = match columns.as_slice() {
+            [column] => (column.clone(), "String"),
+            _ => (format!("({})", columns.join(", ")), "Tuple(String, String)"),
+        };
+        limit = format!(
+            "transform({key}, {{{name}_keys_{i}:Array({kind})}}, \
+             {{{name}_values_{i}:Array(UInt32)}}, {limit})"
+        );
+    }
+    for (i, list) in lists.filter(|(_, list)| !list.values.is_empty()) {
+        let (keys, times): (Vec<String>, Vec<String>) = list
+            .values
+            .iter()
+            .map(|(key, time)| (quoted(key), time.to_string()))
+            .unzip();
+        parameters.push((format!("{name}_keys_{i}"), format!("[{}]", keys.join(","))));
+        let times = format!("[{}]", times.join(","));
+        parameters.push((format!("{name}_values_{i}"), times));
+    }
+    parameters.push((format!("{name}_other"), levels.other.to_string()));
+    let condition = format!("{LINE}toUnixTimestamp(ChargePeriodStart) {compared} {limit}");
+    (condition, parameters)
+}
+
+/// A key of a list as the text of an array's element.
+fn quoted(key: &[String]) -> String {
+    let texts: Vec<String> = key
+        .iter()
+        .map(|text| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect();
+    match texts.as_slice() {
+        [text] => text.clone(),
+        _ => format!("({})", texts.join(",")),
+    }
 }
 
 /// A label's value in the statement: the empty text where a line has none.

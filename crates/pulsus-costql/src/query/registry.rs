@@ -26,12 +26,20 @@ pub static NAMES: &[CostName] = &[
         column: "EffectiveCost",
         basis: "effective",
     },
+    CostName {
+        name: "costql:list",
+        column: "ListCost",
+        basis: "list",
+    },
+    CostName {
+        name: "costql:contracted",
+        column: "ContractedCost",
+        basis: "contracted",
+    },
 ];
 
 /// What follows [`PREFIX`] in the names that are not answered yet.
 static LATER: &[&str] = &[
-    "list",
-    "contracted",
     "pricing_currency_effective",
     "consumed_quantity",
     "pricing_quantity",
@@ -101,6 +109,13 @@ const fn of_column(name: &'static str, column: &'static str, shown: Shown) -> La
     }
 }
 
+const fn of_sources(name: &'static str, column: &'static str, tells: Tells) -> Label {
+    Label {
+        tells: Some(tells),
+        ..of_column(name, column, Shown::Default)
+    }
+}
+
 const fn of_all_lines(name: &'static str, source: Source) -> Label {
     Label {
         name,
@@ -120,8 +135,8 @@ const fn date(name: &'static str) -> Label {
 }
 
 pub static LABELS: &[Label] = &[
-    of_column("provider", "ServiceProviderName", Shown::Default),
-    of_column("billing_account", "BillingAccountId", Shown::Default),
+    of_sources("provider", "ServiceProviderName", Tells::Providers),
+    of_sources("billing_account", "BillingAccountId", Tells::Accounts),
     of_column("sub_account", "SubAccountId", Shown::Default),
     of_column("region", "RegionId", Shown::Default),
     of_column("service_category", "ServiceCategory", Shown::Default),
@@ -218,8 +233,8 @@ pub fn name_list() -> String {
 
 /// The label whose value tells this of a source.
 pub fn telling(tells: Tells) -> &'static Label {
-    let _ = tells;
-    &LABELS[0]
+    let label = LABELS.iter().find(|label| label.tells == Some(tells));
+    label.expect("LABELS has a row for each")
 }
 
 /// The labels, as a refusal lists them.

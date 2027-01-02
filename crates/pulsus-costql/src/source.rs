@@ -4,6 +4,7 @@
 
 use serde_json::Value;
 
+use crate::coverage::{BILL_KEYS, DAY_KEY};
 use crate::delivery::correction_style;
 use crate::fields::{
     Field, NOT_YET, Object, Place, Refusal, SentFields, check_fields, checked_body, in_order,
@@ -25,7 +26,6 @@ const REGISTRATION: &[Field] = &[
         "credentials",
         "PulsusDB holds no cloud credential; give it to the cost agent",
     ),
-    optional("currency_exponents", currency_exponents),
 ];
 
 const EXPECTED_COVERAGE: &[Field] = &[
@@ -176,28 +176,71 @@ impl Manifest {
     }
 
     pub fn export_delay_hours(&self, registration: &Registration) -> u32 {
-        let _ = registration;
-        self.export_delay_hours.unwrap_or_default()
+        self.export_delay_hours.unwrap_or(registration.within_hours)
     }
 
     /// Whether each delivery is for one day of one bill.
     pub fn by_day(&self) -> bool {
-        false
+        let has = |key: &str| self.scope_keys.iter().flatten().any(|name| name == key);
+        has(DAY_KEY) && BILL_KEYS.into_iter().any(has)
     }
 
     /// The providers its lines can have, the empty text for lines without
     /// one; `None` for any.
     pub fn providers(&self) -> Option<Vec<String>> {
-        None
+        if self.other_providers {
+            return None;
+        }
+        let mut providers = self.named_providers.clone()?;
+        if self.can_lack_provider() {
+            providers.push(String::new());
+        }
+        Some(providers)
+    }
+
+    fn can_lack_provider(&self) -> bool {
+        let mut classes = self.unsupplied.iter();
+        classes.any(|class| class.column == PROVIDER)
     }
 
     /// Whether what the deliveries under `newest` are for stays so under this
     /// one, which comes after it.
     pub fn keeps_meaning_of(&self, newest: &Manifest) -> Result<(), Refusal> {
-        let _ = newest;
+        let as_in = format!("as in manifest {}", newest.mapping_version);
+        let refuse = |field: &str, must: String| Err(Refusal::new(field, must));
+        if self.scope_keys != newest.scope_keys {
+            let must = format!("must stay {as_in}; register a new source");
+            return refuse("scope_keys", must);
+        }
+        if self.granularity != newest.granularity {
+            let stays = newest.granularity.name();
+            let must = format!("must stay {stays}, {as_in}; register a new source");
+            return refuse("time.granularity", must);
+        }
+        let named = |manifest: &Manifest| {
+            let names = manifest.named_providers.clone();
+            names.filter(|_| !manifest.other_providers)
+        };
+        match (named(newest), named(self)) {
+            (None, Some(_)) => {
+                return refuse("providers", format!("must stay open to any, {as_in}"));
+            }
+            (Some(kept), Some(names)) => {
+                if let Some(lost) = kept.iter().find(|name| !names.contains(name)) {
+                    return refuse("providers", format!("must keep {lost}, {as_in}"));
+                }
+            }
+            (_, None) => {}
+        }
+        if newest.can_lack_provider() && !self.can_lack_provider() {
+            return refuse("unsupplied", format!("must keep {PROVIDER}, {as_in}"));
+        }
         Ok(())
     }
 }
+
+/// The column of a line's provider.
+const PROVIDER: &str = "ServiceProviderName";
 
 /// A whole number that was checked.
 fn small_number(value: &Value) -> u32 {
@@ -311,10 +354,37 @@ fn expected_coverage(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
     }
 }
 
+const TIME: &[Field] = &[
+    required("granularity", granularity),
+    required("export_delay_hours", export_delay_hours),
+];
+
 /// Up to when a delivery's export is complete.
 fn time(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let _ = (value, place);
-    Ok(())
+    match value.as_object() {
+        Some(object)
+            if object.len() == 2
+                && object.contains_key("granularity")
+                && object.contains_key("export_delay_hours") =>
+        {
+            check_fields(TIME, object, &place.path, place.body)
+        }
+        _ => place.refuse("must be an object of granularity and export_delay_hours"),
+    }
+}
+
+fn granularity(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_str().and_then(Granularity::parse) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be hour or day"),
+    }
+}
+
+fn export_delay_hours(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
+    match value.as_u64() {
+        Some(0..=8760) => Ok(()),
+        _ => place.refuse("must be a whole number from 0 to 8760"),
+    }
 }
 
 /// How long after an hour its charges are expected.
@@ -593,16 +663,6 @@ fn read_column(value: Option<&Value>, place: &Place<'_>) -> Result<String, Refus
         "{name} is not a text column of Cost and Usage {}, nor a name that begins x_",
         text_of(place.body, "focus_version")
     ))
-}
-
-fn currency_exponents(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    let whole = |exponent: &Value| matches!(exponent.as_u64(), Some(0..=12));
-    match value.as_object() {
-        Some(object) if !object.is_empty() && object.values().all(whole) => Ok(()),
-        _ => place.refuse(
-            "must be an object of one or more currencies, each with a whole number from 0 to 12",
-        ),
-    }
 }
 
 #[cfg(test)]

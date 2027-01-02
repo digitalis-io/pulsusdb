@@ -1,11 +1,14 @@
 //! What an answer says beside its amounts: how far its costs are complete,
 //! and why an amount is not there. All words and their order are here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::grid::Grid;
+use serde::{Serialize, Serializer};
+
+use super::grid::{Grid, Reason, Window};
 use super::registry::CostName;
-use crate::coverage::{Limits, Source};
+use crate::catalogue::date_time;
+use crate::coverage::{Limits, Source, Standing};
 
 /// A series that was found: its labels by name, its limits, and the times
 /// at which a line lacks the amount.
@@ -14,6 +17,85 @@ pub struct Found<'a> {
     pub limits: Limits,
     /// The first of them, in Unix milliseconds.
     pub first_lacking: Option<i64>,
+}
+
+/// What the response's member holds, in this order.
+#[derive(Serialize)]
+struct Facts<'a> {
+    attribution: &'static str,
+    complete_until: Vec<Completeness<'a>>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    windows: BTreeSet<Shortened>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unknown: Vec<Unknown<'a>>,
+}
+
+#[derive(Serialize)]
+struct Completeness<'a> {
+    source_id: &'a str,
+    granularity: &'static str,
+    from: Option<Second>,
+    until: Option<Second>,
+}
+
+/// A window that is shown in part, by its time and then by its end.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Shortened {
+    time: Millisecond,
+    until: Second,
+    from: Second,
+}
+
+impl Serialize for Shortened {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct InOrder {
+            #[serde(rename = "t")]
+            time: Millisecond,
+            from: Second,
+            until: Second,
+        }
+        let Shortened { time, until, from } = *self;
+        InOrder { time, from, until }.serialize(serializer)
+    }
+}
+
+#[derive(Serialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Unknown<'a> {
+    labels: BTreeMap<&'a str, &'a str>,
+    #[serde(rename = "t")]
+    time: Millisecond,
+    reason: Reason,
+}
+
+/// A Unix second, written as `2026-12-01T00:00:00Z`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Second(u32);
+
+impl std::fmt::Display for Second {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}Z", date_time(self.0).replace(' ', "T"))
+    }
+}
+
+impl Serialize for Second {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// The time of a point, written as the points' are, in seconds.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Millisecond(i64);
+
+impl Serialize for Millisecond {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0 % 1_000 == 0 {
+            serializer.serialize_i64(self.0 / 1_000)
+        } else {
+            serializer.serialize_f64(self.0 as f64 / 1_000.0)
+        }
+    }
 }
 
 /// What an answer says beside its amounts.
@@ -32,11 +114,226 @@ pub fn notes(
     found: &[Found<'_>],
     all: Option<Limits>,
 ) -> Notes {
-    let _ = (sources, grid, amount, found, all);
-    Notes {
-        facts: "{}".to_owned(),
-        warnings: Vec::new(),
+    let mut windows = BTreeSet::new();
+    let mut unknown = Vec::new();
+    let mut at_limits: BTreeMap<Limits, Vec<(Millisecond, Reason)>> = BTreeMap::new();
+    let nothing = all.filter(|_| found.is_empty()).map(|limits| Found {
+        labels: BTreeMap::new(),
+        limits,
+        first_lacking: None,
+    });
+    for series in found.iter().chain(&nothing) {
+        let limits = series.limits;
+        let unreported = at_limits
+            .entry(limits)
+            .or_insert_with(|| at_windows(grid, limits, &mut windows));
+        let lacking = series.first_lacking.map(Millisecond);
+        let lacking = lacking.map(|time| (time, Reason::BasisUnavailable));
+        let reasons = unreported.iter().copied().chain(lacking);
+        unknown.extend(reasons.map(|(time, reason)| Unknown {
+            labels: series.labels.clone(),
+            time,
+            reason,
+        }));
     }
+    unknown.sort();
+    let warnings = warnings(sources, grid, amount, &unknown);
+    let facts = Facts {
+        attribution: "charge_start",
+        complete_until: sources.iter().map(completeness).collect(),
+        windows,
+        unknown,
+    };
+    Notes {
+        facts: serde_json::to_string(&facts).unwrap_or_default(),
+        warnings,
+    }
+}
+
+/// Adds the windows that are shortened at these limits, and returns for each
+/// reason the first that has no point.
+fn at_windows(
+    grid: &Grid,
+    limits: Limits,
+    windows: &mut BTreeSet<Shortened>,
+) -> Vec<(Millisecond, Reason)> {
+    let mut unreported: Vec<(Millisecond, Reason)> = Vec::new();
+    for number in 0..=grid.last {
+        let time = || {
+            let mut times = grid.stamps.of_window(number.unsigned_abs());
+            Millisecond(times.next().unwrap_or_default())
+        };
+        match grid.window(number, limits) {
+            Window::Whole => {}
+            Window::Shortened(from, until) => {
+                windows.insert(Shortened {
+                    time: time(),
+                    until: Second(until),
+                    from: Second(from),
+                });
+            }
+            Window::Unreported(reason) => {
+                if unreported.iter().all(|(_, other)| *other != reason) {
+                    unreported.push((time(), reason));
+                }
+            }
+        }
+    }
+    unreported
+}
+
+fn completeness(source: &Source) -> Completeness<'_> {
+    let (from, until) = match source.standing {
+        Standing::Complete { from, until, .. } => (Some(Second(from)), Some(Second(until))),
+        _ => (None, None),
+    };
+    Completeness {
+        source_id: &source.source_id,
+        granularity: source.granularity.name(),
+        from,
+        until,
+    }
+}
+
+/// By kind, and in each kind by source.
+fn warnings(
+    sources: &[Source],
+    grid: &Grid,
+    amount: &CostName,
+    unknown: &[Unknown<'_>],
+) -> Vec<String> {
+    let (first, last) = grid.span();
+    type Kind = fn(&Source, &Grid, u32, u32) -> Option<String>;
+    let of_kinds: [Kind; 6] = [
+        complete_to,
+        complete_from,
+        never_complete,
+        not_reported,
+        nothing_complete,
+        coarser_than_range,
+    ];
+    let of_sources = of_kinds.iter().flat_map(|of_kind| {
+        let sources = sources.iter();
+        sources.filter_map(|source| of_kind(source, grid, first, last))
+    });
+    of_sources.chain(lacking(amount, unknown)).collect()
+}
+
+/// The answer ends after the cutoff.
+fn complete_to(source: &Source, _: &Grid, _: u32, last: u32) -> Option<String> {
+    let Standing::Complete {
+        until,
+        missing,
+        held_by,
+        ..
+    } = &source.standing
+    else {
+        return None;
+    };
+    if last <= *until {
+        return None;
+    }
+    let held_by = match accounts(held_by) {
+        Some(accounts) => format!(", held back by {accounts}"),
+        None => String::new(),
+    };
+    let missing = match missing {
+        Some((from, until)) => {
+            let (from, until) = (Second(*from), Second(*until));
+            format!("; not fully delivered: {from} to {until}")
+        }
+        None => String::new(),
+    };
+    let (until, source_id) = (Second(*until), &source.source_id);
+    Some(format!(
+        "data complete to {until} ({source_id}{held_by}){missing}"
+    ))
+}
+
+/// The answer begins before the start.
+fn complete_from(source: &Source, _: &Grid, first: u32, _: u32) -> Option<String> {
+    match source.standing {
+        Standing::Complete { from, .. } if first < from => Some(format!(
+            "{} is complete from {}; costs before that can be missing",
+            source.source_id,
+            Second(from)
+        )),
+        _ => None,
+    }
+}
+
+fn never_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+    (source.standing == Standing::NotByDay).then(|| {
+        let source_id = &source.source_id;
+        format!("{source_id} does not state up to when it is complete; its costs can be missing")
+    })
+}
+
+fn not_reported(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+    (source.standing == Standing::NeverDelivered).then(|| {
+        let source_id = &source.source_id;
+        format!("{source_id} has not reported yet; its costs are not in this answer")
+    })
+}
+
+fn nothing_complete(source: &Source, _: &Grid, _: u32, _: u32) -> Option<String> {
+    let Standing::NothingComplete { awaited, expired } = &source.standing else {
+        return None;
+    };
+    let source_id = &source.source_id;
+    Some(match (accounts(awaited), expired) {
+        (Some(accounts), _) => format!(
+            "{source_id} has not caught up yet; its costs can be missing; still waiting for \
+             {accounts}"
+        ),
+        (None, Some((until, kept_from))) => format!(
+            "{source_id} has nothing complete to show: it is complete to {}, and costs before \
+             {} are no longer all kept; its costs can be missing",
+            Second(*until),
+            Second(*kept_from)
+        ),
+        (None, None) => {
+            format!("{source_id} has no complete day yet; its costs can be missing")
+        }
+    })
+}
+
+fn coarser_than_range(source: &Source, grid: &Grid, _: u32, _: u32) -> Option<String> {
+    let is_coarser = grid.range < i64::from(source.granularity.seconds()) * 1_000;
+    (is_coarser && source.standing != Standing::NeverDelivered).then(|| {
+        format!(
+            "{} reports by {}: a charge counts in the window that holds its start",
+            source.source_id,
+            source.granularity.name()
+        )
+    })
+}
+
+/// `None` for no account.
+fn accounts(accounts: &[String]) -> Option<String> {
+    match accounts {
+        [] => None,
+        [account] => Some(format!("account {account}")),
+        [first, ..] => Some(format!("{} accounts, the first {first}", accounts.len())),
+    }
+}
+
+/// How many series lack a point because a line lacks the amount.
+fn lacking(amount: &CostName, unknown: &[Unknown<'_>]) -> Option<String> {
+    let times = || {
+        let lacking = unknown.iter();
+        let lacking = lacking.filter(|entry| entry.reason == Reason::BasisUnavailable);
+        lacking.map(|entry| entry.time)
+    };
+    let first = Second(u32::try_from(times().min()?.0.div_euclid(1_000)).unwrap_or_default());
+    let series = match times().count() {
+        1 => "1 series lacks points".to_owned(),
+        count => format!("{count} series lack points"),
+    };
+    let basis = amount.basis;
+    Some(format!(
+        "no {basis} cost on some charges: {series}, the first at {first}"
+    ))
 }
 
 #[cfg(test)]

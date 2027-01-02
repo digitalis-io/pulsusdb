@@ -3,10 +3,12 @@
 
 use clickhouse::Row;
 use pulsus_model::MatchOp;
+use pulsus_re2::{compile_user_regex_anchored, re2_pattern_to_rust};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::CostError;
 use crate::fields::Refusal;
+use crate::part::line::date;
 use crate::source::{Granularity, Manifest, Registration};
 
 /// The keys of a scope that have a meaning.
@@ -29,11 +31,55 @@ pub fn scope_of(
     manifest: &Manifest,
     registration: &Registration,
 ) -> Result<ScopeOf, Refusal> {
-    let _ = (scope, manifest, registration);
+    let keys = manifest.scope_keys.iter().flatten();
+    let named = |wanted: &str| {
+        let mut texts = keys.clone().zip(scope).enumerate();
+        texts.find_map(|(place, (key, text))| (key == wanted).then_some((place, text)))
+    };
+    let refusal = |place: usize, must: String| Refusal::new(format!("scope[{place}]"), must);
+    let account = match named(ACCOUNT_KEY) {
+        Some((place, account)) if !registration.account_scope.contains(account) => {
+            let must = format!("{account} is not in the source's account_scope");
+            return Err(refusal(place, must));
+        }
+        Some((_, account)) => account.clone(),
+        None => String::new(),
+    };
+    let day = match named(DAY_KEY) {
+        Some((place, text)) => {
+            let must = || refusal(place, "must be a day such as 2026-11-15".to_owned());
+            Some(day_of(text).ok_or_else(must)?)
+        }
+        None => None,
+    };
     Ok(ScopeOf {
-        account: String::new(),
-        day: None,
+        account,
+        day: day.filter(|_| manifest.by_day()),
     })
+}
+
+/// The beginning of a day from 1971 to 2105, written as `2026-11-15`.
+fn day_of(text: &str) -> Option<u32> {
+    let form = |(i, byte): (usize, u8)| match i {
+        4 | 7 => byte == b'-',
+        _ => byte.is_ascii_digit(),
+    };
+    if text.len() != 10 || !text.bytes().enumerate().all(form) {
+        return None;
+    }
+    let number = |from: usize, until: usize| text[from..until].parse::<u32>().ok();
+    let asked = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    if !(1971..=2105).contains(&asked.0) {
+        return None;
+    }
+    // In years that begin on 1 March, as `date` counts them.
+    let (year, month) = match asked.1 {
+        0..=2 => (asked.0 - 1, asked.1 + 9),
+        month => (asked.0, month - 3),
+    };
+    let to_year = 365 * year + year / 4 - year / 100 + year / 400;
+    let days = to_year + (153 * month + 2) / 5 + asked.2 - 719_469;
+    (date(days) == asked).then_some(days * 86_400)
 }
 
 /// How far one source has reported, as the statement answers it.
@@ -97,12 +143,54 @@ impl Limits {
         from: 0,
         until: u32::MAX,
     };
+
+    fn earliest(self, other: Limits) -> Limits {
+        Limits {
+            from: self.from.min(other.from),
+            until: self.until.min(other.until),
+        }
+    }
 }
 
 impl Standing {
     fn of(row: &ReportedRow, by_day: bool) -> Standing {
-        let _ = (row, by_day);
-        Standing::NeverDelivered
+        if row.last_epoch == 0 {
+            return Standing::NeverDelivered;
+        }
+        if !by_day {
+            return Standing::NotByDay;
+        }
+        let from = row.first_reported.max(row.kept_from);
+        let until = row.reported_to.min(row.known_until);
+        if !row.awaited.is_empty() || row.first_reported == 0 || until <= from {
+            let is_expired =
+                row.awaited.is_empty() && row.first_reported != 0 && until > row.first_reported;
+            return Standing::NothingComplete {
+                awaited: row.awaited.clone(),
+                expired: is_expired.then_some((until, row.kept_from)),
+            };
+        }
+        let at_a_gap = row.next_reported != 0 && row.reported_to <= row.known_until;
+        let held_by = if row.known_until < row.reported_to {
+            row.slowest.clone()
+        } else {
+            Vec::new()
+        };
+        Standing::Complete {
+            from,
+            until,
+            missing: at_a_gap.then_some((until, row.next_reported)),
+            held_by,
+        }
+    }
+
+    /// `None`: no line of it exists.
+    fn limits(&self) -> Option<Limits> {
+        match *self {
+            Standing::NeverDelivered => None,
+            Standing::NotByDay | Standing::NothingComplete { .. } => Some(Limits::NONE),
+            Standing::Complete { from, until, .. } => Some(Limits { from, until }),
+        }
     }
 }
 
@@ -143,14 +231,59 @@ pub enum Tells {
     Providers,
 }
 
+/// A provider of a line.
+#[derive(Clone, Copy)]
+enum Provider<'a> {
+    Named(&'a str),
+    /// One that no manifest names.
+    Other,
+}
+
+/// Whether the source can have a line of this account and provider, `None`
+/// being any. Its lists are sorted.
+fn can_be_in(source: &Source, account: Option<&str>, provider: Option<Provider<'_>>) -> bool {
+    let has = |sorted: &[String], value: &str| {
+        let found = sorted.binary_search_by(|one| one.as_str().cmp(value));
+        found.is_ok()
+    };
+    account.is_none_or(|account| has(&source.accounts, account))
+        && match (&source.providers, provider) {
+            (None, _) | (_, None) => true,
+            (Some(names), Some(Provider::Named(name))) => has(names, name),
+            (Some(_), Some(Provider::Other)) => false,
+        }
+}
+
 /// A filter on a label that tells of a source.
 pub type SourceFilter<'a> = (Tells, MatchOp, &'a str);
+
+/// Whether a value passes a filter.
+fn test_of(operator: MatchOp, wanted: &str) -> Box<dyn Fn(&str) -> bool> {
+    let text = wanted.to_owned();
+    match operator {
+        MatchOp::Eq => Box::new(move |value| value == text),
+        MatchOp::Neq => Box::new(move |value| value != text),
+        MatchOp::Re | MatchOp::Nre => {
+            match compile_user_regex_anchored(&re2_pattern_to_rust(wanted)) {
+                Ok(pattern) => {
+                    let has_to_match = operator == MatchOp::Re;
+                    Box::new(move |value| pattern.is_match(value) == has_to_match)
+                }
+                // One that is not read here leaves nothing out.
+                Err(_) => Box::new(|_| true),
+            }
+        }
+    }
+}
 
 /// The sources that can be in a query's answer.
 #[derive(Debug)]
 pub struct InScope {
     /// By `source_id`, with the accounts and providers that pass the filters.
     sources: Vec<Source>,
+    /// Where among a series' labels its account and its provider stand.
+    account_at: Option<usize>,
+    provider_at: Option<usize>,
 }
 
 /// The one side of each figure's limits.
@@ -183,31 +316,127 @@ impl InScope {
         filters: &[SourceFilter<'_>],
         labels: &[Option<Tells>],
     ) -> InScope {
-        let _ = (&mut sources, filters, labels);
-        InScope { sources }
+        let tests: Vec<(Tells, _)> = filters
+            .iter()
+            .map(|(tells, operator, wanted)| (*tells, test_of(*operator, wanted)))
+            .collect();
+        let keep = |values: &mut Vec<String>, told: Tells| {
+            let of_it = tests.iter().filter(|(tells, _)| *tells == told);
+            values.retain(|value| of_it.clone().all(|(_, passes)| passes(value)));
+            values.sort_unstable();
+            !values.is_empty()
+        };
+        sources.retain_mut(|source| {
+            keep(&mut source.accounts, Tells::Accounts)
+                && match &mut source.providers {
+                    Some(providers) => keep(providers, Tells::Providers),
+                    None => true,
+                }
+        });
+        sources.sort_by(|one, other| one.source_id.cmp(&other.source_id));
+        let place = |told| labels.iter().position(|label| *label == Some(told));
+        InScope {
+            sources,
+            account_at: place(Tells::Accounts),
+            provider_at: place(Tells::Providers),
+        }
     }
 
     pub fn sources(&self) -> &[Source] {
         &self.sources
     }
 
+    /// The least start and the least cutoff of the sources that can have such
+    /// a line. Where none can, a manifest is wrong: first the provider and
+    /// then the account is left out of the test.
+    fn of_lines(&self, account: Option<&str>, provider: Option<Provider<'_>>) -> Option<Limits> {
+        let least = |account, provider| {
+            let can_be = self
+                .sources
+                .iter()
+                .filter(|source| can_be_in(source, account, provider));
+            can_be
+                .filter_map(|source| source.standing.limits())
+                .reduce(Limits::earliest)
+        };
+        least(account, provider)
+            .or_else(|| least(account, None))
+            .or_else(|| least(None, None))
+    }
+
     /// Of all figures together.
     pub fn of_all(&self) -> Option<Limits> {
-        Some(Limits::NONE)
+        self.of_lines(None, None)
     }
 
     /// Of a series by its labels. `None`: no source in scope has delivered.
     pub fn of_series(&self, labels: &[String]) -> Option<Limits> {
-        let _ = labels;
-        None
+        let value = |place: Option<usize>| labels.get(place?).map(String::as_str);
+        let provider = value(self.provider_at).map(Provider::Named);
+        self.of_lines(value(self.account_at), provider)
     }
 
     /// Every figure's limits, as a line is looked up.
     pub fn figures(&self) -> Option<Levels<Limits>> {
-        Some(Levels {
-            lists: Vec::new(),
-            other: Limits::NONE,
-        })
+        let delivered = || {
+            let sources = self.sources.iter();
+            sources.filter(|source| source.standing.limits().is_some())
+        };
+        let sorted = |mut values: Vec<String>| {
+            values.sort_unstable();
+            values.dedup();
+            values
+        };
+        let accounts = sorted(
+            delivered()
+                .flat_map(|source| source.accounts.clone())
+                .collect(),
+        );
+        let named = delivered().flat_map(|source| source.providers.clone().unwrap_or_default());
+        let providers = sorted(named.collect());
+
+        let of_accounts = |provider: Option<Provider<'_>>| {
+            let values = accounts.iter().filter_map(|account| {
+                let limits = self.of_lines(Some(account), provider)?;
+                Some((vec![account.clone()], limits))
+            });
+            Level {
+                by: vec![Tells::Accounts],
+                values: values.collect(),
+            }
+        };
+        let all = self.of_all()?;
+        let (lists, other) = match (self.account_at, self.provider_at) {
+            (None, None) => (Vec::new(), all),
+            (Some(_), None) => (vec![of_accounts(None)], all),
+            (None, Some(_)) => {
+                let values = providers.iter().filter_map(|provider| {
+                    let limits = self.of_lines(None, Some(Provider::Named(provider)))?;
+                    Some((vec![provider.clone()], limits))
+                });
+                let by_provider = Level {
+                    by: vec![Tells::Providers],
+                    values: values.collect(),
+                };
+                let of_others = self.of_lines(None, Some(Provider::Other))?;
+                (vec![by_provider], of_others)
+            }
+            (Some(_), Some(_)) => {
+                let pairs = accounts
+                    .iter()
+                    .flat_map(|account| providers.iter().map(move |provider| (account, provider)));
+                let values = pairs.filter_map(|(account, provider)| {
+                    let limits = self.of_lines(Some(account), Some(Provider::Named(provider)))?;
+                    Some((vec![account.clone(), provider.clone()], limits))
+                });
+                let by_pair = Level {
+                    by: vec![Tells::Accounts, Tells::Providers],
+                    values: values.collect(),
+                };
+                (vec![by_pair, of_accounts(Some(Provider::Other))], all)
+            }
+        };
+        Some(Levels { lists, other })
     }
 }
 
@@ -221,10 +450,35 @@ impl Levels<Limits> {
     /// The one side between two times, and of a list only what differs from
     /// what comes after it.
     pub fn side(&self, side: Side, from: u32, until: u32) -> Levels<u32> {
-        let _ = (side, from, until);
+        let value = |limits: &Limits| {
+            let time = match side {
+                Side::Start => limits.from,
+                Side::Cutoff => limits.until,
+            };
+            time.max(from).min(until)
+        };
+        let after = |place: usize, key: &[String]| {
+            let found = self.lists[place + 1..].iter().find_map(|list| {
+                let values = &list.values;
+                let key = &key[..list.by.len()];
+                let at = values.binary_search_by(|(other, _)| other[..].cmp(key));
+                at.ok().map(|at| &values[at].1)
+            });
+            value(found.unwrap_or(&self.other))
+        };
+        let lists = self.lists.iter().enumerate().map(|(place, list)| Level {
+            by: list.by.clone(),
+            values: list
+                .values
+                .iter()
+                .map(|(key, limits)| (key, value(limits)))
+                .filter(|(key, time)| *time != after(place, key))
+                .map(|(key, time)| (key.clone(), time))
+                .collect(),
+        });
         Levels {
-            lists: Vec::new(),
-            other: u32::MAX,
+            lists: lists.collect(),
+            other: value(&self.other),
         }
     }
 }
