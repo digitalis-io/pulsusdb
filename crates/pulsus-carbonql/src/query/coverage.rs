@@ -235,6 +235,19 @@ mod tests {
         assert_eq!(series, expected);
         assert_eq!(warnings, [""; 0]);
 
+        // September stands in for December. The months between them, which the
+        // emissions' warning names, are not asked about.
+        let rows = [source("gcp", BOTH_BASES, 21).with("GB-1", &[202_609], BOTH_BASES)];
+        let (series, _) = told("COVERAGE", ["2026-12-28"; 2], &rows);
+        let of_gcp = |month: &str, state: &str| {
+            format!("billing_account=GB-1, months={month}, provider=gcp, {state}: 1")
+        };
+        let not_yet = "reason=not yet published, state=not_yet";
+        assert_eq!(
+            series,
+            [of_gcp("2026-09", "state=whole"), of_gcp("2026-12", not_yet),]
+        );
+
         // 222 had a row in November; 333 is named by no delivery.
         let both = [id("111"), id("222")];
         let payer = || {
