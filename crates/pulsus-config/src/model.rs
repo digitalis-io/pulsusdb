@@ -455,14 +455,14 @@ pub struct WriterConfig {
     /// `/v1development/profiles` reads, both as sent and once decompressed;
     /// a larger one is refused `413`. `0` turns the cap off.
     pub profile_max_body_bytes: ByteSize,
-    /// `PULSUS_COST_TENANT_PARTS` (issue #1043): how many parts of bills one
-    /// tenant may have under way at a time. Accepted range `1..=3`, so that
+    /// `PULSUS_DELIVERY_TENANT_PARTS` (issue #1146): how many parts of bills
+    /// and emissions one tenant may have under way at a time. Accepted range `1..=3`, so that
     /// one of the four that are read at a time is always another tenant's.
-    pub cost_tenant_parts: u32,
-    /// `PULSUS_COST_SPOOL_BYTES` (issue #1043): the disk space all parts of
-    /// bills under way may take. At least one part of the largest size more
+    pub delivery_tenant_parts: u32,
+    /// `PULSUS_DELIVERY_SPOOL_BYTES` (issue #1146): the disk space all parts
+    /// under way may take. At least one part of the largest size more
     /// than one tenant may have under way.
-    pub cost_spool_bytes: ByteSize,
+    pub delivery_spool_bytes: ByteSize,
     /// `PULSUS_LANDING_BATCH_MS` (issue #494 part 2, metrics from issue #913
     /// part 3a): how long a landing worker keeps adding queued blocks to the
     /// insert it is forming, from the moment it takes the batch's first block.
@@ -496,8 +496,8 @@ impl Default for WriterConfig {
             profile_landing_inserters: 4,
             profile_landing_max_rows: 1_048_576,
             profile_max_body_bytes: ByteSize(256 * 1024 * 1024),
-            cost_tenant_parts: 3,
-            cost_spool_bytes: ByteSize(8 * 1024 * 1024 * 1024),
+            delivery_tenant_parts: 3,
+            delivery_spool_bytes: ByteSize(8 * 1024 * 1024 * 1024),
             landing_batch_ms: 1_000,
         }
     }

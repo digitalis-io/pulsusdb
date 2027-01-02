@@ -778,7 +778,7 @@ async fn a_part_is_refused() {
     std::fs::remove_file(&in_the_way).expect("the file is removed");
     assert_eq!(folder.files(), 0);
     assert_eq!(
-        std::fs::read_dir("./spool/costql").map_or(0, |files| files.count()),
+        std::fs::read_dir("./spool/delivery").map_or(0, |files| files.count()),
         0
     );
 

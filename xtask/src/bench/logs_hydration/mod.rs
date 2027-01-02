@@ -161,6 +161,7 @@ pub async fn run(args: BenchArgs) -> anyhow::Result<()> {
         rollup_retention_days: Vec::new(),
         rollup_hot_days: Vec::new(),
         cost: None,
+        carbon: None,
     };
 
     // Frozen once, for the whole run — see `now_unix_ns`'s doc comment.

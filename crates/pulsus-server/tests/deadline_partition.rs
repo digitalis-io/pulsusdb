@@ -92,21 +92,33 @@ const PUSH_PATHS: &[&str] = &[
     "/api/profiles/v1/ingest",
 ];
 
-/// The cost paths with a deadline (issue #1043), which answer it as the
-/// PromQL paths do.
-const COST_PATHS: &[&str] = &[
-    "/api/v1/cost/sources",
-    "/api/v1/cost/sources/{source_id}/manifests/{mapping_version}",
-    "/api/v1/cost/sources/{source_id}/imports",
-    "/api/v1/cost/imports/{import_id}",
-    "/api/v1/cost/imports/{import_id}/commit",
-    "/api/v1/cost/imports/{import_id}/replay",
+/// The languages by which a source delivers (issues #1043, #1146): the name
+/// of each, what its paths begin with, and the file that mounts them.
+const DELIVERY_LANGUAGES: [(&str, &str, &str); 2] = [
+    ("CostQL", "/api/v1/cost", "costql_api/mod.rs"),
+    ("CarbonQL", "/api/v1/carbon", "carbonql_api.rs"),
 ];
 
-/// The one cost path without a request deadline: a part of a bill may take
-/// longer than that to arrive. It stands outside the deadline layer, whose
-/// class for it is therefore never asked.
-const COST_PATH_WITHOUT_DEADLINE: &str = "/api/v1/cost/imports/{import_id}/parts/{part}";
+/// The rest of each such path with a deadline, which answers it as the PromQL
+/// paths do.
+const DELIVERY_PATHS: [&str; 6] = [
+    "/sources",
+    "/sources/{source_id}/manifests/{mapping_version}",
+    "/sources/{source_id}/imports",
+    "/imports/{import_id}",
+    "/imports/{import_id}/commit",
+    "/imports/{import_id}/replay",
+];
+
+/// The one such path without a request deadline: a part may take longer than
+/// that to arrive. It stands outside the deadline layer, whose class for it
+/// is therefore never asked.
+const DELIVERY_PATH_WITHOUT_DEADLINE: &str = "/imports/{import_id}/parts/{part}";
+
+/// The paths `rest` of the language whose paths begin with `prefix`.
+fn of_language(prefix: &str, rest: &[&str]) -> BTreeSet<String> {
+    rest.iter().map(|rest| format!("{prefix}{rest}")).collect()
+}
 
 fn set(paths: &[&str]) -> BTreeSet<String> {
     paths.iter().map(|p| (*p).to_string()).collect()
@@ -157,31 +169,27 @@ fn the_push_paths_are_exactly_the_mounted_ingest_routes() {
     assert_eq!(ingest.len(), 12);
 }
 
-/// Issue #1043: the cost paths are exactly the mounted cost routes, and the
-/// router inside the deadline has those with one.
+/// Issue #1043: the paths of deliveries are exactly the mounted ones, and
+/// the router inside the deadline has those with one.
 #[test]
-fn the_cost_paths_are_exactly_the_mounted_cost_routes() {
-    let mut paths = set(COST_PATHS);
-    assert_eq!(
-        cost_routes("router"),
-        paths,
-        "the routes inside the deadline"
-    );
-    assert_eq!(
-        cost_routes("upload_router"),
-        set(&[COST_PATH_WITHOUT_DEADLINE])
-    );
-    paths.insert(COST_PATH_WITHOUT_DEADLINE.to_owned());
-    assert_eq!(mounted_of(Surface::CostApi), paths);
+fn the_delivery_paths_are_exactly_the_mounted_delivery_routes() {
+    for (language, prefix, file) in DELIVERY_LANGUAGES {
+        let inside = of_language(prefix, &DELIVERY_PATHS);
+        let outside = of_language(prefix, &[DELIVERY_PATH_WITHOUT_DEADLINE]);
+        assert_eq!(mounted_in(file, "router"), inside, "{language}");
+        assert_eq!(mounted_in(file, "upload_router"), outside, "{language}");
+        let mounted = mounted_of(Surface::DeliveryApi(language));
+        assert_eq!(mounted, &inside | &outside, "{language}");
+    }
 }
 
-/// The paths `costql_api`'s function `name` mounts, read from its source.
-fn cost_routes(name: &str) -> BTreeSet<String> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/costql_api/mod.rs");
-    let source = std::fs::read_to_string(path).expect("the cost API's source");
+/// The paths that the function `name` of `file` mounts, read from its source.
+fn mounted_in(file: &str, name: &str) -> BTreeSet<String> {
+    let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(path).expect("the source of the routes");
     let (_, body) = source
         .split_once(&format!("fn {name}("))
-        .unwrap_or_else(|| panic!("no function {name}"));
+        .unwrap_or_else(|| panic!("{file}: no function {name}"));
     let (body, _) = body.split_once("\n}\n").expect("the function's end");
     body.split('"')
         .filter(|text| text.starts_with("/api/"))
@@ -206,7 +214,7 @@ fn the_two_classes_partition_the_mounted_prefix_exactly_once() {
     let mut envelope = BTreeSet::new();
     let mut pushed = BTreeSet::new();
     for route in mounted_api_v1() {
-        if route.path == COST_PATH_WITHOUT_DEADLINE {
+        if route.path.ends_with(DELIVERY_PATH_WITHOUT_DEADLINE) {
             continue;
         } else if push.contains(route.path) {
             pushed.insert(route.path.to_string());
@@ -214,11 +222,17 @@ fn the_two_classes_partition_the_mounted_prefix_exactly_once() {
             envelope.insert(route.path.to_string());
         }
     }
-    assert_eq!(envelope, &set(ENVELOPE_PATHS) | &set(COST_PATHS));
+    let mut expected = set(ENVELOPE_PATHS);
+    for (_, prefix, _) in DELIVERY_LANGUAGES {
+        expected.extend(of_language(prefix, &DELIVERY_PATHS));
+    }
+    assert_eq!(envelope, expected);
     assert_eq!(pushed, set(&["/api/v1/write"]));
     assert!(envelope.is_disjoint(&pushed));
     let distinct: BTreeSet<&str> = mounted_api_v1().iter().map(|route| route.path).collect();
-    assert_eq!(envelope.len() + pushed.len() + 1, distinct.len());
+    // And one path without a deadline for each language.
+    let without = DELIVERY_LANGUAGES.len();
+    assert_eq!(envelope.len() + pushed.len() + without, distinct.len());
 }
 
 /// Issue #821 (#823, #824, #827, #825 and #828 add two each; #830 ten paths

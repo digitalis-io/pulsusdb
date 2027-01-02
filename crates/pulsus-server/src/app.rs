@@ -200,15 +200,12 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
         authed = authed.layer(auth);
     }
 
-    // Issue #1043: the cost routes, outside the login layer, which would
-    // answer a method they do not have `401` before `405`; each of their
+    // Issue #1043: the routes of deliveries, outside the login layer, which
+    // would answer a method they do not have `401` before `405`; each of their
     // handlers asks for the login itself. They come first so the merge keeps
     // the login in front of an unknown path.
     if modes::mounted(config).contains(&modes::Subsystem::Writer) {
-        authed = crate::costql_api::router()
-            .layer(middleware::timeout_layer(config))
-            .merge(crate::costql_api::upload_router(config))
-            .merge(authed);
+        authed = crate::delivery_api::router(config).merge(authed);
     }
 
     // Issue #990: on the deadline's answer, the refusals and the handlers'
@@ -1253,7 +1250,7 @@ mod tests {
             .collect();
         let expected: std::collections::BTreeSet<&str> =
             ROUTE_TEMPLATES.iter().copied().chain([UNMATCHED]).collect();
-        assert_eq!(expected.len(), 157);
+        assert_eq!(expected.len(), 164);
         assert_eq!(seen, expected, "{text}");
     }
 

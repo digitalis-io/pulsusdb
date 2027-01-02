@@ -158,7 +158,9 @@ fn every_replication_path_names_the_table_of_its_own_create() {
         if line.starts_with("--") && !line.starts_with("--@") {
             continue;
         }
-        let line = line.trim_start_matches("--@cost ");
+        let line = line
+            .trim_start_matches("--@cost ")
+            .trim_start_matches("--@carbon ");
         let bare = line.trim_start_matches("--@cluster ").trim_start();
         if let Some(rest) = bare.strip_prefix("CREATE TABLE IF NOT EXISTS {{db}}.") {
             // The name may itself carry a token (`log_metrics_{{...}}`),
@@ -186,7 +188,7 @@ fn every_replication_path_names_the_table_of_its_own_create() {
             checked += 1;
         }
     }
-    assert_eq!(checked, 45, "every replicated table's path was checked");
+    assert_eq!(checked, 53, "every replicated table's path was checked");
 }
 
 /// The splitter the script relies on: a statement ends at a line whose last
@@ -563,9 +565,13 @@ fn the_script_renders_exactly_what_this_crate_renders() {
                 rollup_retention_days: vec![31, 40, 50],
                 // The `60s` level's move age is its retention: it does not move.
                 rollup_hot_days: vec![3, 40, 9],
-                cost: Some(pulsus_schema::CostRetention {
+                cost: Some(pulsus_schema::DeliveryRetention {
                     months: 36,
                     revision_days: 180,
+                }),
+                carbon: Some(pulsus_schema::DeliveryRetention {
+                    months: 120,
+                    revision_days: 1,
                 }),
             },
         ),
@@ -674,12 +680,22 @@ fn the_script_renders_exactly_what_this_crate_renders() {
             "PULSUS_ROLLUP_COUNTER_BUCKETS",
             ctx.rollup_counter_buckets.to_string(),
         );
-        if let Some(cost) = ctx.cost {
-            cmd.env("PULSUS_COST_RETENTION_MONTHS", cost.months.to_string());
-            cmd.env(
+        for (retention, months, revision_days) in [
+            (
+                ctx.cost,
+                "PULSUS_COST_RETENTION_MONTHS",
                 "PULSUS_COST_REVISION_RETENTION_DAYS",
-                cost.revision_days.to_string(),
-            );
+            ),
+            (
+                ctx.carbon,
+                "PULSUS_CARBON_RETENTION_MONTHS",
+                "PULSUS_CARBON_REVISION_RETENTION_DAYS",
+            ),
+        ] {
+            if let Some(retention) = retention {
+                cmd.env(months, retention.months.to_string());
+                cmd.env(revision_days, retention.revision_days.to_string());
+            }
         }
         match &ctx.cluster {
             Some(name) => cmd.env("PULSUS_CLUSTER", name),
@@ -951,7 +967,9 @@ fn tables() -> Vec<Table> {
         if line.starts_with("--") && !line.starts_with("--@") {
             continue;
         }
-        let line = line.trim_start_matches("--@cost ");
+        let line = line
+            .trim_start_matches("--@cost ")
+            .trim_start_matches("--@carbon ");
         let wrapper = line.starts_with("--@cluster ");
         let bare = line.trim_start_matches("--@cluster ");
         if let Some(rest) = bare.strip_prefix("CREATE TABLE IF NOT EXISTS {{db}}.") {
@@ -1066,8 +1084,8 @@ fn the_wrapper_sentences_name_every_table_without_a_routing_sibling() {
     let no_wrapper = tables_without_a_wrapper();
     assert_eq!(
         no_wrapper.len(),
-        20,
-        "the label values, `service_edges`, sixteen cluster-wide ones and the \
+        27,
+        "the label values, `service_edges`, 23 cluster-wide ones and the \
          two rollup stages: {no_wrapper:?}"
     );
     let all = tables();
@@ -1479,6 +1497,7 @@ fn the_citing_clustering_passages_name_the_section_holding_the_list() {
         15 => "fifteen",
         19 => "nineteen",
         20 => "twenty",
+        27 => "twenty-seven",
         n => panic!("spell {n} out here before the count can be cited"),
     };
     let cites = |name: &str, line: &str, before: &str, after: &str| {
@@ -1789,6 +1808,13 @@ fn the_cluster_wide_replica_set_is_exactly_the_catalog_tables() {
     assert_eq!(
         names,
         vec![
+            "carbon_import_digests",
+            "carbon_import_parts",
+            "carbon_import_steps",
+            "carbon_imports",
+            "carbon_manifests",
+            "carbon_publications",
+            "carbon_sources",
             "cost_import_digests",
             "cost_import_parts",
             "cost_import_steps",
@@ -3229,8 +3255,16 @@ fn the_documented_expiry_table_names_every_table() {
                 name.replace("log_metrics_5s", "log_metrics_<res>")
             }
         })
-        // CostQL's tables are built with its two settings alone (issue #1043).
-        .chain(["cost_import_digests", "focus_rows_CostAndUsage"].map(str::to_owned))
+        // A language's tables are built with its two settings alone (issues
+        // #1043, #1146).
+        .chain(
+            [
+                "carbon_import_digests",
+                "cost_import_digests",
+                "focus_rows_CostAndUsage",
+            ]
+            .map(str::to_owned),
+        )
         .collect();
     want.sort();
     want.dedup();
@@ -5563,31 +5597,42 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
         ),
     ];
     cases.extend(two);
-    let months = "PULSUS_COST_RETENTION_MONTHS";
-    let revision_days = "PULSUS_COST_REVISION_RETENTION_DAYS";
-    for alone in [months, revision_days] {
-        cases.push(refusal_case(
-            42,
-            &[(alone, some("24"))],
-            Single,
-            format!("{months} and {revision_days} are set together or not at all"),
-        ));
-    }
-    for refused in ["0", "07", "1201", "24m"] {
-        cases.push(refusal_case(
-            43,
-            &[(months, some(refused)), (revision_days, some("0"))],
-            Single,
-            format!("{months} must be a whole number of months from 1 to 1200: {refused}"),
-        ));
-    }
-    for refused in ["0", "07", "36501", "-1"] {
-        cases.push(refusal_case(
-            44,
-            &[(months, some("24")), (revision_days, some(refused))],
-            Single,
-            format!("{revision_days} must be a whole number of days from 1 to 36500: {refused}"),
-        ));
+    for (months, revision_days) in [
+        (
+            "PULSUS_COST_RETENTION_MONTHS",
+            "PULSUS_COST_REVISION_RETENTION_DAYS",
+        ),
+        (
+            "PULSUS_CARBON_RETENTION_MONTHS",
+            "PULSUS_CARBON_REVISION_RETENTION_DAYS",
+        ),
+    ] {
+        for alone in [months, revision_days] {
+            cases.push(refusal_case(
+                42,
+                &[(alone, some("24"))],
+                Single,
+                format!("{months} and {revision_days} are set together or not at all"),
+            ));
+        }
+        for refused in ["0", "07", "1201", "24m"] {
+            cases.push(refusal_case(
+                43,
+                &[(months, some(refused)), (revision_days, some("0"))],
+                Single,
+                format!("{months} must be a whole number of months from 1 to 1200: {refused}"),
+            ));
+        }
+        for refused in ["0", "07", "36501", "-1"] {
+            cases.push(refusal_case(
+                44,
+                &[(months, some("24")), (revision_days, some(refused))],
+                Single,
+                format!(
+                    "{revision_days} must be a whole number of days from 1 to 36500: {refused}"
+                ),
+            ));
+        }
     }
 
     for (row, overrides, mode, want) in &cases {
@@ -5679,6 +5724,8 @@ fn a2_cases() -> Vec<RenderCase> {
                 ("PULSUS_ROLLUP_HOT_DAYS", "3,40,9"),
                 ("PULSUS_COST_RETENTION_MONTHS", "36"),
                 ("PULSUS_COST_REVISION_RETENTION_DAYS", "180"),
+                ("PULSUS_CARBON_RETENTION_MONTHS", "120"),
+                ("PULSUS_CARBON_REVISION_RETENTION_DAYS", "1"),
             ],
             Cluster,
         ),
@@ -5858,6 +5905,8 @@ fn the_variable_lists_are_every_variable_the_script_reads() {
         "PULSUS_TRACEQL_INDEXED_ATTRIBUTES",
         "PULSUS_COST_RETENTION_MONTHS",
         "PULSUS_COST_REVISION_RETENTION_DAYS",
+        "PULSUS_CARBON_RETENTION_MONTHS",
+        "PULSUS_CARBON_REVISION_RETENTION_DAYS",
     ];
     let connection_vars = [
         "CLICKHOUSE_SERVER",
@@ -5892,7 +5941,7 @@ fn the_variable_lists_are_every_variable_the_script_reads() {
             scanned.insert(name);
         }
     }
-    assert_eq!(scanned.len(), 33, "the scan found {scanned:?}");
+    assert_eq!(scanned.len(), 35, "the scan found {scanned:?}");
     let union: std::collections::BTreeSet<String> = union.into_iter().map(String::from).collect();
     assert_eq!(union, scanned, "the lists against the script");
 }
@@ -7126,6 +7175,50 @@ fn every_table_keeps_replaced_parts_sixty_seconds_and_flushes_what_it_merges_and
     }
 }
 
+/// The name of the table that `statement` creates, without its database.
+fn table_of(statement: &str) -> &str {
+    let table = statement.strip_prefix("CREATE TABLE IF NOT EXISTS pulsus.");
+    table.map_or("", |rest| {
+        rest.split(char::is_whitespace).next().unwrap_or_default()
+    })
+}
+
+/// The tables of the language `language`.
+fn tables_of_language(language: &str, mode: SchemaMode) -> Vec<&'static str> {
+    let (of_delivery, of_rows) = match language {
+        "cost" => (
+            [
+                "cost_sources",
+                "cost_manifests",
+                "cost_imports",
+                "cost_import_steps",
+                "cost_import_parts",
+                "cost_import_digests",
+                "cost_publications",
+            ],
+            ["focus_rows_CostAndUsage", "focus_rows_CostAndUsage_dist"],
+        ),
+        _ => (
+            [
+                "carbon_sources",
+                "carbon_manifests",
+                "carbon_imports",
+                "carbon_import_steps",
+                "carbon_import_parts",
+                "carbon_import_digests",
+                "carbon_publications",
+            ],
+            ["carbon_rows", "carbon_rows_dist"],
+        ),
+    };
+    let on_this = match mode {
+        SchemaMode::Single => 1,
+        SchemaMode::Cluster => 2,
+    };
+    let of_rows = of_rows.into_iter().take(on_this);
+    of_delivery.into_iter().chain(of_rows).collect()
+}
+
 /// The tables by which a source delivers stand in the file once (issue
 /// #1146). CostQL's are, byte for byte, what they were when it was alone with
 /// them, but for the names of two columns; no line is there without its
@@ -7136,13 +7229,15 @@ fn each_language_has_its_delivery_tables() {
         (
             SchemaMode::Single,
             include_str!("files/cost_delivery.single.sql"),
+            include_str!("files/carbon_tables.single.sql"),
         ),
         (
             SchemaMode::Cluster,
             include_str!("files/cost_delivery.cluster.sql"),
+            include_str!("files/carbon_tables.cluster.sql"),
         ),
     ];
-    for (mode, before) in before {
+    for (mode, before, documented) in before {
         let render = |settings: &[(&'static str, &'static str)]| {
             let mut vars = vec![("PULSUS_RETENTION_DAYS", "30")];
             vars.extend(settings);
@@ -7153,33 +7248,78 @@ fn each_language_has_its_delivery_tables() {
             let vars: std::collections::BTreeMap<&str, &str> = vars.into_iter().collect();
             rendered_statements(&ctx_from_vars(&vars, Some(mode)).expect("valid settings"))
         };
-        let statements = render(&[
+        let cost = [
             ("PULSUS_COST_RETENTION_MONTHS", "24"),
             ("PULSUS_COST_REVISION_RETENTION_DAYS", "90"),
-        ]);
-        let of_cost = |statement: &&String| {
-            let table = statement.strip_prefix("CREATE TABLE IF NOT EXISTS pulsus.");
-            table.is_some_and(|table| table.starts_with("cost_"))
-        };
-        let found: Vec<&str> = statements
-            .iter()
-            .filter(of_cost)
-            .map(|s| s.as_str())
-            .collect();
-        let expected = before
+        ];
+        let carbon = [
+            ("PULSUS_CARBON_RETENTION_MONTHS", "24"),
+            ("PULSUS_CARBON_REVISION_RETENTION_DAYS", "90"),
+        ];
+        let of_bills = before
             .replace("    account_scope Array", "    registered Array")
             .replace("    totals Map", "    summary Map");
-        assert_eq!(found.len(), 7, "{mode:?}");
-        assert_eq!(found.join("\n"), expected.trim_end(), "{mode:?}");
-        assert_eq!(render(&[]).iter().filter(of_cost).count(), 0, "{mode:?}");
+        let of_languages = ["cost_", "focus_rows_", "carbon_"];
+        for settings in [&[][..], &cost, &carbon, &[cost, carbon].concat()] {
+            let statements = render(settings);
+            let found: Vec<&str> = statements
+                .iter()
+                .filter(|statement| {
+                    of_languages
+                        .iter()
+                        .any(|prefix| table_of(statement).starts_with(prefix))
+                })
+                .map(String::as_str)
+                .collect();
+            let (has_cost, has_carbon) =
+                (settings.contains(&cost[0]), settings.contains(&carbon[0]));
+            let mut expected: Vec<&str> = Vec::new();
+            for (is_there, prefix) in [(has_cost, "cost"), (has_carbon, "carbon")] {
+                if is_there {
+                    expected.extend(tables_of_language(prefix, mode));
+                }
+            }
+            let mut names: Vec<&str> = found.iter().map(|statement| table_of(statement)).collect();
+            names.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(names, expected, "{mode:?}: {settings:?}");
+
+            if has_cost {
+                let of_cost: Vec<&str> = found
+                    .iter()
+                    .filter(|statement| table_of(statement).starts_with("cost_"))
+                    .copied()
+                    .collect();
+                assert_eq!(of_cost.join("\n"), of_bills.trim_end(), "{mode:?}");
+            }
+            if has_carbon {
+                // But for spaces, as the questions of CarbonQL expect them.
+                let words = |statement: &str| -> Vec<String> {
+                    statement.split_whitespace().map(str::to_owned).collect()
+                };
+                for expected in documented.split_inclusive(";\n") {
+                    let table = table_of(expected);
+                    let built = found.iter().find(|built| table_of(built) == table);
+                    let built = built.unwrap_or_else(|| panic!("{mode:?}: no {table}"));
+                    assert_eq!(words(built), words(expected), "{mode:?}: {table}");
+                }
+            }
+        }
     }
 
     let of_notes = pulsus_schema::delivery_lines_for_tests("note");
     let all: String = of_notes.join("\n");
     let tables = all.matches("CREATE TABLE IF NOT EXISTS {{db}}.note_");
     assert_eq!(tables.count(), 7);
-    for of_cost in ["cost", " dataset ", " billed_from ", " summary "] {
-        assert!(!all.contains(of_cost), "{of_cost:?} is a bill's alone");
+    for of_one in [
+        "cost",
+        "carbon",
+        " dataset ",
+        " billed_from ",
+        " summary ",
+        " bases ",
+    ] {
+        assert!(!all.contains(of_one), "{of_one:?} is one language's alone");
     }
 }
 
@@ -7303,7 +7443,7 @@ fn cost_tables_need_both_settings() {
 
     let clustered_with_policy = RenderCtx {
         storage_policy: Some("hot_cold".to_string()),
-        cost: Some(pulsus_schema::CostRetention {
+        cost: Some(pulsus_schema::DeliveryRetention {
             months: 24,
             revision_days: 90,
         }),

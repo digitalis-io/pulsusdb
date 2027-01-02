@@ -269,6 +269,9 @@ const README_WORD_DEFAULTS: &[(&str, &str)] = &[
     // Issue #1043: without them the schema has no cost table.
     ("initJob.costRetentionMonths", "unset"),
     ("initJob.costRevisionRetentionDays", "unset"),
+    // Issue #1146: nor a carbon table.
+    ("initJob.carbonRetentionMonths", "unset"),
+    ("initJob.carbonRevisionRetentionDays", "unset"),
 ];
 
 /// The chart README's "Values reference" table and `values.yaml`, both ways:
@@ -361,10 +364,10 @@ fn the_chart_readme_values_table_matches_values_yaml() {
     let roots: Vec<&str> = named.iter().map(|k| k.trim_end_matches(".*")).collect();
     let unnamed: Vec<&String> = leaves
         .iter()
-        .filter(|l| {
+        .filter(|leaf| {
             !roots
                 .iter()
-                .any(|r| *l == r || l.starts_with(&format!("{r}.")))
+                .any(|root| *leaf == root || leaf.starts_with(&format!("{root}.")))
         })
         .collect();
     assert!(
@@ -442,8 +445,8 @@ fn schema_accepts(
             }
             "type" => {
                 let types: Vec<&str> = match rule {
-                    V::String(t) => vec![t.as_str()],
-                    V::Sequence(ts) => ts.iter().filter_map(|t| t.as_str()).collect(),
+                    V::String(name) => vec![name.as_str()],
+                    V::Sequence(names) => names.iter().filter_map(|name| name.as_str()).collect(),
                     _ => panic!("type is a string or a list"),
                 };
                 types.iter().any(|kind| match *kind {
@@ -461,7 +464,7 @@ fn schema_accepts(
             "const" => rule == value,
             "minItems" => value
                 .as_sequence()
-                .is_none_or(|xs| xs.len() as u64 >= rule.as_u64().unwrap()),
+                .is_none_or(|items| items.len() as u64 >= rule.as_u64().unwrap()),
             "if" => {
                 !schema_accepts(root, rule, value)
                     || node.get("then").is_none_or(|t| schema_accepts(root, t, value))
@@ -478,8 +481,8 @@ fn schema_accepts(
                         Default::default();
                 }
                 let text = rule.as_str().unwrap();
-                COMPILED.with(|c| {
-                    c.borrow_mut()
+                COMPILED.with(|compiled| {
+                    compiled.borrow_mut()
                         .entry(text.to_string())
                         .or_insert_with(|| regex::Regex::new(text).expect("pattern"))
                         .is_match(given)
@@ -487,24 +490,24 @@ fn schema_accepts(
             }),
             "items" => value
                 .as_sequence()
-                .is_none_or(|xs| xs.iter().all(|x| schema_accepts(root, rule, x))),
-            "required" => value.as_mapping().is_none_or(|m| {
+                .is_none_or(|items| items.iter().all(|item| schema_accepts(root, rule, item))),
+            "required" => value.as_mapping().is_none_or(|mapping| {
                 rule.as_sequence()
                     .unwrap()
                     .iter()
-                    .all(|r| m.contains_key(r))
+                    .all(|required| mapping.contains_key(required))
             }),
-            "properties" => value.as_mapping().is_none_or(|m| {
-                m.iter().all(|(key, x)| match rule.get(key) {
-                    Some(p) => schema_accepts(root, p, x),
+            "properties" => value.as_mapping().is_none_or(|mapping| {
+                mapping.iter().all(|(key, member)| match rule.get(key) {
+                    Some(property) => schema_accepts(root, property, member),
                     None => true,
                 })
             }),
             "additionalProperties" => {
                 assert_eq!(rule.as_bool(), Some(false), "only a closed object is read");
-                value.as_mapping().is_none_or(|m| {
+                value.as_mapping().is_none_or(|mapping| {
                     let props = node.get("properties").and_then(|p| p.as_mapping());
-                    m.keys()
+                    mapping.keys()
                         .all(|key| props.is_some_and(|p| p.contains_key(key)))
                 })
             }
@@ -720,11 +723,11 @@ fn resolve<'a>(
     node: &'a serde_norway::Value,
 ) -> &'a serde_norway::Value {
     match node.get("$ref").and_then(|r| r.as_str()) {
-        Some(r) => get(
+        Some(reference) => get(
             root,
             &[
                 "definitions",
-                r.strip_prefix("#/definitions/").expect("local ref"),
+                reference.strip_prefix("#/definitions/").expect("local ref"),
             ],
         ),
         None => node,
@@ -781,9 +784,12 @@ fn the_chart_schema_accepts_no_value_the_binary_refuses() {
     for (path, _) in &leaves {
         let mut candidates = probes();
         candidates.extend(enumerated.iter().cloned());
-        let seed = [1i128, 0, 1000, 65536].into_iter().find(|x| {
-            schema_accepts(&schema, config_schema, &with_value(&values, path, &int(*x)))
-                && server_accepts(path, &int(*x))
+        let seed = [1i128, 0, 1000, 65536].into_iter().find(|number| {
+            schema_accepts(
+                &schema,
+                config_schema,
+                &with_value(&values, path, &int(*number)),
+            ) && server_accepts(path, &int(*number))
         });
         if let Some(seed) = seed {
             let (lo, hi) = integer_bounds(path, seed);
@@ -1012,8 +1018,8 @@ fn the_rendered_config_is_values_yaml_with_the_listed_rewrites() {
             "deploy/charts/pulsusdb/tests/golden/{golden}.yaml"
         ));
         let config_text = serde_norway::Deserializer::from_str(&text)
-            .map(|d| {
-                <serde_norway::Value as serde::Deserialize>::deserialize(d)
+            .map(|document| {
+                <serde_norway::Value as serde::Deserialize>::deserialize(document)
                     .expect("a YAML document")
             })
             .find(|document| {
@@ -1024,10 +1030,11 @@ fn the_rendered_config_is_values_yaml_with_the_listed_rewrites() {
                         .and_then(|n| n.as_str())
                         == Some("pulsusdb-config")
             })
-            .and_then(|d| {
-                d.get("data")
-                    .and_then(|x| x.get("config.yaml"))
-                    .and_then(|c| c.as_str())
+            .and_then(|document| {
+                document
+                    .get("data")
+                    .and_then(|data| data.get("config.yaml"))
+                    .and_then(|text| text.as_str())
                     .map(str::to_string)
             })
             .unwrap_or_else(|| panic!("{golden}.yaml renders no pulsusdb-config config.yaml"));
@@ -1044,10 +1051,10 @@ fn the_rendered_config_is_values_yaml_with_the_listed_rewrites() {
             .collect();
         let want: Vec<(String, Option<serde_norway::Value>)> = rewrites
             .iter()
-            .map(|(k, v)| {
+            .map(|(key, value)| {
                 (
-                    k.to_string(),
-                    Some(serde_norway::Value::String(v.to_string())),
+                    key.to_string(),
+                    Some(serde_norway::Value::String(value.to_string())),
                 )
             })
             .collect();
@@ -1532,9 +1539,10 @@ fn every_rolled_workload_carries_a_checksum_and_the_job_none() {
             let checksums = doc["spec"]["template"]["metadata"]
                 .get("annotations")
                 .and_then(|a| a.as_mapping())
-                .map(|a| {
-                    a.keys()
-                        .filter(|k| k.as_str().is_some_and(|k| k.starts_with("checksum/")))
+                .map(|annotations| {
+                    annotations
+                        .keys()
+                        .filter(|key| key.as_str().is_some_and(|key| key.starts_with("checksum/")))
                         .count()
                 })
                 .unwrap_or(0);
