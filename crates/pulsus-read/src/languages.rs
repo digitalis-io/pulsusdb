@@ -24,7 +24,7 @@ pub struct Language {
 }
 
 pub static LANGUAGES: &[Language] = &[Language {
-    prefix: "costql:",
+    prefix: pulsus_costql::query::registry::PREFIX,
     parameters: "cost_",
     member: "cost",
     compile: pulsus_costql::query::compile,
@@ -62,20 +62,24 @@ pub fn of(plan: &QueryPlan) -> Option<&'static Language> {
 /// neither empty nor a comment, as far as the name begins with a
 /// `parameters`.
 pub fn parameters(pairs: &[(String, String)], query: &str) -> Vec<(String, String)> {
+    let of_a_language = |name: &str| {
+        let mut languages = LANGUAGES.iter();
+        languages.any(|language| name.starts_with(language.parameters))
+    };
     let before = query.lines().map(str::trim).map_while(|line| match line {
         "" => Some(line),
         _ => line.strip_prefix('#'),
     });
     let of_lines = before
         .filter_map(|comment| comment.split_once('='))
-        .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()));
-    let of_a_language = |(name, _): &(String, String)| {
-        LANGUAGES
-            .iter()
-            .any(|language| name.starts_with(language.parameters))
-    };
-    let sent = pairs.iter().cloned().chain(of_lines);
-    sent.filter(of_a_language).collect()
+        .map(|(name, value)| (name.trim(), value.trim()));
+    pairs
+        .iter()
+        .map(|(name, value)| (&name[..], &value[..]))
+        .chain(of_lines)
+        .filter(|(name, _)| of_a_language(name))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
 }
 
 #[cfg(test)]

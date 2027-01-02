@@ -25,10 +25,25 @@ use render::Statement;
 
 use crate::errors::{CostError, UNKNOWN_TABLE};
 
-/// ClickHouse's names of two errors: of `max_rows_to_read`, and of a shard
-/// whose servers all lag or do not answer.
+/// ClickHouse's error of `max_rows_to_read`.
 const TOO_MANY_ROWS: i32 = 158;
-const ALL_REPLICAS_ARE_STALE: i32 = 369;
+
+/// ClickHouse's errors when a server of a shard lags, cannot be reached, or
+/// goes away during the read.
+const NOT_READABLE: [i32; 12] = [
+    32,  // ATTEMPT_TO_READ_AFTER_EOF
+    95,  // CANNOT_READ_FROM_SOCKET
+    96,  // CANNOT_WRITE_TO_SOCKET
+    198, // DNS_ERROR
+    209, // SOCKET_TIMEOUT
+    210, // NETWORK_ERROR
+    265, // NO_AVAILABLE_REPLICA
+    279, // ALL_CONNECTION_TRIES_FAILED
+    297, // SHARD_HAS_NO_CONNECTIONS
+    369, // ALL_REPLICAS_ARE_STALE
+    519, // NO_REMOTE_SHARD_AVAILABLE
+    904, // TOO_MANY_UNAVAILABLE_SHARDS
+];
 
 /// Where the bills are, and how much a query may take.
 #[derive(Debug, Clone)]
@@ -169,7 +184,7 @@ impl Compiled {
         match code {
             UNKNOWN_TABLE => Some(CostError::NotBuilt),
             TOO_MANY_ROWS => Some(CostError::TooManyRows(self.most_rows_read)),
-            ALL_REPLICAS_ARE_STALE => Some(CostError::NotReadable),
+            _ if NOT_READABLE.contains(&code) => Some(CostError::NotReadable),
             _ => None,
         }
     }
