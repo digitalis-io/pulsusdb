@@ -17,10 +17,12 @@ use pulsus_schema::{DeliveryRetention, RenderCtx, rendered_statements};
 use query_log_wait::settle_query_log;
 
 async fn client(database: &str) -> ChClient {
-    let port = std::env::var("PULSUS_TEST_CH_HTTP_PORT").ok();
     let config = ChConnConfig {
         server: std::env::var("PULSUS_TEST_CH_HOST").unwrap_or_else(|_| "localhost".to_owned()),
-        http_port: port.and_then(|port| port.parse().ok()).unwrap_or(19123),
+        http_port: std::env::var("PULSUS_TEST_CH_HTTP_PORT")
+            .ok()
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(19123),
         database: database.to_owned(),
         proto: ChProto::Http,
         pool_size: 2,
