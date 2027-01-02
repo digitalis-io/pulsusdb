@@ -166,7 +166,7 @@ prost = "0.14"
 bytes = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 snap = "1"
-zstd = "0.13"
+zstd = "0.14"
 # Plan amendment 3 (#8 code review): reads/caps the `/v1/logs` request body
 # inside the handler via `BodyExt::frame`, bypassing axum's `DefaultBodyLimit`
 # so the documented 64 MiB decompressed-size cap (not axum's 2 MiB default)
