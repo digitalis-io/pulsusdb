@@ -55,7 +55,7 @@ pub(crate) mod probe_alloc {
     // destructor, so the hook cannot re-enter the allocator.
     thread_local! {
         /// `-1` = disarmed; `>= 0` = allocations counted on this thread.
-        static N: Cell<i64> = const { Cell::new(-1) };
+        static COUNT: Cell<i64> = const { Cell::new(-1) };
         /// Bytes currently live inside the armed window.
         static LIVE: Cell<i64> = const { Cell::new(0) };
         /// High-water mark of `LIVE` — the quantity issue #312 bounds.
@@ -63,14 +63,14 @@ pub(crate) mod probe_alloc {
     }
 
     fn armed() -> bool {
-        N.try_with(|n| n.get() >= 0).unwrap_or(false)
+        COUNT.try_with(|count| count.get() >= 0).unwrap_or(false)
     }
 
     fn grew(size: i64) {
         if !armed() {
             return;
         }
-        let _ = N.try_with(|n| n.set(n.get() + 1));
+        let _ = COUNT.try_with(|count| count.set(count.get() + 1));
         let _ = LIVE.try_with(|cell| {
             let live = cell.get() + size;
             cell.set(live);
@@ -86,7 +86,7 @@ pub(crate) mod probe_alloc {
         if !armed() {
             return;
         }
-        let _ = LIVE.try_with(|l| l.set(l.get() - size));
+        let _ = LIVE.try_with(|live| live.set(live.get() - size));
     }
 
     #[derive(Debug)]
@@ -123,13 +123,13 @@ pub(crate) mod probe_alloc {
     /// blocks — a model of peak in exactly the sense
     /// `pulsus_read::logql::charge::alloc_block_bytes` is one.
     pub fn measure<T>(work: impl FnOnce() -> T) -> (T, u64, u64) {
-        LIVE.with(|l| l.set(0));
+        LIVE.with(|live| live.set(0));
         PEAK.with(|pk| pk.set(0));
-        N.with(|n| n.set(0));
+        COUNT.with(|count| count.set(0));
         let out = work();
-        let count = N.with(|n| {
-            let value = n.get();
-            n.set(-1);
+        let count = COUNT.with(|counter| {
+            let value = counter.get();
+            counter.set(-1);
             value
         });
         let peak = PEAK.with(|pk| pk.get());

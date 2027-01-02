@@ -686,7 +686,7 @@ fn the_script_renders_exactly_what_this_crate_renders() {
             None => cmd.env_remove("PULSUS_CLUSTER"),
         };
         match &ctx.storage_policy {
-            Some(p) => cmd.env("PULSUS_STORAGE_POLICY", p),
+            Some(policy) => cmd.env("PULSUS_STORAGE_POLICY", policy),
             None => cmd.env_remove("PULSUS_STORAGE_POLICY"),
         };
         for var in [
@@ -826,10 +826,10 @@ fn each_view_reads_its_landing_table_under_its_discriminator() {
             .unwrap_or_else(|| panic!("{mv}: SELECT ... FROM: {projection}"));
         let names: Vec<&str> = select
             .lines()
-            .map(|l| {
-                l.trim_end_matches(',')
+            .map(|line| {
+                line.trim_end_matches(',')
                     .rsplit_once(" AS ")
-                    .unwrap_or_else(|| panic!("{mv}: a column without AS: {l}"))
+                    .unwrap_or_else(|| panic!("{mv}: a column without AS: {line}"))
                     .1
             })
             .collect();
@@ -857,10 +857,10 @@ fn each_view_reads_its_landing_table_under_its_discriminator() {
         .expect("profile_adhoc_mv: SELECT ... FROM");
     let names: Vec<&str> = select
         .lines()
-        .map(|l| {
-            l.trim_end_matches(',')
+        .map(|line| {
+            line.trim_end_matches(',')
                 .rsplit_once(" AS ")
-                .unwrap_or_else(|| panic!("profile_adhoc_mv: a column without AS: {l}"))
+                .unwrap_or_else(|| panic!("profile_adhoc_mv: a column without AS: {line}"))
                 .1
         })
         .collect();
@@ -1820,8 +1820,8 @@ fn create_of(ctx: &RenderCtx, table: &str) -> String {
     let head = format!("CREATE TABLE IF NOT EXISTS pulsus.{table}");
     rendered_statements(ctx)
         .into_iter()
-        .find(|s| {
-            s.trim_start()
+        .find(|stmt| {
+            stmt.trim_start()
                 .strip_prefix(&head)
                 .is_some_and(|rest| rest.starts_with([' ', '\n']) && !rest.contains("Distributed("))
         })
@@ -2284,8 +2284,8 @@ fn the_log_tables_lead_with_the_tenant_in_both_forms() {
             let head = format!("CREATE TABLE IF NOT EXISTS pulsus.{table}");
             let creates: Vec<&String> = stmts
                 .iter()
-                .filter(|s| {
-                    s.trim_start()
+                .filter(|stmt| {
+                    stmt.trim_start()
                         .strip_prefix(&head)
                         .is_some_and(|rest| rest.starts_with([' ', '\n']))
                 })
@@ -2354,8 +2354,8 @@ fn the_trace_tables_lead_with_the_tenant_in_both_forms() {
             let head = format!("CREATE TABLE IF NOT EXISTS pulsus.{table}");
             let creates: Vec<&String> = stmts
                 .iter()
-                .filter(|s| {
-                    s.trim_start()
+                .filter(|stmt| {
+                    stmt.trim_start()
                         .strip_prefix(&head)
                         .is_some_and(|rest| rest.starts_with([' ', '\n']))
                 })
@@ -2380,8 +2380,8 @@ fn the_trace_tables_lead_with_the_tenant_in_both_forms() {
         }
         let jobs: Vec<&String> = stmts
             .iter()
-            .filter(|s| {
-                s.trim_start()
+            .filter(|stmt| {
+                stmt.trim_start()
                     .starts_with("CREATE MATERIALIZED VIEW pulsus.service_edges_mv")
             })
             .collect();
@@ -2472,8 +2472,8 @@ fn the_profile_tables_lead_with_the_tenant_in_both_forms() {
             let head = format!("CREATE TABLE IF NOT EXISTS pulsus.{table}");
             let creates: Vec<&String> = stmts
                 .iter()
-                .filter(|s| {
-                    s.trim_start()
+                .filter(|stmt| {
+                    stmt.trim_start()
                         .strip_prefix(&head)
                         .is_some_and(|rest| rest.starts_with([' ', '\n']))
                 })
@@ -3080,8 +3080,9 @@ fn every_table_expires_exactly_as_documented() {
                 .unwrap_or_else(|| panic!("{variant} {name}: no SETTINGS line"));
             let timeout = settings
                 .split(", ")
-                .find_map(|s| {
-                    s.trim_start_matches("SETTINGS ")
+                .find_map(|setting| {
+                    setting
+                        .trim_start_matches("SETTINGS ")
                         .strip_prefix("merge_with_ttl_timeout = ")
                 })
                 .map(|v| v.parse::<u32>().unwrap());
@@ -3095,7 +3096,9 @@ fn every_table_expires_exactly_as_documented() {
         got.sort();
         let mut want: Vec<(String, Option<String>, bool, Option<u32>)> = EXPIRY
             .iter()
-            .map(|(n, t, p, m)| (n.to_string(), t.map(str::to_string), *p, *m))
+            .map(|(name, ttl, parts, timeout)| {
+                (name.to_string(), ttl.map(str::to_string), *parts, *timeout)
+            })
             .collect();
         want.sort();
         assert_eq!(got, want, "{variant}: every table's expiry");
@@ -3255,8 +3258,8 @@ fn level_heads(stmts: &[String]) -> Vec<String> {
                     .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
             })
         })
-        .map(|s| {
-            s.lines()
+        .map(|stmt| {
+            stmt.lines()
                 .next()
                 .expect("a statement has a line")
                 .to_string()
@@ -3698,8 +3701,10 @@ fn the_default_levels_carry_their_switch_points() {
         let stmts = rendered_statements(&ctx);
         let tables: Vec<String> = level_heads(&stmts)
             .into_iter()
-            .filter(|h| {
-                h.starts_with("CREATE TABLE") && !h.contains("_dist") && !h.contains("_stage")
+            .filter(|head| {
+                head.starts_with("CREATE TABLE")
+                    && !head.contains("_dist")
+                    && !head.contains("_stage")
             })
             .collect();
         let want_tables: Vec<String> = want
@@ -5014,7 +5019,7 @@ fn script_and_crate_differ_in(
                 .then(|| format!("{vars:?} {mode:?}: both accept; the renders differ"))
         }
         (Some(2), Err(msg)) => match script_message(&err) {
-            Some(s) if s == msg => None,
+            Some(stderr) if stderr == msg => None,
             _ => Some(format!(
                 "{vars:?} {mode:?}: the script printed {err:?}, the crate {msg:?}"
             )),
@@ -5133,7 +5138,7 @@ fn refusal_case(
     (
         row,
         vars.iter()
-            .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+            .map(|(name, value)| (name.to_string(), value.map(str::to_string)))
             .collect(),
         mode,
         message.into(),
@@ -5146,7 +5151,7 @@ fn case_vars(overrides: &[(String, Option<String>)]) -> Vec<(String, String)> {
         std::collections::BTreeMap::from([("PULSUS_RETENTION_DAYS".to_string(), "30".to_string())]);
     for (name, value) in overrides {
         match value {
-            Some(v) => map.insert(name.clone(), v.clone()),
+            Some(value) => map.insert(name.clone(), value.clone()),
             None => map.remove(name),
         };
     }
@@ -5587,7 +5592,10 @@ fn the_script_and_the_crate_refuse_every_setting_the_same_way() {
 
     for (row, overrides, mode, want) in &cases {
         let vars = case_vars(overrides);
-        let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let vars: Vec<(&str, &str)> = vars
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
         let args = mode_args(Some(*mode));
         let (code, _, err) = script_clean(&vars, &args);
         assert_eq!(
@@ -5932,7 +5940,7 @@ fn templated(text: &str) -> String {
                 let name: String = chars.by_ref().take_while(|c| *c != '}').collect();
                 name
             }
-            Some(d) if d.is_ascii_digit() => chars.next().into_iter().collect(),
+            Some(digit) if digit.is_ascii_digit() => chars.next().into_iter().collect(),
             _ => {
                 let mut name = String::new();
                 while let Some(next_letter) = chars.peek() {
@@ -6104,7 +6112,7 @@ fn documented_refusals() -> Vec<(String, String)> {
 fn every_error_the_script_prints_is_documented_and_in_refusals() {
     let constant: Vec<(String, String)> = pulsus_schema::REFUSALS
         .iter()
-        .map(|(t, e)| (t.to_string(), e.to_string()))
+        .map(|(template, exit)| (template.to_string(), exit.to_string()))
         .collect();
     let mut seen = std::collections::BTreeSet::new();
     for (template, _) in &constant {
@@ -6379,7 +6387,7 @@ fn a7_cases() -> Vec<Vec<(String, Option<String>)>> {
     let set = |pairs: &[(&str, &str)]| -> Vec<(String, Option<String>)> {
         pairs
             .iter()
-            .map(|(k, v)| (k.to_string(), Some(v.to_string())))
+            .map(|(name, value)| (name.to_string(), Some(value.to_string())))
             .collect()
     };
     for value in scalar_values(1, 4_294_967_295) {
@@ -6607,8 +6615,10 @@ fn the_script_and_the_crate_agree_at_every_boundary() {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(case) = cases.get(i) else { break };
                     let vars = case_vars(case);
-                    let vars: Vec<(&str, &str)> =
-                        vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let vars: Vec<(&str, &str)> = vars
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect();
                     let map: std::collections::BTreeMap<&str, &str> =
                         vars.iter().copied().collect();
                     if ctx_from_vars(&map, Some(SchemaMode::Single)).is_ok() {
@@ -6701,7 +6711,10 @@ fn grammar_boundaries() -> Vec<(bool, String, Vec<String>)> {
         }
         rows.push((accepted, grammar.to_string(), values));
     }
-    let kinds: Vec<(bool, &str)> = rows.iter().map(|(a, g, _)| (*a, g.as_str())).collect();
+    let kinds: Vec<(bool, &str)> = rows
+        .iter()
+        .map(|(accepted, grammar, _)| (*accepted, grammar.as_str()))
+        .collect();
     assert_eq!(
         kinds,
         [
@@ -7033,10 +7046,10 @@ fn the_profile_landing_upload_columns_carry_defaults() {
         let stmts = rendered_statements(&ctx);
         let create = stmts
             .iter()
-            .find(|s| {
-                s.trim_start()
+            .find(|stmt| {
+                stmt.trim_start()
                     .starts_with("CREATE TABLE IF NOT EXISTS pulsus.profile_landing")
-                    && s.contains("received_ms Int64")
+                    && stmt.contains("received_ms Int64")
             })
             .unwrap_or_else(|| panic!("{what}: no profile_landing table"));
         let defaulted: Vec<(String, String)> = create
@@ -7055,7 +7068,7 @@ fn the_profile_landing_upload_columns_carry_defaults() {
             .collect();
         let want: Vec<(String, String)> = want
             .iter()
-            .map(|(n, d)| (n.to_string(), d.to_string()))
+            .map(|(name, default)| (name.to_string(), default.to_string()))
             .collect();
         assert_eq!(
             defaulted, want,
