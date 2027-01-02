@@ -719,6 +719,10 @@ pub enum ReadError {
     #[error("{}", .0.text())]
     Cost(#[from] pulsus_costql::errors::CostError),
 
+    /// What a language asked through PromQL refuses, answered as it says.
+    #[error("{0}")]
+    Language(#[from] pulsus_language::error::LanguageError),
+
     /// Issue M6-09: a metric query whose log range carries a pipeline
     /// stage beyond plain line filters (a parser, label filter,
     /// `line_format`, `label_format`, or `unwrap`). Executing the pipeline

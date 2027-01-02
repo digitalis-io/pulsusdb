@@ -2182,6 +2182,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulsus-language"
+version = "0.0.0"
+dependencies = [
+ "pulsus-model",
+ "pulsus-promql",
+ "pulsus-re2",
+]
+
+[[package]]
 name = "pulsus-logql"
 version = "0.0.0"
 dependencies = [
@@ -2278,6 +2287,7 @@ dependencies = [
  "pulsus-clickhouse",
  "pulsus-config",
  "pulsus-costql",
+ "pulsus-language",
  "pulsus-logql",
  "pulsus-meter",
  "pulsus-model",

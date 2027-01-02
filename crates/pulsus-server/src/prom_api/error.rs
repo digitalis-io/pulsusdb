@@ -326,6 +326,11 @@ fn read_error_parts(error: &ReadError) -> (StatusCode, &'static str, String) {
         ReadError::Contract(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal", error.to_string())
         }
+        // A language's refusal says how it is answered.
+        ReadError::Language(refused) => {
+            let code = refused.code;
+            (http_status(code.status()), code.error_type(), refused.to_string())
+        }
         // A cost query is refused as the cost routes refuse.
         ReadError::Cost(refused) => {
             let answer = refused.answer();

@@ -1,11 +1,15 @@
 //! A query of a language that is asked through PromQL, answered by the
 //! engine.
 
+use std::sync::Mutex;
+
 use pulsus_clickhouse::{ChError, ChRow};
 use pulsus_costql::coverage::ReportedRow;
 use pulsus_costql::errors::CostError;
-use pulsus_costql::query::render::Statement;
+use pulsus_costql::query::render::Statement as CostStatement;
 use pulsus_costql::query::{Asked, Asking};
+use pulsus_language::error::LanguageError;
+use pulsus_language::statement::Statement;
 use pulsus_model::Tenant;
 use pulsus_promql::Annotations;
 use pulsus_promql::parser::Expr;
@@ -22,7 +26,7 @@ use crate::logql::{ExactAnswer, QueryResult};
 
 /// A language's statement as it is sent.
 struct LinesRead {
-    statement: Statement,
+    statement: CostStatement,
     most_rows_read: u64,
 }
 
@@ -125,7 +129,7 @@ impl MetricsEngine {
     async fn read_language<Row: ChRow>(
         &self,
         asked: &Asked,
-        statement: Statement,
+        statement: CostStatement,
         each: impl FnMut(Row) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
         let sent = self.outgoing(LinesRead {
@@ -145,17 +149,76 @@ impl MetricsEngine {
     }
 }
 
+/// A language's statement, and what is particular to it.
+#[allow(dead_code)]
+pub(crate) struct Sent<'a> {
+    /// Its name in `explain`.
+    pub(crate) stage: &'static str,
+    pub(crate) statement: &'a Statement,
+    /// `None`: there is no limit of its own.
+    pub(crate) most_rows_read: Option<u64>,
+    /// What an error of ClickHouse means to the language, by its code;
+    /// `None` for one that every query is answered alike.
+    pub(crate) refusal: &'a (dyn Fn(i32) -> Option<LanguageError> + Sync),
+}
+
+/// The only way in which a language reads.
+#[allow(dead_code)]
+pub struct Reading<'a> {
+    engine: &'a MetricsEngine,
+    explain: Mutex<Option<&'a mut Trace>>,
+    budget: SampleBudget,
+}
+
+#[allow(dead_code)]
+impl<'a> Reading<'a> {
+    fn new(engine: &'a MetricsEngine, explain: Option<&'a mut Trace>) -> Reading<'a> {
+        Reading {
+            engine,
+            explain: Mutex::new(explain),
+            budget: SampleBudget::new(engine.limits().max_samples()),
+        }
+    }
+
+    /// Sends a statement and hands each row to `take`, which says how many
+    /// points of the answer it makes. An error of `take` ends the read. When
+    /// only an explain was asked nothing is sent, and the error says so.
+    pub(crate) async fn each<Row: ChRow>(
+        &self,
+        sent: Sent<'_>,
+        mut take: impl FnMut(Row) -> Result<u64, ReadError>,
+    ) -> Result<(), ReadError> {
+        let _ = (
+            sent.stage,
+            sent.statement,
+            sent.most_rows_read,
+            sent.refusal,
+        );
+        let _ = (&mut take, &self.explain);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use pulsus_model::Tenant;
+    use pulsus_language::error::Code;
     use pulsus_recent::promql::{PromqlStore, StoreConfig};
+
+    use super::*;
+    use crate::logql::TooBroadReason;
+    use crate::logql::explain::PlanExplain;
 
     use crate::metrics::compiled::{MemoryGate, MemoryMode};
     use crate::metrics::exec::read_settings_tests::engine;
     use crate::metrics::exec::{MetricQueryParams, plan_facts_of};
+    use crate::metrics::explain::STOPPED_ENTRY;
+    use crate::metrics::labels::LabelCache;
+    use crate::metrics::pass_failure_tests::{cache_config, stub_client};
     use crate::metrics::promql_recent::RecentRoute;
+    use crate::metrics::read_cache_stub_tests::metrics_config;
+    use crate::metrics::stub_server::{Mode, Reply, StubServer};
 
     /// T10: a cost query's points are kept nowhere and read from no memory.
     #[tokio::test]
@@ -191,6 +254,123 @@ mod tests {
             );
             let no_selector = matches!(front.memory, MemoryGate::NoSelector);
             assert_eq!(no_selector, is_cost, "{query}");
+        }
+    }
+
+    /// What a language in this test sends, in its order.
+    const THREE: [&str; 3] = ["first", "second", "third"];
+    const TOO_LATE: i32 = 159;
+
+    /// A language that sends three statements; `take` is given each row's
+    /// place.
+    async fn three(
+        reading: &Reading<'_>,
+        take: impl Fn(&str) -> Result<u64, ReadError>,
+    ) -> Result<(), ReadError> {
+        let too_late = |code| {
+            let refused = LanguageError::new(Code::SourceUnavailable, "too late");
+            (code == TOO_LATE).then_some(refused)
+        };
+        for stage in THREE {
+            let statement = Statement {
+                sql: format!("SELECT '{stage}' AS place"),
+                parameters: vec![("tenant".to_owned(), "t1".to_owned())],
+            };
+            let sent = Sent {
+                stage,
+                statement: &statement,
+                most_rows_read: None,
+                refusal: &too_late,
+            };
+            let each = |row: PlaceRow| take(&row.place);
+            reading.each(sent, each).await?;
+        }
+        Ok(())
+    }
+
+    #[derive(Debug, clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct PlaceRow {
+        place: String,
+    }
+
+    /// A-T4.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_language_of_three_statements() {
+        let row_of = |place: &str| Reply::Strings("place", vec![place.to_owned()]);
+        let answering = || Mode::Script(THREE.map(row_of).to_vec());
+        let engine_over = async |server: &StubServer| {
+            let cache = LabelCache::new(stub_client(&[server]).await, cache_config());
+            MetricsEngine::new(
+                stub_client(&[server]).await,
+                Arc::new(cache),
+                metrics_config(),
+            )
+        };
+        let stages_of = |explain: &PlanExplain| -> Vec<&str> {
+            explain.stages.iter().map(|stage| stage.name).collect()
+        };
+
+        let server = StubServer::start(answering());
+        let engine = engine_over(&server).await;
+        let mut trace = Trace::new();
+        let mut reading = Reading::new(&engine, Some(&mut trace));
+        reading.budget = SampleBudget::new(6);
+        let places = Mutex::new(Vec::new());
+        let take = |place: &str| {
+            places.lock().expect("no panic").push(place.to_owned());
+            Ok(2)
+        };
+        three(&reading, take).await.expect("three answers");
+        assert_eq!(reading.budget.used(), 6);
+        assert_eq!(*places.lock().expect("no panic"), THREE);
+        assert_eq!(stages_of(&trace.finish()), THREE);
+
+        // Only the first is known when nothing may be sent.
+        let server = StubServer::start(answering());
+        let engine = engine_over(&server).await.explain_only();
+        let mut trace = Trace::new();
+        let reading = Reading::new(&engine, Some(&mut trace));
+        let asked = three(&reading, |_| Ok(0)).await;
+        assert!(matches!(
+            asked,
+            Err(ReadError::Clickhouse(ChError::NotSent))
+        ));
+        let explain = trace.finish_unsent(false, true);
+        assert_eq!(stages_of(&explain), ["first"]);
+        assert_eq!(explain.undetermined, [STOPPED_ENTRY]);
+        assert!(engine.take_explain_only().lead);
+        assert_eq!(server.requests(), [""; 0]);
+
+        // Rows of 2 points, and no more than 3 allowed; an error of `take`.
+        let server = StubServer::start(answering());
+        let engine = engine_over(&server).await;
+        let mut reading = Reading::new(&engine, None);
+        reading.budget = SampleBudget::new(3);
+        let asked = three(&reading, |_| Ok(2)).await;
+        let is_too_many = matches!(
+            asked,
+            Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                cap: 3
+            }))
+        );
+        assert!(is_too_many, "{asked:?}");
+        assert_eq!(server.requests().len(), 2);
+
+        let server = StubServer::start(answering());
+        let engine = engine_over(&server).await;
+        let refused = || LanguageError::new(Code::NumericOverflow, "too much");
+        let reading = Reading::new(&engine, None);
+        let asked = three(&reading, |_| Err(refused().into())).await;
+        assert!(matches!(asked, Err(ReadError::Language(found)) if found == refused()));
+        assert_eq!(server.requests().len(), 1);
+
+        // An error of the server that means something to the language.
+        for (code, is_refusal) in [(TOO_LATE, true), (60, false)] {
+            let server = StubServer::start(Mode::Code(code));
+            let engine = engine_over(&server).await;
+            let asked = three(&Reading::new(&engine, None), |_| Ok(0)).await;
+            let found = matches!(asked, Err(ReadError::Language(_)));
+            assert_eq!(found, is_refusal, "{code}: {asked:?}");
         }
     }
 }
