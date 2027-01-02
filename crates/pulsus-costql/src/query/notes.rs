@@ -119,26 +119,32 @@ pub fn notes(
     found: &[Found<'_>],
     all: Option<Limits>,
 ) -> Notes {
-    let mut windows = BTreeSet::new();
-    let mut unknown = Vec::new();
+    // The windows are those of the series that are shown, or else of the
+    // whole scope.
+    let shown = found.iter().filter(|series| series.has_points);
+    let mut shown: BTreeSet<Limits> = shown.map(|series| series.limits).collect();
+    if shown.is_empty() {
+        shown.extend(all);
+    }
     let mut at_limits: BTreeMap<Limits, AtLimits> = BTreeMap::new();
+    let mut windows = BTreeSet::new();
+    for limits in shown {
+        let mut of_these = at_windows(grid, limits);
+        windows.append(&mut of_these.shortened);
+        at_limits.insert(limits, of_these);
+    }
+    let mut unknown = Vec::new();
     let nothing = all.filter(|_| found.is_empty()).map(|limits| Found {
         labels: BTreeMap::new(),
         limits,
         first_lacking: None,
-        has_points: true,
+        has_points: false,
     });
     for series in found.iter().chain(&nothing) {
         let limits = series.limits;
-        let AtLimits {
-            shortened,
-            unreported,
-        } = at_limits
+        let AtLimits { unreported, .. } = at_limits
             .entry(limits)
             .or_insert_with(|| at_windows(grid, limits));
-        if series.has_points {
-            windows.append(shortened);
-        }
         let lacking = series.first_lacking.map(Millisecond);
         let lacking = lacking.map(|time| (time, Reason::BasisUnavailable));
         let reasons = unreported.iter().copied().chain(lacking);

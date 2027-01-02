@@ -1,4 +1,4 @@
-SELECT labels, [(toUInt64(0), if(missing = 0, toString(total), NULL))] AS points
+SELECT labels, if(missing = 0, [(toUInt64(0), assumeNotNull(toString(total)))], []) AS points, if(missing > 0, toUInt64(0), NULL) AS first_lacking
 FROM (SELECT [ifNull(BillingCurrency, ''), ifNull(BillingCurrency, ''), transform((toUnixTimestamp(BillingPeriodStart), toUnixTimestamp(assumeNotNull(BillingPeriodEnd))), {periods:Array(Tuple(UInt32, UInt32))}, {months:Array(String)}, '')] AS labels, sum(toDecimal256(BilledCost, 12)) AS total, countIf(isNull(BilledCost)) AS missing
       FROM pulsus.focus_rows_CostAndUsage
       WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN (SELECT source_id, arrayJoin(newest_batches) AS batch_id

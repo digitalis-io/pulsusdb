@@ -737,7 +737,7 @@ async fn a_report_reads_its_own_bills() {
     let servers: Vec<Server> = ports
         .iter()
         .zip(cluster.nodes())
-        .map(|(port, node)| cluster.spawn(*port, node))
+        .map(|(port, node)| cluster.spawn_at(*port, &node.address(), &[("PULSUS_MODE", "all")]))
         .collect();
     let reports = reports(&cluster, &clients, "").into_iter();
     let reports: Vec<_> = reports.zip(ports).collect();

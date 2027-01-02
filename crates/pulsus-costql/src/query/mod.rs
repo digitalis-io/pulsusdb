@@ -25,7 +25,6 @@ pub(crate) mod testing;
 use std::collections::BTreeSet;
 
 use bills::{BillRow, Picked, Range};
-use grid::Window;
 use notes::{Found, Notes};
 use pulsus_catalogue::claim::CatalogueTables;
 use pulsus_delivery::errors::UNKNOWN_TABLE;
@@ -154,8 +153,9 @@ pub struct Compiled {
 struct TakenSeries {
     labels: Vec<String>,
     limits: Limits,
-    /// Those whose windows are reported; `None`: a line lacks the amount.
-    points: Vec<(u64, Option<i128>)>,
+    points: Vec<(u64, i128)>,
+    /// The first window in which a line lacks the amount.
+    first_lacking: Option<u64>,
 }
 
 /// A series of an answer: its labels by name, in their order, and its points, each a time in
@@ -260,6 +260,8 @@ impl Asked {
                     until: last.min(latest.unwrap_or_default()),
                     starts: figures.side(Side::Start, first, last),
                     cutoffs: figures.side(Side::Cutoff, first, last),
+                    windows_from: figures.each(|limits| question.grid.reported(*limits).0),
+                    windows_until: figures.each(|limits| question.grid.reported(*limits).1),
                 };
                 render::costs(question, &self.asking(), &reported)
             });
@@ -328,13 +330,15 @@ impl Compiled {
         self.statement.as_ref()
     }
 
-    /// Takes a row of the statement: a series' labels, and its points as the
-    /// numbers of their windows and their amounts, `None` where a line lacks
-    /// it. Says how many points of the answer it makes.
+    /// Takes a row of the statement: a series' labels, its points as the
+    /// numbers of their windows and their amounts, and the first window in
+    /// which a line lacks the amount. Says how many points of the answer it
+    /// makes.
     pub fn take(
         &mut self,
         labels: Vec<String>,
-        points: Vec<(u64, Option<String>)>,
+        points: Vec<(u64, String)>,
+        first_lacking: Option<u64>,
     ) -> Result<u64, CostError> {
         if self.taken.len() as u64 >= self.most_series {
             return Err(CostError::TooManySeries(self.most_series));
@@ -344,26 +348,18 @@ impl Compiled {
             Some(_) => Limits::NONE,
             None => self.in_scope.of_series(&labels).unwrap_or(Limits::NONE),
         };
-        let grid = &self.question.grid;
-        let is_reported = |number: u64| {
-            let number = i64::try_from(number).unwrap_or(i64::MAX);
-            !matches!(grid.window(number, limits), Window::Unreported(_))
-        };
         let points = points
             .into_iter()
-            .filter(|(number, _)| is_reported(*number))
-            .map(|(number, amount)| match amount {
-                Some(amount) => money::units(&amount).map(|units| (number, Some(units))),
-                None => Some((number, None)),
-            })
+            .map(|(number, amount)| Some((number, money::units(&amount)?)))
             .collect::<Option<Vec<_>>>()
             .ok_or(CostError::Overflow)?;
-        let with_amount = points.iter().filter(|(_, units)| units.is_some()).count();
-        let count = (with_amount as u64).saturating_mul(grid.stamps.of_each_window());
+        let of_each = self.question.grid.stamps.of_each_window();
+        let count = (points.len() as u64).saturating_mul(of_each);
         self.taken.push(TakenSeries {
             labels,
             limits,
             points,
+            first_lacking,
         });
         Ok(count)
     }
@@ -434,6 +430,7 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
         labels,
         limits,
         mut points,
+        first_lacking,
     } = taken;
     let of_lines = || question.labels.iter().zip(&labels);
     let currency = of_lines()
@@ -441,11 +438,10 @@ fn answered(question: &Question, taken: TakenSeries) -> Answered {
         .map_or("", |(_, value)| value);
     let stamps = &question.grid.stamps;
     points.sort_unstable_by_key(|(number, _)| *number);
-    let lacking = points.iter().find(|(_, units)| units.is_none());
-    let first_lacking = lacking.and_then(|(number, _)| stamps.of_window(*number).next());
+    let first_lacking = first_lacking.and_then(|number| stamps.of_window(number).next());
     let amounts = points
         .iter()
-        .filter_map(|(number, units)| Some((number, money::print((*units)?, currency))))
+        .map(|(number, units)| (number, money::print(*units, currency)))
         .flat_map(|(number, amount)| {
             let times = stamps.of_window(*number);
             times.map(move |time| (time, amount.clone()))
@@ -507,15 +503,13 @@ mod tests {
         points: &[(u64, &str)],
     ) -> Result<u64, String> {
         let labels = labels.iter().map(|value| (*value).to_owned()).collect();
-        let points = points
-            .iter()
-            .map(|(number, amount)| {
-                let amount = (*amount != "null").then(|| (*amount).to_owned());
-                (*number, amount)
-            })
-            .collect();
+        let (lacking, with_amount): (Vec<_>, Vec<_>) =
+            points.iter().partition(|(_, amount)| *amount == "null");
+        let first_lacking = lacking.iter().map(|(number, _)| *number).min();
+        let with_amount = with_amount.into_iter();
+        let points = with_amount.map(|(number, amount)| (number, amount.to_owned()));
         compiled
-            .take(labels, points)
+            .take(labels, points.collect(), first_lacking)
             .map_err(|refused| refused.text())
     }
 
@@ -669,14 +663,13 @@ mod tests {
         let by_account = "sum by (billing_account) (sum_over_time(costql:list[1d]))";
         let ask = |times: Times, rows: &[ReportedRow]| ready(asked(by_account, times, 9), rows);
         // 1 to 5 December; A is complete to the 2nd, 08:00. A null in a whole
-        // window, in a shortened one, and where the window is not reported,
-        // which is the reason then.
+        // window, and in a shortened one.
         let chart = Times::chart(DECEMBER, DECEMBER + 4 * DAY, DAY);
         let mut of_four = ask(chart, &four_sources());
         assert!(of_four.statement().is_some());
-        let of_a = [(0, "24"), (1, "1"), (2, "null"), (3, "null")];
+        let of_a = [(0, "24"), (1, "1"), (2, "null")];
         assert_eq!(take(&mut of_four, &["A", "GBP", "GBP"], &of_a), Ok(2));
-        let of_b = [(1, "1"), (2, "null")];
+        let of_b = [(1, "1")];
         assert_eq!(take(&mut of_four, &["B", "GBP", "GBP"], &of_b), Ok(1));
         let of_c = [(4, "null")];
         assert_eq!(take(&mut of_four, &["C", "USD", "USD"], &of_c), Ok(0));
@@ -890,6 +883,34 @@ mod tests {
         let bill_of_october = [bill("gcp-main", "A", OF_GOOGLE[0])];
         let too_early = of_bills(by_account, november, two_sources(), bill_of_october.into());
         assert!(too_early.statement().is_none());
+    }
+
+    /// The windows are then those of the whole scope, whether no line was
+    /// found or none with the amount.
+    #[test]
+    fn an_answer_without_a_point() {
+        let by_account = "sum by (billing_account) (sum_over_time(costql:list[84h]))";
+        let noon = Times::instant(DECEMBER + 2 * DAY + DAY / 2);
+        let of_a = [complete("x", "A", "P", [day(1, 0), day(32, 8)])];
+        let windows = r#""windows":[{"t":1796299200,"from":"2026-11-30T00:00:00Z","until":"2026-12-02T08:00:00Z"}]"#;
+        let without_rows = ready(asked(by_account, noon, 9), &of_a).answer(None);
+        assert!(
+            without_rows.facts.contains(windows),
+            "{}",
+            without_rows.facts
+        );
+        assert_eq!(unknown(&without_rows), []);
+
+        let mut lacking = ready(asked(by_account, noon, 9), &of_a);
+        assert_eq!(
+            take(&mut lacking, &["A", "GBP", "GBP"], &[(0, "null")]),
+            Ok(0)
+        );
+        let lacking = lacking.answer(None);
+        assert_eq!(lacking.series, []);
+        assert!(lacking.facts.contains(windows), "{}", lacking.facts);
+        let entry = ("A".to_owned(), 33, "basis_unavailable".to_owned());
+        assert_eq!(unknown(&lacking), [entry]);
     }
 
     /// What speaks of single series is that of the series that stay.

@@ -253,7 +253,8 @@ async fn limits_and_refusals() {
     let parameters = "tenant = t1\ndataset = CostAndUsage\nepoch = 4\n\
                       from = 2026-11-01 00:00:00\nuntil = 2026-12-01 00:00:00\n\
                       first_end = 1796083200000\nstep = 1\nlast = 0\n\
-                      range = 2592000000\nseries_limit = 10001";
+                      range = 2592000000\nreported_from_other = 0\n\
+                      reported_until_other = 1\nseries_limit = 10001";
     let of_sources = format!("tenant = t1\ndataset = CostAndUsage\ndatabase = {database}");
     let of_sources =
         json!({"name": "cost_sources", "sql": sources_reported(&database), "note": of_sources});
@@ -880,6 +881,36 @@ fn asked_of_four_sources() -> Vec<Asked> {
             &[MAIN_TO, TWO_TO],
             &[late("", "GBP", "billed", third)],
         ),
+        // Windows that overlap: of A's the first holds the charge without a
+        // list cost and the second does not; B's all end after its cutoff.
+        Asked {
+            basis: "list",
+            ..asked(
+                &format!("sum by (billing_account) (sum_over_time(costql:list{GOOGLE}[11h]))"),
+                by_hour,
+                vec![(account_a, "GBP", vec![(second + 8 * HOUR, "13.20")])],
+                vec![(account_a, "GBP", vec![(second + 8 * HOUR, "92.40")])],
+                said(
+                    &[
+                        MAIN_TO,
+                        TWO_TO,
+                        "no list cost on some charges: 1 series lacks points, the first at \
+                         2026-12-02T07:00:00Z",
+                    ],
+                    &[MAIN, TWO],
+                    &[],
+                    &[
+                        lacks(
+                            &metric(account_a, "GBP", "list"),
+                            second + 7 * HOUR,
+                            "basis_unavailable",
+                        ),
+                        late(account_a, "GBP", "list", second + 9 * HOUR),
+                        late(account_b, "GBP", "list", second + 7 * HOUR),
+                    ],
+                ),
+            )
+        },
         // At the limits of one source.
         asked(
             &of_a("1h"),

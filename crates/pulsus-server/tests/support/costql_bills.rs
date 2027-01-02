@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 
 use super::costql::bill_lines::{BillLines, DECEMBER, NOVEMBER};
 use super::costql::{
-    Reply, Server, call, delivery, import_of, manifest, source, texts, view, with, with_active,
+    Reply, Server, delivery, import_of, manifest, send, source, streamed, texts, view, with,
+    with_active,
 };
 
 pub const DATASET: &str = "CostAndUsage";
@@ -340,7 +341,8 @@ impl Reports<'_> {
 fn invoiced(port: u16, tenant: &str, [from, until]: Range) -> String {
     let query = format!("sum(sum_over_time(costql:invoice%5B{}s%5D))", until - from);
     let path = format!("/api/v1/query?query={query}&time={until}");
-    let reply = call(port, "GET", &path, &[("x-scope-orgid", tenant)], "");
+    let sent = send(port, "GET", &path, &[("x-scope-orgid", tenant)], "");
+    let reply = streamed(sent);
     assert_eq!(reply.status, 200, "{}", reply.body);
     let shown: Value = serde_json::from_str(&reply.body).expect("a JSON answer");
     let series = shown["data"]["result"].as_array().expect("the series");
