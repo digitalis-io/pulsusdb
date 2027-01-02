@@ -49,6 +49,8 @@ const TIMEOUT_EXCEEDED: i32 = 159;
 #[derive(Debug, Clone)]
 pub struct CatalogueTables {
     pub database: String,
+    /// What the names of its tables begin with, before a `_`.
+    pub language: &'static str,
     /// The cluster whose every server holds a copy; `None` on a single node.
     pub cluster: Option<String>,
     /// The write quorum the inserts are sent with; 0 for none.
@@ -58,6 +60,11 @@ pub struct CatalogueTables {
 }
 
 impl CatalogueTables {
+    /// The whole name of its table `name`.
+    pub fn table(&self, _: &str) -> String {
+        String::new()
+    }
+
     /// `table` as every server holds it.
     fn on_all_servers(&self, table: &str) -> String {
         let database = &self.database;

@@ -267,6 +267,7 @@ async fn a_key_has_one_row_for_good() {
     let client = client(&database).await;
     let tables = CatalogueTables {
         database: database.name().to_owned(),
+        language: "cost",
         cluster: None,
         insert_quorum: 0,
         log_comment: None,

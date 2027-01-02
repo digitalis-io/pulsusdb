@@ -161,6 +161,7 @@ impl Rows {
 pub fn tables() -> CatalogueTables {
     CatalogueTables {
         database: "pulsus".to_owned(),
+        language: "cost",
         cluster: None,
         insert_quorum: 0,
         log_comment: None,

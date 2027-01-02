@@ -126,6 +126,7 @@ pub(super) async fn storage(state: &AppState) -> Result<Storage, CostError> {
         client,
         tables: CatalogueTables {
             database: config.clickhouse.database.clone(),
+            language: "cost",
             cluster: config.cluster.clone(),
             insert_quorum: config.clickhouse.insert_quorum,
             log_comment: request_id::current(),

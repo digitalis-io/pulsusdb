@@ -104,6 +104,13 @@ pub fn rendered(ctx: &RenderCtx) -> String {
     text
 }
 
+/// The lines of the tables of deliveries as `language` would have them, each
+/// under its marker, as if there were no other.
+#[doc(hidden)]
+pub fn delivery_lines_for_tests(_: &str) -> Vec<String> {
+    Vec::new()
+}
+
 /// `schema/schema.sql` with its level block expanded for `levels` (issue
 /// #18), before any other step: what a test reads to see the level tables
 /// under their names. The switch points and the counter bucket count are

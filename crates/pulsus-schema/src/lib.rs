@@ -29,8 +29,8 @@ pub use render::{
     rollup_suffix, validate_tiering,
 };
 pub use sql::{
-    SCHEMA_SH, SCHEMA_SQL, expand_levels_for_tests, mv_projection, rendered, rendered_statements,
-    table_column_names,
+    SCHEMA_SH, SCHEMA_SQL, delivery_lines_for_tests, expand_levels_for_tests, mv_projection,
+    rendered, rendered_statements, table_column_names,
 };
 pub use vars::{
     MAX_LEVELS, REFUSALS, SCHEMA_VARS, SCRIPT_CONNECTION_VARS, SchemaMode, ctx_from_vars,

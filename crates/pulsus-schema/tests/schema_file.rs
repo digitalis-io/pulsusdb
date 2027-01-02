@@ -7113,6 +7113,63 @@ fn every_table_keeps_replaced_parts_sixty_seconds_and_flushes_what_it_merges_and
     }
 }
 
+/// The tables by which a source delivers stand in the file once (issue
+/// #1146). CostQL's are, byte for byte, what they were when it was alone with
+/// them, but for the names of two columns; no line is there without its
+/// settings; and a line of one language is in no other's.
+#[test]
+fn each_language_has_its_delivery_tables() {
+    let before = [
+        (
+            SchemaMode::Single,
+            include_str!("files/cost_delivery.single.sql"),
+        ),
+        (
+            SchemaMode::Cluster,
+            include_str!("files/cost_delivery.cluster.sql"),
+        ),
+    ];
+    for (mode, before) in before {
+        let render = |settings: &[(&'static str, &'static str)]| {
+            let mut vars = vec![("PULSUS_RETENTION_DAYS", "30")];
+            vars.extend(settings);
+            if mode == SchemaMode::Cluster {
+                vars.push(("PULSUS_CLUSTER", "prod"));
+            }
+            assert_eq!(script_and_crate_differ(&vars, Some(mode)), None);
+            let vars: std::collections::BTreeMap<&str, &str> = vars.into_iter().collect();
+            rendered_statements(&ctx_from_vars(&vars, Some(mode)).expect("valid settings"))
+        };
+        let statements = render(&[
+            ("PULSUS_COST_RETENTION_MONTHS", "24"),
+            ("PULSUS_COST_REVISION_RETENTION_DAYS", "90"),
+        ]);
+        let of_cost = |statement: &&String| {
+            let table = statement.strip_prefix("CREATE TABLE IF NOT EXISTS pulsus.");
+            table.is_some_and(|table| table.starts_with("cost_"))
+        };
+        let found: Vec<&str> = statements
+            .iter()
+            .filter(of_cost)
+            .map(|s| s.as_str())
+            .collect();
+        let expected = before
+            .replace("    account_scope Array", "    registered Array")
+            .replace("    totals Map", "    summary Map");
+        assert_eq!(found.len(), 7, "{mode:?}");
+        assert_eq!(found.join("\n"), expected.trim_end(), "{mode:?}");
+        assert_eq!(render(&[]).iter().filter(of_cost).count(), 0, "{mode:?}");
+    }
+
+    let of_notes = pulsus_schema::delivery_lines_for_tests("note");
+    let all: String = of_notes.join("\n");
+    let tables = all.matches("CREATE TABLE IF NOT EXISTS {{db}}.note_");
+    assert_eq!(tables.count(), 7);
+    for of_cost in ["cost", " dataset ", " billed_from ", " summary "] {
+        assert!(!all.contains(of_cost), "{of_cost:?} is a bill's alone");
+    }
+}
+
 /// **T8 (issue #1043): CostQL's two tables are built when both of its
 /// settings are given, and nothing of them is when neither is.** The script
 /// and the crate alike, on a single node and on a cluster.
