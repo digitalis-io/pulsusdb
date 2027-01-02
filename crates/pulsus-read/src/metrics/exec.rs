@@ -88,14 +88,6 @@ fn sql_literals(fps: &[Fingerprint]) -> Vec<FpLiteral> {
     fps.iter().copied().map(Fingerprint::sql_literal).collect()
 }
 
-/// The IDs of a list, in its order, and its labels by ID: moved, not copied.
-fn by_id(
-    pairs: Vec<(Fingerprint, LabelSet)>,
-) -> (Vec<Fingerprint>, HashMap<Fingerprint, LabelSet>) {
-    let ids = pairs.iter().map(|(id, _)| *id).collect();
-    (ids, pairs.into_iter().collect())
-}
-
 /// Owned table configuration a [`MetricsEngine`] plans every query
 /// against — mirrors [`crate::logql::EngineConfig`]'s "owned `String`s, no
 /// borrowed lifetime on the engine itself" shape.
@@ -841,6 +833,14 @@ pub enum ReadMix {
     Mixed,
     /// No read is routed.
     Unrouted,
+}
+
+/// The IDs of a list, in its order, and its labels by ID: moved, not copied.
+fn by_id(
+    pairs: Vec<(Fingerprint, LabelSet)>,
+) -> (Vec<Fingerprint>, HashMap<Fingerprint, LabelSet>) {
+    let ids = pairs.iter().map(|(id, _)| *id).collect();
+    (ids, pairs.into_iter().collect())
 }
 
 impl MetricsEngine {
