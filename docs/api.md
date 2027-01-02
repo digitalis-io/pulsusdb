@@ -3084,7 +3084,7 @@ Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, a
 |---|---|
 | Earlier than the month's published one, or under a mapping version below the source's newest | `409`, `quarantined`, `stale_sequence` |
 | As late as the published one, under another ID | `409`, `quarantined`, `sequence_conflict`. Where the sender's program has changed, raise `mapping_version` |
-| A delivery ID the source holds, with the same account, month, sequence and `content_hash` | `200`, the import as it stands |
+| A delivery ID the source holds, with the same account, month, sequence, text of `method_version` and `content_hash` | `200`, the import as it stands |
 | The same ID with any of them changed | `409`, `import_id` `null`, `sequence_conflict` |
 | After `failed` with `checks` | send the mended rows under a new ID. `cloud_time` stays |
 
@@ -3092,6 +3092,7 @@ Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, a
 - A month without emissions is a delivery with `row_count` and `part_count` 0 and the SHA-256 of nothing. It is 0 kg on each of the manifest's bases.
 - There is no field that says "a part of the month". A list of the ten largest items must not be sent: it would count as the whole month.
 - An import waits 24 hours for its commit, and is then `failed`, `expired`. Created again it is a new attempt: `201`, or `409` `stale_sequence` where a later delivery has been published since.
+- A validation is the same import again when its source, account, month, text of `method_version`, sequence, manifest and `content_hash` are; its `delivery_id` does not count. `17` and `v17` are equal in the sequence, but not as texts: the rows have to name the one that the create names.
 
 ### 12.3 `PUT /api/v1/carbon/imports/{import_id}/parts/{part}`
 
@@ -3128,7 +3129,7 @@ Compare the encoded bytes, nulls first, as BigQuery's `ORDER BY` does. JavaScrip
 
 ### 12.4 Faults
 
-`column` is the path of the field, such as `amounts[2].unit`, and empty for the file; `row_ordinal` is the row's number in the whole delivery, and 0 for the file. An unknown name is cut after 100 characters.
+`column` is the path of the field, such as `amounts[2].unit`, and empty for the file; `row_ordinal` is the row's number in the whole delivery, and 0 for the file. An unknown name is cut after 100 characters. A fault in one field does not hide those that do not depend on it: an amount without a value is still `amount_twice` when its scope and basis have been there before.
 
 | `check` | Fault |
 |---|---|
@@ -3136,7 +3137,7 @@ Compare the encoded bytes, nulls first, as BigQuery's `ORDER BY` does. JavaScrip
 | `too_large` | over 1 GiB unfolded, or a line over 1 MiB: the file is read no further. An amount over 26 whole digits |
 | `row_count` | another number of rows than this part has |
 | `unknown_field`, `not_null` | a name that is no field; a required field that is not given |
-| `value` | not what the field allows |
+| `value` | not what the field allows; an amount, or `delivered`, that has a name twice |
 | `not_in_delivery` | another provider, account or month than the delivery's |
 | `version_differs` | another method version than the create's, or none where it has one |
 | `amount_twice`, `one_gas`, `one_scope` | two amounts of one scope on one basis; units of two gases in one row; with `"scopes_in":"rows"`, a second scope or a `total` |

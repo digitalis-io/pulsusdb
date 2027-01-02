@@ -44,7 +44,8 @@ pub(crate) fn write_row(out: &mut Vec<u8>, plan: &Plan, row_id: [u8; 16], row: &
             out.push(u8::from(cell.is_none()));
         }
         match cell {
-            None => {}
+            // A scope alone is of a row with a fault.
+            None | Some(Cell::ScopeAlone(_)) => {}
             Some(Cell::Text(text)) => write_text(out, text),
             Some(Cell::Day(number) | Cell::Number(number)) => {
                 out.extend_from_slice(&number.to_le_bytes());

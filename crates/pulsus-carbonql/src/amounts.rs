@@ -128,13 +128,21 @@ pub struct Publishes {
     pub scopes_in: ScopesIn,
 }
 
-/// One amount as it was sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One amount as it was sent. A field with a fault has no value here.
+#[derive(Debug, Default)]
+struct SentAmount {
+    scope: Option<&'static str>,
+    basis: Option<String>,
+    kilograms: Option<Kilograms>,
+    gas: Option<&'static str>,
+}
+
+/// One amount without a fault.
+#[derive(Debug)]
 struct Amount {
     scope: &'static str,
     basis: String,
     kilograms: Kilograms,
-    gas: &'static str,
 }
 
 /// One amount as it is stored.
@@ -165,33 +173,42 @@ pub struct RowAmounts {
 pub(crate) type OnFault<'a> = &'a mut dyn FnMut(String, Check);
 
 impl Publishes {
-    /// The row's amounts as they are stored; `None` when there is a fault.
-    pub(crate) fn read(&self, field: &RawValue, fault: OnFault<'_>) -> Option<RowAmounts> {
+    /// The row's amounts as they are stored. When there is a fault, the one
+    /// scope that all of them are of, if that is known.
+    pub(crate) fn read(
+        &self,
+        field: &RawValue,
+        fault: OnFault<'_>,
+    ) -> Result<RowAmounts, Option<&'static str>> {
         let items: Option<Vec<&RawValue>> = serde_json::from_str(field.get()).ok();
         let Some(items) = items.filter(|items| !items.is_empty()) else {
             fault("amounts".to_owned(), VALUE);
-            return None;
+            return Err(None);
         };
         let mut is_good = true;
         let mut note = |path: String, check| {
             is_good = false;
             fault(path, check);
         };
-        let mut amounts: Vec<Amount> = Vec::with_capacity(items.len());
+        let mut sent: Vec<SentAmount> = Vec::with_capacity(items.len());
         for (i, item) in items.into_iter().enumerate() {
             let path = format!("amounts[{i}]");
-            if let Some(amount) = self.amount(item, &path, &mut note) {
-                self.check_beside(&amount, &amounts, &path, &mut note);
-                amounts.push(amount);
-            }
+            let amount = self.amount(item, &path, &mut note);
+            self.check_beside(&amount, &sent, &path, &mut note);
+            sent.push(amount);
         }
-        let first = amounts.first().filter(|_| is_good)?;
+        let first = &sent[0];
         let (gas, scope) = (first.gas, first.scope);
+        let one_scope = scope.filter(|_| sent.iter().all(|amount| amount.scope == scope));
+        let amounts: Option<Vec<Amount>> = sent.into_iter().map(SentAmount::complete).collect();
+        let (Some(amounts), Some(gas), Some(scope), true) = (amounts, gas, scope, is_good) else {
+            return Err(one_scope);
+        };
         let Some((stored, total_differences)) = self.in_totals(&amounts) else {
             fault("amounts".to_owned(), TOO_LARGE);
-            return None;
+            return Err(one_scope);
         };
-        Some(RowAmounts {
+        Ok(RowAmounts {
             gas,
             scope,
             stored,
@@ -201,11 +218,11 @@ impl Publishes {
     }
 
     /// The amount that stands at `path`.
-    fn amount(&self, item: &RawValue, path: &str, fault: OnFault<'_>) -> Option<Amount> {
+    fn amount(&self, item: &RawValue, path: &str, fault: OnFault<'_>) -> SentAmount {
         const NAMES: [&str; 5] = ["measure", "scope", "basis", "value", "unit"];
         let Some(fields) = fields_of(item.get()) else {
             fault(path.to_owned(), VALUE);
-            return None;
+            return SentAmount::default();
         };
         for (name, _) in &fields {
             if !NAMES.contains(&name.as_str()) {
@@ -246,18 +263,13 @@ impl Publishes {
             kilograms(&value, power).map_err(|check| ("value".to_owned(), check))
         });
         let mut told = |(name, check)| fault(format!("{path}.{name}"), check);
-        let measure = measure.map_err(&mut told).ok();
-        let scope = scope.map_err(&mut told).ok();
-        let basis = basis.map_err(&mut told).ok();
-        let kilograms = value.map_err(&mut told).ok();
-        let gas = unit.map_err(&mut told).ok().map(|unit| unit.1);
-        measure?;
-        Some(Amount {
-            scope: scope?,
-            basis: basis?,
-            kilograms: kilograms?,
-            gas: gas?,
-        })
+        measure.map_err(&mut told).ok();
+        SentAmount {
+            scope: scope.map_err(&mut told).ok(),
+            basis: basis.map_err(&mut told).ok(),
+            kilograms: value.map_err(&mut told).ok(),
+            gas: unit.map_err(&mut told).ok().map(|unit| unit.1),
+        }
     }
 
     fn is_basis(&self, name: &str) -> bool {
@@ -265,16 +277,24 @@ impl Publishes {
             || self.bases.iter().any(|basis| basis == name)
     }
 
-    /// What `amount`, at `path`, has to be beside those before it.
-    fn check_beside(&self, amount: &Amount, before: &[Amount], path: &str, fault: OnFault<'_>) {
+    /// What `amount`, at `path`, has to be beside those before it. Each check
+    /// asks only for the fields it is about.
+    fn check_beside(
+        &self,
+        amount: &SentAmount,
+        before: &[SentAmount],
+        path: &str,
+        fault: OnFault<'_>,
+    ) {
         if before.iter().any(|other| covers_again(amount, other)) {
             fault(path.to_owned(), AMOUNT_TWICE);
         }
-        let first = before.first().unwrap_or(amount);
-        if first.gas != amount.gas {
+        let first_gas = before.iter().find_map(|other| other.gas);
+        if differ(amount.gas, first_gas) {
             fault(format!("{path}.unit"), ONE_GAS);
         }
-        let is_one_of_many = amount.scope == TOTAL || amount.scope != first.scope;
+        let first_scope = before.iter().find_map(|other| other.scope);
+        let is_one_of_many = amount.scope == Some(TOTAL) || differ(amount.scope, first_scope);
         if self.scopes_in == ScopesIn::Rows && is_one_of_many {
             fault(format!("{path}.scope"), ONE_SCOPE);
         }
@@ -342,22 +362,40 @@ impl Publishes {
 /// By basis, the cloud's total less its three scopes, where that is not 0.
 type Differences = Vec<(String, Kilograms)>;
 
-impl Amount {
-    /// Whether it is on every basis of the manifest.
-    fn is_on_all(&self) -> bool {
-        [BOTH, NOT_APPLICABLE].contains(&self.basis.as_str())
-    }
-
-    fn covers(&self, basis: &str) -> bool {
-        self.basis == basis || self.is_on_all()
+impl SentAmount {
+    fn complete(self) -> Option<Amount> {
+        Some(Amount {
+            scope: self.scope?,
+            basis: self.basis?,
+            kilograms: self.kilograms?,
+        })
     }
 }
 
+impl Amount {
+    fn covers(&self, basis: &str) -> bool {
+        self.basis == basis || is_on_all(&self.basis)
+    }
+}
+
+/// Whether an amount on `basis` is on every basis of the manifest.
+fn is_on_all(basis: &str) -> bool {
+    [BOTH, NOT_APPLICABLE].contains(&basis)
+}
+
+/// Whether both are known, and are not the same.
+fn differ(one: Option<&str>, other: Option<&str>) -> bool {
+    one.zip(other).is_some_and(|(one, other)| one != other)
+}
+
 /// Whether two amounts are of one scope on one basis.
-fn covers_again(one: &Amount, other: &Amount) -> bool {
-    let are_stated = ![&one.basis, &other.basis].contains(&&NOT_STATED.to_owned());
-    let share_one = are_stated && (one.is_on_all() || other.is_on_all());
-    one.scope == other.scope && (one.basis == other.basis || share_one)
+fn covers_again(one: &SentAmount, other: &SentAmount) -> bool {
+    let (Some(basis), Some(other_basis)) = (&one.basis, &other.basis) else {
+        return false;
+    };
+    let are_stated = basis != NOT_STATED && other_basis != NOT_STATED;
+    let share_one = are_stated && (is_on_all(basis) || is_on_all(other_basis));
+    one.scope.is_some() && one.scope == other.scope && (basis == other_basis || share_one)
 }
 
 #[cfg(test)]
@@ -437,7 +475,7 @@ mod tests {
         let read = publishes.read(&field, &mut |path, check| {
             faults.push(format!("{path} {check}"));
         });
-        let Some(read) = read else {
+        let Ok(read) = read else {
             return Err(faults);
         };
         assert_eq!(read.sent, amounts);

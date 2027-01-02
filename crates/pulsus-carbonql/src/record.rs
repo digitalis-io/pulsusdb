@@ -159,13 +159,21 @@ pub(crate) enum Cell {
     Day(u16),
     Number(u16),
     Amounts(RowAmounts),
+    /// The scope of amounts that have a fault: what the row's key needs.
+    ScopeAlone(&'static str),
 }
 
 impl Rule {
-    /// `None` when `fault` was told what is wrong with the field `name`.
+    /// `fault` is told what is wrong with the field `name`. `None` when that
+    /// leaves nothing of it.
     fn read(&self, name: &str, sent: &RawValue, plan: &Plan, fault: OnFault<'_>) -> Option<Cell> {
         let found = match self {
-            Rule::Amounts => return plan.publishes.read(sent, fault).map(Cell::Amounts),
+            Rule::Amounts => {
+                return match plan.publishes.read(sent, fault) {
+                    Ok(amounts) => Some(Cell::Amounts(amounts)),
+                    Err(scope) => scope.map(Cell::ScopeAlone),
+                };
+            }
             Rule::Text(check) => text_in(sent)
                 .ok_or(VALUE)
                 .and_then(|text| check(&text, plan).map(|()| Cell::Text(text))),
@@ -180,14 +188,15 @@ impl Rule {
             }
             Rule::Object => {
                 let text = sent.get();
-                good(text.starts_with('{')).map(|()| Cell::Text(text.to_owned()))
+                good(fields_of(text).is_some()).map(|()| Cell::Text(text.to_owned()))
             }
         };
         found.map_err(|check| fault(name.to_owned(), check)).ok()
     }
 }
 
-/// A row that was read. A field with a fault has no value here.
+/// A row that was read. A field with a fault has no value here, but for the
+/// scope of its amounts.
 #[derive(Debug)]
 pub(crate) struct Row {
     /// Those of [`FIELDS`]; `None` for one that was not given.
@@ -261,7 +270,9 @@ impl Row {
             }
             Some(match self.cell(field) {
                 Some(Cell::Text(text)) => Some(text.clone()),
-                Some(Cell::Amounts(amounts)) => Some(amounts.scope.to_owned()),
+                Some(Cell::Amounts(RowAmounts { scope, .. }) | Cell::ScopeAlone(scope)) => {
+                    Some((*scope).to_owned())
+                }
                 _ => None,
             })
         };
@@ -544,6 +555,14 @@ mod tests {
                     amount(json!({"basis": null, "unit": "kgCO2"}))
                 ]),
                 &["amounts[1].basis not_null", "amounts[1].unit one_gas"],
+            ),
+            (
+                json!([
+                    amount(json!({"unit": null})),
+                    amount(json!({"scope": "2"})),
+                    amount(json!({"scope": "3", "unit": "kgCO2"}))
+                ]),
+                &["amounts[0].unit not_null", "amounts[2].unit one_gas"],
             ),
         ] {
             let found = faults(json!({"amounts": amounts}));
