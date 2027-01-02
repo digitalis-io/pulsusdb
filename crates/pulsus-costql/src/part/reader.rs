@@ -3,26 +3,16 @@
 
 use std::fs::File;
 
-use bytes::Bytes;
-
 use super::cell::{Cells, Value};
-use super::check::{Check, Faults, LineChecks, missing_columns};
+use super::check::{Check, LineChecks, missing_columns};
 use super::columns::targets;
 use super::encode::Encoder;
 use super::line::{CURRENCY, Delivered, Maker, Stored, digest, write_line};
 use super::pages::Opened;
 use crate::delivery::totals::Totals;
+use crate::faults_and_inserts::{Faults, INSERT_BYTES, Insert, LineSink, SinkError};
 use crate::focus::Version;
 use crate::source::{Manifest, ResourceId, RowClass};
-
-/// The most lines of one insert.
-const INSERT_LINES: u64 = 16_384;
-/// The most bytes of one insert, and of the texts of one line.
-const INSERT_BYTES: usize = 32 << 20;
-/// Lines whose ordinals divided by this are equal go to one shard.
-const SHARD_LINES: u64 = 65_536;
-/// The bytes handed on at a time.
-const CHUNK_BYTES: usize = 1 << 20;
 
 /// What a part is read by.
 #[derive(Debug, Clone)]
@@ -56,29 +46,6 @@ impl Plan {
             ..self
         }
     }
-}
-
-/// Nobody takes what is read any more: the request has ended, or storing
-/// has failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SinkError;
-
-/// Where the lines go.
-pub trait LineSink {
-    /// A piece of the insert that is open; the first one opens it.
-    fn chunk(&mut self, bytes: Bytes) -> Result<(), SinkError>;
-
-    /// The insert ends here. `digests` are those of its lines, from line
-    /// `first_row` on, 32 bytes each.
-    fn insert_ends(&mut self, first_row: u64, digests: Vec<u8>) -> Result<(), SinkError>;
-
-    /// A fault was found: the insert that is open is not to be stored, and
-    /// no other comes.
-    fn break_off(&mut self) -> Result<(), SinkError>;
-
-    /// Asked before each batch of lines is read, also when nothing more is
-    /// handed on.
-    fn is_wanted(&self) -> Result<(), SinkError>;
 }
 
 /// What a part turned out to be.
@@ -144,18 +111,6 @@ struct Part<'a> {
     row_count: u64,
     totals: Totals,
     insert: Insert,
-}
-
-/// The insert that is being filled.
-#[derive(Default)]
-struct Insert {
-    lines: u64,
-    bytes: usize,
-    /// The ordinal of its first line.
-    first_row: u64,
-    digests: Vec<u8>,
-    /// Encoded, and not handed on yet.
-    chunk: Vec<u8>,
 }
 
 impl Part<'_> {
@@ -260,52 +215,6 @@ fn add(maker: &Maker, line: &Delivered<'_>, totals: &mut Totals) -> Result<(), &
         return Err("");
     }
     maker.add(line, totals).map_err(|_| CURRENCY)
-}
-
-impl Insert {
-    /// Takes one line, after ending the insert when the line no longer
-    /// belongs to it.
-    fn take(
-        &mut self,
-        row_ordinal: u64,
-        digest: [u8; 32],
-        encoded: &[u8],
-        sink: &mut impl LineSink,
-    ) -> Result<(), SinkError> {
-        if self.lines == INSERT_LINES
-            || self.bytes + encoded.len() > INSERT_BYTES
-            || row_ordinal.is_multiple_of(SHARD_LINES)
-        {
-            self.end(sink)?;
-        }
-        if self.lines == 0 {
-            self.first_row = row_ordinal;
-        }
-        self.lines += 1;
-        self.bytes += encoded.len();
-        self.digests.extend_from_slice(&digest);
-        self.chunk.extend_from_slice(encoded);
-        if self.chunk.len() >= CHUNK_BYTES {
-            self.hand_on(sink)?;
-        }
-        Ok(())
-    }
-
-    fn end(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
-        if self.lines == 0 {
-            return Ok(());
-        }
-        self.hand_on(sink)?;
-        (self.lines, self.bytes) = (0, 0);
-        sink.insert_ends(self.first_row, std::mem::take(&mut self.digests))
-    }
-
-    fn hand_on(&mut self, sink: &mut impl LineSink) -> Result<(), SinkError> {
-        if self.chunk.is_empty() {
-            return Ok(());
-        }
-        sink.chunk(Bytes::from(std::mem::take(&mut self.chunk)))
-    }
 }
 
 #[cfg(test)]

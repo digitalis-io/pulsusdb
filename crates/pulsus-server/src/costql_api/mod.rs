@@ -7,8 +7,11 @@
 //! for: these routes stand outside the login layer, so that a
 //! method a path does not have is answered `405` first.
 
+#[path = "../delivery_api/imports.rs"]
 mod imports;
+#[path = "../delivery_api/request.rs"]
 mod request;
+#[path = "../delivery_api/sources.rs"]
 mod sources;
 
 use std::sync::Arc;

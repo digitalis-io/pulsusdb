@@ -17,8 +17,8 @@ use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
 use pulsus_catalogue::claim::{self as catalogue, CatalogueRow, ClaimError, Standing};
-use pulsus_costql::catalogue::{ManifestRow, SourceRow, list_sources, newest_manifest};
 use pulsus_costql::source::{Manifest, Registration};
+use pulsus_costql::sources::{ManifestRow, SourceRow, list_sources, newest_manifest};
 use pulsus_costql::{answer, answer::Registered};
 
 use costql::{Reply, SOURCES, Server, call, manifest, manifest_path, send, source, texts};

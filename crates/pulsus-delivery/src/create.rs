@@ -20,6 +20,7 @@ pub mod catalogue;
 pub mod import;
 pub mod publications;
 pub mod publish;
+#[path = "../../pulsus-costql/src/totals.rs"]
 pub mod totals;
 pub mod verdict;
 

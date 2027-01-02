@@ -12,14 +12,14 @@ use parquet::file::metadata::{
 use parquet::file::properties::WriterProperties;
 
 use super::cell::Cells;
-use super::check::Faults;
 use super::columns::{Target, targets};
 use super::line::Delivered;
 use super::pages::Opened;
-use super::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
+use super::reader::{PartSummary, Plan, read_part};
 pub(super) use crate::bill_lines::{
     ACCOUNT, BillLines, CHARGED, Column, NOVEMBER, Written, parquet_of, texts, times,
 };
+use crate::faults_and_inserts::{Fault, Faults, LineSink, SinkError};
 use crate::focus::Version;
 
 /// A file of these columns, all optional.
@@ -207,7 +207,7 @@ pub(super) fn read(file: File, plan: &Plan) -> (PartSummary, Taken) {
 
 /// The faults as `row column check`.
 pub(super) fn named(faults: &Faults) -> Vec<String> {
-    let text = |fault: &super::check::Fault| {
+    let text = |fault: &Fault| {
         format!(
             "{} {} {}",
             fault.row_ordinal,

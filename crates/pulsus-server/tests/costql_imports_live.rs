@@ -26,7 +26,6 @@ use pulsus_catalogue::canonical::sha256_hex;
 use pulsus_catalogue::claim::{CatalogueTables, standing};
 use pulsus_clickhouse::{ChClient, ChConnConfig, QuerySettings};
 use pulsus_costql::bill;
-use pulsus_costql::catalogue::{ManifestRow, SourceRow, list_sources, newest_manifest};
 use pulsus_costql::delivery::ImportId;
 use pulsus_costql::delivery::catalogue::{
     ImportRow, NO_BATCH, PartRow, StepRow, import_attempts, new_batch_id, newest_imports, part_key,
@@ -36,6 +35,7 @@ use pulsus_costql::delivery::import::{ImportState, Quarantine};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::focus::Version;
 use pulsus_costql::part::encode::line_columns;
+use pulsus_costql::sources::{ManifestRow, SourceRow, list_sources, newest_manifest};
 use pulsus_write::ingest::costql::places::Places;
 use pulsus_write::ingest::costql::{ArrivingPart, Destination, Intake, Limits};
 use serde_json::json;

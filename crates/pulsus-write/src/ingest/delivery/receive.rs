@@ -9,7 +9,6 @@ use pulsus_catalogue::claim::{self, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::ChClient;
 use pulsus_config::{COST_PART_MAX_BYTES, COST_READERS, Config};
 use pulsus_costql::bill;
-use pulsus_costql::catalogue::newest_manifest;
 use pulsus_costql::delivery::answer::{ReceivePart, receive_part};
 use pulsus_costql::delivery::catalogue::{
     Attempt, NO_BATCH, PartRow, Uuid, part_standing, uuid_text,
@@ -19,6 +18,7 @@ use pulsus_costql::errors::CostError;
 use pulsus_costql::part::encode::LINE_TABLE;
 use pulsus_costql::part::reader::{PartSummary, Plan};
 use pulsus_costql::source::Manifest;
+use pulsus_costql::sources::newest_manifest;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 

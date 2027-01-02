@@ -14,7 +14,6 @@ use tokio::time::Instant;
 
 use pulsus_catalogue::claim::{self, Standing};
 use pulsus_costql::bill;
-use pulsus_costql::catalogue::newest_manifest;
 use pulsus_costql::delivery::answer::{
     CommitImport, CreateImport, PART_SHA256, Registered, ReplayImport, Sent, commit_import,
     create_import, created_status, may_send_part, part_sha256, replay_import,
@@ -27,6 +26,7 @@ use pulsus_costql::delivery::import::{COMMIT_STEP, COMMITTED, ImportView, Quaran
 use pulsus_costql::delivery::publications::{Publication, scope_publications};
 use pulsus_costql::delivery::{Delivery, ImportId};
 use pulsus_costql::errors::CostError;
+use pulsus_costql::sources::newest_manifest;
 use pulsus_write::ingest::costql::{ArrivingPart, Checks, Committed, Destination, Intake};
 
 use crate::app::AppState;

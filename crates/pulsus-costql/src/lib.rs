@@ -13,15 +13,23 @@
 //! | [`part`] | what a part of a bill holds, and what is wrong with it |
 //! | [`errors`] | the code, the HTTP status and the `errorType` of a refusal |
 
+#[path = "../../pulsus-delivery/src/register.rs"]
 pub mod answer;
 pub mod bill;
 pub mod catalogue;
+#[path = "../../pulsus-delivery/src/create.rs"]
 pub mod delivery;
+#[path = "../../pulsus-delivery/src/errors.rs"]
 pub mod errors;
+#[path = "../../pulsus-delivery/src/part.rs"]
+pub mod faults_and_inserts;
+#[path = "../../pulsus-delivery/src/fields.rs"]
 pub mod fields;
 pub mod focus;
 pub mod part;
 pub mod source;
+#[path = "../../pulsus-delivery/src/sources.rs"]
+pub mod sources;
 
 // The builder of bill lines is the live suites' too, and names this crate.
 #[cfg(test)]

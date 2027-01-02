@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use pulsus_catalogue::claim::{self, CatalogueTables, ClaimError, Standing};
 use pulsus_clickhouse::ChClient;
-use pulsus_costql::catalogue::{lines_held, newest_manifest};
+use pulsus_costql::catalogue::lines_held;
 use pulsus_costql::delivery::catalogue::{HeldPart, Uuid, take_step};
 use pulsus_costql::delivery::import::LOAD_FAILED;
 use pulsus_costql::delivery::publications::{
     NewestEpoch, PublicationRow, newest_epoch, scope_publications,
 };
 use pulsus_costql::delivery::publish::{Dates, Next, ReadyBill, next, ready};
+use pulsus_costql::sources::newest_manifest;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::Instant;
 

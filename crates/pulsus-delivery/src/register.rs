@@ -2,8 +2,8 @@
 
 use pulsus_catalogue::claim::Standing;
 
-use crate::catalogue::{ManifestRow, NewestManifest, SourceRow};
 use crate::errors::CostError;
+use crate::sources::{ManifestRow, NewestManifest, SourceRow};
 
 /// A registration that is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3,7 +3,8 @@
 use parquet::basic::{ConvertedType, LogicalType, Repetition, Type as PhysicalType};
 use parquet::schema::types::{SchemaDescriptor, Type};
 
-use super::check::{Check, Faults};
+use super::check::Check;
+use crate::faults_and_inserts::Faults;
 use crate::focus::{self, Dataset, Kind, Version};
 
 /// The version whose columns the table of lines has.

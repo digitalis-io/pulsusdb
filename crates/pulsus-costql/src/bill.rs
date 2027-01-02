@@ -4,7 +4,6 @@
 use arrow_buffer::i256;
 use serde_json::Value;
 
-use crate::catalogue::NewestManifest;
 use crate::delivery::answer::Registered;
 use crate::delivery::totals::{PLACES, Sum, Totals};
 use crate::delivery::{Accepts, Delivery, ManifestTerms};
@@ -12,6 +11,7 @@ use crate::errors::CostError;
 use crate::fields::{Place, Refusal};
 use crate::focus::Dataset;
 use crate::source::{Manifest, Registration};
+use crate::sources::NewestManifest;
 
 const ACCEPTS: Accepts = Accepts {
     dataset,

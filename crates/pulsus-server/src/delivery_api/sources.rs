@@ -11,12 +11,12 @@ use serde::Serialize;
 
 use pulsus_catalogue::claim::{self, CatalogueTables, Standing};
 use pulsus_costql::answer::{self, Registered};
-use pulsus_costql::catalogue::{self, ListedSource, ManifestRow, SourceRow};
 use pulsus_costql::delivery::catalogue::{NewestImport, newest_imports};
 use pulsus_costql::delivery::publications::{SourcePublication, source_publications};
 use pulsus_costql::errors::CostError;
 use pulsus_costql::fields::{MAX_WHOLE_NUMBER, Refusal, SentFields, WHOLE_NUMBER_RULE};
 use pulsus_costql::source::{Manifest, Registration, SOURCE_ID_RULE};
+use pulsus_costql::sources::{self, ListedSource, ManifestRow, SourceRow};
 
 use crate::app::AppState;
 
@@ -51,7 +51,7 @@ pub(super) async fn list(
 ) -> Result<Response, Refused> {
     let Storage { client, tables } = storage(&state).await?;
     let tenant = caller.tenant.as_str();
-    let listed = catalogue::list_sources(&client, &tables, tenant).await?;
+    let listed = sources::list_sources(&client, &tables, tenant).await?;
     // The publications before the imports: one that is created in between is
     // then another than the one that they name.
     let published: HashMap<String, SourcePublication> =
@@ -116,7 +116,7 @@ async fn claim_manifest(
     tables: &CatalogueTables,
     sent: ManifestRow,
 ) -> Result<Registered, CostError> {
-    let newest = catalogue::newest_manifest(
+    let newest = sources::newest_manifest(
         client,
         tables,
         &sent.tenant_id,

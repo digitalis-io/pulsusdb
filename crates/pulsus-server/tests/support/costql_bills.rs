@@ -17,8 +17,9 @@ use pulsus_costql::catalogue::{DateBasis, Span, billed, invoiced, lines_held, pu
 use pulsus_costql::delivery::catalogue::{StepRow, Uuid};
 use pulsus_costql::delivery::publications::{PublicationRow, newest_epoch, scope_publications};
 use pulsus_costql::delivery::publish::{Dates, ready};
+use pulsus_costql::faults_and_inserts::{LineSink, SinkError};
 use pulsus_costql::focus::Version;
-use pulsus_costql::part::reader::{LineSink, Plan, SinkError, read_part};
+use pulsus_costql::part::reader::{Plan, read_part};
 use serde_json::{Value, json};
 
 use super::costql::bill_lines::{BillLines, DECEMBER, NOVEMBER};

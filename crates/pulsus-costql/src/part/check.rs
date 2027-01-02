@@ -15,11 +15,9 @@ use super::cell::Value;
 use super::columns::{Target, todays_name};
 use super::line::{Delivered, PlacedClass, place_of, text_at};
 use super::reader::Plan;
+use crate::faults_and_inserts::Faults;
 use crate::focus::{self, Column, Dataset, Kind, Level, Version};
 use crate::source::Unknown;
-
-/// How many faults of one part are named; the others are counted.
-const NAMED: usize = 1000;
 
 /// What a fault is, by the name the sender reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,64 +79,6 @@ impl Check {
             Check::RowCount => "row_count",
             Check::TooLarge => "too_large",
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fault {
-    /// The line in its delivery; 0 for the file as a whole.
-    pub row_ordinal: u64,
-    /// Empty when it is no column's.
-    pub column: String,
-    pub check: Check,
-}
-
-/// The faults of one part: those of the file, then those of its lines.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Faults {
-    /// The first [`NAMED`].
-    pub named: Vec<Fault>,
-    pub total: u64,
-}
-
-impl Faults {
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
-    }
-
-    /// As a part's row holds them: row, column and check.
-    pub fn rows(&self) -> Vec<(u64, String, String)> {
-        let rows = self.named.iter().map(|fault| {
-            let check = fault.check.name().to_owned();
-            (fault.row_ordinal, fault.column.clone(), check)
-        });
-        rows.collect()
-    }
-
-    /// A fault of the file. It stands before those of lines, whenever it is
-    /// found.
-    pub fn of_file(&mut self, column: &str, check: Check) {
-        let after = self.named.partition_point(|fault| fault.row_ordinal == 0);
-        let fault = Fault {
-            row_ordinal: 0,
-            column: column.to_owned(),
-            check,
-        };
-        self.named.insert(after, fault);
-        self.named.truncate(NAMED);
-        self.total += 1;
-    }
-
-    /// A fault of a line. Lines come in their order.
-    pub fn of_line(&mut self, row_ordinal: u64, column: &str, check: Check) {
-        if self.named.len() < NAMED {
-            self.named.push(Fault {
-                row_ordinal,
-                column: column.to_owned(),
-                check,
-            });
-        }
-        self.total += 1;
     }
 }
 

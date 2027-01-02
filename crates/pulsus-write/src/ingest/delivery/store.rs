@@ -21,8 +21,9 @@ use pulsus_catalogue::claim::ClaimError;
 use pulsus_clickhouse::{BrokenOff, ChClient, ChError, QuerySettings};
 use pulsus_costql::delivery::catalogue::DigestRow;
 use pulsus_costql::errors::CostError;
+use pulsus_costql::faults_and_inserts::{LineSink, SinkError};
 use pulsus_costql::part::encode::line_columns;
-use pulsus_costql::part::reader::{LineSink, PartSummary, Plan, SinkError, read_part};
+use pulsus_costql::part::reader::{PartSummary, Plan, read_part};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use super::places::Place;
