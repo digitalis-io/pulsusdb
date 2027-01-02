@@ -598,7 +598,7 @@ fn asked_of_four_sources() -> Vec<Asked> {
     const WITHOUT_B: &str = r#"{billing_account!="B"}"#;
     const GOOGLE: &str = r#"{provider="Google Cloud"}"#;
     const OF_A: &str = r#"{billing_account="A"}"#;
-    let (a, b, c) = (
+    let (account_a, account_b, account_c) = (
         "billing_account=A",
         "billing_account=B",
         "billing_account=C",
@@ -644,14 +644,14 @@ fn asked_of_four_sources() -> Vec<Asked> {
             "sum by (billing_account) (sum_over_time(costql:effective[84h]))",
             Times::At(NOON),
             vec![
-                at(a, "GBP", "56.00"),
-                at(b, "GBP", "2.40"),
-                at(c, "USD", "79.00"),
+                at(account_a, "GBP", "56.00"),
+                at(account_b, "GBP", "2.40"),
+                at(account_c, "USD", "79.00"),
             ],
             vec![
-                at(a, "GBP", "392.00"),
-                at(b, "GBP", "16.80"),
-                at(c, "USD", "553.00"),
+                at(account_a, "GBP", "392.00"),
+                at(account_b, "GBP", "16.80"),
+                at(account_c, "USD", "553.00"),
             ],
             said(&ALL_SAY, &ALL, &[to(second), to(second + 8 * HOUR)], &[]),
         ),
@@ -704,13 +704,13 @@ fn asked_of_four_sources() -> Vec<Asked> {
             each_day,
             vec![
                 (
-                    a,
+                    account_a,
                     "GBP",
                     vec![(first, "24.00"), (second, "24.00"), (third, "8.00")],
                 ),
-                (b, "GBP", vec![(second, "2.40")]),
+                (account_b, "GBP", vec![(second, "2.40")]),
                 (
-                    c,
+                    account_c,
                     "USD",
                     vec![
                         (first, "24.00"),
@@ -722,13 +722,13 @@ fn asked_of_four_sources() -> Vec<Asked> {
             ],
             vec![
                 (
-                    a,
+                    account_a,
                     "GBP",
                     vec![(first, "168.00"), (second, "168.00"), (third, "56.00")],
                 ),
-                (b, "GBP", vec![(second, "16.80")]),
+                (account_b, "GBP", vec![(second, "16.80")]),
                 (
-                    c,
+                    account_c,
                     "USD",
                     vec![
                         (first, "168.00"),
@@ -743,8 +743,8 @@ fn asked_of_four_sources() -> Vec<Asked> {
                 &ALL,
                 &[window(third, second, second + 8 * HOUR)],
                 &[
-                    late(a, "GBP", "effective", fourth),
-                    late(b, "GBP", "effective", third),
+                    late(account_a, "GBP", "effective", fourth),
+                    late(account_b, "GBP", "effective", third),
                 ],
             ),
         ),

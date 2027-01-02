@@ -1112,17 +1112,17 @@ mod tests {
                 ..row
             }
         };
-        let x = complete("x", "A", "P", [day(2, 0), day(9, 0)]);
-        let y = complete("y", "A", "Q", [day(3, 0), day(12, 0)]);
+        let of_p = complete("x", "A", "P", [day(2, 0), day(9, 0)]);
+        let of_q = complete("y", "A", "Q", [day(3, 0), day(12, 0)]);
         let of_b = complete("of-b", "B", "P", [day(4, 0), day(15, 0)]);
-        let two = [x.clone(), y.clone()];
+        let two = [of_p.clone(), of_q.clone()];
         let never = source("never", &["A"], json!({"providers": ["P"]}));
         let any = of_manifest(
             complete("any", "A", "P", [day(1, 0), day(5, 0)]),
             json!({"other_providers": true}),
         );
         let lacks = of_manifest(
-            x.clone(),
+            of_p.clone(),
             json!({"unsupplied": [{"column": "ServiceProviderName",
                 "rows": [[{"column": "ServiceName", "is": "null"}]]}]}),
         );
@@ -1140,17 +1140,17 @@ mod tests {
         assert_eq!(of_series(&by_both, &["Q", "A"]), Some((3, 12)));
 
         // A provider that no manifest names: the account still counts.
-        let three = [x.clone(), y.clone(), of_b.clone()];
+        let three = [of_p.clone(), of_q.clone(), of_b.clone()];
         let by_both = in_scope(&three, &[], &[ACCOUNT, PROVIDER]);
         assert_eq!(of_series(&by_both, &["B", "R"]), Some((4, 15)));
         assert_eq!(of_series(&by_both, &["A", "R"]), Some((2, 9)));
         assert_eq!(of_series(&by_both, &["B", "Q"]), Some((4, 15)));
 
         // A source that can have any, and one that can lack its provider.
-        let with_any = in_scope(&[x.clone(), y.clone(), any.clone()], &[], &[PROVIDER]);
+        let with_any = in_scope(&[of_p.clone(), of_q.clone(), any.clone()], &[], &[PROVIDER]);
         assert_eq!(of_series(&with_any, &["Q"]), Some((1, 5)));
         assert_eq!(of_series(&with_any, &["R"]), Some((1, 5)));
-        let without = in_scope(&[lacks.clone(), y.clone()], &[], &[PROVIDER]);
+        let without = in_scope(&[lacks.clone(), of_q.clone()], &[], &[PROVIDER]);
         assert_eq!(of_series(&without, &[""]), Some((2, 9)));
         assert_eq!(of_series(&without, &["Q"]), Some((3, 12)));
 
@@ -1184,17 +1184,17 @@ mod tests {
         }
         let not_p = [(providers, MatchOp::Neq, "P")];
         assert_eq!(
-            scoped(&[lacks, y.clone()], &not_p),
+            scoped(&[lacks, of_q.clone()], &not_p),
             ("x y".to_owned(), both_days)
         );
         let none = [(providers, MatchOp::Eq, "")];
         assert_eq!(
-            scoped(&[any, y.clone()], &none),
+            scoped(&[any, of_q.clone()], &none),
             ("any".to_owned(), Some((1, 5)))
         );
 
         // One that has sent nothing holds nothing back.
-        let with_never = [never.clone(), y.clone()];
+        let with_never = [never.clone(), of_q.clone()];
         assert_eq!(
             scoped(&with_never, &[]),
             ("never y".to_owned(), Some((3, 12)))
@@ -1216,7 +1216,7 @@ mod tests {
         };
         for other in [not_by_day, nothing_complete] {
             let name = other.source_id.clone();
-            let beside = [other.clone(), y.clone()];
+            let beside = [other.clone(), of_q.clone()];
             assert_eq!(scoped(&beside, &[]).1, Some((0, 12)), "{name}");
             assert_eq!(scoped(&[other], &[]).1, Some(NONE), "{name}");
         }

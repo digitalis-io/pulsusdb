@@ -498,9 +498,9 @@ pub(crate) fn explain_only_response(
 }
 
 fn explain_suffix(mut suffix: String, explain: Option<&PlanExplain>) -> String {
-    if let Some(e) = explain {
+    if let Some(explain) = explain {
         suffix.push_str(",\"explain\":");
-        suffix.push_str(&explain_json(e));
+        suffix.push_str(&explain_json(explain));
     }
     suffix
 }
