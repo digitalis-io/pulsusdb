@@ -235,10 +235,29 @@ pub(super) fn period_read(question: &Question) -> Vec<Note> {
     let mut notes = by_bases(question, waiting);
     let published = question.bases.iter().filter(|basis| basis.is_published);
     let published = published.count();
-    for note in &mut notes {
-        note.is_for_all = note.basis.len() == published;
+    for (_, alike) in alike(&mut notes, |note| note.about.text()) {
+        let bases: usize = alike.iter().map(|note| note.basis.len()).sum();
+        for note in alike {
+            note.is_for_all = bases == published;
+        }
     }
     notes
+}
+
+/// What is alike by `key`, in the order of the first of each.
+fn alike<Item, Key: PartialEq>(
+    items: impl IntoIterator<Item = Item>,
+    key: impl Fn(&Item) -> Key,
+) -> Vec<(Key, Vec<Item>)> {
+    let mut groups: Vec<(Key, Vec<Item>)> = Vec::new();
+    for item in items {
+        let key = key(&item);
+        match groups.iter_mut().find(|(other, _)| *other == key) {
+            Some((_, items)) => items.push(item),
+            None => groups.push((key, vec![item])),
+        }
+    }
+    groups
 }
 
 /// Each account with its months, as groups of accounts with the same months.
@@ -425,12 +444,17 @@ fn mixed(figures: &Figures, columns: &[&Column]) -> Option<Note> {
 
 // --- Their texts ---
 
-impl Note {
-    pub fn text(&self) -> String {
-        let mut text = self.about.text();
-        if !self.basis.is_empty() && !self.is_for_all {
-            text = format!("{}: {text}", self.basis.join(", "));
-        }
+/// The texts of `notes`. Notes with the same words share one, with the bases
+/// of all.
+pub fn texts(notes: &[Note]) -> Vec<String> {
+    let alike = alike(notes, |note| (note.about.text(), note.is_for_all));
+    let texts = alike.into_iter().map(|((words, is_for_all), notes)| {
+        let bases = notes.iter().flat_map(|note| &note.basis);
+        let bases: Vec<&str> = bases.map(String::as_str).collect();
+        let mut text = match bases.is_empty() || is_for_all {
+            true => words,
+            false => format!("{}: {words}", bases.join(", ")),
+        };
         if text.len() > LONGEST_TEXT {
             let mut end = LONGEST_TEXT;
             while !text.is_char_boundary(end) {
@@ -439,7 +463,8 @@ impl Note {
             text.truncate(end);
         }
         text
-    }
+    });
+    texts.collect()
 }
 
 impl About {
@@ -548,9 +573,9 @@ impl Share {
 fn waiting_text(waiting: &Waiting) -> String {
     let mut parts: Vec<String> = Vec::new();
     for group in &waiting.months {
-        let of_state = |AccountsIn { state, accounts }: &AccountsIn| match accounts.as_slice() {
-            [] => state.words().to_owned(),
-            accounts => format!("{} ({})", state.words(), names(accounts)),
+        let of_state = |found: &AccountsIn| match (found.state.words(), found.is_of_all) {
+            (words, true) => words.to_owned(),
+            (words, false) => format!("{words} ({})", names(&found.accounts)),
         };
         let states: Vec<String> = group.states.iter().map(of_state).collect();
         let states = states.join(", ");
@@ -646,6 +671,10 @@ mod tests {
         pairs
             .map(|(one, other)| ((*one).to_owned(), (*other).to_owned()))
             .collect()
+    }
+
+    fn shown(note: &Note) -> String {
+        texts(std::slice::from_ref(note)).concat()
     }
 
     fn one(text: &str) -> Vec<String> {
@@ -804,7 +833,7 @@ mod tests {
             ("gas", "market: 2 kg are labelled CO2 (gcp)"),
         ];
         let texts: Vec<(&str, String)> =
-            found.iter().map(|note| (note.code, note.text())).collect();
+            found.iter().map(|note| (note.code, shown(note))).collect();
         let texts: Vec<(&str, &str)> = texts
             .iter()
             .map(|(code, text)| (*code, text.as_str()))
@@ -833,7 +862,7 @@ mod tests {
         let found = of_every_note(&[&PROVIDER, &BILLING_ACCOUNT, &USAGE_MONTH], parts);
         let text_of = |code: &str| {
             let note = found.iter().find(|note| note.code == code);
-            note.expect("there is one").text()
+            shown(note.expect("there is one"))
         };
         assert_eq!(
             text_of("by_label"),
@@ -915,7 +944,7 @@ mod tests {
             let left_out = vec![group(Some(State::NoTotal))];
             let bases = || vec!["location".to_owned(), "market".to_owned()];
             let note = Note::new(bases(), About::LeftOut { left_out });
-            assert_eq!(note.text(), format!("location, market: without {text}"));
+            assert_eq!(shown(&note), format!("location, market: without {text}"));
             let note = Note::new(
                 bases(),
                 About::InPart {
@@ -923,7 +952,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                note.text(),
+                shown(&note),
                 format!("location, market: without part of {text}")
             );
             let member = serde_json::to_value(&note).expect("JSON");
@@ -956,7 +985,7 @@ mod tests {
                 left_out: vec![group],
             },
         );
-        assert_eq!(note.text().len(), 1024);
+        assert_eq!(shown(&note).len(), 1024);
         let member = serde_json::to_value(&note).expect("JSON");
         assert_eq!(
             member["left_out"][0]["months"].as_array().map(Vec::len),

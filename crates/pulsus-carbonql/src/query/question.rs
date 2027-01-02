@@ -219,9 +219,11 @@ pub struct MonthsWaiting {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AccountsIn {
     pub state: State,
-    /// None where it is the state of every account that publishes the basis.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<Account>,
+    /// Whether it is the state of every account that publishes the basis. The
+    /// text names none then.
+    #[serde(skip)]
+    pub is_of_all: bool,
 }
 
 /// A basis that is asked for.
@@ -412,13 +414,14 @@ impl Question {
                 };
                 states.entry(state).or_default().push(account.clone());
             }
-            let is_one = states.len() == 1;
+            let is_of_all = states.len() == 1;
             states.remove(&State::Held);
             let states: Vec<AccountsIn> = states
                 .into_iter()
                 .map(|(state, accounts)| AccountsIn {
                     state,
-                    accounts: if is_one { Vec::new() } else { accounts },
+                    accounts,
+                    is_of_all,
                 })
                 .collect();
             match groups.iter_mut().find(|group| group.states == states) {
@@ -558,7 +561,7 @@ mod tests {
     use crate::query::Said;
     use crate::query::figures::Figures;
     use crate::query::month::text_of;
-    use crate::query::notes::period_read;
+    use crate::query::notes::{period_read, texts};
     use crate::query::testing::{BOTH_BASES, filters, ms, question, source, times};
 
     const NOW: &str = "2026-12-28 12:00:00";
@@ -571,10 +574,7 @@ mod tests {
             .iter()
             .map(|basis| format!("{}: {}", basis.name, text_of(&basis.months)));
         let notes = period_read(question);
-        (
-            months.collect(),
-            notes.iter().map(|note| note.text()).collect(),
-        )
+        (months.collect(), texts(&notes))
     }
 
     /// T2.

@@ -185,7 +185,7 @@ impl Said {
             notes,
         };
         Said {
-            warnings: notes.iter().map(Note::text).collect(),
+            warnings: notes::texts(notes),
             facts: serde_json::to_string(&facts).unwrap_or_default(),
         }
     }
