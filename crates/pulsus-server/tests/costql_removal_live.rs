@@ -386,7 +386,7 @@ async fn a_removal_that_breaks_off() {
 /// A profile's settings that cut a read short or change it, each at its least,
 /// and whether a run with them ends with an error. Those of a leaf act on a
 /// cluster alone.
-const PROFILES: [(&str, bool); 15] = [
+const PROFILES: [(&str, bool); 16] = [
     (
         "max_rows_to_group_by = 1, group_by_overflow_mode = 'any'",
         true,
@@ -418,6 +418,10 @@ const PROFILES: [(&str, bool); 15] = [
     ("skip_unavailable_shards = 1", false),
     (
         "max_parallel_replicas = 3, enable_parallel_replicas = 1",
+        false,
+    ),
+    (
+        r"additional_table_filters = '{\'{database}.cost_publications\': \'epoch > 1\'}'",
         false,
     ),
 ];
@@ -461,6 +465,7 @@ async fn a_profile_that_cuts_short() {
     let mut wrong = Vec::new();
     for (profile, is_error) in PROFILES {
         let database = database.name();
+        let profile = profile.replace("{database}", database);
         for statement in [
             format!("DROP USER IF EXISTS {user}"),
             format!("CREATE USER {user} IDENTIFIED WITH no_password SETTINGS {profile}"),
