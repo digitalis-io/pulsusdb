@@ -11,11 +11,13 @@
 //! | `store` | the inserts of its lines, beside the thread that reads them |
 //! | [`checking`] | when a committed delivery is checked, and how many at a time |
 //! | `publishing` | the way of a checked delivery to its publication |
+//! | [`removing`] | when old lines are removed |
 
 pub mod checking;
 pub mod places;
 mod publishing;
 pub mod receive;
+pub mod removing;
 #[cfg(test)]
 mod scripted;
 mod spool;
