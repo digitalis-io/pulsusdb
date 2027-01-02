@@ -92,6 +92,9 @@ pub struct LevelSlot {
     /// Issue #18 part 2c: every `(host, table)` any read has returned, its
     /// last delay, and whether the latest read returned it.
     replica_history: RwLock<std::collections::BTreeMap<(String, String), (u64, bool)>>,
+    /// Who can ask the languages that are asked through PromQL, which a loop
+    /// beside the one of the levels reads as often.
+    pub language_tenants: Arc<crate::languages::Tenants>,
 }
 
 /// Issue #18 part 2c: one replica's lag for one PulsusDB table, from

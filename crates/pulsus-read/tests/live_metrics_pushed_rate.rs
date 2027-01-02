@@ -1204,9 +1204,10 @@ async fn the_window_edges_answer_identically() {
         };
         let found = harness
             .pushed
-            .series(&tenant, &filters, window)
+            .series(&tenant, &filters, window, None)
             .await
-            .unwrap_or_else(|e| panic!("series for the hour at {start}: {e:?}"));
+            .unwrap_or_else(|e| panic!("series for the hour at {start}: {e:?}"))
+            .0;
         let ids: Vec<&str> = found
             .iter()
             .filter_map(|labels| labels.iter().find(|(k, _)| k == "s"))

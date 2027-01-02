@@ -1,11 +1,12 @@
 //! A question's statements: their text and their parameters.
 
+use pulsus_language::form::Filter;
 use pulsus_language::statement::Statement;
 use pulsus_model::MatchOp;
 
 use super::bills::Picked;
 use super::question::Question;
-use super::registry::{Amount, NamedLabel, Source, telling};
+use super::registry::{Amount, NamedLabel, Source, Value, telling};
 use super::{Asking, BillTables, tags};
 use crate::catalogue::{DateBasis, Span, bills_reported, published_batches, sources_reported};
 use crate::coverage::{Levels, Side, Tells};
@@ -30,7 +31,7 @@ LIMIT {series_limit:UInt64}";
 
 /// How far each source of the tenant has reported.
 pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
-    let accounts = conditions(question, " AND ", |named| {
+    let accounts = conditions(&question.filters, " AND ", |named| {
         (named.label.value.tells == Some(Tells::Accounts)).then(|| "account".to_owned())
     });
     let is_pattern = |operator: MatchOp| matches!(operator, MatchOp::Re | MatchOp::Nre);
@@ -46,7 +47,7 @@ pub fn sources(question: &Question, asking: &Asking<'_>) -> Statement {
         &accounts,
         &patterns,
     );
-    let sent = values_sent(question, |named, operator| {
+    let sent = values_sent(&question.filters, |named, operator| {
         named.label.value.tells == Some(Tells::Accounts) || is_pattern(operator)
     });
     Statement {
@@ -83,7 +84,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
         epoch: reported.epoch,
     };
     let batches = published_batches(&bills.catalogue(), DateBasis::Charges, &span);
-    let reads = Reads::new(question);
+    let reads = Reads::new(amount, &question.labels, &question.filters);
     let parts = reads.parts();
     let parts: String = parts.iter().map(|part| format!("{PART}{part}")).collect();
     let labels: Vec<String> = question
@@ -91,7 +92,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
         .iter()
         .map(|named| reads.value(named))
         .collect();
-    let matchers = conditions(question, LINE, |named| Some(reads.value(named)));
+    let matchers = conditions(&question.filters, LINE, |named| Some(reads.value(named)));
     let (starts, of_starts) = bounds(Side::Start, &reported.starts, &reads);
     let (cutoffs, of_cutoffs) = bounds(Side::Cutoff, &reported.cutoffs, &reads);
     // The rows of a series have its labels alone.
@@ -129,7 +130,7 @@ pub fn costs(question: &Question, asking: &Asking<'_>, reported: &Reported) -> S
             .chain(of_cutoffs)
             .chain(named([most_series(bills)]))
             .chain(reads.parameters())
-            .chain(values_sent(question, |_, _| true))
+            .chain(values_sent(&question.filters, |_, _| true))
             .collect(),
     }
 }
@@ -185,13 +186,12 @@ pub fn bill_points(
         epoch,
     };
     let batches = published_batches(&bills.catalogue(), DateBasis::Bills, &span);
-    let reads = Reads::new(question);
-    let parts = match reads.parts() {
-        parts if parts.is_empty() => String::new(),
-        parts => format!("WITH {}\n            ", parts.join(PART)),
-    };
+    let reads = Reads::new(amount, &question.labels, &question.filters);
+    let parts = reads.before_select();
     let values: Vec<String> = labels.iter().map(|named| reads.value(named)).collect();
-    let matchers = conditions(question, "\n        AND ", |named| Some(reads.value(named)));
+    let matchers = conditions(&question.filters, "\n        AND ", |named| {
+        Some(reads.value(named))
+    });
     let sql = BILL_POINTS
         .replace("{reads}", &parts)
         .replace("{labels}", &values.join(", "))
@@ -218,7 +218,7 @@ pub fn bill_points(
             .chain(named(months))
             .chain(named([most_series(bills)]))
             .chain(reads.parameters())
-            .chain(values_sent(question, |_, _| true))
+            .chain(values_sent(&question.filters, |_, _| true))
             .collect(),
     }
 }
@@ -233,16 +233,20 @@ const PART: &str = ",\n                 ";
 
 /// What the labels of a question, those of its filters included, make a
 /// statement read.
-struct Reads<'a> {
+pub(super) struct Reads<'a> {
     amount: &'static Amount,
     /// Those of the tags, in the order of the parameters `tag_0` and so on.
     keys: Vec<&'a str>,
 }
 
 impl<'a> Reads<'a> {
-    fn new(question: &'a Question) -> Reads<'a> {
-        let of_filters = question.filters.iter().map(|(named, ..)| named);
-        let all = || question.labels.iter().chain(of_filters.clone());
+    pub(super) fn new(
+        amount: &'static Amount,
+        labels: &'a [NamedLabel],
+        filters: &'a [Filter<Value>],
+    ) -> Reads<'a> {
+        let of_filters = filters.iter().map(|(named, ..)| named);
+        let all = || labels.iter().chain(of_filters.clone());
         let mut keys = Vec::new();
         for named in all() {
             let is_tag = matches!(named.label.value.source, Source::Tag(_));
@@ -250,10 +254,7 @@ impl<'a> Reads<'a> {
                 keys.push(named.key());
             }
         }
-        Reads {
-            amount: question.amount,
-            keys,
-        }
+        Reads { amount, keys }
     }
 
     /// The parts of its `WITH`, each once.
@@ -261,13 +262,21 @@ impl<'a> Reads<'a> {
         tags::parts(self.keys.len()).collect()
     }
 
-    fn parameters(&self) -> impl Iterator<Item = (String, String)> {
+    /// The same before a `SELECT` that has no other.
+    pub(super) fn before_select(&self) -> String {
+        match self.parts() {
+            parts if parts.is_empty() => String::new(),
+            parts => format!("WITH {}\n            ", parts.join(PART)),
+        }
+    }
+
+    pub(super) fn parameters(&self) -> impl Iterator<Item = (String, String)> {
         let keys = self.keys.iter().enumerate();
         keys.map(|(i, key)| (format!("tag_{i}"), (*key).to_owned()))
     }
 
     /// A label's value: the empty text where a line has none.
-    fn value(&self, named: &NamedLabel) -> String {
+    pub(super) fn value(&self, named: &NamedLabel) -> String {
         match named.label.value.source {
             Source::Column(column) => format!("ifNull({column}, '')"),
             Source::Tag(part) => {
@@ -289,7 +298,7 @@ impl<'a> Reads<'a> {
 /// How a condition of the lines begins.
 const LINE: &str = "\n              AND ";
 
-fn named(
+pub(super) fn named(
     parameters: impl IntoIterator<Item = (&'static str, String)>,
 ) -> impl Iterator<Item = (String, String)> {
     let parameters = parameters.into_iter();
@@ -298,12 +307,12 @@ fn named(
 
 /// The filters as conditions, each on what `value_of` says of its label;
 /// `None` leaves it out.
-fn conditions(
-    question: &Question,
+pub(super) fn conditions(
+    filters: &[Filter<Value>],
     begins: &str,
     value_of: impl Fn(&NamedLabel) -> Option<String>,
 ) -> String {
-    let filters = question.filters.iter().enumerate();
+    let filters = filters.iter().enumerate();
     filters
         .filter_map(|(i, (named, operator, _))| {
             let value = value_of(named)?;
@@ -318,11 +327,11 @@ fn conditions(
 }
 
 /// The values of the filters that a statement uses.
-fn values_sent(
-    question: &Question,
+pub(super) fn values_sent(
+    filters: &[Filter<Value>],
     is_used: impl Fn(&NamedLabel, MatchOp) -> bool,
 ) -> Vec<(String, String)> {
-    let filters = question.filters.iter().enumerate();
+    let filters = filters.iter().enumerate();
     filters
         .filter(|(_, (label, operator, _))| is_used(label, *operator))
         .map(|(i, (_, operator, value))| {

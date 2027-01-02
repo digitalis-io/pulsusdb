@@ -130,7 +130,7 @@ pulsus-write = { path = "../pulsus-write" }
 # as a normal dependency and does not re-export it. Never a production
 # dependency — `cargo tree -p pulsus-read -e normal` must not show it.
 opentelemetry-proto.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 # Unique per-invocation run-database naming for the #90 query_log gates
 # (strict `CREATE DATABASE`), so concurrent/repeat live runs never collide.
 uuid = { version = "1", features = ["v4"] }

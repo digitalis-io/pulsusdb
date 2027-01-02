@@ -13,6 +13,8 @@ mod costql_bills;
 mod costql_cluster;
 #[path = "support/costql_days.rs"]
 mod costql_days;
+#[path = "support/costql_pickers.rs"]
+mod costql_pickers;
 #[path = "support/costql_query.rs"]
 mod costql_query;
 #[path = "support/costql_tags.rs"]
@@ -28,6 +30,10 @@ use costql_cluster::{Cluster, Node, copied};
 use costql_days::{
     Books, HOUR, OF_DECEMBER, Source, amounts, complete_until, day, four_sources, sent, shown,
     written,
+};
+use costql_pickers::{
+    NAMES, OF_EFFECTIVE, assert_lists, in_november, labels_with, store_beside, success,
+    wait_for_source,
 };
 use costql_query::{
     DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, OF_BOTH, Times, batch, body, get, path, questions,
@@ -175,6 +181,8 @@ async fn every_server_gives_the_same_money() {
     );
     for server in &servers {
         assert_eq!(asked(server), (503, not_readable.clone()));
+        let list = get(server.port, "t3", &in_november("labels", &[OF_EFFECTIVE]));
+        assert_eq!((list.status, list.body), (503, not_readable.clone()));
     }
     for node in [node_a, node_c] {
         cluster.copying(LINES, node, "START").await;
@@ -414,4 +422,45 @@ async fn every_server_gives_the_same_tags() {
             }
         }
     }
+
+    // The pickers.
+    store_beside(database, clients[0]).await;
+    copied(&cluster, LINES, &cluster.node_c).await;
+    let all_clients = cluster.nodes().map(|node| &node.client);
+    let mut requests = Vec::new();
+    for server in &servers {
+        for (tenant, teams, keys) in [
+            ("t1", r#"["data","pay"]"#, &["enabled", "owner", "team"][..]),
+            (
+                "t2",
+                r#"["data","ops","pay"]"#,
+                &["enabled", "note", "owner", "team"],
+            ),
+        ] {
+            wait_for_source(server.port, tenant).await;
+            for (route, matches, data, statements) in [
+                ("label/__name__/values", &[][..], NAMES.to_owned(), 0),
+                ("labels", &[OF_EFFECTIVE], labels_with(keys), 1),
+                (
+                    "label/U__tag_3a_team/values",
+                    &[OF_EFFECTIVE],
+                    teams.to_owned(),
+                    1,
+                ),
+                (
+                    "label/provider/values",
+                    &[OF_EFFECTIVE, "costql:invoice"],
+                    r#"["AWS","Google Cloud"]"#.to_owned(),
+                    2,
+                ),
+            ] {
+                let path = in_november(route, matches);
+                let reply = get(server.port, tenant, &path);
+                let expected = (200, success(&data));
+                assert_eq!((reply.status, reply.body), expected, "{tenant}, {path}");
+                requests.push((reply.query_id, statements));
+            }
+        }
+    }
+    assert_lists(&all_clients, &requests).await;
 }

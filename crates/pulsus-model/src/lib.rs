@@ -8,6 +8,7 @@ mod float_histogram;
 mod histogram;
 mod labels;
 mod matcher;
+mod namespace;
 mod sample;
 mod tenant;
 mod time;
@@ -31,6 +32,7 @@ pub use histogram::{
 };
 pub use labels::{LabelError, LabelSet, resolve_structured_metadata, retain_non_empty_values};
 pub use matcher::{LabelMatcher, MatchOp};
+pub use namespace::Namespace;
 pub use sample::{LogSample, MetricSample, STALE_NAN_BITS, Series};
 pub use tenant::{
     MAX_TENANT_BYTES, TENANT_HEADER, Tenant, TenantError, is_identifier, tenant_from_headers,

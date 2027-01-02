@@ -407,7 +407,7 @@ async fn shutdown_background_tasks(
     reconnect_handle: JoinHandle<()>,
     label_cache_refresh_rx: oneshot::Receiver<JoinHandle<()>>,
     reprobe_rx: oneshot::Receiver<JoinHandle<()>>,
-    rollup_levels_rx: oneshot::Receiver<JoinHandle<()>>,
+    rollup_levels_rx: oneshot::Receiver<[JoinHandle<()>; 2]>,
     bill_removal_rx: oneshot::Receiver<JoinHandle<()>>,
 ) {
     reconnect_handle.abort();
@@ -434,9 +434,12 @@ async fn shutdown_background_tasks(
     }
     // Issue #18 part B: the rollup level loop, started beside the label
     // cache's refresh loop and stopped as it is.
-    if let Ok(levels_handle) = rollup_levels_rx.await {
-        levels_handle.abort();
-        let _ = levels_handle.await;
+    // So is the loop that reads who has a source of bills.
+    if let Ok(handles) = rollup_levels_rx.await {
+        for handle in handles {
+            handle.abort();
+            let _ = handle.await;
+        }
     }
     // Issue #1043: stopped between a look and its removal, it sends nothing.
     if let Ok(removal_handle) = bill_removal_rx.await {
@@ -723,8 +726,9 @@ struct WriterSlots {
 struct BackgroundHandoff {
     label_cache_refresh: oneshot::Sender<JoinHandle<()>>,
     reprobe: oneshot::Sender<JoinHandle<()>>,
-    /// Issue #18 part B: the rollup level loop's handle.
-    rollup_levels: oneshot::Sender<JoinHandle<()>>,
+    /// Issue #18 part B: the handles of the rollup level loop, and of the one
+    /// that reads who has a source of bills.
+    rollup_levels: oneshot::Sender<[JoinHandle<()>; 2]>,
     /// Issue #1043: the daily removal of old bill lines.
     bill_removal: oneshot::Sender<JoinHandle<()>>,
     /// Issue #18 part B: the slot that loop fills.
@@ -734,6 +738,27 @@ struct BackgroundHandoff {
     /// Issue #917 stage 3: the other servers the read cache asks on a miss,
     /// when `PULSUS_PEERS` names any.
     peers: Option<Arc<Peers>>,
+}
+
+/// Reads who has a source of bills, on a client over the shared pool.
+fn spawn_tenants_loop(
+    pool: &Arc<ChPool>,
+    config: &Config,
+    slot: &pulsus_read::metrics::rollup::LevelSlot,
+) -> Result<JoinHandle<()>, pulsus_clickhouse::ChError> {
+    use pulsus_read::languages;
+    let client = ChClient::from_shared_pool(Arc::clone(pool), config.query_timeout.0)
+        .with_consistency(consistency_from(config))?;
+    let (client, database) = (Arc::new(client), config.clickhouse.database.clone());
+    let read = move || {
+        let (client, database) = (Arc::clone(&client), database.clone());
+        async move { languages::read_tenants(&client, &database).await }
+    };
+    Ok(languages::spawn_tenants_loop(
+        Arc::clone(&slot.language_tenants),
+        read,
+        languages::TENANTS_REFRESH,
+    ))
 }
 
 /// Background task: repeatedly checks the server's preconditions and then
@@ -967,6 +992,17 @@ fn spawn_reconnect_loop(
                                         Arc::clone(&rollup_slot),
                                     );
                                 }
+                                let tenants_handle =
+                                    match spawn_tenants_loop(&pool, &config, &rollup_slot) {
+                                        Ok(handle) => handle,
+                                        Err(error) => {
+                                            tracing::error!(
+                                                error = %error,
+                                                "invalid clickhouse consistency config"
+                                            );
+                                            return;
+                                        }
+                                    };
                                 let levels_handle = pulsus_read::metrics::rollup::spawn_level_loop(
                                     rollup_slot,
                                     client,
@@ -974,7 +1010,7 @@ fn spawn_reconnect_loop(
                                     config.dist_suffix.clone(),
                                     config.cluster.clone(),
                                 );
-                                let _ = rollup_levels_tx.send(levels_handle);
+                                let _ = rollup_levels_tx.send([levels_handle, tenants_handle]);
                             }
                             Err(error) => {
                                 tracing::error!(
@@ -1847,7 +1883,7 @@ mod tests {
 
     /// A background task that was never started: its sender is dropped, so
     /// the receiver resolves at once.
-    fn no_task() -> oneshot::Receiver<JoinHandle<()>> {
+    fn no_task<Task>() -> oneshot::Receiver<Task> {
         let (tx, rx) = oneshot::channel();
         drop(tx);
         rx

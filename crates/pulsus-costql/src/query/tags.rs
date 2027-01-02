@@ -8,6 +8,12 @@ pub enum TagPart {
     State,
 }
 
+/// What stands before a key in the label of its text.
+pub const NAMED: &str = "tag:";
+
+/// A row for each key of a line.
+pub const EACH_KEY: &str = "arrayJoin(JSONExtractKeys(ifNull(Tags, '')))";
+
 /// What the three say of a tag's JSON text `raw`, which is empty for a key
 /// that is not there.
 const SAID_OF_RAW: &str = "\

@@ -321,9 +321,10 @@ async fn every_series_read_returns_the_seeded_series_with_their_labels() {
         let engine = &engine;
         async move {
             engine
-                .series(&no_tenant(), &[filter], window)
+                .series(&no_tenant(), &[filter], window, None)
                 .await
                 .expect("discovery")
+                .0
                 .into_iter()
                 .collect::<BTreeSet<Vec<(String, String)>>>()
         }
@@ -1262,33 +1263,37 @@ async fn an_old_series_is_not_discovered_in_a_short_window() {
         };
         assert_eq!(
             engine
-                .series(&no_tenant(), one, window)
+                .series(&no_tenant(), one, window, None)
                 .await
-                .expect("/series"),
+                .expect("/series")
+                .0,
             want_series,
             "/series {what}"
         );
         assert_eq!(
             engine
-                .label_names(&no_tenant(), one, window)
+                .label_names(&no_tenant(), one, window, None)
                 .await
-                .expect("/labels"),
+                .expect("/labels")
+                .0,
             vec!["__name__".to_string(), "job".to_string()],
             "/labels {what}"
         );
         assert_eq!(
             engine
-                .label_values(&no_tenant(), "job", one, window)
+                .label_values(&no_tenant(), "job", one, window, None)
                 .await
-                .expect("/label/job/values"),
+                .expect("/label/job/values")
+                .0,
             vec!["api".to_string()],
             "/label/job/values {what}"
         );
         assert_eq!(
             engine
-                .label_values(&no_tenant(), "__name__", one, window)
+                .label_values(&no_tenant(), "__name__", one, window, None)
                 .await
-                .expect("/label/__name__/values"),
+                .expect("/label/__name__/values")
+                .0,
             want_names,
             "/label/__name__/values {what}"
         );
@@ -1380,9 +1385,10 @@ async fn several_names_asked_at_once_answer_with_the_series_of_each() {
     ];
     for (what, tenant, filters, want_series, want_pods) in cases {
         let series = engine
-            .series(&tenant, filters, window)
+            .series(&tenant, filters, window, None)
             .await
-            .expect("/series");
+            .expect("/series")
+            .0;
         let value = |labels: &[(String, String)], key: &str| {
             let found = labels.iter().find(|(label, _)| label == key);
             found.expect("the label").1.clone()
@@ -1394,14 +1400,17 @@ async fn several_names_asked_at_once_answer_with_the_series_of_each() {
         assert_eq!(got.join(" "), want_series, "/series {what}");
         assert_eq!(
             engine
-                .label_names(&tenant, filters, window)
+                .label_names(&tenant, filters, window, None)
                 .await
-                .expect("/labels"),
+                .expect("/labels")
+                .0,
             ["__name__", "job", "pod"],
             "/labels {what}"
         );
-        let pods = engine.label_values(&tenant, "pod", filters, window).await;
-        assert_eq!(pods.expect("values").join(" "), want_pods, "pods {what}");
+        let pods = engine
+            .label_values(&tenant, "pod", filters, window, None)
+            .await;
+        assert_eq!(pods.expect("values").0.join(" "), want_pods, "pods {what}");
     }
     drop_database(&bootstrap, &db).await;
 }

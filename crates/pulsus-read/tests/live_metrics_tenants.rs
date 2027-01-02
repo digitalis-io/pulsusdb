@@ -512,9 +512,10 @@ async fn every_read_answers_its_own_tenant() {
         let window = fx.window();
         async move {
             let mut got: Vec<String> = engine
-                .series(&t, &[filter(which)], window)
+                .series(&t, &[filter(which)], window, None)
                 .await
                 .unwrap_or_else(|e| panic!("series {which}: {e:?}"))
+                .0
                 .iter()
                 .map(|s| series_text(s))
                 .collect();
@@ -593,17 +594,20 @@ async fn every_read_answers_its_own_tenant() {
         async move {
             (
                 engine
-                    .label_names(&t, &a, window)
+                    .label_names(&t, &a, window, None)
                     .await
-                    .expect("label names"),
+                    .expect("label names")
+                    .0,
                 engine
-                    .label_values(&t, "zone", &a, window)
+                    .label_values(&t, "zone", &a, window, None)
                     .await
-                    .expect("zone values"),
+                    .expect("zone values")
+                    .0,
                 engine
-                    .label_values(&t, "__name__", &a, window)
+                    .label_values(&t, "__name__", &a, window, None)
                     .await
-                    .expect("name values"),
+                    .expect("name values")
+                    .0,
             )
         }
     };

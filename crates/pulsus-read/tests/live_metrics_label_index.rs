@@ -408,9 +408,10 @@ async fn v1_name_less_selectors_answer_from_the_index() {
         let marker = fx.marker().await;
         let got = fx
             .engine
-            .series(&no_tenant(), &[filter(matchers.clone())], fx.window)
+            .series(&no_tenant(), &[filter(matchers.clone())], fx.window, None)
             .await
-            .unwrap_or_else(|e| panic!("{id}: {e:?}"));
+            .unwrap_or_else(|e| panic!("{id}: {e:?}"))
+            .0;
         assert_eq!(got.len(), want.len(), "{id}: series count");
         assert_eq!(got, want, "{id}: the label sets");
         let tables = fx.tables_since(&marker).await;
@@ -447,9 +448,10 @@ async fn v4_an_empty_value_reads_as_absent() {
         let marker = fx.marker().await;
         let got = fx
             .engine
-            .series(&no_tenant(), &[filter(matchers.clone())], fx.window)
+            .series(&no_tenant(), &[filter(matchers.clone())], fx.window, None)
             .await
-            .unwrap_or_else(|e| panic!("{matchers:?}: {e:?}"));
+            .unwrap_or_else(|e| panic!("{matchers:?}: {e:?}"))
+            .0;
         assert_eq!(got.len(), want, "{matchers:?}: {got:?}");
         let tables = fx.tables_since(&marker).await;
         assert!(fx.reads_index(&tables), "{matchers:?}: {tables:?}");
@@ -496,9 +498,10 @@ async fn v2_the_label_endpoints_answer_from_the_index() {
         let marker = fx.marker().await;
         let got = fx
             .engine
-            .label_names(&no_tenant(), &filters, fx.window)
+            .label_names(&no_tenant(), &filters, fx.window, None)
             .await
-            .expect("label names");
+            .expect("label names")
+            .0;
         assert_eq!(got, keys(&matchers), "{filters:?}");
         assert!(!got.contains(&"old_key".to_string()));
         assert!(
@@ -525,9 +528,10 @@ async fn v2_the_label_endpoints_answer_from_the_index() {
         let marker = fx.marker().await;
         let got = fx
             .engine
-            .label_values(&no_tenant(), key, &filters, fx.window)
+            .label_values(&no_tenant(), key, &filters, fx.window, None)
             .await
-            .expect("label values");
+            .expect("label values")
+            .0;
         assert_eq!(got, values(key, &matchers), "{key}");
         if key == "env" {
             assert!(got.contains(&String::new()), "env lists the empty value");
@@ -553,16 +557,18 @@ async fn v3_escaped_labels_round_trip() {
     let marker = fx.marker().await;
     assert_eq!(
         fx.engine
-            .label_values(&no_tenant(), "k", &[], fx.window)
+            .label_values(&no_tenant(), "k", &[], fx.window, None)
             .await
-            .expect("k values"),
+            .expect("k values")
+            .0,
         vec!["a\"b\\c".to_string()]
     );
     assert_eq!(
         fx.engine
-            .label_values(&no_tenant(), "n", &[], fx.window)
+            .label_values(&no_tenant(), "n", &[], fx.window, None)
             .await
-            .expect("n values"),
+            .expect("n values")
+            .0,
         vec!["line\nx".to_string()]
     );
     let got = fx
@@ -571,9 +577,11 @@ async fn v3_escaped_labels_round_trip() {
             &no_tenant(),
             &[filter(vec![m("k", MatchOp::Eq, "a\"b\\c")])],
             fx.window,
+            None,
         )
         .await
-        .expect("series");
+        .expect("series")
+        .0;
     let names: BTreeMap<String, String> =
         got.first().expect("one series").iter().cloned().collect();
     assert_eq!(names.get("__name__").map(String::as_str), Some("esc"));

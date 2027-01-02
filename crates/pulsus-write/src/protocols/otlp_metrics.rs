@@ -78,6 +78,7 @@ use crate::protocols::otlp_exp_histogram::to_native_histogram;
 use crate::protocols::prom_metric_name::{
     IDENTIFYING_RESOURCE_ATTRS, LabelNamer, MetricKind, MetricNamer, UnitNamer, job_and_instance,
 };
+use crate::protocols::reserved_name::refuse_reserved;
 
 /// The per-request cap on [`parse`]'s **estimated expanded output bytes**
 /// (see the module doc's "Expansion budget" section). Own constant, same
@@ -169,7 +170,7 @@ const BASE64_EXPANSION_FACTOR: usize = 2;
 /// Byte cap on any untrusted wire-derived string embedded in a rejection
 /// message via [`diag_snippet`] — mirrors
 /// `otlp_traces::DIAG_SNIPPET_MAX_BYTES`.
-const DIAG_SNIPPET_MAX_BYTES: usize = 128;
+pub(super) const DIAG_SNIPPET_MAX_BYTES: usize = 128;
 
 /// Truncates untrusted wire-derived text for embedding in a rejection
 /// message (issue #62): reject-path message construction happens BEFORE any
@@ -180,7 +181,7 @@ const DIAG_SNIPPET_MAX_BYTES: usize = 128;
 /// diagnostics ONLY — never the success-path `{name}_bucket`/`_count`/`_sum`
 /// output-name construction, whose bytes are fingerprint/identity critical.
 /// Mirrors `otlp_traces::diag_snippet`.
-fn diag_snippet(s: &str, max: usize) -> Cow<'_, str> {
+pub(super) fn diag_snippet(s: &str, max: usize) -> Cow<'_, str> {
     if s.len() <= max {
         return Cow::Borrowed(s);
     }
@@ -620,6 +621,7 @@ fn parse_metric(
             .map_err(LogsIngestError::InvalidMetricName)?
             .as_str(),
     );
+    refuse_reserved(&name)?;
 
     let metric_type = match data {
         metric::Data::Gauge(_) => "gauge",
@@ -2408,6 +2410,54 @@ mod tests {
         assert_eq!(&*out.metadata[0].metric_name, "cpu_usage");
         assert_eq!(out.metadata[0].metric_type, "gauge");
         assert_eq!(out.metadata[0].updated_ns, 0);
+    }
+
+    /// T6 of query plan 5.
+    #[test]
+    fn a_reserved_name_refuses_the_request() {
+        let point = || number_dp(1_700_000_000_000_000_000, 1.0, vec![]);
+        let parsed = |metrics: Vec<Metric>| {
+            let sent = request(vec![ResourceMetrics {
+                resource: None,
+                scope_metrics: vec![scope_metrics(metrics)],
+                schema_url: String::new(),
+            }]);
+            parse(&sent, 0)
+        };
+        let with = |data: metric::Data| Metric {
+            data: Some(data),
+            ..gauge_metric("costql:legacy", point())
+        };
+        let histogram = metric::Data::Histogram(Histogram {
+            data_points: vec![],
+            aggregation_temporality: 2,
+        });
+        let described = metric::Data::Gauge(Gauge {
+            data_points: vec![],
+        });
+        for refused in [
+            gauge_metric("costql:legacy", point()),
+            with(histogram),
+            with(described),
+        ] {
+            let refused = parsed(vec![gauge_metric("up", point()), refused]);
+            let message = refused.expect_err("it is refused").to_string();
+            assert_eq!(
+                message,
+                "metric name costql:legacy is reserved for cost names"
+            );
+        }
+        let long = format!("costql:{}", "x".repeat(993));
+        let refused = parsed(vec![gauge_metric(&long, point())]);
+        let message = refused.expect_err("it is refused").to_string();
+        let start = &long[..DIAG_SNIPPET_MAX_BYTES];
+        let expected =
+            format!("metric name {start}…[872 bytes truncated] is reserved for cost names");
+        assert_eq!(message, expected);
+
+        let stored = parsed(vec![gauge_metric("costql.legacy", point())]);
+        let stored = stored.expect("it is stored");
+        assert_eq!(&*stored.samples[0].metric_name, "costql_legacy");
     }
 
     #[test]

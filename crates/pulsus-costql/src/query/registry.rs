@@ -3,6 +3,7 @@
 
 use pulsus_language::error::Code;
 use pulsus_language::registry::{self, Registry, Shown, Use, label};
+use pulsus_model::Namespace;
 
 use crate::catalogue::DateBasis;
 use crate::coverage::Tells;
@@ -47,7 +48,7 @@ pub type NamedLabel = registry::NamedLabel<Value>;
 
 /// The names and labels that can be asked for.
 pub static COST: Registry<Amount, Value> = Registry {
-    prefix: "costql:",
+    prefix: Namespace::Cost.prefix(),
     noun: "cost name",
     unknown: Code::UnknownCostName,
     names: NAMES,
@@ -60,23 +61,35 @@ const fn name(name: &'static str, here: Option<Amount>) -> Name {
         chart: None,
         moved: None,
         picked: "charges",
+        help: "",
         labels: LABELS,
     }
 }
 
-const fn of_lines(asked: &'static str, column: &'static str, basis: &'static str) -> Name {
+const fn of_lines(
+    asked: &'static str,
+    column: &'static str,
+    basis: &'static str,
+    help: &'static str,
+) -> Name {
     let dates = DateBasis::Charges;
-    name(
-        asked,
-        Some(Amount {
-            column,
-            basis,
-            dates,
-        }),
-    )
+    let amount = Amount {
+        column,
+        basis,
+        dates,
+    };
+    Name {
+        help,
+        ..name(asked, Some(amount))
+    }
 }
 
-const fn of_bills(asked: &'static str, column: &'static str, basis: &'static str) -> Name {
+const fn of_bills(
+    asked: &'static str,
+    column: &'static str,
+    basis: &'static str,
+    help: &'static str,
+) -> Name {
     let dates = DateBasis::Bills;
     let amount = Amount {
         column,
@@ -87,6 +100,7 @@ const fn of_bills(asked: &'static str, column: &'static str, basis: &'static str
         chart: Some("ask for one figure, or sum by (billing_month)"),
         moved: Some("the time range picks the bills"),
         picked: "bills",
+        help,
         labels: LABELS_OF_BILLS,
         ..name(asked, Some(amount))
     }
@@ -98,11 +112,36 @@ const fn later(asked: &'static str) -> Name {
 }
 
 static NAMES: &[Name] = &[
-    of_lines("costql:billed", "BilledCost", "billed"),
-    of_lines("costql:effective", "EffectiveCost", "effective"),
-    of_lines("costql:list", "ListCost", "list"),
-    of_lines("costql:contracted", "ContractedCost", "contracted"),
-    of_bills("costql:invoice", "BilledCost", "billed"),
+    of_lines(
+        "costql:billed",
+        "BilledCost",
+        "billed",
+        "Cost as it is billed, by charge date.",
+    ),
+    of_lines(
+        "costql:effective",
+        "EffectiveCost",
+        "effective",
+        "Cost with commitments and prepayments spread over the charges they cover, by charge date.",
+    ),
+    of_lines(
+        "costql:list",
+        "ListCost",
+        "list",
+        "Cost at list prices, by charge date.",
+    ),
+    of_lines(
+        "costql:contracted",
+        "ContractedCost",
+        "contracted",
+        "Cost at the prices agreed with the provider, by charge date.",
+    ),
+    of_bills(
+        "costql:invoice",
+        "BilledCost",
+        "billed",
+        "Cost of whole bills; the time range picks the bills; ask for one figure (an instant query).",
+    ),
     later("costql:pricing_currency_effective"),
     later("costql:consumed_quantity"),
     later("costql:pricing_quantity"),
@@ -252,6 +291,26 @@ const fn labels(billing_month: Label) -> [Label; 37] {
         date("charge_period_start", Source::Date),
         date("charge_period_end", Source::Date),
     ]
+}
+
+/// What a picker says of the time of a name's lists.
+const fn listed_time(dates: DateBasis) -> &'static str {
+    match dates {
+        DateBasis::Charges => {
+            "Its lists go back at least 31 days from the end of the time range, so what you pick \
+             there can have no cost in the time shown."
+        }
+        DateBasis::Bills => {
+            "Its lists go back at least 31 days from the end of the time range and show the \
+             charges of every bill whose period overlaps that time; the range can count fewer \
+             bills or none, so what you pick there can give nothing."
+        }
+    }
+}
+
+/// The names that are answered, each with its description, in their order.
+pub fn described() -> Vec<(&'static str, String)> {
+    Vec::new()
 }
 
 /// Amounts that differ in `label` are in different currencies.
@@ -457,5 +516,63 @@ mod tests {
         ] {
             assert_eq!(found(name), None, "{name}");
         }
+
+        for name in ["costql:effective", "costql:invoice"] {
+            for label in LABELS {
+                let asked = match label.name.ends_with(':') {
+                    true => format!("{}team", label.name),
+                    false => label.name.to_owned(),
+                };
+                let is_date = matches!(label.value.source, Source::Date | Source::BillMonth);
+                assert_eq!(COST.has(name, &asked), !is_date, "{name}, {asked}");
+            }
+            for label in ["tag:", "billing_month", "job", ""] {
+                assert!(!COST.has(name, label), "{name}, {label}");
+            }
+        }
+        assert!(!COST.has("costql:invoice_list", "provider"));
+    }
+
+    /// T4 of query plan 5.
+    #[test]
+    fn what_a_name_is() {
+        const OF_CHARGES: &str = "Its lists go back at least 31 days from the end of the time \
+                                  range, so what you pick there can have no cost in the time shown.";
+        const OF_BILLS: &str = "Its lists go back at least 31 days from the end of the time range \
+                                and show the charges of every bill whose period overlaps that \
+                                time; the range can count fewer bills or none, so what you pick \
+                                there can give nothing.";
+        let expected = [
+            (
+                "costql:billed",
+                "Cost as it is billed, by charge date. Ask sum_over_time(costql:billed[$__range]).",
+                OF_CHARGES,
+            ),
+            (
+                "costql:contracted",
+                "Cost at the prices agreed with the provider, by charge date. \
+                 Ask sum_over_time(costql:contracted[$__range]).",
+                OF_CHARGES,
+            ),
+            (
+                "costql:effective",
+                "Cost with commitments and prepayments spread over the charges they cover, by \
+                 charge date. Ask sum_over_time(costql:effective[$__range]).",
+                OF_CHARGES,
+            ),
+            (
+                "costql:invoice",
+                "Cost of whole bills; the time range picks the bills; ask for one figure (an \
+                 instant query). Ask sum_over_time(costql:invoice[$__range]).",
+                OF_BILLS,
+            ),
+            (
+                "costql:list",
+                "Cost at list prices, by charge date. Ask sum_over_time(costql:list[$__range]).",
+                OF_CHARGES,
+            ),
+        ];
+        let expected = expected.map(|(name, first, last)| (name, format!("{first} {last}")));
+        assert_eq!(described(), expected);
     }
 }

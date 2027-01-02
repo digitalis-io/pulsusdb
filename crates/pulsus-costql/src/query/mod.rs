@@ -9,12 +9,14 @@
 //! | [`grid`] | the windows and the times of a request, and what becomes of each |
 //! | [`render`] | the statements' texts and their parameters |
 //! | [`bills`] | which whole bills a range picks, and the state of each |
+//! | [`lists`] | what a picker shows of the published charges |
 //! | [`money`] | how money is rounded and printed |
 //! | [`notes`] | what an answer says beside its amounts |
 //! | [`tags`] | what a tag is: its text, its type and its state |
 
 pub mod bills;
 pub mod grid;
+pub mod lists;
 pub mod money;
 pub mod notes;
 pub mod question;

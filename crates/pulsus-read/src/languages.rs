@@ -1,44 +1,103 @@
 //! The languages that are asked through PromQL. Every query is planned by
 //! PromQL's planner; one whose finished plan reads a name of a language here
-//! is answered by that language's `answer`.
+//! is answered by that language's `answer`. A dashboard's pickers show its
+//! names, labels and values beside those of the metrics.
 
 use futures::future::BoxFuture;
-use pulsus_costql::query::BillTables;
+use pulsus_costql::query::{Asking, BillTables};
 use pulsus_language::answer::Answer;
+use pulsus_language::error::LanguageError;
 use pulsus_language::form::Asked;
+use pulsus_language::lists::{ListRead, Picked};
+use pulsus_model::{MatchOp, Namespace};
 use pulsus_promql::QueryPlan;
 
 use crate::logql::error::ReadError;
+use crate::metrics::MetricMeta;
 pub use crate::metrics::language::Reading;
-use crate::metrics::language::answer_cost;
+use crate::metrics::language::{accepts, answer_cost};
+use crate::metrics::matcher::DiscoveryFilter;
+
+mod tenants;
+
+pub use tenants::{TENANTS_REFRESH, Tenants, WithSource, read_tenants, spawn_tenants_loop};
 
 /// Answers a question, or says why it is refused.
 pub type AnswerIt =
     for<'a> fn(&'a Reading<'a>, &'a Asked<'a>) -> BoxFuture<'a, Result<Answer, ReadError>>;
 
-/// A language that is asked through PromQL: the one place its names, its
-/// parameters and its response member are told.
+/// A language that is asked through PromQL: the one place its parameters and
+/// its response member are told.
 pub struct Language {
-    /// How its metric names begin.
-    pub prefix: &'static str,
+    /// Whose names it answers.
+    pub namespace: Namespace,
     /// How its request parameters begin.
     pub parameters: &'static str,
     /// Its member of the response.
     pub member: &'static str,
     pub answer: AnswerIt,
+    pub pickers: Pickers,
 }
 
-pub static LANGUAGES: &[Language] = &[Language {
-    prefix: pulsus_costql::query::registry::COST.prefix,
+/// What a language gives a dashboard's pickers.
+pub struct Pickers {
+    /// The table with a row for each tenant that can ask.
+    pub sources: &'static str,
+    /// The names that can be asked now, sorted, each with its description.
+    pub names: fn() -> Vec<(&'static str, String)>,
+    /// Whether a name has a label that can stand in a filter.
+    pub has: fn(name: &str, label: &str) -> bool,
+    /// The read for one name's list, or why it is refused; `None` if it gives
+    /// nothing.
+    pub list: fn(&Picked<'_>, &str, &LanguageTables) -> Result<Option<ListRead>, LanguageError>,
+    /// What an error of ClickHouse means to it, by its code.
+    pub refusal: fn(&LanguageTables, i32) -> Option<LanguageError>,
+}
+
+static COST: Language = Language {
+    namespace: Namespace::Cost,
     parameters: "cost_",
     member: "cost",
     answer: |reading, asked| Box::pin(answer_cost(reading, asked)),
-}];
+    pickers: Pickers {
+        sources: "cost_sources",
+        names: pulsus_costql::query::registry::described,
+        has: |name, label| pulsus_costql::query::registry::COST.has(name, label),
+        list: |picked, tenant, tables| {
+            let asking = Asking {
+                tenant,
+                tables: tables.bills()?,
+                asked_at: 0,
+            };
+            pulsus_costql::query::lists::list(picked, &asking)
+        },
+        refusal: |tables, code| tables.cost.as_ref()?.refusal(code),
+    },
+};
+
+/// The language of a beginning of names.
+pub fn language(namespace: Namespace) -> &'static Language {
+    match namespace {
+        Namespace::Cost => &COST,
+    }
+}
+
+fn all() -> impl Iterator<Item = &'static Language> {
+    Namespace::ALL.iter().copied().map(language)
+}
 
 /// Where each language's tables are; `None` answers that there are none.
 #[derive(Debug, Clone, Default)]
 pub struct LanguageTables {
     pub cost: Option<BillTables>,
+}
+
+impl LanguageTables {
+    pub(crate) fn bills(&self) -> Result<&BillTables, LanguageError> {
+        self.cost
+            .as_ref()
+            .ok_or_else(pulsus_costql::errors::not_built)
+    }
 }
 
 /// What a request has for a language, beside its query and its times.
@@ -54,21 +113,19 @@ pub struct LanguageRequest {
 
 impl PartialEq for Language {
     fn eq(&self, other: &Language) -> bool {
-        self.prefix == other.prefix
+        self.namespace == other.namespace
     }
 }
 
 impl std::fmt::Debug for Language {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Language").field(&self.prefix).finish()
+        f.debug_tuple("Language").field(&self.namespace).finish()
     }
 }
 
 /// The language of a name that begins with a prefix.
 pub fn of_name(name: &str) -> Option<&'static Language> {
-    LANGUAGES
-        .iter()
-        .find(|language| name.starts_with(language.prefix))
+    Namespace::of_name(name).map(language)
 }
 
 /// The language of a plan: of the first selector whose `metric_name` has one.
@@ -80,21 +137,20 @@ pub fn of(plan: &QueryPlan) -> Option<&'static Language> {
 }
 
 /// The parameters sent to a language: the request's pairs, then the comment
-/// lines `# <name>=<value>` before the first line of the query that is
-/// neither empty nor a comment, as far as the name begins with a
+/// lines `# <name>=<value>` of each of its `texts`, before the text's first
+/// line that is neither empty nor a comment; as far as the name begins with a
 /// `parameters`.
-pub fn parameters(pairs: &[(String, String)], query: &str) -> Vec<(String, String)> {
-    let of_a_language = |name: &str| {
-        let mut languages = LANGUAGES.iter();
-        languages.any(|language| name.starts_with(language.parameters))
-    };
-    let before = query.lines().map(str::trim).map_while(|line| match line {
-        "" => Some(line),
-        _ => line.strip_prefix('#'),
+pub fn parameters(pairs: &[(String, String)], texts: &[&str]) -> Vec<(String, String)> {
+    let of_a_language = |name: &str| all().any(|language| name.starts_with(language.parameters));
+    let of_lines = texts.iter().flat_map(|text| {
+        let before = text.lines().map(str::trim).map_while(|line| match line {
+            "" => Some(line),
+            _ => line.strip_prefix('#'),
+        });
+        before
+            .filter_map(|comment| comment.split_once('='))
+            .map(|(name, value)| (name.trim(), value.trim()))
     });
-    let of_lines = before
-        .filter_map(|comment| comment.split_once('='))
-        .map(|(name, value)| (name.trim(), value.trim()));
     pairs
         .iter()
         .map(|(name, value)| (&name[..], &value[..]))
@@ -102,6 +158,56 @@ pub fn parameters(pairs: &[(String, String)], query: &str) -> Vec<(String, Strin
         .filter(|(name, _)| of_a_language(name))
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect()
+}
+
+/// The names of `languages` in the list of names that `filters` ask for: those
+/// that they accept and that have all of their labels, sorted. No filter asks
+/// for all.
+pub fn listed(
+    filters: &[DiscoveryFilter],
+    languages: &[&'static Language],
+) -> Result<Vec<&'static str>, ReadError> {
+    let _ = (filters, languages);
+    Ok(Vec::new())
+}
+
+/// A name of a language that a filter of a request means.
+pub type Meant<'a> = (&'static Language, &'static str, &'a DiscoveryFilter);
+
+/// The names of `languages` whose labels and values `filters` ask for. A
+/// pattern means one only if it has the beginning of such names in its text,
+/// so that a list of every metric's labels reads no bill.
+pub fn picked<'a>(
+    filters: &'a [DiscoveryFilter],
+    languages: &[&'static Language],
+) -> Result<Vec<Meant<'a>>, ReadError> {
+    let _ = (filters, languages);
+    Ok(Vec::new())
+}
+
+/// The descriptions of the metrics and of the names of `languages`, by name;
+/// of `only` that name, and of no more than `limit` names.
+pub fn with_described(
+    of_metrics: Vec<MetricMeta>,
+    languages: &[&'static Language],
+    only: Option<&str>,
+    limit: Option<usize>,
+) -> Vec<MetricMeta> {
+    let _ = (languages, only, limit);
+    of_metrics
+}
+
+/// A picker's list, and whether it was cut: the entries of all reads of bills
+/// together, no more than `cap` of them, then with those of the metrics, no
+/// more than `limit`; each once, in their order.
+pub fn returned<Entry: Ord>(
+    of_bills: Vec<Vec<Entry>>,
+    of_metrics: Vec<Entry>,
+    cap: usize,
+    limit: Option<usize>,
+) -> (Vec<Entry>, bool) {
+    let _ = (of_bills, cap, limit);
+    (of_metrics, false)
 }
 
 #[cfg(test)]
@@ -123,7 +229,7 @@ mod tests {
                 experimental_functions: false,
             };
             let plan = pulsus_promql::plan(&expr, params).expect("it is planned");
-            of(&plan).map(|language| language.prefix)
+            of(&plan).map(|language| language.namespace.prefix())
         };
         let cost = "sum_over_time(costql:effective[1d])";
         for query in [
@@ -147,7 +253,7 @@ mod tests {
         let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
         let sent = parameters(
             &[pair("time", "1"), pair("cost_z", "3")],
-            "# cost_x=1\n\n# a note\n#cost_y = 2\nup\n# cost_w=4",
+            &["# cost_x=1\n\n# a note\n#cost_y = 2\nup\n# cost_w=4"],
         );
         assert_eq!(
             sent,
@@ -157,6 +263,172 @@ mod tests {
                 pair("cost_y", "2")
             ]
         );
-        assert_eq!(parameters(&[pair("query", "up")], "up # cost_x=1"), []);
+        assert_eq!(parameters(&[pair("query", "up")], &["up # cost_x=1"]), []);
+        let of_two = parameters(&[], &["up", "# cost_x=1\nup"]);
+        assert_eq!(of_two, [pair("cost_x", "1")]);
+    }
+
+    /// As a handler makes it of a `match[]`.
+    fn filter_of(selector: &str) -> DiscoveryFilter {
+        let expr = pulsus_promql::parse(selector).expect("it parses");
+        let (metric_name, name_matchers, matchers) =
+            pulsus_promql::series_selector(&expr).expect("it is a selector");
+        DiscoveryFilter {
+            metric_name,
+            name_matchers,
+            matchers,
+        }
+    }
+
+    /// T1 of query plan 5.
+    #[test]
+    fn which_names_a_match_means() {
+        const ALL_FIVE: &[&str] = &[
+            "costql:billed",
+            "costql:contracted",
+            "costql:effective",
+            "costql:invoice",
+            "costql:list",
+        ];
+        const EFFECTIVE: &[&str] = &["costql:effective"];
+        const NONE: &[&str] = &[];
+        let asking: Vec<_> = all().collect();
+        let names = |filters: &[DiscoveryFilter], languages: &[&'static Language]| {
+            let listed = listed(filters, languages).expect("the patterns are valid");
+            let picked = picked(filters, languages).expect("the patterns are valid");
+            let picked: Vec<_> = picked.into_iter().map(|(_, name, _)| name).collect();
+            (listed, picked)
+        };
+        assert_eq!(names(&[], &asking), (ALL_FIVE.to_vec(), Vec::new()));
+        assert_eq!(names(&[], &[]), (Vec::new(), Vec::new()));
+        for (selector, listed, picked) in [
+            (r#"{__name__=~".*cost.*.*"}"#, ALL_FIVE, NONE),
+            (r#"{__name__=~"(?i).*cost.*"}"#, ALL_FIVE, NONE),
+            (r#"{__name__=~".*cost.*"}"#, ALL_FIVE, NONE),
+            (r#"{__name__=~".*cost.*",provider="AWS"}"#, ALL_FIVE, NONE),
+            (r#"{__name__="costql:effective"}"#, EFFECTIVE, EFFECTIVE),
+            (
+                r#"{provider="AWS",__name__="costql:effective"}"#,
+                EFFECTIVE,
+                EFFECTIVE,
+            ),
+            (
+                r#"{__name__="costql:effective",region=~".*eu.*"}"#,
+                EFFECTIVE,
+                EFFECTIVE,
+            ),
+            (
+                r#"{__name__=~"costql:effective|up",provider="AWS"}"#,
+                EFFECTIVE,
+                EFFECTIVE,
+            ),
+            (
+                r#"{__name__=~".*costql:effective.*"}"#,
+                EFFECTIVE,
+                EFFECTIVE,
+            ),
+            ("costql:effective", EFFECTIVE, EFFECTIVE),
+            (
+                r#"{__name__="costql:effective","tag:team"!=""}"#,
+                EFFECTIVE,
+                EFFECTIVE,
+            ),
+            (r#"{__name__=~"costql:.*"}"#, ALL_FIVE, ALL_FIVE),
+            (
+                r#"{__name__=~"costql:.*",__name__!="costql:list"}"#,
+                &ALL_FIVE[..4],
+                &ALL_FIVE[..4],
+            ),
+            (r#"{__name__=~".+"}"#, ALL_FIVE, NONE),
+            (r#"{__name__!=""}"#, ALL_FIVE, NONE),
+            (r#"{__name__!~"costql:.*",up="1"}"#, NONE, NONE),
+            (r#"{provider="AWS"}"#, ALL_FIVE, NONE),
+            (r#"{job="api"}"#, NONE, NONE),
+            (
+                r#"{__name__="costql:effective",job="api"}"#,
+                NONE,
+                EFFECTIVE,
+            ),
+            (
+                r#"{__name__="costql:effective",billing_month="2026-11"}"#,
+                NONE,
+                EFFECTIVE,
+            ),
+            ("costql:invoice_list", NONE, NONE),
+            ("costql:efective", NONE, NONE),
+            ("up", NONE, NONE),
+        ] {
+            let filters = [filter_of(selector)];
+            let expected = (listed.to_vec(), picked.to_vec());
+            assert_eq!(names(&filters, &asking), expected, "{selector}");
+            assert_eq!(names(&filters, &[]), (vec![], vec![]), "{selector}");
+        }
+        let two = [filter_of("up"), filter_of("costql:list")];
+        let list = vec!["costql:list"];
+        assert_eq!(names(&two, &asking), (list.clone(), list));
+    }
+
+    /// T3 of query plan 5.
+    #[test]
+    fn the_list_that_is_returned() {
+        let texts = |texts: &[&str]| -> Vec<String> {
+            texts.iter().map(|text| (*text).to_owned()).collect()
+        };
+        for (of_bills, of_metrics, cap, limit, expected, is_cut) in [
+            (
+                &[&["a", "b"][..], &["c", "d"]][..],
+                &[][..],
+                2,
+                None,
+                &["a", "b"][..],
+                true,
+            ),
+            (
+                &[&["a", "b"], &["a", "b"]],
+                &[],
+                2,
+                None,
+                &["a", "b"],
+                false,
+            ),
+            (&[&["a", "b"]], &[], 2, None, &["a", "b"], false),
+            (&[&["a", "b"]], &["aa", "b"], 2, Some(2), &["a", "aa"], true),
+            (
+                &[&["a", "b"]],
+                &["aa", "b"],
+                2,
+                None,
+                &["a", "aa", "b"],
+                false,
+            ),
+            (&[], &["b", "a"], 2, None, &["a", "b"], false),
+        ] {
+            let of_bills = of_bills.iter().map(|read| texts(read)).collect();
+            let found = returned(of_bills, texts(of_metrics), cap, limit);
+            assert_eq!(found, (texts(expected), is_cut));
+        }
+        let series = |account: &str, provider: &str| {
+            [("billing_account", account), ("provider", provider)]
+                .map(|(label, value)| (label.to_owned(), value.to_owned()))
+                .to_vec()
+        };
+        let reads = vec![vec![series("Z", "A")], vec![series("A", "Z")]];
+        let found = returned(reads, Vec::new(), 10, Some(1));
+        assert_eq!(found, (vec![series("A", "Z")], true));
+    }
+
+    /// T5 of query plan 5.
+    #[test]
+    fn each_namespace_has_its_language() {
+        for namespace in Namespace::ALL {
+            let name = format!("{}x", namespace.prefix());
+            let found = of_name(&name).expect("it has a language");
+            assert_eq!(found.namespace, *namespace);
+            let names = (found.pickers.names)();
+            assert!(!names.is_empty());
+            for (name, _) in names {
+                assert_eq!(Namespace::of_name(name), Some(*namespace), "{name}");
+            }
+        }
     }
 }

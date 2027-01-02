@@ -400,7 +400,7 @@ fn query_options(
             limit,
             stats_requested: params::nonempty(pairs, "stats").is_some(),
             language_request: LanguageRequest {
-                parameters: pulsus_read::languages::parameters(pairs, query),
+                parameters: pulsus_read::languages::parameters(pairs, &[query]),
                 most_series: limit,
                 now_ms: params::now_ms(),
             },
@@ -836,32 +836,24 @@ async fn labels_impl(
     let matches = params::get_all(&pairs, "match[]");
     let filters = parse_match_selectors(&matches)?;
     let filters = &filters;
-    let names = with_engine(&state, None, |engine| async move {
-        Ok(engine.label_names(tenant, filters, window).await?)
+    let options = list_options(&pairs, &matches);
+    let (names, is_cut) = with_engine(&state, options, |engine| async move {
+        Ok(engine.label_names(tenant, filters, window, limit).await?)
     })
     .await?;
-    let warn = truncated(&names, limit);
-    Ok(encode::string_array_response(
-        truncate(names, limit),
-        warning_for(warn),
-    ))
+    Ok(encode::string_array_response(names, warning_for(is_cut)))
 }
 
-/// Issue #471 M4. `true` iff the discovery `limit` actually cut the
-/// result, which is the only case the reference warns in.
-fn truncated<T>(items: &[T], limit: Option<usize>) -> bool {
-    matches!(limit, Some(n) if items.len() > n)
-}
-
-/// Truncation is applied **last**, to the already-sorted, already-deduped
-/// result: the ordering is the engine's `BTreeSet`/`sort`+`dedup` order,
-/// not the SQL's, so "the first N" only means anything after that ordering
-/// exists. It is a response-size cap, never a scan bound.
-fn truncate<T>(mut items: Vec<T>, limit: Option<usize>) -> Vec<T> {
-    if let Some(n) = limit {
-        items.truncate(n);
+/// What a list of names, labels, values or series has for a language: its
+/// parameters, and those in the comments of each `match[]`.
+fn list_options(pairs: &[(String, String)], matches: &[&str]) -> EngineOptions {
+    EngineOptions {
+        language_request: LanguageRequest {
+            parameters: pulsus_read::languages::parameters(pairs, matches),
+            ..LanguageRequest::default()
+        },
+        ..EngineOptions::default()
     }
-    items
 }
 
 fn warning_for(truncated: bool) -> Option<&'static str> {
@@ -909,15 +901,14 @@ async fn label_values_impl(
     let matches = params::get_all(&pairs, "match[]");
     let filters = parse_match_selectors(&matches)?;
     let filters = &filters;
-    let values = with_engine(&state, None, |engine| async move {
-        Ok(engine.label_values(tenant, name, filters, window).await?)
+    let options = list_options(&pairs, &matches);
+    let (values, is_cut) = with_engine(&state, options, |engine| async move {
+        Ok(engine
+            .label_values(tenant, name, filters, window, limit)
+            .await?)
     })
     .await?;
-    let warn = truncated(&values, limit);
-    Ok(encode::string_array_response(
-        truncate(values, limit),
-        warning_for(warn),
-    ))
+    Ok(encode::string_array_response(values, warning_for(is_cut)))
 }
 
 // ---------------------------------------------------------------------
@@ -973,15 +964,12 @@ async fn series_impl(
     let limit = params::parse_truncation_limit(params::get(&pairs, "limit"))?;
     let filters = parse_match_selectors(&matches)?;
     let filters = &filters;
-    let data = with_engine(&state, None, |engine| async move {
-        Ok(engine.series(tenant, filters, window).await?)
+    let options = list_options(&pairs, &matches);
+    let (data, is_cut) = with_engine(&state, options, |engine| async move {
+        Ok(engine.series(tenant, filters, window, limit).await?)
     })
     .await?;
-    let warn = truncated(&data, limit);
-    Ok(encode::series_response(
-        truncate(data, limit),
-        warning_for(warn),
-    ))
+    Ok(encode::series_response(data, warning_for(is_cut)))
 }
 
 // ---------------------------------------------------------------------

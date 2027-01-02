@@ -29,6 +29,8 @@ pub struct Name<Amount: 'static, Value: 'static> {
     pub moved: Option<&'static str>,
     /// What the time range picks, as in "charges".
     pub picked: &'static str,
+    /// What it is, in one sentence.
+    pub help: &'static str,
     pub labels: &'static [Label<Value>],
 }
 

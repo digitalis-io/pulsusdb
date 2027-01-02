@@ -13,6 +13,8 @@ mod costql;
 mod costql_bills;
 #[path = "support/costql_days.rs"]
 mod costql_days;
+#[path = "support/costql_pickers.rs"]
+mod costql_pickers;
 #[path = "support/costql_query.rs"]
 mod costql_query;
 #[path = "support/costql_single.rs"]
@@ -39,6 +41,10 @@ use costql_bills::{Bill, IN_THE_FILE, pounds, state_of, two_months};
 use costql_days::{
     Books, HOUR, Invoice, OF_DECEMBER, OF_NOVEMBER, SEPTEMBER, Source, amounts, charge,
     complete_until, day, four_sources, manifest_of, sent, shown, warnings, written,
+};
+use costql_pickers::{
+    GROUPS, NAMES, OF_EFFECTIVE, assert_lists, cut, in_november, labels_with, list, listed, series,
+    store as store_november, success, wait_for_source,
 };
 use costql_query::{
     CHART, DAY, DECEMBER, Expected, FIRST_QUERY, JANUARY, Ledger, NOVEMBER, OCTOBER, OF_BOTH,
@@ -481,9 +487,9 @@ async fn bills_come_meanwhile(port: u16, database: ScopedDb, limit: Option<u64>)
     (reply, of_bills)
 }
 
-/// A remote write of `costql:effective{job="a"}` and `up`, each with a
-/// sample, a description and an exemplar at `now`, in milliseconds.
-fn pushed(now: i64) -> Vec<u8> {
+/// A remote write of `names`, each with `job="a"`, a sample, a description
+/// and an exemplar at `now`, in milliseconds.
+fn pushed(names: &[&str], now: i64) -> Vec<u8> {
     use prost::Message;
     use pulsus_write::protocols::remote_write::{
         Exemplar, Label, MetricMetadataProto, Sample, TimeSeries, WriteRequest,
@@ -492,7 +498,6 @@ fn pushed(now: i64) -> Vec<u8> {
         name: name.to_owned(),
         value: value.to_owned(),
     };
-    let names = ["costql:effective", "up"];
     let request = WriteRequest {
         timeseries: names
             .iter()
@@ -525,7 +530,39 @@ fn pushed(now: i64) -> Vec<u8> {
         .expect("compress the write")
 }
 
-/// T18.
+/// The headers of a remote write of `t1`.
+const REMOTE_WRITE: [(&str, &str); 2] = [
+    ("x-scope-orgid", "t1"),
+    ("content-type", "application/x-protobuf"),
+];
+
+/// Stores `up{job="a"}` at `seconds`, and waits until it is found.
+async fn with_up(server: &Server, seconds: i64) {
+    let sent = pushed(&["up"], seconds * 1_000);
+    let reply = call(server.port, "POST", "/api/v1/write", &REMOTE_WRITE, sent);
+    assert!(reply.status < 300, "{}: {}", reply.status, reply.body);
+    let times = Some((seconds - 600, seconds + 60));
+    for path in [
+        list("series", &["up"], times),
+        list("series", &[r#"{__name__=~"up"}"#], times),
+        format!(
+            "/api/v1/query_exemplars?query=up&start={}&end={}",
+            seconds - 600,
+            seconds + 60
+        ),
+    ] {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while get(server.port, "t1", &path).body == success("[]") {
+            assert!(Instant::now() < deadline, "{path}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+const SERIES_OF_UP: &str = r#"{"__name__":"up","job":"a"}"#;
+
+/// T8 of query plan 5: a name that no list means, on every route, for a
+/// tenant without a source and for one that has one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cost_name_on_the_other_routes() {
     skip_unless_live!();
@@ -533,109 +570,567 @@ async fn a_cost_name_on_the_other_routes() {
     let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_query_names_it")).await;
     let database = database.with_cost_tables().await;
     let client = client(&database).await;
+    store_november(database.name(), &[&client]).await;
     let server = spawn_with(port, &database, &[("PULSUS_CACHE_TTL", "1s")]);
-    let seconds = chrono::Utc::now().timestamp() - 60;
-    let headers = [
-        ("x-scope-orgid", "t1"),
-        ("content-type", "application/x-protobuf"),
-    ];
-    let reply = call(
-        server.port,
-        "POST",
-        "/api/v1/write",
-        &headers,
-        pushed(seconds * 1000),
-    );
-    assert!(reply.status < 300, "{}: {}", reply.status, reply.body);
-
-    let (start, end) = (seconds - 600, seconds + 60);
-    let times = format!("start={start}&end={end}");
-    let series_of = |name: &str| format!(r#"{{"__name__":"{name}","job":"a"}}"#);
-    let success = |data: &str| format!(r#"{{"status":"success","data":{data}}}"#);
-    let exemplars_of_up = format!(
-        r#"[{{"seriesLabels":{},"exemplars":[{{"labels":{{"trace_id":"abc"}},"value":"1","timestamp":{seconds}}}]}}]"#,
-        series_of("up")
-    );
-    let by_pattern = encoded("{__name__=~\"costql:.*\"}");
-    let of_up = [
-        (
-            "/api/v1/series?match[]=up".to_owned(),
-            format!("[{}]", series_of("up")),
-        ),
-        (
-            format!("/api/v1/series?match[]={by_pattern}"),
-            format!("[{}]", series_of("costql:effective")),
-        ),
-        (
-            "/api/v1/query_exemplars?query=up".to_owned(),
-            exemplars_of_up.clone(),
-        ),
-    ];
-    for (path, data) in &of_up {
-        let deadline = Instant::now() + Duration::from_secs(40);
-        loop {
-            let reply = get(server.port, "t1", &format!("{path}&{times}"));
-            if reply.body == success(data) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "{path}: {}", reply.body);
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-
-    let written = encoded("{__name__=\"costql:effective\"}");
-    let in_a_query = encoded("sum_over_time(costql:effective[1d])");
-    let beside_up = encoded("sum_over_time(costql:effective[1d]) + up");
+    wait_for_source(server.port, "t1").await;
     let mut requests = Vec::new();
-    for (name, is_read) in [
-        ("costql:effective".to_owned(), false),
-        (written, false),
-        ("costql:effective&match[]=up".to_owned(), true),
+    for (tenant, names) in [
+        ("without-bills", &["costql:effective", OF_EFFECTIVE][..]),
+        ("t1", &["costql:invoice_list", "costql:efective"]),
     ] {
-        let listed = |of_up: &str| {
-            if is_read {
-                of_up.to_owned()
-            } else {
-                "[]".to_owned()
-            }
-        };
-        let names = match is_read {
-            true => r#"["__name__","job"]"#,
-            false => r#"["__name__"]"#,
-        };
-        for (route, data) in [
-            ("series", listed(&format!("[{}]", series_of("up")))),
-            ("labels", names.to_owned()),
-            ("label/job/values", listed(r#"["a"]"#)),
-            ("label/__name__/values", listed(r#"["up"]"#)),
-        ] {
-            let path = format!("/api/v1/{route}?match[]={name}&{times}");
-            let reply = get(server.port, "t1", &path);
-            assert_eq!((reply.status, reply.body), (200, success(&data)), "{path}");
-            if !is_read {
+        for name in names {
+            for (route, data) in [
+                ("series", "[]"),
+                ("labels", r#"["__name__"]"#),
+                ("label/provider/values", "[]"),
+                ("label/__name__/values", "[]"),
+            ] {
+                let path = in_november(route, &[name]);
+                let reply = get(server.port, tenant, &path);
+                let found = (reply.status, reply.body);
+                assert_eq!(found, (200, success(data)), "{tenant}, {path}");
                 requests.push((reply.query_id, 0));
             }
         }
+        let path = format!("/api/v1/metadata?metric={}", names[0]);
+        let reply = get(server.port, tenant, &path);
+        assert_eq!((reply.status, reply.body), (200, success("{}")), "{path}");
+        requests.push((reply.query_id, 0));
     }
-    for (query, data, is_read) in [
-        (in_a_query, "[]".to_owned(), false),
-        (beside_up, exemplars_of_up, true),
+    let in_a_query = encoded("sum_over_time(costql:effective[1d])");
+    let path =
+        format!("/api/v1/query_exemplars?query={in_a_query}&start={NOVEMBER}&end={DECEMBER}");
+    for tenant in ["t1", "without-bills"] {
+        let reply = get(server.port, tenant, &path);
+        assert_eq!((reply.status, reply.body), (200, success("[]")), "{tenant}");
+        requests.push((reply.query_id, 0));
+    }
+    assert_statements(&client, &requests).await;
+}
+
+/// T6 of query plan 5: nothing of a push with a reserved name is stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pushed_cost_name() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_client::MetricsServiceClient;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+    };
+    use prost::Message;
+
+    const REFUSED: &str = "metric name costql:legacy is reserved for cost names";
+    skip_unless_live!();
+    let port: u16 = 31_643;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_reserved_it")).await;
+    let client = client(&database).await;
+    let server = spawn(port, &database);
+    let now = chrono::Utc::now().timestamp();
+
+    let sent = pushed(&["up", "costql:legacy"], now * 1_000);
+    let reply = call(server.port, "POST", "/api/v1/write", &REMOTE_WRITE, sent);
+    assert_eq!((reply.status, reply.body.trim_end()), (400, REFUSED));
+
+    let gauge = |name: &str| Metric {
+        name: name.to_owned(),
+        description: String::new(),
+        unit: String::new(),
+        metadata: Vec::new(),
+        data: Some(metric::Data::Gauge(Gauge {
+            data_points: vec![NumberDataPoint {
+                time_unix_nano: u64::try_from(now).expect("after 1970") * 1_000_000_000,
+                value: Some(number_data_point::Value::AsDouble(1.0)),
+                ..NumberDataPoint::default()
+            }],
+        })),
+    };
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            resource: None,
+            scope_metrics: vec![ScopeMetrics {
+                scope: None,
+                metrics: vec![gauge("up"), gauge("costql:legacy")],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+    let body = request.encode_to_vec();
+    let reply = call(server.port, "POST", "/v1/metrics", &REMOTE_WRITE, body);
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert!(reply.body.contains(REFUSED), "{}", reply.body);
+
+    let address = format!("http://127.0.0.1:{}", server.port);
+    let mut exports = MetricsServiceClient::connect(address)
+        .await
+        .expect("it listens");
+    let refused = exports.export(request).await.expect_err("it is refused");
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    assert_eq!(refused.message(), REFUSED);
+
+    // What is stored of the next push is all that is there.
+    with_up(&server, now).await;
+    for (table, column) in [
+        ("metric_series", "metric_name"),
+        ("metric_metadata", "metric_name"),
+        ("metric_samples", "toString(fingerprint)"),
     ] {
-        let path = format!("/api/v1/query_exemplars?query={query}&{times}");
-        let reply = get(server.port, "t1", &path);
-        assert_eq!((reply.status, reply.body), (200, success(&data)), "{path}");
-        if !is_read {
-            requests.push((reply.query_id, 0));
+        let sql = format!("SELECT DISTINCT {column} AS s FROM {database}.{table} ORDER BY s");
+        let stored = texts(&client, &sql).await;
+        match table {
+            "metric_samples" => assert_eq!(stored.len(), 1, "{stored:?}"),
+            _ => assert_eq!(stored, ["up"], "{table}"),
         }
     }
-    let reply = get(
-        server.port,
-        "t1",
-        "/api/v1/metadata?metric=costql:effective",
+}
+
+/// T7 of query plan 5: who has no source sees and sends what there was before.
+#[tokio::test(flavor = "multi_thread")]
+async fn pickers_without_a_source() {
+    skip_unless_live!();
+    let port: u16 = 31_644;
+    let port_of_others: u16 = 31_649;
+    let without = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_pickers_none_it")).await;
+    let others = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_pickers_other_it")).await;
+    let others = others.with_cost_tables().await;
+    let client_of_others = client(&others).await;
+    november()
+        .store(others.name(), &[&client_of_others], "t3", 1)
+        .await;
+    let of_up = format!("[{SERIES_OF_UP}]");
+    let labels = r#"["__name__","job"]"#;
+    for (port, database) in [(port, &without), (port_of_others, &others)] {
+        let client = client(database).await;
+        let server = spawn_with(port, database, &[("PULSUS_CACHE_TTL", "1s")]);
+        let seconds = chrono::Utc::now().timestamp() - 60;
+        with_up(&server, seconds).await;
+        if database.name() == others.name() {
+            wait_for_source(server.port, "t3").await;
+        }
+        // The cache of labels does not go back so far, so a pattern is looked up.
+        let times = Some((seconds - 3 * DAY, seconds + 60));
+        let mut requests = Vec::new();
+        for (route, selector, data, statements) in [
+            ("label/__name__/values", None, r#"["up"]"#, 1),
+            ("labels", None, labels, 1),
+            ("label/job/values", None, r#"["a"]"#, 1),
+            (
+                "label/__name__/values",
+                Some(r#"{__name__=~".*cost.*.*"}"#),
+                "[]",
+                1,
+            ),
+            (
+                "label/__name__/values",
+                Some(r#"{__name__=~"(?i).*cost.*"}"#),
+                "[]",
+                1,
+            ),
+            (
+                "label/__name__/values",
+                Some(r#"{__name__=~".*cost.*",provider="AWS"}"#),
+                "[]",
+                1,
+            ),
+            ("labels", Some(OF_EFFECTIVE), r#"["__name__"]"#, 0),
+            ("label/provider/values", Some(OF_EFFECTIVE), "[]", 0),
+            (
+                "labels",
+                Some(r#"{__name__=~"costql:effective|up"}"#),
+                labels,
+                2,
+            ),
+            (
+                "label/job/values",
+                Some(r#"{__name__=~"costql:effective|up"}"#),
+                r#"["a"]"#,
+                2,
+            ),
+            (
+                "labels",
+                Some(r#"{__name__=~".*costql:effective.*"}"#),
+                r#"["__name__"]"#,
+                1,
+            ),
+            ("series", Some("costql:effective"), "[]", 0),
+            ("series", Some("up"), of_up.as_str(), 1),
+        ] {
+            let path = list(route, selector.as_slice(), times);
+            let mut replies = vec![get(server.port, "t1", &path)];
+            if !route.starts_with("label/") {
+                replies.push(post(server.port, "t1", &path));
+            }
+            for reply in replies {
+                assert_eq!((reply.status, reply.body), (200, success(data)), "{path}");
+                requests.push((reply.query_id, statements));
+            }
+        }
+        // The cache of labels cannot answer for all time.
+        let path = list(
+            "label/provider/values",
+            &[r#"{__name__=~"costql:effective|costql:billed"}"#],
+            None,
+        );
+        let reply = get(server.port, "t1", &path);
+        assert_eq!((reply.status, reply.body), (200, success("[]")), "{path}");
+        requests.push((reply.query_id, 1));
+        let reply = get(server.port, "t1", "/api/v1/metadata?limit=40000");
+        let described = r#"{"up":[{"type":"gauge","help":"h","unit":""}]}"#;
+        assert_eq!((reply.status, reply.body), (200, success(described)));
+        requests.push((reply.query_id, 1));
+        assert_statements(&client, &requests).await;
+
+        let every = list("labels", &[r#"{__name__=~".*"}"#], times);
+        assert_eq!(get(server.port, "t1", &every).status, 400);
+        for path in ["/api/v1/label/job/values?", "/api/v1/metadata?"] {
+            assert_eq!(post(server.port, "t1", path).status, 405, "{path}");
+        }
+    }
+}
+
+/// T9 of query plan 5.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_pickers_show() {
+    skip_unless_live!();
+    let port: u16 = 31_667;
+    let port_of_two: u16 = 31_668;
+    let database = ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_pickers_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    store_november(database.name(), &[&client]).await;
+    let server = spawn_with(port, &database, &[("PULSUS_CACHE_TTL", "1s")]);
+    for tenant in ["t1", "t2"] {
+        wait_for_source(server.port, tenant).await;
+    }
+    let assert_shown = |tenant: &str, path: &str, expected: &str| -> String {
+        let reply = get(server.port, tenant, path);
+        let ctx = format!("{tenant}, {path}");
+        assert_eq!((reply.status, &reply.body[..]), (200, expected), "{ctx}");
+        reply.query_id
+    };
+
+    let of_team = "label/U__tag_3a_team/values";
+    let in_aws = r#"{provider="AWS",__name__="costql:effective"}"#;
+    let keys_of = [
+        ("t1", labels_with(&["enabled", "owner", "team"])),
+        ("t2", labels_with(&["enabled", "note", "owner", "team"])),
+    ];
+    for (tenant, labels) in &keys_of {
+        for selector in [OF_EFFECTIVE, r#"{__name__=~".*costql:effective.*"}"#] {
+            let path = in_november("labels", &[selector]);
+            assert_shown(tenant, &path, &success(labels));
+            assert_eq!(post(server.port, tenant, &path).body, success(labels));
+        }
+        assert_shown(
+            tenant,
+            &in_november("label/__name__/values", &[]),
+            &success(NAMES),
+        );
+    }
+    let teams = r#"["data","ops","pay"]"#;
+    assert_shown(
+        "t2",
+        &in_november(of_team, &[OF_EFFECTIVE]),
+        &success(teams),
     );
-    assert_eq!((reply.status, reply.body), (200, success("{}")));
-    requests.push((reply.query_id, 0));
+    let untagged = in_november("label/U__tag_3a_note/values", &[OF_EFFECTIVE]);
+    assert_shown("t2", &untagged, &success(r#"["(untagged)"]"#));
+
+    let of_basis = r#"{__name__=~"costql:effective|costql:billed"}"#;
+    for (route, selector, data) in [
+        (of_team, OF_EFFECTIVE, r#"["data","pay"]"#),
+        (of_team, in_aws, r#"["data"]"#),
+        (
+            of_team,
+            r#"{__name__="costql:effective","tag:team"=~"p.*"}"#,
+            r#"["pay"]"#,
+        ),
+        (
+            "label/U__tag_3a_owner/values",
+            OF_EFFECTIVE,
+            r#"["ana@example.com","dan@example.com"]"#,
+        ),
+        (
+            "label/U__tag__state_3a_team/values",
+            OF_EFFECTIVE,
+            r#"["absent","empty","unknown","value"]"#,
+        ),
+        (
+            "label/provider/values",
+            OF_EFFECTIVE,
+            r#"["AWS","Google Cloud"]"#,
+        ),
+        (
+            "label/provider/values",
+            r#"{__name__=~"costql:effective|up",provider="AWS"}"#,
+            r#"["AWS"]"#,
+        ),
+        ("label/region/values", OF_EFFECTIVE, "[]"),
+        (
+            "label/cost_basis/values",
+            of_basis,
+            r#"["billed","effective"]"#,
+        ),
+        ("label/billing_month/values", OF_EFFECTIVE, "[]"),
+        ("label/job/values", OF_EFFECTIVE, "[]"),
+        (
+            "labels",
+            r#"{__name__="costql:effective",job="a"}"#,
+            r#"["__name__"]"#,
+        ),
+        ("label/__name__/values", r#"{provider="AWS"}"#, NAMES),
+        ("label/__name__/values", r#"{job="a"}"#, "[]"),
+        (
+            "label/__name__/values",
+            r#"{__name__=~"(?i).*COST.*eff.*"}"#,
+            r#"["costql:effective"]"#,
+        ),
+    ] {
+        assert_shown("t1", &in_november(route, &[selector]), &success(data));
+    }
+
+    // The groups.
+    let all = series("effective", &GROUPS);
+    let path = in_november("series", &["costql:effective"]);
+    assert_shown("t1", &path, &success(&listed(&all)));
+    assert_eq!(post(server.port, "t1", &path).body, success(&listed(&all)));
+    let of_list = in_november("series", &["costql:list"]);
+    assert_shown("t1", &of_list, &success(&listed(&series("list", &GROUPS))));
+    assert_shown("t1", &format!("{path}&limit=1"), &cut(&listed(&all[..1])));
+    let of_dan = r#"{__name__="costql:effective","tag:owner"="dan@example.com"}"#;
+    let (account, sub_account, resource, _) = GROUPS[2];
+    let with_owner = (
+        account,
+        sub_account,
+        resource,
+        &[
+            ("tag:owner", "dan@example.com"),
+            ("tag_state:owner", "value"),
+            ("tag_type:owner", "string"),
+        ][..],
+    );
+    let of_owner = listed(&series("effective", &[with_owner]));
+    assert_shown("t1", &in_november("series", &[of_dan]), &success(&of_owner));
+
+    // The time: at least 31 days, and the end not in it.
+    let in_range =
+        |route: &str, name: &str, from: i64, until: i64| list(route, &[name], Some((from, until)));
+    let third = day(33);
+    for (from, until) in [(third + 23 * HOUR, third + DAY), (third, third + DAY)] {
+        let path = in_range(of_team, OF_EFFECTIVE, from, until);
+        assert_shown("t1", &path, &success(r#"["data","pay"]"#));
+    }
+    let (twentieth, sub_accounts) = (day(20) + 10 * HOUR, "label/sub_account/values");
+    let path = in_range(sub_accounts, OF_EFFECTIVE, twentieth - HOUR, twentieth);
+    assert_shown("t1", &path, &success(r#"["proj-a"]"#));
+    let path = in_range(sub_accounts, OF_EFFECTIVE, twentieth - HOUR, twentieth + 1);
+    assert_shown("t1", &path, &success(r#"["111","proj-a","proj-b"]"#));
+    let end = twentieth + 31 * DAY + HOUR;
+    for (name, data) in [
+        ("costql:effective", "[]"),
+        ("costql:invoice", r#"["111","proj-a","proj-b"]"#),
+    ] {
+        let path = in_range(sub_accounts, name, end - HOUR, end);
+        assert_shown("t1", &path, &success(data));
+    }
+    let always = list(of_team, &[OF_EFFECTIVE], None);
+    assert_shown("t1", &always, &success(r#"["data","pay"]"#));
+
+    // The descriptions.
+    let effective = r#""costql:effective":[{"type":"unknown","help":"Cost with commitments and prepayments spread over the charges they cover, by charge date. Ask sum_over_time(costql:effective[$__range]). Its lists go back at least 31 days from the end of the time range, so what you pick there can have no cost in the time shown.","unit":""}]"#;
+    let billed = r#""costql:billed":[{"type":"unknown","help":"Cost as it is billed, by charge date. Ask sum_over_time(costql:billed[$__range]). Its lists go back at least 31 days from the end of the time range, so what you pick there can have no cost in the time shown.","unit":""}]"#;
+    for (parameters, data) in [
+        ("metric=costql:effective", format!("{{{effective}}}")),
+        ("limit=1", format!("{{{billed}}}")),
+        ("limit=0", "{}".to_owned()),
+    ] {
+        assert_shown(
+            "t1",
+            &format!("/api/v1/metadata?{parameters}"),
+            &success(&data),
+        );
+    }
+
+    // How many statements the lists send.
+    let mut requests = Vec::new();
+    for (route, matches, statements) in [
+        ("label/provider/values", &[of_basis][..], 1),
+        (
+            "label/provider/values",
+            &[r#"{__name__=~"costql:effective|costql:billed",cost_basis=~"billed|effective"}"#],
+            2,
+        ),
+        ("series", &[of_basis], 2),
+        ("label/cost_basis/values", &[of_basis], 2),
+        (
+            "label/provider/values",
+            &[r#"{__name__=~"costql:effective|costql:invoice"}"#],
+            2,
+        ),
+        ("label/provider/values", &[OF_EFFECTIVE, in_aws], 2),
+        ("label/provider/values", &[OF_EFFECTIVE, OF_EFFECTIVE], 1),
+        ("label/job/values", &[OF_EFFECTIVE], 0),
+        ("labels", &[r#"{__name__=~".+"}"#], 0),
+        ("label/__name__/values", &[OF_EFFECTIVE], 0),
+    ] {
+        let reply = get(server.port, "t1", &in_november(route, matches));
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        requests.push((reply.query_id, statements));
+    }
+    let metadata = get(server.port, "t1", "/api/v1/metadata");
+    requests.push((metadata.query_id, 0));
+    assert_lists(&[&client], &requests).await;
+    // With today's one look for names beside it.
+    let path = list("label/provider/values", &[of_basis], None);
+    let both = assert_shown("t1", &path, &success(r#"["AWS","Google Cloud"]"#));
+    assert_lists(&[&client], &[(both.clone(), 1)]).await;
+    assert_statements(&client, &[(both, 2)]).await;
+
+    // The statement alone.
+    let only = [("x-scope-orgid", "t1"), ("x-pulsus-explain", "only")];
+    let path = in_november("label/provider/values", &[OF_EFFECTIVE]);
+    let reply = get_with(server.port, &only, &path);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let text = "arrayFilter(pair -> pair.2 != '', [(1, ifNull(ServiceProviderName, ''))])";
+    assert!(reply.body.contains(text), "{}", reply.body);
+    assert_statements(&client, &[(reply.query_id, 0)]).await;
+
+    // Beside a metric.
+    let seconds = chrono::Utc::now().timestamp() - 60;
+    with_up(&server, seconds).await;
+    let to_now = Some((NOVEMBER, seconds + 60));
+    let names = list("label/__name__/values", &[], to_now);
+    let with_it = NAMES.replace(']', r#","up"]"#);
+    assert_shown("t1", &names, &success(&with_it));
+    let two = r#"["costql:billed","costql:contracted"]"#;
+    assert_shown("t1", &format!("{names}&limit=2"), &cut(two));
+    let of_both = r#"{__name__=~"costql:effective|up"}"#;
+    let path = list("series", &[of_both], to_now);
+    let mut with_it = all.clone();
+    with_it.push(SERIES_OF_UP.to_owned());
+    assert_shown("t1", &path, &success(&listed(&with_it)));
+    let of_job = r#"{__name__=~"costql:effective|up",job="a"}"#;
+    assert_shown(
+        "t1",
+        &list("labels", &[of_job], to_now),
+        &success(r#"["__name__","job"]"#),
+    );
+    let described = get(server.port, "t1", "/api/v1/metadata").body;
+    let of_up = r#","up":[{"type":"gauge","help":"h","unit":""}]}}"#;
+    assert!(described.ends_with(of_up), "{described}");
+    assert!(described.contains(effective), "{described}");
+
+    // A list that is cut before the metrics join it.
+    let of_two = spawn_with(port_of_two, &database, &[("PULSUS_COST_MAX_SERIES", "2")]);
+    wait_for_source(of_two.port, "t1").await;
+    let matches = [
+        r#"{__name__="costql:effective",resource_id=~"vm-1|vm-2"}"#,
+        r#"{__name__="costql:effective",resource_id=~"bkt-1|i-1"}"#,
+    ];
+    let path = in_november("label/resource_id/values", &matches);
+    assert_eq!(
+        get(of_two.port, "t1", &path).body,
+        cut(r#"["bkt-1","i-1"]"#)
+    );
+}
+
+/// T9b of query plan 5.
+#[tokio::test(flavor = "multi_thread")]
+async fn parameters_on_the_lists() {
+    skip_unless_live!();
+    let port: u16 = 31_669;
+    let database =
+        ScopedDb::fresh(pulsus_testkit::test_db("pulsus_costql_pickers_params_it")).await;
+    let database = database.with_cost_tables().await;
+    let client = client(&database).await;
+    store_november(database.name(), &[&client]).await;
+    let server = spawn(port, &database);
+    wait_for_source(server.port, "t1").await;
+    let of_both = r#"{__name__=~"costql:effective|up"}"#;
+    let with_job = r#"{__name__=~"costql:effective|up",job="a"}"#;
+    let commented = format!("# cost_snapshot_id=x\n{of_both}");
+    let mut requests = Vec::new();
+    let mut assert_not_taken = |reply: Reply, name: &str, ctx: &str| {
+        let error = format!("INVALID_CONTEXT: {name} is not a parameter of this server");
+        let expected = (400, envelope("bad_data", &error));
+        assert_eq!((reply.status, reply.body), expected, "{ctx}");
+        requests.push((reply.query_id, 0));
+    };
+    let snapshot = "cost_snapshot_id";
+    for route in [
+        "labels",
+        "label/provider/values",
+        "label/job/values",
+        "series",
+    ] {
+        for matches in [&[of_both][..], &[with_job]] {
+            let path = format!("{}&{snapshot}=x", in_november(route, matches));
+            assert_not_taken(get(server.port, "t1", &path), snapshot, &path);
+            if !route.starts_with("label/") {
+                assert_not_taken(post(server.port, "t1", &path), snapshot, &path);
+            }
+        }
+        for matches in [&[&commented[..]][..], &["up", &commented]] {
+            let path = in_november(route, matches);
+            assert_not_taken(get(server.port, "t1", &path), snapshot, &path);
+        }
+    }
+    for name in [
+        "cost_snapshot_id",
+        "cost_as_of",
+        "cost_execution_manifest_id",
+        "cost_asked_at",
+        "cost_classification_view",
+        "cost_classification_version",
+        "cost_allocation_view",
+        "cost_grain_policy",
+        "cost_time_policy",
+        "cost_partial_result_policy",
+        "cost_windows_from",
+        "cost_windows_of",
+        "cost_fill_policy",
+        "cost_x",
+    ] {
+        let path = format!("{}&{name}=x", in_november("labels", &[of_both]));
+        assert_not_taken(get(server.port, "t1", &path), name, &path);
+    }
+    let query = format!("{}&{snapshot}=x", path(FIRST_QUERY, FIRST));
+    assert_not_taken(get(server.port, "t1", &query), snapshot, &query);
     assert_statements(&client, &requests).await;
+
+    // Where no bill is read, and the parameters that no list has.
+    let unchanged = |tenant: &str, path: &str, parameter: &str| {
+        let plain = get(server.port, tenant, path);
+        let with = get(server.port, tenant, &format!("{path}&{parameter}"));
+        assert_eq!(plain.status, 200, "{path}: {}", plain.body);
+        assert_eq!(
+            (with.status, with.body),
+            (200, plain.body),
+            "{path}, {parameter}"
+        );
+    };
+    let refused = "cost_snapshot_id=x";
+    unchanged("t1", &in_november("label/__name__/values", &[]), refused);
+    unchanged(
+        "t1",
+        &in_november("label/__name__/values", &[OF_EFFECTIVE]),
+        refused,
+    );
+    unchanged("t1", "/api/v1/metadata?limit=3", refused);
+    for route in ["labels", "label/provider/values", "series"] {
+        unchanged("t1", &in_november(route, &["up"]), refused);
+        unchanged("t1", &in_november(route, &[r#"{__name__=~".+"}"#]), refused);
+        let path = in_november(route, &[OF_EFFECTIVE]);
+        unchanged("without-bills", &path, refused);
+        for other in [
+            "time=1",
+            "step=60",
+            "timeout=30s",
+            "stats=all",
+            "lookback_delta=1m",
+        ] {
+            unchanged("t1", &path, other);
+        }
+    }
 }
 
 // --- How far costs are complete ---

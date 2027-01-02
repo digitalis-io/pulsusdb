@@ -52,6 +52,7 @@ use crate::ingest::metrics::{
     ExemplarPoint, HistogramPoint, MetricMetadata, MetricPoint, ParsedMetrics, SeriesRef,
 };
 use crate::protocols::otlp_prescan::MAX_DECODED_BYTES;
+use crate::protocols::reserved_name::refuse_reserved;
 
 /// `prompb.WriteRequest` (RW-1.0): `timeseries` at tag 1, `metadata` at tag
 /// 3 (tag 2 is reserved on the wire for a Cortex-specific source marker,
@@ -1719,6 +1720,7 @@ pub fn parse(req: &WriteRequest, now_ns: i64) -> Result<ParsedMetrics, LogsInges
     // there is simply no suffix to strip here).
     let mut seen: HashSet<(&str, &str, &str, &str)> = HashSet::new();
     for meta in &req.metadata {
+        refuse_reserved(&meta.metric_family_name)?;
         // Charge the metadata row BEFORE building it (issue #62).
         charge_budget(
             &mut expanded_bytes,
@@ -1813,6 +1815,7 @@ fn parse_time_series(
         }
         return Ok(());
     };
+    refuse_reserved(name)?;
     let metric_name: Arc<str> = Arc::from(name);
 
     let labels = LabelSet::from_verbatim(rest);
@@ -2557,6 +2560,32 @@ mod tests {
                 unit: String::new(),
             }],
         }
+    }
+
+    /// T6 of query plan 5.
+    #[test]
+    fn a_reserved_name_refuses_the_request() {
+        let refusal = "metric name costql:legacy is reserved for cost names";
+        let named = |name: &str| TimeSeries {
+            labels: vec![label("__name__", name)],
+            samples: vec![sample(1.0, 1)],
+            histograms: vec![],
+            exemplars: vec![],
+        };
+        let mut by_series = request_with_one_series();
+        by_series.timeseries.push(named("costql:legacy"));
+        let mut by_description = request_with_one_series();
+        let mut described = by_description.metadata[0].clone();
+        described.metric_family_name = "costql:legacy".to_string();
+        by_description.metadata.push(described);
+        for sent in [by_series, by_description] {
+            let refused = parse(&sent, 0).expect_err("it is refused");
+            assert_eq!(refused.to_string(), refusal);
+        }
+        let mut other = request_with_one_series();
+        other.timeseries.push(named("costql.legacy"));
+        let stored = parse(&other, 0).expect("it is stored");
+        assert_eq!(&*stored.samples[1].metric_name, "costql.legacy");
     }
 
     #[test]

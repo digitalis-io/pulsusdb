@@ -1636,8 +1636,9 @@ mod tests {
     // -- an answer of exact amounts ------------------------------------
 
     use pulsus_language::answer::Series;
+    use pulsus_model::Namespace;
     use pulsus_read::ExactAnswer;
-    use pulsus_read::languages::{LANGUAGES, Language};
+    use pulsus_read::languages::{Language, Pickers, language};
 
     const REPORTED: &str =
         "published bills only: a day a provider has not reported yet is missing here, not zero";
@@ -1687,7 +1688,7 @@ mod tests {
         let answer = |range: bool, series: Vec<Series>| ExactAnswer {
             range,
             series,
-            language: &LANGUAGES[0],
+            language: language(Namespace::Cost),
             facts: r#"{"attribution":"charge_start"}"#.to_owned(),
             cut: false,
         };
@@ -1849,10 +1850,17 @@ mod tests {
 
         // With an explain, and of another language.
         static OTHER: Language = Language {
-            prefix: "test:",
+            namespace: Namespace::Cost,
             parameters: "test_",
             member: "test",
-            answer: LANGUAGES[0].answer,
+            answer: |_, _| unreachable!("nothing is asked"),
+            pickers: Pickers {
+                sources: "",
+                names: Vec::new,
+                has: |_, _| false,
+                list: |_, _, _| Ok(None),
+                refusal: |_, _| None,
+            },
         };
         let other = ExactAnswer {
             language: &OTHER,
