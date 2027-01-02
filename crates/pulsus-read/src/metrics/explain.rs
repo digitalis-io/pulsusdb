@@ -4,13 +4,15 @@
 //! decides or renders is given one, so what is explained cannot change what
 //! is sent.
 
+use std::collections::BTreeSet;
+
 use pulsus_language::statement::Statement as LanguageStatement;
-use pulsus_promql::{PlanParams, QueryPlan, SelectorId, SelectorSpec};
+use pulsus_promql::{InnerChart, PlanParams, QueryPlan, SelectorId, SelectorSpec};
 
 use super::compile::{self, PqlShape, SelectorRead, SelectorReads};
 use super::compiled::CompiledQuery;
 use super::exec::{
-    Decline, Fallback, HistScope, Limits, NODE_STAGE, NodeRows, Part, ReadMix, SelectorFetchPlan,
+    Decline, Fallback, HistScope, Limits, NODE_STAGE, NodeRows, Part, SelectorFetchPlan,
 };
 use super::render::Statement;
 use super::rollup::Route;
@@ -56,6 +58,11 @@ pub(super) struct Trace {
     pieces: Vec<(SelectorId, usize, [Window; 2])>,
     /// Each node's stage that reads one selector, at a level.
     levels: Vec<LevelStage>,
+    /// How its reads are routed, once that is decided.
+    planned: Option<PlannedReads>,
+    /// Issue #1171: the traces of the query's charts, in the order they were
+    /// read, which was before the rest.
+    charts: Vec<Trace>,
 }
 
 /// A read's `(lo, hi]`, in milliseconds.
@@ -110,27 +117,71 @@ impl Trace {
             lookups: Vec::new(),
             pieces: Vec::new(),
             levels: Vec::new(),
+            planned: None,
+            charts: Vec::new(),
         }
     }
 
-    /// The explain of a request that ran to its end.
+    /// Issue #1171: the trace of one chart, which begins with what it asks.
+    pub(super) fn of_chart(chart: &InnerChart) -> Self {
+        let mut trace = Trace::new();
+        let moments = format!(
+            "first {} ms, last {} ms, step {}",
+            chart.start_ms,
+            chart.end_ms,
+            super::rollup::duration_text(chart.step_ms)
+        );
+        trace.stage("inner_chart", chart.expr.to_string(), Some(moments));
+        trace
+    }
+
+    /// Issue #1171: `chart` was read, whether or not it came to its end.
+    pub(super) fn join(&mut self, chart: Trace) {
+        self.charts.push(chart);
+    }
+
+    /// The explain of a request that ran to its end: that of each chart, in
+    /// the order they were read, then the rest's. The answer came from a
+    /// rollup if one of them did, and there is one routing for all of them.
     pub(super) fn finish(self) -> PlanExplain {
-        self.out
+        let (mut out, planned) = self.joined();
+        if let Some(planned) = planned {
+            out.set_routing(planned.decision());
+        }
+        out
+    }
+
+    fn joined(self) -> (PlanExplain, Option<PlannedReads>) {
+        let (mut out, mut planned) = (PlanExplain::new("metrics"), None);
+        // Each chart must have come to its fetch, and the rest.
+        out.fetch_started = true;
+        let rest = (self.out, self.planned);
+        let charts = self.charts.into_iter().map(Trace::joined);
+        for (part, reads) in charts.chain([rest]) {
+            out.stages.extend(part.stages);
+            out.plans.extend(part.plans);
+            out.undetermined.extend(part.undetermined);
+            out.rollup |= part.rollup;
+            out.fetch_started &= part.fetch_started;
+            planned = PlannedReads::both(planned, reads);
+        }
+        (out, planned)
     }
 
     /// Issue #914: the explain of an explain-only run, which stops at the
     /// first statements it would send: `listed` when it would send any,
     /// `memory` when the memory route might answer instead.
-    pub(super) fn finish_unsent(mut self, memory: bool, listed: bool) -> PlanExplain {
+    pub(super) fn finish_unsent(self, memory: bool, listed: bool) -> PlanExplain {
+        let mut out = self.finish();
         let mut first = Vec::new();
         if memory {
             first.push(MEMORY_ENTRY.to_string());
         }
-        if !self.out.fetch_started && listed {
+        if !out.fetch_started && listed {
             first.push(STOPPED_ENTRY.to_string());
         }
-        self.out.undetermined.splice(0..0, first);
-        self.out
+        out.undetermined.splice(0..0, first);
+        out
     }
 
     /// Writes a stage, and says where it stands.
@@ -154,7 +205,7 @@ impl Trace {
     /// (D9): the lattice, before the reads' stages. A filled step takes its
     /// bucket's value.
     pub(super) fn routed(&mut self, route: &Routing) {
-        self.out.set_routing(routing_decision(route));
+        self.planned = Some(PlannedReads::of(route));
         if let Some(note) = lattice_note(route) {
             self.stage("rollup_lattice", String::new(), Some(note));
             self.out.rollup = route.filled();
@@ -580,45 +631,84 @@ fn lattice_note(route: &Routing) -> Option<String> {
     })
 }
 
-/// Issue #914: the routing decision of a query, from each selector's arm
-/// and how its reads are routed: the level widths the routed selectors
-/// read, never the request's width.
-fn routing_decision(route: &Routing) -> RoutingDecision {
-    let raw = |reason: &str| RoutingDecision {
-        chosen: RouteChoice::Raw,
-        reason: reason.to_string(),
-    };
-    if route.levels.is_none() {
-        return raw("no rollup levels");
+/// How the reads of a query, or of one of its charts, are routed, each
+/// selector's by its arm.
+struct PlannedReads {
+    /// There are rollup levels.
+    levels: bool,
+    /// The request's range selects one.
+    width: bool,
+    /// The widths of the levels that routed selectors read.
+    widths: BTreeSet<i64>,
+    /// How many selectors read a level, and how many there are.
+    routed: usize,
+    selectors: usize,
+    /// They are read at the level's bucket ends.
+    lattice: bool,
+}
+
+impl PlannedReads {
+    fn of(route: &Routing) -> Self {
+        PlannedReads {
+            levels: route.levels.is_some(),
+            width: route.width.is_some(),
+            widths: super::route::level_routes(&route.arms)
+                .map(|level| level.res_ms)
+                .collect(),
+            routed: route.routed,
+            selectors: route.arms.len(),
+            lattice: route.lattice.is_some(),
+        }
     }
-    let mut widths: Vec<i64> = super::route::level_routes(&route.arms)
-        .map(|level| level.res_ms)
-        .collect();
-    widths.sort_unstable();
-    widths.dedup();
-    let ws = widths
-        .iter()
-        .map(i64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let suffix = if route.lattice.is_some() {
-        ", read at its bucket ends"
-    } else {
-        ""
-    };
-    let rollup = |reason: String| RoutingDecision {
-        chosen: RouteChoice::Rollup,
-        reason,
-    };
-    match route.reads {
-        ReadMix::AllRouted => rollup(format!("level {ws} ms for every selector{suffix}")),
-        ReadMix::Mixed => rollup(format!(
-            "level {ws} ms for {} of {} selectors; the rest raw{suffix}",
-            route.routed,
-            route.arms.len()
-        )),
-        ReadMix::Unrouted if route.width.is_some() => raw("no selector reads a level"),
-        ReadMix::Unrouted => raw("no rollup level serves the request"),
+
+    /// Issue #1171: the reads of two parts of a query.
+    fn both(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        let (one, other) = match (one, other) {
+            (Some(one), Some(other)) => (one, other),
+            (one, other) => return one.or(other),
+        };
+        Some(PlannedReads {
+            levels: one.levels || other.levels,
+            width: one.width || other.width,
+            widths: &one.widths | &other.widths,
+            routed: one.routed + other.routed,
+            selectors: one.selectors + other.selectors,
+            lattice: one.lattice || other.lattice,
+        })
+    }
+
+    /// Issue #914: the routing decision: the level widths the routed
+    /// selectors read, never the request's width.
+    fn decision(self) -> RoutingDecision {
+        let raw = |reason: &str| RoutingDecision {
+            chosen: RouteChoice::Raw,
+            reason: reason.to_string(),
+        };
+        if !self.levels {
+            return raw("no rollup levels");
+        }
+        let widths: Vec<String> = self.widths.iter().map(i64::to_string).collect();
+        let widths = widths.join(", ");
+        let suffix = if self.lattice {
+            ", read at its bucket ends"
+        } else {
+            ""
+        };
+        let rollup = |reason: String| RoutingDecision {
+            chosen: RouteChoice::Rollup,
+            reason,
+        };
+        match self.routed {
+            0 if self.width => raw("no selector reads a level"),
+            0 => raw("no rollup level serves the request"),
+            routed if routed == self.selectors => {
+                rollup(format!("level {widths} ms for every selector{suffix}"))
+            }
+            routed => rollup(format!(
+                "level {widths} ms for {routed} of {} selectors; the rest raw{suffix}",
+                self.selectors
+            )),
+        }
     }
 }
 
@@ -722,6 +812,8 @@ mod tests {
         let drivers = [
             "query_inner",
             "query_inner_facts",
+            "read_charts",
+            "read_and_evaluate",
             "read_filled",
             "read_selectors",
             "continue_reads",
@@ -737,8 +829,10 @@ mod tests {
         }
         // Each finished value, handed over where it is finished.
         for (text, call, want) in [
-            (exec, "trace.routed(", &["query_inner_facts"][..]),
-            (exec, "trace.evaluated_raw(", &["query_inner_facts"]),
+            (exec, "trace.routed(", &["read_and_evaluate"][..]),
+            (exec, "trace.evaluated_raw(", &["read_and_evaluate"]),
+            (exec, "Trace::of_chart(", &["read_charts"]),
+            (exec, "whole.join(", &["read_charts"]),
             (language, "trace.language(", &["each"]),
             (
                 exec,
@@ -764,7 +858,7 @@ mod tests {
             (exec, "continuation_entry(", &[]),
             (explain, "continuation_entry(", &["first_reads"]),
             // Decided elsewhere, and read here: whether a lattice is filled.
-            (exec, "route.filled()", &["query_inner_facts"]),
+            (exec, "route.filled()", &["read_and_evaluate"]),
             (
                 explain,
                 "route.filled()",
@@ -774,8 +868,8 @@ mod tests {
             (explain, "accepted.until_ms", &[]),
             (explain, "sel.written_from(", &["route_note"]),
             (explain, "Arm::Level(", &["served_note"]),
-            (explain, "level_routes(", &["routing_decision"]),
-            (explain, "route.routed", &["routing_decision"]),
+            (explain, "level_routes(", &["of"]),
+            (explain, "route.routed", &["of"]),
             // The window told is the one sent.
             (explain, "routed_window(", &[]),
             (explain, "place.window", &["node"]),
@@ -805,6 +899,7 @@ mod tests {
             }
         }
         for name in [
+            "inner_chart",
             "rollup_lattice",
             "rollup_route",
             "rollup_piece",

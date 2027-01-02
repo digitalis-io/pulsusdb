@@ -51,6 +51,9 @@ pub enum Reply {
     /// [`Reply::Rows`], then the exception of this code in the body, as a
     /// server ends an answer that fails after some rows (issue #873).
     RowsThenException(Vec<(&'static str, &'static str)>, Vec<u8>, i32),
+    /// No answer: the connection is held, as [`Mode::Silent`] holds all of
+    /// them (issue #1171).
+    Never,
 }
 
 #[path = "exception_frame.rs"]
@@ -459,12 +462,7 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
         lock(&shared.requests).push(query.clone());
         lock(&shared.recorded).push(recorded);
         let reply = match &shared.mode {
-            Mode::Silent => {
-                while !shared.stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                return;
-            }
+            Mode::Silent => Reply::Never,
             Mode::Code(n) => Reply::Code(*n),
             Mode::Script(_) => {
                 let mut script = lock(&shared.script);
@@ -490,11 +488,17 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
                 .map_or_else(|| otherwise.clone(), |(_, reply)| reply.clone()),
         };
         let reply = match &shared.mode {
-            Mode::Code(_) => reply,
+            Mode::Code(_) | Mode::Silent => reply,
             _ if is_node_lookup(&query) => node_series(&query, reply),
             _ => reply,
         };
         let sent = match fold_reply(&query, reply) {
+            Reply::Never => {
+                while !shared.stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                return;
+            }
             Reply::Code(n) => write_code(&mut sock, shared, n),
             Reply::Empty(columns) => write_result(&mut sock, shared, &header(&columns)),
             Reply::Rows(columns, rows) => {
