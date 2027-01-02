@@ -60,7 +60,7 @@ FROM (SELECT any(source_id) AS source_id, provider, billing_account_id, toYYYYMM
   arraySort(groupUniqArrayArray(newest.3)) AS named
  FROM (SELECT any(source_id) AS source_id, provider, billing_account_id, usage_month, argMax((epoch, bases, if({by_sub_account:Bool}, sub_accounts, [])), epoch) AS newest
   FROM {all_servers:carbon_publications}
-  WHERE tenant_id = {tenant:String} AND outcome != ''
+  WHERE tenant_id = {tenant:String} AND outcome = 'delivered'
   GROUP BY provider, billing_account_id, usage_month)
  GROUP BY provider, billing_account_id)
 GROUP BY source_id) AS publications USING (source_id)

@@ -338,8 +338,19 @@ fn left_out(states: &[(Account, Option<Month>, State)]) -> Option<About> {
 
 /// The figures of a basis that are older than the last read.
 fn last_read(question: &Question, states: &[(Account, Option<Month>, State)]) -> Option<About> {
-    let _ = (question, states);
-    None
+    let held = states.iter().filter(|(.., state)| *state == State::Held);
+    let earlier = held.filter_map(|(account, month, _)| {
+        let month = (*month)?;
+        let read = question.bad_read(account, month)?;
+        beside_figure(read)?;
+        Some(EarlierRead {
+            account: account.clone(),
+            month,
+            read: read.clone(),
+        })
+    });
+    let last_read: Vec<EarlierRead> = earlier.collect();
+    (!last_read.is_empty()).then_some(About::LastRead { last_read })
 }
 
 fn in_part(whole: &FigureRow) -> Option<About> {

@@ -433,7 +433,7 @@ impl Question {
             return Found::Delivery(delivered.epoch);
         }
         let is_due = self.now_ms >= month.range().until_ms + known.published_by_day * DAY_MS;
-        let bad_read: Option<&BadRead> = None;
+        let bad_read = known.bad_reads.get(&month);
         let is_unfinished = known.begun.get(&month).is_some_and(|begun_ms| {
             // A failure that was read after it says more.
             bad_read.is_none_or(|read| read.read_at_ms < *begun_ms)

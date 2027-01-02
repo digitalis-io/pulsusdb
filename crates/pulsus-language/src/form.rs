@@ -240,7 +240,7 @@ struct Places<'a, Amount: 'static, Value: 'static> {
 impl<Amount, Value> Places<'_, Amount, Value> {
     fn label(&self, name: &str) -> Result<NamedLabel<Value>, LanguageError> {
         self.name.label(name).ok_or_else(|| {
-            let (whose, labels) = match false {
+            let (whose, labels) = match self.name.has_own_labels {
                 true => (self.name.name.to_owned(), self.name.label_list()),
                 false => (format!("a {}", self.registry.noun), self.name.label_list()),
             };

@@ -101,15 +101,35 @@ pub fn series(
     at_ms: i64,
     most_series: u64,
 ) -> Result<Vec<Series>, LanguageError> {
-    let _ = (
-        question,
-        filters,
+    let asked_about = match by_sub_account {
+        true => sub_accounts(question, filters),
+        false => question
+            .accounts()
+            .map(|account| (account, vec![""]))
+            .collect(),
+    };
+    let months = question.months();
+    let mut counts: BTreeMap<Vec<(String, String)>, u64> = BTreeMap::new();
+    for (account, names) in asked_about {
+        for name in names {
+            for month in &months {
+                let seen = Seen::of(question, account, name, *month);
+                let is_kept = filters.keep(STATE, Some(seen.state))
+                    && filters.keep(REASON, Some(&seen.reason));
+                if is_kept {
+                    *counts.entry(labels_of(&seen, labels)).or_default() += 1;
+                }
+            }
+        }
+    }
+    if counts.len() as u64 > most_series {
+        return Err(too_many_series(most_series));
+    }
+    let of_count = |(labels, count): (_, u64)| Series {
         labels,
-        by_sub_account,
-        at_ms,
-        most_series,
-    );
-    Ok(Vec::new())
+        points: vec![(at_ms, count.to_string())],
+    };
+    Ok(counts.into_iter().map(of_count).collect())
 }
 
 /// An empty value is no label.
