@@ -314,6 +314,7 @@ impl Answered {
                 .collect(),
             limits: self.limits,
             first_lacking: self.first_lacking,
+            has_points: !self.series.points.is_empty(),
         }
     }
 }
@@ -687,6 +688,7 @@ mod tests {
             (None, &["A", "B", "C"][..], &[of_b, of_a][..], false),
             (Some(3), &["A", "B", "C"], &[of_b, of_a], false),
             (Some(2), &["A", "B"], &[of_b, of_a], true),
+            (Some(1), &["A"], &[of_a], true),
         ] {
             let answer = answer(limit);
             assert_eq!(accounts(&answer), shown, "{limit:?}");
