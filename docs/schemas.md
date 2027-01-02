@@ -1413,6 +1413,11 @@ CREATE TABLE IF NOT EXISTS <db>.cost_publications
     charged_until DateTime('UTC'),
     billed_from DateTime('UTC'),
     billed_until DateTime('UTC'),
+    reported_account String,
+    day_begun DateTime('UTC'),
+    day_ended DateTime('UTC'),
+    known_until DateTime('UTC'),
+    caught_up UInt8,
     arrived_at DateTime64(3, 'UTC'),
     published_at DateTime64(3, 'UTC'),
     claim_id UInt128,
@@ -1524,16 +1529,17 @@ On a cluster the line table is a table of each shard, with a Distributed wrapper
 - A line is in the table as soon as it has arrived, and counts only when its `batch_id` is named. `extensions` holds the columns whose name begins `x_`, and `ProviderName` and `PublisherName` of the FOCUS versions that have them. `ListCost` and `ContractedCost` are NULL where the manifest's `unsupplied` says that the delivered value is none. `resource_key` is `ResourceId`, or an RFC 8785 array with what it is unique within.
 - A publication is the whole bill of a scope from its `epoch` on: each tenant's epochs are 1, 2, 3 and so on, and the newest of a scope is its bill. `batches` names the batches of all its parts, so its lines count together or not at all; a bill without lines has none. `scope_key` is the first 16 bytes of the SHA-256 of the RFC 8785 array `[source_id, dataset, scope]`, as a number. `arrived_at` is the import's `created_at`. `published_at` never falls from one epoch to the next.
 - The four dates of a publication are those of its lines: the first start and the last end of the charges, and of the billing periods, an end at least one second after its start. They are widened to those of every publication of the scope before it, so that the newest publication of a scope covers every date that any of its bills had. A report picks publications by these dates (`by_charges`, `by_bills`) and then tests each line, so they are never the answer to which dates a bill has.
+- Five columns say how far the source has reported, by the manifest that the delivery names. `reported_account` is the billing account that its scope names, empty for all. `day_begun` and `day_ended` are the day of a source that is sent by day, if the bill runs when the day begins and when it ends; a day on which one bill ends and the next begins needs both. Without bill dates both are the day. `known_until` is the earlier of two times, `source_read_at` and `arrived_at`, less the export delay and rounded down to the manifest's granularity; at most the day's 00:00. `caught_up` is 1 if the arrival less the export delay is before the day's end. What does not apply is 1970-01-01 00:00:00, or 0.
 
 ### 10.2 Reading the published bills
 
-The list of batches is read once, and no line of a batch in it ever changes: a report sees the earlier bill or the newer one, never lines of both. `charged` stands for the dates of the charges; a report of whole bills has `billed` in both places.
+The list of batches is read once, and no line of a batch in it ever changes: a report sees the earlier bill or the newer one, never lines of both. `charged` stands for the dates of the charges; a report of whole bills has `billed` in both places. `epoch` is the newest that the answer may use. A PromQL query reads it in a statement of its own, with what each source has reported, so that both speak of one state of the bills.
 
 ```sql
 SELECT source_id, arrayJoin(newest_batches) AS batch_id
 FROM (SELECT any(source_id) AS source_id, argMax(batches, epoch) AS newest_batches
       FROM cost_publications
-      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String}
+      WHERE tenant_id = {tenant:String} AND dataset = {dataset:String} AND epoch <= {epoch:UInt64}
         AND charged_from < {until:DateTime('UTC')} AND charged_until > {from:DateTime('UTC')}
       GROUP BY scope_key)
 SETTINGS skip_unavailable_shards = 1, max_replica_delay_for_distributed_queries = 0

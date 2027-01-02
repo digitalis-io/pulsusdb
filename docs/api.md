@@ -2783,7 +2783,7 @@ The routes are mounted in the modes `all` and `writer`. They need CostQL's table
 
 **A field is accepted or refused, never stored without effect.** A body refused for what is in it, a `4xx`, is not stored. After a `503` it may have been, or may be a little later, when the servers could not all confirm it: send the same again.
 
-**A repeat is safe without a key of its own.** The same ID with the same content changes nothing and is answered as the first time; other content is `409`. Two bodies have the same content when their RFC 8785 forms are equal: the order of keys, spacing and `1.0` for `1` do not matter. A field left out and the same field given are different content. An `Idempotency-Key` header is ignored.
+**A repeat of a registration or a manifest is safe without a key of its own.** The same ID with the same content changes nothing and is answered as the first time; other content is `409`. A repeated create has its own rule (§11.4). Two bodies have the same content when their RFC 8785 forms are equal: the order of keys, spacing and `1.0` for `1` do not matter. A field left out and the same field given are different content. An `Idempotency-Key` header is ignored.
 
 After the loss of a ClickHouse server these routes can for a time answer from an older state; [configuration.md, Consistency](configuration.md#consistency) says when, and how to rule it out.
 
@@ -2792,16 +2792,14 @@ After the loss of a ClickHouse server these routes can for a time answer from an
 ```json
 {"source_id": "gcp-main",
  "account_scope": ["01AB-23CD"],
- "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 24},
- "currency_exponents": {"CREDITS": 2}}
+ "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 24}}
 ```
 
 | Field | | Rule |
 |---|---|---|
 | `source_id` | required | 1 to 150 letters, digits, `_`, `.` or `-` |
 | `account_scope` | required | a list of one or more non-empty texts, none twice: the billing accounts whose bills the source sends, spelled as `BillingAccountId` spells them. A line of another account is a fault |
-| `expected_coverage` | required | exactly `datasets`, by §11.3's rule, and `within_hours`, a whole number from 1 to 8760: how long after an hour its charges are expected |
-| `currency_exponents` | optional | the decimals of a consumption currency: an object of one or more currencies, each with a whole number from 0 to 12 |
+| `expected_coverage` | required | exactly `datasets`, by §11.3's rule, and `within_hours`, a whole number from 1 to 8760: how long after an hour its charges are expected. This is the export delay of a manifest without `time` (§11.3) |
 | `retention_class`, `failure_notifications`, `filter` | refused | not accepted yet |
 | `credentials` | refused | PulsusDB holds no cloud credential |
 | any other | refused | `<name>: unknown field` |
@@ -2813,7 +2811,7 @@ After the loss of a ClickHouse server these routes can for a time answer from an
 ```json
 {"sources": [{"source_id": "gcp-main", "account_scope": ["01AB-23CD"],
               "expected_coverage": {"datasets": ["CostAndUsage"], "within_hours": 24},
-              "currency_exponents": {"CREDITS": 2}, "registered_at": "2026-11-16T09:00:00.000Z",
+              "registered_at": "2026-11-16T09:00:00.000Z",
               "mapping_versions": [1, 2],
               "manifest": {"mapping_version": 2, "focus_version": "1.5", "datasets": ["CostAndUsage"], "sequence_elements": ["export_time_us"]},
               "health": {"import_state": "published", "last_publication_at": "2026-11-16T09:04:11.512Z"}}]}
@@ -2835,12 +2833,19 @@ A manifest says what the source's files hold.
 | `connector`, `connector_version` | optional | a non-empty text each |
 | `providers` | optional | a list of non-empty texts, none twice: the `ServiceProviderName` values its lines can carry |
 | `other_providers` | optional | `true` or `false`: whether lines can carry others besides |
-| `scope_keys` | optional | a list of non-empty texts, none twice: a name for each element of a delivery's scope, in order |
+| `scope_keys` | optional | a list of non-empty texts, none twice: a name for each element of a delivery's scope, in order. Some names have a meaning, below |
+| `time` | optional | `{"granularity": "hour", "export_delay_hours": 24}`, both required: whether the source is complete by the `day` or by the `hour`, and how many hours after an hour its charges are in the export, a whole number from 0 to 8760. Without `time` it is `day`, and the registration's `within_hours` |
 | `unsupplied` | optional | the lines on which the provider leaves a column without a value, below |
 | `resource_id` | optional | how far a resource's identifier reaches: `{"unique": true}`, or `{"within": […]}` with one or more of `BillingAccountId`, `SubAccountId`, `RegionId`, `AvailabilityZone`, in this order |
 | `conditions` | optional | a list of condition IDs of FOCUS 1.5, none twice, and only with `focus_version` `1.5`: what holds for the provider, below |
-| `dataset_instance`, `columns`, `extensions`, `delivery_mechanism`, `time`, `financial_evidence`, `resources`, `features`, `quantity_tiers` | refused | not accepted yet |
+| `dataset_instance`, `columns`, `extensions`, `delivery_mechanism`, `financial_evidence`, `resources`, `features`, `quantity_tiers` | refused | not accepted yet |
 | any other | refused | `<name>: unknown field` |
+
+| A name in `scope_keys` | What the element says |
+|---|---|
+| `BillingAccountId` | the billing account that the delivery is for, one of the source's `account_scope`. Without this name each delivery is for all of them |
+| `invoice_month`, `BillingPeriodStart` | the bill that it is for |
+| `ChargePeriodStart` | with one of the two above, the day, as `2026-11-15`: the source is then **sent by day** (§11.4), and answers say up to when its costs are complete (§3.9) |
 
 `unsupplied` is a list of `{"column": …, "rows": [[condition, …], …]}`. `column` is `ListCost`, `ContractedCost`, `ServiceName`, `ServiceProviderName` or `InvoiceIssuerName`, each at most once. A line is meant when every condition of one list in `rows` holds. A condition's `column` is a text column of Cost and Usage in the manifest's FOCUS version, or a name that begins `x_`, and its `is` takes:
 
@@ -2854,11 +2859,25 @@ FOCUS 1.5 asks for some columns only under conditions, as for `PrincipalId` unde
 
 `201` with `{"mapping_version":1}` for the source's first manifest or a version above its newest; `200` with the same body for the newest again; `409` for the newest with other content and for a version below it. Two higher versions sent at the same moment may both be registered.
 
+A later manifest cannot change `scope_keys` or the granularity, and can only add providers; that `unsupplied` names `ServiceProviderName` has to stay too. Anything else is `409` (§11.9). To change them, register a new source. Do not send a cost again that the old source has sent: both would count. The old source keeps its cutoff, and totals that it can be in stop there; a filter on the account or the provider leaves it out.
+
 ### 11.4 `POST /api/v1/cost/sources/{source_id}/imports`
+
+With this manifest, sent to `PUT /api/v1/cost/sources/gcp-main/manifests/1`, a source is sent by day:
+
+```json
+{"mapping_version": 1, "focus_version": "1.5", "datasets": ["CostAndUsage"],
+ "sequence_elements": ["mapping_version", "export_time_us", "row_count"],
+ "scope_keys": ["BillingAccountId", "invoice_month", "ChargePeriodStart"],
+ "time": {"granularity": "hour", "export_delay_hours": 24}}
+```
+
+Its create for 15 November:
 
 ```json
 {"delivery_id": "3eebbf68f4876d22ef9499b16d159ab54851af0b7d8ba0a70dffd5fa1dcc1687",
- "dataset": "CostAndUsage", "scope": ["A", "202611", "2026-11-15"],
+ "dataset": "CostAndUsage", "scope": ["01AB-23CD", "202611", "2026-11-15"],
+ "source_read_at": "2026-11-15T16:05:00Z",
  "correction_style": "replacement", "sequence": [1, 1794758400000000, 4200],
  "mapping_version": 1, "focus_version": "1.5", "format": "parquet",
  "rows_per_part": 1000000, "part_count": 1, "row_count": 5,
@@ -2870,7 +2889,8 @@ FOCUS 1.5 asks for some columns only under conditions, as for `PrincipalId` unde
 |---|---|---|
 | `delivery_id` | required | 1 to 256 printable ASCII characters. It names the delivery within its source |
 | `dataset` | required | `CostAndUsage` |
-| `scope` | required | a list of non-empty texts; as many as the manifest's `scope_keys`, when it has them |
+| `scope` | required | a list of non-empty texts; as many as the manifest's `scope_keys`, when it has them. The element that is the account is one of the source's `account_scope`, and the one that is the day is a date, `2026-11-15` |
+| `source_read_at` | for a source sent by day | when you began to look for what is new in the provider's export, in UTC: `2026-12-02T06:05:00Z`. Required for a source that is sent by day, and refused for any other |
 | `correction_style` | required | `replacement` |
 | `sequence` | required | a list of whole numbers from 0 to 9007199254740991, as many as the manifest's `sequence_elements` |
 | `mapping_version` | required | a registered version of the source's manifest |
@@ -2893,13 +2913,26 @@ A line's digest is the SHA-256 of its text, which is the RFC 8785 array of its v
 | A delivery ID new to the source | `201`, the import (§11.7), `receiving` |
 | The same, under a mapping version below the source's newest, or earlier than the bill that is published for its scope, below | `409`, the import, `quarantined`, `reason` `stale_sequence`. It takes no part |
 | The same, with the sequence of the bill that is published for its scope | `409`, the import, `quarantined`, `reason` `sequence_conflict`, whatever its content |
-| A delivery ID the source holds, with the same `content_hash` | `200`, the import as it stands: its own `rows_per_part` and the parts it holds. This is how a sender goes on after a stop |
+| A delivery ID the source holds, with the same `content_hash` | `200`, the import as it stands: its own `rows_per_part`, its own `source_read_at` and the parts it holds. This is how a sender goes on after a stop |
 | The same, with another `content_hash` | `409`, an import answer with `import_id` `null` and `reason` `sequence_conflict`. The import that is held stands |
 | The same content again, when the import has expired | as a new delivery, under the next attempt |
 
 **Which bill of a scope counts.** A scope is the source, the dataset and the texts of `scope`. Its bill is the one that was published last, and a bill is published only if it is later than that one. Where the manifest has `sequence_elements`, the one with the higher `sequence` is later: the first element that differs decides, as a number, so `[1, 5, 10]` is later than `[1, 5, 9]`. A sequence of another length, which only a newer manifest can bring, is later too. Where the manifest has none, the bill whose create came later is. This is asked at the create and again when the bill is published, since another may have been published between the two. A validation is never compared.
 
 A validation is the same import again when its source, dataset, scope, sequence, manifest and `content_hash` are; its `delivery_id` does not count.
+
+**Sending by day.** With `ChargePeriodStart` and `invoice_month` (or `BillingPeriodStart`) in `scope_keys`, costs are shown as they come, and each answer says so, until every account has caught up and the source has a complete day; from then on up to the time they are complete. An account has caught up once you have sent the day that holds the time of sending less the export delay, or a later one. Every account needs a delivery for every day. The day is written `2026-11-15`, and every line belongs to the scope's account and to that UTC day.
+
+- **Send one for a day without charges too**, also for the running day: `row_count` 0, `part_count` 0, `control_totals` `{}`, no part, and commit it. From then on no later cost is shown until it comes.
+- **A day on which one bill ends and the next begins needs a delivery under each**, without lines if it has no charges there. For a bill that ends at midnight US Pacific time this is the first of every month.
+- **Send the oldest day first, and nothing of an account's later days until everything for the earlier ones is published.** If a delivery fails, the later days wait for it.
+- **Say in `source_read_at` when you began to look for what is new in the provider's export**, not when you send: `2026-12-02T06:05:00Z`. For a file, up to when that has the export. What that had by then for the account's earlier days must be published first. A delivery that waited keeps its time.
+- **Never send an older reading of a scope after a newer one**, as when old files are loaded again: PulsusDB does not compare the times. If the manifest names `sequence_elements`, a delivery whose `sequence` is lower than that of the scope's published one is refused, 409 `stale_sequence`. A source without a sequence has to write `[]` for both, and the last to arrive counts.
+- Begin with the oldest day you will send. Send no delivery without lines for a day before your first whole one, or under a bill that did not run on the day, except to take charges back.
+
+**Otherwise**, costs are shown as they come, and each answer says that they can be incomplete.
+
+**For both.** Write a scope the same way every time: `202611` and `2026-11` are two deliveries, and their costs add up. Send an account's costs from one source only, and keep its `source_id`.
 
 ### 11.5 `PUT /api/v1/cost/imports/{import_id}/parts/{part}`
 
@@ -3004,6 +3037,7 @@ Tries again to publish a bill that is `failed` with the reason `load`. Nothing i
 | ClickHouse is away, or the registration is not on every server that answers, and on `CLICKHOUSE_INSERT_QUORUM` of them, within 10 s | `503` | `unavailable` | `SOURCE_UNAVAILABLE: …; send it again` |
 | A source the tenant does not have | `404` | `not_found` | `no source gcp-main` |
 | A version below the newest | `409` | `conflict` | `VERSION_CONFLICT: manifest 1 is below the newest, 2` |
+| A later manifest that changes what has to stay (§11.3) | `409` | `conflict` | `VERSION_CONFLICT: scope_keys: must stay as in manifest 1; register a new source` |
 | The same ID with other content | `409` | `conflict` | `IDEMPOTENCY_CONFLICT: source gcp-main is registered with other content` |
 
 A part is refused in this order, after the first three rows above:

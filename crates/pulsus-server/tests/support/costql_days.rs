@@ -280,12 +280,10 @@ impl Books {
             };
             let dates = of_scopes.entry(scope_key).or_insert(Dates::NONE);
             *dates = dates.widened(own);
-            let bills = (dates.billed_from < dates.billed_until)
-                .then_some((dates.billed_from, dates.billed_until));
             let scope_says = scope_of(&scope, &manifest, &registration).expect("accepted");
             let says = reported(
                 &scope_says,
-                bills,
+                dates.bills(),
                 &manifest,
                 &registration,
                 Some(second(delivery.read_at)),

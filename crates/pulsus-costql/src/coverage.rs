@@ -11,6 +11,8 @@ use crate::errors::CostError;
 use crate::part::line::date;
 use crate::source::{Granularity, Manifest, Registration};
 
+const DAY_SECONDS: u32 = 86_400;
+
 /// The keys of a scope that have a meaning.
 pub const ACCOUNT_KEY: &str = "BillingAccountId";
 pub const DAY_KEY: &str = "ChargePeriodStart";
@@ -77,23 +79,62 @@ pub struct Reported {
 /// of its billing periods, and by when it was read and came: `arrived_at` is
 /// in Unix milliseconds.
 pub fn reported(
-    _: &ScopeOf,
-    _: Option<(u32, u32)>,
-    _: &Manifest,
-    _: &Registration,
-    _: Option<u32>,
-    _: i64,
+    scope: &ScopeOf,
+    bills: Option<(u32, u32)>,
+    manifest: &Manifest,
+    registration: &Registration,
+    read_at: Option<u32>,
+    arrived_at: i64,
 ) -> Reported {
-    Reported::default()
+    let account = scope.account.clone();
+    let Some(day) = scope.day else {
+        return Reported {
+            account,
+            ..Reported::default()
+        };
+    };
+    let day_end = day + DAY_SECONDS;
+    let if_held = |is_held: bool| if is_held { day } else { 0 };
+    let has_begun = bills.is_none_or(|(from, until)| from <= day && until > day);
+    let has_ended = bills.is_none_or(|(from, until)| from < day_end && until >= day_end);
+
+    let delay = i64::from(manifest.export_delay_hours(registration)) * 3_600;
+    let read_at = read_at.map_or(i64::MAX, i64::from);
+    let known = (read_at.min(arrived_at / 1_000) - delay).max(0);
+    let known = u32::try_from(known).unwrap_or(u32::MAX);
+    Reported {
+        account,
+        day_begun: if_held(has_begun),
+        day_ended: if_held(has_ended),
+        known_until: day.min(known - known % manifest.granularity.seconds()),
+        caught_up: arrived_at - delay * 1_000 < i64::from(day_end) * 1_000,
+    }
+}
+
+/// Whether `text` is as `example`, in which a digit stands for any.
+fn is_like(text: &str, example: &str) -> bool {
+    let is_as = |(byte, example): (u8, u8)| match example.is_ascii_digit() {
+        true => byte.is_ascii_digit(),
+        false => byte == example,
+    };
+    text.len() == example.len() && text.bytes().zip(example.bytes()).all(is_as)
+}
+
+/// A time of these years, written as `2026-12-02T06:05:00Z`.
+pub(crate) fn time_of(text: &str) -> Option<u32> {
+    if !is_like(text, "2026-12-02T06:05:00Z") {
+        return None;
+    }
+    let number = |from: usize| text[from..from + 2].parse::<u32>().ok();
+    let (hour, minute, second) = (number(11)?, number(14)?, number(17)?);
+    let is_time = hour < 24 && minute < 60 && second < 60;
+    let day = day_of(&text[..10]).filter(|_| is_time)?;
+    Some(day + hour * 3_600 + minute * 60 + second)
 }
 
 /// The beginning of a day from 1971 to 2105, written as `2026-11-15`.
 fn day_of(text: &str) -> Option<u32> {
-    let form = |(i, byte): (usize, u8)| match i {
-        4 | 7 => byte == b'-',
-        _ => byte.is_ascii_digit(),
-    };
-    if text.len() != 10 || !text.bytes().enumerate().all(form) {
+    if !is_like(text, "2026-11-15") {
         return None;
     }
     let number = |from: usize, until: usize| text[from..until].parse::<u32>().ok();
@@ -108,7 +149,7 @@ fn day_of(text: &str) -> Option<u32> {
     };
     let to_year = 365 * year + year / 4 - year / 100 + year / 400;
     let days = to_year + (153 * month + 2) / 5 + asked.2 - 719_469;
-    (date(days) == asked).then_some(days * 86_400)
+    (date(days) == asked).then_some(days * DAY_SECONDS)
 }
 
 /// How far one source has reported, as the statement answers it.

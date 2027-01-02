@@ -80,8 +80,8 @@ impl DataKind for CostQl {
         Manifest::parse(body)
     }
 
-    fn keeps_meaning_of(_: &Manifest, _: &Manifest) -> Result<(), Refusal> {
-        Ok(())
+    fn keeps_meaning_of(manifest: &Manifest, newest: &Manifest) -> Result<(), Refusal> {
+        manifest.keeps_meaning_of(newest)
     }
 
     type Own = BillTerms;
@@ -183,11 +183,11 @@ impl DataKind for CostQl {
 
     fn publication(
         bill: &Ready<'_, CostQl>,
-        _: &Registered<CostQl>,
+        source: &Registered<CostQl>,
         earlier: &[Publication],
         epoch: Epoch,
     ) -> PublicationRow {
-        publication::row(bill, earlier, epoch)
+        publication::row(bill, source, earlier, epoch)
     }
 
     /// The scope key names all that a bill's scope is.
