@@ -16,6 +16,7 @@ pub mod eval;
 /// for the divergence row (moved out of `docs/api.md` §3.5 by issue #461).
 pub mod limits;
 pub mod math;
+mod moments;
 pub mod parser;
 pub mod plan;
 /// The #317 RE2→Rust meaning rewrite, moved verbatim to `pulsus-re2`

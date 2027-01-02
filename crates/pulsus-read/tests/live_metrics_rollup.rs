@@ -13095,6 +13095,14 @@ async fn a_peak_older_than_the_samples() {
         let answer = ask(&engine, &no_tenant(), query, &range(end, end, 0)).await;
         highest.push((query, answer.points()));
     }
+    // By the hour, in the time without samples: a mean of two half hours.
+    let half_hours = ask(
+        &engine,
+        &no_tenant(),
+        "avg_over_time(max_over_time(sum(mem_bytes)[30m:5m])[45m:30m])",
+        &range(first_day - 6 * HOUR, first_day, HOUR),
+    )
+    .await;
     let from_the_samples = ask(
         &engine,
         &no_tenant(),
@@ -13108,6 +13116,8 @@ async fn a_peak_older_than_the_samples() {
         let right = values.len() == 1 && nearly(values[0], 1.2);
         assert!(right, "{query}: {values:?}");
     }
+    let half_hours: Vec<f64> = half_hours.points().into_values().collect();
+    assert_eq!(half_hours, [4e9; 7]);
     assert_eq!(from_the_samples.points(), BTreeMap::new());
 }
 

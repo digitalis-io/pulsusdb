@@ -30,6 +30,7 @@
 use pulsus_model::{LabelMatcher, MatchOp};
 
 use crate::error::PromqlError;
+use crate::moments::{Inside, Moments, WindowShape};
 use crate::parser::{
     self, AggregateExpr, BinaryExpr, Call, DurationExpr, Expr, LabelModifier, MatrixSelector,
     Offset, PLabelMatchOp, SelectorOp, SubqueryExpr, VectorMatchCardinality, VectorSelector, token,
@@ -1313,41 +1314,14 @@ struct Planner {
     match_nodes: bool,
     /// Issue #1171: the selectors walked, with those that are a chart's.
     selectors_walked: usize,
-    /// Issue #1171: when what is being walked is worked out.
-    moments: Moments,
+    /// Issue #1171: when what is being walked is worked out, if that is known.
+    moments: Option<Moments>,
     charts: Charts,
     /// Issue #1171: what was walked means the whole request's times, which a
     /// chart of its own would take for its own: `start()`, `end()`, `range()`
     /// or `step()`, behind an `@` or in a duration too. A `Cell` because the
     /// fields are resolved through `&Planner`.
     request_time: std::cell::Cell<bool>,
-}
-
-/// Issue #1171: the moments at which an expression is worked out: the query's
-/// steps, or those that the windows around it need.
-#[derive(Clone, Copy)]
-struct Moments {
-    first_ms: i64,
-    last_ms: i64,
-    /// The most that one is after the one before.
-    apart_ms: i64,
-}
-
-impl Moments {
-    /// Seen from a window with its own `@`, there is one.
-    fn seen_from(self, at_ms: Option<i64>) -> Self {
-        at_ms.map_or(self, |at_ms| Moments {
-            first_ms: at_ms,
-            last_ms: at_ms,
-            apart_ms: 0,
-        })
-    }
-
-    /// Whether windows of `range_ms` at these moments leave no time between
-    /// them.
-    fn without_gaps(self, range_ms: i64) -> bool {
-        self.first_ms == self.last_ms || self.apart_ms <= range_ms
-    }
 }
 
 /// Issue #1171: what the planner knows of the query's charts.
@@ -1375,11 +1349,11 @@ impl Planner {
             uses_duration_expr: std::cell::Cell::new(false),
             match_nodes: false,
             selectors_walked: 0,
-            moments: Moments {
-                first_ms: params.start_ms,
-                last_ms: params.last_step_ms(),
-                apart_ms: params.step_ms,
-            },
+            moments: Some(Moments::every(
+                params.step_ms,
+                params.start_ms,
+                params.last_step_ms(),
+            )),
             charts: Charts {
                 wanted: with_charts,
                 ..Charts::default()
@@ -2553,12 +2527,19 @@ fn plan_subquery(planner: &mut Planner, sq: &SubqueryExpr) -> Result<RangeSource
     };
     planner.subquery_depth += 1;
     let before = Before::of(planner);
-    planner.moments = moments_inside(planner.moments, (range_ms, step_ms), offset, at_ms);
+    let shape = WindowShape {
+        range_ms,
+        step_ms,
+        offset_ms: offset,
+        at_ms,
+    };
+    let inside = before.moments.and_then(|around| around.inside(&shape));
+    planner.moments = inside.map(|inside| inside.moments);
     let request_time = planner.request_time.take();
     let inner = plan_expr(planner, &sq.expr);
     planner.subquery_depth -= 1;
     planner.ctx = saved;
-    let inside = std::mem::replace(&mut planner.moments, before.moments);
+    planner.moments = before.moments;
     let inner = Box::new(inner?);
 
     let window = SubqueryPlan {
@@ -2588,7 +2569,7 @@ struct Before {
     selectors_walked: usize,
     charts: usize,
     match_nodes: bool,
-    moments: Moments,
+    moments: Option<Moments>,
 }
 
 impl Before {
@@ -2604,46 +2585,23 @@ impl Before {
     }
 }
 
-/// The moments of what stands inside a window of `range_ms` and `step_ms`,
-/// itself worked out at `around`.
-#[inline(never)]
-fn moments_inside(
-    around: Moments,
-    (range_ms, step_ms): (i64, i64),
-    offset_ms: i64,
-    at_ms: Option<i64>,
-) -> Moments {
-    let around = around.seen_from(at_ms);
-    let inside = window_moments(
-        around.first_ms,
-        around.last_ms,
-        range_ms,
-        offset_ms,
-        step_ms,
-    );
-    Moments {
-        first_ms: inside.first_ms,
-        last_ms: inside.last_ms,
-        apart_ms: step_ms + (around.apart_ms - range_ms).max(0),
-    }
-}
-
 /// An inner chart whose first and last moment are less than this apart is no
 /// chart: its samples are read, as ever.
 const LEAST_CHART_MS: i64 = 10_800_000;
 
 /// Issue #1171, the one place that decides it: the chart that `window`, just
 /// planned, is read from, if charts are wanted and it has one. `before` is what
-/// there was before it, and `inside` are the moments of what stands in it. A
-/// window inside another is asked at the moments of that one, and has its
-/// chart where the other has none; a chart reads those inside it itself. Out
-/// of [`plan_subquery`] for the reason of [`resolve_subquery_fields`].
+/// there was before it, and `inside` what is known of the moments of what
+/// stands in it. A window inside another is asked at the moments of that one,
+/// and has its chart where the other has none; a chart reads those inside it
+/// itself. Out of [`plan_subquery`] for the reason of
+/// [`resolve_subquery_fields`].
 #[inline(never)]
 fn inner_chart(
     planner: &mut Planner,
     sq: &SubqueryExpr,
     window: &SubqueryPlan,
-    (before, inside): (&Before, Moments),
+    (before, inside): (&Before, Option<Inside>),
 ) -> Option<ChartWindow> {
     let &SubqueryPlan {
         range_ms,
@@ -2652,18 +2610,19 @@ fn inner_chart(
         at_ms,
         ..
     } = window;
+    let Inside { moments, is_whole } = inside?;
     let is_a_chart = planner.selectors_walked > before.selectors_walked
-        && before.moments.seen_from(at_ms).without_gaps(range_ms)
+        && is_whole
         && !planner.request_time.get()
-        && inside.last_ms - inside.first_ms >= LEAST_CHART_MS;
+        && moments.last_ms - moments.first_ms >= LEAST_CHART_MS;
     planner.charts.possible |= is_a_chart;
     if !(is_a_chart && planner.charts.wanted) {
         return None;
     }
     let wanted = InnerChart {
         expr: (*sq.expr).clone(),
-        start_ms: inside.first_ms,
-        end_ms: inside.last_ms,
+        start_ms: moments.first_ms,
+        end_ms: moments.last_ms,
         step_ms,
     };
     let made = &mut planner.charts.made;
@@ -8156,6 +8115,36 @@ mod tests {
                 "{query}"
             );
         }
+        // The chart of the last has one of its own, which its plan makes: of
+        // the days before each of its hours.
+        let chart = {
+            let query = format!("max_over_time(avg_over_time({sum}[1d:5m])[30d:1h])");
+            let planned = plan_with_charts(&parse(&query).unwrap(), at).unwrap();
+            planned.charts[0].clone()
+        };
+        let its_own = asked(chart.start_ms, chart.end_ms, chart.step_ms);
+        let first = AN_HOUR - month + five - A_DAY;
+        assert_eq!(
+            charts_of(&chart.expr.to_string(), its_own),
+            [(sum.to_string(), first, 0, five)]
+        );
+        assert_eq!(plan_chart(&chart.expr, its_own).unwrap().charts.len(), 1);
+
+        // By the hour, [45m:30m] needs its inside each half hour, which
+        // windows of as much leave no time between.
+        let six_hours = |step_ms: i64| asked(WHOLE_HOUR - 6 * AN_HOUR, WHOLE_HOUR, step_ms);
+        let query = format!("avg_over_time(max_over_time({sum}[30m:5m])[45m:30m])");
+        assert_eq!(
+            charts_of(&query, six_hours(AN_HOUR)),
+            [(sum.to_string(), -7 * AN_HOUR + five, 0, five)],
+            "{query}"
+        );
+        // By the quarter, [10m:10m] needs it at 0, 10 and 30 minutes past:
+        // windows of 15 minutes leave five of them out.
+        let query = format!("avg_over_time(max_over_time({sum}[15m:5m])[10m:10m])");
+        let quarters = six_hours(15 * A_MINUTE);
+        assert_eq!(charts_of(&query, quarters), [], "{query}");
+
         // Four hours apart, the quarters of an hour need an hour each.
         let apart = asked(WHOLE_HOUR - A_DAY, WHOLE_HOUR, 4 * AN_HOUR);
         let query = format!("avg_over_time(max_over_time({sum}[1h:5m])[15m:5m])");
