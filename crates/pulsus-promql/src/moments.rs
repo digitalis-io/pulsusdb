@@ -21,6 +21,8 @@ pub(crate) struct Moments {
     pub(crate) last_ms: i64,
     /// The most that one is after the one before; 0 of a single one.
     widest_ms: i64,
+    /// Whether each is that much after the one before.
+    are_even: bool,
 }
 
 /// What a window needs of the expression inside it.
@@ -32,6 +34,9 @@ pub(crate) struct Inside {
     pub(crate) is_whole: bool,
 }
 
+/// The most windows with time between them that are looked at one by one.
+const MOST_WINDOWS: i64 = 11_000;
+
 impl Moments {
     /// Each `step_ms` from `first_ms` to `last_ms`, which is one of them.
     pub(crate) fn every(step_ms: i64, first_ms: i64, last_ms: i64) -> Moments {
@@ -39,33 +44,63 @@ impl Moments {
             first_ms,
             last_ms,
             widest_ms: if first_ms == last_ms { 0 } else { step_ms },
+            are_even: true,
         }
     }
 
     /// The moments of what stands inside `window`, which is itself worked out
-    /// at these.
+    /// at these. `None`: there is none, or it is not known, as the windows
+    /// leave time between them and are unevenly apart or too many.
     #[inline(never)]
     pub(crate) fn inside(self, window: &WindowShape) -> Option<Inside> {
-        let &WindowShape {
-            range_ms, step_ms, ..
-        } = window;
         let around = window
             .at_ms
             .map_or(self, |at_ms| Moments::every(0, at_ms, at_ms));
+        let is_whole = around.widest_ms <= window.range_ms;
+        let moments = match is_whole {
+            true => window.needs(around.first_ms, around.last_ms),
+            false => around.inside_each(window),
+        };
+        moments.map(|moments| Inside { moments, is_whole })
+    }
+
+    /// The moments inside `window` where it leaves time between two of these.
+    fn inside_each(self, window: &WindowShape) -> Option<Moments> {
+        let windows = (self.last_ms - self.first_ms) / self.widest_ms;
+        if !self.are_even || windows >= MOST_WINDOWS {
+            return None;
+        }
+        let seen_from = (0..=windows).map(|number| self.first_ms + number * self.widest_ms);
+        let each = seen_from.filter_map(|moment| window.needs(moment, moment));
+        each.reduce(Moments::then)
+    }
+
+    /// These, and then `later`.
+    fn then(self, later: Moments) -> Moments {
+        let between_ms = later.first_ms - self.last_ms;
+        let widest_ms = self.widest_ms.max(between_ms).max(later.widest_ms);
+        let is_as_wide = |apart_ms: i64| apart_ms == 0 || apart_ms == widest_ms;
+        Moments {
+            first_ms: self.first_ms,
+            last_ms: later.last_ms,
+            widest_ms,
+            are_even: self.are_even
+                && later.are_even
+                && [self.widest_ms, between_ms, later.widest_ms]
+                    .into_iter()
+                    .all(is_as_wide),
+        }
+    }
+}
+
+impl WindowShape {
+    /// The multiples of its step that it needs, seen from every time between
+    /// `from_ms` and `to_ms`, if there is one.
+    fn needs(&self, from_ms: i64, to_ms: i64) -> Option<Moments> {
         let WindowMoments {
             first_ms, last_ms, ..
-        } = window_moments(
-            around.first_ms,
-            around.last_ms,
-            range_ms,
-            window.offset_ms,
-            step_ms,
-        );
-        let gap_ms = around.widest_ms - range_ms;
-        Some(Inside {
-            moments: Moments::every(step_ms + gap_ms.max(0), first_ms, last_ms),
-            is_whole: gap_ms <= 0,
-        })
+        } = window_moments(from_ms, to_ms, self.range_ms, self.offset_ms, self.step_ms);
+        (first_ms <= last_ms).then(|| Moments::every(self.step_ms, first_ms, last_ms))
     }
 }
 
@@ -147,6 +182,7 @@ mod tests {
                         && moments.first_ms == needed[0]
                         && moments.last_ms == needed[needed.len() - 1]
                         && moments.widest_ms == widest(&needed)
+                        && moments.are_even == are_even(&needed)
                         && is_whole == (widest(around) <= window.range_ms)
                         // Then a chart has the moments needed, and no other.
                         && (!is_whole || needed.len() < 2
