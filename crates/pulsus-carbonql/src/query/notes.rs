@@ -199,8 +199,9 @@ pub fn notes(
 ) -> Vec<Note> {
     let mut notes: Vec<Note> = question.no_value.map(Note::no_value).into_iter().collect();
     notes.extend(period_read(question));
-    notes.extend(by_bases(question, |basis| left_out(states.get(basis)?)));
-    notes.extend(by_bases(question, |basis| {
+    let asked = || question.bases.iter().map(|basis| &basis.name);
+    notes.extend(by_bases(asked(), |basis| left_out(states.get(basis)?)));
+    notes.extend(by_bases(asked(), |basis| {
         in_part(figures.wholes.get(basis)?)
     }));
     if !question.undelivered.is_empty() {
@@ -213,26 +214,30 @@ pub fn notes(
 
 /// A note for each thing there is to say, with all the bases that it is
 /// about.
-fn by_bases(question: &Question, about: impl Fn(&str) -> Option<About>) -> Vec<Note> {
+fn by_bases<'a>(
+    bases: impl Iterator<Item = &'a String>,
+    about: impl Fn(&str) -> Option<About>,
+) -> Vec<Note> {
     let mut notes: Vec<Note> = Vec::new();
-    for basis in &question.bases {
-        let Some(about) = about(&basis.name) else {
+    for basis in bases {
+        let Some(about) = about(basis) else {
             continue;
         };
         match notes.iter_mut().find(|note| note.about == about) {
-            Some(note) => note.basis.push(basis.name.clone()),
-            None => notes.push(Note::new(vec![basis.name.clone()], about)),
+            Some(note) => note.basis.push(basis.clone()),
+            None => notes.push(Note::new(vec![basis.clone()], about)),
         }
     }
     notes
 }
 
 pub(super) fn period_read(question: &Question) -> Vec<Note> {
+    let bases = question.bases.iter();
     let waiting = |name: &str| {
         let basis = question.bases.iter().find(|basis| basis.name == name)?;
         basis.waiting.clone().map(About::PeriodRead)
     };
-    let mut notes = by_bases(question, waiting);
+    let mut notes = by_bases(bases.map(|basis| &basis.name), waiting);
     let published = question.bases.iter().filter(|basis| basis.is_published);
     let published = published.count();
     for (_, alike) in alike(&mut notes, |note| note.about.text()) {
@@ -309,10 +314,9 @@ fn is_some_kg(kilograms: &str) -> bool {
 
 fn of_figures(figures: &Figures, columns: &[&Column]) -> Vec<Note> {
     let about_basis = |about: &dyn Fn(&str, &FigureRow) -> Option<About>| {
-        let notes = figures.wholes.iter().filter_map(|(basis, whole)| {
-            Some(Note::new(vec![basis.clone()], about(basis, whole)?))
-        });
-        notes.collect::<Vec<Note>>()
+        by_bases(figures.wholes.keys(), |basis| {
+            about(basis, figures.wholes.get(basis)?)
+        })
     };
     // The series of a basis, if the answer is grouped.
     let series = |basis: &str| {
@@ -358,9 +362,11 @@ fn of_figures(figures: &Figures, columns: &[&Column]) -> Vec<Note> {
     notes.extend(about_basis(&|basis, whole| {
         share(basis, whole, |row| &row.by_label_kg, &whole.label_providers).map(About::ByLabel)
     }));
-    notes.extend(figures.total_differences.iter().map(|(basis, kilograms)| {
+    let differing = || figures.total_differences.iter();
+    notes.extend(by_bases(differing().map(|(basis, _)| basis), |basis| {
+        let (_, kilograms) = differing().find(|(name, _)| name == basis)?;
         let kg = kilograms.clone();
-        Note::new(vec![basis.clone()], About::Differs { kg })
+        Some(About::Differs { kg })
     }));
     notes.extend(mixed(figures, columns));
     notes.extend(about_basis(&|_, whole| {
