@@ -484,7 +484,7 @@ async fn a_create_has_one_answer() {
     );
 
     // C14 to C17: a validation registers nothing and stores no line.
-    let of_nine = with(&agent_manifest(9), json!({"scope_keys": ["a", "b", "c"]}));
+    let of_nine = agent_manifest(9);
     let validation = with(
         &delivery("check", PUSH5, 5, 1_000_000),
         json!({"mapping_version": 9, "validate_only": true, "manifest": of_nine}),

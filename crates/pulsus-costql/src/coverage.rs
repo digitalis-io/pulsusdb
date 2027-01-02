@@ -58,6 +58,35 @@ pub fn scope_of(
     })
 }
 
+/// What a publication says of how far its source is reported.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reported {
+    /// Empty for every account.
+    pub account: String,
+    /// The day, if the bill of its lines ran when the day began; else 0.
+    pub day_begun: u32,
+    /// The same for the day's end.
+    pub day_ended: u32,
+    /// Up to when its sender knew all that the days before it cost.
+    pub known_until: u32,
+    /// Whether it came as soon as the export delay lets it.
+    pub caught_up: bool,
+}
+
+/// What a delivery says by its scope, by `bills`, the first and the last time
+/// of its billing periods, and by when it was read and came: `arrived_at` is
+/// in Unix milliseconds.
+pub fn reported(
+    _: &ScopeOf,
+    _: Option<(u32, u32)>,
+    _: &Manifest,
+    _: &Registration,
+    _: Option<u32>,
+    _: i64,
+) -> Reported {
+    Reported::default()
+}
+
 /// The beginning of a day from 1971 to 2105, written as `2026-11-15`.
 fn day_of(text: &str) -> Option<u32> {
     let form = |(i, byte): (usize, u8)| match i {
@@ -665,6 +694,185 @@ mod tests {
                 "{scope:?}"
             );
         }
+    }
+
+    /// T2, what a publication says of its day.
+    #[test]
+    fn what_a_delivery_says() {
+        const HOUR: u32 = 3_600;
+        let without_account = ["invoice_month", "ChargePeriodStart"];
+        let without_bill = ["BillingAccountId", "ChargePeriodStart"];
+        let without_day = ["BillingAccountId", "invoice_month"];
+        let says = |keys: &[&str], day: Option<u32>, bills, time: Value, read, arrived_at| {
+            let mut fields = json!({"scope_keys": keys});
+            if time != Value::Null {
+                fields["time"] = time;
+            }
+            let row = source("gcp-main", &["A", "B"], fields);
+            let manifest = Manifest::parse(row.manifest.as_bytes()).expect("accepted");
+            let registration = Registration::parse(row.registration.as_bytes());
+            let account = match keys.contains(&ACCOUNT_KEY) {
+                true => "A",
+                false => "",
+            };
+            let scope = ScopeOf {
+                account: account.to_owned(),
+                day,
+            };
+            let registration = registration.expect("accepted");
+            reported(&scope, bills, &manifest, &registration, read, arrived_at)
+        };
+        let ms = |time: u32| i64::from(time) * 1_000;
+
+        // The bills: the one of November ends at 08:00 on 1 December.
+        let november = Some((day(1, 7), day(31, 8)));
+        let december = Some((day(31, 8), day(62, 8)));
+        let both = Some((day(1, 7), day(62, 8)));
+        let to_midnight = Some((day(31, 0), day(62, 0)));
+        for (ctx, of_day, bills, has_begun, has_ended) in [
+            ("inside its bill", day(15, 0), november, true, true),
+            ("1 December, November's", day(31, 0), november, true, false),
+            ("1 December, December's", day(31, 0), december, false, true),
+            ("1 December, both", day(31, 0), both, true, true),
+            ("1 December, no lines", day(31, 0), None, true, true),
+            ("31 December to 00:00", day(61, 0), to_midnight, true, true),
+            ("1 December from 00:00", day(31, 0), to_midnight, true, true),
+            (
+                "30 November, later bill",
+                day(30, 0),
+                to_midnight,
+                false,
+                false,
+            ),
+            (
+                "1 January, earlier bill",
+                day(62, 0),
+                to_midnight,
+                false,
+                false,
+            ),
+            (
+                "28 November, December's",
+                day(28, 0),
+                december,
+                false,
+                false,
+            ),
+        ] {
+            let read = of_day + 2 * DAY;
+            let found = says(
+                &BY_DAY,
+                Some(of_day),
+                bills,
+                Value::Null,
+                Some(read),
+                ms(read),
+            );
+            let held = |is_held: bool| if is_held { of_day } else { 0 };
+            assert_eq!(
+                (found.day_begun, found.day_ended),
+                (held(has_begun), held(has_ended)),
+                "{ctx}"
+            );
+            assert_eq!(found.account, "A", "{ctx}");
+        }
+
+        // Without one of the keys.
+        let read = Some(day(16, 2));
+        let fifteenth = Some(day(15, 0));
+        let of_all = says(
+            &without_account,
+            fifteenth,
+            november,
+            Value::Null,
+            read,
+            ms(day(16, 2)),
+        );
+        assert_eq!(
+            of_all,
+            Reported {
+                account: String::new(),
+                day_begun: day(15, 0),
+                day_ended: day(15, 0),
+                known_until: day(15, 0),
+                caught_up: true,
+            }
+        );
+        for keys in [&without_bill, &without_day] {
+            let found = says(keys, None, november, Value::Null, None, ms(day(16, 2)));
+            let expected = Reported {
+                account: "A".to_owned(),
+                ..Reported::default()
+            };
+            assert_eq!(found, expected, "{keys:?}");
+        }
+
+        // What its sender knew, for a delivery of the 20th.
+        let twentieth = Some(day(20, 0));
+        let hourly = || json!({"granularity": "hour", "export_delay_hours": 24});
+        let half_past_six = day(19, 6) + HOUR / 2;
+        for (ctx, time, read, arrived, known_until) in [
+            (
+                "read before it came",
+                hourly(),
+                half_past_six,
+                day(19, 9),
+                day(18, 6),
+            ),
+            (
+                "read as it came",
+                hourly(),
+                half_past_six,
+                half_past_six,
+                day(18, 6),
+            ),
+            (
+                "read after it came",
+                hourly(),
+                day(19, 9),
+                half_past_six,
+                day(18, 6),
+            ),
+            (
+                "inside a day",
+                Value::Null,
+                half_past_six,
+                day(19, 9),
+                day(18, 0),
+            ),
+            (
+                "on the day's beginning",
+                hourly(),
+                day(21, 0),
+                day(21, 0),
+                day(20, 0),
+            ),
+            ("after it", hourly(), day(22, 5), day(22, 5), day(20, 0)),
+            ("before 1970", hourly(), HOUR, day(22, 5), 0),
+            (
+                "its own delay",
+                json!({"granularity": "hour", "export_delay_hours": 2}),
+                half_past_six,
+                day(19, 9),
+                day(19, 4),
+            ),
+        ] {
+            let found = says(&BY_DAY, twentieth, None, time, Some(read), ms(arrived));
+            assert_eq!(found.known_until, known_until, "{ctx}");
+        }
+
+        // Whether it came in time: read then, or a day before.
+        let limit = ms(day(22, 0));
+        for read in [day(21, 0), day(22, 0), day(23, 0)] {
+            for (arrived_at, is_in_time) in
+                [(limit - 1_000, true), (limit - 1, true), (limit, false)]
+            {
+                let found = says(&BY_DAY, twentieth, None, hourly(), Some(read), arrived_at);
+                assert_eq!(found.caught_up, is_in_time, "{read}, {arrived_at}");
+            }
+        }
+        let found = says(&without_bill, None, None, Value::Null, None, 0);
+        assert!(!found.caught_up);
     }
 
     /// T5.

@@ -108,6 +108,12 @@ pub struct PublicationRow {
     pub charged_until: u32,
     pub billed_from: u32,
     pub billed_until: u32,
+    /// The five of [`Reported`].
+    pub reported_account: String,
+    pub day_begun: u32,
+    pub day_ended: u32,
+    pub known_until: u32,
+    pub caught_up: u8,
     /// When the import was created, in Unix milliseconds.
     pub arrived_at: i64,
     /// Unix milliseconds; never before that of an earlier epoch.
@@ -244,6 +250,11 @@ pub(crate) fn row(
         charged_until: dates.charged_until,
         billed_from: dates.billed_from,
         billed_until: dates.billed_until,
+        reported_account: String::new(),
+        day_begun: 0,
+        day_ended: 0,
+        known_until: 0,
+        caught_up: 0,
         arrived_at: bill.created_at,
         published_at: epoch.published_at,
         claim_id: epoch.claim_id,
@@ -256,6 +267,8 @@ mod tests {
     use pulsus_delivery::create::{Delivery, ImportId};
     use pulsus_delivery::publications::NewestEpoch;
     use pulsus_delivery::publish::{Next, next, ready};
+
+    use crate::source::{Manifest, Registration};
 
     use super::*;
 
@@ -440,6 +453,11 @@ mod tests {
                 charged_until: DECEMBER,
                 billed_from: NOVEMBER,
                 billed_until: DECEMBER,
+                reported_account: String::new(),
+                day_begun: 0,
+                day_ended: 0,
+                known_until: 0,
+                caught_up: 0,
                 arrived_at: 1_794_819_000_000,
                 published_at: NOW,
                 claim_id: 77,
@@ -513,6 +531,107 @@ mod tests {
             publication(12, EARLIER, &[1, 4], of_november()),
         ];
         assert_eq!(held(claimed(next_to(&scope, first_days))), expected);
+    }
+
+    /// T4, the day of a bill.
+    #[test]
+    fn what_a_bill_says_of_its_day() {
+        const HOUR: u32 = 3_600;
+        /// Google's bills begin and end at 08:00 on the first of a month.
+        const TURN: u32 = DECEMBER + 8 * HOUR;
+        let registration = r#"{"source_id":"gcp-main","account_scope":["A"],"expected_coverage":{"datasets":["CostAndUsage"],"within_hours":24}}"#;
+        let registration = Registration::parse(registration.as_bytes()).expect("accepted");
+        let says = |scope: [&str; 3], delay: u32, arrived: u32, before: &[Dates], own: Dates| {
+            let manifest = serde_json::json!({
+                "mapping_version": 1,
+                "focus_version": "1.5",
+                "datasets": ["CostAndUsage"],
+                "sequence_elements": [],
+                "scope_keys": ["BillingAccountId", "invoice_month", "ChargePeriodStart"],
+                "time": {"granularity": "hour", "export_delay_hours": delay},
+            });
+            let manifest = Manifest::parse(manifest.to_string().as_bytes()).expect("accepted");
+            let body = serde_json::json!({
+                "delivery_id": "d1",
+                "dataset": "CostAndUsage",
+                "scope": scope,
+                "correction_style": "replacement",
+                "sequence": [],
+                "mapping_version": 1,
+                "focus_version": "1.5",
+                "format": "parquet",
+                "rows_per_part": 1,
+                "part_count": 0,
+                "row_count": 0,
+                "content_hash": "0".repeat(64),
+                "control_totals": {},
+                "source_read_at": "2026-12-05T02:00:00Z",
+            });
+            let delivery = crate::bill::delivery(body.to_string().as_bytes()).expect("accepted");
+            let source = Registered {
+                registration: Some(registration.clone()),
+                newest: Some(1),
+                named: Some(manifest),
+            };
+            let id = ImportId {
+                identity: LATER.to_owned(),
+                attempt: 1,
+            };
+            let bill = Ready {
+                tenant: "t1",
+                source_id: "gcp-main",
+                id: &id,
+                created_at: i64::from(arrived) * 1_000,
+                delivery: &delivery,
+                registered: &[],
+                parts: &[],
+                extent: &own,
+            };
+            let before = before
+                .iter()
+                .map(|dates| publication(1, ACTIVE, &[], *dates));
+            let before: Vec<Publication> = before.collect();
+            let newest = NewestEpoch::confirmed(1, 0);
+            let row = claimed(next(&newest, &before, &source, &bill, 0, 77));
+            assert_eq!(row.reported_account, "A");
+            (row.day_begun, row.day_ended, row.known_until, row.caught_up)
+        };
+        let of_november = dates([DECEMBER, TURN], [NOVEMBER + 7 * HOUR, TURN]);
+        let of_december = dates([TURN, TURN + HOUR], [TURN, JANUARY + 8 * HOUR]);
+        let fifth = DECEMBER + 4 * DAY + 2 * HOUR;
+
+        // A late charge of 28 November on December's bill, and then without
+        // lines: the day is not one that either speaks for.
+        let late = ["A", "202612", "2026-11-28"];
+        let twenty_eighth = DECEMBER - 3 * DAY;
+        let expected = (0, 0, twenty_eighth, 0);
+        assert_eq!(says(late, 24, fifth, &[], of_december), expected);
+        assert_eq!(says(late, 24, fifth, &[of_december], Dates::NONE), expected);
+
+        // 1 December under November's bill, and then without lines.
+        let first = ["A", "202611", "2026-12-01"];
+        let expected = (DECEMBER, 0, DECEMBER, 0);
+        assert_eq!(says(first, 24, fifth, &[], of_november), expected);
+        assert_eq!(
+            says(first, 24, fifth, &[of_november], Dates::NONE),
+            expected
+        );
+        // Never with a line: under each bill.
+        let expected = (DECEMBER, DECEMBER, DECEMBER, 0);
+        assert_eq!(says(first, 24, fifth, &[], Dates::NONE), expected);
+
+        // The delay is its own manifest's, and the arrival says whether it
+        // came in time.
+        let fourth = ["A", "202612", "2026-12-04"];
+        let day = DECEMBER + 3 * DAY;
+        for (delay, known_until, caught_up) in
+            [(2, day, 1), (24, day, 1), (30, fifth - 30 * HOUR, 1)]
+        {
+            let found = says(fourth, delay, fifth, &[], of_december);
+            assert_eq!(found, (day, day, known_until, caught_up), "{delay}");
+        }
+        let found = says(fourth, 2, fifth + DAY, &[], of_december);
+        assert_eq!(found, (day, day, day, 0));
     }
 
     /// T3.

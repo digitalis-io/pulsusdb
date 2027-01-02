@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::focus::Dataset;
 use crate::kind::CostQl;
-use crate::source::Manifest;
+use crate::source::{Manifest, Registration};
 use crate::totals::{PLACES, Sum, Totals, TotalsRow};
 
 /// The two sums of each currency.
@@ -49,6 +49,7 @@ pub(crate) const FIELDS: &[Field] = &[
     required("control_totals", control_totals),
     optional("validate_only", true_or_false),
     optional("manifest", manifest),
+    optional("source_read_at", |_, _| Ok(())),
     refused("source_failure", NOT_YET),
 ];
 
@@ -59,6 +60,8 @@ pub struct BillTerms {
     /// `None` when it is no text; then it is no manifest's either.
     pub focus_version: Option<String>,
     pub control_totals: Totals,
+    /// When its sender began to read the export, in Unix seconds.
+    pub source_read_at: Option<u32>,
 }
 
 /// A create's body.
@@ -74,12 +77,17 @@ pub(crate) fn terms(body: &Object) -> Terms<BillTerms> {
             dataset: text_of(body, "dataset"),
             focus_version: body["focus_version"].as_str().map(str::to_owned),
             control_totals: totals(&body["control_totals"]).unwrap_or_default(),
+            source_read_at: None,
         },
     }
 }
 
 /// Whether a bill is as its manifest says.
-pub(crate) fn against(delivery: &Delivery<CostQl>, manifest: &Manifest) -> Result<(), Refusal> {
+pub(crate) fn against(
+    delivery: &Delivery<CostQl>,
+    _: &Registration,
+    manifest: &Manifest,
+) -> Result<(), Refusal> {
     let counts = [
         (
             "sequence",

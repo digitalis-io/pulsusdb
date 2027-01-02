@@ -23,7 +23,7 @@ use pulsus_costql::publication::PublicationRow;
 use serde_json::{Value, json};
 
 use costql::bill_lines::DECEMBER;
-use costql::{Server, agent_manifest, run, texts, with};
+use costql::{Server, manifest, run, texts, with};
 use costql_bills::{
     Bill, Books, DAY, IN_DECEMBER, IN_NOVEMBER, Range, Reports, at, epochs_of, now_ms, pounds,
     put_step, reports_read_their_own_bills, state_of, steps_of,
@@ -291,12 +291,13 @@ async fn a_publication_that_one_server_lacks(setting: &Setting<'_>) {
     setting
         .assert_total(TENANT, "GBP 160 37", "not copied")
         .await;
+    let trial: Value = serde_json::from_str(&manifest(1, r#""revision""#)).expect("a manifest");
     let trial = with(
         &body,
         json!({
             "delivery_id": "trial",
             "validate_only": true,
-            "manifest": with(&agent_manifest(1), json!({"sequence_elements": ["revision"]})),
+            "manifest": trial,
         }),
     );
     assert_eq!(setting.on_b.create(TENANT, &trial).status, 201);
@@ -557,6 +558,11 @@ async fn store_epoch(client: &ChClient, tables: &CatalogueTables, tenant: &str, 
         charged_until: Dates::NONE.charged_until,
         billed_from: Dates::NONE.billed_from,
         billed_until: Dates::NONE.billed_until,
+        reported_account: String::new(),
+        day_begun: 0,
+        day_ended: 0,
+        known_until: 0,
+        caught_up: 0,
         arrived_at: now,
         published_at: now,
         claim_id: claim::new_claim_id().expect("random bits"),

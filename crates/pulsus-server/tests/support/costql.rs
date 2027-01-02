@@ -327,10 +327,17 @@ pub fn manifest(version: u64, elements: &str) -> String {
     )
 }
 
+/// What the numbers of the cost agent's sequences are.
+pub const AGENT_ELEMENTS: &str = r#""mapping_version","export_time_us","row_count""#;
+
+/// What its scopes name: it sends a bill by day.
+pub const BY_DAY: [&str; 3] = ["BillingAccountId", "invoice_month", "ChargePeriodStart"];
+
 /// The manifest of `version` that the cost agent sends.
 pub fn agent_manifest(version: u64) -> serde_json::Value {
-    let text = manifest(version, r#""mapping_version","export_time_us","row_count""#);
-    serde_json::from_str(&text).expect("a manifest")
+    let text = manifest(version, AGENT_ELEMENTS);
+    let manifest: serde_json::Value = serde_json::from_str(&text).expect("a manifest");
+    with(&manifest, serde_json::json!({ "scope_keys": BY_DAY }))
 }
 
 /// A registration of `source_id` for the accounts of the agent's files, its
@@ -344,6 +351,15 @@ pub fn source(source_id: &str, within_hours: u32) -> String {
 /// The sequence of [`delivery`], as an answer shows it.
 pub const SEQUENCE: &str = "[1,1794758400000000,4200]";
 
+/// A day for each delivery, so that each has a scope of its own.
+fn day_of(delivery_id: &str) -> String {
+    let digits = &sha256_hex(delivery_id.as_bytes())[..8];
+    let number = u32::from_str_radix(digits, 16).expect("hex digits");
+    let first = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).expect("a day");
+    let days = chrono::Days::new(u64::from(number % 36_500));
+    (first + days).to_string()
+}
+
 /// A delivery of `rows` lines, `per_part` a part, for a scope of its own.
 pub fn delivery(
     delivery_id: &str,
@@ -354,7 +370,7 @@ pub fn delivery(
     serde_json::json!({
         "delivery_id": delivery_id,
         "dataset": "CostAndUsage",
-        "scope": ["A", "202611", delivery_id],
+        "scope": ["A", "202611", day_of(delivery_id)],
         "correction_style": "replacement",
         "sequence": [1, 1_794_758_400_000_000_u64, 4200],
         "mapping_version": 1,
@@ -365,6 +381,7 @@ pub fn delivery(
         "row_count": rows,
         "content_hash": content_hash,
         "control_totals": {},
+        "source_read_at": "2026-11-15T16:05:00Z",
     })
 }
 

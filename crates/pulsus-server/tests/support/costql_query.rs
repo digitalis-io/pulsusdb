@@ -249,9 +249,30 @@ impl Ledger<'_> {
             .await;
     }
 
+    /// Registers a source that is not sent by day.
+    pub async fn register(&self, tenant: &str, source_id: &str, account: &str) {
+        let registration = format!(
+            r#"{{"source_id":"{source_id}","account_scope":["{account}"],"expected_coverage":{{"datasets":["CostAndUsage"],"within_hours":24}}}}"#
+        );
+        let manifest = r#"{"mapping_version":1,"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":["revision"]}"#;
+        for (table, version, content) in [
+            ("cost_sources", "", registration.as_str()),
+            ("cost_manifests", "1, ", manifest),
+        ] {
+            let sql = format!(
+                "INSERT INTO {}.{table} SELECT '{tenant}', '{source_id}', {version}'s', \
+                 '{content}', toDateTime64({DECEMBER}, 3), 1",
+                self.database
+            );
+            run(self.clients[0], &sql).await;
+        }
+    }
+
     /// The bills of `t1`, and of `t2` with seven times their amounts.
     pub async fn fill(&self) {
         for (tenant, factor) in [("t1", 1), ("t2", 7)] {
+            self.register(tenant, GCP, "b1").await;
+            self.register(tenant, AWS, "b2").await;
             for (ordinal, line) in NEWEST_OF_GCP.iter().chain(&OTHERS).enumerate() {
                 self.store(tenant, ordinal, line, factor).await;
             }
@@ -366,17 +387,24 @@ pub async fn assert_statements(client: &ChClient, requests: &[(String, usize)]) 
     }
 }
 
-/// The rows that the statement of the request `query_id` has read.
-pub async fn rows_read(client: &ChClient, query_id: &str) -> u64 {
+/// The rows that each statement of the request `query_id` has read, which are
+/// to be `statements`, in the order in which they were sent.
+pub async fn rows_read<const STATEMENTS: usize>(
+    client: &ChClient,
+    query_id: &str,
+) -> [u64; STATEMENTS] {
     let sql = format!(
         "SELECT toString(read_rows) AS s FROM system.query_log WHERE type = 'QueryFinish' \
-         AND is_initial_query AND log_comment = '{query_id}'"
+         AND is_initial_query AND log_comment = '{query_id}' \
+         ORDER BY query_start_time_microseconds"
     );
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         run(client, "SYSTEM FLUSH LOGS query_log").await;
-        if let [rows] = texts(client, &sql).await.as_slice() {
-            return rows.parse().expect("a number");
+        let rows = texts(client, &sql).await;
+        let rows = rows.iter().map(|rows| rows.parse().expect("a number"));
+        if let Ok(rows) = rows.collect::<Vec<u64>>().try_into() {
+            return rows;
         }
         assert!(Instant::now() < deadline, "{query_id} is not in the log");
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -389,13 +417,55 @@ pub async fn rows_read(client: &ChClient, query_id: &str) -> u64 {
 /// its points.
 pub type Expected = (&'static str, &'static str, Vec<(i64, &'static str)>);
 
-pub const INFOS: &str = r#""infos":["published bills only: a day a provider has not reported yet is missing here, not zero"]"#;
-pub const MEMBER: &str = r#""cost":{"attribution":"charge_start"}"#;
+/// The sources of [`Ledger::fill`].
+pub const OF_BOTH: &[&str] = &[AWS, GCP];
 
-/// The body of an answer with these series of `basis`.
-pub fn body(basis: &str, times: Times, series: &[Expected]) -> String {
+/// What an answer to `query` says beside its series when these sources, none
+/// of them sent by day, are in scope.
+pub fn said_of(source_ids: &[&str], query: &str) -> String {
+    let warnings = source_ids.iter().map(|source_id| {
+        format!("{source_id} does not state up to when it is complete; its costs can be missing")
+    });
+    let of_an_hour = source_ids.iter().filter(|_| query.contains("[1h]"));
+    let by_day = of_an_hour.map(|source_id| {
+        format!("{source_id} reports by day: a charge counts in the window that holds its start")
+    });
+    let warnings: Vec<String> = warnings.chain(by_day).collect();
+    let warnings = match warnings.is_empty() {
+        true => String::new(),
+        false => format!(r#","warnings":{}"#, serde_json::json!(warnings)),
+    };
+    let sources: Vec<String> = source_ids
+        .iter()
+        .map(|source_id| {
+            format!(r#"{{"source_id":"{source_id}","granularity":"day","from":null,"until":null}}"#)
+        })
+        .collect();
+    format!(
+        r#"{warnings},"cost":{{"attribution":"charge_start","complete_until":[{}]}}"#,
+        sources.join(",")
+    )
+}
+
+/// The body of an answer with these series of `basis`, and with what is said
+/// beside them.
+pub fn body(basis: &str, times: Times, series: &[Expected], said: &str) -> String {
     let result = result_of(basis, times, series);
-    format!(r#"{{"status":"success","data":{{{result}}},{INFOS},{MEMBER}}}"#)
+    format!(r#"{{"status":"success","data":{{{result}}}{said}}}"#)
+}
+
+/// The labels of a series as JSON.
+pub fn metric(labels: &str, currency: &str, basis: &str) -> String {
+    let fixed = [
+        ("billing_currency", currency),
+        ("cost_basis", basis),
+        ("cost_kind", "money"),
+        ("cost_origin", "provider"),
+        ("currency", currency),
+    ];
+    let named = labels.split(';').filter_map(|label| label.split_once('='));
+    let labels: BTreeMap<&str, &str> = named.chain(fixed).collect();
+    serde_json::to_string(&labels).expect("JSON")
 }
 
 /// The `resultType` and the `result` of that body.
@@ -407,16 +477,7 @@ pub fn result_of(basis: &str, times: Times, series: &[Expected]) -> String {
     let series: Vec<String> = series
         .iter()
         .map(|(labels, currency, points)| {
-            let fixed = [
-                ("billing_currency", *currency),
-                ("cost_basis", basis),
-                ("cost_kind", "money"),
-                ("cost_origin", "provider"),
-                ("currency", *currency),
-            ];
-            let named = labels.split(';').filter_map(|label| label.split_once('='));
-            let labels: BTreeMap<&str, &str> = named.chain(fixed).collect();
-            let labels = serde_json::to_string(&labels).expect("JSON");
+            let labels = metric(labels, currency, basis);
             let points: Vec<String> = points
                 .iter()
                 .map(|(time, amount)| format!(r#"[{time},"{amount}"]"#))

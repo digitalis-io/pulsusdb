@@ -9,6 +9,8 @@
 mod costql;
 #[path = "support/costql_cluster.rs"]
 mod costql_cluster;
+#[path = "support/costql_days.rs"]
+mod costql_days;
 #[path = "support/costql_query.rs"]
 mod costql_query;
 
@@ -16,8 +18,12 @@ use std::time::Duration;
 
 use costql::{Server, envelope, run};
 use costql_cluster::{Cluster, Node, copied};
+use costql_days::{
+    Books, HOUR, OF_DECEMBER, amounts, complete_until, day, four_sources, sent, shown, written,
+};
 use costql_query::{
-    DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, Times, batch, body, get, path, questions, rows_read,
+    DECEMBER, FIRST_QUERY, Ledger, NOVEMBER, OF_BOTH, Times, batch, body, get, path, questions,
+    rows_read, said_of,
 };
 
 const LINES: &str = "focus_rows_CostAndUsage";
@@ -59,9 +65,12 @@ async fn every_server_gives_the_same_money() {
         clients: &[&cluster.node_a.client, &cluster.node_b.client],
     };
     ledger.fill().await;
+    ledger.register("t3", "gcp-main", "b1").await;
     copied(&cluster, LINES, &cluster.node_c).await;
     for node in cluster.nodes() {
-        copied(&cluster, "cost_publications", node).await;
+        for table in ["cost_sources", "cost_manifests", "cost_publications"] {
+            copied(&cluster, table, node).await;
+        }
     }
     let servers = [
         spawn(&cluster, port_a, &cluster.node_a, &[]),
@@ -74,9 +83,10 @@ async fn every_server_gives_the_same_money() {
         for (i, server) in servers.iter().enumerate() {
             for (tenant, series) in [("t1", &question.of_t1), ("t2", &question.of_t2)] {
                 let reply = get(server.port, tenant, &path);
+                let said = said_of(OF_BOTH, &question.query);
                 assert_eq!(
                     (reply.status, reply.body),
-                    (200, body(question.basis, question.times, series)),
+                    (200, body(question.basis, question.times, series, &said)),
                     "{}, {tenant}, server {i}",
                     question.ctx
                 );
@@ -87,7 +97,8 @@ async fn every_server_gives_the_same_money() {
     // The limit of rows counts those of all servers together.
     let first = path(FIRST_QUERY, AT);
     let whole = get(port_a, "t1", &first);
-    let rows = rows_read(&cluster.node_a.client, &whole.query_id).await;
+    let of_both: [u64; 2] = rows_read(&cluster.node_a.client, &whole.query_id).await;
+    let rows = of_both[0].max(of_both[1]);
     for (limit, status) in [(rows, 200), (rows - 1, 422)] {
         let setting = [("PULSUS_COST_MAX_ROWS_READ", limit.to_string())];
         let setting = setting
@@ -109,7 +120,8 @@ async fn every_server_gives_the_same_money() {
     let total = path("sum(sum_over_time(costql:effective[30d]))", AT);
     let whole_sum = |amount: &'static str| {
         let series = [("", "GBP", vec![(DECEMBER, amount)])];
-        (200, body("effective", AT, &series))
+        let said = said_of(&["gcp-main"], "");
+        (200, body("effective", AT, &series, &said))
     };
     let asked = |server: &Server| {
         let reply = get(server.port, "t3", &total);
@@ -176,4 +188,68 @@ async fn every_server_gives_the_same_money() {
         run(&node_b.client, &sql).await;
     }
     assert_eq!(asked(&servers[1]), (503, not_readable));
+}
+
+/// T17. A publication that one server of three has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_copy_of_a_publication() {
+    if !pulsus_testkit::live_clickhouse_enabled() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live two-shard cluster");
+        return;
+    }
+    let port_a: u16 = 31_293;
+    let port_b: u16 = 31_294;
+    let port_c: u16 = 31_295;
+    let cluster = Cluster::fresh(pulsus_testkit::test_db("pulsus_costql_query_late_it")).await;
+    let clients = [&cluster.node_a.client, &cluster.node_b.client];
+    let books = four_sources();
+    for (tenant, factor) in [("t1", 1), ("t2", 7)] {
+        books
+            .store(&cluster.database, &clients, tenant, factor)
+            .await;
+    }
+    copied(&cluster, LINES, &cluster.node_c).await;
+    for node in cluster.nodes() {
+        for table in ["cost_sources", "cost_manifests", "cost_publications"] {
+            copied(&cluster, table, node).await;
+        }
+    }
+    for node in [&cluster.node_a, &cluster.node_c] {
+        cluster.copying("cost_publications", node, "STOP").await;
+    }
+    let third = sent("gcp-two", "B", day(33)).of(OF_DECEMBER);
+    let late = Books {
+        sources: books.sources.clone(),
+        deliveries: vec![third.without_lines().at(day(33) + 14 * HOUR + 600)],
+    };
+    let on_b = [&cluster.node_b.client];
+    for tenant in ["t1", "t2"] {
+        late.store_deliveries(&cluster.database, &on_b, tenant, 1, 70)
+            .await;
+    }
+    let servers = [
+        spawn(&cluster, port_a, &cluster.node_a, &[]),
+        spawn(&cluster, port_b, &cluster.node_b, &[]),
+        spawn(&cluster, port_c, &cluster.node_c, &[]),
+    ];
+    let noon = Times::At(day(33) + 12 * HOUR);
+    let total = path("sum(sum_over_time(costql:effective[84h]))", noon);
+    let until = (written(day(2)), written(day(32) + 14 * HOUR));
+    for (i, server) in servers.iter().enumerate() {
+        for (tenant, pounds, dollars) in [("t1", "59.20", "56.00"), ("t2", "414.40", "392.00")] {
+            let shown = shown(&get(server.port, tenant, &total));
+            let found = &complete_until(&shown)["gcp-two"];
+            assert_eq!(found.as_ref(), Some(&until), "{tenant}, server {i}");
+            let expected = [("GBP", pounds), ("USD", dollars)]
+                .map(|(currency, amount)| (currency.to_owned(), amount.to_owned()));
+            assert_eq!(
+                amounts(&shown, &["currency"]),
+                expected,
+                "{tenant}, server {i}"
+            );
+        }
+    }
+    for node in [&cluster.node_a, &cluster.node_c] {
+        cluster.copying("cost_publications", node, "START").await;
+    }
 }

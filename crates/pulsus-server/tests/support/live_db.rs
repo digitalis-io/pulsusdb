@@ -276,15 +276,20 @@ pub fn build_schema_blocking_with_retention(db: &str, retention_days: u32) {
 }
 
 /// Adds the cost tables (issue #1043), which a schema has only when both
-/// of their retentions are given.
+/// of their retentions are given. The fixtures are bills of fixed months, so
+/// these are kept for a century.
 pub async fn build_cost_tables(db: &str) {
+    build_cost_tables_of(db, 1200).await;
+}
+
+/// The same for bills that are kept for so many months.
+pub async fn build_cost_tables_of(db: &str, months: u32) {
     let client = ChClient::new(conn_config("default"))
         .await
         .unwrap_or_else(|failure| panic!("connect to build {db}: {failure}"));
     let params = pulsus_schema::RenderCtx {
         cost: Some(pulsus_schema::CostRetention {
-            // The fixtures are bills of fixed months.
-            months: 1200,
+            months,
             revision_days: 90,
         }),
         ..pulsus_schema::RenderCtx::for_tests(db, SCHEMA_RETENTION_DAYS)
@@ -384,6 +389,12 @@ impl ScopedDb {
     /// The same with [`build_cost_tables`].
     pub async fn with_cost_tables(self) -> Self {
         build_cost_tables(&self.name).await;
+        self
+    }
+
+    /// The same with [`build_cost_tables_of`].
+    pub async fn with_cost_tables_of(self, months: u32) -> Self {
+        build_cost_tables_of(&self.name, months).await;
         self
     }
 

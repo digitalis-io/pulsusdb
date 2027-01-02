@@ -96,11 +96,11 @@ impl DataKind for CostQl {
 
     fn against(
         delivery: &Delivery<CostQl>,
-        _: &Registration,
+        registration: &Registration,
         manifest: &Manifest,
         _: i64,
     ) -> Result<(), Refusal> {
-        bill::against(delivery, manifest)
+        bill::against(delivery, registration, manifest)
     }
 
     fn same_delivery(_: &Delivery<CostQl>, _: &Delivery<CostQl>) -> bool {

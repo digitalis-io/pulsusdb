@@ -8,6 +8,8 @@ use pulsus_delivery::catalogue::{Import, Step};
 use pulsus_delivery::create::{ImportId, InlineManifest};
 use pulsus_delivery::errors::DeliveryError;
 use pulsus_delivery::import::{ImportState, Quarantine};
+use pulsus_delivery::register::{keeps_meaning, may_register_manifest};
+use pulsus_delivery::sources::{ManifestRow, NewestManifest};
 
 use crate::kind::CostQl;
 use crate::publication::{Dates, Publication};
@@ -336,6 +338,153 @@ fn what_a_create_answers() {
     // C22.
     let failure = DeliveryError::from(pulsus_catalogue::claim::ClaimError::NotOnEveryServer);
     assert_eq!(failure.answer().status, 503);
+}
+
+/// What is asked of a create for a source that is sent by day, and of one for
+/// a source that is not.
+#[test]
+fn a_create_says_what_it_is_for() {
+    let base = r#"{"mapping_version":1,"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":["a","b"]"#;
+    let by_day = format!(
+        r#"{base},"scope_keys":["BillingAccountId","invoice_month","ChargePeriodStart"]}}"#
+    );
+    let not_by_day = format!("{base}}}");
+    let create = |manifest: &str, is_validation: bool, scope: &str, sequence: &str, read: &str| {
+        let mut body: serde_json::Value =
+            serde_json::from_str(&content(1, HASH)).expect("a create");
+        let value = |text: &str| serde_json::from_str(text).expect("JSON");
+        (body["scope"], body["sequence"]) = (value(scope), value(sequence));
+        if !read.is_empty() {
+            body["source_read_at"] = read.into();
+        }
+        if is_validation {
+            (body["validate_only"], body["manifest"]) = (true.into(), value(manifest));
+        }
+        crate::bill::delivery(body.to_string().as_bytes()).expect("accepted")
+    };
+    let whole = r#"["A","202611","2026-11-15"]"#;
+    let other_account = r#"["B","202611","2026-11-31"]"#;
+    let other_day = r#"["A","202611","2026-11-31"]"#;
+    let time = "2026-11-16T02:00:00Z";
+    for (manifest, scope, sequence, read, refusal) in [
+        (
+            &by_day,
+            r#"["B","202611"]"#,
+            "[1]",
+            "",
+            Some("sequence: must have 2 elements, the manifest's sequence_elements"),
+        ),
+        (
+            &by_day,
+            r#"["B","202611"]"#,
+            "[1,2]",
+            "",
+            Some("scope: must have 3 elements, the manifest's scope_keys"),
+        ),
+        (
+            &by_day,
+            other_account,
+            "[1,2]",
+            "",
+            Some("scope[0]: B is not in the source's account_scope"),
+        ),
+        (
+            &by_day,
+            other_day,
+            "[1,2]",
+            "",
+            Some("scope[2]: must be a day such as 2026-11-15"),
+        ),
+        (
+            &by_day,
+            whole,
+            "[1,2]",
+            "",
+            Some("source_read_at: is required, as the source is sent by day"),
+        ),
+        (&by_day, whole, "[1,2]", time, None),
+        (
+            &not_by_day,
+            whole,
+            "[1,2]",
+            time,
+            Some("source_read_at: only for a source sent by day"),
+        ),
+        (&not_by_day, whole, "[1,2]", "", None),
+    ] {
+        let registered = Registered {
+            registration: Some(registration()),
+            newest: Some(1),
+            named: Some(Manifest::parse(manifest.as_bytes()).expect("a manifest")),
+        };
+        for is_validation in [false, true] {
+            let sent = create(manifest, is_validation, scope, sequence, read);
+            let ctx = format!("{scope}, {sequence}, {read}, {is_validation}");
+            let answered = create_import(&arriving(&sent), None, Some(&registered), Some(&[]));
+            let answer = match refusal {
+                Some(refusal) => format!("400 {refusal}"),
+                None => "Claim { attempt: 1, quarantine: None, registered: [\"A\"] }".to_owned(),
+            };
+            assert_eq!(text(answered), answer, "{ctx}");
+            // One that is held is never looked at again.
+            let held = held(1, HASH, "", &[]);
+            let answered = create_import(&arriving(&sent), Some(&held), Some(&registered), None);
+            assert!(matches!(answered, Ok(CreateImport::Again(_))), "{ctx}");
+        }
+    }
+}
+
+/// A manifest is held against the newest once its version is above that.
+#[test]
+fn a_manifest_that_changes_its_meaning() {
+    const OF_MONTHS: &str = r#","scope_keys":["BillingAccountId","invoice_month"]"#;
+    let body = |version: u64, keys: &str| {
+        format!(
+            r#"{{"mapping_version":{version},"focus_version":"1.5","datasets":["CostAndUsage"],"sequence_elements":[]{keys}}}"#
+        )
+    };
+    let told = |version: u64, keys: &str, newest: u64| {
+        let content = body(version, keys);
+        let manifest = Manifest::parse(content.as_bytes()).expect("a manifest");
+        let sent = ManifestRow {
+            tenant_id: "t1".to_owned(),
+            source_id: "gcp-main".to_owned(),
+            mapping_version: version,
+            sha256: manifest.sha256.clone(),
+            content,
+            registered_at: 1,
+            claim_id: 1,
+        };
+        let newest = NewestManifest {
+            registration: "{}".to_owned(),
+            source_claims: 1,
+            versions: 1,
+            newest,
+            newest_content: body(newest, ""),
+            ..NewestManifest::default()
+        };
+        let may = may_register_manifest(&sent, &newest);
+        text(may.and_then(|()| keeps_meaning::<CostQl>(&manifest, &newest)))
+    };
+    let refused =
+        "409 VERSION_CONFLICT: scope_keys: must stay as in manifest 1; register a new source";
+    for (version, keys, newest, answer) in [
+        (3, "", 1, "()"),
+        (2, OF_MONTHS, 1, refused),
+        (1, OF_MONTHS, 1, "()"),
+        (
+            1,
+            OF_MONTHS,
+            2,
+            "409 VERSION_CONFLICT: manifest 1 is below the newest, 2",
+        ),
+    ] {
+        assert_eq!(
+            told(version, keys, newest),
+            answer,
+            "{version} after {newest}"
+        );
+    }
 }
 
 /// T4, the part.
