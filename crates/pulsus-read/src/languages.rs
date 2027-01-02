@@ -245,7 +245,8 @@ pub fn with_described(
 
 /// A picker's list, and whether it was cut: the entries of all reads of bills
 /// together, no more than `cap` of them, then with those of the metrics, no
-/// more than `limit`; each once, in their order.
+/// more than `limit`; each once, in their order. Entries of the metrics that
+/// come in their order, as they mostly do, are only looked through.
 pub fn returned<Entry: Ord>(
     of_bills: Vec<Vec<Entry>>,
     alone: Option<Entry>,
@@ -253,19 +254,23 @@ pub fn returned<Entry: Ord>(
     cap: usize,
     limit: Option<usize>,
 ) -> (Vec<Entry>, bool) {
-    let in_order = |entries: BTreeSet<Entry>, most: usize| {
+    let in_order = |mut entries: Vec<Entry>, most: usize| {
+        // A stable sort takes one pass over what is in order.
+        entries.sort();
+        entries.dedup();
         let is_cut = entries.len() > most;
-        let entries: BTreeSet<Entry> = entries.into_iter().take(most).collect();
+        entries.truncate(most);
         (entries, is_cut)
     };
-    let mut of_bills: BTreeSet<Entry> = of_bills.into_iter().flatten().collect();
+    let mut of_bills: Vec<Entry> = of_bills.into_iter().flatten().collect();
     if of_bills.iter().all(|entry| Some(entry) == alone.as_ref()) {
         of_bills.clear();
     }
-    let (mut entries, is_cut) = in_order(of_bills, cap);
-    entries.extend(of_metrics);
+    let (of_bills, is_cut) = in_order(of_bills, cap);
+    let mut entries = of_metrics;
+    entries.extend(of_bills);
     let (entries, is_cut_again) = in_order(entries, limit.unwrap_or(usize::MAX));
-    (entries.into_iter().collect(), is_cut || is_cut_again)
+    (entries, is_cut || is_cut_again)
 }
 
 #[cfg(test)]

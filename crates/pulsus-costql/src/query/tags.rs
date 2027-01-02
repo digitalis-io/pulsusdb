@@ -28,7 +28,7 @@ const FOLD: &str = r##"key -> translate(key, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ !"#$%&\
 /// text.
 const PLAIN_TEXT: &str = "\
 arrayFirst(text -> text != '', arrayMap(tag -> tag_value(tag.2), arraySort(arrayFilter(tag -> fold(tag.1) = {plain_n:String}, JSONExtractKeysAndValuesRaw(ifNull(Tags, '')))))) AS plain_text_n,
-                 if(plain_text_n = '', '(untagged)', plain_text_n) AS plain_n";
+                 if(plain_text_n = '', '{untagged}', plain_text_n) AS plain_n";
 
 /// A key's plain label, or its own where that has another meaning.
 const LABEL_OF: &str = "\
@@ -71,7 +71,8 @@ impl Read {
         };
         let of_plain = |number: usize| {
             let numbered = |name: &str| format!("{name}_{number}");
-            let text = PLAIN_TEXT.replace("plain_text_n", &numbered("plain_text"));
+            let text = PLAIN_TEXT.replace("{untagged}", UNTAGGED);
+            let text = text.replace("plain_text_n", &numbered("plain_text"));
             text.replace("plain_n", &numbered("plain"))
         };
         let label_of = || {
