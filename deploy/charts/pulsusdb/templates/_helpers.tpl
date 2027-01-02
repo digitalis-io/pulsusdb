@@ -516,7 +516,9 @@ defaults equal to the binary's. Retention has no default (issue #497):
   value: {{ required "initJob.retentionDays is required: retention has no default (docs/configuration.md §7)" .Values.initJob.retentionDays | quote }}
 {{- range $key, $var := dict
       "costRetentionMonths" "PULSUS_COST_RETENTION_MONTHS"
-      "costRevisionRetentionDays" "PULSUS_COST_REVISION_RETENTION_DAYS" }}
+      "costRevisionRetentionDays" "PULSUS_COST_REVISION_RETENTION_DAYS"
+      "carbonRetentionMonths" "PULSUS_CARBON_RETENTION_MONTHS"
+      "carbonRevisionRetentionDays" "PULSUS_CARBON_REVISION_RETENTION_DAYS" }}
 {{- with (index $.Values.initJob $key) }}
 - name: {{ $var }}
   value: {{ . | quote }}
