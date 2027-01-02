@@ -40,6 +40,7 @@ docs/query-lowering.md	crates/pulsus-read/src/compile/plan.rs:550	crates/pulsus-
 docs/query-lowering.md	crates/pulsus-read/src/logql/error.rs:750-751	crates/pulsus-read/src/logql/error.rs	750	751	line	PipelineInvalid	#[error("{reason}")] PipelineInvalid { reason: String },
 docs/query-lowering.md	crates/pulsus-read/src/logql/params.rs:121	crates/pulsus-read/src/logql/params.rs	121		line	DEFAULT_NARROW_ABOVE_STREAMS	pub const DEFAULT_NARROW_ABOVE_STREAMS: usize = 100_000;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1573	crates/pulsus-read/src/logql/plan.rs	1573		prose	takes_param	takes_param
+docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1574	crates/pulsus-read/src/logql/plan.rs	1574		line	parse_plan_number	(true, Some(raw)) => Some(parse_plan_number(raw, format_args!("{op} parameter"))?),
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1694	crates/pulsus-read/src/logql/plan.rs	1694		line	result_limit	let result_limit = params.limit;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1695	crates/pulsus-read/src/logql/plan.rs	1695		line	has_unpushed_dropping_stage	let fetch_until_limit = has_unpushed_dropping_stage(&log_expr.pipeline);
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1724	crates/pulsus-read/src/logql/plan.rs	1724		line	oversample	/// oversample and parser-only pipelines keep byte-identical SQL.

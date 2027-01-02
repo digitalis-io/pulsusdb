@@ -772,7 +772,6 @@ docs/query-lowering.md	plan.rs:3680	ambiguous_basename
 docs/query-lowering.md	plan.rs:3687	ambiguous_basename
 docs/query-lowering.md	plan.rs:3696	ambiguous_basename
 docs/query-lowering.md	plan.rs:3714	ambiguous_basename
-docs/query-lowering.md	plan.rs:3723	ambiguous_basename
 docs/query-lowering.md	plan.rs:4138	ambiguous_basename
 docs/query-lowering.md	schema/schema.sql:419	pinned_to_another_version
 docs/query-lowering.md	schema/schema.sql:431	pinned_to_another_version
@@ -956,6 +955,7 @@ docs/query-to-sql.md	pkg/util/marshal/query.go:301	not_in_this_repository
 docs/query-to-sql.md	pkg/util/marshal/query.go:322-324	not_in_this_repository
 docs/query-to-sql.md	plan.rs:1569	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1678	ambiguous_basename
+docs/query-to-sql.md	plan.rs:1696	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1751	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1770	ambiguous_basename
 docs/query-to-sql.md	plan.rs:1772	ambiguous_basename

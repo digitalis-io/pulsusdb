@@ -1685,7 +1685,7 @@ and folded a helper with four distinct message bodies into a single row.
 | `VectorAgg` | `approx_topk` on a range query (`plan.rs:1569`) | `approx_topk(3, count_over_time({service_name="checkout"}[5m]))` **as a range query** | `count min sketches are only supported on instant queries` |
 | `VectorAgg` | an op that takes `k`, given none (`plan.rs:1570`) | **nothing — parser-shadowed.** `topk(count_over_time({service_name="checkout"}[5m]))` is refused by the parser: `unexpected identifier "count_over_time" at byte 5: expected the k parameter (e.g. topk(5, ...))` | `` `<op>` requires a k parameter (e.g. <op>(5, ...)) `` — unreachable |
 | `VectorAgg` | an op that takes no parameter, given one (`takes_param`, `crates/pulsus-read/src/logql/plan.rs:1573`) | **nothing — parser-shadowed.** `sum(3, count_over_time({service_name="checkout"}[5m]))` is refused: `unexpected ',' at byte 5: expected ')'` | `` `<op>` takes no parameter `` — unreachable |
-| `VectorAgg` | a `k` that is not a finite number (`plan.rs:1528`, from `plan.rs:1574`) | **nothing — parser-shadowed.** `topk(<320 nines>, count_over_time({service_name="checkout"}[5m]))` is refused: `invalid parameter topk(…)` | `` invalid `<op>` parameter "…" `` — unreachable |
+| `VectorAgg` | a `k` that is not a finite number (`plan.rs:1528`, from `crates/pulsus-read/src/logql/plan.rs:1574`) | **nothing — parser-shadowed.** `topk(<320 nines>, count_over_time({service_name="checkout"}[5m]))` is refused: `invalid parameter topk(…)` | `` invalid `<op>` parameter "…" `` — unreachable |
 | `RangeAgg` | a quantile that is not a finite number (`plan.rs:1528`, from `plan.rs:2697`) | `quantile_over_time(<320 nines>, {service_name="checkout"} \| unwrap latency [5m])` | `invalid quantile parameter "999…"` |
 | `RangeAgg` | an op that requires `unwrap`, without one (`plan.rs:2298`) | `sum_over_time({service_name="checkout"}[5m])` | `invalid aggregation sum_over_time without unwrap` |
 | `RangeAgg` | an op that forbids `unwrap`, with one (`crates/pulsus-read/src/logql/plan.rs:2842`) | `count_over_time({service_name="checkout"} \| unwrap latency [5m])` | `invalid aggregation count_over_time with unwrap` |
@@ -1696,7 +1696,7 @@ and folded a helper with four distinct message bodies into a single row.
 | `LabelReplace` | a regex that does not compile (`plan.rs:180`) | `label_replace(count_over_time({service_name="checkout"}[5m]), "d", "$1", "src", "a(")` | `invalid regex in label_replace: regex parse error: … error: unclosed group` |
 
 **14 rows over 13 of the 25 construction sites.** `plan.rs:1528` is a shared helper with **four**
-call sites and therefore four distinct message bodies; two of them — `plan.rs:1574` and
+call sites and therefore four distinct message bodies; two of them — `crates/pulsus-read/src/logql/plan.rs:1574` and
 `plan.rs:2698` — are reached from a chain link and get a row each, which is why 13 sites give 14
 rows. The helper's other two call sites, `plan.rs:1307` (`invalid scalar literal "…"`) and
 `plan.rs:1316` (`invalid vector() value "…"`), belong to `MetricExpr::Literal` and `VectorFn`,
@@ -5545,19 +5545,19 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | quantity | at this revision |
 |---|---|
 | citation occurrences in the five artefacts | 650 |
-| of those, citing a bare basename | 467 |
+| of those, citing a bare basename | 465 |
 | of those, written as a continuation of a citation earlier in the paragraph | 65 |
 | of those continuations, on a later line than the citation they continue | 26 |
-| `(document, token)` pairs the rule resolves | 258 |
-| occurrences those resolved pairs cover | 354 |
-| `(document, token)` pairs it cannot resolve | 190 |
-| occurrences those frozen pairs cover | 296 |
+| `(document, token)` pairs the rule resolves | 259 |
+| occurrences those resolved pairs cover | 356 |
+| `(document, token)` pairs it cannot resolve | 189 |
+| occurrences those frozen pairs cover | 294 |
 | resolved rows anchored on a token the citing prose prints | 139 |
-| resolved rows anchored on a snapshot of the cited line | 119 |
+| resolved rows anchored on a snapshot of the cited line | 120 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
-| `ambiguous_basename` | 81 | the basename matches several tracked files and the citing line prints no identifier that separates them |
+| `ambiguous_basename` | 80 | the basename matches several tracked files and the citing line prints no identifier that separates them |
 | `not_a_tracked_file` | 109 | the citation names a file the tree does not hold: a throwaway probe that was never committed, which §10 records deliberately, a file of the previous search engine that #602 part 2c-2b deleted, or a file of the previous metrics and graph SQL that #602 part 3a deleted |
 
 | the reviewed verdict on a fallback disagreement | cases |
@@ -5571,7 +5571,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 467 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 258 `(document, token)` pairs covering 354 occurrences, and cannot resolve 190 covering 296. Of the resolved rows, 139 are anchored on a token the citing prose prints and 119 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 465 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 259 `(document, token)` pairs covering 356 occurrences, and cannot resolve 189 covering 294. Of the resolved rows, 139 are anchored on a token the citing prose prints and 120 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 
