@@ -255,6 +255,11 @@ pub fn new_batch_id() -> Result<Uuid, ClaimError> {
     Ok((upper, lower))
 }
 
+/// A batch whose try began at `began_at`, in Unix milliseconds.
+pub fn batch_id_at(_began_at: u64) -> Result<Uuid, ClaimError> {
+    new_batch_id()
+}
+
 /// The key of a part's row.
 pub fn part_key(tenant: &str, id: &ImportId, part: u64) -> Vec<String> {
     let mut key = import_key(tenant, &id.identity, id.attempt).to_vec();
@@ -983,5 +988,20 @@ mod tests {
             commits(steps[1..].iter().copied()),
             Parts::NotRead
         ));
+    }
+
+    /// T2 of the fifth part: RFC 9562's version 7.
+    #[test]
+    fn a_batch_says_when_it_began() {
+        // 2026-12-15 12:00:00.123 UTC.
+        const BEGAN_AT: u64 = 1_797_336_000_123;
+        let made = || batch_id_at(BEGAN_AT).expect("random bits");
+        let (one, other) = (made(), made());
+        for (upper, lower) in [one, other] {
+            assert_eq!(upper >> 12 & 0xF, 7, "the version");
+            assert_eq!(lower >> 62, 0b10, "the variant");
+            assert_eq!(upper >> 16, BEGAN_AT);
+        }
+        assert_ne!(one, other);
     }
 }

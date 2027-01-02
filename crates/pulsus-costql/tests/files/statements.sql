@@ -186,3 +186,67 @@ WHERE tenant_id = {tenant:String} AND (source_id, batch_id) GLOBAL IN ({publishe
       + (BillingPeriodStart >= {from:DateTime('UTC')}) > BillingPeriodEnd - BillingPeriodStart
 GROUP BY BillingCurrency
 ORDER BY BillingCurrency
+
+-- stmt: unfinished_removals
+SELECT count() AS unfinished, max(latest_fail_reason) AS reason
+FROM {all_servers_system:mutations}
+WHERE database = {database:String} AND table = {line_table_name:String} AND NOT is_done
+SETTINGS skip_unavailable_shards = 0
+
+-- part: stored_batches
+SELECT DISTINCT tenant_id, source_id, batch_id FROM {lines}
+ WHERE tenant_id >= {after_tenant:String} AND (tenant_id > {after_tenant:String}
+       OR source_id >= {after_source:String} AND (source_id > {after_source:String} OR batch_id > {after_batch:UUID}))
+ ORDER BY tenant_id, source_id, batch_id LIMIT {page:UInt64}
+
+-- stmt: judged_batches
+WITH
+    (SELECT toUInt32(extract(comment, '{language}_revision_retention_days=([0-9]+)'))
+      FROM system.tables WHERE database = {database:String} AND name = '{language}_sources') AS kept_days,
+    least(now64(3, 'UTC'), {now:DateTime64(3, 'UTC')}) - INTERVAL 1 DAY AS settled,
+    (SELECT groupArray((tenant_id, source_id, batch_id))
+      FROM ({stored_batches})) AS next_batches,
+    (SELECT groupArray(hostName()) FROM {every_server}) AS servers,
+    page AS (SELECT arrayJoin(next_batches) AS stored, stored.1 AS tenant_id, stored.2 AS source_id, stored.3 AS batch_id),
+    own AS (SELECT DISTINCT tenant_id, {scope}, epoch, batch_id FROM {all_servers:{language}_publications} ARRAY JOIN batches AS batch_id
+      WHERE (tenant_id, batch_id) GLOBAL IN (SELECT tenant_id, batch_id FROM page)),
+    following AS (SELECT tenant_id, batch_id, min(later.epoch) AS next_epoch
+        FROM (SELECT tenant_id, {scope}, epoch FROM {all_servers:{language}_publications}
+        WHERE (tenant_id, {scope}) GLOBAL IN (SELECT tenant_id, {scope} FROM own)) AS later
+        INNER JOIN own USING (tenant_id, {scope})
+        WHERE later.epoch > own.epoch GROUP BY tenant_id, batch_id),
+    settled_epochs AS (SELECT tenant_id, epoch AS next_epoch, true AS is_settled, arrayFilter(server -> NOT has(groupUniqArray(hostName()), server), servers) AS lacking
+        FROM {all_servers:{language}_publications}
+        WHERE (tenant_id, epoch) GLOBAL IN (SELECT tenant_id, next_epoch FROM following)
+        GROUP BY tenant_id, epoch HAVING max(published_at) <= settled - toIntervalDay(kept_days)),
+    bills AS (SELECT tenant_id, batch_id, epoch, is_settled AND empty(lacking) AS is_over, lacking
+      FROM (SELECT own.tenant_id AS tenant_id, own.batch_id AS batch_id, own.epoch AS epoch, next_epoch FROM own LEFT JOIN following USING (tenant_id, batch_id)) AS bills_read
+      LEFT JOIN settled_epochs USING (tenant_id, next_epoch)),
+    held AS (SELECT DISTINCT tenant_id, identity, attempt, batch_id FROM {all_servers:{language}_import_parts}
+      WHERE (tenant_id, batch_id) GLOBAL IN (SELECT tenant_id, batch_id FROM page)),
+    ended AS (SELECT tenant_id, identity, attempt
+      FROM (SELECT tenant_id, identity, attempt, min(created_at) AS opened_at FROM {all_servers:{language}_imports}
+        WHERE (tenant_id, identity, attempt) GLOBAL IN (SELECT tenant_id, identity, attempt FROM held) GROUP BY tenant_id, identity, attempt) AS imports
+      LEFT JOIN (SELECT tenant_id, identity, attempt, count() AS steps, minIf(happened_at, outcome IN {ends:Array(String)}) AS ended_at
+        FROM {all_servers:{language}_import_steps}
+        WHERE (tenant_id, identity, attempt) GLOBAL IN (SELECT tenant_id, identity, attempt FROM held) GROUP BY tenant_id, identity, attempt) AS taken
+        USING (tenant_id, identity, attempt)
+      WHERE if(steps = 0, opened_at + toIntervalMillisecond({open_for:UInt64}), if(ended_at > 0, ended_at, settled + INTERVAL 1 DAY)) <= settled),
+    judged AS (SELECT tenant_id, batch_id, max(is_bill) AS is_published, maxIf(is_over, is_bill) AS is_replaced, maxIf(is_over, NOT is_bill) AS has_ended, count() AS named, groupUniqArrayArray(lacking) AS lacking, max(epoch) AS epoch
+      FROM (SELECT tenant_id, batch_id, true AS is_bill, is_over, lacking, epoch FROM bills
+        UNION ALL SELECT tenant_id, batch_id, false, (tenant_id, identity, attempt) IN ended, [], 0 FROM held)
+      GROUP BY tenant_id, batch_id)
+SELECT tenant_id, source_id, batch_id,
+      multiIf(is_published, multiIf(is_replaced, 'replaced', notEmpty(lacking), 'waiting', ''), named > 0, if(has_ended, 'never_published', ''),
+      UUIDv7ToDateTime(batch_id) <= settled, 'abandoned', '') AS why, lacking, epoch
+FROM page
+LEFT JOIN judged USING (tenant_id, batch_id)
+ORDER BY tenant_id, source_id, batch_id
+SETTINGS skip_unavailable_shards = 0, max_threads = 2, max_memory_usage = 4294967296
+
+-- stmt: end_of_page
+SELECT count() AS batches, max((tenant_id, source_id, batch_id)) AS last
+FROM ({stored_batches})
+
+-- stmt: remove_lines
+ALTER TABLE {line_table}{on_cluster} DELETE WHERE (tenant_id, batch_id) IN {removed:Array(Tuple(String, UUID))}

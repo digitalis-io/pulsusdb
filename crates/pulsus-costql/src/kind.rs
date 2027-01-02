@@ -12,6 +12,7 @@ use pulsus_delivery::kind::{DataKind, ExpectedPart, SourceManifest, SourceRegist
 use pulsus_delivery::log::Event;
 use pulsus_delivery::part::{LineSink, PartRead, SinkError};
 use pulsus_delivery::publish::{Contender, Epoch, KeptOut, Ready};
+use pulsus_delivery::removal::Removable;
 use serde_json::json;
 
 use crate::bill::{self, BillTerms, ShownSums};
@@ -209,4 +210,8 @@ impl DataKind for CostQl {
     fn log(event: Event<'_>) {
         log::write(event);
     }
+}
+
+impl Removable for CostQl {
+    const SCOPE: &'static str = catalogue::SCOPE;
 }

@@ -118,6 +118,11 @@ fn by_sign<Kind: DataKind>() -> impl Iterator<Item = (Sign, ImportState)> {
     decided.into_iter().chain(refused).chain(under_way)
 }
 
+/// The outcomes of a step after which an import never counts.
+pub fn ends<Kind: DataKind>() -> Vec<&'static str> {
+    Vec::new()
+}
+
 impl ImportState {
     /// `quarantine_reason` is the import row's, empty when it has none;
     /// `steps` are the number and the outcome of each of its steps, by

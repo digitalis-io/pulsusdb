@@ -2,7 +2,7 @@
 
 use pulsus_delivery::catalogue::{Import, Step, StoredFault};
 use pulsus_delivery::create::ImportId;
-use pulsus_delivery::import::{ImportState, Quarantine, due_to_expire};
+use pulsus_delivery::import::{ImportState, Quarantine, due_to_expire, ends};
 
 use crate::kind::CostQl;
 use crate::publication::{Dates, Publication};
@@ -374,4 +374,12 @@ fn when_an_import_expires() {
         let found = due_to_expire::<CostQl>(state, CREATED, CREATED + waited);
         assert_eq!(found, due, "{state:?}, {waited}");
     }
+}
+
+/// T1 of the fifth part. What a commit and a replay answer after each of
+/// these is in `what_a_commit_answers` and `what_a_replay_answers`.
+#[test]
+fn what_is_over() {
+    let expected = ["expired", "failed", "stale_sequence", "sequence_conflict"];
+    assert_eq!(ends::<CostQl>(), expected);
 }
