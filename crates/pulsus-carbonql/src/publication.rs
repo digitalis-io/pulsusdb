@@ -209,6 +209,19 @@ pub(crate) fn may_publish(
     of_account: &[Publication],
     import: &Contender<'_, CarbonQl>,
 ) -> Result<(), KeptOut> {
+    let candidate = import.candidate();
+    may_follow(newest_version, None, &candidate)?;
+    if let Some(newest) = of_account.first()
+        && newest.source_id != import.source_id
+    {
+        return Err(KeptOut {
+            why: Quarantine::Own(OTHER_SOURCE),
+            by_source: Some(newest.source_id.clone()),
+        });
+    }
+    let of_month = of_scope(of_account, import.source_id, import.delivery);
+    let active = of_month.first().map(Publication::candidate);
+    may_follow(newest_version, active.as_ref(), &candidate)?;
     Ok(())
 }
 

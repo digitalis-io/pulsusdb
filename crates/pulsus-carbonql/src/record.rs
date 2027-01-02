@@ -199,7 +199,42 @@ impl Row {
     /// Reads one line, and tells `fault` all that is wrong with it. `None`
     /// when it is no row at all.
     pub(crate) fn read(line: &str, plan: &Plan, fault: OnFault<'_>) -> Option<Row> {
-        None
+        let Some(sent) = fields_of(line) else {
+            fault(String::new(), FORMAT);
+            return None;
+        };
+        let mut faulty = Vec::new();
+        let cells = FIELDS.iter().map(|field| {
+            let value = sent.iter().find(|(name, _)| name == field.name);
+            let value = value
+                .map(|(_, value)| *value)
+                .filter(|value| is_given(value));
+            let Some(value) = value else {
+                if let Some(check) = (field.when_missing)(plan) {
+                    faulty.push(field.name);
+                    fault(field.name.to_owned(), check);
+                }
+                return None;
+            };
+            let cell = field.rule.read(field.name, value, plan, fault);
+            if cell.is_none() {
+                faulty.push(field.name);
+            }
+            cell
+        });
+        let row = Row {
+            cells: cells.collect(),
+            faulty,
+        };
+        if row.ends_before_it_starts() {
+            fault(PERIOD_END.to_owned(), VALUE);
+        }
+        for (name, _) in &sent {
+            if FIELDS.iter().all(|field| field.name != name) {
+                fault(cut(name).to_owned(), UNKNOWN_FIELD);
+            }
+        }
+        Some(row)
     }
 
     fn cell(&self, name: &str) -> Option<&Cell> {

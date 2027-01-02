@@ -50,7 +50,35 @@ fn fits(kilograms: Kilograms) -> bool {
 
 /// `value` times 10^`power`, rounded once, half to even.
 fn kilograms(value: &str, power: i32) -> Result<Kilograms, Check> {
-    Ok(0)
+    let (is_negative, digits, scale) = decimal(value).ok_or(VALUE)?;
+    let shift = scale + power + PLACES;
+    let places = shift.unsigned_abs() as usize;
+    let (kept, cut_off) = match shift >= 0 {
+        true => (format!("{digits}{}", "0".repeat(places)), String::new()),
+        false => {
+            let mut digits = format!("{digits:0>places$}");
+            let cut_off = digits.split_off(digits.len() - places);
+            (digits, cut_off)
+        }
+    };
+    let kept: Kilograms = match kept.trim_start_matches('0') {
+        "" => 0,
+        kept if kept.len() > DIGITS => return Err(TOO_LARGE),
+        kept => kept.parse().map_err(|_| TOO_LARGE)?,
+    };
+    // Of one length, digits are in the order of their numbers.
+    let half = format!("{:0<width$}", "5", width = cut_off.len());
+    let goes_up = match cut_off.cmp(&half) {
+        Ordering::Less => false,
+        Ordering::Equal => kept % 2 == 1,
+        Ordering::Greater => true,
+    };
+    let size = kept + Kilograms::from(goes_up);
+    match fits(size) {
+        true if is_negative => Ok(-size),
+        true => Ok(size),
+        false => Err(TOO_LARGE),
+    }
 }
 
 /// A number such as `-1.5e-3`: whether it is negative, its digits, and the
@@ -255,7 +283,59 @@ impl Publishes {
     /// The amounts with the totals they are part of, and the differences.
     /// `None` when a number grows too large.
     fn in_totals(&self, sent: &[Amount]) -> Option<(Vec<StoredAmount>, Differences)> {
-        None
+        let (totals, scopes): (Vec<&Amount>, Vec<&Amount>) =
+            sent.iter().partition(|amount| amount.scope == TOTAL);
+        let as_given = scopes.iter().map(|amount| StoredAmount {
+            scope: amount.scope,
+            basis: amount.basis.clone(),
+            kilograms: amount.kilograms,
+            total_on: Vec::new(),
+        });
+        let mut stored: Vec<StoredAmount> = as_given.collect();
+        let mut rests = Vec::new();
+        let mut differences = Vec::new();
+        let is_direct = sent.iter().all(|amount| amount.basis == NOT_APPLICABLE);
+        for basis in &self.bases {
+            let covering = || scopes.iter().filter(|amount| amount.covers(basis));
+            let sum = covering().try_fold(0, |sum: Kilograms, amount| {
+                sum.checked_add(amount.kilograms)
+            })?;
+            let has_all = covering().count() == 3;
+            let total = totals.iter().find(|total| total.covers(basis));
+            let is_whole =
+                has_all || total.is_some() || is_direct || self.scopes_in == ScopesIn::Rows;
+            if is_whole {
+                for (amount, stored) in scopes.iter().zip(&mut stored) {
+                    if amount.covers(basis) {
+                        stored.total_on.push(basis.clone());
+                    }
+                }
+            }
+            let Some(total) = total else { continue };
+            let rest = total
+                .kilograms
+                .checked_sub(sum)
+                .filter(|rest| fits(*rest))?;
+            match has_all {
+                true if rest == 0 => {}
+                true => differences.push((basis.clone(), rest)),
+                false => rests.push(StoredAmount {
+                    scope: NOT_SPLIT,
+                    basis: basis.clone(),
+                    kilograms: rest,
+                    total_on: vec![basis.clone()],
+                }),
+            }
+        }
+        let not_stated = totals.iter().filter(|total| total.basis == NOT_STATED);
+        rests.extend(not_stated.map(|total| StoredAmount {
+            scope: NOT_SPLIT,
+            basis: total.basis.clone(),
+            kilograms: total.kilograms,
+            total_on: Vec::new(),
+        }));
+        stored.extend(rests);
+        Some((stored, differences))
     }
 }
 

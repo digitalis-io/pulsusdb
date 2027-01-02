@@ -18,9 +18,6 @@
 //! | [`publication`] | what a month's publication holds, and which delivery may follow another |
 //! | `log` | the lines that a delivery writes to the log |
 
-// Not built yet: what the tests ask of is empty.
-#![allow(unused)]
-
 pub mod amounts;
 mod checks;
 mod encode;

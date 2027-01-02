@@ -34,12 +34,22 @@ pub type Key = Vec<Option<String>>;
 /// What is wrong with the row of key `this` after one of key `before`: the
 /// column and the check. `names` are those of the key's fields.
 pub fn fault_after(names: &[String], before: &Key, this: &Key) -> Option<(String, Check)> {
-    None
+    let differs = before
+        .iter()
+        .zip(this)
+        .position(|(one, other)| one != other);
+    match differs {
+        None => Some(("row_key".to_owned(), ROW_REPEATED)),
+        Some(i) if this[i] < before[i] => Some((names[i].clone(), ROW_ORDER)),
+        Some(_) => None,
+    }
 }
 
 /// What a row is found by in its month, whichever delivery it came with.
 pub fn row_id(provider: &str, account: &str, month: &str, key: &Key) -> [u8; 16] {
-    [0; 16]
+    let of_month = [provider, account, month].map(|name| json!(name));
+    let of_key = key.iter().map(|value| json!(value));
+    key_of(&of_month.into_iter().chain(of_key).collect()).to_be_bytes()
 }
 
 #[cfg(test)]

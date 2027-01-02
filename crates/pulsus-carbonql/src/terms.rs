@@ -76,7 +76,10 @@ pub(crate) fn terms(body: &Object) -> Terms<EmissionTerms> {
 /// Method version, the cloud's time, mapping version: the later delivery is
 /// the one whose sequence is higher, compared from the left.
 fn sequence(terms: &EmissionTerms, mapping_version: u64) -> Vec<u64> {
-    Vec::new()
+    let of_method = terms.method_version.as_deref().and_then(version::numbers);
+    let mut sequence = of_method.unwrap_or_default().to_vec();
+    sequence.extend([terms.cloud_time.unsigned_abs(), mapping_version]);
+    sequence
 }
 
 /// How far a cloud's time may be ahead of PulsusDB's clock.
@@ -85,7 +88,10 @@ const AHEAD_MS: i64 = 5 * 60 * 1000;
 /// What a new delivery has to satisfy; `now` is in Unix milliseconds. A
 /// time ahead of it would keep out every later delivery.
 pub(crate) fn against(delivery: &Delivery<CarbonQl>, now: i64) -> Result<(), Refusal> {
-    Ok(())
+    match delivery.own.cloud_time > now + AHEAD_MS {
+        true => Err(Refusal::new("cloud_time", "is in the future")),
+        false => Ok(()),
+    }
 }
 
 // --- Days and times ---
@@ -158,12 +164,29 @@ fn time(text: &str) -> Option<i64> {
 // --- The checks ---
 
 fn scope(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    Ok(())
+    if let Some([Value::String(account), Value::String(month)]) =
+        value.as_array().map(Vec::as_slice)
+        && !account.is_empty()
+        && Month::parse(month).is_some()
+    {
+        return Ok(());
+    }
+    place.refuse(r#"must be the account and the month, such as ["GB-1","2026-11"]"#)
 }
 
 /// The scope stands before it in the list, and has passed.
 fn cloud_time(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    Ok(())
+    let Some(sent) = value.as_str().and_then(time) else {
+        return place.refuse("must be a UTC time such as 2026-12-16T06:00:00Z");
+    };
+    let name = place.body["scope"][1].as_str().unwrap_or_default();
+    let end = Month::parse(name).unwrap_or_default().end();
+    if sent >= end {
+        return Ok(());
+    }
+    let end = DateTime::from_timestamp_millis(end).unwrap_or_default();
+    let end = end.format("%Y-%m-%dT%H:%M:%SZ");
+    place.refuse(format!("must not be before {end}, the end of {name}"))
 }
 
 fn method_version(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {

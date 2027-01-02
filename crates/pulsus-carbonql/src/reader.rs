@@ -83,7 +83,13 @@ pub(crate) fn between_parts(
     names: &[String],
     ends: &[&Ends],
 ) -> Vec<StoredFault> {
-    Vec::new()
+    let pairs = ends.windows(2).zip(2..);
+    let faults = pairs.filter_map(|(pair, part)| {
+        let (column, check) = fault_after(names, &pair[0].1, &pair[1].0)?;
+        let first = delivery.rows_of(part)?.first;
+        Some((first, column, check.to_owned()))
+    });
+    faults.collect()
 }
 
 /// The lines of a file, each with the `\n` that ends it.
@@ -138,7 +144,37 @@ struct Part<'a> {
 
 impl Part<'_> {
     fn read(&mut self, lines: &mut Lines, sink: &mut impl LineSink) -> Result<(), SinkError> {
-        Ok(())
+        loop {
+            sink.is_wanted()?;
+            let had_faults = !self.faults.is_empty();
+            match lines.next() {
+                Ok(Some(_)) if self.row_count == self.plan.row_count => {
+                    self.faults.of_file("", ROW_COUNT);
+                }
+                Ok(Some(line)) => self.row(line, sink)?,
+                Ok(None) if self.row_count < self.plan.row_count => {
+                    self.faults.of_file("", ROW_COUNT);
+                }
+                Ok(None) => break,
+                Err(check) => self.faults.of_file("", check),
+            }
+            if !had_faults && !self.faults.is_empty() {
+                sink.break_off()?;
+            }
+            if self
+                .faults
+                .named
+                .first()
+                .is_some_and(|fault| fault.row_ordinal == 0)
+            {
+                // The file's own: the rest is not read.
+                return Ok(());
+            }
+        }
+        match self.faults.is_empty() {
+            true => self.insert.end(sink),
+            false => Ok(()),
+        }
     }
 
     fn row(&mut self, line: &[u8], sink: &mut impl LineSink) -> Result<(), SinkError> {

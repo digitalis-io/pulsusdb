@@ -90,6 +90,17 @@ impl Manifest {
     /// Whether this may follow `newest`, the source's newest: what its
     /// figures are of has to stay.
     pub(crate) fn keeps_meaning_of(&self, newest: &Manifest) -> Result<(), Refusal> {
+        for (field, sent, held) in [
+            ("provider", &self.provider, &newest.provider),
+            ("unit", &self.unit, &newest.unit),
+        ] {
+            if sent != held {
+                let version = newest.mapping_version;
+                let must =
+                    format!("must stay {held}, as in manifest {version}; register a new source");
+                return Err(Refusal::new(field, must));
+            }
+        }
         Ok(())
     }
 }
@@ -118,11 +129,19 @@ fn is_name(text: &str) -> bool {
 const LONGEST_PROVIDER: usize = 50;
 
 fn provider(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    Ok(())
+    match value.as_str() {
+        Some(text) if is_name(text) && text.len() <= LONGEST_PROVIDER => Ok(()),
+        _ => place.refuse(
+            "must be at most 50 lowercase letters, digits and '_', beginning with a letter",
+        ),
+    }
 }
 
 fn unit(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    Ok(())
+    match value.as_str() {
+        Some(text) if !text.is_empty() => Ok(()),
+        _ => place.refuse("must be a non-empty text"),
+    }
 }
 
 /// The texts of a list that has one or more, none of them twice.
@@ -135,7 +154,19 @@ fn different_texts(value: &Value) -> Option<Vec<String>> {
 }
 
 fn row_key(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    Ok(())
+    let is_known = |name: &String| KEY_FIELDS.contains(&name.as_str());
+    let Some(names) = different_texts(value).filter(|names| names.iter().all(is_known)) else {
+        return place.refuse(format!(
+            "must be a list of one or more of {}, none twice",
+            KEY_FIELDS.join(", ")
+        ));
+    };
+    let publishes = place.body.get("publishes").and_then(Value::as_object);
+    let has_rows = publishes.and_then(scopes_in_of) == Some(ScopesIn::Rows);
+    match names.iter().any(|name| name == SCOPE) && !has_rows {
+        true => place.refuse("scope is accepted only when publishes.scopes_in is rows"),
+        false => Ok(()),
+    }
 }
 
 fn publishes(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
@@ -146,11 +177,23 @@ fn publishes(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
 }
 
 fn bases(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    Ok(())
+    let is_basis = |name: &String| {
+        is_name(name) && ![BOTH, NOT_APPLICABLE, NOT_STATED].contains(&name.as_str())
+    };
+    match different_texts(value) {
+        Some(names) if names.iter().all(is_basis) => Ok(()),
+        _ => place.refuse(
+            "must be a list of one or more names of lowercase letters, digits and '_', none \
+             twice, and none of both, not_applicable, not_stated",
+        ),
+    }
 }
 
 fn scopes_in(value: &Value, place: &Place<'_>) -> Result<(), Refusal> {
-    Ok(())
+    match scopes_in_named(value) {
+        Some(_) => Ok(()),
+        None => place.refuse("must be one_row or rows"),
+    }
 }
 
 #[cfg(test)]
