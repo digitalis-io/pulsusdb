@@ -2902,10 +2902,10 @@ After the loss of a ClickHouse server these routes can for a time answer from an
               "registered_at": "2026-11-16T09:00:00.000Z",
               "mapping_versions": [1, 2],
               "manifest": {"mapping_version": 2, "focus_version": "1.5", "datasets": ["CostAndUsage"], "sequence_elements": ["export_time_us"]},
-              "health": {"import_state": "published", "last_publication_at": "2026-11-16T09:04:11.512Z"}}]}
+              "health": {"import_state": "published", "import_id": "96706d82b78edc3e371f0c0057581a63-1", "last_publication_at": "2026-11-16T09:04:11.512Z"}}]}
 ```
 
-The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.7), `none` without one; a validation does not count, nor does a create that left no import. It is `published` also where a later publication has replaced that import. `last_publication_at` is when the source last had a bill published, `null` before the first.
+The tenant's own sources, by `source_id`. `manifest` is the newest, or `null`. `health.import_state` is the state of the source's newest import by the time of its create (§11.7), `none` without one; a validation does not count, nor does a create that left no import. It is `published` also where a later publication has replaced that import. `import_id` is the ID of that newest import, `null` without one. `last_publication_at` is when the source last had a bill published, `null` before the first.
 
 ### 11.3 `PUT /api/v1/cost/sources/{source_id}/manifests/{mapping_version}`
 
@@ -3145,6 +3145,80 @@ A part is refused in this order, after the first three rows above:
 
 After a commit, a part that is held is answered as before: `200` with the same SHA-256, `409` with another. A commit is also `409` `conflict` while parts are missing (§11.6). A replay of an import whose load never failed is `409` `conflict`, `VERSION_CONFLICT: import 40c8…-1 is validated; only a failed load can be replayed`, with its state.
 
+### 11.10 Has every bill arrived?
+
+Tenant `t1` has three sources that are sent by day, with 24 hours of export delay. The agent sends once a day. It is 2 January 2027, 09:22.
+
+**Up to when is everything here?** Any cost query says it (§3.9):
+
+```
+GET /api/v1/query?query=sum(sum_over_time(costql:effective[1d]))
+```
+
+```json
+{"warnings": ["data complete to 2027-01-01T00:00:00Z (aws-main)",
+              "azure-main has not reported yet; its costs are not in this answer",
+              "gcp-main has not caught up yet; its costs can be missing; still waiting for account A"],
+ "cost": {"complete_until": [
+   {"source_id": "aws-main", "granularity": "day", "from": "2026-12-29T00:00:00Z", "until": "2027-01-01T00:00:00Z"},
+   {"source_id": "azure-main", "granularity": "day", "from": null, "until": null},
+   {"source_id": "gcp-main", "granularity": "day", "from": null, "until": null}]}}
+```
+
+This is the part of the answer to look at; the amounts of that day are not complete yet.
+
+| `until` | Means |
+|---|---|
+| No older than the agent's schedule allows | In time. Here 72 hours: 24 until the day is over, 24 of export delay, 24 until the agent runs again |
+| Older | Late. The warning can name accounts |
+| `null` | The source never delivered, has nothing complete yet, or is not sent by day. The warning says which |
+
+**Which bill failed, and why?** The list of sources names the import, and the import has the faults:
+
+```
+GET /api/v1/cost/sources
+GET /api/v1/cost/imports/96706d82b78edc3e371f0c0057581a63-1
+```
+
+```json
+{"source_id": "gcp-main", "health": {"import_state": "failed", "import_id": "96706d82b78edc3e371f0c0057581a63-1", "last_publication_at": "2027-01-02T09:22:03.649Z"}}
+{"state": "failed", "reason": "checks", "failures": [{"part": 1, "row_ordinal": 0, "column": "", "check": "format"}]}
+```
+
+Both answers are cut short here. This file was no Parquet file; §11.5 has each `check`. The list shows the newest import alone: a failed bill of account A is not seen there once the bill of account B has come.
+
+**Tell me when one fails.** Collect PulsusDB's log into PulsusDB, as the `service_name` `pulsusdb`, and make this the rule of an alert, in LogQL:
+
+```logql
+sum by (tenant, source_id, import_id) (count_over_time({service_name="pulsusdb"} |= "a bill has been checked" | logfmt | outcome="failed" | validate_only="false" [1d]))
+```
+
+Any figure means that the bill has failed. It does not count bills: two requests at the same moment can both check one. A good bill that did not reach every server has a line `a try to publish a bill has ended` with `outcome="load_failed"`. An import that was never committed and has expired is in no line; its own answer says `expired`.
+
+**Tell me when a source goes quiet.** Published within the last 7 days, and not within the last 26 hours:
+
+```logql
+sum by (tenant, source_id) (count_over_time({service_name="pulsusdb"} |= "a try to publish a bill has ended" | logfmt | outcome="published" [7d]))
+unless
+sum by (tenant, source_id) (count_over_time({service_name="pulsusdb"} |= "a try to publish a bill has ended" | logfmt | outcome="published" [26h]))
+```
+
+A source that is quiet for more than 7 days is no longer in it. `last_publication_at` in the list of sources shows it.
+
+**Are the agent's requests refused?** `/metrics` counts every route and status since the program started:
+
+```
+pulsus_http_requests_total{route="/api/v1/cost/sources/{source_id}/imports",status="409"} 1
+```
+
+| `route` | `status` | Means |
+|---|---|---|
+| `…/sources/{source_id}/imports` | `409` | Read `reason` in the answer; §11.4 has each |
+| `…/parts/{part}` | `503` | Not confirmed; the agent sends the same part again |
+| Any | `401` | The agent's login |
+
+`/metrics` is read without a login, so it names no tenant and no source, and has no count of failed bills.
+
 ---
 
 ## 12. Carbon API (CarbonQL)
@@ -3162,7 +3236,7 @@ GET  /api/v1/carbon/imports/{import_id}                              see how it 
 POST /api/v1/carbon/imports/{import_id}/replay                       try again to publish it
 ```
 
-They need CarbonQL's tables: set `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). All that §11 says of modes, tenants, bodies, repeats, errors and their order holds here too, with `CarbonQL` for `CostQL`; below is what differs.
+They need CarbonQL's tables: set `PULSUS_CARBON_RETENTION_MONTHS` and `PULSUS_CARBON_REVISION_RETENTION_DAYS` when the database is first created ([configuration.md §7](configuration.md)). All that §11 says of modes, tenants, bodies, repeats, errors and their order holds here too, with `CarbonQL` for `CostQL`; below is what differs. §11.10 says how to see which source is late and which import failed; for emissions the lines of the log are `emissions have been checked` and `a try to publish emissions has ended`, and no query has `cost.complete_until`.
 
 **Example.** Google's account `GB-1` for November 2026, as Google had it on 16 December at 06:00 UTC. The source is registered once, with its manifest:
 

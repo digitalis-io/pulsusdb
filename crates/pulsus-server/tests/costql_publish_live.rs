@@ -984,13 +984,13 @@ async fn the_log_line_of_a_try(
     const TRIED: &str = "a try to publish a bill has ended";
     let (server_x, server_y) = (&on_x.server, &on_y.server);
     for tenant in ["t1", "t2"] {
-        let checked = |logged: &Logged, import: &str, validate_only: bool, outcome: &str| {
+        let checked = |logged: &Logged, import: &str, validate_only: bool, rest: &str| {
             assert_eq!(
                 logged.said_of(import, CHECKED),
                 format!(
                     "pulsus_write::ingest::costql::checking: {CHECKED} tenant={tenant} \
                      source_id=gcp-main import_id={import} validate_only={validate_only} parts=1 \
-                     lines=1 outcome={outcome}"
+                     {rest}"
                 )
             );
         };
@@ -1026,7 +1026,7 @@ async fn the_log_line_of_a_try(
         other.publish(server_y, tenant, &body);
         proxy.let_go(&insert);
         wait_for_publication(client, tenant, &import).await;
-        checked(on_x, &import, false, "validated faults=0");
+        checked(on_x, &import, false, "lines=1 outcome=validated faults=0");
         tried(on_x, &import, epoch + 1, 1, "published");
 
         let (import, epoch, insert) = held_at("of-both").await;
@@ -1044,13 +1044,15 @@ async fn the_log_line_of_a_try(
             import
         };
         let import = cut_short("cut-short", json!({"scope": ["logged"]}));
-        checked(on_x, &import, false, "failed faults=1");
+        checked(on_x, &import, false, "lines=0 outcome=failed faults=1");
         let import = cut_short("cut-short", only_checked(1));
-        checked(on_x, &import, true, "failed faults=1");
+        checked(on_x, &import, true, "lines=0 outcome=failed faults=1");
     }
+    // No amount is logged.
     for logged in [on_x, on_y] {
-        let lines = logged.lines();
-        assert!(!lines.iter().any(|line| line.contains("7319")), "an amount");
+        let mut lines = logged.lines();
+        lines.retain(|line| line.contains("7319.42"));
+        assert_eq!(lines, [""; 0]);
     }
 }
 

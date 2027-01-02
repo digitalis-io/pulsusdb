@@ -38,10 +38,13 @@ pub(crate) fn write(event: Event<'_>) {
         ),
         Event::Checked {
             work,
+            validate_only,
             outcome,
             faults,
         } => {
             let Work {
+                tenant,
+                source_id,
                 import,
                 parts,
                 lines,
@@ -49,7 +52,10 @@ pub(crate) fn write(event: Event<'_>) {
             } = work;
             tracing::info!(
                 target: "pulsus_write::ingest::carbonql::checking",
-                %import,
+                %tenant,
+                %source_id,
+                import_id = %import,
+                validate_only,
                 parts,
                 lines,
                 took_ms,
@@ -60,6 +66,8 @@ pub(crate) fn write(event: Event<'_>) {
         }
         Event::NotChecked { work, reason } => {
             let Work {
+                tenant,
+                source_id,
                 import,
                 parts,
                 lines,
@@ -67,7 +75,9 @@ pub(crate) fn write(event: Event<'_>) {
             } = work;
             tracing::warn!(
                 target: "pulsus_write::ingest::carbonql::checking",
-                %import,
+                %tenant,
+                %source_id,
+                import_id = %import,
                 parts,
                 lines,
                 took_ms,
@@ -77,13 +87,13 @@ pub(crate) fn write(event: Event<'_>) {
         }
         Event::PublishTried {
             work,
-            tenant,
             epoch,
             lost_epochs,
             outcome,
         } => tracing::info!(
             target: "pulsus_write::ingest::carbonql::publishing",
-            %tenant,
+            tenant = %work.tenant,
+            source_id = %work.source_id,
             import_id = %work.import,
             epoch,
             batches = work.parts,

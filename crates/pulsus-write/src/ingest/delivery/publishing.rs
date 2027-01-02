@@ -88,7 +88,6 @@ pub(super) async fn publish<Kind: DataKind>(
         .unwrap_or_else(|failure| Some(failure.to_string()));
     Kind::log(Event::PublishTried {
         work: import.work(began),
-        tenant: &import.tenant,
         epoch: this_try.epoch,
         lost_epochs: this_try.lost_epochs,
         outcome: outcome.as_deref(),
@@ -151,7 +150,7 @@ async fn try_to_publish<Kind: DataKind>(
             });
             record(client, tables, import, kept_out.why.reason()).await
         }
-        Claimed::Not(_) => in_words("published before"),
+        Claimed::Not(_) => in_words("already_published"),
     }
 }
 

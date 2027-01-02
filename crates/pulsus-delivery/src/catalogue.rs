@@ -747,6 +747,14 @@ pub struct NewestImport {
 }
 
 impl NewestImport {
+    pub fn import_id(&self) -> ImportId {
+        let (_, identity, attempt) = &self.place;
+        ImportId {
+            identity: identity.clone(),
+            attempt: *attempt,
+        }
+    }
+
     /// Its state. `published` is what its source has published; an import
     /// named there is shown as published, also when a later one of its scope
     /// has replaced it.

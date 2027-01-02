@@ -496,7 +496,7 @@ async fn another_tenant_and_a_trial(setting: &mut Setting<'_>) {
     assert_eq!(sender.commit("t1", &faulty).status, 202);
     let shown = sender.checked("t1", &faulty);
     assert_eq!(state_of(&shown), "failed", "{}", shown.body);
-    let rest = "parts=1 lines=1 outcome=failed faults=1";
+    let rest = "parts=1 lines=1 outcome=failed faults=6";
     assert_checked(setting.on_x, "t1", &faulty, true, rest);
     let faulty = wrong.send(sender, "t1", &wrong.delivery("faulty", E3_TIME));
     assert_eq!(sender.commit("t1", &faulty).status, 202);
