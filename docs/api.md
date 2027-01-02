@@ -1670,6 +1670,107 @@ If a database server goes away while it is sending its rows, the answer can be a
 
 The points of an answer count against `PULSUS_PROMQL_MAX_SAMPLES`; one that is not shown does not. They are counted before `limit` leaves series out. With `limit`, `windows` and `unknown` say nothing of the series that it leaves out. Each query is at most two statements to ClickHouse: how far each source has reported, then the costs. With `X-Pulsus-Explain` they are the stages `cost_sources` and `cost`. A range query with a cost name is not kept in the read cache (§3.2). Cost names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `costql:` is stored, and cannot be read by that name here.
 
+### 3.10 What the clouds emitted: `carbonql:`
+
+A dashboard asks for emissions in PromQL too. The figures are those published through the [Carbon API](#12-carbon-api-carbonql), in kilograms of CO2e. What did our clouds emit in November? The panel sends an instant query for 1 December 00:00 UTC, and `$__range` is 30 days:
+
+```promql
+sum(sum_over_time(carbonql:emissions[$__range]))
+```
+
+| Cloud and account | Location-based | Market-based |
+|---|---|---|
+| `gcp`, `GB-1` | 240 | 92 |
+| `aws`, `P-1` | 180 | 35 |
+| `azure`, `Z-1` | never published | 20, which only the cloud's portal calls market-based |
+| Together | **420** | **147** |
+
+```json
+{"status":"success","data":{"resultType":"vector","result":[
+  {"metric":{"basis":"location","kind":"reported_gross","months":"2026-11"},"value":[1796083200,"420"]},
+  {"metric":{"basis":"market","kind":"reported_gross","months":"2026-11"},"value":[1796083200,"147"]}]},
+ "warnings":["location: without 1 account: never published on this basis (azure Z-1)","market: 20 of 147 kg rests on a portal label (azure)"],
+ "carbon":{"unit":"kgCO2e","months":{"location":["2026-11"],"market":["2026-11"]},
+  "methods":[{"provider":"aws","versions":["v3.0.1"]},{"provider":"azure","versions":[]},{"provider":"gcp","versions":["17"]}],
+  "notes":[{"code":"left_out","basis":["location"],"left_out":[{"state":"never_published","months":[],"accounts":[["azure","Z-1"]]}]},
+   {"code":"by_label","basis":["market"],"kg":"20","of":"147","providers":["azure"]}]}}
+```
+
+The two bases are two ways to count the same emissions, so they are never added.
+
+**The months.** Clouds report whole months. A month counts, whole, when the range holds more than half of it in UTC, or exactly its first half. Asked on 28 December, when no cloud has published December:
+
+| Range | Months that count | First warning |
+|---|---|---|
+| 1 November to 1 December | November | |
+| 1 January to now | January to November | `2026-12: not yet published` |
+| The last 30 days | November | `2026-12: not yet published; showing 2026-11, the last published` |
+| 10 to 20 November | none, so no value | `the range holds most of no month: the clouds report whole months` |
+
+A range that ends less than five minutes ago, or later, ends at the last published month of each basis. That is the newest month, of this one and the 24 before it, that an account has published while no account that publishes the basis is still expected to. An account is expected to until the day its source's manifest names in `published_by_day` is over; from then on it is named as missing and holds nothing back. If the range holds no month up to the last published one, that month is shown in their place, and the warning and the label `months` say so.
+
+**What is missing is named.** A total never lacks an account without a word. For each account and month on a basis, the first that fits:
+
+| `state` | The warning says | When |
+|---|---|---|
+| `never_published` | `never published on this basis` | Neither the manifest nor any delivery of the account names the basis |
+| `no_total` | `no total on this basis` | There is a delivery, and it has no figure on the basis |
+| `unfinished` | `published, not captured: delivery unfinished` | An import was begun for the month, and none is published |
+| `before_first` | `before the first month held` | The account's first delivery is of a later month |
+| `not_yet` | `not yet published` | The day `published_by_day` of the next month is not over, in UTC |
+| `not_known` | `not known` | Otherwise |
+
+**The labels.** A label without a value is absent from the series, and a filter sees it as the empty text.
+
+| Label | In an answer | `sum by` | `sum without` | In a filter |
+|---|---|---|---|---|
+| `provider`, `billing_account` | without `sum` | yes | yes | yes |
+| `usage_month`, such as `2026-11` | when `sum by` names it | yes | yes | no |
+| `basis`: `location`, `market`, or another that a source names | always | yes | refused | yes |
+| `kind`: `reported_gross`, as credits are not subtracted | always | yes | refused | yes |
+| `months`: those from which the series has a figure, such as `2026-07 to 2026-11` | always | yes | refused | no |
+
+**What an answer says beside its series** stands in `warnings`, and with all its values in `carbon.notes`, one note each:
+
+| `code` | Example of the warning |
+|---|---|
+| `no_value` | `no carbon figures have been delivered` |
+| `period_read` | `2026-12: not yet published` |
+| `left_out` | `location: without 1 account: never published on this basis (azure Z-1)` |
+| `in_part` | `location: without part of 1 account: no total on this basis for 2026-11 (oci O)` |
+| `no_delivery` | `nothing delivered yet: gcp-main` |
+| `not_counted` | `without 5 kg whose basis is not stated`, or `location: without 9 kg with a 20-year horizon` |
+| `by_label` | `market: 20 of 147 kg rests on a portal label (azure)` |
+| `differs` | `market: the clouds' own totals differ from their scopes by 2 kg; the scopes are counted` |
+| `mixed` | `holds more than one method version: gcp 16 and 17` |
+| `contents` | `location: as each cloud reports it: p scopes 1 and 2; q scopes 1, 2 and 3` |
+| `negative` | `market: holds negative figures (aws)` |
+| `gas` | `market: 2 kg are labelled CO2 (oci)` |
+
+A warning names three accounts and then how many more there are; the note has them all. The other members of `carbon` are `unit`, `months`, those from which each basis has a figure, and `methods`, the method versions of each provider. An answer cannot know that a cloud has published a month early and nobody has sent it yet: that is `not yet published` too.
+
+**What is answered.** `sum_over_time` of `carbonql:emissions` over a range, by itself or in one `sum`, `sum by` or `sum without`, as an instant query. Everything else is refused, never answered in part:
+
+| Asked | HTTP | `errorType` | `error` |
+|---|---|---|---|
+| `carbonql:emision` | `400` | `bad_data` | `UNKNOWN_CARBON_NAME: carbonql:emision is not a carbon name; this server has carbonql:emissions` |
+| `carbonql:coverage`, `restatement`, `method_info`, `spend`, `list_spend`, `consumed_quantity` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: carbonql:coverage is not available on this server yet` |
+| The name without a range | `400` | `bad_data` | `INVALID_CONTEXT: carbonql:emissions is read over a range: sum_over_time(carbonql:emissions[$__range])` |
+| On `query_range` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: carbonql:emissions is not available over time on this server yet; ask for it with an instant query` |
+| `offset`, `@` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: offset is not available for carbonql:emissions on this server yet; the time range picks the months` |
+| Another function, operator or aggregation | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: rate is not available for carbon names on this server yet; …` |
+| A filter on `usage_month` or `months` | `400` | `bad_data` | `INVALID_CONTEXT: the time range picks the months; usage_month cannot stand in a filter` |
+| `cloud_service`, `region`, `sub_account`, `scope`, `team` | `400` | `bad_data` | `FUNCTION_NOT_AVAILABLE: region is not available for carbon names on this server yet` |
+| Any other label | `400` | `bad_data` | `UNKNOWN_DIMENSION: pod is not a label of a carbon name; these are: provider, billing_account, usage_month, basis, kind, months` |
+| A request parameter that begins with `carbon_` | `400` | `bad_data` | `INVALID_CONTEXT: carbon_x is not a parameter of this server` |
+| `sum without (basis) (…)` | `422` | `execution` | `UNIT_MISMATCH: sum without (basis) would add figures on different bases` |
+| `sum without (kind) (…)`, or `(months)` | `422` | `execution` | `UNIT_MISMATCH: sum without (kind) would add figures of different kinds` |
+| More series than `PULSUS_CARBON_MAX_SERIES` | `422` | `execution` | `QUERY_LIMIT_EXCEEDED: the answer has more than 10000 series (PULSUS_CARBON_MAX_SERIES); group by fewer labels` |
+| Not every row of a delivery that counts could be read | `503` | `unavailable` | `SOURCE_UNAVAILABLE: not every row of the figures can be read now; send it again` |
+| The database was built without CarbonQL's settings | `503` | `unavailable` | `SOURCE_UNAVAILABLE: this database was built without CarbonQL` |
+
+Each query is at most two statements to ClickHouse: who has delivered what, then the figures. With `X-Pulsus-Explain` they are the stages `carbon_deliveries` and `carbon`. Each series counts as one against `PULSUS_PROMQL_MAX_SAMPLES`, before `limit` leaves series out. Carbon names are not listed by the series, label and metadata routes (§3.3). A pushed metric whose name begins with `carbonql:` is stored, and cannot be read by that name here.
+
 ## 4. Traces query API
 
 **Retention.** A read that selects spans by a window — a search, a metrics query, a store-backed tag-values read, the service graph, the error origins — reads no span that started `N` days or more before the request, `N` being the retention the database states ([configuration.md §7](configuration.md)), whether or not storage has deleted it yet; a tag-catalog read lists only the names and values such a span carries; a metrics grid keeps its buckets and those before the cutoff hold no spans. A trace fetched by its id is not windowed and is served while storage holds it. No route refuses a window for its length, as the reference does past 168 h for a search or tag read and 24 h for a metrics read at its defaults: the read budgets bound every window.
@@ -2505,6 +2606,7 @@ Two engines evaluate regexes here: **ClickHouse's `match()`, which is RE2 itself
 | Logs | `label_replace(…)` | `^(?:…)$` | in process, **rewritten** |
 | Metrics | label matcher `=~` / `!~` | `^(?:…)$` | ClickHouse (RE2) when the selector reaches storage; in process, **rewritten**, when it is answered from the warm label cache |
 | Metrics | label of a cost name `=~` / `!~` (§3.9) | `^(?:…)$` | ClickHouse (RE2) |
+| Metrics | label of a carbon name `=~` / `!~` (§3.10) | `^(?:…)$` | in process, **rewritten** |
 | Metrics | `label_replace`, `info()` ignore set | `^(?s:…)$` / `^(?:…)$` | in process, **rewritten** |
 | Traces | attribute/intrinsic comparison `=~` / `!~` | `^(?:…)$` | ClickHouse (RE2) |
 | Traces | search's `query=` parameter | — | **not compiled** — validated by a three-valued syntax check, never executed |
@@ -3061,7 +3163,7 @@ After a commit, a part that is held is answered as before: `200` with the same S
 
 ## 12. Carbon API (CarbonQL)
 
-Issue #1146. A source of emissions is registered, and then delivers what a cloud provider says of one billing account's month: the kilograms of CO2e of each service and place. A month is created as an import, sent in parts, committed, checked and published, as a bill is (§11): from that moment it counts, in place of what the account's month was before. Asking for the figures is not built yet.
+Issue #1146. A source of emissions is registered, and then delivers what a cloud provider says of one billing account's month: the kilograms of CO2e of each service and place. A month is created as an import, sent in parts, committed, checked and published, as a bill is (§11): from that moment it counts, in place of what the account's month was before. PromQL queries ask for the figures by a carbon name: §3.10.
 
 ```
 POST /api/v1/carbon/sources                                          register a source
@@ -3083,7 +3185,7 @@ POST /api/v1/carbon/sources                        {"source_id":"gcp-main"}     
 PUT  /api/v1/carbon/sources/gcp-main/manifests/1
   {"mapping_version":1,"provider":"gcp","unit":"billing_account",
    "row_key":["sub_account_id","sub_account_number","cloud_service","place"],
-   "publishes":{"bases":["location","market"],"scopes_in":"one_row"}}                                                    201
+   "publishes":{"bases":["location","market"],"scopes_in":"one_row"},"published_by_day":21}                              201
 ```
 
 Then the month:
@@ -3119,7 +3221,8 @@ A registration has `source_id` alone, by §11.1's rule.
 | `unit` | a non-empty text: what the provider publishes as a whole, such as `billing_account` | stays the same |
 | `row_key` | one or more of `sub_account_id`, `sub_account_number`, `cloud_service_id`, `cloud_service`, `place`, `region`, `zone`, `country`, `resource_id`, `resource_group`, `resource_type`, `method_version`, `scope`, none twice: the fields that tell two rows apart. `scope` only with `"scopes_in":"rows"` | may change |
 | `publishes` | `bases`: the names of the provider's totals, such as `location` and `market`, one or more, none of `both`, `not_applicable`, `not_stated`. `scopes_in`: `one_row`, or `rows` where each scope has a row of its own | may change |
-| `published_by_day`, `service_match`, `left_out`, `limits`, `method_statements` | refused: not accepted yet | |
+| `published_by_day` | 1 to 28: the day by which the provider has published the month before. Until it is over, in UTC, an answer says `not yet published` of an account without that month, and a range up to now waits for it (§3.10); afterwards the account is named as missing | may change |
+| `service_match`, `left_out`, `limits`, `method_statements` | refused: not accepted yet | |
 
 Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, as in manifest 1; register a new source`. It is compared with the newest manifest that is registered, so send a source's first manifest and wait for its answer before the second: two sent at the same moment may both be registered although their provider or unit differ.
 
@@ -3152,6 +3255,7 @@ Another provider or unit is `409`, `VERSION_CONFLICT: provider: must stay gcp, a
 | After `failed` with `checks` | send the mended rows under a new ID. `cloud_time` stays |
 
 - `cloud_time` is the provider's own: the last change of an export's partition, the time of an export run. Where the provider has none, take the moment before the first request for this account and month, never that of the sending: a reading that waited would count as newer. Two senders whose clocks differ by a minute can get two readings within that minute in the wrong order.
+- Give one piece of work in one row, with all its bases in `amounts`. Where a cloud gives the location-based and the market-based figure of one resource in two rows, join them. Two rows with the same key are refused, `row_repeated`; two whose keys differ are two pieces of work, and each basis is then said to lack a part of the account.
 - A month without emissions is a delivery with `row_count` and `part_count` 0 and the SHA-256 of nothing. It is 0 kg on each of the manifest's bases.
 - There is no field that says "a part of the month". A list of the ten largest items must not be sent: it would count as the whole month.
 - An import waits 24 hours for its commit, and is then `failed`, `expired`. Created again it is a new attempt: `201`, or `409` `stale_sequence` where a later delivery has been published since.
