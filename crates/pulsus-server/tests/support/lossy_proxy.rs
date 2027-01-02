@@ -210,7 +210,7 @@ fn serve(client: TcpStream, upstream: &str, shared: &(Mutex<Shared>, Condvar)) -
     }
     let answer = forward(upstream, &request.bytes)?;
     assert!(
-        answer.starts_with(b"HTTP/1.1 200"),
+        fault == Fault::Delay || answer.starts_with(b"HTTP/1.1 200"),
         "{name}: {}",
         String::from_utf8_lossy(&answer)
     );
@@ -269,11 +269,12 @@ fn take(reader: &mut impl BufRead, size: usize, bytes: &mut Vec<u8>) -> Option<(
 }
 
 /// Reads that go by a name of their own, and what only they say.
-const NAMED_READS: [(&str, &str); 4] = [
+const NAMED_READS: [(&str, &str); 5] = [
     ("judged_batches", " AS next_batches"),
     ("newest_epoch", " AS newest_published_at"),
     ("scope_publications", "scope_key = "),
     ("lines_held", " AS charge_start"),
+    ("bills_reported", " AS newest_bills"),
 ];
 
 /// What the names of the tables of deliveries begin with.

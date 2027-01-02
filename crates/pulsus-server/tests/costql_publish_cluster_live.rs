@@ -563,6 +563,7 @@ async fn store_epoch(client: &ChClient, tables: &CatalogueTables, tenant: &str, 
         day_ended: 0,
         known_until: 0,
         caught_up: 0,
+        bills: Vec::new(),
         arrived_at: now,
         published_at: now,
         claim_id: claim::new_claim_id().expect("random bits"),
@@ -721,6 +722,9 @@ async fn a_filler_used_too_early() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_reads_its_own_bills() {
     skip_unless_live!();
+    let port_a: u16 = 31_654;
+    let port_b: u16 = 31_655;
+    let port_c: u16 = 31_656;
     let database = pulsus_testkit::test_db("pulsus_costql_publish_cluster_it_ranges");
     let cluster = Cluster::fresh(database).await;
     let clients = clients(&cluster).await;
@@ -729,5 +733,14 @@ async fn a_report_reads_its_own_bills() {
         first: &clients[0],
         other: &clients[1],
     };
-    reports_read_their_own_bills(&books, &reports(&cluster, &clients, "")).await;
+    let ports = [port_a, port_b, port_c];
+    let servers: Vec<Server> = ports
+        .iter()
+        .zip(cluster.nodes())
+        .map(|(port, node)| cluster.spawn_at(*port, &node.address(), &[("PULSUS_MODE", "all")]))
+        .collect();
+    let reports = reports(&cluster, &clients, "").into_iter();
+    let reports: Vec<_> = reports.zip(ports).collect();
+    reports_read_their_own_bills(&books, &reports).await;
+    drop(servers);
 }

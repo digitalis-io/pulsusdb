@@ -1784,6 +1784,69 @@ mod tests {
             )
         );
 
+        // Whole bills: what is counted stands between the warnings and them.
+        let of_invoice = |account: &str, currency: &str, amount: &str| {
+            let mut series = exact_series("", currency, &[(DECEMBER, amount)]);
+            series.labels.retain(|(name, _)| name != "provider");
+            for (name, value) in &mut series.labels {
+                if name == "cost_basis" {
+                    *value = "billed".to_owned();
+                }
+            }
+            let account = ("billing_account".to_owned(), account.to_owned());
+            series.labels.insert(0, account);
+            series
+        };
+        let facts = concat!(
+            r#"{"attribution":"bill","complete_until":["#,
+            r#"{"source_id":"aws-main","granularity":"day","from":null,"until":null},"#,
+            r#"{"source_id":"gcp-main","granularity":"hour","#,
+            r#""from":"2026-09-01T00:00:00Z","until":"2026-12-09T08:00:00Z"}],"#,
+            r#""bills":[{"source_id":"aws-main","billing_account":"C","month":"2026-11","#,
+            r#""from":"2026-11-01T00:00:00Z","until":"2026-12-01T00:00:00Z","state":"unknown"},"#,
+            r#"{"source_id":"gcp-main","billing_account":"A","month":"2026-11","#,
+            r#""from":"2026-11-01T07:00:00Z","until":"2026-12-01T08:00:00Z","state":"closed"}]}"#,
+        );
+        let bills = vec![
+            of_invoice("A", "GBP", "342.00"),
+            of_invoice("C", "USD", "30.50"),
+        ];
+        let of_november = ExactAnswer {
+            facts: facts.to_owned(),
+            ..answer(false, bills)
+        };
+        let mut annotations = pulsus_promql::Annotations::new();
+        for warning in [
+            "aws-main does not state up to when it is complete; its costs can be missing",
+            "aws-main has no bill in this range for account D",
+        ] {
+            annotations.plain_warning(warning);
+        }
+        annotations.plain_info("whole bills counted: 2026-11");
+        let result = QueryResult::Exact(of_november);
+        let shape_of_all = shape(false, None);
+        let response =
+            query_response_annotated(result, None, DECEMBER, "up", annotations, shape_of_all);
+        assert_eq!(
+            body_string(response).await,
+            [
+                r#"{"status":"success","data":{"resultType":"vector","result":["#,
+                r#"{"metric":{"billing_account":"A","billing_currency":"GBP","#,
+                r#""cost_basis":"billed","cost_kind":"money","cost_origin":"provider","#,
+                r#""currency":"GBP"},"value":[1796083200,"342.00"]},"#,
+                r#"{"metric":{"billing_account":"C","billing_currency":"USD","#,
+                r#""cost_basis":"billed","cost_kind":"money","cost_origin":"provider","#,
+                r#""currency":"USD"},"value":[1796083200,"30.50"]}]},"#,
+                r#""warnings":["aws-main does not state up to when it is complete; "#,
+                r#"its costs can be missing","#,
+                r#""aws-main has no bill in this range for account D"],"#,
+                r#""infos":["whole bills counted: 2026-11"],"cost":"#,
+                facts,
+                "}",
+            ]
+            .concat()
+        );
+
         // With an explain, and of another language.
         static OTHER: Language = Language {
             prefix: "test:",

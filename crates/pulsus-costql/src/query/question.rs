@@ -35,10 +35,14 @@ mod tests {
     use pulsus_model::MatchOp;
 
     use super::*;
-    use crate::query::testing::{DECEMBER, Times, planned, to_ask};
+    use crate::query::testing::{DAY, DECEMBER, Times, planned, to_ask};
 
     fn asked(query: &str, parameters: &[&str]) -> Result<Question, LanguageError> {
-        let (expr, plan) = planned(query, Times::instant(DECEMBER));
+        asked_at(Times::instant(DECEMBER), query, parameters)
+    }
+
+    fn asked_at(times: Times, query: &str, parameters: &[&str]) -> Result<Question, LanguageError> {
+        let (expr, plan) = planned(query, times);
         let parameters: Vec<(String, String)> = parameters
             .iter()
             .map(|name| ((*name).to_owned(), "1".to_owned()))
@@ -138,6 +142,18 @@ mod tests {
                 &[],
                 &[],
             ),
+            (
+                "sum by (billing_month) (sum_over_time(costql:invoice[1d] offset 0s))".to_owned(),
+                "costql:invoice",
+                &["billing_month"],
+                &[],
+            ),
+            (
+                "sum_over_time(costql:invoice[1d])".to_owned(),
+                "costql:invoice",
+                &DEFAULTS,
+                &[],
+            ),
         ];
         for (query, name, labels, filters) in cases {
             let question = match asked(&query, &[]) {
@@ -147,7 +163,11 @@ mod tests {
             let amount = COST.name(name).and_then(|name| name.here.as_ref());
             assert_eq!(Some(question.amount), amount, "{query}");
             let of_question: Vec<&str> = question.labels.iter().map(|label| label.name).collect();
-            assert_eq!(of_question, [labels, &CURRENCIES].concat(), "{query}");
+            // The month stands after the currencies.
+            let (dates, others): (Vec<&str>, Vec<&str>) =
+                labels.iter().partition(|label| **label == "billing_month");
+            let labels = [&others[..], &CURRENCIES, &dates].concat();
+            assert_eq!(of_question, labels, "{query}");
             let of_question: Vec<String> = question
                 .filters
                 .iter()
@@ -170,7 +190,7 @@ mod tests {
     fn what_is_refused() {
         const UNKNOWN: &str = "UNKNOWN_COST_NAME: costql:efective is not a cost name; this server \
                                has costql:billed, costql:effective, costql:list, \
-                               costql:contracted";
+                               costql:contracted, costql:invoice";
         const UNKNOWN_LABEL: &str = "UNKNOWN_DIMENSION: service is not a label of a cost name; these are: provider, \
              billing_account, sub_account, region, service_category, cloud_service, \
              charge_category, resource_id, zone, resource_type, charge_class, \
@@ -181,6 +201,16 @@ mod tests {
             "INVALID_CONTEXT: cost_fill_policy is not a parameter of this server";
         const DATE_FILTER: &str = "INVALID_CONTEXT: the time range picks the charges; \
                                    billing_month cannot stand in a filter";
+        const BILL_FILTER: &str = "INVALID_CONTEXT: the time range picks the bills; \
+                                   billing_month cannot stand in a filter";
+        const NO_MONTH: &str = "FUNCTION_NOT_AVAILABLE: billing_month is not available for \
+                                grouping on this server yet";
+        let moved = |what: &str| {
+            format!(
+                "FUNCTION_NOT_AVAILABLE: {what} is not available for costql:invoice on this \
+                 server yet; the time range picks the bills"
+            )
+        };
         let later = |name: &str| {
             format!("FUNCTION_NOT_AVAILABLE: {name} is not available on this server yet")
         };
@@ -204,7 +234,10 @@ mod tests {
 
         let cases: Vec<(String, String)> = [
             ("sum_over_time(costql:efective[1d])", UNKNOWN.to_owned()),
-            ("sum_over_time(costql:invoice[1d])", later("costql:invoice")),
+            (
+                "sum_over_time(costql:invoice_list[1d])",
+                later("costql:invoice_list"),
+            ),
             (
                 "sum_over_time(costql:list_unit_price[1d])",
                 later("costql:list_unit_price"),
@@ -240,10 +273,30 @@ mod tests {
                 DATE_FILTER.to_owned(),
             ),
             (
-                "sum by (billing_month) (SUMMED)",
-                "FUNCTION_NOT_AVAILABLE: billing_month is not available for grouping on this \
-                 server yet"
-                    .to_owned(),
+                "sum_over_time(costql:invoice{billing_month=\"2026-11\"}[1d])",
+                BILL_FILTER.to_owned(),
+            ),
+            (
+                "sum_over_time(costql:invoice{charge_month=\"2026-11\"}[1d])",
+                BILL_FILTER.replace("billing_month", "charge_month"),
+            ),
+            (
+                "sum_over_time(costql:invoice[1d] offset 1d)",
+                moved("offset"),
+            ),
+            (
+                "sum_over_time(costql:invoice[1d] offset -1d)",
+                moved("offset"),
+            ),
+            ("sum_over_time(costql:invoice[1d] @ 1796083200)", moved("@")),
+            ("sum by (billing_month) (SUMMED)", NO_MONTH.to_owned()),
+            (
+                "sum without (billing_month) (sum_over_time(costql:invoice[1d]))",
+                NO_MONTH.to_owned(),
+            ),
+            (
+                "sum by (charge_month) (sum_over_time(costql:invoice[1d]))",
+                NO_MONTH.replace("billing_month", "charge_month"),
             ),
             (
                 "sum without (charge_month) (SUMMED)",
@@ -270,10 +323,19 @@ mod tests {
                 UNKNOWN.to_owned(),
             ),
             (
-                "sum_over_time(costql:invoice[1d]) + sum_over_time(costql:efective[1d])",
+                "sum_over_time(costql:invoice_list[1d]) + sum_over_time(costql:efective[1d])",
                 UNKNOWN.to_owned(),
             ),
             ("avg(costql:effective)", without_range("costql:effective")),
+            ("costql:invoice offset 1d", without_range("costql:invoice")),
+            (
+                "avg(sum_over_time(costql:invoice[1d] offset 1d))",
+                moved("offset"),
+            ),
+            (
+                "sum_over_time(costql:invoice{billing_month=\"a\"}[1d] @ 1796083200)",
+                moved("@"),
+            ),
             ("rate(costql:effective{service=\"a\"}[1d])", form("rate")),
             (
                 "sum without (currency) (sum_over_time(costql:effective{billing_month=\"a\"}[1d]))",
@@ -294,6 +356,24 @@ mod tests {
         for (query, text) in &cases {
             assert_eq!(&text_of(query, &[]), text, "{query}");
         }
+        // In a chart, before all that is refused of its text.
+        let chart = Times::chart(DECEMBER, DECEMBER + DAY, DAY);
+        for query in [
+            "sum_over_time(costql:invoice[1d])",
+            "avg(sum_over_time(costql:invoice[1d] offset 1d))",
+        ] {
+            let refused = asked_at(chart, query, &[]).map_err(|refused| refused.to_string());
+            assert_eq!(
+                refused.err().as_deref(),
+                Some(
+                    "FUNCTION_NOT_AVAILABLE: costql:invoice is not available over time on this \
+                     server yet; ask for one figure, or sum by (billing_month)"
+                )
+            );
+        }
+        let in_chart =
+            asked_at(chart, "costql:invoice", &[]).map_err(|refused| refused.to_string());
+        assert_eq!(in_chart.err(), Some(without_range("costql:invoice")));
         for query in [SUMMED, "sum_over_time(costql:efective[1d])"] {
             assert_eq!(text_of(query, &["cost_fill_policy"]), PARAMETER);
         }
